@@ -4743,6 +4743,13 @@ cuteafd_status_t register_device_dmabuf_current(ibv_pd* pd, void* ptr, size_t by
   return ok();
 }
 }  // namespace
+
+namespace cuteafd {
+cuteafd_status_t register_device_dmabuf_shared(ibv_pd* pd, void* ptr, size_t bytes, int access,
+                                               ibv_mr** out) {
+  return register_device_dmabuf(pd, ptr, bytes, access, out);
+}
+}  // namespace cuteafd
 #endif
 
 // One receive whose payload lands at an explicit slice of the registered

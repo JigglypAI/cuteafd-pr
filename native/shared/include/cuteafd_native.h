@@ -633,6 +633,8 @@ cuteafd_status_t cuteafd_rdma_rc_endpoint_destroy(void* handle);
 // storage. Success is idempotent; failure leaves all ownership unchanged.
 cuteafd_status_t cuteafd_rdma_rc_endpoint_quiesce(void* handle);
 
+#include "cuteafd_remote_arena.h"
+
 cuteafd_status_t cuteafd_cuda_rmsnorm_f32(const float* x, const float* weight, float* out,
                                       int rows, int hidden, float eps);
 cuteafd_status_t cuteafd_cuda_rmsnorm_f32_async(const float* x, const float* weight, float* out,

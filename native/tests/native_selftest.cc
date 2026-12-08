@@ -2,6 +2,7 @@
 #include "../shared/src/rdma_endpoint_destroy.h"
 #include "../shared/src/rdma_landing_slots.h"
 #include "../shared/src/rdma_pci_topology.h"
+#include "../shared/src/remote_arena_logic.h"
 #include "../shared/src/vocabulary_head_policy.h"
 
 #include <cassert>
@@ -449,6 +450,99 @@ void test_vocabulary_head_policy() {
       VocabularyHeadRole::Vocabulary, 2048, 65, VocabularyHeadLaunch::ExactPedantic));
 }
 
+void test_remote_arena_abi_and_logic() {
+  // MTU & depth negotiation contracts (RFC §1, I3).
+  assert(!cuteafd::remote_arena_valid_mtu(0));
+  assert(cuteafd::remote_arena_valid_mtu(CUTEAFD_REMOTE_ARENA_MTU_256));
+  assert(cuteafd::remote_arena_valid_mtu(CUTEAFD_REMOTE_ARENA_MTU_4096));
+  assert(!cuteafd::remote_arena_valid_mtu(6));
+  assert(cuteafd::remote_arena_path_mtu(CUTEAFD_REMOTE_ARENA_MTU_4096, CUTEAFD_REMOTE_ARENA_MTU_1024) ==
+         CUTEAFD_REMOTE_ARENA_MTU_1024);
+
+  assert(cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_INITIATOR, 32, 16, 16, 256));
+  assert(!cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_INITIATOR, 32, 16, 17, 256));
+  assert(!cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_INITIATOR, 32, 16, 0, 256));
+  assert(!cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_INITIATOR, 32, 16, 16, 8));
+  assert(cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_RESPONDER, 16, 32, 16, 0));
+  assert(!cuteafd::remote_arena_valid_depth(CUTEAFD_REMOTE_ARENA_ROLE_RESPONDER, 512, 512, 256, 0));
+
+  // Host MR access flag contract (RFC B3): REMOTE_WRITE requires LOCAL_WRITE; REMOTE_READ alone is valid.
+  assert(!cuteafd::remote_arena_valid_host_access(0));
+  assert(cuteafd::remote_arena_valid_host_access(CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE));
+  assert(cuteafd::remote_arena_valid_host_access(CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ));
+  assert(!cuteafd::remote_arena_valid_host_access(CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE));
+  assert(!cuteafd::remote_arena_valid_host_access(
+      CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE));
+  assert(cuteafd::remote_arena_valid_host_access(
+      CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE));
+  assert(cuteafd::remote_arena_valid_host_access(
+      CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ |
+      CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE));
+  assert(!cuteafd::remote_arena_valid_host_access(1u << 16));
+
+  // Partial-post bad_wr prefix counting (RFC B3).
+  cuteafd_remote_arena_op_t fake_wrs[16] = {};
+  assert(cuteafd::remote_arena_partial_post_count(fake_wrs, 16, &fake_wrs[0]) == 0);
+  assert(cuteafd::remote_arena_partial_post_count(fake_wrs, 16, &fake_wrs[5]) == 5);
+  assert(cuteafd::remote_arena_partial_post_count(fake_wrs, 16, &fake_wrs[15]) == 15);
+  assert(cuteafd::remote_arena_partial_post_count(fake_wrs, 16, static_cast<cuteafd_remote_arena_op_t*>(nullptr)) == 0);
+  assert(cuteafd::remote_arena_partial_post_count(fake_wrs, 16, &fake_wrs[16]) == 0);
+
+  // RFC B2 dma-buf 4 KiB-aligned interior helper (V4.1 BackboneMark, DraftMark, 256 B scratch).
+  uintptr_t out_ptr = 0;
+  size_t out_bytes = 0;
+  // Sub-page base 0x100100 (256 B aligned) with 256 B scratch over-allocated by 4 KiB -> 8192 B raw.
+  assert(cuteafd_remote_arena_dmabuf_interior(0x100100, 8192, 256, 4096, &out_ptr, &out_bytes) == CUTEAFD_STATUS_OK);
+  assert(out_ptr == 0x101000 && out_bytes == 4096);
+  // V4.1 BackboneMark 2,720,064 B (% 4096 == 320) -> aligned 2,723,840 B, raw +4096 = 2,727,936 B.
+  assert(cuteafd_remote_arena_dmabuf_interior(0x200100, 2727936, 2720064, 4096, &out_ptr, &out_bytes) ==
+         CUTEAFD_STATUS_OK);
+  assert(out_ptr == 0x201000 && out_bytes == 2723840);
+  // Without over-allocation slack, sub-page base must fail closed.
+  assert(cuteafd_remote_arena_dmabuf_interior(0x100100, 4096, 256, 4096, &out_ptr, &out_bytes) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(cuteafd_remote_arena_dmabuf_interior(0, 8192, 256, 4096, &out_ptr, &out_bytes) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
+
+  // Teardown retains CQ and remaining QPs if any ibv_destroy_qp fails.
+  int qp0 = 1, qp1 = 2, cq_obj = 3;
+  std::vector<int*> qps = {&qp0, &qp1};
+  void* cq = &cq_obj;
+  bool cq_destroyed = false;
+  assert(!cuteafd::remote_arena_destroy_qps_then_cq(
+      qps, cq,
+      [&](int* qp) { return qp == &qp1 ? -1 : 0; },
+      [&](void*) { cq_destroyed = true; return 0; }));
+  assert(qps[0] == nullptr && qps[1] == &qp1 && cq == &cq_obj && !cq_destroyed);
+  assert(cuteafd::remote_arena_destroy_qps_then_cq(
+      qps, cq,
+      [&](int*) { return 0; },
+      [&](void*) { cq_destroyed = true; return 0; }));
+  assert(qps[1] == nullptr && cq == nullptr && cq_destroyed);
+
+  // Public C ABI argument validation and null safety (CPU-only, no HCA required).
+  cuteafd_remote_arena_caps_t caps = {};
+  void* ctx = nullptr;
+  assert(cuteafd_remote_arena_open(nullptr, 1, 0, &caps, &ctx) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(cuteafd_remote_arena_open("", 1, 0, &caps, &ctx) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(cuteafd_remote_arena_open("mlx5_nonexistent_test_dev", 0, 0, &caps, &ctx) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(cuteafd_remote_arena_open("mlx5_nonexistent_test_dev", 1, 0, &caps, &ctx) ==
+         CUTEAFD_STATUS_RDMA_UNAVAILABLE);
+  uint32_t posted = 99;
+  cuteafd_remote_arena_op_t op = {};
+  assert(cuteafd_remote_arena_post(nullptr, 0, CUTEAFD_REMOTE_ARENA_OP_READ, &op, 1, &posted) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(posted == 0);
+  uint32_t polled = 99;
+  cuteafd_remote_arena_wc_t wc = {};
+  assert(cuteafd_remote_arena_poll(nullptr, &wc, 1, &polled) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(polled == 0);
+  assert(cuteafd_remote_arena_drain_qp(nullptr, 0, 1) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  assert(cuteafd_remote_arena_destroy_set(nullptr) == CUTEAFD_STATUS_OK);
+  assert(cuteafd_remote_arena_close(nullptr) == CUTEAFD_STATUS_OK);
+}
+
 }  // namespace
 
 int main() {
@@ -465,6 +559,7 @@ int main() {
   test_rdma_pci_topology();
   test_rdma_abi();
   test_vocabulary_head_policy();
+  test_remote_arena_abi_and_logic();
   std::cout << "cuteafd_native_selftest passed\n";
   return 0;
 }

@@ -1,0 +1,46 @@
+//! One-sided RC RDMA RemoteArena core primitive (RFC #425 R2 M2a).
+//!
+//! Modules:
+//! - [`error`]: typed `thiserror` error contracts for verbs, drain, and THP admission.
+//! - [`window`]: multi-transfer credit table per QP set (`wr_id = (seq40 << 24) | op24`)
+//!   and per-QP posted-sequence FIFO with RC in-order completion and `ib_drain_sq` flush.
+//! - [`engine`]: `RemoteArenaBackend`, `NativeRemoteArenaBackend`, and `RemoteArenaEngine`
+//!   with direct-CQ `completed`/`wait`/`release_barrier` and 5-step `#408` terminal drain.
+//! - [`lifecycle`]: strict 2 MiB THP two-phase `allocate` -> `commit`/`abort` lifecycle,
+//!   MR registration, Engram read-only serving re-registration, and named ledger accounting.
+//! - [`mock`]: deterministic in-memory mock backend & registrar for CPU fault-injection tests.
+
+pub mod engine;
+pub mod error;
+pub mod lifecycle;
+pub mod mock;
+pub mod window;
+
+pub use cuteafd_core::remote_arena::{
+    decide_two_phase, dmabuf_aligned_export_bytes, dmabuf_interior_range, dmabuf_overalloc_bytes,
+    registration_overhead_bytes, registration_owner_tag, DmabufAlignmentError, DmabufInterior,
+    RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant,
+    RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
+    OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW, REMOTE_ARENA_DMABUF_ALIGN,
+    REMOTE_ARENA_DRAIN_BOUND_MS, REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_MAX_POLL,
+    REMOTE_ARENA_STRIPE_BYTES, REMOTE_ARENA_THP_BYTES,
+};
+pub use cuteafd_ffi::thp_arena::{
+    check_thp_admission, parse_zoneinfo_watermark_pages, verify_smaps_thp, verify_thp_enabled_mode,
+    LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport, ThpArenaError, ThpHostArena, ThpSystem,
+};
+pub use engine::{
+    production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,
+    RemoteArenaBackend, RemoteArenaEngine, TransferHold, TransferOp,
+};
+pub use error::{BackendPostError, RemoteArenaError};
+pub use lifecycle::{
+    phase1_responder_access, resolve_cluster_two_phase, ArenaRegistrar, CommittedRemoteArena,
+    NativeArenaRegistrar, RegisteredMr, StagedRemoteArena,
+};
+pub use mock::{MockArenaRegistrar, MockFault, MockRemoteArenaBackend};
+pub use window::{
+    drain_marker_wr_id, pack_wr_id, parse_drain_marker_wr_id, unpack_wr_id, CreditWindow,
+    ErrorCqeOutcome, PostedWr, RetiredWr, TransferId, OP24_MAX, SEQ40_MAX,
+};

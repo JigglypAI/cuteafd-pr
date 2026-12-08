@@ -2,7 +2,7 @@ mod families;
 pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
-pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, vision};
+pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, remote_arena, vision};
 pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaError, KimiMlaMode, KimiMlaWeights,
     KimiMlaPartial, KimiMlaPartialBatch, KimiIndexProducer, KimiIndexWeights, KimiIndexBatch,
     KimiSparseMla, KimiSparseBatch, KimiIndexTopK, KimiIndexSelection, KimiIndexMode,
@@ -56,6 +56,7 @@ pub mod synchronized_load;
 pub mod push_ring;
 pub mod attic;
 pub mod event_waiters;
+pub mod thp_arena;
 
 static COORDINATOR_GPU_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GPU_BUDGET_ALLOCATION: Mutex<()> = Mutex::new(());
@@ -1860,6 +1861,17 @@ native_symbols! {
     cuteafd_rdma_rc_endpoint_post_send_slot_region: unsafe extern "C" fn(*mut c_void, usize, usize, u32, usize, usize, u64) -> CuteafdStatus,
     cuteafd_rdma_rc_endpoint_destroy: RdmaRcEndpointDestroyFn,
     cuteafd_rdma_rc_endpoint_quiesce: RdmaRcEndpointDestroyFn,
+    cuteafd_remote_arena_open: unsafe extern "C" fn(*const c_char, u32, u32, *mut shared::remote_arena::CuteafdRemoteArenaCaps, *mut *mut c_void) -> CuteafdStatus,
+    cuteafd_remote_arena_register_host: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, u32, c_int, *mut u32, *mut u32, *mut u32) -> CuteafdStatus,
+    cuteafd_remote_arena_register_device: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, c_int, *mut u32, *mut u32) -> CuteafdStatus,
+    cuteafd_remote_arena_deregister: unsafe extern "C" fn(*mut c_void, u32) -> CuteafdStatus,
+    cuteafd_remote_arena_create_set: unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *mut c_void, *mut shared::remote_arena::CuteafdRemoteArenaQp) -> CuteafdStatus,
+    cuteafd_remote_arena_connect: unsafe extern "C" fn(*mut c_void, u32, *const shared::remote_arena::CuteafdRemoteArenaQp, u32) -> CuteafdStatus,
+    cuteafd_remote_arena_post: unsafe extern "C" fn(*mut c_void, u32, u32, *const shared::remote_arena::CuteafdRemoteArenaOp, u32, *mut u32) -> CuteafdStatus,
+    cuteafd_remote_arena_poll: unsafe extern "C" fn(*mut c_void, *mut shared::remote_arena::CuteafdRemoteArenaWc, u32, *mut u32) -> CuteafdStatus,
+    cuteafd_remote_arena_drain_qp: unsafe extern "C" fn(*mut c_void, u32, u64) -> CuteafdStatus,
+    cuteafd_remote_arena_destroy_set: unsafe extern "C" fn(*mut c_void) -> CuteafdStatus,
+    cuteafd_remote_arena_close: unsafe extern "C" fn(*mut c_void) -> CuteafdStatus,
     cuteafd_last_error: LastErrorFn,
     cuteafd_cuda_device_synchronize: unsafe extern "C" fn() -> i32,
     cuteafd_cuda_device_info: unsafe extern "C" fn(i32, *mut CuteafdCudaDeviceInfo) -> CuteafdStatus,

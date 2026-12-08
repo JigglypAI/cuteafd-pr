@@ -1,0 +1,796 @@
+//! One-sided RC RDMA verbs engine: multi-transfer scheduling, direct-CQ waits/barriers,
+//! and `#408` 5-step terminal error-drain (`ib_drain_sq`) (RFC #425 R2 §§ 1, 3, B3, I1, I2, I7).
+
+use crate::remote_arena::error::{BackendPostError, RemoteArenaError};
+use crate::remote_arena::window::{
+    drain_marker_wr_id, pack_wr_id, CreditWindow, ErrorCqeOutcome, PostedWr, RetiredWr,
+    TransferId, OP24_MAX,
+};
+use cuteafd_core::remote_arena::{
+    REMOTE_ARENA_DRAIN_BOUND_MS, REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_MAX_POLL,
+};
+use cuteafd_ffi::remote_arena::{
+    CuteafdRemoteArenaOp, CuteafdRemoteArenaQp, CuteafdRemoteArenaWc, RemoteArenaOpcode,
+    RemoteArenaRole, CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
+};
+use cuteafd_ffi::NativeLibrary;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// One local/remote RDMA operation inside a logical transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferOp {
+    pub local_region: u32,
+    pub local_offset: u64,
+    pub remote_offset: u64,
+    pub rkey: u32,
+    pub bytes: u32,
+}
+
+/// Optional ownership guard kept alive by a transfer until every WR completes OR `#408` drain
+/// destroys the QP set (guaranteeing DMA quiescence before landing/source buffers recycle).
+pub type TransferHold = Box<dyn Send>;
+
+/// Process-terminal failure sink invoked as step 5 of `#408` drain (RFC §3, I2).
+pub type FailureSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Production failure sink wiring arena QP errors to process-terminal `crate::health`.
+pub fn production_failure_sink() -> FailureSink {
+    Arc::new(|reason: &str| {
+        crate::health::record_failure(format!("RemoteArena terminal failure: {reason}"));
+    })
+}
+
+/// Configuration for [`RemoteArenaEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Upper bound for polling `ib_drain_sq` marker flushes across all QPs (RFC §3: ~0.5 s).
+    pub drain_timeout: Duration,
+    /// Optional per-rank in-flight RDMA_WRITE byte bound (RFC I7: 400G->100G outcast pacing).
+    pub max_inflight_write_bytes: Option<usize>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            drain_timeout: Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS),
+            max_inflight_write_bytes: None,
+        }
+    }
+}
+
+/// Current lifecycle state of a [`RemoteArenaEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineState {
+    Active,
+    Terminal { reason: String },
+}
+
+/// Low-level verbs QP-set backend (real `NativeLibrary` FFI or deterministic CPU mock).
+pub trait RemoteArenaBackend: Send {
+    fn num_qps(&self) -> usize;
+    fn qp_nums(&self) -> Vec<u32>;
+    fn window_per_qp(&self) -> usize;
+    fn max_msg_sz(&self) -> u32;
+
+    /// Posts a single-opcode chain (`1..=16` ops) on `qp_idx`, returning exact posted count.
+    fn post(
+        &mut self,
+        qp_idx: usize,
+        opcode: RemoteArenaOpcode,
+        ops: &[CuteafdRemoteArenaOp],
+    ) -> Result<u32, BackendPostError>;
+
+    /// Polls up to `out.len().min(32)` completions from the shared CQ.
+    fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError>;
+
+    /// `ib_drain_sq`: transitions `qp_idx` to `IBV_QPS_ERR` and posts a signaled 0-byte marker.
+    fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError>;
+
+    /// Destroys only this QP set (QPs + CQ); retains all MRs on parent context.
+    fn destroy_set(&mut self) -> Result<(), RemoteArenaError>;
+}
+
+/// Production [`RemoteArenaBackend`] backed by `libcuteafd_native` Appendix A FFI.
+pub struct NativeRemoteArenaBackend {
+    library: Arc<NativeLibrary>,
+    set: *mut c_void,
+    qp_nums: Vec<u32>,
+    window_per_qp: usize,
+    max_msg_sz: u32,
+    destroyed: bool,
+}
+
+// SAFETY: `NativeRemoteArenaBackend` owns `set` exclusively and serializes mutating verbs calls
+// through `&mut self`; `library` keeps the native DSO alive for the entire handle lifetime.
+unsafe impl Send for NativeRemoteArenaBackend {}
+
+impl NativeRemoteArenaBackend {
+    /// Creates an initiator QP set on a live native RemoteArena context.
+    ///
+    /// # Safety
+    /// `ctx` must be a live handle returned by `NativeLibrary::remote_arena_open` and must
+    /// outlive this backend.
+    pub unsafe fn create_initiator_set(
+        library: Arc<NativeLibrary>,
+        ctx: *mut c_void,
+        qps: u32,
+        window: u32,
+        max_msg_sz: u32,
+    ) -> Result<(Self, Vec<CuteafdRemoteArenaQp>), RemoteArenaError> {
+        // SAFETY: caller upholds `ctx` liveness; `library` remains pinned in `Self`.
+        let (set, descriptors) = unsafe {
+            library
+                .remote_arena_create_set(ctx, RemoteArenaRole::Initiator, qps, window)
+                .map_err(|e| RemoteArenaError::Backend(format!("{e:#}")))?
+        };
+        let qp_nums = descriptors.iter().map(|d| d.qpn).collect();
+        Ok((
+            Self {
+                library,
+                set,
+                qp_nums,
+                window_per_qp: window as usize,
+                max_msg_sz,
+                destroyed: false,
+            },
+            descriptors,
+        ))
+    }
+
+    /// Connects one QP in this set to `peer` with negotiated `depth` (verified via `ibv_query_qp`).
+    pub fn connect_qp(
+        &mut self,
+        qp_idx: usize,
+        peer: &CuteafdRemoteArenaQp,
+        depth: u32,
+    ) -> Result<(), RemoteArenaError> {
+        if self.destroyed {
+            return Err(RemoteArenaError::Backend("QP set already destroyed".into()));
+        }
+        let qp_u32 = u32::try_from(qp_idx)
+            .map_err(|_| RemoteArenaError::InvalidArgument(format!("invalid qp_idx {qp_idx}")))?;
+        // SAFETY: `self.set` is live and owned exclusively while `!self.destroyed`.
+        unsafe {
+            self.library
+                .remote_arena_connect(self.set, qp_u32, peer, depth)
+                .map_err(|e| RemoteArenaError::Backend(format!("{e:#}")))
+        }
+    }
+}
+
+impl RemoteArenaBackend for NativeRemoteArenaBackend {
+    fn num_qps(&self) -> usize {
+        self.qp_nums.len()
+    }
+
+    fn qp_nums(&self) -> Vec<u32> {
+        self.qp_nums.clone()
+    }
+
+    fn window_per_qp(&self) -> usize {
+        self.window_per_qp
+    }
+
+    fn max_msg_sz(&self) -> u32 {
+        self.max_msg_sz
+    }
+
+    fn post(
+        &mut self,
+        qp_idx: usize,
+        opcode: RemoteArenaOpcode,
+        ops: &[CuteafdRemoteArenaOp],
+    ) -> Result<u32, BackendPostError> {
+        if self.destroyed {
+            return Err(BackendPostError {
+                posted: 0,
+                requested: u32::try_from(ops.len()).unwrap_or(u32::MAX),
+                detail: "QP set already destroyed".into(),
+            });
+        }
+        let qp_u32 = u32::try_from(qp_idx).unwrap_or(u32::MAX);
+        // SAFETY: `self.set` is live; caller owns buffers and holds until completion/drain.
+        unsafe {
+            self.library
+                .remote_arena_post(self.set, qp_u32, opcode, ops)
+                .map_err(|err| BackendPostError {
+                    posted: err.posted,
+                    requested: err.requested,
+                    detail: format!("{:#}", err.source),
+                })
+        }
+    }
+
+    fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
+        if self.destroyed {
+            return Err(RemoteArenaError::Backend("QP set already destroyed".into()));
+        }
+        // SAFETY: `self.set` is live and `out` is a writable slice.
+        unsafe {
+            self.library
+                .remote_arena_poll(self.set, out)
+                .map_err(|e| RemoteArenaError::Backend(format!("{e:#}")))
+        }
+    }
+
+    fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+        if self.destroyed {
+            return Err(RemoteArenaError::Backend("QP set already destroyed".into()));
+        }
+        let qp_u32 = u32::try_from(qp_idx)
+            .map_err(|_| RemoteArenaError::InvalidArgument(format!("invalid qp_idx {qp_idx}")))?;
+        // SAFETY: `self.set` is live.
+        unsafe {
+            self.library
+                .remote_arena_drain_qp(self.set, qp_u32, marker_wr_id)
+                .map_err(|e| RemoteArenaError::Backend(format!("{e:#}")))
+        }
+    }
+
+    fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+        if self.destroyed {
+            return Ok(());
+        }
+        // SAFETY: `self.set` is owned exclusively; mark destroyed only on native success.
+        unsafe {
+            self.library
+                .remote_arena_destroy_set(self.set)
+                .map_err(|e| RemoteArenaError::Backend(format!("{e:#}")))?;
+        }
+        self.set = std::ptr::null_mut();
+        self.destroyed = true;
+        Ok(())
+    }
+}
+
+impl Drop for NativeRemoteArenaBackend {
+    fn drop(&mut self) {
+        if !self.destroyed && !self.set.is_null() {
+            if let Err(err) = self.destroy_set() {
+                tracing::error!(%err, "failed to destroy NativeRemoteArenaBackend on drop");
+            }
+        }
+    }
+}
+
+struct PendingOp {
+    transfer_id: TransferId,
+    op24: u32,
+    opcode: RemoteArenaOpcode,
+    op: TransferOp,
+}
+
+enum TransferStatus {
+    InFlight {
+        remaining_wrs: usize,
+        hold: Option<TransferHold>,
+    },
+    Completed,
+    Failed(String),
+}
+
+/// Multi-transfer one-sided RDMA verbs engine over one RemoteArena QP set.
+pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
+    backend: B,
+    window: CreditWindow,
+    config: EngineConfig,
+    state: EngineState,
+    failure_sink: FailureSink,
+    next_transfer_id: u64,
+    next_qp_cursor: usize,
+    pending_ops: VecDeque<PendingOp>,
+    transfers: HashMap<TransferId, TransferStatus>,
+}
+
+impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
+    pub fn new(backend: B, config: EngineConfig) -> Result<Self, RemoteArenaError> {
+        Self::with_failure_sink(backend, config, production_failure_sink())
+    }
+
+    pub fn with_failure_sink(
+        backend: B,
+        config: EngineConfig,
+        failure_sink: FailureSink,
+    ) -> Result<Self, RemoteArenaError> {
+        let qp_nums = backend.qp_nums();
+        let window_per_qp = backend.window_per_qp();
+        let window = CreditWindow::new(&qp_nums, window_per_qp)?;
+        Ok(Self {
+            backend,
+            window,
+            config,
+            state: EngineState::Active,
+            failure_sink,
+            next_transfer_id: 1,
+            next_qp_cursor: 0,
+            pending_ops: VecDeque::new(),
+            transfers: HashMap::new(),
+        })
+    }
+
+    pub fn state(&self) -> &EngineState {
+        &self.state
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.state, EngineState::Terminal { .. })
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn in_flight_wrs(&self) -> usize {
+        self.window.in_flight_wrs()
+    }
+
+    pub fn in_flight_write_bytes(&self) -> usize {
+        self.window.in_flight_write_bytes()
+    }
+
+    pub fn pending_ops_len(&self) -> usize {
+        self.pending_ops.len()
+    }
+
+    pub fn live_table_len(&self) -> usize {
+        self.window.live_table_len()
+    }
+
+    pub fn qp_in_flight(&self, qp_idx: usize) -> usize {
+        self.window.qp_in_flight(qp_idx)
+    }
+
+    fn ensure_active(&self) -> Result<(), RemoteArenaError> {
+        match &self.state {
+            EngineState::Active => Ok(()),
+            EngineState::Terminal { reason } => Err(RemoteArenaError::Terminal {
+                reason: reason.clone(),
+            }),
+        }
+    }
+
+    /// Submits one single-opcode logical transfer (`1..=OP24_MAX` ops) and immediately posts
+    /// as many bounded chains (`<= 16` WRs each) as fit in the QP set's SQ windows (RFC I1).
+    pub fn submit(
+        &mut self,
+        opcode: RemoteArenaOpcode,
+        ops: Vec<TransferOp>,
+        hold: Option<TransferHold>,
+    ) -> Result<TransferId, RemoteArenaError> {
+        self.ensure_active()?;
+        if ops.is_empty() {
+            return Err(RemoteArenaError::InvalidArgument(
+                "RemoteArena transfer requires at least one op".into(),
+            ));
+        }
+        if ops.len() > OP24_MAX as usize {
+            return Err(RemoteArenaError::InvalidArgument(format!(
+                "RemoteArena transfer op count {} exceeds 24-bit limit {OP24_MAX}",
+                ops.len()
+            )));
+        }
+        let max_msg_sz = self.backend.max_msg_sz();
+        for (idx, op) in ops.iter().enumerate() {
+            if op.bytes == 0 || op.bytes > max_msg_sz {
+                return Err(RemoteArenaError::InvalidArgument(format!(
+                    "transfer op {idx} byte length {} must be in 1..={max_msg_sz}",
+                    op.bytes
+                )));
+            }
+            if op.remote_offset.checked_add(u64::from(op.bytes)).is_none() {
+                return Err(RemoteArenaError::InvalidArgument(format!(
+                    "transfer op {idx} remote_offset overflows u64"
+                )));
+            }
+            if op.local_offset.checked_add(u64::from(op.bytes)).is_none() {
+                return Err(RemoteArenaError::InvalidArgument(format!(
+                    "transfer op {idx} local_offset overflows u64"
+                )));
+            }
+        }
+
+        let transfer_id = TransferId(self.next_transfer_id);
+        self.next_transfer_id = self
+            .next_transfer_id
+            .checked_add(1)
+            .ok_or_else(|| RemoteArenaError::InvalidArgument("transfer_id overflow".into()))?;
+        let total = ops.len();
+        self.transfers.insert(
+            transfer_id,
+            TransferStatus::InFlight {
+                remaining_wrs: total,
+                hold,
+            },
+        );
+        for (idx, op) in ops.into_iter().enumerate() {
+            self.pending_ops.push_back(PendingOp {
+                transfer_id,
+                op24: idx as u32,
+                opcode,
+                op,
+            });
+        }
+
+        // RFC I1: post immediately inside submit (no deferred tick-only posting).
+        self.pump()?;
+        Ok(transfer_id)
+    }
+
+    /// Slides pending ops onto available QPs in bounded single-opcode chains (`<= 16` WRs),
+    /// respecting both per-QP SQ window credits and optional `max_inflight_write_bytes` (RFC I7).
+    pub fn pump(&mut self) -> Result<usize, RemoteArenaError> {
+        self.ensure_active()?;
+        let num_qps = self.window.num_qps();
+        let mut total_posted = 0usize;
+
+        while !self.pending_ops.is_empty() {
+            let mut made_progress = false;
+            for _ in 0..num_qps {
+                if self.pending_ops.is_empty() {
+                    break;
+                }
+                let qp_idx = self.next_qp_cursor % num_qps;
+                self.next_qp_cursor = (qp_idx + 1) % num_qps;
+
+                let avail = self.window.qp_available_credits(qp_idx);
+                if avail == 0 {
+                    continue;
+                }
+
+                let head_opcode = self.pending_ops.front().unwrap().opcode;
+                let max_chain = avail.min(REMOTE_ARENA_MAX_CHAIN);
+                let mut chain_len = 0usize;
+                let mut planned_write_bytes = 0usize;
+
+                for pending in self.pending_ops.iter().take(max_chain) {
+                    // RFC B3: chains carry a single opcode only.
+                    if pending.opcode != head_opcode {
+                        break;
+                    }
+                    if head_opcode == RemoteArenaOpcode::Write {
+                        if let Some(limit) = self.config.max_inflight_write_bytes {
+                            let projected = self
+                                .window
+                                .in_flight_write_bytes()
+                                .saturating_add(planned_write_bytes)
+                                .saturating_add(pending.op.bytes as usize);
+                            // Allow one single op when nothing is in flight so oversized ops never deadlock.
+                            if projected > limit
+                                && (self.window.in_flight_write_bytes() > 0 || chain_len > 0)
+                            {
+                                break;
+                            }
+                            planned_write_bytes =
+                                planned_write_bytes.saturating_add(pending.op.bytes as usize);
+                        }
+                    }
+                    chain_len += 1;
+                }
+
+                if chain_len == 0 {
+                    // Blocked on write-byte budget across all QPs until CQEs retire bytes.
+                    return Ok(total_posted);
+                }
+
+                let seqs = match self.window.reserve_sequences(chain_len) {
+                    Ok(seqs) => seqs,
+                    Err(err) => return Err(self.fail_and_drain(err.to_string())),
+                };
+
+                let mut raw_ops = Vec::with_capacity(chain_len);
+                let mut posted_meta = Vec::with_capacity(chain_len);
+                let mut popped = Vec::with_capacity(chain_len);
+                for i in 0..chain_len {
+                    let pending = self.pending_ops.pop_front().unwrap();
+                    let seq = seqs[i];
+                    let wr_id = pack_wr_id(seq, pending.op24)?;
+                    let signaled =
+                        head_opcode == RemoteArenaOpcode::Read || (i + 1 == chain_len);
+                    raw_ops.push(CuteafdRemoteArenaOp {
+                        local_region: pending.op.local_region,
+                        rkey: pending.op.rkey,
+                        bytes: pending.op.bytes,
+                        local_offset: pending.op.local_offset,
+                        remote_offset: pending.op.remote_offset,
+                        wr_id,
+                    });
+                    posted_meta.push(PostedWr {
+                        seq,
+                        op24: pending.op24,
+                        transfer_id: pending.transfer_id,
+                        opcode: head_opcode,
+                        bytes: pending.op.bytes,
+                        signaled,
+                    });
+                    popped.push(pending);
+                }
+
+                match self.backend.post(qp_idx, head_opcode, &raw_ops) {
+                    Ok(posted) if posted as usize == chain_len => {
+                        if let Err(err) = self.window.record_posted(qp_idx, &posted_meta) {
+                            return Err(self.fail_and_drain(err.to_string()));
+                        }
+                        total_posted += chain_len;
+                        made_progress = true;
+                    }
+                    Ok(posted) => {
+                        // Defensive: backend returned Ok with posted < requested; treat identically
+                        // to partial post failure (record prefix 0..posted, drain, fail closed).
+                        let prefix = (posted as usize).min(chain_len);
+                        let _ = self.window.record_posted(qp_idx, &posted_meta[..prefix]);
+                        let detail = format!(
+                            "short post on qp {qp_idx}: posted {prefix}/{chain_len}"
+                        );
+                        let _ = self.fail_and_drain(detail.clone());
+                        return Err(RemoteArenaError::PostFailed {
+                            qp_idx,
+                            posted: prefix as u32,
+                            requested: chain_len as u32,
+                            detail,
+                        });
+                    }
+                    Err(post_err) => {
+                        // RFC B3: record exact 0..posted prefix that entered SQ, then #408 drain!
+                        let prefix = (post_err.posted as usize).min(chain_len);
+                        if prefix > 0 {
+                            let _ = self.window.record_posted(qp_idx, &posted_meta[..prefix]);
+                        }
+                        let err = RemoteArenaError::PostFailed {
+                            qp_idx,
+                            posted: prefix as u32,
+                            requested: chain_len as u32,
+                            detail: post_err.detail.clone(),
+                        };
+                        let _ = self.fail_and_drain(err.to_string());
+                        return Err(err);
+                    }
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+
+        Ok(total_posted)
+    }
+
+    /// Polls the shared CQ once (up to 32 CQEs), retires sequences in order via each QP's FIFO,
+    /// releases completed transfer holds, and pumps any queued ops.
+    pub fn poll_once(&mut self) -> Result<usize, RemoteArenaError> {
+        self.ensure_active()?;
+        let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
+        let count = match self.backend.poll(&mut wcs) {
+            Ok(n) => n.min(REMOTE_ARENA_MAX_POLL),
+            Err(err) => return Err(self.fail_and_drain(err.to_string())),
+        };
+        let mut retired_count = 0usize;
+
+        for wc in &wcs[..count] {
+            if wc.status != CUTEAFD_REMOTE_ARENA_WC_SUCCESS {
+                // RFC B3: NEVER inspect wc.opcode on non-SUCCESS CQE.
+                let _ = self.window.retire_error_cqe(wc);
+                let err = RemoteArenaError::CompletionError {
+                    qp_num: wc.qp_num,
+                    wr_id: wc.wr_id,
+                    status: wc.status,
+                    vendor_err: wc.vendor_err,
+                };
+                let _ = self.fail_and_drain(err.to_string());
+                return Err(err);
+            }
+            let retired = match self.window.retire_success_cqe(wc) {
+                Ok(wrs) => wrs,
+                Err(err) => {
+                    let _ = self.fail_and_drain(err.to_string());
+                    return Err(err);
+                }
+            };
+            retired_count += retired.len();
+            self.apply_retired_success(&retired);
+        }
+
+        if !self.pending_ops.is_empty() {
+            self.pump()?;
+        }
+        Ok(retired_count)
+    }
+
+    /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
+    /// Returns `Ok(true)` and retires `id` when every WR of `id` has completed.
+    pub fn completed(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
+        self.poll_once()?;
+        match self.transfers.get(&id) {
+            Some(TransferStatus::Completed) => {
+                self.transfers.remove(&id);
+                Ok(true)
+            }
+            Some(TransferStatus::InFlight { .. }) => Ok(false),
+            Some(TransferStatus::Failed(reason)) => Err(RemoteArenaError::TransferFailed {
+                transfer_id: id,
+                reason: reason.clone(),
+            }),
+            None => Err(RemoteArenaError::UnknownTransfer(id)),
+        }
+    }
+
+    /// Polls the CQ directly up to `timeout` until transfer `id` completes (RFC I1).
+    /// Returns `Ok(true)` when completed (retiring `id`), `Ok(false)` if timed out cleanly.
+    pub fn wait(&mut self, id: TransferId, timeout: Duration) -> Result<bool, RemoteArenaError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.completed(id)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Polls the CQ directly until EVERY submitted and queued WR across the QP set has
+    /// completed (RFC I1), ensuring storage can be reused safely.
+    pub fn release_barrier(&mut self, timeout: Duration) -> Result<(), RemoteArenaError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll_once()?;
+            if self.window.in_flight_wrs() == 0 && self.pending_ops.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(RemoteArenaError::Timeout {
+                    operation: "release_barrier",
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Executes the `#408` 5-step terminal error-drain sequence (RFC §3, B3, I2):
+    /// 1. Close the gate (reject all subsequent submissions).
+    /// 2. `drain_qp` every QP in the set (`IBV_QPS_ERR` + signaled 0-byte marker).
+    /// 3. Poll CQ bounded by `config.drain_timeout` until every QP's marker flush arrives
+    ///    (ignoring `wc.opcode` on all non-SUCCESS completions).
+    /// 4. Destroy the QP set (retaining MRs on the parent context).
+    /// 5. Release all transfer holds and mark incomplete transfers failed.
+    /// 6. Call the process-terminal failure sink (`health::record_failure`).
+    pub fn fail_and_drain(&mut self, reason: impl Into<String>) -> RemoteArenaError {
+        let reason = reason.into();
+        if let EngineState::Terminal {
+            reason: existing,
+        } = &self.state
+        {
+            return RemoteArenaError::Terminal {
+                reason: existing.clone(),
+            };
+        }
+
+        // Step 1: Close the gate immediately and drop unposted pending ops.
+        self.state = EngineState::Terminal {
+            reason: reason.clone(),
+        };
+        self.pending_ops.clear();
+
+        // Step 2: Transition every QP to ERR and post a signaled 0-byte flush marker.
+        let mut drain_notes = Vec::new();
+        for qp_idx in 0..self.window.num_qps() {
+            let marker = drain_marker_wr_id(qp_idx);
+            match self.backend.drain_qp(qp_idx, marker) {
+                Ok(()) => self.window.mark_drain_marker_posted(qp_idx),
+                Err(err) => drain_notes.push(format!("drain_qp({qp_idx}): {err}")),
+            }
+        }
+
+        // Step 3: Poll CQ until every posted marker flushes (bounded by RC timeout ~0.5 s).
+        let deadline = Instant::now() + self.config.drain_timeout;
+        let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
+        while !self.window.all_posted_markers_flushed() {
+            match self.backend.poll(&mut wcs) {
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                Ok(n) => {
+                    for wc in &wcs[..n.min(REMOTE_ARENA_MAX_POLL)] {
+                        if wc.status == CUTEAFD_REMOTE_ARENA_WC_SUCCESS {
+                            if let Ok(retired) = self.window.retire_success_cqe(wc) {
+                                // Only update counts; do not drop holds before step 4 destroys set!
+                                self.apply_retired_during_drain(&retired);
+                            }
+                        } else {
+                            // RFC B3: NEVER inspect wc.opcode on non-SUCCESS CQE.
+                            let _outcome: ErrorCqeOutcome = self.window.retire_error_cqe(wc);
+                        }
+                    }
+                }
+                Err(err) => {
+                    drain_notes.push(format!("poll during drain: {err}"));
+                    break;
+                }
+            }
+        }
+
+        let unflushed_markers = self.window.pending_marker_count();
+        if unflushed_markers > 0 || self.window.in_flight_wrs() > 0 {
+            drain_notes.push(format!(
+                "drain timeout with {unflushed_markers} unflushed markers and {} residual WRs",
+                self.window.in_flight_wrs()
+            ));
+            let _ = self.window.force_flush_all();
+        }
+
+        // Step 4: Destroy the QP set (retains MRs on ctx).
+        if let Err(err) = self.backend.destroy_set() {
+            drain_notes.push(format!("destroy_set: {err}"));
+        }
+
+        // Step 5: Release every transfer hold strictly AFTER QP set destruction.
+        let full_reason = if drain_notes.is_empty() {
+            reason
+        } else {
+            format!("{reason} [drain: {}]", drain_notes.join("; "))
+        };
+        for status in self.transfers.values_mut() {
+            if let TransferStatus::InFlight { hold, .. } = status {
+                drop(hold.take());
+                *status = TransferStatus::Failed(full_reason.clone());
+            }
+        }
+
+        self.state = EngineState::Terminal {
+            reason: full_reason.clone(),
+        };
+
+        // Step 6: Record process-terminal failure (`health::record_failure`).
+        (self.failure_sink)(&full_reason);
+
+        if unflushed_markers > 0 {
+            RemoteArenaError::DrainIncomplete {
+                pending_markers: unflushed_markers,
+                detail: full_reason,
+            }
+        } else {
+            RemoteArenaError::Terminal {
+                reason: full_reason,
+            }
+        }
+    }
+
+    fn apply_retired_success(&mut self, retired: &[RetiredWr]) {
+        for wr in retired {
+            if let Some(status) = self.transfers.get_mut(&wr.transfer_id) {
+                if let TransferStatus::InFlight {
+                    remaining_wrs,
+                    hold,
+                } = status
+                {
+                    *remaining_wrs = remaining_wrs.saturating_sub(1);
+                    if *remaining_wrs == 0 {
+                        drop(hold.take());
+                        *status = TransferStatus::Completed;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_retired_during_drain(&mut self, retired: &[RetiredWr]) {
+        for wr in retired {
+            if let Some(TransferStatus::InFlight { remaining_wrs, .. }) =
+                self.transfers.get_mut(&wr.transfer_id)
+            {
+                *remaining_wrs = remaining_wrs.saturating_sub(1);
+            }
+        }
+    }
+}
