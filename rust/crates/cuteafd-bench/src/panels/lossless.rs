@@ -728,14 +728,15 @@ mod tests {
     fn overlapping_engine(requests: usize, hold: usize)
         -> (String, std::thread::JoinHandle<(usize, Vec<bool>)>) {
         use std::io::{BufRead, Read, Write};
-        use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Arc, Mutex};
+        use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Arc, Condvar, Mutex};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (live, peak, arms) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
         let (p2, a2) = (peak.clone(), arms.clone());
         let join = std::thread::spawn(move || {
           let handles: Vec<_> = (0..requests).map(|_| listener.accept().unwrap().0).map(|mut socket| {
-            let (live, peak, arms) = (live.clone(), peak.clone(), arms.clone());
+            let (live, peak, arms, arrivals) = (live.clone(), peak.clone(), arms.clone(), arrivals.clone());
             std::thread::spawn(move || {
                 let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
                 let (mut id, mut length) = (String::new(), 0usize);
@@ -751,10 +752,16 @@ mod tests {
                 let probe = cuteafd_api::openai::probe::registry().claim(&id).expect("registered probe");
                 peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
                 arms.lock().unwrap().push(probe.spec.no_speculation);
-                let start = std::time::Instant::now();
-                while live.load(SeqCst) < hold && start.elapsed() < std::time::Duration::from_millis(1500) {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                // Monotonic arrivals retain the fact that every request in
+                // this wave overlapped even after the first finishes.
+                let (total, changed) = &*arrivals;
+                let mut total = total.lock().unwrap();
+                *total += 1;
+                let wave_end = total.div_ceil(hold) * hold;
+                changed.notify_all();
+                let (total, _) = changed.wait_timeout_while(total, std::time::Duration::from_millis(1500),
+                    |n| *n < wave_end).unwrap();
+                drop(total);
                 probe.admitted("fake", &[9; 10], 0);
                 for i in 0..TOKENS as usize {
                     probe.row(10 + i, &[2.0, 1.0, 0.5, i as f32 * 1e-3]);

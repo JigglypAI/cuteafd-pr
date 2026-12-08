@@ -166,25 +166,32 @@ mod tests {
 
     #[test]
     fn exact_prompt_queries_fake_nonlinear_count_endpoint() {
-        fake_count_endpoint(false, false, true);
+        fake_count_endpoint(false, true);
     }
 
     #[test]
     fn exact_prompt_switches_corpus_after_a_tokenizer_gap() {
-        fake_count_endpoint(true, false, true);
+        fake_count_endpoint(true, true);
     }
 
     #[test]
     fn exact_prompt_fails_after_all_variants_miss() {
-        fake_count_endpoint(true, true, true);
+        // The other endpoint cases exercise the HTTP request contract.
+        // Exercise the exhaustive refusal at a small token target, using
+        // the same sizing routine without thousands of loopback HTTP calls.
+        let target = 101;
+        let error = sized_prompt("[fixed] instruction\n\n", 99, 64, target, 0,
+            |text| Ok(2 * text.split_once("\n\n").unwrap().1.chars().count() as u64))
+            .unwrap_err().to_string();
+        assert!(error.contains("101-token") && error.contains("16 deterministic corpus variants"), "{error}");
     }
 
     #[test]
     fn exact_prompt_rejects_an_estimated_count_before_searching() {
-        fake_count_endpoint(false, false, false);
+        fake_count_endpoint(false, false);
     }
 
-    fn fake_count_endpoint(gap: bool, all_miss: bool, exact: bool) {
+    fn fake_count_endpoint(gap: bool, exact: bool) {
         use std::io::{BufRead, BufReader, Read, Write};
         use serde_json::{json, Value};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -197,7 +204,7 @@ mod tests {
         let count = move |text: &str| {
             let n = 17 + text.split_whitespace().map(|w| w.chars().count().div_ceil(3) as u64).sum::<u64>();
             let body = text.split_once("\n\n").unwrap().1;
-            if gap && (all_miss || body.is_empty() || original_start.starts_with(body) || body.starts_with(&original_start)) {
+            if gap && (body.is_empty() || original_start.starts_with(body) || body.starts_with(&original_start)) {
                 // Every original-corpus prefix jumps from target - 1 to target + 1.
                 if n >= CARD_TOKENS { n + 1 } else { n }
             } else { n }
@@ -246,10 +253,6 @@ mod tests {
         if !exact {
             assert_eq!(requests, 1, "estimated counts must not drive the sizing search");
             assert!(result.unwrap_err().to_string().contains("estimated or unverified count"));
-        } else if all_miss {
-            assert!(requests > 2);
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("8192-token") && error.contains("16 deterministic corpus variants"), "{error}");
         } else {
             let text = result.unwrap();
             assert_eq!(expected(&text), CARD_TOKENS);

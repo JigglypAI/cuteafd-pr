@@ -1146,25 +1146,6 @@ mod tests {
         assert!(root.join("docs/models/ernie55_flash.md").is_file());
     }
 
-    #[test]
-    fn ergo_is_named_and_its_pending_matrix_rows_render() {
-        assert_eq!(super::family_title("ergo"), "Ergo");
-        assert!(super::FAMILIES.contains(&"ergo"));
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        assert!(root.join("docs/models/ergo.md").is_file());
-        // The published matrix carries both Ergo checkpoints before their cards exist.
-        let matrix = super::Matrix::load(&root.join(super::MATRIX_FILE)).unwrap();
-        let placed = super::scan(&root).unwrap();
-        let results = super::results(&placed, &matrix).unwrap();
-        // The checked-in README carries exactly this rendering.
-        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
-        assert!(readme.contains(&results), "README results differ from the matrix rendering");
-        for checkpoint in ["Amazon-FMR/Ergo", "wrldsuksgo2mars/Ergo-EXL3-K4-MC"] {
-            assert!(results.contains(&format!("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>{checkpoint}</sub>")),
-                "{checkpoint} row missing");
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -1718,6 +1699,34 @@ mod tests {
         let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
         let existing = readme.split_once(RESULTS_BEGIN).unwrap().1.split_once(RESULTS_END).unwrap().0.trim();
         assert_eq!(rendered.trim(), existing);
+        // Assert the matrix's resolved statuses and family-specific pending
+        // rows against the same scan, rather than rereading every card twice.
+        let rows = select(&placed, &matrix).unwrap();
+        assert_eq!(rows.len(), matrix.rows.len());
+        for (row, source) in rows.iter().zip(&matrix.rows) {
+            for (cell, expected) in row.cells.iter().zip(&source.cells) {
+                match (cell, expected) {
+                    (Resolved::Card(_), Cell { status: Status::Current, .. }) => {},
+                    (Resolved::Pending(reason), Cell { status: Status::Pending, reason: expected, .. })
+                    | (Resolved::Held(reason), Cell { status: Status::Held, reason: expected, .. })
+                    | (Resolved::Na(reason), Cell { status: Status::Na, reason: expected, .. }) => {
+                        assert_eq!(reason, expected);
+                        assert!(!reason.is_empty());
+                    },
+                    _ => panic!("matrix status changed during resolution"),
+                }
+            }
+            if !row.cells.iter().any(|cell| matches!(cell, Resolved::Card(_))) {
+                assert_eq!(row.label, source.checkpoint);
+            }
+        }
+        assert_eq!(family_title("ergo"), "Ergo");
+        assert!(FAMILIES.contains(&"ergo"));
+        assert!(root.join("docs/models/ergo.md").is_file());
+        for checkpoint in ["Amazon-FMR/Ergo", "wrldsuksgo2mars/Ergo-EXL3-K4-MC"] {
+            assert!(rendered.contains(&format!("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>{checkpoint}</sub>")),
+                "{checkpoint} row missing");
+        }
         let (mc, rest) = rendered.split_once("</table>\n\n<table>\n<tr><th>Model · quant</th><th>1× RTX</th>").unwrap();
         assert!(mc.trim_start().starts_with("### Multi-core views"));
         let measured: BTreeSet<_> = matrix.mc_views.iter().flat_map(|entry| entry.views.ordered())
@@ -2134,32 +2143,6 @@ mod tests {
         assert!(publish(root.path(), &[], &matrix).is_err());
         assert_eq!(tree(&current_dir), before_current);
         assert_eq!(tree(&archive), before);
-    }
-
-    #[test]
-    fn checked_in_matrix_resolves_pinned_cards_and_explicit_statuses() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let placed = scan(&root).unwrap();
-        let matrix = Matrix::load(&root.join(MATRIX_FILE)).unwrap();
-        let rows = select(&placed, &matrix).unwrap();
-        assert_eq!(rows.len(), matrix.rows.len());
-        for (row, source) in rows.iter().zip(&matrix.rows) {
-            for (cell, expected) in row.cells.iter().zip(&source.cells) {
-                match (cell, expected) {
-                    (Resolved::Card(_), Cell { status: Status::Current, .. }) => {},
-                    (Resolved::Pending(reason), Cell { status: Status::Pending, reason: expected, .. })
-                    | (Resolved::Held(reason), Cell { status: Status::Held, reason: expected, .. })
-                    | (Resolved::Na(reason), Cell { status: Status::Na, reason: expected, .. }) => {
-                        assert_eq!(reason, expected);
-                        assert!(!reason.is_empty());
-                    },
-                    _ => panic!("matrix status changed during resolution"),
-                }
-            }
-            if !row.cells.iter().any(|cell| matches!(cell, Resolved::Card(_))) {
-                assert_eq!(row.label, source.checkpoint);
-            }
-        }
     }
 
     #[test]

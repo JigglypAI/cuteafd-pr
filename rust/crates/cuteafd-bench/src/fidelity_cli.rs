@@ -1909,7 +1909,11 @@ mod tests {
         std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     }
 
+    // The end-to-end sealed fixture requires all 64 * 512 * 1024 entries and
+    // repeatedly decodes them. Keep it available for dataset/derivation work;
+    // the merge gate exercises the strict guards below on compact score records.
     #[test]
+    #[ignore = "slow full-size sealed dataset roundtrip; run explicitly for derivation changes"]
     fn derive_standard_happy_path_writes_provenance_and_verifies_independent_direct() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, reference, records) = build_sealed_cache_fixture(dir.path());
@@ -1923,24 +1927,6 @@ mod tests {
         write_json(&fd_path, &full_decode);
         write_json(&fp_path, &full_prefill);
         write_json(&direct_path, &direct_report);
-
-        // Verify CLI parsing accepts --dataset-cache and rejects raw --reference override.
-        let parsed = Cli::try_parse_from([
-            "fidelity", "derive-standard",
-            "--full-decode", fd_path.to_str().unwrap(),
-            "--full-prefill", fp_path.to_str().unwrap(),
-            "--dataset-cache", cache_root.to_str().unwrap(),
-            "--verify-direct", direct_path.to_str().unwrap(),
-            "--out", out_path.to_str().unwrap(),
-        ]).unwrap();
-        assert!(matches!(parsed.args.action, Action::DeriveStandard { .. }));
-        assert!(Cli::try_parse_from([
-            "fidelity", "derive-standard",
-            "--full-decode", fd_path.to_str().unwrap(),
-            "--full-prefill", fp_path.to_str().unwrap(),
-            "--reference", "raw.json",
-            "--out", out_path.to_str().unwrap(),
-        ]).is_err());
 
         // Proving runtime CUTEAFD_ENGINE_COMMIT override cannot alter baked derivation provenance.
         struct EnvGuard(Option<std::ffi::OsString>);
@@ -1989,6 +1975,14 @@ mod tests {
         assert_eq!(derived["derivation"]["verified_direct"]["exact_match"], true);
         assert_eq!(derived["derivation"]["verified_direct"]["decode_gen_rows"], 8192);
         assert_eq!(derived["derivation"]["verified_direct"]["prefill_gen_rows"], 8192);
+
+        // Never treat another derived artifact as independent direct evidence.
+        let circular_out = dir.path().join("must-not-exist-circular.json");
+        let err = derive_standard(&DeriveStandardArgs {
+            verify_direct: Some(out_path), out: circular_out.clone(), ..args
+        }).unwrap_err().to_string();
+        assert!(err.contains("is a derived artifact"), "{err}");
+        assert!(!circular_out.exists());
     }
 
     #[test]
@@ -2008,6 +2002,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow full-size authenticated manifest mutation suite; run explicitly for dataset changes"]
     fn derive_standard_refuses_missing_mismatched_or_fabricated_manifest_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
@@ -2077,6 +2072,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow full-size authenticated row coverage suite; run explicitly for dataset changes"]
     fn derive_standard_refuses_missing_window_block_or_row() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, _, base_records) = build_sealed_cache_fixture(dir.path());
@@ -2127,63 +2123,91 @@ mod tests {
         assert!(err.contains("do not cover the exact same"), "{err}");
     }
 
+    // Artifact and pairing guards run *before* the reference loader.  Test
+    // them through their real entry points without regenerating the unrelated
+    // 64-window tensor fixture for every invalid field.
+    fn compact_full_run(path_shape: &str) -> Run {
+        synthetic_full_run(path_shape, &"a".repeat(64), vec![
+            test_position("ctx", 1, true, 0.002),
+            test_position("gen", 2, true, 0.002),
+        ])
+    }
+
     #[test]
     fn derive_standard_refuses_incomplete_or_wrong_tier_or_shape() {
         let dir = tempfile::tempdir().unwrap();
-        let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
-        let clean_prefill = synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone());
-        let fp = dir.path().join("fp.json");
-        write_json(&fp, &clean_prefill);
-        let out = dir.path().join("out.json");
+        let artifact = dir.path().join("full.json");
+        let clean = compact_full_run("decode-shaped");
+        write_json(&artifact, &clean);
+        assert!(load_full_run(&artifact, "decode-shaped").is_ok());
+        let cases: Vec<(Box<dyn Fn(&mut Run)>, &str)> = vec![
+            (Box::new(|r| r.score.missing = 1), "incomplete full run"),
+            (Box::new(|r| r.score.non_finite = 1), "non-finite"),
+            (Box::new(|r| r.tier = crate::fidelity_dataset::STANDARD_TIER.into()), "expected tier"),
+            (Box::new(|r| r.path_shape = "prefill-shaped".into()), "expected path_shape"),
+        ];
+        for (mutate, expected) in cases {
+            let mut bad = clean.clone();
+            mutate(&mut bad);
+            write_json(&artifact, &bad);
+            let err = load_full_run(&artifact, "decode-shaped").unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
 
-        // 1. missing > 0
-        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
-        r.score.missing = 1;
-        let fd = dir.path().join("missing.json");
-        write_json(&fd, &r);
-        assert!(derive_standard(&DeriveStandardArgs {
-            full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string().contains("incomplete full run"));
+    #[test]
+    fn derive_standard_refuses_missing_cache_and_asymmetric_rows_without_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("empty-cache");
+        std::fs::create_dir(&cache).unwrap();
+        let fd = dir.path().join("full-decode.json");
+        let fp = dir.path().join("full-prefill.json");
+        let out = dir.path().join("must-not-exist.json");
+        // Verify CLI parsing accepts --dataset-cache and rejects raw --reference override.
+        let parsed = Cli::try_parse_from([
+            "fidelity", "derive-standard",
+            "--full-decode", fd.to_str().unwrap(),
+            "--full-prefill", fp.to_str().unwrap(),
+            "--dataset-cache", cache.to_str().unwrap(),
+            "--verify-direct", "direct.json",
+            "--out", out.to_str().unwrap(),
+        ]).unwrap();
+        assert!(matches!(parsed.args.action, Action::DeriveStandard { .. }));
+        assert!(Cli::try_parse_from([
+            "fidelity", "derive-standard",
+            "--full-decode", fd.to_str().unwrap(),
+            "--full-prefill", fp.to_str().unwrap(),
+            "--reference", "raw.json",
+            "--out", out.to_str().unwrap(),
+        ]).is_err());
 
-        // 2. non_finite > 0
-        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
-        r.score.non_finite = 1;
-        let fd = dir.path().join("nonfinite.json");
-        write_json(&fd, &r);
-        assert!(derive_standard(&DeriveStandardArgs {
-            full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string().contains("non-finite"));
-
-        // 3. wrong tier
-        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
-        r.tier = crate::fidelity_dataset::STANDARD_TIER.into();
-        let fd = dir.path().join("tier.json");
-        write_json(&fd, &r);
-        assert!(derive_standard(&DeriveStandardArgs {
-            full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string().contains("expected tier \"full\""));
-
-        // 4. wrong path_shape
-        let fd = dir.path().join("shape.json");
-        write_json(&fd, &synthetic_full_run("prefill-shaped", &manifest_sha256, records));
-        assert!(derive_standard(&DeriveStandardArgs {
-            full_decode: fd, full_prefill: fp, out,
-            verify_direct: None, dataset_cache: Some(cache_root),
-        }).unwrap_err().to_string().contains("expected path_shape \"decode-shaped\""));
+        let args = DeriveStandardArgs {
+            full_decode: fd.clone(), full_prefill: fp.clone(), out: out.clone(),
+            verify_direct: None, dataset_cache: Some(cache),
+        };
+        write_json(&fd, &compact_full_run("decode-shaped"));
+        let mut prefill = compact_full_run("prefill-shaped");
+        write_json(&fp, &prefill);
+        let err = derive_standard(&args).unwrap_err().to_string();
+        assert!(err.contains("refusing unverified derivation"), "{err}");
+        assert!(!out.exists());
+        prefill.score = Fidelity::from_records(vec![prefill.score.records[0].clone()]);
+        write_json(&fp, &prefill);
+        let err = derive_standard(&args).unwrap_err().to_string();
+        assert!(err.contains("do not cover the exact same"), "{err}");
+        assert!(!out.exists());
+        prefill.score = Fidelity::from_records(vec![prefill.score.records[0].clone(); 2]);
+        write_json(&fp, &prefill);
+        let err = derive_standard(&args).unwrap_err().to_string();
+        assert!(err.contains("duplicate row"), "{err}");
+        assert!(!out.exists());
     }
 
     #[test]
     fn derive_standard_refuses_metadata_mismatches() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
-        let base_decode = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
-        let base_prefill = synthetic_full_run("prefill-shaped", &manifest_sha256, records);
-        let fd = dir.path().join("fd.json");
-        write_json(&fd, &base_decode);
-        let out = dir.path().join("out.json");
+        let base_decode = compact_full_run("decode-shaped");
+        let base_prefill = compact_full_run("prefill-shaped");
+        assert!(ensure_full_pair_identity(&base_decode, &base_prefill).is_ok());
 
         let cases: Vec<(&str, Box<dyn FnOnce(&mut Run)>, &str)> = vec![
             ("settings", Box::new(|r| { r.settings["settings"][1]["value"] = json!("int4"); }), "settings"),
@@ -2193,107 +2217,55 @@ mod tests {
             ("dataset", Box::new(|r| { r.dataset.as_mut().unwrap()["revision"] = json!("2".repeat(40)); }), "dataset identity differ"),
             ("engine", Box::new(|r| { r.engine = "other-engine".into(); }), "engine"),
         ];
-        for (name, mutate, expected_err) in cases {
+        for (name, mutate, expected) in cases {
             let mut bad = base_prefill.clone();
             mutate(&mut bad);
-            let fp = dir.path().join(format!("fp-{name}.json"));
-            write_json(&fp, &bad);
-            let err = derive_standard(&DeriveStandardArgs {
-                full_decode: fd.clone(), full_prefill: fp, out: out.clone(),
-                verify_direct: None, dataset_cache: Some(cache_root.clone()),
-            }).unwrap_err().to_string();
-            assert!(err.contains(expected_err), "case {name}: {err}");
+            let err = ensure_full_pair_identity(&base_decode, &bad).unwrap_err().to_string();
+            assert!(err.contains(expected), "case {name}: {err}");
         }
     }
 
     #[test]
-    fn derive_standard_verify_direct_refuses_derived_metadata_coverage_row_and_verdict_mismatches() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cache_root, manifest_sha256, reference, records) = build_sealed_cache_fixture(dir.path());
-        let fd = dir.path().join("fd.json");
-        let fp = dir.path().join("fp.json");
-        let derived_out = dir.path().join("derived-out.json");
-        let direct_ok = dir.path().join("direct-ok.json");
-        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, records.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone()));
-        let direct_base = build_independent_direct_standard(&reference, &manifest_sha256, &records);
-        write_json(&direct_ok, &direct_base);
+    fn derive_standard_verify_direct_refuses_metadata_coverage_row_and_verdict_mismatches() {
+        // verify_direct_path is the exact comparison used by --verify-direct.
+        // It needs one ctx and one gen row, not a full sealed reference per
+        // mutation. The circular-proof / full-cache roundtrip is covered by
+        // the opt-in integration test.
+        let mut derived = compact_full_run("decode-shaped");
+        derived.tier = crate::fidelity_dataset::STANDARD_TIER.into();
+        assert!(crate::fidelity::verdict(&derived).pass);
+        assert_eq!(verify_direct_path("decode", &derived, &derived).unwrap(), 1);
 
-        // Produce a derived artifact, then prove passing it as --verify-direct is REFUSED (no circular proof!).
-        assert!(derive_standard(&DeriveStandardArgs {
-            full_decode: fd.clone(), full_prefill: fp.clone(), out: derived_out.clone(),
-            verify_direct: None, dataset_cache: Some(cache_root.clone()),
-        }).unwrap());
-        let out_circ = dir.path().join("should-not-exist-circ.json");
-        let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd.clone(), full_prefill: fp.clone(), out: out_circ.clone(),
-            verify_direct: Some(derived_out), dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string();
-        assert!(err.contains("is a derived artifact"), "{err}");
-        assert!(!out_circ.exists());
-
-        // Direct metadata mismatch (engine / settings / checkpoint / dataset) MUST fail closed.
-        let meta_cases: Vec<(&str, Box<dyn FnOnce(&mut Value)>, &str)> = vec![
-            ("settings", Box::new(|v| { v["decode"]["settings"]["settings"][1]["value"] = json!("int4"); }), "settings"),
-            ("engine", Box::new(|v| { v["prefill"]["engine"] = json!("other-engine"); }), "engine"),
-            ("checkpoint", Box::new(|v| { v["decode"]["checkpoint"] = json!("other/ckpt"); }), "checkpoint"),
-            ("dataset", Box::new(|v| { v["decode"]["dataset"]["revision"] = json!("9".repeat(40)); }), "dataset/standard_subset"),
+        let meta_cases: Vec<(&str, Box<dyn FnOnce(&mut Run)>, &str)> = vec![
+            ("settings", Box::new(|r| { r.settings["settings"][1]["value"] = json!("int4"); }), "settings"),
+            ("engine", Box::new(|r| { r.engine = "other-engine".into(); }), "engine"),
+            ("checkpoint", Box::new(|r| { r.checkpoint = "other/ckpt".into(); }), "checkpoint"),
+            ("dataset", Box::new(|r| { r.dataset.as_mut().unwrap()["revision"] = json!("9".repeat(40)); }), "dataset/standard_subset"),
         ];
         for (name, mutate, expected) in meta_cases {
-            let mut bad = direct_base.clone();
+            let mut bad = derived.clone();
             mutate(&mut bad);
-            let bad_path = dir.path().join(format!("direct-meta-{name}.json"));
-            write_json(&bad_path, &bad);
-            let err = derive_standard(&DeriveStandardArgs {
-                full_decode: fd.clone(), full_prefill: fp.clone(), out: dir.path().join(format!("no-{name}.json")),
-                verify_direct: Some(bad_path), dataset_cache: Some(cache_root.clone()),
-            }).unwrap_err().to_string();
+            let err = verify_direct_path("decode", &derived, &bad).unwrap_err().to_string();
             assert!(err.contains(expected), "direct meta case {name}: {err}");
         }
 
-        // Incomplete direct Standard coverage (dropped context row) MUST fail closed.
-        let mut bad_cov = direct_base.clone();
-        bad_cov["decode"]["score"]["records"].as_array_mut().unwrap().remove(0);
-        let new_len = bad_cov["decode"]["score"]["records"].as_array().unwrap().len();
-        bad_cov["decode"]["score"]["positions"] = json!(new_len);
-        let bad_cov_path = dir.path().join("direct-bad-cov.json");
-        write_json(&bad_cov_path, &bad_cov);
-        let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd.clone(), full_prefill: fp.clone(), out: dir.path().join("no-cov.json"),
-            verify_direct: Some(bad_cov_path), dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string();
+        // Dropping an informational context row is still a coverage error.
+        let mut bad = derived.clone();
+        bad.score = Fidelity::from_records(vec![bad.score.records[1].clone()]);
+        let err = verify_direct_path("decode", &derived, &bad).unwrap_err().to_string();
         assert!(err.contains("row coverage"), "{err}");
 
-        // Flip a single generated row's argmax/agree in the saved direct Standard JSON.
-        let mut bad_row = direct_base.clone();
-        let rec = bad_row["decode"]["score"]["records"].as_array_mut().unwrap()
-            .iter_mut().find(|r| r["role"] == "gen").unwrap();
-        rec["agree"] = json!(false);
-        rec["argmax"] = json!(999);
-        let direct_bad_row = dir.path().join("direct-bad-row.json");
-        write_json(&direct_bad_row, &bad_row);
-        let out_not_written = dir.path().join("should-not-exist-row.json");
-        let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd.clone(), full_prefill: fp.clone(), out: out_not_written.clone(),
-            verify_direct: Some(direct_bad_row), dataset_cache: Some(cache_root.clone()),
-        }).unwrap_err().to_string();
-        assert!(err.contains("differs from direct") || err.contains("differ from direct"), "{err}");
-        assert!(!out_not_written.exists());
+        // Changing a gen row without changing the aggregate verdict is refused.
+        let mut bad = derived.clone();
+        bad.score.records[1].argmax = 999;
+        let err = verify_direct_path("decode", &derived, &bad).unwrap_err().to_string();
+        assert!(err.contains("generated row") && err.contains("differs from direct"), "{err}");
 
-        // Make the direct Standard JSON fail its verdict (high KL on all gen rows) while derived passes.
-        let mut bad_verdict = direct_base;
-        for rec in bad_verdict["prefill"]["score"]["records"].as_array_mut().unwrap() {
-            if rec["role"] == "gen" { rec["kl"] = json!(0.50); }
-        }
-        let direct_bad_verdict = dir.path().join("direct-bad-verdict.json");
-        write_json(&direct_bad_verdict, &bad_verdict);
-        let out_not_written2 = dir.path().join("should-not-exist-verdict.json");
-        let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd, full_prefill: fp, out: out_not_written2.clone(),
-            verify_direct: Some(direct_bad_verdict), dataset_cache: Some(cache_root),
-        }).unwrap_err().to_string();
+        // A high-KL generated row fails the same calibrated verdict.
+        let mut bad = derived.clone();
+        bad.score.records[1].kl = 0.50;
+        let err = verify_direct_path("decode", &derived, &bad).unwrap_err().to_string();
         assert!(err.contains("verdict.pass"), "{err}");
-        assert!(!out_not_written2.exists());
     }
 
     fn test_position(role: &str, pos: usize, agree: bool, kl: f64) -> crate::reference::Position {

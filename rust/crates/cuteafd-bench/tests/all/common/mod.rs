@@ -31,10 +31,32 @@ pub fn with_fake_token_count(router: axum::Router) -> axum::Router {
 }
 
 /// A worker that streams 2 ms tokens and honours probes with fake rows.
-pub fn fake_engine(mut receive: mpsc::Receiver<NativeRequest>) {
+pub fn fake_engine(receive: mpsc::Receiver<NativeRequest>) {
+    fake_engine_with_timing(receive, Duration::from_millis(2), None);
+}
+
+/// The runner contract needs completion and report data, not a fake token
+/// speed curve. A first-request gate establishes the active-run premise
+/// deterministically; subsequent tokens need no per-token sleep. Other tests
+/// continue using fake_engine() and its timed stream.
+pub fn fast_gated_engine(receive: mpsc::Receiver<NativeRequest>) -> std::sync::mpsc::Sender<()> {
+    let (release, first_request) = std::sync::mpsc::channel();
+    fake_engine_with_timing(receive, Duration::ZERO, Some(first_request));
+    release
+}
+
+fn fake_engine_with_timing(
+    mut receive: mpsc::Receiver<NativeRequest>,
+    token_delay: Duration,
+    mut first_request: Option<std::sync::mpsc::Receiver<()>>,
+) {
     cuteafd_bench::context::set_resolved("prefill-units", "2752");
     std::thread::spawn(move || {
         while let Some(job) = receive.blocking_recv() {
+            if let Some(gate) = first_request.take() {
+                // Dropping the test sender on panic also releases the worker.
+                if gate.recv().is_err() { return; }
+            }
             std::thread::spawn(move || {
                 let ids: Vec<u32> = job.probe.as_ref().and_then(|p| p.spec.prompt_ids.clone())
                     .unwrap_or_else(|| job.prompt.chars().map(u32::from).collect());
@@ -57,7 +79,7 @@ pub fn fake_engine(mut receive: mpsc::Receiver<NativeRequest>) {
                     }
                 }
                 for i in 0..job.max_tokens.min(48) {
-                    std::thread::sleep(Duration::from_millis(2));
+                    if !token_delay.is_zero() { std::thread::sleep(token_delay); }
                     if let Some(probe) = &job.probe {
                         probe.token(7 + i as u32);
                     }

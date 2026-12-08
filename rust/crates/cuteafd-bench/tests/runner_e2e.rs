@@ -6,7 +6,7 @@
 //! (`src/context.rs`: `listen: OnceLock<SocketAddr>`, set once by `seal()`), and the
 //! runner drives the run started here at that sealed address (`src/runner.rs`).
 #[path = "all/common/mod.rs"] mod common;
-use common::fake_engine;
+use common::fast_gated_engine;
 use cuteafd_api::openai::{auth::ApiKey, router_with_console, ConsoleHub, NativeLimits, NativeRequest};
 use cuteafd_bench::report::RunStatus;
 use cuteafd_bench::store::Store;
@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_run_completes_and_locks_out_other_clients() {
     let (queue, receive) = mpsc::channel::<NativeRequest>(16);
-    fake_engine(receive);
+    let release = fast_gated_engine(receive);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
     let dir = tempfile::tempdir().unwrap();
@@ -50,6 +50,9 @@ async fn share_run_completes_and_locks_out_other_clients() {
         // Status says what runs.
         let status: Value = agent.get(&format!("{base2}/v1/bench/status")).set("Authorization", "Bearer integration-test-key").call().unwrap().into_json().unwrap();
         assert_eq!(status["active"]["id"], id.as_str());
+        // Release the fake engine only after checking the active-run lockout;
+        // asserting timing based on synthetic per-token sleeps is unnecessary.
+        release.send(()).unwrap();
         // Completion is the contract. The fake engine has many timed
         // requests; under parallel gates a fixed 600 polls can expire while
         // they are still making progress. Keep a finite hang guard.
