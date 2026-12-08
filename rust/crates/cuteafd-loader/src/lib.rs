@@ -6,7 +6,10 @@ pub mod media;
 pub mod formats;
 pub mod shared;
 pub mod serving_capacity;
-pub use families::deepseek_v41::engram_pipeline::{EngramPipeline, EngramRequestTokens, EngramWave};
+pub use families::deepseek_v41::engram_pipeline::{
+    configure_engram_tables_with_placement, EngramPipeline, EngramRequestTokens, EngramWave,
+    SparkEngramReaderFactory,
+};
 pub use families::deepseek_v41::engram_gather::{
     EngramGatherer, EngramGatherLease, EngramGatherPoll, EngramGatherTicket, EngramGatherTiming,
     EngramStagingShape, EngramStagingError, ENGRAM_DEVICE_ROW_BYTES,

@@ -82,6 +82,8 @@ pub struct RowCache {
     inner: Mutex<Inner>,
     published: Condvar,
     stats: Arc<TableStats>,
+    #[cfg(test)]
+    lock_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 // SAFETY: slot bytes are written only by the single owner of a `Filling` slot
@@ -183,7 +185,17 @@ impl RowCache {
             dma_held_count: 0,
             dma_quarantined: 0,
         };
-        Arc::new(Self { width, capacity, shares, bytes, inner: Mutex::new(inner), published: Condvar::new(), stats })
+        Arc::new(Self {
+            width,
+            capacity,
+            shares,
+            bytes,
+            inner: Mutex::new(inner),
+            published: Condvar::new(),
+            stats,
+            #[cfg(test)]
+            lock_acquisitions: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     /// Extents of the *constructed* row-cache backings, not RSS/working-set
@@ -230,13 +242,17 @@ impl RowCache {
     /// Slots `class` may hold.
     pub fn share(&self, class: RowClass) -> usize { self.shares[class as usize] }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|p| p.into_inner()) }
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        #[cfg(test)]
+        self.lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
 
     /// Pin every row in `rows` (distinct) for `class`, reserving absent ones
     /// while the class's share allows. The returned lookups follow `rows`.
     pub fn acquire(self: &Arc<Self>, rows: &[u64], class: RowClass) -> (Pins, Vec<Lookup>) {
         let mut pins = Pins { cache: Arc::clone(self), class, slots: Vec::with_capacity(rows.len()),
-            filling: SlotSet::default() };
+            filling: SlotSet::default(), dma_ever_held: false };
         let mut lookups = Vec::with_capacity(rows.len());
         let (mut hits, mut waits, mut denied, mut evicted) = (0u64, 0u64, 0u64, 0u64);
         // Bounded critical sections: other fillers publish between chunks.
@@ -432,6 +448,10 @@ pub struct Pins {
     class: RowClass,
     slots: Vec<u32>,
     filling: SlotSet,
+    /// True once `hold_for_dma` has ever been called on this `Pins`. Because only the single
+    /// filler `Pins` can set `slot.dma_held = true` for slots in `self.filling`, `false` proves
+    /// zero slots in `self.filling` are DMA-held without taking the cache mutex on the hot path.
+    dma_ever_held: bool,
 }
 
 impl Pins {
@@ -461,6 +481,7 @@ impl Pins {
             inner.slots[slot as usize].dma_held = true;
             inner.dma_held_count += 1;
         }
+        self.dma_ever_held = true;
         Ok(DmaHold { cache: Arc::clone(&self.cache), slots: slots.to_vec() })
     }
 
@@ -499,42 +520,75 @@ impl Pins {
         Ok(slots.len())
     }
 
-    /// Write a reserved slot's row (`parts` total the cache width) and publish it.
+    /// Write a reserved slot's row (`parts` total the cache width) and publish it under one lock
+    /// on the non-DMA hot path (or one pre-check + one publish lock if this `Pins` held a `DmaHold`).
     pub fn publish(&mut self, slot: u32, parts: &[&[u8]]) -> Result<()> {
         if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
         if parts.iter().map(|p| p.len()).sum::<usize>() != self.cache.width {
             return Err(invalid("published row width differs from the cache"));
         }
-        if self.cache.lock().slots[slot as usize].dma_held {
+        if self.dma_ever_held && self.cache.lock().slots[slot as usize].dma_held {
             return Err(invalid("cannot CPU-publish row slot while DmaHold is still active"));
         }
-        // SAFETY: `slot` is reserved by these pins and not yet published.
+        // SAFETY: `slot` is reserved by these pins, not DMA-held, and not yet published.
         unsafe { self.cache.write(slot, parts) };
+        {
+            let mut inner = self.cache.lock();
+            debug_assert!(!inner.slots[slot as usize].dma_held, "cannot CPU-publish a DMA-held row slot");
+            inner.slots[slot as usize].state = State::Ready;
+        }
         self.filling.remove(&slot);
-        self.cache.lock().slots[slot as usize].state = State::Ready;
         self.cache.published.notify_all();
         Ok(())
     }
 
     /// Publish many reserved slots under one lock (rows written first).
+    ///
+    /// On the non-DMA hot path (`!self.dma_ever_held`), writes every row outside the lock and
+    /// acquires the cache mutex strictly once to publish the entire batch. If this `Pins` ever
+    /// acquired a [`DmaHold`], validates all slots' `filling`, width, and `!dma_held` under a
+    /// single locked pre-pass before writing any bytes, then publishes under one final lock.
     pub fn publish_all<'a>(&mut self, rows: impl Iterator<Item = (u32, [&'a [u8]; 2])>) -> Result<usize> {
         let mut written = Vec::new();
-        for (slot, parts) in rows {
-            if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
-            if parts[0].len() + parts[1].len() != self.cache.width {
-                return Err(invalid("published row width differs from the cache"));
+        if self.dma_ever_held {
+            let rows: Vec<_> = rows.collect();
+            if rows.is_empty() { return Ok(0); }
+            {
+                let inner = self.cache.lock();
+                for &(slot, parts) in &rows {
+                    if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
+                    if parts[0].len() + parts[1].len() != self.cache.width {
+                        return Err(invalid("published row width differs from the cache"));
+                    }
+                    if inner.slots[slot as usize].dma_held {
+                        return Err(invalid("cannot CPU-publish row slot while DmaHold is still active"));
+                    }
+                }
             }
-            if self.cache.lock().slots[slot as usize].dma_held {
-                return Err(invalid("cannot CPU-publish row slot while DmaHold is still active"));
+            written.reserve(rows.len());
+            for (slot, parts) in rows {
+                // SAFETY: `slot` is reserved by these pins, verified `!dma_held`, and not yet published.
+                unsafe { self.cache.write(slot, &parts) };
+                written.push(slot);
             }
-            // SAFETY: `slot` is reserved by these pins and not yet published.
-            unsafe { self.cache.write(slot, &parts) };
-            written.push(slot);
+        } else {
+            for (slot, parts) in rows {
+                if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
+                if parts[0].len() + parts[1].len() != self.cache.width {
+                    return Err(invalid("published row width differs from the cache"));
+                }
+                // SAFETY: `slot` is reserved by these pins, never DMA-held, and not yet published.
+                unsafe { self.cache.write(slot, &parts) };
+                written.push(slot);
+            }
+            if written.is_empty() { return Ok(0); }
         }
-        if written.is_empty() { return Ok(0); }
         {
             let mut inner = self.cache.lock();
-            for &slot in &written { inner.slots[slot as usize].state = State::Ready; }
+            for &slot in &written {
+                debug_assert!(!inner.slots[slot as usize].dma_held, "cannot CPU-publish a DMA-held row slot");
+                inner.slots[slot as usize].state = State::Ready;
+            }
         }
         for slot in &written { self.filling.remove(slot); }
         self.cache.published.notify_all();
@@ -734,7 +788,7 @@ mod tests {
         let rows = 2 * 24;
         assert!(hits > rows, "the old denominator reproduces the >100 % shape");
         assert!(100 * hits / rows > 100, "the old ratio reads {} %", 100 * hits / rows);
-        assert_eq!(100 * hits / distinct <= 100, true);
+        assert!(100 * hits / distinct <= 100, "the new ratio cannot exceed 100 %");
     }
 
     /// RFC #425 R2 B1 & §4c: dropping `Pins` while a `DmaHold` is still alive MUST mark the
@@ -924,5 +978,74 @@ mod tests {
         assert_eq!(cache.logical_bytes(), 64 * 264);
         cache.set_mr_registered(true);
         cache.set_mr_registered(false);
+    }
+
+    /// Regression test for Review #1233 [IMPORTANT #3]:
+    /// `Pins::publish` and `Pins::publish_all` must NEVER lock the shared cache mutex once per row.
+    /// - Non-DMA hot path: strictly 1 lock acquisition for `publish` and 1 lock acquisition for a
+    ///   64-row `publish_all` batch.
+    /// - Post-`DmaHold` path: strictly O(1) (1 locked pre-check + 1 final publish lock), refusing
+    ///   any active `DmaHold` atomically without publishing partial rows or writing DMA-held bytes.
+    #[test]
+    fn publish_and_publish_all_use_constant_lock_acquisitions_and_refuse_dma_held_slots() {
+        let cache = RowCache::with_capacity(4, 128, [96, 32], Arc::new(TableStats::default())).unwrap();
+
+        // 1. Non-DMA `publish`: strictly 1 lock acquisition.
+        let (mut p_one, l_one) = cache.acquire(&[999], RowClass::Prefill);
+        let Lookup::Fill(s_one) = l_one[0] else { panic!() };
+        let before = cache.lock_acquisitions.load(Ordering::Relaxed);
+        p_one.publish(s_one, &[&999u32.to_le_bytes()]).unwrap();
+        let after = cache.lock_acquisitions.load(Ordering::Relaxed);
+        assert_eq!(after - before, 1, "non-DMA publish must acquire cache mutex exactly once");
+        assert_eq!(p_one.row(s_one), 999u32.to_le_bytes());
+        drop(p_one);
+
+        // 2. Non-DMA `publish_all` across 64 rows: strictly 1 lock acquisition total!
+        let rows: Vec<u64> = (1000..1064).collect();
+        let (mut p_batch, l_batch) = cache.acquire(&rows, RowClass::Prefill);
+        let slots: Vec<u32> = l_batch.iter().map(|l| match *l { Lookup::Fill(s) => s, other => panic!("{other:?}") }).collect();
+        let payloads: Vec<[u8; 4]> = rows.iter().map(|&r| (r as u32).to_le_bytes()).collect();
+        let before = cache.lock_acquisitions.load(Ordering::Relaxed);
+        let count = p_batch
+            .publish_all(slots.iter().zip(&payloads).map(|(&s, p)| (s, [&p[..2], &p[2..]])))
+            .unwrap();
+        let after = cache.lock_acquisitions.load(Ordering::Relaxed);
+        assert_eq!(count, 64);
+        assert_eq!(after - before, 1, "non-DMA publish_all over 64 rows must acquire cache mutex exactly once");
+        for (&s, p) in slots.iter().zip(&payloads) {
+            assert_eq!(p_batch.row(s), p);
+        }
+        drop(p_batch);
+
+        // 3. `Pins` that acquired a `DmaHold`: refuses active hold atomically on later slot, then
+        //    succeeds after `DmaHold` drops using O(1) locks (2 total, never O(N)).
+        let dma_rows: Vec<u64> = (2000..2016).collect();
+        let (mut p_dma, l_dma) = cache.acquire(&dma_rows, RowClass::Prefill);
+        let dma_slots: Vec<u32> = l_dma.iter().map(|l| match *l { Lookup::Fill(s) => s, other => panic!("{other:?}") }).collect();
+        let dma_payloads: Vec<[u8; 4]> = dma_rows.iter().map(|&r| (r as u32).to_le_bytes()).collect();
+        let hold_last = p_dma.hold_for_dma(&[dma_slots[15]]).unwrap();
+
+        // While the last slot is still DMA-held, `publish_all` MUST fail closed in 1 lock without
+        // publishing any earlier slot!
+        let before = cache.lock_acquisitions.load(Ordering::Relaxed);
+        let err = p_dma.publish_all(dma_slots.iter().zip(&dma_payloads).map(|(&s, p)| (s, [&p[..2], &p[2..]])));
+        let after = cache.lock_acquisitions.load(Ordering::Relaxed);
+        assert!(err.is_err(), "publish_all must fail closed when any slot is DMA-held");
+        assert_eq!(after - before, 1, "pre-pass check must take strictly 1 lock");
+        assert!(!p_dma.settled(), "no slot should have been published when pre-pass failed");
+
+        // Drop `DmaHold` -> now `publish_all` over all 16 slots succeeds in exactly 2 locks (not 17).
+        drop(hold_last);
+        let before = cache.lock_acquisitions.load(Ordering::Relaxed);
+        let count = p_dma
+            .publish_all(dma_slots.iter().zip(&dma_payloads).map(|(&s, p)| (s, [&p[..2], &p[2..]])))
+            .unwrap();
+        let after = cache.lock_acquisitions.load(Ordering::Relaxed);
+        assert_eq!(count, 16);
+        assert_eq!(after - before, 2, "post-DMA publish_all over 16 rows must take exactly 2 locks");
+        for (&s, p) in dma_slots.iter().zip(&dma_payloads) {
+            assert_eq!(p_dma.row(s), p);
+        }
+        drop(p_dma);
     }
 }

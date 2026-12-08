@@ -654,6 +654,9 @@ pub(super) fn resolve_with_owners(
     let host_memory = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
     #[cfg(test)]
     let host_memory = (1u64 << 40, 1u64 << 40);
+    const SPARK_ENGRAM_UNAVAILABLE_REASON: &str =
+        "Spark RemoteArena Engram control plane not yet committed";
+    let spark_engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision> = None;
     let engram_placement = args.engram_placement.into_mode();
     ensure!(
         !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.engram_warm),
@@ -662,6 +665,14 @@ pub(super) fn resolve_with_owners(
     ensure!(
         !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.peers.is_empty()),
         "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+    );
+    ensure!(
+        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark
+            && !matches!(
+                spark_engram_commit,
+                Some(cuteafd_core::remote_arena::RemoteArenaDecision::Commit)
+            )),
+        "ENGRAM_PLACEMENT=spark refused: {SPARK_ENGRAM_UNAVAILABLE_REASON}"
     );
     let catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
     let host = admission::HostFacts::prepare_with_engram_placement(&config,
@@ -672,7 +683,7 @@ pub(super) fn resolve_with_owners(
         args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0,
         crate::shared::prefix::PrefixArgs::host_chunk_bytes(super::prefix::layout(1, args.dspark)),
         host_memory, cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?, None,
-        engram_placement, false)?;
+        engram_placement, args.engram_warm, spark_engram_commit, Some(SPARK_ENGRAM_UNAVAILABLE_REASON))?;
     if embedding_placement(args.embedding_placement, memory[0].1) == crate::shared::memory::EmbedPlacement::Host {
         let bytes = catalog.tensors().iter().filter(|tensor| tensor.metadata.name == "embed.weight")
             .map(|tensor| tensor.metadata.byte_length).sum();
@@ -1678,6 +1689,60 @@ mod admission_tests {
         let reserved = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(31 << 30), ..Default::default() }
             .scoped(|| resolve(&args, &[(30usize << 30, 32usize << 30)], no_experts(), 0, &[0], 0, None));
         assert!(reserved.is_err());
+        Ok(())
+    }
+
+    /// Regression test for Review #1233 [IMPORTANT #4]:
+    /// `resolve_with_owners` fails closed early when `ENGRAM_PLACEMENT=spark` is requested without
+    /// a committed Spark Engram grant (instead of running admission in Spark mode and failing late
+    /// at `engram_pipeline`), and unifies `HostFacts.spark_engram_active` with `engram_decision`.
+    #[test]
+    fn resolve_fails_closed_early_on_uncommitted_spark_engram_and_unifies_decision() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use cuteafd_core::remote_arena::ResolvedEngramPlacement;
+
+        let dir = tempfile::tempdir()?;
+        let memory = [(80usize << 30, 96usize << 30)];
+
+        // 1. Explicit Spark with peers present fails closed early inside `resolve_with_owners`.
+        let mut spark_args = args(dir.path());
+        spark_args.rtx_expert_layers = LocalLayers::Count(0);
+        spark_args.engram_placement = EngramPlacementArg::Spark;
+        let err = resolve(&spark_args, &memory, no_experts(), 0, &[0], 0, None)
+            .err()
+            .expect("ENGRAM_PLACEMENT=spark without committed grant must fail closed in admission");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ENGRAM_PLACEMENT=spark refused"), "{msg}");
+        assert!(msg.contains("not yet committed"), "{msg}");
+
+        // 2. Explicit Spark + ENGRAM_WARM=on refuses with the warm-conflict error.
+        spark_args.engram_warm = true;
+        let warm_err = resolve(&spark_args, &memory, no_experts(), 0, &[0], 0, None)
+            .err()
+            .expect("ENGRAM_PLACEMENT=spark + ENGRAM_WARM=on must fail closed");
+        assert!(warm_err.to_string().contains("ENGRAM_WARM=on"), "{warm_err:#}");
+
+        // 3. Explicit Spark with 0 peers refuses with the peer requirement error.
+        spark_args.engram_warm = false;
+        spark_args.peers.clear();
+        let peer_err = resolve(&spark_args, &memory, no_experts(), 0, &[0], 0, None)
+            .err()
+            .expect("ENGRAM_PLACEMENT=spark with 0 peers must fail closed");
+        assert!(peer_err.to_string().contains("at least one Spark rank"), "{peer_err:#}");
+
+        // 4. Auto and Local succeed and unify `spark_engram_active` with `engram_decision.resolved`.
+        for mode in [EngramPlacementArg::Auto, EngramPlacementArg::Local] {
+            let mut ok_args = args(dir.path());
+            ok_args.rtx_expert_layers = LocalLayers::Count(0);
+            ok_args.engram_placement = mode;
+            let admitted = resolve(&ok_args, &memory, no_experts(), 0, &[0], 0, None)?;
+            assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert_eq!(
+                admitted.host.spark_engram_active,
+                admitted.host.engram_decision.resolved == ResolvedEngramPlacement::Spark
+            );
+            assert!(!admitted.host.spark_engram_active);
+        }
         Ok(())
     }
 }

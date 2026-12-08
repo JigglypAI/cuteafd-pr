@@ -334,14 +334,9 @@ const ENGRAM_WARM_READERS: usize = 8;
 /// reports ready (and skips preloaded tables).
 fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog,
     args: &crate::cli::NativeServeArgs, admitted: &admission::Admitted) -> Result<cuteafd_loader::EngramPipeline> {
-    let decision = cuteafd_loader::placement::families::deepseek_v41::admission::resolve_engram_placement(
-        args.engram_placement.into_mode(),
-        args.engram_warm,
-        &admitted.host.mapped,
-        args.peers.len(),
-        None,
-        Some("Spark RemoteArena Engram control plane not yet committed"),
-    )?;
+    // Consume the single resolved ENGRAM_PLACEMENT decision from admission (`HostFacts`) so
+    // admission accounting and pipeline placement can never disagree.
+    let decision = admitted.host.engram_decision.clone();
     let map = cuteafd_loader::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
     let mut pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted_with_placement(

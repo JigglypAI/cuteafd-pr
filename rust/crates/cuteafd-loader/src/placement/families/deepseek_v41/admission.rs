@@ -714,6 +714,10 @@ pub struct HostFacts {
     pub prefix_bytes: u64,
     pub mapped: crate::formats::mapped_preload::MappedPlacement,
     pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
+    /// Single resolved `ENGRAM_PLACEMENT` decision consumed by BOTH host admission accounting
+    /// (`spark_engram_active`, RowCache/scratch owners, preload suppression) AND `EngramPipeline`
+    /// so admission and runtime placement can never disagree.
+    pub engram_decision: cuteafd_core::remote_arena::EngramPlacementDecision,
     pub spark_engram_active: bool,
 }
 
@@ -942,6 +946,8 @@ impl HostFacts {
             preload_budget,
             cuteafd_core::remote_arena::EngramPlacementMode::Auto,
             false,
+            None,
+            None,
         )
     }
 
@@ -951,26 +957,36 @@ impl HostFacts {
         draft: bool, prefix: Option<u64>, prefix_enabled: bool, chunk: u64,
         host: (u64, u64), preload_cap: u64, preload_budget: Option<u64>,
         engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
-        spark_engram_committed: bool) -> anyhow::Result<Self> {
+        engram_warm: bool,
+        spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+        unavailable_reason: Option<&str>) -> anyhow::Result<Self> {
         use anyhow::{Context, ensure};
-        use cuteafd_core::remote_arena::EngramPlacementMode;
+        use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
         let shape = crate::EngramStagingShape::new(prefill.rows as usize, prefill.waves as usize, decode_lanes)?;
-        let suppress_preload = engram_placement == EngramPlacementMode::Spark;
-        let effective_preload_cap = if suppress_preload { 0 } else { preload_cap };
+        let effective_preload_cap = if engram_placement == EngramPlacementMode::Spark { 0 } else { preload_cap };
         let mut mapped = Self::mapped_placement(
             headers,
             shape,
             preload_budget.unwrap_or_else(|| host.1.saturating_sub(host.0 / 10)),
             effective_preload_cap,
         )?;
-        if suppress_preload {
+        let engram_decision = resolve_engram_placement(
+            engram_placement,
+            engram_warm,
+            &mapped,
+            sparks,
+            spark_commit,
+            unavailable_reason,
+        )?;
+        let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
+        if spark_engram_active {
+            if mapped.preloaded > 0 {
+                mapped.mapped += mapped.preloaded;
+                mapped.preloaded = 0;
+                mapped.preloaded_bytes = 0;
+            }
             mapped.reason = "suppressed by ENGRAM_PLACEMENT=spark".into();
         }
-        let spark_engram_active = engram_placement == EngramPlacementMode::Spark
-            || (engram_placement == EngramPlacementMode::Auto
-                && !mapped.tables_preloaded()
-                && sparks > 0
-                && spark_engram_committed);
         let row_bytes = headers.iter().find(|h| h.name.contains(".engram.embed."))
             .map(|h| if h.name.contains("strided_") { h.shape[1] } else {
                 headers.iter().filter(|other| other.name.split_once(".engram.embed.").map(|v| v.0)
@@ -1056,6 +1072,7 @@ impl HostFacts {
             prefix_bytes,
             mapped,
             engram_placement,
+            engram_decision,
             spark_engram_active,
         })
     }
@@ -2581,6 +2598,7 @@ mod measured_adoption_tests {
         ];
         let header_refs: Vec<&crate::SafetensorsTensorMetadata> = headers_owned.iter().collect();
         let prefill = PrefillShape { rows: 2752, waves: 3 };
+        let commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
         let host_facts = HostFacts::prepare_with_engram_placement(
             &config,
             &header_refs,
@@ -2598,11 +2616,17 @@ mod measured_adoption_tests {
             256u64 << 30, // plenty of preload cap, yet ENGRAM_PLACEMENT=spark MUST suppress it!
             None,
             EngramPlacementMode::Spark,
-            true,
+            false,
+            Some(&commit),
+            None,
         )
         .unwrap();
         assert_eq!(host_facts.mapped.preloaded_bytes, 0, "spark must suppress local preload");
         assert!(host_facts.spark_engram_active);
+        assert_eq!(
+            host_facts.engram_decision.resolved,
+            cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark
+        );
         let row_cache = host_facts
             .owners
             .iter()
@@ -2631,6 +2655,49 @@ mod measured_adoption_tests {
             scratch.bytes,
             host_facts.engram_shape.total_uncached_scratch_bytes(264) as u64
         );
+
+        // Regression checks for Review #1233 [IMPORTANT #4]:
+        // 1) Spark requested without a committed Spark grant MUST fail closed inside HostFacts.
+        assert!(
+            HostFacts::prepare_with_engram_placement(
+                &config, &header_refs, prefill, 1, 1, 6, 262144, 16, false, None, false, 256 << 20,
+                (512u64 << 30, 480u64 << 30), 0, None, EngramPlacementMode::Spark, false, None,
+                Some("control plane not committed"),
+            )
+            .is_err(),
+            "ENGRAM_PLACEMENT=spark without Commit must fail closed in HostFacts"
+        );
+        // 2) Auto with ENGRAM_WARM=on resolves to Local and keeps spark_engram_active == false
+        //    (no pinned THP RowCache or Uncached scratch) even when Spark commits!
+        let auto_warm = HostFacts::prepare_with_engram_placement(
+            &config, &header_refs, prefill, 1, 1, 6, 262144, 16, false, None, false, 256 << 20,
+            (512u64 << 30, 480u64 << 30), 0, None, EngramPlacementMode::Auto, true, Some(&commit), None,
+        )
+        .unwrap();
+        assert!(!auto_warm.spark_engram_active);
+        assert_eq!(
+            auto_warm.engram_decision.resolved,
+            cuteafd_core::remote_arena::ResolvedEngramPlacement::Local
+        );
+        assert!(auto_warm.owners.iter().all(|o| o.group != OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
+        assert_eq!(
+            auto_warm.owners.iter().find(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE).unwrap().location,
+            Location::HOST
+        );
+        // 3) Auto with partial scale preload (un-preloaded weights) + Commit resolves to Spark,
+        //    unifies spark_engram_active == true, suppresses scale preload, and charges pinned caches.
+        let auto_spark = HostFacts::prepare_with_engram_placement(
+            &config, &header_refs, prefill, 1, 1, 6, 262144, 16, false, None, false, 256 << 20,
+            (512u64 << 30, 480u64 << 30), 8u64 << 30, None, EngramPlacementMode::Auto, false, Some(&commit), None,
+        )
+        .unwrap();
+        assert!(auto_spark.spark_engram_active);
+        assert_eq!(
+            auto_spark.engram_decision.resolved,
+            cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark
+        );
+        assert_eq!(auto_spark.mapped.preloaded_bytes, 0);
+        assert!(auto_spark.owners.iter().any(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
     }
 
     /// RFC #425 R2 §6 G3 & N4: deterministic CPU-only n-gram replay verifying `RowCache`

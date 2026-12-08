@@ -42,6 +42,10 @@ pub trait SparkEngramReader: Send + Sync + 'static {
 
     /// Registered scratch capacity per lane in bytes (e.g. 17,436,672 B for FP8 2,752×24×264).
     fn scratch_bytes_per_lane(&self) -> usize;
+
+    /// The exact [`RowCache`] whose contiguous backing is registered as this reader's RDMA landing
+    /// MR (`EngramTable::attach_spark_reader` enforces `Arc::ptr_eq` identity).
+    fn cache(&self) -> &Arc<RowCache>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,13 +121,21 @@ impl EngramTable {
         Ok(Self { weights, scales, encoding, global_scale, cache, spark_reader: None })
     }
     /// Replace the row cache with one of `shares` (prefill, decode) rows, before
-    /// the table is shared.
+    /// the table is shared or a Spark reader is attached.
     pub fn set_cache_shares(&mut self, shares: [usize; 2]) -> Result<()> {
+        ensure!(
+            self.spark_reader.is_none(),
+            "cannot replace EngramTable RowCache after attaching a SparkEngramReader"
+        );
         self.cache = RowCache::new(self.cache.width(), shares, self.weights.shared_stats())?;
         Ok(())
     }
     /// Replace the row cache with explicit `capacity >= shares[0] + shares[1]` on plain anonymous memory.
     pub fn set_cache_capacity(&mut self, capacity: usize, shares: [usize; 2]) -> Result<()> {
+        ensure!(
+            self.spark_reader.is_none(),
+            "cannot replace EngramTable RowCache after attaching a SparkEngramReader"
+        );
         self.cache = RowCache::with_capacity(self.cache.width(), capacity, shares, self.weights.shared_stats())?;
         Ok(())
     }
@@ -134,6 +146,10 @@ impl EngramTable {
         shares: [usize; 2],
         tag: cuteafd_ffi::memory_ledger::Tag,
     ) -> Result<()> {
+        ensure!(
+            self.spark_reader.is_none(),
+            "cannot replace EngramTable RowCache after attaching a SparkEngramReader"
+        );
         self.cache = RowCache::with_thp_backing(self.cache.width(), capacity, shares, self.weights.shared_stats(), tag)?;
         Ok(())
     }
@@ -146,6 +162,10 @@ impl EngramTable {
         tag: cuteafd_ffi::memory_ledger::Tag,
         sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
     ) -> Result<()> {
+        ensure!(
+            self.spark_reader.is_none(),
+            "cannot replace EngramTable RowCache after attaching a SparkEngramReader"
+        );
         self.cache = RowCache::with_thp_backing_system(
             self.cache.width(),
             capacity,
@@ -157,8 +177,16 @@ impl EngramTable {
         Ok(())
     }
     /// Attach a Spark RemoteArena one-sided RDMA reader before sharing the table.
-    pub fn attach_spark_reader(&mut self, reader: Arc<dyn SparkEngramReader>) {
+    ///
+    /// Fails closed if `reader.cache()` is not the exact [`RowCache`] currently installed on this
+    /// table (`Arc::ptr_eq`), preventing one-sided RDMA landings from targeting a stale cache.
+    pub fn attach_spark_reader(&mut self, reader: Arc<dyn SparkEngramReader>) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(reader.cache(), &self.cache),
+            "SparkEngramReader RowCache identity mismatch: reader targets a different RowCache than this EngramTable"
+        );
         self.spark_reader = Some(reader);
+        Ok(())
     }
     pub fn spark_reader(&self) -> Option<&Arc<dyn SparkEngramReader>> {
         self.spark_reader.as_ref()
@@ -466,6 +494,54 @@ mod tests {
         assert!(unsafe { EngramTable::from_catalog(&catalog, 2) }.is_err());
         catalog.tensors[1].dtype = DType::U8;
         assert!(unsafe { EngramTable::from_catalog(&catalog, 1) }.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attach_spark_reader_enforces_exact_row_cache_identity_and_locks_cache_replacement() -> Result<()> {
+        struct StubReader {
+            cache: Arc<RowCache>,
+        }
+        impl SparkEngramReader for StubReader {
+            fn start_read(
+                &self,
+                _: &[u64],
+                _: &[u32],
+                _: Option<DmaHold>,
+                _: &[u64],
+                _: ReadPriority,
+            ) -> Result<Box<dyn SparkEngramRead>> {
+                anyhow::bail!("stub")
+            }
+            fn is_active(&self) -> bool { true }
+            fn scratch_bytes_per_lane(&self) -> usize { 0 }
+            fn cache(&self) -> &Arc<RowCache> { &self.cache }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("strided.bin");
+        std::fs::File::create(&path)?.set_len(16 * 264)?;
+        // SAFETY: immutable temp file lives for the test.
+        let mt = unsafe {
+            MappedTable::single(&path, 0, 16, RowFormat::of(cuteafd_core::DType::U8, 264)?)?
+        };
+        let mut table = EngramTable::new_strided(mt)?;
+        let foreign_cache = RowCache::new(264, [4, 2], Arc::new(crate::TableStats::default()))?;
+        let foreign_reader: Arc<dyn SparkEngramReader> = Arc::new(StubReader { cache: foreign_cache });
+        let err = table
+            .attach_spark_reader(foreign_reader)
+            .expect_err("foreign RowCache reader must fail closed");
+        assert!(err.to_string().contains("RowCache identity mismatch"), "{err:#}");
+        assert!(!table.is_spark_backed());
+
+        // Matching cache attaches cleanly, and replacing the cache afterwards fails closed.
+        let matching_reader: Arc<dyn SparkEngramReader> = Arc::new(StubReader {
+            cache: Arc::clone(table.cache()),
+        });
+        table.attach_spark_reader(matching_reader)?;
+        assert!(table.is_spark_backed());
+        assert!(table.set_cache_shares([8, 4]).is_err());
+        assert!(table.set_cache_capacity(16, [8, 4]).is_err());
         Ok(())
     }
 }
