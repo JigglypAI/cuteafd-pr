@@ -1,0 +1,466 @@
+//! Candidate-only cache/admission payloads for Inkling BMS. This never
+//! resolves a public launch, allocates a CUDA buffer, or edits the placement
+//! solver. Existing K1 layout constructors supply the unchanged state and
+//! unit geometry; each BMS owner is either a replacement of one named
+//! backing or a new backing, never a second charge for an existing arena.
+use super::{bms::BmsOwners, execution::{CacheLayout, UnitLayout}, Inkling2Config};
+use crate::{
+    families::inkling2_mini::{execution::{MiniCacheLayout, MiniUnitLayout}, Inkling2MiniConfig},
+    placement::planner::{Allocation, Lifetime, Location, Receipt},
+    shared::token_table::UploadShape,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{memory_layout::Category,GqaBmsKvLayout, GqaRowServingLayout, KvRecords, PrefixIdentity};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range};
+
+pub const GLOBAL_VISITS: [usize; 8] = [5,11,17,23,29,35,41,47];
+
+#[derive(Clone, Copy, Debug)]
+pub struct RequestShape {
+    pub sequences: usize,
+    pub pool_pages: usize,
+    pub mark_slots: usize,
+    pub context: usize,
+    pub decode_rows: usize,
+    pub prefill_rows: usize,
+    /// Only one prefill wave is prepared: the rank has one launch-row
+    /// owner/stream, reused by all global visits in serial dependency order.
+    pub prefill_waves: usize,
+}
+
+impl RequestShape {
+    fn validate(self) -> Result<()> {
+        ensure!(self.sequences > 0 && self.sequences <= i32::MAX as usize
+            && self.pool_pages > 0 && self.pool_pages <= i32::MAX as usize
+            && (1..=64).contains(&self.decode_rows) && (64..=4096).contains(&self.prefill_rows)
+            && self.prefill_waves == 1,
+            "Inkling BMS candidate requires admitted slots/pages, <=64 decode rows, and one page-aligned prefill wave");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnerChange {
+    /// None represents a new independent allocation. Some is a replacement
+    /// (possibly unchanged); never add old and new payloads together.
+    pub before: Option<u64>,
+    pub after: Allocation,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnitCandidate {
+    /// Owner of the per-row i32 staging slots. Small allocates the new
+    /// metadata plane; Mini uses the aligned suffix of its existing bank.
+    pub backing: String,
+    pub slots: Range<usize>,
+    pub backing_bytes: usize,
+    pub uploads: UploadShape,
+    pub before_uploads: UploadShape,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankCandidate {
+    pub mini: bool,
+    pub parts: usize,
+    pub rank: u8,
+    pub layout: GqaBmsKvLayout,
+    pub shape: RequestShape,
+    pub bms: BmsOwners,
+    /// The existing exact ring+conv state extent precedes the BMS suffix.
+    pub base_mark_bytes: usize,
+    pub mark_offset: usize,
+    pub mark_bytes: usize,
+    pub identity: PrefixIdentity,
+    pub decode: UnitCandidate,
+    pub prefill: UnitCandidate,
+    pub owners: Vec<OwnerChange>,
+}
+
+pub struct CandidateAdmission {
+    pub ranks: Vec<RankCandidate>,
+    /// Target-only physical host snapshot sizes, not host-cache allocations.
+    /// Drafters and shared host slabs remain accounted by their existing plans.
+    pub host_page_bytes: u64,
+    pub host_mark_bytes: u64,
+    /// Logical target mark budget counts replicated FIR state once; BMS
+    /// staging is head-sharded and counts once per distinct rank segment.
+    pub mark_budget_bytes: u64,
+}
+
+fn format_pair(layout: GqaBmsKvLayout) -> Result<(GqaRowServingLayout,GqaRowServingLayout)> {
+    use GqaRowServingLayout as L;
+    Ok(match layout {
+        GqaBmsKvLayout::I4m => (L::I4,L::I4m),
+        GqaBmsKvLayout::I8I4m => (L::I8I4,L::I8I4m),
+        _ => anyhow::bail!("Inkling BMS candidate excludes rotated records"),
+    })
+}
+
+fn change(owners: &mut Vec<OwnerChange>,id: String,location:Location,before:Option<usize>,
+    after:usize,category:Category,group:&str)->Result<()> {
+    if after == 0 {
+        ensure!(before.unwrap_or_default() == 0,"Inkling BMS candidate would remove retained owner {id}");
+        return Ok(());
+    }
+    ensure!(!owners.iter().any(|owner| owner.after.id == id),"duplicate Inkling BMS owner {id}");
+    owners.push(OwnerChange {before:before.map(u64::try_from).transpose()?,
+        after:Allocation::buffer(id,location,u64::try_from(after)?,Lifetime::TARGET,category,group)});
+    Ok(())
+}
+
+fn unit_small(cfg:&Inkling2Config,layout:&UnitLayout,members:usize,prefix:&str,location:Location,
+    owners:&mut Vec<OwnerChange>)->Result<UnitCandidate> {
+    let before_uploads = layout.upload_shape(cfg,members)?;
+    // Immutable staging slots are uploaded once for this unit, not per
+    // layer, and live in the existing completion-held upload ring.
+    let bytes = layout.rows.checked_mul(4).context("Inkling BMS staging-slot table overflow")?;
+    let mut uploads = before_uploads;
+    uploads.append(&[bytes],1)?;
+    let backing = format!("{prefix}.bms_staging_slots");
+    change(owners,backing.clone(),location,None,bytes,Category::Workspace,"Inkling BMS staging slots")?;
+    change(owners,format!("{prefix}.uploads"),Location::PINNED,Some(before_uploads.capacity_bytes()?),
+        uploads.capacity_bytes()?,Category::Staging,"Inkling completion-held upload arena")?;
+    Ok(UnitCandidate {backing,slots:0..bytes,backing_bytes:bytes,uploads,before_uploads})
+}
+
+fn unit_mini(cfg:&Inkling2MiniConfig,layout:&MiniUnitLayout,members:usize,prefix:&str,location:Location,
+    owners:&mut Vec<OwnerChange>)->Result<UnitCandidate> {
+    let before_uploads = layout.upload_shape(cfg,members)?;
+    let base = layout.metadata.bytes;
+    ensure!(base % 16 == 0 && layout.buffers["metadata"] == base,
+        "Mini BMS metadata base is not its one aligned backing");
+    let rows = layout.rows.checked_mul(4).context("Mini BMS staging table overflow")?;
+    let end = base.checked_add(rows).context("Mini BMS metadata extent overflow")?;
+    let bytes = end.checked_add(15).context("Mini BMS metadata alignment overflow")? / 16 * 16;
+    let mut uploads = UploadShape::default();
+    // Preserve Mini's single batched metadata upload and four completion-
+    // held units; extend that plane rather than introducing a second upload.
+    uploads.append(&[rows,bytes],4)?;
+    let backing = format!("{prefix}.metadata");
+    change(owners,backing.clone(),location,Some(base),bytes,Category::Workspace,"Mini packed metadata with BMS suffix")?;
+    change(owners,format!("{prefix}.uploads"),Location::PINNED,Some(before_uploads.capacity_bytes()?),
+        uploads.capacity_bytes()?,Category::Staging,"Mini completion-held upload arena")?;
+    Ok(UnitCandidate {backing,slots:base..end,backing_bytes:bytes,uploads,before_uploads})
+}
+
+impl RankCandidate {
+    pub fn family(&self) -> &'static str { if self.mini {"inkling2_mini"} else {"inkling2"} }
+    pub fn location(&self) -> Location { Location::coordinator(self.rank) }
+
+    /// The three independent rank-global BMS backings that RankBms owns.
+    pub fn bms_owner_ids(&self) -> [String;3] {
+        let prefix = format!("{}.cache.{}",self.family(),self.rank);
+        ["bms_staging","bms_launch_rows","bms_seal_list"].map(|name|format!("{prefix}.{name}"))
+    }
+
+    /// RankSealer reserves exactly one completion-held pinned mirror of
+    /// the seal-list destination. The native library owns this allocation.
+    pub fn seal_upload_id(&self) -> String { format!("{}.upload",self.bms_owner_ids()[2]) }
+
+    /// Candidate raw owner requests (the placement solver will apply its own
+    /// driver granularity; never compare a raw cudaMalloc to a rounded curve).
+    pub fn owner(&self,id:&str)->Result<&Allocation> {
+        self.owners.iter().find(|change|change.after.id==id).map(|c|&c.after)
+            .with_context(||format!("Inkling BMS owner not planned: {id}"))
+    }
+
+    /// Reconcile the exact candidate subset of measured physical backing
+    /// receipts; the caller selects these IDs from its retained inventory.
+    /// No aliases, missing or duplicate charges, wrong device or size, or
+    /// overlapping independent views are accepted. Category/lifetime remain
+    /// the canonical planning metadata, as in existing request reconciliation.
+    pub fn reconcile(&self, receipts:&[Receipt]) -> Result<()> {
+        reconcile_owners(self.owners.iter().map(|change|&change.after),receipts)
+    }
+}
+
+fn reconcile_owners<'a>(owners:impl IntoIterator<Item=&'a Allocation>,receipts:&[Receipt])->Result<()> {
+    let mut expected = BTreeMap::new();
+    for owner in owners {
+        ensure!(expected.insert(owner.id.as_str(),owner).is_none(),"duplicate planned BMS owner {}",owner.id);
+    }
+    let mut seen = BTreeSet::new();
+    let mut ranges: BTreeMap<Location,Vec<Range<u64>>> = BTreeMap::new();
+    for receipt in receipts {
+        let a = &receipt.allocation;
+        let id = a.id.strip_prefix("retained.").unwrap_or(&a.id);
+        ensure!(seen.insert(id) && a.view.is_none() && receipt.address != 0,
+            "Inkling BMS duplicate/alias/empty receipt {id}");
+        let planned = expected.get(id).with_context(||format!("Inkling BMS unplanned physical owner {id}"))?;
+        ensure!(a.location == planned.location && a.bytes == planned.bytes,
+            "Inkling BMS owner {id} requested {} bytes at {:?}, measured {} at {:?}",
+            planned.bytes,planned.location,a.bytes,a.location);
+        let end = receipt.address.checked_add(a.bytes).context("Inkling BMS owner address overflow")?;
+        ranges.entry(a.location).or_default().push(receipt.address..end);
+    }
+    ensure!(seen.len() == expected.len(),"Inkling BMS candidate owner absent: {:?}",
+        expected.keys().filter(|id|!seen.contains(**id)).collect::<Vec<_>>());
+    for ranges in ranges.values_mut() {
+        ranges.sort_by_key(|r|r.start);
+        ensure!(ranges.windows(2).all(|pair|pair[0].end<=pair[1].start),
+            "Inkling BMS independent backings overlap");
+    }
+    Ok(())
+}
+
+fn rank_base(mini:bool,parts:usize,rank:u8,layout:GqaBmsKvLayout,shape:RequestShape,
+    global:&[usize],base_mark_bytes:usize,base_page_bytes:usize,active:usize,conv:usize,
+    mut identity:PrefixIdentity)->Result<RankCandidate> {
+    shape.validate()?;
+    ensure!(usize::from(rank)<parts && global==GLOBAL_VISITS,
+        "Inkling BMS rank must own all eight released global cache visits");
+    let bms = BmsOwners::new(mini,parts,layout,global.len(),shape.sequences,shape.prefill_rows,shape.decode_rows)?;
+    let (mark_offset,mark_bytes) = bms.mark().extend(base_mark_bytes).context("Inkling BMS mark extent overflow")?;
+    ensure!(mark_offset == base_mark_bytes,"Inkling BMS base mark is not 16-byte aligned");
+    ensure!(base_page_bytes == bms.geometry.page.record*64,
+        "Inkling BMS base K1 page does not match unchanged open records");
+    let family = if mini {"inkling2_mini"} else {"inkling2"};
+    identity.schema = if mini {"inkling2_mini_swa_rings_conv_f32_bms_v1"} else {"inkling2_swa_rings_conv_f32_bms_v1"};
+    identity.kv = KvRecords::GqaBmsRows {layout,kv_heads:8,head_dim:128};
+    let prefix = format!("{family}.cache.{rank}");
+    let location = Location::coordinator(rank);
+    let mut owners = Vec::new();
+    let multiply = |bytes:usize,count:usize| bytes.checked_mul(count).context("Inkling BMS backing extent overflow");
+    for layer in global {
+        change(&mut owners,format!("{family}.kv.{layer}.{rank}.records"),location,
+            Some(multiply(base_page_bytes,shape.pool_pages)?),multiply(bms.geometry.page.stride(),shape.pool_pages)?,
+            Category::Kv,"native physical global page pool")?;
+    }
+    for (name,bytes) in [("active",active),("conv",conv)] {
+        change(&mut owners,format!("{prefix}.{name}"),location,Some(bytes),bytes,Category::Kv,"unchanged request state")?;
+    }
+    change(&mut owners,format!("{prefix}.marks"),location,Some(multiply(base_mark_bytes,shape.mark_slots)?),
+        multiply(mark_bytes,shape.mark_slots)?,Category::Prefix,"exact ring/conv and BMS staging marks")?;
+    for (name,bytes) in [("bms_staging",bms.staging.bytes()?),
+        ("bms_launch_rows",bms.launch_rows.bytes()?),("bms_seal_list",bms.seal_list.bytes()?)] {
+        change(&mut owners,format!("{prefix}.{name}"),location,None,usize::try_from(bytes)?,Category::Kv,"rank BMS owner")?;
+    }
+    change(&mut owners,format!("{prefix}.bms_seal_list.upload"),Location::PINNED,None,
+        bms.seal_list_bytes()?,Category::Staging,"ordered seal-list pinned upload mirror")?;
+    // Filled by the family-specific unit planner below; no production unit is allocated.
+    let blank = UnitCandidate {backing:String::new(),slots:0..0,backing_bytes:0,
+        uploads:UploadShape::default(),before_uploads:UploadShape::default()};
+    Ok(RankCandidate {mini,parts,rank,layout,shape,bms,base_mark_bytes,mark_offset,mark_bytes,
+        identity,decode:blank.clone(),prefill:blank,owners})
+}
+
+impl CandidateAdmission {
+    /// Small whole-rank TP1 or pure head-split TP2: caller has no option to
+    /// construct ContextSplit, layer split, media or a partially owned rank.
+    pub fn small(cfg:&Inkling2Config,parts:usize,layout:GqaBmsKvLayout,swa:GqaRowServingLayout,
+        shape:RequestShape)->Result<Self> {
+        shape.validate()?;
+        ensure!(matches!(parts,1|2) && (cfg.layers,cfg.heads,cfg.kv_heads,cfg.head_dim)==(48,48,8,128),
+            "Inkling Small BMS candidate requires released geometry and head TP1/TP2");
+        let (base,_) = format_pair(layout)?;
+        let cache = CacheLayout::with_formats(cfg,shape.sequences,shape.pool_pages,base,swa,parts)?;
+        let decode = UnitLayout::serving_decode_formats(cfg,shape.decode_rows,shape.context,base,swa,shape.sequences,parts)?;
+        let prefill = UnitLayout::serving_formats(cfg,shape.prefill_rows,shape.context,base,swa,shape.sequences,parts)?;
+        let mut ranks = Vec::new();
+        for rank in 0..parts {
+            let mut candidate = rank_base(false,parts,rank as u8,layout,shape,&cache.global_layers,
+                cache.sequence_bytes,cache.page_bytes,cache.active_bytes()?,cache.conv.bytes()?,
+                cache.prefix_identity(parts,None))?;
+            candidate.decode = unit_small(cfg,&decode,shape.sequences.min(shape.decode_rows),
+                &format!("inkling2.decode.{rank}"),candidate.location(),&mut candidate.owners)?;
+            candidate.prefill = unit_small(cfg,&prefill,shape.sequences.min(shape.prefill_rows),
+                &format!("inkling2.unit.{rank}.0"),candidate.location(),&mut candidate.owners)?;
+            ranks.push(candidate);
+        }
+        let (base_physical,base_budget) = super::admission::bms_base_mark_bytes(cfg,parts,swa)?;
+        ensure!(base_physical == u64::try_from(cache.sequence_bytes.checked_mul(parts).context("Small mark extent")?)?,
+            "Small BMS physical base mark differs from existing admission");
+        Self::assemble(ranks,base_budget)
+    }
+
+    /// Mini's released 48 logical slots, not its repeated physical weights.
+    pub fn mini(cfg:&Inkling2MiniConfig,layout:GqaBmsKvLayout,swa:GqaRowServingLayout,
+        shape:RequestShape)->Result<Self> {
+        shape.validate()?;
+        cfg.release_geometry()?;
+        let (base,_) = format_pair(layout)?;
+        let cache = MiniCacheLayout::with_formats(cfg,shape.sequences,shape.pool_pages,base,swa)?;
+        let decode = MiniUnitLayout::serving_decode_formats(cfg,shape.decode_rows,shape.context,base,swa,shape.sequences)?;
+        let prefill = MiniUnitLayout::serving_formats(cfg,shape.prefill_rows,shape.context,base,swa,shape.sequences)?;
+        let mut candidate = rank_base(true,1,0,layout,shape,&cache.global_slots,cache.sequence_bytes,cache.page_bytes,
+            cache.active_bytes()?,cache.conv.bytes()?,cache.prefix_identity(None))?;
+        candidate.decode = unit_mini(cfg,&decode,shape.sequences.min(shape.decode_rows),
+            "inkling2_mini.decode.0",candidate.location(),&mut candidate.owners)?;
+        candidate.prefill = unit_mini(cfg,&prefill,shape.sequences.min(shape.prefill_rows),
+            "inkling2_mini.unit.0.0",candidate.location(),&mut candidate.owners)?;
+        Self::assemble(vec![candidate],u64::try_from(cache.sequence_bytes)?)
+    }
+
+    /// Reconcile the complete candidate subset at once, including physical
+    /// host pinned ranges across both TP2 ranks. A host mirror cannot be
+    /// claimed by another rank under a different allocation ID.
+    pub fn reconcile(&self,receipts:&[Receipt])->Result<()> {
+        reconcile_owners(self.ranks.iter().flat_map(|rank|rank.owners.iter().map(|c|&c.after)),receipts)
+    }
+
+    fn assemble(ranks:Vec<RankCandidate>,base_budget:u64)->Result<Self> {
+        let (mut host_page_bytes,mut host_mark_bytes,mut mark_budget_bytes) = (0u64,0u64,base_budget);
+        for rank in &ranks {
+            host_page_bytes = host_page_bytes.checked_add(u64::try_from(rank.bms.page_bytes()?)?).context("BMS host page extent")?;
+            host_mark_bytes = host_mark_bytes.checked_add(u64::try_from(rank.mark_bytes)?).context("BMS host mark extent")?;
+            mark_budget_bytes = mark_budget_bytes.checked_add(u64::try_from(rank.bms.staging.slot_bytes()?)?).context("BMS mark budget extent")?;
+        }
+        Ok(Self {ranks,host_page_bytes,host_mark_bytes,mark_budget_bytes})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GqaBmsKvLayout::{I4m,I8I4m};
+    use GqaRowServingLayout as L;
+
+    fn small()->Result<Inkling2Config> {
+        Inkling2Config::from_hf(&serde_json::from_str(include_str!("fixtures/config.json"))?)
+    }
+    fn mini()->Result<Inkling2MiniConfig> {
+        Inkling2MiniConfig::from_hf(&serde_json::from_str(include_str!("../inkling2_mini/fixtures/config.json"))?)
+    }
+    fn shape()->RequestShape {
+        RequestShape {sequences:3,pool_pages:97,mark_slots:5,context:4096,decode_rows:47,prefill_rows:256,prefill_waves:1}
+    }
+
+    #[test]
+    fn inkling_bms_admission_small_exact_named_payloads() -> Result<()> {
+        let cfg = small()?;
+        for parts in [1,2] {
+            for layout in [I4m,I8I4m] {
+                for swa in [L::Bf16,L::I8] {
+                    let s = shape();
+                    let plan = CandidateAdmission::small(&cfg,parts,layout,swa,s)?;
+                    assert_eq!(plan.ranks.len(),parts);
+                    let stride = match (parts,layout) {
+                        (1,I4m)=>74880,(1,I8I4m)=>106560,(2,I4m)=>38016,(2,I8I4m)=>53312,_=>unreachable!(),
+                    };
+                    assert_eq!(plan.host_page_bytes,(stride*8*parts) as u64);
+                    let mut all_ids = BTreeSet::new();
+                    for rank in &plan.ranks {
+                        assert!(rank.owners.iter().all(|c|all_ids.insert(c.after.id.clone())));
+                        assert_eq!(rank.bms.geometry.page.stride(),stride);
+                        assert_eq!(rank.mark_offset,rank.base_mark_bytes);
+                        assert_eq!(rank.mark_bytes,rank.base_mark_bytes+rank.bms.staging.slot_bytes()?);
+                        let mark = rank.owner(&format!("inkling2.cache.{}.marks",rank.rank))?;
+                        assert_eq!(mark.bytes,(rank.mark_bytes*s.mark_slots) as u64);
+                        for layer in GLOBAL_VISITS {
+                            let id = format!("inkling2.kv.{layer}.{}.records",rank.rank);
+                            let prior = rank.owners.iter().find(|c|c.after.id==id).unwrap();
+                            assert_eq!(prior.before,Some((rank.bms.geometry.page.record*64*s.pool_pages) as u64));
+                            assert_eq!(prior.after.bytes,(stride*s.pool_pages) as u64);
+                        }
+                        let ids = rank.bms_owner_ids();
+                        assert_eq!(rank.owner(&ids[0])?.bytes,rank.bms.staging.bytes()?);
+                        assert_eq!(rank.owner(&ids[1])?.bytes,rank.bms.launch_rows.bytes()?);
+                        assert_eq!(rank.owner(&ids[2])?.bytes,rank.bms.seal_list.bytes()?);
+                        assert_eq!(rank.owner(&rank.seal_upload_id())?.bytes,rank.bms.seal_list.bytes()?);
+                        assert_eq!(rank.owner(&rank.seal_upload_id())?.location,Location::PINNED);
+                        for (unit,rows) in [(&rank.decode,s.decode_rows),(&rank.prefill,s.prefill_rows)] {
+                            assert_eq!(unit.slots,0..rows*4);
+                            assert_eq!(unit.backing_bytes,rows*4);
+                            assert_eq!(unit.uploads.ranges,unit.before_uploads.ranges+1);
+                            assert_eq!(unit.uploads.bytes,unit.before_uploads.bytes+(rows*4).next_multiple_of(16));
+                        }
+                        assert!(rank.identity.schema.ends_with("_bms_v1"));
+                        assert_eq!(rank.identity.kv,KvRecords::GqaBmsRows {layout,kv_heads:8,head_dim:128});
+                        // Candidate owners replace old extents; no direct
+                        // persistent layout (or serving unit) can admit BMS.
+                        let (_,bms_fmt) = format_pair(layout)?;
+                        assert!(CacheLayout::with_formats(&cfg,s.sequences,s.pool_pages,bms_fmt,swa,parts).is_err());
+                    }
+                    let (base_phys,base_budget) = super::super::admission::bms_base_mark_bytes(&cfg,parts,swa)?;
+                    let staged = plan.ranks.iter().map(|r|r.bms.staging.slot_bytes().unwrap() as u64).sum::<u64>();
+                    assert_eq!(plan.host_mark_bytes,base_phys+staged);
+                    assert_eq!(plan.mark_budget_bytes,base_budget+staged);
+                    assert_eq!(plan.host_mark_bytes-plan.mark_budget_bytes,base_phys-base_budget);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_bms_admission_mini_keeps_one_packed_metadata_and_upload_owner() -> Result<()> {
+        let cfg = mini()?;
+        for layout in [I4m,I8I4m] {
+            for swa in [L::Bf16,L::I8] {
+                let s = shape();
+                let plan = CandidateAdmission::mini(&cfg,layout,swa,s)?;
+                let rank = &plan.ranks[0];
+                assert_eq!(plan.host_mark_bytes,rank.mark_bytes as u64);
+                assert_eq!(plan.mark_budget_bytes,plan.host_mark_bytes);
+                let (base,bms_fmt) = format_pair(layout)?;
+                for (unit,rows,prefix) in [
+                    (&rank.decode,s.decode_rows,"inkling2_mini.decode.0"),
+                    (&rank.prefill,s.prefill_rows,"inkling2_mini.unit.0.0"),
+                ] {
+                    let before = MiniUnitLayout::serving_formats(&cfg,rows,s.context,base,swa,s.sequences)?;
+                    assert_eq!(unit.slots,before.metadata.bytes..before.metadata.bytes+rows*4);
+                    assert_eq!(unit.backing_bytes,unit.slots.end.next_multiple_of(16));
+                    assert_eq!(unit.backing,format!("{prefix}.metadata"));
+                    let changed = rank.owners.iter().find(|c|c.after.id==unit.backing).unwrap();
+                    assert_eq!(changed.before,Some(before.metadata.bytes as u64));
+                    assert_eq!(changed.after.bytes,unit.backing_bytes as u64);
+                    assert!(!rank.owners.iter().any(|c|c.after.id==format!("{prefix}.bms_staging_slots")));
+                    assert_eq!(unit.uploads.ranges,unit.before_uploads.ranges);
+                    assert_eq!(unit.uploads.bytes-unit.before_uploads.bytes,4*(unit.backing_bytes-before.metadata.bytes));
+                    assert_eq!(rank.owner(&format!("{prefix}.uploads"))?.bytes,unit.uploads.capacity_bytes()? as u64);
+                }
+                assert_eq!(rank.bms.staging.layers,8);
+                assert_eq!(rank.identity.schema,"inkling2_mini_swa_rings_conv_f32_bms_v1");
+                assert!(MiniCacheLayout::with_formats(&cfg,s.sequences,s.pool_pages,bms_fmt,swa).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    /// Receipts here are generated from actual plan metadata, not a tensor
+    /// or GPU reference fixture. Exercise strict identity/extent reconciliation.
+    fn receipts(plan:&CandidateAdmission)->Vec<Receipt> {
+        let mut address = 0x1000u64;
+        plan.ranks.iter().flat_map(|r|&r.owners).map(|owner|{
+            let receipt = Receipt {allocation:owner.after.clone(),address};
+            address += owner.after.bytes+16;
+            receipt
+        }).collect()
+    }
+
+    #[test]
+    fn inkling_bms_admission_receipts_reject_duplicate_short_cross_rank_and_alias() -> Result<()> {
+        let cfg = small()?;
+        let plan = CandidateAdmission::small(&cfg,2,I4m,L::I8,shape())?;
+        let good = receipts(&plan);
+        plan.reconcile(&good)?;
+        assert!(plan.reconcile(&good[1..]).is_err());
+        let mut duplicate = good.clone();
+        duplicate.push(good[0].clone());
+        assert!(plan.reconcile(&duplicate).is_err());
+        let mut short = good.clone();
+        short[0].allocation.bytes -= 1;
+        assert!(plan.reconcile(&short).is_err());
+        let mut wrong_rank = good.clone();
+        wrong_rank[0].allocation.location = Location::coordinator(1);
+        assert!(plan.reconcile(&wrong_rank).is_err());
+        let mut alias = good.clone();
+        alias[0].allocation.view = Some(crate::placement::planner::View {backing:good[1].allocation.id.clone(),offset:0});
+        assert!(plan.reconcile(&alias).is_err());
+        let mut overlap = good.clone();
+        let mirrors:Vec<_> = overlap.iter().enumerate().filter(|(_,r)|r.allocation.id.ends_with("bms_seal_list.upload")).map(|(i,_)|i).collect();
+        assert_eq!(mirrors.len(),2);
+        overlap[mirrors[1]].address = overlap[mirrors[0]].address;
+        assert!(plan.reconcile(&overlap).is_err());
+        let mut unknown = good.clone();
+        unknown[0].allocation.id.push_str(".extra");
+        assert!(plan.reconcile(&unknown).is_err());
+        let refused = |shape|CandidateAdmission::small(&cfg,2,I4m,L::I8,shape);
+        assert!(refused(RequestShape {prefill_waves:2,..shape()}).is_err());
+        assert!(refused(RequestShape {decode_rows:128,..shape()}).is_err());
+        assert!(CandidateAdmission::small(&cfg,2,GqaBmsKvLayout::I4mr,L::I8,shape()).is_err());
+        let no_marks = refused(RequestShape {mark_slots:0,..shape()})?;
+        assert!(no_marks.ranks.iter().all(|r|r.owners.iter().all(|c|!c.after.id.ends_with(".marks"))));
+        Ok(())
+    }
+}

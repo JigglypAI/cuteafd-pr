@@ -121,6 +121,16 @@ fn target_marks(cfg: &Inkling2Config, modes: &[crate::placement::LayerMode],
     Ok(marks)
 }
 
+/// BMS candidate mark reconciliation reuses the existing head-partition
+/// replica accounting; no BMS layout is admitted by this helper.
+pub(super) fn bms_base_mark_bytes(cfg:&Inkling2Config,parts:usize,
+    swa:cuteafd_core::GqaRowServingLayout)->anyhow::Result<(u64,u64)> {
+    anyhow::ensure!(matches!(parts,1|2),"Inkling BMS mark head partition");
+    let modes = shared::layer_modes(cfg,parts,crate::placement::AttentionPlacement::Heads);
+    let marks = target_marks(cfg,&modes,swa)?;
+    Ok((marks.physical,marks.budget))
+}
+
 fn draft_marks(cfg: &crate::formats::block_dspark::recurrent::RecurrentBlockConfig,
     format: cuteafd_core::GqaPlaneKvLayout, ranks: usize, head: usize) -> anyhow::Result<MarkInventory> {
     let metadata = cfg.window_mark_metadata_bytes()?;

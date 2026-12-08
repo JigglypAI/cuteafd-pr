@@ -12,12 +12,9 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_stages, prefill_unit_end, GqaBmsKvLayout, KV_BMS_LAUNCH_ROWS_OWNER,
     KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2::bms::BmsOwners;
+use cuteafd_loader::families::inkling2::{bms::BmsOwners,bms_admission::RankCandidate};
+pub(crate) use cuteafd_loader::families::inkling2::bms_admission::GLOBAL_VISITS;
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
-
-/// Both checkpoints visit the same 48 logical cache layers, with eight
-/// global pools (Mini's physical weights repeat, its cache visits do not).
-pub(crate) const GLOBAL_VISITS: [usize; 8] = [5,11,17,23,29,35,41,47];
 
 fn global_index(layer: usize) -> Result<usize> {
     GLOBAL_VISITS.iter().position(|&visit| visit == layer).context("Inkling BMS requested for local cache visit")
@@ -32,7 +29,12 @@ pub(crate) struct RankBms<'a> {
     pub plan: BmsOwners,
     staging: Allocation<'a>,
     rows: Allocation<'a>,
-    _list: Allocation<'a>,
+    list: Allocation<'a>,
+    rank: u8,
+    owner_ids: [String;3],
+    upload_id: String,
+    base_mark_bytes: usize,
+    mark_bytes: usize,
 }
 
 impl<'a> RankBms<'a> {
@@ -44,32 +46,54 @@ impl<'a> RankBms<'a> {
     /// page stride and outlive this owner and all queued uses. No unrelated
     /// producer or copy can mutate these pools while the sealed writes run.
     pub unsafe fn allocate_and_bind(programs: &Programs<'a>, stream: Rc<Stream<'a>>,
-        mini: bool, parts: usize, layout: GqaBmsKvLayout, plan: BmsOwners,
-        pool_pages: usize, pools: &[(usize, Buffer)]) -> Result<Self> {
+        candidate: &RankCandidate, pools: &[(usize, Buffer)]) -> Result<Self> {
         let device = stream.device;
+        ensure!(std::ptr::eq(device.library,programs.library()),"Inkling BMS stream/program library differs");
+        let plan = candidate.bms;
+        let (mini,parts,layout,pool_pages) = (candidate.mini,candidate.parts,candidate.layout,candidate.shape.pool_pages);
         let expected = cuteafd_ffi::inkling2::records::BmsGeometry::new(mini, parts, layout)?;
         ensure!(expected == plan.geometry && plan.staging.layers == GLOBAL_VISITS.len()
-            && plan.staging.channels == expected.channels
-            && plan.launch_rows.channels == expected.channels, "Inkling BMS rank plan geometry differs");
+            && plan.staging.channels == expected.channels && plan.staging.slots == candidate.shape.sequences
+            && plan.launch_rows.channels == expected.channels && plan.launch_rows.rows == candidate.shape.prefill_rows
+            && plan.seal_list.entries == cuteafd_core::BmsSealList::new(plan.staging.slots,plan.launch_rows.rows)?.entries
+            && plan.mark().extend(candidate.base_mark_bytes) == Some((candidate.mark_offset,candidate.mark_bytes)),
+            "Inkling BMS rank plan geometry differs");
         ensure!(pools.len() == GLOBAL_VISITS.len() && pools.iter().map(|(visit,_)| *visit).eq(GLOBAL_VISITS),
             "Inkling BMS requires eight global cache visits in order");
         let pool_bytes = expected.page.stride().checked_mul(pool_pages).context("Inkling BMS pool extent overflow")?;
         ensure!(pool_pages > 0 && pool_pages <= i32::MAX as usize && pools.iter().all(|(_,b)|
             b.bytes == pool_bytes && b.device_id == device.id && b.flags == 0 && !b.ptr.is_null() && b.ptr as usize % 16 == 0),
             "Inkling BMS physical pool extent/device differs");
+        for (visit,pool) in pools {
+            let id = format!("{}.kv.{visit}.{}.records",candidate.family(),candidate.rank);
+            let planned = candidate.owner(&id)?;
+            ensure!(planned.location == candidate.location() && planned.bytes == pool.bytes as u64,
+                "Inkling BMS cache pool {id} differs from its admitted raw payload");
+        }
         let owner = SealOwner::Rows { layout, kv_heads: expected.kv_heads, k_dim:128, v_dim:128 };
         ensure!(owner.geometry().page == expected.page && owner.channels() == expected.channels,
             "Inkling BMS rank seal owner differs");
         let prefix = if mini { "inkling2_mini" } else { "inkling2" };
         let suffix = format!("{}{}",layout.program_suffix(),if parts == 2 {"_tp2"} else {""});
         let bound = bind_seals(device,programs,prefix,&suffix,owner)?;
-        let alloc = |name: &str, bytes: u64, tag: &'static str| -> Result<Allocation<'a>> {
+        let owner_ids = candidate.bms_owner_ids();
+        let alloc = |index:usize,name:&str,bytes:u64,tag:&'static str| -> Result<Allocation<'a>> {
+            let owner = candidate.owner(&owner_ids[index])?;
+            ensure!(owner.location == candidate.location() && owner.bytes == bytes,
+                "Inkling BMS owner {} differs from candidate payload",owner.id);
             let _owner = cuteafd_ffi::memory_ledger::owner(name);
-            Allocation::new(device,usize::try_from(bytes)?,Tag::kv(tag))
+            let allocation = Allocation::new(device,usize::try_from(bytes)?,Tag::kv(tag))?;
+            let observed = cuteafd_ffi::memory_ledger::snapshot()
+                .by_owner(cuteafd_ffi::memory_ledger::Space::Device,device.id)
+                .get(name).copied().unwrap_or(0) as u64;
+            ensure!(allocation.buffer.bytes as u64 == bytes && observed == bytes,
+                "Inkling BMS owner {} allocated {} B, ledger {observed} B, planned {bytes} B",
+                owner.id,allocation.buffer.bytes);
+            Ok(allocation)
         };
-        let staging = alloc(KV_BMS_STAGING_OWNER,plan.staging.bytes()?,"inkling/kv-bms-staging")?;
-        let rows = alloc(KV_BMS_LAUNCH_ROWS_OWNER,plan.launch_rows.bytes()?,"inkling/kv-bms-launch-rows")?;
-        let list = alloc(KV_BMS_SEAL_LIST_OWNER,plan.seal_list.bytes()?,"inkling/kv-bms-seal-list")?;
+        let staging = alloc(0,KV_BMS_STAGING_OWNER,plan.staging.bytes()?,"inkling/kv-bms-staging")?;
+        let rows = alloc(1,KV_BMS_LAUNCH_ROWS_OWNER,plan.launch_rows.bytes()?,"inkling/kv-bms-launch-rows")?;
+        let list = alloc(2,KV_BMS_SEAL_LIST_OWNER,plan.seal_list.bytes()?,"inkling/kv-bms-seal-list")?;
         let mut layers: Vec<Option<SealLayer>> = (0..48).map(|_| None).collect();
         for (index,&(visit,pool)) in pools.iter().enumerate() {
             let span = plan.layer_staging(index)?;
@@ -81,7 +105,35 @@ impl<'a> RankBms<'a> {
         // All buffers and bound programs are on device with checked extents.
         let rank = unsafe { RankSealer::new(device,stream.raw,bound,list.buffer,
             staging_slot_stride(plan.staging)?,layers)? };
-        Ok(Self {sealer:ProgramSealer::new(vec![rank]),stream,plan,staging,rows,_list:list})
+        // The shared sealer's ordered reservation owns a native pinned
+        // mirror. Observe its payload; do not allocate or charge it twice.
+        let upload_id = candidate.seal_upload_id();
+        let upload = device.library.ordered_h2d_staging_buffer(list.buffer,stream.raw)?
+            .context("Inkling BMS seal-list pinned mirror missing")?;
+        let planned = candidate.owner(&upload_id)?;
+        ensure!(planned.location == cuteafd_loader::placement::planner::Location::PINNED
+            && planned.bytes == upload.bytes as u64 && upload.bytes == list.buffer.bytes,
+            "Inkling BMS seal-list pinned mirror differs from planned payload");
+        Ok(Self {sealer:ProgramSealer::new(vec![rank]),stream,plan,staging,rows,list,
+            rank:candidate.rank,owner_ids,upload_id,base_mark_bytes:candidate.base_mark_bytes,mark_bytes:candidate.mark_bytes})
+    }
+
+    /// Inventory only this owner's independent allocations. The cache
+    /// bank retains the global pools and mark arena, units retain metadata,
+    /// and the native library owns the ordered seal-list pinned mirror.
+    /// Callers must not also enumerate generic ordered uploads for this list.
+    pub fn inventory(&self,inventory:&mut crate::shared::memory::receipts::Inventory<'_>)->Result<()> {
+        let location = inventory.location(self.stream.device.id)?;
+        ensure!(location == cuteafd_loader::placement::planner::Location::coordinator(self.rank),
+            "Inkling BMS candidate rank differs from observed device");
+        for (id,allocation) in self.owner_ids.iter().zip([&self.staging,&self.rows,&self.list]) {
+            allocation.inventory(inventory,id)?;
+        }
+        let upload = self.stream.device.library.ordered_h2d_staging_buffer(self.list.buffer,self.stream.raw)?
+            .context("Inkling BMS seal-list pinned mirror missing from inventory")?;
+        ensure!(upload.bytes == self.list.buffer.bytes,"Inkling BMS seal-list pinned extent changed");
+        inventory.pinned(&self.upload_id,upload)?;
+        Ok(())
     }
 
     /// Global writer views for this logical cache visit, with the complete
@@ -117,10 +169,11 @@ impl<'a> RankBms<'a> {
     /// # Safety
     /// `mark` is a live allocation on this rank until copies drains; the
     /// copy stream fences all readers/writers of this mark and staging.
-    pub unsafe fn copy_mark(&self,copies:&PrefixCopies<'_>,seq:usize,mark:Buffer,base:usize,len:usize,capture:bool) -> Result<()> {
+    pub unsafe fn copy_mark(&self,copies:&PrefixCopies<'_>,seq:usize,mark:Buffer,len:usize,capture:bool) -> Result<()> {
         let layout = self.plan.mark();
-        let (offset,total) = layout.extend(base).context("Inkling BMS mark size overflow")?;
-        ensure!(offset == base && mark.bytes == total, "Inkling BMS mark base must be aligned and extent exact");
+        let offset = self.base_mark_bytes;
+        ensure!(layout.extend(offset) == Some((offset,self.mark_bytes)) && mark.bytes == self.mark_bytes,
+            "Inkling BMS mark extent differs from candidate layout");
         let range = self.plan.staging_slot(seq)?;
         let slot = view(self.staging.buffer,range.start,range.len())?;
         let segment = view(mark,offset,layout.bytes())?;
