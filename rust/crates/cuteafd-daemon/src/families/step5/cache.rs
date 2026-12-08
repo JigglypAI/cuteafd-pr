@@ -148,9 +148,9 @@ impl<'a> CacheRank<'a> {
         let [staging, list, rows] = plan.owners()?;
         let device = self.stream.device;
         let storage = BmsStorage { plan,
-            staging: Allocation::new(device, usize::try_from(staging.bytes)?, Tag::kv("step5/kv-bms-open-pages"))?,
-            seal_list: Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv("step5/kv-bms-seal-list"))?,
-            launch_rows: Allocation::new(device, usize::try_from(rows.bytes)?, Tag::kv("step5/kv-bms-launch-rows"))? };
+            staging: Allocation::new(device, usize::try_from(staging.bytes)?, Tag::kv(cuteafd_core::KV_BMS_STAGING_OWNER))?,
+            seal_list: Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))?,
+            launch_rows: Allocation::new(device, usize::try_from(rows.bytes)?, Tag::kv(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER))? };
         let mut guard = self.stream.cancellation_guard("Step-5 BMS staging initialization");
         device.run(|| {
             // SAFETY: the staging allocation is live through completion on the owned stream.
