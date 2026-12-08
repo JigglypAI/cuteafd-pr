@@ -216,7 +216,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let device = self.rank.stream.device;
         let _scope = device.enter()?;
         if first.is_none() { self.rank.draft_begin(0, input.tokens.len(), false)?; }
-        let graphed = self.rank.graphs.active()
+        let graphed = !input.batch.prefill
+            && self.rank.graphs.active()
             && first.unwrap_or(0) == 0
             && contiguous_head_rows(&input.heads, input.tokens.len())
             && !(self.rank.cache.mla_format().is_bms() && input.batch.seals_pages());
@@ -370,8 +371,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                     let owned_layer = mla_ordinal;
                     mla_ordinal += 1;
                     {
-                        let attn = rank.rank_view(0, false)?;
-                        let ffn = rank.rank_view(0, true)?;
+                        let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                        let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                         unsafe {
                             rank.run_target_section(
                                 Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()),
@@ -384,8 +385,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         }
                     }
                     if is_local {
-                        let attn = rank.rank_view(0, false)?;
-                        let ffn = rank.rank_view(0, true)?;
+                        let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                        let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                         unsafe {
                             rank.run_section_then(
                                 Key::new(layer, bucket_rows, Section::MlaPostLocal, false),
@@ -398,8 +399,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             )?;
                         }
                     } else {
-                        let attn = rank.rank_view(0, false)?;
-                        let ffn = rank.rank_view(0, true)?;
+                        let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                        let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                         let mut views = None;
                         unsafe {
                             rank.run_target_section(
@@ -442,8 +443,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             )?
                         };
                         if is_local {
-                            let attn = rank.rank_view(0, false)?;
-                            let ffn = rank.rank_view(0, true)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                            let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                             unsafe {
                                 rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaLocal, prev.is_some()),
@@ -458,8 +459,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                 )?;
                             }
                         } else {
-                            let attn = rank.rank_view(0, false)?;
-                            let ffn = rank.rank_view(0, true)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                            let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                             let mut views = None;
                             unsafe {
                                 rank.run_target_section(
@@ -492,12 +493,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         }
                     } else {
                         let compress = {
-                            let attn = rank.rank_view(0, false)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
                             [attn.b("compress_kv")?, attn.b("compress_gate")?]
                         };
                         {
-                            let attn = rank.rank_view(0, false)?;
-                            let ffn = rank.rank_view(0, true)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                            let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                             unsafe {
                                 rank.run_target_section(
                                     Key::new(layer, bucket_rows, Section::HcaPre, prev.is_some()),
@@ -510,8 +511,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             }
                         }
                         if is_local {
-                            let attn = rank.rank_view(0, false)?;
-                            let ffn = rank.rank_view(0, true)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                            let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                             unsafe {
                                 rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaPostLocal, false),
@@ -524,8 +525,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                 )?;
                             }
                         } else {
-                            let attn = rank.rank_view(0, false)?;
-                            let ffn = rank.rank_view(0, true)?;
+                            let attn = rank.rank_view(0, false, super::super::StepPhase::Decode)?;
+                            let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                             let mut views = None;
                             unsafe {
                                 rank.run_target_section(
@@ -558,7 +559,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                 }
                 if has_draft && (40..=42).contains(&layer) {
                     if let Some((p_layer, p_dense)) = land {
-                        let ffn = rank.rank_view(0, true)?;
+                        let ffn = rank.rank_view(0, true, super::super::StepPhase::Decode)?;
                         unsafe {
                             rank.run_target_section(
                                 Key::new(p_layer, bucket_rows, Section::FfnLand, false),
@@ -571,7 +572,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                     }
                 }
             }
-            let final_residual = rank.rank_view(0, false)?.residual;
+            let final_residual = rank.rank_view(0, false, super::super::StepPhase::Decode)?.residual;
             unsafe {
                 rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows, actual_rows)?;
             }

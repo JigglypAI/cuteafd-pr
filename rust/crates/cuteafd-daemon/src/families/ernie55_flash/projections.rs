@@ -1,5 +1,6 @@
 //! Rank-local target or independently retired draft projection owner. No model registration: all
 //! selected program geometries must resolve before the static arena is loaded.
+use super::StepPhase;
 use crate::shared::{
     dense_trellis::{
         CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch, codebook,
@@ -47,11 +48,13 @@ pub(crate) struct RankProjections<'a> {
     rows: usize,
     live_rows: std::cell::Cell<*const u32>,
     narrow: Option<cuteafd_ffi::F32Bf16Narrow<'a>>,
+    decode_rows: usize,
     programs: BTreeMap<String, LinearProgram<'a>>,
     resident: BTreeMap<String, Resident<'a>>,
     tensors: BTreeMap<String, Allocation<'a>>,
     bf16: [DraftProjections<'a>; 2],
     fp8: [Fp8Projections<'a>; 2],
+    fp8_decode: Option<[Fp8Projections<'a>; 2]>,
     pub scratch_layout: ProjectionLayout,
     pub(super) arena: DeviceWeightArena<'a>,
 }
@@ -63,10 +66,11 @@ impl<'a> RankProjections<'a> {
         checkpoint: &Checkpoint,
         plan: &WeightPlan,
         rows: usize,
+        decode_rows: usize,
         admitted_arena: usize,
     ) -> Result<Self> {
         ensure!(
-            plan.arena.bytes() == admitted_arena && rows > 0,
+            plan.arena.bytes() == admitted_arena && rows > 0 && decode_rows > 0,
             "ERNIE target arena/capacity differs from admission"
         );
         let draft = plan.markov_lookup_source.is_some();
@@ -99,10 +103,33 @@ impl<'a> RankProjections<'a> {
                     ProjectionOutput::F32,
                 )?,
             ];
+            let fp8_bf16_shapes = shapes(true, false);
+            let fp8_f32_shapes = shapes(true, true);
             let fp8 = [
-                Fp8Projections::load(programs, &shapes(true, false), rows, ProjectionOutput::Bf16)?,
-                Fp8Projections::load(programs, &shapes(true, true), rows, ProjectionOutput::F32)?,
+                Fp8Projections::load(programs, &fp8_bf16_shapes, rows, ProjectionOutput::Bf16)?,
+                Fp8Projections::load(programs, &fp8_f32_shapes, rows, ProjectionOutput::F32)?,
             ];
+            let fp8_decode = if !draft
+                && decode_rows > 64
+                && (!fp8_bf16_shapes.is_empty() || !fp8_f32_shapes.is_empty())
+            {
+                Some([
+                    Fp8Projections::load_decode_base_only(
+                        programs,
+                        &fp8_bf16_shapes,
+                        decode_rows,
+                        ProjectionOutput::Bf16,
+                    )?,
+                    Fp8Projections::load_decode_base_only(
+                        programs,
+                        &fp8_f32_shapes,
+                        decode_rows,
+                        ProjectionOutput::F32,
+                    )?,
+                ])
+            } else {
+                None
+            };
             let mut bound = BTreeMap::new();
             let mut scratch_layout = ProjectionLayout {
                 rows,
@@ -332,11 +359,13 @@ impl<'a> RankProjections<'a> {
                 rows,
                 live_rows: std::cell::Cell::new(std::ptr::null()),
                 narrow: device.library.f32_bf16_narrow().ok(),
+                decode_rows,
                 programs: bound,
                 resident,
                 tensors,
                 bf16,
                 fp8,
+                fp8_decode,
                 scratch_layout,
                 arena,
             })
@@ -451,10 +480,12 @@ impl<'a> RankProjections<'a> {
     /// # Safety
     /// All operands, lane scratch and the resident arena survive queued work.
     /// Input-split output is F32 (in transformed coordinates for EXL3).
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn project(
         &self,
         stem: &str,
         rows: usize,
+        phase: StepPhase,
         input: Buffer,
         output: Buffer,
         scratch: Option<&ProjectionScratch<'_>>,
@@ -485,7 +516,14 @@ impl<'a> RankProjections<'a> {
                     )?
                 },
                 Resident::Fp8(w, s) => unsafe {
-                    self.fp8[partial].launch_live(
+                    let group = match (phase, &self.fp8_decode) {
+                        (StepPhase::Decode, Some(wide)) => {
+                            ensure!(rows <= self.decode_rows, "{stem}: decode FP8 rows {rows} > {}", self.decode_rows);
+                            &wide[partial]
+                        }
+                        _ => &self.fp8[partial],
+                    };
+                    group.launch_live(
                         input.ptr,
                         w.buffer.ptr,
                         s.buffer.ptr,

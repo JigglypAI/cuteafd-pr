@@ -24,6 +24,7 @@ use super::weights::Hy4RankWeights;
 use crate::families::hy4_common::bms::{self as bms, BmsCache, BmsRank, SealMember};
 use cuteafd_loader::families::hy4_bms::BmsOwners;
 use crate::families::hy4_common::native::{Hy4NativeScratch, HY4_NATIVE_TAGS};
+use crate::families::hy4_common::{head_tile_plan, StepPhase};
 use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::distributed_head::Handoff;
@@ -54,7 +55,7 @@ use cuteafd_loader::families::hy4::execution::{
     context_commit_limit, hy4_context_buffers, hy4_dsa_partial_scratch_bytes,
     hy4_peer_ffn_routed_offset, hy4_peer_slot_sizes, mla_split_scratch_bytes,
     wave_metadata_layout_for_rank, ContextStagingLayout, IndexTopkScratch, SharedScratchLayout,
-    WaveScratchLayout, CONTEXT_COMMIT_PLANES, INDEX_PAGE_BYTES, WAVE_METADATA,
+    WaveScratchLayout, CONTEXT_COMMIT_PLANES, HEAD_TILE_ROWS, INDEX_PAGE_BYTES, WAVE_METADATA,
     WAVE_METADATA_CONTEXT,
 };
 use cuteafd_loader::families::hy4::Hy4Config;
@@ -62,7 +63,7 @@ use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::families::hy4_common::PAGE_ROWS;
 use cuteafd_loader::formats::mapped_table::ReadPriority;
 use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
-use cuteafd_loader::placement::families::hy4::DECODE_ROWS;
+use cuteafd_loader::placement::families::hy4::{DECODE_ROWS, WIDE_DECODE_ROWS};
 use cuteafd_loader::placement::AttentionPlacement;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
 use cuteafd_loader::serving_capacity::decode_graph_key::decode_page_stride;
@@ -94,7 +95,12 @@ const PEER_SLOT_FFN: usize = 1;
 pub(crate) enum HeadMode {
     None,
     LastPerSeq,
+    /// Stream `<= HEAD_TILE_ROWS`-row tiles starting from `first_row` through `head_logits_f32[0..count]`
+    /// (for prefill scoring / golden spans that consume each tile before the next reuses row 0).
     Suffix(usize),
+    /// Project all `0..batch.rows` (`<= decode_rows <= head_logits_rows`) in `<= HEAD_TILE_ROWS`-row
+    /// tiles into disjoint contiguous slices `head_logits_f32[tile_off .. tile_off + count]`.
+    Contiguous,
 }
 
 fn routed_f32_input(
@@ -683,6 +689,7 @@ fn launch_proj_out(
     stem: &str,
     bf16_prog: &Program<'_>,
     rows: usize,
+    phase: StepPhase,
     input: CuteafdDeviceBuffer,
     output: CuteafdDeviceBuffer,
 ) -> Result<()> {
@@ -693,7 +700,7 @@ fn launch_proj_out(
             .as_ref()
             .and_then(|n| n.scratch.as_ref())
             .context("Hy4 native core missing scratch")?;
-        return linear.launch(rows, input, output, scratch, r.stream.raw);
+        return linear.launch(rows, phase, input, output, scratch, r.stream.raw);
     }
     // SAFETY: caller ensures device active and all buffers live through stream drain.
     unsafe {
@@ -709,6 +716,7 @@ fn launch_proj_kv_a(
     r: &RankRuntime<'_>,
     stem: &str,
     rows: usize,
+    phase: StepPhase,
     input: CuteafdDeviceBuffer,
     output_576: CuteafdDeviceBuffer,
 ) -> Result<()> {
@@ -719,7 +727,7 @@ fn launch_proj_kv_a(
             .as_ref()
             .and_then(|n| n.scratch.as_ref())
             .context("Hy4 native core missing scratch")?;
-        linear.launch(rows, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?;
+        linear.launch(rows, phase, input, r.shared.kv_a_padded.buffer, scratch, r.stream.raw)?;
         // SAFETY: kv_a_padded [rows, 640] BF16 and output_576 [rows, 576] BF16 are disjoint.
         return unsafe {
             r.device.library.copy_d2d_2d_async(
@@ -750,6 +758,7 @@ fn launch_proj_split(
     stem: &str,
     bf16_prog: &Program<'_>,
     rows: usize,
+    phase: StepPhase,
     input: CuteafdDeviceBuffer,
     out_bf16: CuteafdDeviceBuffer,
     out_f32: CuteafdDeviceBuffer,
@@ -762,9 +771,9 @@ fn launch_proj_split(
             .and_then(|n| n.scratch.as_ref())
             .context("Hy4 native core missing scratch")?;
         return if gpus == 1 {
-            linear.launch(rows, input, out_bf16, scratch, r.stream.raw)
+            linear.launch(rows, phase, input, out_bf16, scratch, r.stream.raw)
         } else {
-            linear.partial(rows, input, out_f32, scratch, r.stream.raw)
+            linear.partial(rows, phase, input, out_f32, scratch, r.stream.raw)
         };
     }
     let out = if gpus == 1 { out_bf16 } else { out_f32 };
@@ -791,7 +800,7 @@ fn launch_rank_lm_head(
             .as_ref()
             .and_then(|n| n.head_scratch.as_ref())
             .context("Hy4 native head missing head_scratch")?;
-        return linear.launch(count, input, out_f32, scratch, r.stream.raw);
+        return linear.launch(count, StepPhase::Decode, input, out_f32, scratch, r.stream.raw);
     }
     let head = r.weights.head.as_ref().context("Hy4 rank missing BF16 VocabularyHead")?;
     let head_w = r.weights.weight("lm_head")?;
@@ -842,6 +851,7 @@ impl<'a> RankRuntime<'a> {
         local_heads: usize,
         wave_slot: usize,
         rows: usize,
+        phase: StepPhase,
         use_a: bool,
         fused_prev_post: Option<bool>,
         kv_cache_buf: CuteafdDeviceBuffer,
@@ -892,6 +902,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.self_attn.q_a_proj"),
                 &self.programs.proj_q_a,
                 rows,
+                phase,
                 w.y.buffer,
                 self.shared.q_a.buffer,
             )?;
@@ -899,6 +910,7 @@ impl<'a> RankRuntime<'a> {
                 self,
                 &format!("{p}.self_attn.kv_a_proj_with_mqa"),
                 rows,
+                phase,
                 w.y.buffer,
                 self.shared.kv_a.buffer,
             )?;
@@ -925,6 +937,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.self_attn.q_b_proj"),
                 &self.programs.proj_q_b_dsa,
                 rows,
+                phase,
                 self.shared.q_resid.buffer,
                 self.shared.q_raw.buffer,
             )?;
@@ -944,6 +957,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.self_attn.linear_gate"),
                 &self.programs.proj_linear_gate_dsa,
                 rows,
+                phase,
                 w.y.buffer,
                 self.shared.gate.buffer,
             )?;
@@ -1056,6 +1070,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.self_attn.q_a_proj"),
                 &self.programs.proj_q_a,
                 rows,
+                StepPhase::Prefill,
                 w.y.buffer,
                 self.shared.q_a.buffer,
             )?;
@@ -1063,6 +1078,7 @@ impl<'a> RankRuntime<'a> {
                 self,
                 &format!("{p}.self_attn.kv_a_proj_with_mqa"),
                 rows,
+                StepPhase::Prefill,
                 w.y.buffer,
                 self.shared.kv_a.buffer,
             )?;
@@ -1071,6 +1087,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.self_attn.linear_gate"),
                 &self.programs.proj_linear_gate_dsa,
                 rows,
+                StepPhase::Prefill,
                 w.y.buffer,
                 self.shared.gate.buffer,
             )?;
@@ -1263,7 +1280,7 @@ impl<'a> RankRuntime<'a> {
         }
     }
 
-    fn dsa_context_gate_uv_o(&self, p: &str, layer: usize, rows: usize) -> Result<()> {
+    fn dsa_context_gate_uv_o(&self, p: &str, layer: usize, rows: usize, phase: StepPhase) -> Result<()> {
         let ctx_progs = self
             .programs
             .context
@@ -1289,13 +1306,14 @@ impl<'a> RankRuntime<'a> {
             &format!("{p}.self_attn.o_proj"),
             &self.programs.proj_o_dsa,
             rows,
+            phase,
             self.shared.uv_out.buffer,
             self.shared.delta.buffer,
             self.shared.delta_f32.buffer,
         )
     }
 
-    fn attn_out(&self, p: &str, layer: usize, gpus: usize, local_heads: usize, rows: usize) -> Result<()> {
+    fn attn_out(&self, p: &str, layer: usize, gpus: usize, local_heads: usize, rows: usize, phase: StepPhase) -> Result<()> {
         let (_, w_uv) = self.weights.kv_b_absorbed(layer, local_heads)?;
         let sink = self
             .weights
@@ -1303,7 +1321,7 @@ impl<'a> RankRuntime<'a> {
             .ptr;
         // SAFETY: arena weights and scratch live through stream drain.
         unsafe {
-            self.programs.mla_sink_gate_uv_dsa.launch(
+            self.programs.mla_sink_gate_uv_dsa(phase).launch(
                 &[
                     self.shared.attn_out.buffer.ptr,
                     w_uv,
@@ -1322,6 +1340,7 @@ impl<'a> RankRuntime<'a> {
             &format!("{p}.self_attn.o_proj"),
             &self.programs.proj_o_dsa,
             rows,
+            phase,
             self.shared.uv_out.buffer,
             self.shared.delta.buffer,
             self.shared.delta_f32.buffer,
@@ -1357,7 +1376,7 @@ impl<'a> RankRuntime<'a> {
         }
     }
 
-    fn dense_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize) -> Result<()> {
+    fn dense_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize, phase: StepPhase) -> Result<()> {
         let w = &self.waves[wave_slot];
         let s_rows = [Scalar::I32(rows as i32)];
         launch_proj_out(
@@ -1365,6 +1384,7 @@ impl<'a> RankRuntime<'a> {
             &format!("{p}.mlp.gate_proj"),
             &self.programs.proj_dense_gate_up,
             rows,
+            phase,
             w.y.buffer,
             self.shared.ffn_gate.buffer,
         )?;
@@ -1373,6 +1393,7 @@ impl<'a> RankRuntime<'a> {
             &format!("{p}.mlp.up_proj"),
             &self.programs.proj_dense_gate_up,
             rows,
+            phase,
             w.y.buffer,
             self.shared.ffn_up.buffer,
         )?;
@@ -1394,6 +1415,7 @@ impl<'a> RankRuntime<'a> {
             &format!("{p}.mlp.down_proj"),
             &self.programs.proj_dense_down,
             rows,
+            phase,
             self.shared.ffn_act.buffer,
             self.shared.delta.buffer,
             self.shared.delta_f32.buffer,
@@ -1408,17 +1430,25 @@ impl<'a> RankRuntime<'a> {
         wave_slot: usize,
         rows: usize,
         routed_scaling_factor: f32,
+        phase: StepPhase,
     ) -> Result<()> {
-        self.moe_router(p, wave_slot, rows, routed_scaling_factor)?;
-        self.shared_ffn(p, gpus, wave_slot, rows)
+        self.moe_router(p, wave_slot, rows, routed_scaling_factor, phase)?;
+        self.shared_ffn(p, gpus, wave_slot, rows, phase)
     }
 
-    fn moe_router(&self, p: &str, wave_slot: usize, rows: usize, routed_scaling_factor: f32) -> Result<()> {
+    fn moe_router(
+        &self,
+        p: &str,
+        wave_slot: usize,
+        rows: usize,
+        routed_scaling_factor: f32,
+        phase: StepPhase,
+    ) -> Result<()> {
         let w = &self.waves[wave_slot];
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: all buffers live through stream drain.
         unsafe {
-            self.programs.proj_router.launch(
+            self.programs.proj_router(phase).launch(
                 &[
                     w.y.buffer.ptr,
                     self.weights.weight(&format!("{p}.mlp.gate"))?.ptr,
@@ -1476,7 +1506,7 @@ impl<'a> RankRuntime<'a> {
         Ok(())
     }
 
-    fn shared_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize) -> Result<()> {
+    fn shared_ffn(&self, p: &str, gpus: usize, wave_slot: usize, rows: usize, phase: StepPhase) -> Result<()> {
         let w = &self.waves[wave_slot];
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: all buffers live through stream drain.
@@ -1486,6 +1516,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.mlp.shared_experts.gate_proj"),
                 &self.programs.proj_shared_gate_up,
                 rows,
+                phase,
                 w.y.buffer,
                 self.shared.ffn_gate.buffer,
             )?;
@@ -1494,6 +1525,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.mlp.shared_experts.up_proj"),
                 &self.programs.proj_shared_gate_up,
                 rows,
+                phase,
                 w.y.buffer,
                 self.shared.ffn_up.buffer,
             )?;
@@ -1512,6 +1544,7 @@ impl<'a> RankRuntime<'a> {
                 &format!("{p}.mlp.shared_experts.down_proj"),
                 &self.programs.proj_shared_down,
                 rows,
+                phase,
                 self.shared.ffn_act.buffer,
                 w.shared_out.buffer,
                 w.shared_f32.buffer,
@@ -1927,8 +1960,8 @@ impl<'a> Hy4Engine<'a> {
         media: crate::shared::vision::push::Contribution,
     ) -> Result<Self> {
         ensure!(
-            (1..=DECODE_ROWS as usize).contains(&decode_rows),
-            "Hy4 split-K decode exports cover at most {DECODE_ROWS} rows; got {decode_rows}"
+            (1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
+            "Hy4 split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}"
         );
         let max_rows = unit_rows.max(decode_rows);
         let gpus = devices.len();
@@ -1976,10 +2009,20 @@ impl<'a> Hy4Engine<'a> {
             .then(|| BmsOwners::new("hy4", 0, cfg.layers, max_sequences, decode_rows, max_rows, prefill_waves))
             .transpose()?;
         let head_rows = max_rows.min(DECODE_ROWS as usize);
-        let index_topk = IndexTopkScratch::resolve(manifest_path, gpus, context_split, admitted_context)?;
+        let index_topk =
+            IndexTopkScratch::resolve_for_rows(manifest_path, gpus, context_split, admitted_context, decode_rows)?;
         let weights_all = match preloaded_weights {
             Some(pre) => pre,
-            None => Hy4RankWeights::load_all(devices, programs, checkpoint, &cfg, max_rows, head_rows, media)?,
+            None => Hy4RankWeights::load_all(
+                devices,
+                programs,
+                checkpoint,
+                &cfg,
+                max_rows,
+                decode_rows,
+                head_rows,
+                media,
+            )?,
         };
         let max_seq_pages = admitted_context.div_ceil(PAGE_ROWS).max(16);
 
@@ -2030,7 +2073,7 @@ impl<'a> Hy4Engine<'a> {
             let stream = Rc::new(Stream::new(device)?);
             let progs = match preloaded_programs.as_mut() {
                 Some(pre) => pre.remove(0),
-                None => device.run(|| Hy4Programs::load(programs, gpus, kv_format, context_split))?,
+                None => device.run(|| Hy4Programs::load(programs, gpus, kv_format, context_split, decode_rows))?,
             };
             let sms = device.run(|| device.library.sm_count())?;
             let mla_splits = MlaSplitPlan::new(&progs, max_context, decode_rows, sms)?;
@@ -3810,6 +3853,7 @@ impl<'a> Hy4Engine<'a> {
                                 &format!("{}.self_attn.q_b_proj", self.p),
                                 &r.programs.proj_q_b_dsa,
                                 n,
+                                StepPhase::Prefill,
                                 q_resid,
                                 q_raw,
                             )?;
@@ -4130,7 +4174,7 @@ impl<'a> Hy4Engine<'a> {
                             return Ok(());
                         }
                         self.r.device.run(|| {
-                            self.r.attn_out(self.p, self.layer, 2, self.local_heads, self.rows)
+                            self.r.attn_out(self.p, self.layer, 2, self.local_heads, self.rows, StepPhase::Prefill)
                         })
                     }
                 }
@@ -4447,8 +4491,9 @@ impl<'a> Hy4Engine<'a> {
             }
         }
 
+        let phase = StepPhase::from_decode(batch.decode_attention);
         for r in &self.ranks {
-            r.device.run(|| r.dsa_context_gate_uv_o(p, layer, rows))?;
+            r.device.run(|| r.dsa_context_gate_uv_o(p, layer, rows, phase))?;
         }
         if full_idx.is_some() {
             self.capture_draft_recall_context_split(layer, batch)?;
@@ -4579,6 +4624,7 @@ impl<'a> Hy4Engine<'a> {
         let wave_slot = batch.wave_slot;
         let full_idx = self.full_index_of.get(&layer).copied();
         let decode_attention = batch.decode_attention;
+        let phase = StepPhase::from_decode(decode_attention);
         let is_dense = self.cfg.dense_layer[layer];
         let routed_scale = self.cfg.routed_scaling_factor as f32;
         let skip_routed = self.skip_routed_experts;
@@ -4626,7 +4672,7 @@ impl<'a> Hy4Engine<'a> {
                                     )?;
                                 }
                                 r.attn_pre(
-                                    &p, layer, Some(fidx), local_heads, wave_slot, rows, use_a,
+                                    &p, layer, Some(fidx), local_heads, wave_slot, rows, phase, use_a,
                                     fused_prev_post, kv_cache_buf,
                                 )
                             })
@@ -4642,12 +4688,12 @@ impl<'a> Hy4Engine<'a> {
                         || {
                             r.device.run(|| {
                                 r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, 1, local_heads, rows)?;
+                                r.attn_out(&p, layer, 1, local_heads, rows, phase)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                                 if is_dense {
-                                    r.dense_ffn(&p, 1, wave_slot, rows)?;
+                                    r.dense_ffn(&p, 1, wave_slot, rows, phase)?;
                                 } else {
-                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale)?;
+                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale, phase)?;
                                     r.local_exl3(layer, 1, rows, skip_routed)?;
                                     r.record_expert_usage_local(
                                         usage, count_usage, skip_routed, false, layer, usage_phase, rows,
@@ -4671,16 +4717,16 @@ impl<'a> Hy4Engine<'a> {
                                     )?;
                                 }
                                 r.attn_pre(
-                                    &p, layer, None, local_heads, wave_slot, rows, use_a,
+                                    &p, layer, None, local_heads, wave_slot, rows, phase, use_a,
                                     fused_prev_post, kv_cache_buf,
                                 )?;
                                 r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, 1, local_heads, rows)?;
+                                r.attn_out(&p, layer, 1, local_heads, rows, phase)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                                 if is_dense {
-                                    r.dense_ffn(&p, 1, wave_slot, rows)?;
+                                    r.dense_ffn(&p, 1, wave_slot, rows, phase)?;
                                 } else {
-                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale)?;
+                                    r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale, phase)?;
                                     r.local_exl3(layer, 1, rows, skip_routed)?;
                                     r.record_expert_usage_local(
                                         usage, count_usage, skip_routed, false, layer, usage_phase, rows,
@@ -4723,16 +4769,16 @@ impl<'a> Hy4Engine<'a> {
                                     )?;
                                 }
                                 r.attn_pre(
-                                    &p, layer, full_idx, local_heads, wave_slot, rows, use_a,
+                                    &p, layer, full_idx, local_heads, wave_slot, rows, phase, use_a,
                                     fused_prev_post, kv_cache_buf,
                                 )?;
                                 if let Some(fidx) = full_idx {
                                     Self::run_full_indexer_topk(r, fidx, batch)?;
                                 }
                                 r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, 1, local_heads, rows)?;
+                                r.attn_out(&p, layer, 1, local_heads, rows, phase)?;
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
-                                r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                                r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
                                 r.record_expert_usage_local(
                                     usage, count_usage, skip_routed, false, layer, usage_phase, rows,
                                 )
@@ -4764,7 +4810,7 @@ impl<'a> Hy4Engine<'a> {
                                 )?;
                             }
                             r.attn_pre(
-                                &p, layer, full_idx, local_heads, wave_slot, rows, use_a,
+                                &p, layer, full_idx, local_heads, wave_slot, rows, phase, use_a,
                                 fused_prev_post, kv_cache_buf,
                             )
                         })
@@ -4792,7 +4838,7 @@ impl<'a> Hy4Engine<'a> {
                         || {
                             r.device.run(|| {
                                 r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
-                                r.attn_out(&p, layer, gpus, local_heads, rows)
+                                r.attn_out(&p, layer, gpus, local_heads, rows, phase)
                             })
                         },
                     )?;
@@ -4830,7 +4876,7 @@ impl<'a> Hy4Engine<'a> {
                 let kv_cache_buf = r.cache.dsa_kv_layer(layer)?;
                 r.device.run(|| {
                     r.attn_pre(
-                        &p, layer, full_idx, local_heads, wave_slot, rows, use_a,
+                        &p, layer, full_idx, local_heads, wave_slot, rows, phase, use_a,
                         fused_prev_post, kv_cache_buf,
                     )
                 })?;
@@ -4843,7 +4889,7 @@ impl<'a> Hy4Engine<'a> {
                 let kv_cache_buf = r.cache.dsa_kv_layer(layer)?;
                 r.device.run(|| {
                     r.attn_pre(
-                        &p, layer, full_idx, local_heads, wave_slot, rows, use_a,
+                        &p, layer, full_idx, local_heads, wave_slot, rows, phase, use_a,
                         fused_prev_post, kv_cache_buf,
                     )
                 })?;
@@ -4857,7 +4903,7 @@ impl<'a> Hy4Engine<'a> {
                 r.device.run(|| {
                     r.dsa_attn(kv_cache_buf, wave_slot, rows, decode_attention)?;
                     if let Some((seals, sealer)) = seals { seals.after_attention(sealer, layer)?; }
-                    r.attn_out(&p, layer, gpus, local_heads, rows)
+                    r.attn_out(&p, layer, gpus, local_heads, rows, phase)
                 })?;
             }
         }
@@ -4928,6 +4974,7 @@ impl<'a> Hy4Engine<'a> {
         let count_usage = self.count_expert_usage;
         let skip_routed = self.skip_routed_experts;
         let usage_phase = batch.usage_phase;
+        let phase = StepPhase::from_decode(batch.decode_attention);
         let attn_recv = if reduce_attn {
             let ex = self.peer_exchange()?;
             [ex.recv(0, PEER_SLOT_ATTN)?, ex.recv(1, PEER_SLOT_ATTN)?]
@@ -4952,14 +4999,14 @@ impl<'a> Hy4Engine<'a> {
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                             }
                             if local_experts {
-                                r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale)?;
+                                r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
                             } else if rank == 0 {
-                                r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                                r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
                             } else {
                                 // TP2 Spark-routed rank 1 does not run the router or Spark send;
                                 // fuse its shared FFN into `SparkRouter` (matching GLM 5.3) so it
                                 // overlaps rank 0's router + Spark RTT in one graph executable.
-                                r.shared_ffn(&p, gpus, wave_slot, rows)?;
+                                r.shared_ffn(&p, gpus, wave_slot, rows, phase)?;
                             }
                             if rank == 0 {
                                 r.record_expert_usage_local(
@@ -4991,9 +5038,9 @@ impl<'a> Hy4Engine<'a> {
                     r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                 }
                 if local_experts {
-                    r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale)?;
+                    r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
                 } else if rank == 0 {
-                    r.moe_router(&p, wave_slot, rows, routed_scale)?;
+                    r.moe_router(&p, wave_slot, rows, routed_scale, phase)?;
                 }
                 Ok(())
             })?;
@@ -5016,11 +5063,12 @@ impl<'a> Hy4Engine<'a> {
         let p = format!("model.layers.{layer}");
         let rows = batch.rows;
         let gpus = self.ranks.len();
+        let phase = StepPhase::from_decode(batch.decode_attention);
         for (rank, r) in self.ranks.iter().enumerate() {
             if batch.graphed && rank == 1 {
                 continue;
             }
-            r.device.run(|| r.shared_ffn(&p, gpus, batch.wave_slot, rows))?;
+            r.device.run(|| r.shared_ffn(&p, gpus, batch.wave_slot, rows, phase))?;
         }
         Ok(())
     }
@@ -5125,6 +5173,7 @@ impl<'a> Hy4Engine<'a> {
         let usage = self.expert_usage.as_ref();
         let count_usage = self.count_expert_usage;
         let usage_phase = batch.usage_phase;
+        let phase = StepPhase::from_decode(batch.decode_attention);
         let attn_recv = if reduce_attn {
             let ex = self.peer_exchange()?;
             [ex.recv(0, PEER_SLOT_ATTN)?, ex.recv(1, PEER_SLOT_ATTN)?]
@@ -5150,7 +5199,7 @@ impl<'a> Hy4Engine<'a> {
                                 if deferred {
                                     r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                                 }
-                                r.dense_ffn(&p, gpus, wave_slot, rows)
+                                r.dense_ffn(&p, gpus, wave_slot, rows, phase)
                             })
                         },
                     )?;
@@ -5165,7 +5214,7 @@ impl<'a> Hy4Engine<'a> {
                         if deferred {
                             r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                         }
-                        r.dense_ffn(&p, gpus, wave_slot, rows)
+                        r.dense_ffn(&p, gpus, wave_slot, rows, phase)
                     })?;
                 }
             }
@@ -5194,7 +5243,7 @@ impl<'a> Hy4Engine<'a> {
                             if deferred {
                                 r.post_attn_ihc(&p, wave_slot, rows, use_a)?;
                             }
-                            r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale)?;
+                            r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
                             r.local_exl3(layer, gpus, rows, skip_routed)?;
                             if rank == 0 {
                                 r.record_expert_usage_local(
@@ -5240,12 +5289,31 @@ impl<'a> Hy4Engine<'a> {
     }
 
     fn project_head_tile(&self, wave_slot: usize, y_row_off: usize, count: usize) -> Result<DeviceLogits> {
+        self.project_head_tile_at(wave_slot, y_row_off, 0, count)
+    }
+
+    fn project_head_tile_at(
+        &self,
+        wave_slot: usize,
+        y_row_off: usize,
+        dst_row_off: usize,
+        count: usize,
+    ) -> Result<DeviceLogits> {
         let r0 = &self.ranks[0];
         let input = slice_buf(r0.waves[wave_slot].y.buffer, y_row_off * H * 2, count * H * 2)?;
-        self.project_head_buf(input, count)
+        self.project_head_buf_at(input, dst_row_off, count)
     }
 
     fn project_head_buf(&self, input: CuteafdDeviceBuffer, count: usize) -> Result<DeviceLogits> {
+        self.project_head_buf_at(input, 0, count)
+    }
+
+    fn project_head_buf_at(
+        &self,
+        input: CuteafdDeviceBuffer,
+        dst_row_off: usize,
+        count: usize,
+    ) -> Result<DeviceLogits> {
         ensure!(count > 0 && count <= 64, "Hy4 head tile count {count} outside 1..=64");
         let r0 = &self.ranks[0];
         let vocab = self.cfg.vocab_size;
@@ -5255,12 +5323,10 @@ impl<'a> Hy4Engine<'a> {
             .as_ref()
             .context("Hy4 rank 0 missing head_logits_f32")?
             .buffer;
+        let dst_pitch = vocab * 4;
+        let dst_out = slice_buf(head_out, dst_row_off * dst_pitch, count * dst_pitch)?;
         if self.ranks.len() == 1 {
-            let out_buf = CuteafdDeviceBuffer {
-                bytes: count * vocab * 4,
-                ..head_out
-            };
-            r0.device.run(|| launch_rank_lm_head(r0, count, input, out_buf))?;
+            r0.device.run(|| launch_rank_lm_head(r0, count, input, dst_out))?;
         } else {
             let r1 = &self.ranks[1];
             let w1 = &r1.waves[0];
@@ -5287,12 +5353,12 @@ impl<'a> Hy4Engine<'a> {
                 || launch_rank_lm_head(r0, count, input, out0_buf),
                 || launch_rank_lm_head(r1, count, x1_buf, out1_buf),
                 || {
-                    let dst_pitch = vocab * 4;
                     let src_pitch = local_v * 4;
-                    // SAFETY: rank 0 and rank 1 projections finished before gather; disjoint columns.
+                    // SAFETY: rank 0 and rank 1 projections finished before gather; disjoint columns
+                    // inside the admitted `dst_row_off..dst_row_off + count` slice of `head_logits_f32`.
                     unsafe {
                         r0.device.library.copy_d2d_2d_async(
-                            head_out,
+                            dst_out,
                             dst_pitch,
                             out0_buf,
                             src_pitch,
@@ -5302,16 +5368,16 @@ impl<'a> Hy4Engine<'a> {
                         )?;
                     }
                     let dst_right = CuteafdDeviceBuffer {
-                        ptr: head_out.ptr.cast::<u8>().wrapping_add(src_pitch).cast(),
-                        bytes: head_out.bytes - src_pitch,
-                        ..head_out
+                        ptr: dst_out.ptr.cast::<u8>().wrapping_add(src_pitch).cast(),
+                        bytes: dst_out.bytes - src_pitch,
+                        ..dst_out
                     };
                     handoff.copy_columns(dst_right, out1_buf, count, dst_pitch, src_pitch, src_pitch)
                 },
             )?;
         }
         Ok(DeviceLogits {
-            ptr: head_out.ptr,
+            ptr: dst_out.ptr,
             rows: count,
             vocab,
             stride: vocab,
@@ -5341,8 +5407,16 @@ impl<'a> Hy4Engine<'a> {
             };
             let skip_routed = self.skip_routed_experts;
             let routed_off = self.ffn_routed_recv_offset;
-            if batch.graphed && mode == HeadMode::Suffix(0) && batch.rows > 0 {
+            if batch.graphed && matches!(mode, HeadMode::Contiguous | HeadMode::Suffix(0)) && batch.rows > 0 {
                 let rows = batch.rows;
+                let retain_contiguous = mode == HeadMode::Contiguous;
+                if retain_contiguous {
+                    ensure!(
+                        rows <= self.decode_rows,
+                        "Hy4 contiguous head rows {rows} exceed admitted decode_rows {}",
+                        self.decode_rows
+                    );
+                }
                 let r_cur = if batch.use_a { w0.r_a.buffer } else { w0.r_b.buffer };
                 r0.graphs.run(
                     GraphKey::with_prev_ffn(prev.layer, rows, GraphSection::Tail, true),
@@ -5378,10 +5452,9 @@ impl<'a> Hy4Engine<'a> {
                     self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
                 }
                 self.capture_draft_hidden_full(wave_slot, batch)?;
-                for tile_off in (0..rows).step_by(64) {
-                    let count = (rows - tile_off).min(64);
-                    let logits = self.project_head_tile(wave_slot, tile_off, count)?;
-                    on_tile(tile_off, logits)?;
+                for (src_off, dst_off, count) in head_tile_plan(rows, HEAD_TILE_ROWS, retain_contiguous)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(src_off, logits)?;
                 }
                 return Ok(());
             }
@@ -5456,6 +5529,38 @@ impl<'a> Hy4Engine<'a> {
                 let logits = self.project_head_tile(wave_slot, 0, count)?;
                 on_tile(0, logits)
             }
+            HeadMode::Contiguous => {
+                let total = batch.rows;
+                ensure!(
+                    total > 0 && total <= self.decode_rows,
+                    "Hy4 contiguous head rows {total} outside 1..={}",
+                    self.decode_rows
+                );
+                r0.device.run(|| unsafe {
+                    r0.programs.hc_head.launch(
+                        &[
+                            r_cur.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_fn")?.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_scale")?.ptr,
+                            r0.weights.buf("model.hc_head.hc_head_base")?.ptr,
+                            r0.weights.buf("model.norm.weight")?.ptr,
+                            r0.shared.delta.buffer.ptr,
+                            w0.y.buffer.ptr,
+                        ],
+                        &[Scalar::I32(total as i32)],
+                        r0.stream.raw,
+                    )
+                })?;
+                if batch.dump_rows > 0 {
+                    self.dump_bf16("hc_head_y", w0.y.buffer, batch.dump_rows * H)?;
+                }
+                self.capture_draft_hidden_full(wave_slot, batch)?;
+                for (src_off, dst_off, count) in head_tile_plan(total, HEAD_TILE_ROWS, true)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(src_off, logits)?;
+                }
+                Ok(())
+            }
             HeadMode::Suffix(first_row) => {
                 ensure!(first_row <= batch.rows, "Hy4 head suffix {first_row} > rows {}", batch.rows);
                 let total = batch.rows - first_row;
@@ -5484,10 +5589,9 @@ impl<'a> Hy4Engine<'a> {
                 if first_row == 0 {
                     self.capture_draft_hidden_full(wave_slot, batch)?;
                 }
-                for tile_off in (0..total).step_by(64) {
-                    let count = (total - tile_off).min(64);
-                    let logits = self.project_head_tile(wave_slot, tile_off, count)?;
-                    on_tile(first_row + tile_off, logits)?;
+                for (src_off, dst_off, count) in head_tile_plan(total, HEAD_TILE_ROWS, false)? {
+                    let logits = self.project_head_tile_at(wave_slot, src_off, dst_off, count)?;
+                    on_tile(first_row + src_off, logits)?;
                 }
                 Ok(())
             }
@@ -6109,7 +6213,7 @@ mod tests {
             .split("fn run_spark_shared_ffn(").next().unwrap();
         let graphed_frontend = frontend.split("if batch.graphed {").nth(1).unwrap()
             .split("return Ok(());").next().unwrap();
-        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, rows)?;"),
+        assert!(graphed_frontend.contains("r.shared_ffn(&p, gpus, wave_slot, rows, phase)?;"),
             "TP2 graphed SparkRouter must fuse rank-1 shared_ffn");
 
         let shared = prod.split("fn run_spark_shared_ffn(").nth(1).unwrap()

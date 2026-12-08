@@ -1,5 +1,5 @@
 //! Native HCA, mHC and latent-MoE producers shared by target layers and bundled draft stages.
-use super::{forward::{FfnBuffers, HcaOutput, view}, native::NativeTarget, projections::RankProjections};
+use super::{StepPhase, forward::{FfnBuffers, HcaOutput, view}, native::NativeTarget, projections::RankProjections};
 use crate::shared::{dense_trellis::ProjectionScratch, memory::device::{Device, Stream}};
 use anyhow::{Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps, programs::{BoundProgram, Programs}};
@@ -123,6 +123,7 @@ pub(super) struct BlockOps<'r, 'a> {
     pub rank: usize,
     pub ranks: usize,
     pub rows: usize,
+    pub phase: StepPhase,
     pub namespace: &'static str,
 }
 impl BlockOps<'_, '_> {
@@ -154,6 +155,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{a}.linear_q_down_proj"),
                 rows,
+                self.phase,
                 x,
                 down,
                 scratch,
@@ -171,6 +173,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{a}.linear_q_up_proj"),
                 rows,
+                self.phase,
                 latent,
                 raw,
                 scratch,
@@ -369,11 +372,12 @@ impl BlockOps<'_, '_> {
                         self.weights.layout(&stem)?.shape == [1024, 4096],
                         "HCA group geometry"
                     );
-                    self.weights.project(&stem, rows, input, output, scratch, stream)
+                    self.weights.project(&stem, rows, self.phase, input, output, scratch, stream)
                 })?;
             self.weights.project(
                 &format!("{a}.gate_proj"),
                 rows,
+                self.phase,
                 b.q_latent,
                 b.gate_logits,
                 scratch,
@@ -384,6 +388,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{a}.o_proj"),
                 rows,
+                self.phase,
                 b.gated,
                 b.output,
                 scratch,
@@ -424,9 +429,9 @@ impl BlockOps<'_, '_> {
         let width = self.weights.layout(&format!("{base}.{gate}"))?.shape[0];
         self.device.run(|| unsafe {
             self.weights
-                .project(&format!("{base}.{gate}"), rows, x, b.gate, scratch, stream)?;
+                .project(&format!("{base}.{gate}"), rows, self.phase, x, b.gate, scratch, stream)?;
             self.weights
-                .project(&format!("{base}.{up}"), rows, x, b.up, scratch, stream)?;
+                .project(&format!("{base}.{up}"), rows, self.phase, x, b.up, scratch, stream)?;
             if let Some((live, header)) = self.live.and_then(|live| live.header.get().map(|h| (live, h))) {
                 live.rowwise.borrow().as_ref().ok_or_else(|| anyhow::anyhow!("ERNIE missing live rowwise binding"))?
                     .situ(b.gate, b.up, b.activated, rows, width, header, stream.raw)?;
@@ -436,6 +441,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{base}.{down}"),
                 rows,
+                self.phase,
                 b.activated,
                 b.output,
                 scratch,
@@ -481,6 +487,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{p}.fc1_latent_proj"),
                 rows,
+                self.phase,
                 x,
                 latent,
                 scratch,
@@ -544,6 +551,7 @@ impl BlockOps<'_, '_> {
             self.weights.project(
                 &format!("{p}.fc2_latent_proj"),
                 rows,
+                self.phase,
                 normalized,
                 output,
                 scratch,

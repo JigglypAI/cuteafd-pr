@@ -2,7 +2,7 @@
 use anyhow::Result;
 use cuteafd_ffi::programs::{BoundProgram, Programs};
 pub(crate) use cuteafd_loader::families::ernie55_flash::programs::{
-    Contract, TARGET_CONTRACTS, rank_contracts, draft_contracts,
+    Contract, TARGET_CONTRACTS, draft_contracts, rank_contracts, wide_rank_contracts,
 };
 
 #[cfg(test)]
@@ -58,6 +58,44 @@ mod tests {
             spec.scratch = [("scratch".into(), per_row * u64::from(capacity))].into();
             spec.geometry["runtime_sm_count"] = serde_json::json!(false);
             assert!(contract.validate(&spec, 64).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_hca_m128_contracts_require_128_capacity_and_max_rows() {
+        for (tp, name, heads, per_row) in [
+            (1usize, "ernie55f_hca64_m128", 64usize, 526_336u64),
+            (2usize, "ernie55f_hca32_m128", 32usize, 263_168u64),
+        ] {
+            let contracts = wide_rank_contracts(tp).unwrap();
+            assert_eq!(contracts.len(), 1);
+            let contract = contracts[0];
+            assert_eq!(contract.name, name);
+            let mut spec = ProgramSpec {
+                name: name.into(),
+                pointers: contract.pointers.iter().map(|s| (*s).to_owned()).collect(),
+                scalar_kinds: b"ii".to_vec(),
+                scratch: [("scratch".into(), per_row * 128)].into(),
+                capacity_rows: 128,
+                geometry: serde_json::json!({
+                    "heads": heads,
+                    "compress_ratio": 128,
+                    "window": 128,
+                    "max_splits": 4,
+                    "split_chunk": 64,
+                    "partial_fmt": "fp32",
+                    "runtime_sm_count": true,
+                    "max_rows": 128,
+                }),
+            };
+            contract.validate(&spec, 128).unwrap();
+            spec.capacity_rows = 64;
+            spec.scratch.insert("scratch".into(), per_row * 64);
+            assert!(contract.validate(&spec, 128).is_err());
+            spec.capacity_rows = 128;
+            spec.scratch.insert("scratch".into(), per_row * 128);
+            spec.geometry["max_rows"] = serde_json::json!(64);
+            assert!(contract.validate(&spec, 128).is_err());
         }
     }
 

@@ -1,6 +1,7 @@
 //! Native MLA-DSA package contracts from E2 and the approved E3 selector.
 //! No runtime resolution by batch size or context width. The native package's
 //! shared program table resolves the raw exported wrapper behind each name.
+use super::StepPhase;
 use crate::shared::memory::device::Stream;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::MlaKvLayout;
@@ -30,9 +31,12 @@ pub(crate) struct MlaNative<'a> {
     live: super::programs::LivePrograms<'a>,
     context_split: bool,
     pub(super) partial_name: String,
+    partial_decode_name: String,
     rank_pack: String,
     attention: String,
+    attention_decode: Option<String>,
     rows: usize,
+    decode_rows: usize,
     context: usize,
     format: MlaKvLayout,
     stride: usize,
@@ -44,6 +48,7 @@ impl<'a> MlaNative<'a> {
     pub fn load(
         programs: &Programs<'a>,
         rows: usize,
+        decode_rows: usize,
         context: usize,
         format: MlaKvLayout,
         stride: usize,
@@ -51,6 +56,8 @@ impl<'a> MlaNative<'a> {
     ) -> Result<Self> {
         ensure!(
             (1..=4096).contains(&rows)
+                && (1..=128).contains(&decode_rows)
+                && decode_rows <= rows
                 && (1..=1048576).contains(&context)
                 && matches!(stride, 576 | 640),
             "ERNIE MLA binding geometry"
@@ -67,14 +74,35 @@ impl<'a> MlaNative<'a> {
             let program = programs.bound(&c.name, c.pointers)?;
             loaded.insert(c.name, program);
         }
+        let wide = decode_rows > 64;
+        let partial_name = format!("ernie55_context_partial_{}", format.program_tag());
+        let (attention_decode, partial_decode_name) = if wide {
+            let wide_mla = cuteafd_loader::families::ernie55_flash::programs::wide_mla_contracts(format);
+            let wide_ctx = context_split
+                .then(|| cuteafd_loader::families::ernie55_flash::programs::wide_context_contracts(format));
+            for c in wide_mla.into_iter().chain(wide_ctx.into_iter().flatten()) {
+                c.validate(programs.spec(&c.name)?, decode_rows, context)?;
+                let program = programs.bound(&c.name, c.pointers)?;
+                loaded.insert(c.name, program);
+            }
+            (
+                Some(format!("ernie55_mla_attention_{}_m128", format.program_tag())),
+                format!("ernie55_context_partial_{}_m128", format.program_tag()),
+            )
+        } else {
+            (None, partial_name.clone())
+        };
         Ok(Self {
             programs: loaded,
             live: super::programs::LivePrograms::new(),
             rank_pack,
             context_split,
-            partial_name: format!("ernie55_context_partial_{}", format.program_tag()),
+            partial_name,
+            partial_decode_name,
             attention,
+            attention_decode,
             rows,
+            decode_rows,
             context,
             format,
             stride,
@@ -95,6 +123,22 @@ impl<'a> MlaNative<'a> {
     pub(super) unsafe fn with_live<T>(&self, header: *const u32,
         work: impl FnOnce() -> Result<T>) -> Result<T> {
         unsafe { self.live.scoped(header, work) }
+    }
+
+    pub fn decode_rows(&self) -> usize {
+        self.decode_rows
+    }
+
+    pub(super) fn context_decode_name(&self, base: &str) -> String {
+        if self.decode_rows > 64 {
+            format!("{base}_m128")
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub(super) fn partial_decode_name(&self) -> &str {
+        &self.partial_decode_name
     }
 
     pub fn stride(&self) -> usize {
@@ -164,6 +208,7 @@ impl<'a> MlaNative<'a> {
         &self,
         b: [Buffer; 14],
         rows: usize,
+        phase: StepPhase,
         width: usize,
         table_stride: usize,
         stream: &Stream<'_>,
@@ -180,9 +225,15 @@ impl<'a> MlaNative<'a> {
                 "ERNIE selector scratch extent"
             );
         }
+        let name = if phase == StepPhase::Decode && self.decode_rows > 64 {
+            ensure!(rows <= self.decode_rows, "ERNIE decode selector rows {rows} > {}", self.decode_rows);
+            "ernie55_index_select_m128"
+        } else {
+            "ernie55_index_select"
+        };
         unsafe {
             self.launch(
-                "ernie55_index_select",
+                name,
                 b,
                 &[
                     Scalar::I32(rows as i32),
@@ -198,7 +249,7 @@ impl<'a> MlaNative<'a> {
     /// Cache and selected records use the same page mapping; output is latent
     /// BF16 [rows,64,512], LSE F32 [rows,64], and `b[7]` holds nonaliasing
     /// split-K scratch of at least `rows * MLA_ATTENTION_SCRATCH_PER_ROW` bytes.
-    pub unsafe fn attention(&self, b: [Buffer; 8], rows: usize, stream: &Stream<'_>) -> Result<()> {
+    pub unsafe fn attention(&self, b: [Buffer; 8], rows: usize, phase: StepPhase, stream: &Stream<'_>) -> Result<()> {
         let scratch = b[7];
         ensure!(
             !scratch.ptr.is_null()
@@ -208,10 +259,17 @@ impl<'a> MlaNative<'a> {
                         * cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW,
             "ERNIE MLA attention scratch extent"
         );
+        let name = match (phase, &self.attention_decode) {
+            (StepPhase::Decode, Some(wide)) => {
+                ensure!(rows <= self.decode_rows, "ERNIE decode MLA rows {rows} > {}", self.decode_rows);
+                wide.as_str()
+            }
+            _ => self.attention.as_str(),
+        };
         unsafe {
             // dsv4_programs.cc injects device_sm_count for the trailing 's' scalar slot.
             self.row_launch(
-                &self.attention,
+                name,
                 b,
                 rows,
                 stream,

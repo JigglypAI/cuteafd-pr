@@ -182,6 +182,7 @@ pub fn build_spark_charges(
     routed: &[usize],
     ranks: usize,
     prefill: PrefillShape,
+    decode_rows: u32,
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
@@ -191,7 +192,7 @@ pub fn build_spark_charges(
     let executions = crate::plan::spark_executions::admit_family(
         "hy4_flash",
         &backend.exports(),
-        None,
+        Some(decode_rows),
         prefill.rows,
         prefill.waves,
     )?;
@@ -387,7 +388,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let capacity_rows = shape.rows.max(u64::from(request.decode_rows));
     let link_shape = PrefillShape { rows: capacity_rows, waves: shape.waves };
     let local = build_local_backings(request.catalog, request.manifest_path, gpus, capacity_rows);
-    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, capacity_rows).map_err(|error| {
+    let spark = build_spark_charges(request.catalog, &routed, ranks, shape, request.decode_rows, capacity_rows).map_err(|error| {
         refused(
             format!("Hy4-flash Spark charge census refused: {error:#}"),
             "Use a supported Spark world (TP1..=TP6) with an EXL3 MUL1 checkpoint.",
@@ -540,11 +541,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                     )
                     .bytes,
                 );
-                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for(
+                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
                     gpus,
                     gpu,
                     request.dfly2 && request.tp2_dflash,
+                    request.decode_rows,
                     request.decode_graphs,
                 )
                     .map_err(|error| {
@@ -567,11 +569,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             for (gpu, &(total, logical, free)) in samples.iter().enumerate() {
                 budgets.push(hy4_flash::measured_budget(gpu as u8, total, logical, free));
                 code.push(loaded_code[gpu]);
-                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for(
+                let gr = crate::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                     graph_layout,
                     gpus,
                     gpu,
                     request.dfly2 && request.tp2_dflash,
+                    request.decode_rows,
                     request.decode_graphs,
                 )
                     .map_err(|error| {
@@ -620,17 +623,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         ))?;
 
     let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
-    let records = super::records::record_programs(
-        super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format },
+    let draft_tp = request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 });
+    let records = super::records::record_programs_for_rows(
+        formats,
         crate::families::hy4_records::RecordScope {
             gpus,
             context_split,
-            draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
+            draft_tp,
         },
+        request.decode_rows as usize,
     );
     let bare_default_plan = matches!(request.coordinator, Coordinator::Planned { .. })
         && request.manifest_path.is_none()
-        && super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format } == super::records::DEFAULT_KV;
+        && formats == super::records::DEFAULT_KV;
     if !bare_default_plan {
         crate::families::hy4_records::require_installed("Hy4-flash", request.manifest_path, &records).map_err(|error| {
             refused(
@@ -638,6 +643,54 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 "Use a build that exports these records' Hy4-flash programs, or BF16 or FP8 KV records.",
             )
         })?;
+    }
+    if request.decode_rows > 64 {
+        let fp8_layouts: Vec<(&str, &crate::formats::native_attention::NativeLayout)> = targets
+            .iter()
+            .flat_map(|target| target.fp8.iter().map(|(stem, layout)| (stem.as_str(), layout)))
+            .collect();
+        match request.manifest_path {
+            Some(manifest_path) => {
+                // Validate every required wide m128 program (router, DSA/SWA sink_gate_uv,
+                // SWA decode m128 across ALL formats including BF16/FP8, and native FP8 m128).
+                crate::families::hy4_records::require_hy4_flash_wide_decode_installed(
+                    manifest_path,
+                    gpus,
+                    formats,
+                    context_split,
+                    draft_tp,
+                    request.decode_rows as usize,
+                    &fp8_layouts,
+                )
+                .map_err(|error| {
+                    refused(
+                        format!("Hy4-flash DECODE_ROWS={} manifest check refused: {error:#}", request.decode_rows),
+                        "Use a build that exports Hy4-flash m128 wide decode programs, or set DECODE_ROWS=64.",
+                    )
+                })?;
+            }
+            None if matches!(request.coordinator, Coordinator::Measured { .. }) => {
+                return Err(refused(
+                    format!("Hy4-flash DECODE_ROWS={} serving requires an installed PROGRAMS.json manifest", request.decode_rows),
+                    "Supply --manifest pointing to a PROGRAMS.json containing Hy4-flash m128 programs, or set DECODE_ROWS=64.",
+                ));
+            }
+            None => {
+                // No-manifest offline estimation: validate FP8 shapes/row ceilings without requiring PROGRAMS.json.
+                crate::families::hy4_records::validate_hy4_native_fp8_decode(
+                    "Hy4-flash",
+                    &fp8_layouts,
+                    request.decode_rows as usize,
+                    None,
+                )
+                .map_err(|error| {
+                    refused(
+                        format!("Hy4-flash DECODE_ROWS={} native FP8 validation refused: {error:#}", request.decode_rows),
+                        "Use supported fp8-compact shapes or DECODE_ROWS=64.",
+                    )
+                })?;
+            }
+        }
     }
     let draft = request.dfly2.then(|| {
         use super::{draft, Hy4DflyConfig};

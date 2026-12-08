@@ -541,7 +541,7 @@ impl SectionLayout {
     /// slot and staging slot ([`BMS_H2D_PLANES`]).
     pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
         state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>, bms: bool) -> Result<Self> {
-        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=64).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
+        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=128).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
         super::fit::validate_state_slots(state_slots)?;
@@ -757,6 +757,25 @@ fn target_head_workspace_tracks_selected_rows_and_rank_ownership() -> Result<()>
     assert!(one.view("full").is_none());
     assert!(peer.view("transformed").is_none());
     assert!(peer.view("residual").is_none());
+    Ok(())
+}
+
+#[test]
+fn target_head_admits_full_65_and_128_rows_without_truncation() -> Result<()> {
+    for rows in [65usize, 128] {
+        let one = target_head_layout(rows, 0, 1)?;
+        let lead = target_head_layout(rows, 0, 2)?;
+        let peer = target_head_layout(rows, 1, 2)?;
+        assert_eq!(one.view("logits").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(lead.view("logits").unwrap().bytes(), rows * 100608 * 4);
+        assert_eq!(peer.view("logits").unwrap().bytes(), rows * 100608 * 4);
+        assert_eq!(lead.view("full").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(one.view("transformed").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(lead.view("transformed").unwrap().bytes(), rows * 201216 * 4);
+        assert_eq!(one.view("features").unwrap().bytes(), rows * 4096 * 2);
+        assert_eq!(lead.view("features").unwrap().bytes(), rows * 4096 * 2);
+        assert!(peer.view("full").is_none());
+    }
     Ok(())
 }
 
