@@ -17,11 +17,18 @@ use tokio::sync::mpsc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_run_completes_and_locks_out_other_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    // This fake engine has no checkpoint/reference. Make that explicit so
+    // the quick fidelity panel refuses locally instead of downloading a real
+    // dataset or depending on a host's persisted fidelity cache.
+    cuteafd_bench::context::set(cuteafd_bench::context::ServerContext {
+        snapshot: Some(dir.path().join("no-engine-snapshot")),
+        ..Default::default()
+    });
     let (queue, receive) = mpsc::channel::<NativeRequest>(16);
     let release = fast_gated_engine(receive);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
-    let dir = tempfile::tempdir().unwrap();
     let bench = cuteafd_bench::Bench::new(Store::open(dir.path()).unwrap());
     bench.set_api_key(ApiKey::new("integration-test-key").unwrap());
     let app = common::with_fake_token_count(cuteafd_bench::http::mount(router, bench.clone()));
