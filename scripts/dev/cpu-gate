@@ -224,6 +224,9 @@ LIVE_PLANNERS = ('families::deepseek_v4::placement_tests::planner_equals_runtime
                  'families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_measured',
                  'serving_capacity::v4_placement::tp2_tests::real_tp2_costs_match_catalog_reference')
 INSTALLED_PLANNERS = (
+    # Full installed checkpoint witnesses; compact admission/refusal cases remain in merge.
+    'plan::families::inkling2::tests::installed_native_measured_five_sparks_fit_with_exact_ledgers',
+    'plan::exlr8::v4::tests::real_kimi_exlr8_k1p5_discovery_checksums_and_plan_input',
     'openai::chat::mistral::tests::served_snapshot_is_recognized_and_matches_the_fixture_when_present',
     'openai::chat::qwen4::tests::served_snapshots_match_the_fixture_when_present',
     'openai::chat::muse::tests::served_snapshot_matches_the_fixture_when_present',
@@ -273,9 +276,7 @@ MERGE_INSTALLED_PLANNERS = (
     'families::kimi_k3::records::tests::installed_kimi_launches_are_charged_the_same_with_integer_records_added',
     'families::kimi_k3::records::tests::installed_kimi_record_programs_are_exactly_the_listed_ones',
     'families::kimi_k3::startup::tests::installed_launches_are_charged_for_no_integer_record_program',
-    'plan::families::kimi::tests::installed_manifest_plans_are_unchanged_by_integer_record_exports',
     'families::kimi_k3::startup::tests::single_gpu_k31_startup_resolves_whole_kda_and_binds_state_owners',
-    'plan::families::inkling2::tests::installed_native_measured_five_sparks_fit_with_exact_ledgers',
     'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
 )
 INSTALLED_INPUT_TESTS = (
@@ -294,6 +295,10 @@ PLACEMENT_INPUT_REASONS = (
 )
 # Hermetic matrices still >=10s on raptor (2026-11-07), plus external inputs.
 FULL_TESTS = (
+    # Broad integration matrices supplement the representative merge-gate cases.
+    'plan::tests::boot_concurrency_full_plan_matrix',
+    'plan::families::step5::tests::exl3_card_columns_fit_from_headers',
+    'plan::families::ergo::tests::exl3_mc_views_topologies_kv_formats_and_partial_wire_policies',
     # Full-size sealed derivation remains on the release gate; merge uses the compact strict guards.
     'fidelity_cli::tests::derive_standard_happy_path_writes_provenance_and_verifies_independent_direct',
     'fidelity_cli::tests::derive_standard_refuses_missing_mismatched_or_fabricated_manifest_metadata',
