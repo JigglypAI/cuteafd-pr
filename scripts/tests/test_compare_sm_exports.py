@@ -1849,3 +1849,42 @@ def test_v4_placement_inputs_export_native_expert_segments():
     assert len(exl3) == 1 and exl3[0][1] == "package_exl3_aot.py"
 
 
+def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
+    """_export_exl3 accepts --codebook fitq matching package_exl3_aot (no wire_input, no decode variants)."""
+    supported, _ = compare_sm.sparkinfer_supports_routed_fitq(ROOT)
+    assert supported is True
+    compare_sm.require_routed_fitq_pin(ROOT)
+
+    recorded = []
+
+    def fake_record(fn, target, width, experts, rows, bits, mode, topk, dtype, **options):
+        recorded.append((target.name, width, rows, bits, options))
+
+    monkeypatch.setattr(compare_sm, "recorded_construction", fake_record)
+    extra = [
+        "--geometry", "glmf",
+        "--bits", "4,6",
+        "--capacities", "1,16,256,1024",
+        "--role", "coordinator",
+        "--codebook", "fitq",
+    ]
+    compare_sm._export_exl3(extra, tmp_path, (12, 0))
+    assert recorded
+    # No decode-schedule variant suffixes (e.g. m16-*) are emitted for FITQ, matching package_exl3_aot.py:1329.
+    variant_names = [name for name, *_ in recorded if not name.endswith("-segments")]
+    assert variant_names
+    assert all("-" not in name for name in variant_names), variant_names
+    # wire_input is never set for FITQ, matching package_exl3_aot.py:1305.
+    for _, _, _, _, opts in recorded:
+        assert opts.get("codebook") == "fitq"
+        assert "wire_input" not in opts
+
+    with pytest.raises(ValueError, match="unsupported EXL3 codebook"):
+        compare_sm._export_exl3(
+            ["--geometry", "glmf", "--bits", "4,6", "--capacities", "16", "--codebook", "bogus"],
+            tmp_path,
+            (12, 0),
+        )
+
+
+

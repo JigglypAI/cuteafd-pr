@@ -770,10 +770,47 @@ def require_routed_mul1_pin(checkout_root: Path) -> None:
         )
 
 
+def sparkinfer_supports_routed_fitq(checkout_root: Path) -> tuple[bool, str]:
+    override_src = os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR")
+    override_lock = os.environ.get("CUTEAFD_SPARKINFER_LOCK_FILE")
+    if checkout_root.resolve() == ROOT.resolve() and override_src:
+        source = Path(override_src)
+        lock = Path(override_lock) if override_lock else checkout_root / "third_party/sparkinfer.lock.json"
+    else:
+        source = checkout_root / "third_party/sparkinfer"
+        lock = checkout_root / "third_party/sparkinfer.lock.json"
+    revision = json.loads(lock.read_text()).get("revision", "unknown") if lock.is_file() else "unknown"
+    codebooks = source / "b12x/moe/_shared/trellis_codebooks.py"
+    mixed = source / "b12x/moe/_shared/kernels/w4a16/mixed_trellis.py"
+    if not codebooks.is_file() or not mixed.is_file():
+        return False, str(revision)
+    spec = importlib.util.spec_from_file_location("_compare_sm_trellis_codebooks_fitq_probe", codebooks)
+    if spec is None or spec.loader is None:
+        return False, str(revision)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    supported = (getattr(module, "FITQ", None) == "fitq"
+                 and hasattr(module, "normalize_mixed_codebook")
+                 and "def fitq_row_scale_table(" in mixed.read_text(encoding="utf-8"))
+    return bool(supported), str(revision)
+
+
+def require_routed_fitq_pin(checkout_root: Path) -> None:
+    supported, revision = sparkinfer_supports_routed_fitq(checkout_root)
+    if not supported:
+        raise ValueError(
+            f"EXL3 routed-expert FITQ requires a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def export_exl3(extra, output):
     """Follow production coordinator profiles and tuning, but allocate no CUDA buffers."""
-    if "--codebook" in extra and extra[extra.index("--codebook") + 1] == "mul1":
-        require_routed_mul1_pin(ROOT)
+    if "--codebook" in extra:
+        requested_cb = extra[extra.index("--codebook") + 1]
+        if requested_cb == "mul1":
+            require_routed_mul1_pin(ROOT)
+        elif requested_cb == "fitq":
+            require_routed_fitq_pin(ROOT)
     import torch
     from b12x.moe._shared import trellis_codebooks
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis
@@ -794,7 +831,7 @@ def _export_exl3(extra, output, compute=None):
                   else sorted({int(item) for item in requested.split(",")}))
     bits = tuple(int(item) for item in extra[extra.index("--bits") + 1].split(",")) if "--bits" in extra else (3, 4)
     codebook = extra[extra.index("--codebook") + 1] if "--codebook" in extra else "mcg"
-    if codebook not in ("mcg", "mul1"):
+    if codebook not in ("mcg", "mul1", "fitq"):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
@@ -843,7 +880,7 @@ def _export_exl3(extra, output, compute=None):
                 # never pass it to a baseline package that predates the policy.
                 compact_kw = {"compact": True} if compact_ws else {}
                 options["warp_specialized"] = True
-                if package.wire_input(geometry, role, width, rows, **compact_kw):
+                if codebook != "fitq" and package.wire_input(geometry, role, width, rows, **compact_kw):
                     options["wire_input"] = True
                 stages = package.ws_input_stages(geometry, role, width, rows, **compact_kw)
                 if stages is not None:
@@ -871,7 +908,7 @@ def _export_exl3(extra, output, compute=None):
             if (schedule := package.default_decode_schedule(geometry, role, profile, rows, list(bits))) is not None:
                 default_options["decode_schedule"] = schedule
             recorded_construction(export, output / profile / f"m{rows}", width, experts, rows, bits, "auto", topk, dtype, **default_options)
-            if not compact:
+            if not compact and codebook != "fitq":
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
@@ -1488,6 +1525,15 @@ def main():
         for target_root in ([baseline_source, ROOT] if baseline_source else [ROOT]):
             try:
                 require_routed_mul1_pin(target_root)
+            except ValueError as exc:
+                parser.error(str(exc))
+    if not args.compare_only and any(
+        "--codebook" in extra and extra[extra.index("--codebook") + 1] == "fitq"
+        for _, _, extra in selected_jobs
+    ):
+        for target_root in ([baseline_source, ROOT] if baseline_source else [ROOT]):
+            try:
+                require_routed_fitq_pin(target_root)
             except ValueError as exc:
                 parser.error(str(exc))
 
