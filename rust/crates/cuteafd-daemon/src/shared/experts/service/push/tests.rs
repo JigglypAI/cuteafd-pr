@@ -322,7 +322,6 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
 
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    let dir = tempfile::tempdir()?;
     let slot_bytes = 4096usize;
     let slots = 4usize;
 
@@ -332,12 +331,9 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
         ("empty", 0usize, true),
         ("abort", 528usize, false),
     ] {
-        let socket = dir
-            .path()
-            .join(format!("host-{name}.sock"))
-            .to_string_lossy()
-            .into_owned();
-        let listener = Listener::bind(&socket)?;
+        // Abstract names are independent of the CPU gate's deep NVMe TMPDIR.
+        let socket = format!("@cuteafd-host-push-{}-{name}", std::process::id());
+        let listener = crate::shared::memory::push_testing::bind(&socket)?;
         let expected_bytes: Vec<u8> = (0..payload_len)
             .map(|i| ((i * 29 + 13) % 251) as u8)
             .collect();
