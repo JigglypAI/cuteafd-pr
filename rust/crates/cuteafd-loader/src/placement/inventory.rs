@@ -867,7 +867,10 @@ pub fn fp8moe_scratch_bytes(manifest: &Value, layout: &str, rows: u64)
     let capacities = info["capacities"].as_array().ok_or_else(|| invalid("missing capacities"))?;
     let mut scratch = None;
     let mut previous = 0;
-    if capacities.is_empty() || capacities.len() > 6 { return Err(invalid("expected 1..=6 capacities")) }
+    let max_capacities = cuteafd_ffi::fp8_moe::FP8_MOE_MAX_CAPACITIES;
+    if capacities.is_empty() || capacities.len() > max_capacities {
+        return Err(invalid(&format!("expected 1..={max_capacities} capacities")));
+    }
     for entry in capacities {
         let capacity = entry["capacity"].as_u64().ok_or_else(|| invalid("invalid capacity"))?;
         let bytes = entry["scratch_bytes"].as_u64().ok_or_else(|| invalid("invalid scratch_bytes"))?;
@@ -1295,11 +1298,27 @@ mod tests {
             ("weights", json!("fp8")), ("swiglu_limit", json!(0)), ("swiglu_alpha", json!(-1)),
             ("swiglu_alpha", json!(1e100)), ("swiglu_beta", Value::Null), ("capacities", json!([])),
             ("capacities", json!([{"capacity":16,"scratch_bytes":128},{"capacity":1,"scratch_bytes":256}])),
-            ("capacities", json!([{"capacity":16}]))] {
+            ("capacities", json!([{"capacity":16}])),
+            ("capacities", json!([
+                {"capacity":1,"scratch_bytes":256},{"capacity":16,"scratch_bytes":512},
+                {"capacity":80,"scratch_bytes":1024},{"capacity":128,"scratch_bytes":2048},
+                {"capacity":256,"scratch_bytes":4096},{"capacity":512,"scratch_bytes":8192},
+                {"capacity":1024,"scratch_bytes":16384},{"capacity":2048,"scratch_bytes":32768},
+                {"capacity":4096,"scratch_bytes":65536}]))] {
             let mut manifest = valid.clone();
             manifest["layouts"]["tp1"][key] = value;
             assert!(matches!(fp8moe_scratch_bytes(&manifest, "tp1", 4096), Err(Fp8MoeManifestError::Contract { .. })), "{key}");
         }
+        let mut seven = valid.clone();
+        seven["layouts"]["tp1"]["capacities"] = json!([
+            {"capacity":1,"scratch_bytes":256},{"capacity":16,"scratch_bytes":512},
+            {"capacity":80,"scratch_bytes":1024},{"capacity":128,"scratch_bytes":2048},
+            {"capacity":256,"scratch_bytes":4096},{"capacity":1024,"scratch_bytes":16384},
+            {"capacity":4096,"scratch_bytes":65536}
+        ]);
+        assert_eq!(fp8moe_scratch_bytes(&seven, "tp1", 128).unwrap(), Some(2048));
+        assert_eq!(fp8moe_scratch_bytes(&seven, "tp1", 4096).unwrap(), Some(65536));
+        assert_eq!(fp8moe_scratch_bytes(&seven, "tp1", 4097).unwrap(), None);
     }
 
     #[test]

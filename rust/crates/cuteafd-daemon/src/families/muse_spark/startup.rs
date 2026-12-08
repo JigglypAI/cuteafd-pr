@@ -675,7 +675,7 @@ mod tests {
             opts.muse_partial_bf16_max_rows, cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS)?;
         let spark = super::super::admission::spark_plan(&live, prefill, cutoff, 16, sparks, 128)?;
         assert_eq!(spark.model.executions.decode[0].capacity, 128);
-        assert_eq!(spark.model.executions.decode[0].compiled_capacity, 256);
+        assert_eq!(spark.model.executions.decode[0].compiled_capacity, 128);
         Ok(())
     }
 }

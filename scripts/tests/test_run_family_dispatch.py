@@ -875,7 +875,7 @@ def test_glmf_zero_spark_launch_does_not_enable_worker_selection(tmp_path: Path)
 def test_glmf_tp2_combine_consumes_shared_before_reusing_exchange_slot() -> None:
     source = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text()
     pair = source.split("    fn tp2_pair(", 1)[1].split("    fn tp2_publish(", 1)[0]
-    assert "self.tp2_rank(1, layer, lane, w1, rows, w1.delta.buffer.ptr)?;" in pair
+    assert "self.tp2_rank(1, layer, lane, w1, rows, w1.delta.buffer.ptr, decode)?;" in pair
     assert "self.tp2_rank(1, layer, lane, w1, rows, w1.shared.buffer.ptr)" not in pair
     assert "self.ffn_on(1, w1, &peer.layers[layer], self.cfg.moe_intermediate, cap, w1.shared.buffer.ptr, scalar)?;" in pair
     assert pair.index("self.ffn_on(1,") < pair.index("self.tp2_rank(1,")
