@@ -964,7 +964,8 @@ ensure_local_container() {
       [[ "$(realpath -m "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$coordinator_container")")" == "$(realpath "$wip_mount_root")" ]] ||
         release_die "$coordinator_container has a different /wip build mount; rerun ./wip.sh --recreate"
     fi
-    cuteafd_build_cache_docker_args "$wip_mount_root" /wip/home "$wip_toolchain_hash" dry >/dev/null
+    # Prepare mode: a stopped container still binds these host directories, and docker start fails if one has vanished.
+    cuteafd_build_cache_docker_args "$wip_mount_root" /wip/home "$wip_toolchain_hash" >/dev/null
     [[ "$(docker inspect -f '{{.State.Running}}' "$coordinator_container")" == true ]] ||
       docker start "$coordinator_container" >/dev/null
     docker exec "$coordinator_container" test -d /export-slots ||
