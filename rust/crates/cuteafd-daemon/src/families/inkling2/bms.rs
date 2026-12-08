@@ -136,6 +136,24 @@ impl<'a> RankBms<'a> {
         Ok(())
     }
 
+    pub fn device_buffers(&self)->[Buffer;3] { [self.staging.buffer,self.rows.buffer,self.list.buffer] }
+    pub fn require_stream(&self,stream:&Stream<'_>)->Result<()> {
+        ensure!(stream.raw==self.stream.raw && stream.device.id==self.stream.device.id
+            && std::ptr::eq(stream.device.library,self.stream.device.library),
+            "Inkling BMS launch rows belong to one ordered rank stream");
+        Ok(())
+    }
+
+    /// Initial staging is fully zeroed once; reset_slot handles reuse.
+    /// # Safety
+    /// The copy fence joins the same rank's stream and retains this owner until drain.
+    pub unsafe fn initialize(&self,copies:&PrefixCopies<'_>)->Result<()> {
+        copies.ordered(0,|stream| {
+            // SAFETY: same ordered staging lifetime as reset_slot, whole backing.
+            unsafe { self.stream.device.library.cuda_zero_bytes_async(self.staging.buffer,self.staging.buffer.bytes,stream) }
+        })
+    }
+
     /// Global writer views for this logical cache visit, with the complete
     /// slot-strided staging extent (not one layer's contiguous 64 rows alone).
     pub fn writer_buffers(&self, layer: usize) -> Result<(Buffer,Buffer)> {
@@ -261,6 +279,145 @@ impl PrefillLaunch {
     }
 }
 
+/// The actual shared units of a call, restricted to one issuing wave. The
+/// schedule derives call ends from all submitted token spans and validates
+/// leading partial/nonfinal page boundaries before any layer writes. It
+/// refuses, rather than silently reshaping, incompatible existing units.
+pub(crate) struct CallSchedule {
+    ends:std::collections::BTreeMap<usize,usize>,
+    decode:bool,
+}
+impl CallSchedule {
+    pub fn new(units:&[crate::shared::prefill_pipeline::Unit],decode:bool,frontiers:&[usize])->Result<Self> {
+        ensure!(!units.is_empty() && (!decode || units.len()==1),"Inkling BMS candidate call extent");
+        let mut spans=std::collections::BTreeMap::<usize,Vec<Range<usize>>>::new();
+        for unit in units {
+            ensure!(unit.slot==0,"Inkling BMS rank has exactly one issuing wave");
+            let members=if unit.segments.is_empty() {
+                vec![crate::shared::prefill_pipeline::UnitSegment {sequence:unit.sequence,rows:0..unit.rows.len(),
+                    tokens:unit.rows.clone(),prompt_end:false,snapshot:false,head:false}]
+            } else {unit.segments.clone()};
+            let mut first=0;
+            let mut seen=BTreeSet::new();
+            for member in members {
+                ensure!(member.sequence<frontiers.len() && seen.insert(member.sequence) && member.rows.start==first
+                    && member.rows.len()==member.tokens.len() && !member.rows.is_empty(),"Inkling BMS shared unit member extent");
+                spans.entry(member.sequence).or_default().push(member.tokens);
+                first=member.rows.end;
+            }
+            ensure!(first==unit.rows.len(),"Inkling BMS members do not cover packed unit");
+        }
+        let mut ends=std::collections::BTreeMap::new();
+        for (sequence,ranges) in spans {
+            ensure!(ranges.first().is_some_and(|first|first.start==frontiers[sequence])
+                && ranges.windows(2).all(|pair|pair[0].end==pair[1].start),
+                "Inkling BMS call has a token gap, overlap or wrong committed frontier");
+            let end=ranges.last().context("Inkling BMS empty call")?.end;
+            for range in ranges {
+                if decode {
+                    ensure!(range.start/64==(range.end-1)/64,"Inkling BMS verify crosses page");
+                } else {cuteafd_core::prefill_seals(range,end)?;}
+            }
+            ends.insert(sequence,end);
+        }
+        Ok(Self {ends,decode})
+    }
+    pub fn end(&self,sequence:usize)->Result<Option<usize>> {
+        let end=*self.ends.get(&sequence).context("Inkling BMS call sequence omitted")?;
+        Ok((!self.decode).then_some(end))
+    }
+}
+
+/// The exact CPU metadata of one prepared candidate unit. The ordered
+/// layer hook revalidates these member/page mappings against the actual
+/// UnitMetadata before any native write; no unprepared segment fallback.
+pub(crate) struct LaunchMember<'p> {
+    pub sequence: usize,
+    pub rows: Range<usize>,
+    pub metadata: &'p cuteafd_loader::families::inkling2::execution::UnitMetadata,
+    /// Whole call end for prefill; None for decode/verify.
+    pub call_end: Option<usize>,
+}
+
+#[derive(Debug,PartialEq,Eq)]
+struct MemberKey {
+    sequence: usize,
+    rows: Range<usize>,
+    positions: Range<usize>,
+    pages: Vec<u32>,
+}
+
+fn member_keys(members:&[LaunchMember<'_>],slots:usize,capacity:usize,pool_pages:usize)->Result<Vec<MemberKey>> {
+    let mut first=0;
+    let mut result=Vec::with_capacity(members.len());
+    let mut written=BTreeSet::new();
+    for member in members {
+        ensure!(member.sequence<slots && member.rows.start==first && !member.rows.is_empty()
+            && member.rows.end<=capacity && member.metadata.positions.len()==member.rows.len()
+            && member.metadata.global_slots.len()==member.rows.len(),"Inkling BMS packed metadata extent differs");
+        let start=usize::try_from(member.metadata.positions[0])?;
+        let end=start.checked_add(member.rows.len()).context("Inkling BMS member position overflow")?;
+        ensure!(member.metadata.positions.iter().copied().eq((start..end).map(|p|p as i64)),
+            "Inkling BMS member positions are not contiguous");
+        let pages=member.metadata.page_table.iter().map(|&p|u32::try_from(p)).collect::<std::result::Result<Vec<_>,_>>()?;
+        ensure!(pages.len()>=end.div_ceil(64) && pages.iter().all(|&p|(p as usize)<pool_pages)
+            && pages.iter().copied().collect::<BTreeSet<_>>().len()==pages.len(),"Inkling BMS invalid page table");
+        for page in start/64..=(end-1)/64 {
+            ensure!(written.insert(pages[page]),"Inkling BMS packed members alias writable pages");
+        }
+        ensure!(member.metadata.global_slots.iter().copied().eq((start..end).map(|p|i64::from(pages[p/64])*64+(p%64) as i64)),
+            "Inkling BMS physical slot table differs from pages");
+        result.push(MemberKey {sequence:member.sequence,rows:member.rows.clone(),positions:start..end,pages});
+        first=member.rows.end;
+    }
+    ensure!(first>0,"Inkling BMS prepared unit has no rows");
+    Ok(result)
+}
+
+pub(crate) struct PreparedLaunch {
+    keys:Vec<MemberKey>,
+    slots:usize,
+    capacity:usize,
+    pool_pages:usize,
+    prefill:Option<PrefillLaunch>,
+    decode_slots:Vec<i32>,
+}
+
+impl PreparedLaunch {
+    pub fn new(members:&[LaunchMember<'_>],slots:usize,capacity:usize,pool_pages:usize,decode:bool)->Result<Self> {
+        let keys=member_keys(members,slots,capacity,pool_pages)?;
+        ensure!(members.iter().all(|m|m.call_end.is_none()==decode),"Inkling BMS prepared launch mode differs");
+        let (prefill,decode_slots)=if decode {
+            (None,decode_staging_slots(&keys.iter().map(|m|(m.sequence,m.positions.clone())).collect::<Vec<_>>(),slots)?)
+        } else {
+            let plan=keys.iter().zip(members).map(|(key,member)|PrefillMember {
+                slot:key.sequence,pages:&key.pages,positions:key.positions.clone(),call_end:member.call_end.expect("prefill end")
+            }).collect::<Vec<_>>();
+            (Some(PrefillLaunch::new(&plan,slots,capacity,pool_pages)?),Vec::new())
+        };
+        Ok(Self {keys,slots,capacity,pool_pages,prefill,decode_slots})
+    }
+    pub fn slots(&self)->&[i32] {self.prefill.as_ref().map_or(&self.decode_slots,|p|&p.staging_slots)}
+    pub fn decode(&self)->bool {self.prefill.is_none()}
+    pub fn validate(&self,members:&[LaunchMember<'_>],rows:usize,decode:bool,
+        slots:usize,capacity:usize,pool_pages:usize)->Result<()> {
+        ensure!(self.decode()==decode && self.slots().len()==rows
+            && (self.slots,self.capacity,self.pool_pages)==(slots,capacity,pool_pages)
+            && self.keys==member_keys(members,slots,capacity,pool_pages)?,
+            "Inkling BMS prepared metadata does not match the actual layer unit");
+        Ok(())
+    }
+
+    /// Candidate layer hook: always execute on the rank's sole issuing
+    /// stream. Decode writes the open record but never seals here; accept
+    /// commit or rewind remains responsible for the exact committed frontier.
+    pub fn global_layer(&self,layer:usize,sealer:&dyn BmsPageSealer,
+        writer:impl FnOnce()->Result<()>,attention:impl FnOnce()->Result<()>)->Result<()> {
+        if let Some(prefill)=&self.prefill {prefill.global_layer(layer,sealer,writer,attention)}
+        else {global_index(layer)?;writer()?;attention()}
+    }
+}
+
 /// Decode/verify rows all stage, but cannot cross a 64-token page within a
 /// request. Acceptance must seal only completed committed pages.
 pub(crate) fn decode_staging_slots(members:&[(usize,Range<usize>)],slots:usize)->Result<Vec<i32>> {
@@ -346,6 +503,34 @@ mod tests {
         assert!(commit_list(0,&[9,11],63,63)?.is_empty());
         let commit = commit_list(0,&[9,11],63,64)?;
         assert_eq!((commit[0].unit,commit[0].start),(9,FROM_STAGING));
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_bms_actual_packed_metadata_plan_and_schedule_fail_closed()->Result<()> {
+        use cuteafd_loader::families::inkling2::{Inkling2Config,execution::UnitMetadata};
+        use crate::shared::prefill_pipeline::{Unit,UnitSegment};
+        let cfg=Inkling2Config::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
+        let unit=|index,range:Range<usize>|Unit {index,sequence:0,rows:0..range.len(),layers:0..48,slot:0,barrier:false,
+            segments:vec![UnitSegment {sequence:0,rows:0..range.len(),tokens:range,prompt_end:false,snapshot:false,head:false}]};
+        let units=[unit(0,31..64),unit(1,64..192)];
+        let schedule=CallSchedule::new(&units,false,&[31])?;
+        assert_eq!(schedule.end(0)?,Some(192));
+        assert!(CallSchedule::new(&units,false,&[30]).is_err());
+        let metadata=UnitMetadata::new(&cfg,31..64,&[7,8,9],97)?;
+        let member=LaunchMember {sequence:1,rows:0..33,metadata:&metadata,call_end:schedule.end(0)?};
+        let prepared=PreparedLaunch::new(&[member],3,256,97,false)?;
+        let actual=LaunchMember {sequence:1,rows:0..33,metadata:&metadata,call_end:None};
+        prepared.validate(&[actual],33,false,3,256,97)?;
+        let mut corrupt=metadata.clone();
+        corrupt.global_slots[0]+=64;
+        let bad=LaunchMember {sequence:1,rows:0..33,metadata:&corrupt,call_end:None};
+        assert!(prepared.validate(&[bad],33,false,3,256,97).is_err());
+        assert!(CallSchedule::new(&[unit(0,31..128),unit(1,128..192)],false,&[31]).is_err());
+        let mut wave=unit(0,0..64);wave.slot=1;
+        assert!(CallSchedule::new(&[wave],false,&[0]).is_err());
+        assert!(CallSchedule::new(&[unit(0,63..65)],true,&[63]).is_err());
         Ok(())
     }
 }

@@ -218,6 +218,7 @@ pub(crate) struct Stateful<'s, 'a> {
     pub next_identity: &'s mut u64,
     pub placement_version: u64,
     pub kind: cuteafd_transport::ExpertV2SourceKind,
+    pub(super) bms_schedule:Option<super::bms::CallSchedule>,
     pub io: &'s mut dyn UnitIo<'a>,
 }
 impl Stateful<'_, '_> {
@@ -233,6 +234,13 @@ impl Stateful<'_, '_> {
             && members(unit).iter().all(|member| member.sequence < self.placements.len())),
             "Inkling prefill unit differs from admitted requests");
         let waves = self.owners.len();
+        if self.cache.bms().is_some() {
+            ensure!(waves==1 && self.cache.layout.head_parts==(if self.peer.is_some(){2}else{1})
+                && self.graphs.is_none() && self.peer.as_ref().is_none_or(|p|
+                p.graphs.is_none() && p.cache.bms().is_some() && p.owners.len()==1),
+                "Inkling BMS candidate requires one noncaptured wave per rank");
+            self.bms_schedule=Some(super::bms::CallSchedule::new(units,self.owners[0].is_decode_attention(),&self.placements.iter().map(|p|p.state_len).collect::<Vec<_>>())?);
+        } else {self.bms_schedule=None;}
         run_prefill_units(self, units, waves)
     }
     fn packed_members(&self, unit: &Unit) -> Result<Vec<super::owners::PackedMember>> {
@@ -290,7 +298,27 @@ impl PrefillHooks for Stateful<'_, '_> {
         if layer < self.onboarded { FfnRoute::Local } else { FfnRoute::Spark }
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.io.begin(unit, &self.owners[unit.slot], &mut self.uploads[unit.slot])
+        let owner=&self.owners[unit.slot];
+        self.io.begin(unit,owner,&mut self.uploads[unit.slot])?;
+        if let Some(schedule)=&self.bms_schedule {
+            let packed=self.packed_members(unit)?;
+            let source=members(unit);
+            ensure!(source.iter().all(|m|self.placements[m.sequence].state_len==m.tokens.start),
+                "BMS begin_unit disagrees with committed state frontier");
+            let prepared=packed.iter().zip(&source).map(|(p,source)|Ok(super::bms::LaunchMember {
+                sequence:p.sequence,rows:p.rows.clone(),metadata:&p.metadata,call_end:schedule.end(source.sequence)?
+            })).collect::<Result<Vec<_>>>()?;
+            let launch=super::bms::PreparedLaunch::new(&prepared,self.cache.layout.sequences,
+                owner.layout.rows,self.cache.layout.pool_pages,owner.is_decode_attention())?;
+            owner.stream.device.run(||owner.prepare_bms_launch(launch,&mut self.uploads[unit.slot]))?;
+            if let Some(peer)=&mut self.peer {
+                let owner=&peer.owners[unit.slot];
+                let launch=super::bms::PreparedLaunch::new(&prepared,peer.cache.layout.sequences,
+                    owner.layout.rows,peer.cache.layout.pool_pages,owner.is_decode_attention())?;
+                peer.exchange.on(1,||owner.prepare_bms_launch(launch,&mut peer.uploads[unit.slot]))?;
+            }
+        }
+        Ok(())
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         let owner = &self.owners[unit.slot];
@@ -378,6 +406,10 @@ impl PrefillHooks for Stateful<'_, '_> {
             ensure!(placement.state_len == member.tokens.start, "Inkling causal commit is out of order");
             placement.state_len = member.tokens.end;
             placement.len = member.tokens.end;
+        }
+        if self.bms_schedule.is_some() {
+            self.owners[unit.slot].finish_bms_launch();
+            if let Some(peer)=&self.peer {peer.owners[unit.slot].finish_bms_launch();}
         }
         Ok(())
     }

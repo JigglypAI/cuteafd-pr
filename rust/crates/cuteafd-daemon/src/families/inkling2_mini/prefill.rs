@@ -341,6 +341,10 @@ impl Stateful<'_, '_> {
             }),
             "Inkling 2 Mini prefill unit differs from admitted requests"
         );
+        let bms_schedule=if self.cache.bms().is_some() {
+            ensure!(self.owners.len()==1 && self.graphs.is_none(),"Mini BMS candidate requires one noncaptured wave");
+            Some(super::super::inkling2::bms::CallSchedule::new(units,self.owners[0].is_decode_attention(),&self.placements.iter().map(|p|p.state_len).collect::<Vec<_>>())?)
+        } else {None};
         // Monolithic 48-visit TP1 decode/verify graph path: upload metadata once outside
         // capture, run all 48 visits (taps + attention + routes + local experts + join)
         // inside a single kernel-only CUDA graph, then run head/commit outside.
@@ -378,6 +382,7 @@ impl Stateful<'_, '_> {
             placements: self.placements,
             uploads: self.uploads,
             members: vec![Vec::new(); waves],
+            bms_schedule,
             ops: StatefulOps {
                 kernels: self.kernels,
                 target: self.target,
@@ -391,6 +396,7 @@ impl Stateful<'_, '_> {
     /// Runs one eager warm pass (`capture = false`) or one capture-only monolithic
     /// prewarm (`capture = true`, no head projection, no replay launch).
     pub(super) fn prewarm_unit(&mut self, unit: &Unit, capture: bool) -> Result<bool> {
+        ensure!(self.cache.bms().is_none(),"Mini BMS candidate has no graph prewarm qualification");
         ensure!(
             self.owners.len() == 1 && self.uploads.len() == 1 && unit.slot == 0,
             "Inkling 2 Mini prewarm requires single decode unit owner"
@@ -597,6 +603,7 @@ struct PreparedUnitRunner<'s, 'a, O> {
     placements: &'s mut [super::cache::Placement],
     uploads: &'s mut [crate::shared::token_table::RetainedUploads<'a>],
     members: Vec<Vec<PackedMember>>,
+    bms_schedule:Option<super::super::inkling2::bms::CallSchedule>,
     ops: O,
 }
 
@@ -653,6 +660,16 @@ impl<'a, O: VisitOps<'a>> PrefillHooks for PreparedUnitRunner<'_, 'a, O> {
         // then upload all 9 read-only metadata planes once for all visits.
         self.ops.begin_io(unit, owner, uploads)?;
         let packed = build_packed_members(self.cfg, self.cache, self.placements, unit)?;
+        if let Some(schedule)=&self.bms_schedule {
+            let source=members(unit);
+            ensure!(source.iter().all(|m|self.placements[m.sequence].state_len==m.tokens.start),
+                "BMS begin_unit disagrees with committed state frontier");
+            let prepared=packed.iter().zip(&source).map(|(p,source)|Ok(super::super::inkling2::bms::LaunchMember {
+                sequence:p.sequence,rows:p.rows.clone(),metadata:&p.metadata,call_end:schedule.end(source.sequence)?
+            })).collect::<Result<Vec<_>>>()?;
+            owner.prepare_bms_launch(super::super::inkling2::bms::PreparedLaunch::new(&prepared,
+                self.cache.layout.sequences,owner.layout.rows,self.cache.layout.pool_pages,owner.is_decode_attention())?)?;
+        }
         owner.packed_metadata(self.cache, &packed, uploads)?;
         self.members[unit.slot] = packed;
         Ok(())
@@ -714,6 +731,7 @@ impl<'a, O: VisitOps<'a>> PrefillHooks for PreparedUnitRunner<'_, 'a, O> {
             placement.state_len = member.tokens.end;
             placement.len = member.tokens.end;
         }
+        if self.bms_schedule.is_some() {self.owners[unit.slot].finish_bms_launch();}
         Ok(())
     }
 }
@@ -871,7 +889,7 @@ mod tests {
                 barrier: false,
             };
             let before = fixture.events()?.chars().filter(|&c| c == 'C').count();
-            let mut runner = PreparedUnitRunner {
+            let mut runner = PreparedUnitRunner { bms_schedule:None,
                 cfg,
                 visits: &all_visits[..visit_count],
                 owners,

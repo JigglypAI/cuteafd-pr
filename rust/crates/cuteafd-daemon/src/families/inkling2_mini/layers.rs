@@ -42,6 +42,7 @@ pub(crate) struct MiniKernels<'a> {
     global_decode_128: Option<Attention<'a>>,
     kv_format: GqaRowServingLayout,
     swa_format: GqaRowServingLayout,
+    bms_writer:Option<cuteafd_ffi::inkling2::bms::Writer<'a>>,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
     replay: BTreeMap<(usize, bool), cuteafd_ffi::fir_replay::Convolution<'a>>,
@@ -69,6 +70,16 @@ impl<'a> MiniKernels<'a> {
     }
     pub fn bind_formats(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout,
         swa_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
+        ensure!(kv_format.bms_layout().is_none(),"Mini BMS kernel binding requires private candidate plan");
+        Self::bind_formats_inner(programs,kv_format,swa_format,decode_rows)
+    }
+
+    pub(crate) fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+        ensure!(rank.mini && rank.parts==1 && rank.shape.decode_rows<=64 && rank.shape.prefill_waves==1,"Mini BMS candidate geometry");
+        Self::bind_formats_inner(programs,rank.serving_format()?,rank.swa_format,rank.shape.decode_rows)
+    }
+    fn bind_formats_inner(programs:&'a Programs<'a>,kv_format:GqaRowServingLayout,
+        swa_format:GqaRowServingLayout,decode_rows:usize)->Result<Self> {
         cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
         let load_128 = select_decode_capacity(decode_rows) == 128;
         let fir = [(HIDDEN, false), (KV_WIDTH, false), (KV_WIDTH, true)];
@@ -96,7 +107,7 @@ impl<'a> MiniKernels<'a> {
                 ops.push(Op::Norm { value, precision });
             }
             ops.push(Op::KvPack { precision, format: swa_format });
-            if kv_format != swa_format {
+            if kv_format != swa_format && kv_format.bms_layout().is_none() {
                 ops.push(Op::KvPack { precision, format: kv_format });
             }
         }
@@ -160,6 +171,9 @@ impl<'a> MiniKernels<'a> {
             producers.insert(op.name()?, Producer::load(programs, op)?);
         }
 
+        let bms_writer=kv_format.bms_layout().map(|layout|
+            cuteafd_ffi::inkling2::bms::Writer::load(programs,cuteafd_ffi::inkling2::bms::WriterPlan::new(
+                true,1,layout,Precision::Bf16)?)).transpose()?;
         let quant = programs.program(
             "inkling2_mini_expert_input_quant",
             &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"],
@@ -228,6 +242,7 @@ impl<'a> MiniKernels<'a> {
             },
             kv_format,
             swa_format,
+            bms_writer,
             producers,
             strided,
             replay,
@@ -841,6 +856,7 @@ pub(crate) fn begin_visit<'a>(
 
         // 7. Pack KV.
         // SAFETY: disjoint k_clipped, v_norm, slots, and target cache plane.
+        if local || k.kv_format.bms_layout().is_none() {
         unsafe {
             k.producer(Op::KvPack {
                 precision: Precision::Bf16,
@@ -857,6 +873,7 @@ pub(crate) fn begin_visit<'a>(
                 None,
                 owner.stream().raw,
             )?;
+        }
         }
     }
     let decode = owner.decode_attention();
@@ -897,18 +914,27 @@ pub(crate) fn begin_visit<'a>(
         )?;
     } else {
         let attention = if decode { k.decode_attention(false, rows)? } else { &k.global };
-        attention.global(
-            batch,
-            Global {
-                pages: b("global_cache")?.bytes / (64 * k.kv_format.record_bytes(KV_HEADS, HEAD_DIM)),
-                page_table: b("page_table")?,
-                table_width,
-                tables,
-                table_indices: b("table_indices")?,
-                first: b("first")?,
-            },
-            owner.stream().raw,
-        )?;
+        let cache_buffer=b("global_cache")?;
+        let stride=k.kv_format.page_bytes(KV_HEADS,HEAD_DIM,64);
+        ensure!(cache_buffer.bytes%stride==0,"Mini global pool is not whole physical pages");
+        let global=Global {pages:cache_buffer.bytes/stride,page_table:b("page_table")?,table_width,tables,
+            table_indices:b("table_indices")?,first:b("first")?};
+        if k.kv_format.bms_layout().is_some() {
+            let (unit,cache,cache_slot,members)=owner.packed().context("Mini BMS requires a prepared packed unit")?;
+            ensure!(cache_slot==visit.cache_slot,"Mini BMS logical visit mismatch");
+            let rank=cache.bms().context("Mini BMS rank owner absent")?;
+            rank.require_stream(owner.stream())?;
+            let writer=k.bms_writer.as_ref().context("Mini BMS writer was not bound")?;
+            let (staging,launch_rows)=rank.writer_buffers(cache_slot)?;
+            unit.with_bms_launch(cache,members,rows,|prepared|prepared.global_layer(cache_slot,rank.sealer(),|| {
+                let args=cuteafd_ffi::inkling2::bms::WriteBatch {
+                    rows,pages:global.pages,k:b("k_clipped")?,v:b("v_norm")?,slots:b("cache_slots")?,
+                    cache:cache_buffer,staging,staging_slots:b("bms_staging_slots")?,launch_rows};
+                // SAFETY: validated packed member page/slot metadata and one
+                // rank stream; all inputs and persistent owners survive drain.
+                unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}
+            },||attention.global(batch,global,owner.stream().raw)))?;
+        } else {attention.global(batch,global,owner.stream().raw)?;}
     }
 
     // 8 & 9. Output gate, wo_ud, fused post-attn conv+residual update, and MLP input (AttnRes+Norm or controller).

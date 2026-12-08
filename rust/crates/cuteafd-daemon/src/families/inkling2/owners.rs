@@ -115,6 +115,9 @@ pub(crate) struct UnitOwner<'a> {
     buffers: BTreeMap<String, Allocation<'a>>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     decode_attention:bool,
+    bms_unit: Option<(cuteafd_loader::families::inkling2::bms_admission::UnitCandidate,usize)>,
+    bms_launch: std::cell::RefCell<Option<super::bms::PreparedLaunch>>,
+    bms_ready: std::cell::Cell<bool>,
 }
 impl<'a> UnitOwner<'a> {
     pub(super) fn replaying(&self) -> bool { self.replay.get().is_some() }
@@ -229,13 +232,68 @@ impl<'a> UnitOwner<'a> {
     }
     /// Caller admits each named physical request and its allocation tail first.
     pub fn new(stream: Rc<Stream<'a>>, layout: UnitLayout) -> Result<Self> {
+        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2 BMS requires private candidate unit constructor");
+        Self::allocate(stream,layout)
+    }
+    fn allocate(stream:Rc<Stream<'a>>,layout:UnitLayout)->Result<Self> {
         let buffers = layout.buffers.iter().map(|(name, bytes)| Ok((name.clone(),
             Allocation::new(stream.device, *bytes, Tag::workspace("inkling2/unit"))?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let owner = Self { stream, layout, buffers, replay: std::cell::Cell::new(None), decode_attention:false };
+        let owner = Self { stream, layout, buffers, replay: std::cell::Cell::new(None), decode_attention:false,bms_unit:None,bms_launch:std::cell::RefCell::new(None),bms_ready:std::cell::Cell::new(false) };
         owner.zero()?;
         Ok(owner)
     }
+    pub(crate) fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2::Inkling2Config,
+        rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
+        let layout=rank.small_unit_layout(cfg,decode)?;
+        let mut owner=Self::allocate(stream,layout)?;
+        owner.decode_attention=decode;
+        let plan=if decode {&rank.decode} else {&rank.prefill};
+        let expected=rank.owner(&plan.backing)?;
+        let actual=owner.buffer("bms_staging_slots")?;
+        ensure!(actual.bytes as u64==expected.bytes,"inkling2 stage metadata backing differs from admitted payload");
+        owner.bms_unit=Some((plan.clone(),rank.shape.sequences));
+        Ok(owner)
+    }
+
+    /// Prepare the staging-slot plane for exactly one ordered unit. No
+    /// graph or other wave may reuse it before this unit's layer walk.
+    pub(crate) fn is_decode_attention(&self)->bool {self.decode_attention}
+
+    pub(crate) fn prepare_bms_launch(&self,launch:super::bms::PreparedLaunch,uploads:&mut crate::shared::token_table::RetainedUploads<'a>)->Result<()> {
+        let (plan,sequences)=self.bms_unit.as_ref().context("inkling2 unit was not admitted as BMS candidate")?;
+        ensure!(launch.decode()==self.decode_attention && launch.slots().len()<=self.layout.rows,
+            "inkling2 BMS prepared mode/rows differ");
+        self.finish_bms_launch();
+        let mut bytes=vec![0;plan.backing_bytes];
+        plan.pack_slots(&mut bytes,launch.slots(),*sequences)?;
+        // SAFETY: immutable per-unit metadata retained by the existing
+        // completion-held upload arena; same issuing stream as all readers.
+        unsafe { uploads.upload(self.buffer("bms_staging_slots")?,&bytes,self.stream.raw)?; }
+        self.bms_launch.replace(Some(launch));
+        self.bms_ready.set(true);
+        Ok(())
+    }
+
+    pub(crate) fn finish_bms_launch(&self) {
+        self.bms_ready.set(false);
+        self.bms_launch.replace(None);
+    }
+
+    /// Called by the actual packed global attention layer. Revalidate the
+    /// prepared stage table against this layer's metadata and cache geometry.
+    pub(crate) fn with_bms_launch<T>(&self,cache:&super::cache::CacheBank<'a>,members:&[PackedMember],rows:usize,
+        f:impl FnOnce(&super::bms::PreparedLaunch)->Result<T>)->Result<T> {
+        ensure!(self.bms_ready.get(),"inkling2 BMS stage table not uploaded before attention");
+        let launch=self.bms_launch.borrow();
+        let launch=launch.as_ref().context("inkling2 BMS launch absent")?;
+        let metadata=members.iter().map(|m|super::bms::LaunchMember {
+            sequence:m.sequence,rows:m.rows.clone(),metadata:&m.metadata,call_end:None
+        }).collect::<Vec<_>>();
+        launch.validate(&metadata,rows,self.decode_attention,cache.layout.sequences,self.layout.rows,cache.layout.pool_pages)?;
+        f(launch)
+    }
+
     pub fn buffer(&self, name: &str) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         Ok(self.buffers.get(name).with_context(|| format!("Inkling unit lacks owner {name}"))?.buffer)
     }

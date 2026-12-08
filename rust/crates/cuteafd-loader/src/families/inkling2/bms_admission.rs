@@ -58,12 +58,31 @@ pub struct UnitCandidate {
     pub before_uploads: UploadShape,
 }
 
+impl UnitCandidate {
+    /// Fill the one admitted backing's slots in-place. Mini's existing
+    /// packed metadata prefix is untouched; unused rows are -1 and tail
+    /// alignment bytes are deterministic. No duplicate upload backing.
+    pub fn pack_slots(&self, backing:&mut [u8], values:&[i32], sequences:usize)->Result<()> {
+        ensure!(backing.len()==self.backing_bytes && self.slots.end<=backing.len()
+            && self.slots.start<=self.slots.end && self.slots.len()%4==0
+            && values.len()<=self.slots.len()/4 && sequences>0
+            && values.iter().all(|&slot|slot == -1 || slot>=0 && (slot as usize)<sequences),
+            "Inkling BMS staging metadata extent or slot differs");
+        for (row,bytes) in backing[self.slots.clone()].chunks_exact_mut(4).enumerate() {
+            bytes.copy_from_slice(&values.get(row).copied().unwrap_or(-1).to_le_bytes());
+        }
+        backing[self.slots.end..].fill(0);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RankCandidate {
     pub mini: bool,
     pub parts: usize,
     pub rank: u8,
     pub layout: GqaBmsKvLayout,
+    pub swa_format: GqaRowServingLayout,
     pub shape: RequestShape,
     pub bms: BmsOwners,
     /// The existing exact ring+conv state extent precedes the BMS suffix.
@@ -147,6 +166,73 @@ impl RankCandidate {
     pub fn family(&self) -> &'static str { if self.mini {"inkling2_mini"} else {"inkling2"} }
     pub fn location(&self) -> Location { Location::coordinator(self.rank) }
 
+    pub fn serving_format(&self)->Result<GqaRowServingLayout> { Ok(format_pair(self.layout)?.1) }
+
+    /// Explicit private candidate cache geometry. The ordinary constructors
+    /// still reject BMS; callers must use the rank plan and not allocate
+    /// either the K1 pool or the base mark arena separately.
+    pub fn small_cache_layout(&self,cfg:&Inkling2Config)->Result<CacheLayout> {
+        ensure!(!self.mini,"Mini BMS cannot materialize a Small cache");
+        let (base,format)=format_pair(self.layout)?;
+        let mut cache=CacheLayout::with_formats(cfg,self.shape.sequences,self.shape.pool_pages,
+            base,self.swa_format,self.parts)?;
+        ensure!(cache.sequence_bytes==self.base_mark_bytes && cache.page_bytes==64*self.bms.geometry.page.record
+            && cache.global_layers==GLOBAL_VISITS,"Inkling Small candidate cache base differs");
+        cache.page_bytes=self.bms.geometry.page.stride();
+        cache.sequence_bytes=self.mark_bytes;
+        cache.kv_format=format;
+        cache.records=self.identity.kv;
+        ensure!(cache.prefix_identity(self.parts,None)==self.identity,"Inkling Small BMS prefix identity differs");
+        Ok(cache)
+    }
+
+    pub fn mini_cache_layout(&self,cfg:&Inkling2MiniConfig)->Result<MiniCacheLayout> {
+        ensure!(self.mini && self.parts==1,"Small BMS cannot materialize a Mini cache");
+        let (base,format)=format_pair(self.layout)?;
+        let mut cache=MiniCacheLayout::with_formats(cfg,self.shape.sequences,self.shape.pool_pages,base,self.swa_format)?;
+        ensure!(cache.sequence_bytes==self.base_mark_bytes && cache.page_bytes==64*self.bms.geometry.page.record
+            && cache.global_slots==GLOBAL_VISITS,"Mini candidate cache base differs");
+        cache.page_bytes=self.bms.geometry.page.stride();
+        cache.sequence_bytes=self.mark_bytes;
+        cache.kv_format=format;
+        cache.records=self.identity.kv;
+        ensure!(cache.prefix_identity(None)==self.identity,"Mini BMS prefix identity differs");
+        Ok(cache)
+    }
+
+    /// Materialize only the one private candidate unit backing per table.
+    /// Return the exact old arithmetic owners with a BMS global format and
+    /// the new/stretched stage metadata backing. No caller-selected geometry.
+    pub fn small_unit_layout(&self,cfg:&Inkling2Config,decode:bool)->Result<UnitLayout> {
+        ensure!(!self.mini,"Mini BMS cannot materialize a Small unit");
+        let (base,format)=format_pair(self.layout)?;
+        let (rows,candidate) = if decode {(self.shape.decode_rows,&self.decode)} else {(self.shape.prefill_rows,&self.prefill)};
+        let mut layout=if decode {UnitLayout::serving_decode_formats(cfg,rows,self.shape.context,base,self.swa_format,self.shape.sequences,self.parts)?}
+            else {UnitLayout::serving_formats(cfg,rows,self.shape.context,base,self.swa_format,self.shape.sequences,self.parts)?};
+        ensure!(candidate.slots== (0..rows*4) && candidate.backing_bytes==rows*4,
+            "Inkling Small stage table plan differs");
+        layout.kv_format=format;
+        ensure!(layout.buffers.insert("bms_staging_slots".into(),candidate.backing_bytes).is_none(),"duplicate BMS stage table");
+        ensure!(layout.upload_shape(cfg,self.shape.sequences.min(rows))?==candidate.uploads,"Inkling Small BMS upload plan differs");
+        Ok(layout)
+    }
+
+    pub fn mini_unit_layout(&self,cfg:&Inkling2MiniConfig,decode:bool)->Result<MiniUnitLayout> {
+        ensure!(self.mini && self.parts==1,"Small BMS cannot materialize a Mini unit");
+        let (base,format)=format_pair(self.layout)?;
+        let (rows,candidate)=if decode {(self.shape.decode_rows,&self.decode)} else {(self.shape.prefill_rows,&self.prefill)};
+        let mut layout=if decode {MiniUnitLayout::serving_decode_formats(cfg,rows,self.shape.context,base,self.swa_format,self.shape.sequences)?}
+            else {MiniUnitLayout::serving_formats(cfg,rows,self.shape.context,base,self.swa_format,self.shape.sequences)?};
+        ensure!(candidate.slots.start==layout.metadata.bytes && candidate.slots.len()==rows*4
+            && candidate.backing_bytes==candidate.slots.end.next_multiple_of(16),"Mini packed stage table plan differs");
+        layout.kv_format=format;
+        layout.metadata.bms_staging_slots=Some(candidate.slots.clone());
+        layout.metadata.bytes=candidate.backing_bytes;
+        layout.buffers.insert("metadata".into(),candidate.backing_bytes);
+        ensure!(layout.upload_shape(cfg,self.shape.sequences.min(rows))?==candidate.uploads,"Mini BMS upload plan differs");
+        Ok(layout)
+    }
+
     /// The three independent rank-global BMS backings that RankBms owns.
     pub fn bms_owner_ids(&self) -> [String;3] {
         let prefix = format!("{}.cache.{}",self.family(),self.rank);
@@ -203,7 +289,7 @@ fn reconcile_owners<'a>(owners:impl IntoIterator<Item=&'a Allocation>,receipts:&
     Ok(())
 }
 
-fn rank_base(mini:bool,parts:usize,rank:u8,layout:GqaBmsKvLayout,shape:RequestShape,
+fn rank_base(mini:bool,parts:usize,rank:u8,layout:GqaBmsKvLayout,swa_format:GqaRowServingLayout,shape:RequestShape,
     global:&[usize],base_mark_bytes:usize,base_page_bytes:usize,active:usize,conv:usize,
     mut identity:PrefixIdentity)->Result<RankCandidate> {
     shape.validate()?;
@@ -240,7 +326,7 @@ fn rank_base(mini:bool,parts:usize,rank:u8,layout:GqaBmsKvLayout,shape:RequestSh
     // Filled by the family-specific unit planner below; no production unit is allocated.
     let blank = UnitCandidate {backing:String::new(),slots:0..0,backing_bytes:0,
         uploads:UploadShape::default(),before_uploads:UploadShape::default()};
-    Ok(RankCandidate {mini,parts,rank,layout,shape,bms,base_mark_bytes,mark_offset,mark_bytes,
+    Ok(RankCandidate {mini,parts,rank,layout,swa_format,shape,bms,base_mark_bytes,mark_offset,mark_bytes,
         identity,decode:blank.clone(),prefill:blank,owners})
 }
 
@@ -258,7 +344,7 @@ impl CandidateAdmission {
         let prefill = UnitLayout::serving_formats(cfg,shape.prefill_rows,shape.context,base,swa,shape.sequences,parts)?;
         let mut ranks = Vec::new();
         for rank in 0..parts {
-            let mut candidate = rank_base(false,parts,rank as u8,layout,shape,&cache.global_layers,
+            let mut candidate = rank_base(false,parts,rank as u8,layout,swa,shape,&cache.global_layers,
                 cache.sequence_bytes,cache.page_bytes,cache.active_bytes()?,cache.conv.bytes()?,
                 cache.prefix_identity(parts,None))?;
             candidate.decode = unit_small(cfg,&decode,shape.sequences.min(shape.decode_rows),
@@ -282,7 +368,7 @@ impl CandidateAdmission {
         let cache = MiniCacheLayout::with_formats(cfg,shape.sequences,shape.pool_pages,base,swa)?;
         let decode = MiniUnitLayout::serving_decode_formats(cfg,shape.decode_rows,shape.context,base,swa,shape.sequences)?;
         let prefill = MiniUnitLayout::serving_formats(cfg,shape.prefill_rows,shape.context,base,swa,shape.sequences)?;
-        let mut candidate = rank_base(true,1,0,layout,shape,&cache.global_slots,cache.sequence_bytes,cache.page_bytes,
+        let mut candidate = rank_base(true,1,0,layout,swa,shape,&cache.global_slots,cache.sequence_bytes,cache.page_bytes,
             cache.active_bytes()?,cache.conv.bytes()?,cache.prefix_identity(None))?;
         candidate.decode = unit_mini(cfg,&decode,shape.sequences.min(shape.decode_rows),
             "inkling2_mini.decode.0",candidate.location(),&mut candidate.owners)?;
@@ -461,6 +547,53 @@ mod tests {
         assert!(CandidateAdmission::small(&cfg,2,GqaBmsKvLayout::I4mr,L::I8,shape()).is_err());
         let no_marks = refused(RequestShape {mark_slots:0,..shape()})?;
         assert!(no_marks.ranks.iter().all(|r|r.owners.iter().all(|c|!c.after.id.ends_with(".marks"))));
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_bms_materialized_cache_and_one_unit_stage_backing() -> Result<()> {
+        let small=small()?;
+        let mini=mini()?;
+        let s=shape();
+        for (parts,layout) in [(1,I4m),(2,I8I4m)] {
+            let plan=CandidateAdmission::small(&small,parts,layout,L::I8,s)?;
+            for rank in &plan.ranks {
+                let cache=rank.small_cache_layout(&small)?;
+                assert_eq!(cache.page_bytes,rank.bms.geometry.page.stride());
+                assert_eq!(cache.sequence_bytes,rank.mark_bytes);
+                assert_eq!(cache.prefix_identity(parts,None),rank.identity);
+                for decode in [true,false] {
+                    let unit=rank.small_unit_layout(&small,decode)?;
+                    let spec=if decode {&rank.decode}else{&rank.prefill};
+                    assert_eq!(unit.buffers["bms_staging_slots"],spec.backing_bytes);
+                    assert_eq!(unit.upload_shape(&small,s.sequences.min(unit.rows))?,spec.uploads);
+                    let mut metadata=vec![0x5a;spec.backing_bytes];
+                    spec.pack_slots(&mut metadata,&[2,-1,0],s.sequences)?;
+                    assert_eq!(&metadata[..12],[2i32,-1,0].iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>());
+                    assert!(metadata[12..].iter().all(|&v|v==0xff));
+                    assert!(spec.pack_slots(&mut metadata,&[3],s.sequences).is_err());
+                }
+            }
+        }
+        let plan=CandidateAdmission::mini(&mini,I4m,L::Bf16,s)?;
+        let rank=&plan.ranks[0];
+        let cache=rank.mini_cache_layout(&mini)?;
+        assert_eq!(cache.prefix_identity(None),rank.identity);
+        assert_eq!(cache.layer_page_bytes()?,rank.bms.geometry.page.stride()*s.pool_pages);
+        for decode in [true,false] {
+            let unit=rank.mini_unit_layout(&mini,decode)?;
+            let spec=if decode {&rank.decode}else{&rank.prefill};
+            assert_eq!(unit.metadata.span("bms_staging_slots"),Some(spec.slots.clone()));
+            assert_eq!(unit.buffers["metadata"],spec.backing_bytes);
+            assert!(!unit.buffers.contains_key("bms_staging_slots"));
+            let mut metadata=vec![0x5a;spec.backing_bytes];
+            spec.pack_slots(&mut metadata,&[1,-1],s.sequences)?;
+            assert!(metadata[..spec.slots.start].iter().all(|&v|v==0x5a));
+            assert_eq!(&metadata[spec.slots.start..spec.slots.start+4],1i32.to_le_bytes());
+            assert!(metadata[spec.slots.start+4..spec.slots.end].iter().all(|&v|v==0xff));
+            assert!(metadata[spec.slots.end..].iter().all(|&v|v==0));
+            assert_eq!(unit.upload_shape(&mini,s.sequences.min(unit.rows))?,spec.uploads);
+        }
         Ok(())
     }
 }

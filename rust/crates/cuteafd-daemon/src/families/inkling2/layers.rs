@@ -22,6 +22,7 @@ pub(crate) struct Kernels<'a> {
     kv_format: cuteafd_core::GqaRowServingLayout,
     swa_format: cuteafd_core::GqaRowServingLayout,
     head_parts: usize,
+    bms_writer: Option<cuteafd_ffi::inkling2::bms::Writer<'a>>,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
     replay: BTreeMap<(usize, bool), cuteafd_ffi::fir_replay::Convolution<'a>>,
@@ -109,6 +110,17 @@ impl<'a> Kernels<'a> {
     }
     pub fn bind_rank_formats(programs: &'a Programs<'a>, kv_format: cuteafd_core::GqaRowServingLayout,
         swa_format: cuteafd_core::GqaRowServingLayout, head_parts: usize, decode_rows: usize) -> Result<Self> {
+        ensure!(kv_format.bms_layout().is_none(),"Inkling BMS kernel binding requires a private candidate plan");
+        Self::bind_formats_inner(programs,kv_format,swa_format,head_parts,decode_rows)
+    }
+
+    pub(crate) fn bind_bms_candidate(programs:&'a Programs<'a>,rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+        ensure!(!rank.mini && rank.shape.decode_rows<=64 && rank.shape.prefill_waves==1,"Inkling Small BMS candidate geometry");
+        Self::bind_formats_inner(programs,rank.serving_format()?,rank.swa_format,rank.parts,rank.shape.decode_rows)
+    }
+
+    fn bind_formats_inner(programs:&'a Programs<'a>,kv_format:cuteafd_core::GqaRowServingLayout,
+        swa_format:cuteafd_core::GqaRowServingLayout,head_parts:usize,decode_rows:usize)->Result<Self> {
         cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling kernel head partition differs");
         let decode_cap = cuteafd_loader::families::inkling2::execution::replay_capacity(decode_rows);
@@ -126,7 +138,7 @@ impl<'a> Kernels<'a> {
             for situ in [false, true] { ops.push(Op::Gate { situ, precision }); }
             for value in [false, true] { ops.push(Op::Norm { value, precision }); }
             ops.push(Op::KvPack { precision, format: swa_format });
-            if kv_format != swa_format {
+            if kv_format != swa_format && kv_format.bms_layout().is_none() {
                 ops.push(Op::KvPack { precision, format: kv_format });
             }
         }
@@ -136,6 +148,9 @@ impl<'a> Kernels<'a> {
         ops.push(Op::Router);
         let mut producers = BTreeMap::new();
         for op in ops { producers.insert(op.rank_name(head_parts)?, Producer::load_rank(programs, op, head_parts)?); }
+        let bms_writer=kv_format.bms_layout().map(|layout|
+            cuteafd_ffi::inkling2::bms::Writer::load(programs,cuteafd_ffi::inkling2::bms::WriterPlan::new(
+                false,head_parts,layout,Precision::F32)?)).transpose()?;
         let quant = programs.program("inkling2_expert_input_quant", &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"])?;
         let spec = quant.spec();
         ensure!(spec.capacity_rows == 4096 && spec.scalar_kinds == b"ii" && spec.scratch.is_empty()
@@ -158,7 +173,7 @@ impl<'a> Kernels<'a> {
             add: programs.library().f32_add()?, narrow: programs.library().f32_bf16_narrow()?,
             copy: programs.library().v41_peer_copy()?, widen_add: programs.library().bf16_f32_add()?,
             quant, compact: None, draft_head: None,
-            sms: programs.library().sm_count()? as usize, producers, strided, replay })
+            sms: programs.library().sm_count()? as usize, producers, strided, replay,bms_writer })
     }
     fn producer(&self, op: Op) -> Result<&Producer<'a>> {
         self.producers.get(&op.rank_name(self.head_parts)?).context("Inkling producer not bound at startup")
@@ -501,8 +516,11 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
     let b = |name: &str| owner.buffer(name);
     // SAFETY: the per-sequence view retains private cache slots and writes only
     // its own scratch rows before attention consumes them on the same stream.
-    unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { k.swa_format } else { k.kv_format } })?.launch(&[b("k_clipped")?, b("v_norm")?,
-        b("cache_slots")?, if local { b("kv_step")? } else { b("global_cache")? }], rows, None, owner.stream().raw)?; }
+    if local || k.kv_format.bms_layout().is_none() {
+        // SAFETY: as above; headerless K1 writer is never used for BMS.
+        unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { k.swa_format } else { k.kv_format } })?.launch(&[b("k_clipped")?, b("v_norm")?,
+            b("cache_slots")?, if local { b("kv_step")? } else { b("global_cache")? }], rows, None, owner.stream().raw)?; }
+    }
     let decode=owner.decode_attention();
     let tile_rows=if decode {1}else{10};
     let (tiles, tables, table_width, ring_stride_records) = if let Some((unit, cache, _, members)) = owner.packed() {
@@ -517,9 +535,27 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
         attention.local(batch, Local { ring: b("ring")?, ring_stride_records, ring_slots: b("ring_slots")?, first: b("first")? }, owner.stream().raw)
     } else {
         let attention=if decode{&k.global_decode}else{&k.global};
-        attention.global(batch, Global {
-            pages: b("global_cache")?.bytes/(64*k.kv_format.record_bytes(cfg.kv_heads / k.head_parts, cfg.head_dim)), page_table: b("page_table")?,
-            table_width, tables, table_indices: b("table_indices")?, first: b("first")? }, owner.stream().raw)
+        let cache_buffer=b("global_cache")?;
+        let stride=k.kv_format.page_bytes(cfg.kv_heads/k.head_parts,cfg.head_dim,64);
+        ensure!(cache_buffer.bytes%stride==0,"Inkling global pool is not whole physical pages");
+        let global=Global {pages:cache_buffer.bytes/stride,page_table:b("page_table")?,
+            table_width,tables,table_indices:b("table_indices")?,first:b("first")?};
+        if k.kv_format.bms_layout().is_some() {
+            let (unit,cache,visit,members)=owner.packed().context("Inkling BMS requires a prepared packed unit")?;
+            ensure!(visit==layer,"Inkling BMS global layer mismatch");
+            let rank=cache.bms().context("Inkling BMS rank owner absent")?;
+            rank.require_stream(owner.stream())?;
+            let writer=k.bms_writer.as_ref().context("Inkling BMS writer was not bound")?;
+            let (staging,launch_rows)=rank.writer_buffers(layer)?;
+            unit.with_bms_launch(cache,members,rows,|prepared|prepared.global_layer(layer,rank.sealer(),|| {
+                let args=cuteafd_ffi::inkling2::bms::WriteBatch {
+                    rows,pages:global.pages,k:b("k_clipped")?,v:b("v_norm")?,slots:b("cache_slots")?,
+                    cache:cache_buffer,staging,staging_slots:b("bms_staging_slots")?,launch_rows};
+                // SAFETY: validated packed member page/slot metadata, the
+                // stage plane and cache all live on the one ordered rank stream.
+                unsafe {writer.launch(args,rank.plan.staging,!decode,owner.stream().raw)}
+            },||attention.global(batch,global,owner.stream().raw)))
+        } else {attention.global(batch,global,owner.stream().raw)}
     }
 }
 

@@ -165,6 +165,10 @@ impl UnitLayout {
         shape.append(&[self.buffers["page_table"]], cfg.global_layers().len().checked_mul(2)
             .context("Inkling page upload repetitions overflow")?)?;
         shape.append(&[self.rows*4], 1)?;
+        if self.kv_format.bms_layout().is_some() {
+            ensure!(self.buffers.get("bms_staging_slots")==Some(&(self.rows*4)),"Inkling BMS unit lacks its stage metadata");
+            shape.append(&[self.rows*4],1)?;
+        }
         Ok(shape)
     }
 
@@ -303,7 +307,9 @@ impl CacheLayout {
         use cuteafd_core::KvSplit;
         let split = if ranks <= 1 { KvSplit::Whole } else if self.head_parts > 1 { KvSplit::Heads { ranks } }
             else { KvSplit::Layers { ranks } };
-        let identity = cuteafd_core::PrefixIdentity::new("inkling2_swa_rings_conv_f32_v1", self.records).with_draft(draft).with_split(split);
+        let schema = if self.kv_format.bms_layout().is_some() {"inkling2_swa_rings_conv_f32_bms_v1"}
+            else {"inkling2_swa_rings_conv_f32_v1"};
+        let identity = cuteafd_core::PrefixIdentity::new(schema, self.records).with_draft(draft).with_split(split);
         self.swa_records.map_or(identity, |records| identity.with_swa(records))
     }
     pub fn ring_record_bytes(&self) -> usize { self.ring_record_bytes }

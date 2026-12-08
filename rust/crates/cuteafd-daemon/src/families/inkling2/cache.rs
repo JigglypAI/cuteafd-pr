@@ -17,6 +17,7 @@ pub(crate) fn view(buffer: Buffer, offset: usize, bytes: usize) -> Result<Buffer
 pub(crate) struct CacheBank<'a> {
     // Copies drain while all readers and their storage still exist.
     copies: PrefixCopies<'a>,
+    bms: Option<super::bms::RankBms<'a>>,
     readers: Vec<Rc<Stream<'a>>>,
     active: Allocation<'a>,
     conv: Allocation<'a>,
@@ -35,6 +36,10 @@ impl<'a> CacheBank<'a> {
     }
     /// All requests, including tails, are admitted before construction.
     pub fn new(readers: Vec<Rc<Stream<'a>>>, layout: CacheLayout, mark_slots: usize) -> Result<Self> {
+        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2 BMS cache requires the explicit private candidate constructor");
+        Self::allocate(readers,layout,mark_slots)
+    }
+    fn allocate(readers: Vec<Rc<Stream<'a>>>, layout: CacheLayout, mark_slots: usize) -> Result<Self> {
         let first = readers.first().context("Inkling cache requires readers")?;
         let device = first.device;
         ensure!(readers.iter().all(|stream| stream.device.id == device.id
@@ -48,7 +53,7 @@ impl<'a> CacheBank<'a> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let copies = PrefixCopies::new(device.library, vec![readers.iter().map(|stream|
             Reader { device: stream.device.id, stream: stream.raw }).collect()])?;
-        let bank = Self { copies, readers, active, conv, marks, pages, layout, mark_slots };
+        let bank = Self { copies, bms:None, readers, active, conv, marks, pages, layout, mark_slots };
         bank.copies.ordered(0, |stream| {
             // SAFETY: all allocations succeeded before initialization; the bank
             // retains every destination and joins readers on both sides.
@@ -60,6 +65,43 @@ impl<'a> CacheBank<'a> {
         })?;
         Ok(bank)
     }
+    /// Private candidate allocation only; ordinary startup/layout resolution
+    /// continues to refuse BMS until pin, placement and G8-11 qualification.
+    pub(crate) fn new_bms_candidate(programs:&cuteafd_ffi::programs::Programs<'a>,
+        stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2::Inkling2Config,
+        candidate:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate)->Result<Self> {
+        // Verify the exact selected AOT role before even the private
+        // candidate's page/mark allocation. Production still refuses.
+        for name in cuteafd_loader::families::inkling2::bms_target_names(candidate.mini,candidate.parts,
+            candidate.shape.decode_rows,candidate.layout)? {
+            programs.spec(&name)?;
+        }
+        let layout=candidate.small_cache_layout(cfg)?;
+        let mut bank=Self::allocate(vec![stream.clone()],layout,candidate.shape.mark_slots)?;
+        let prefix=format!("inkling2.cache.{}",candidate.rank);
+        let verify=|id:&str,allocation:&Allocation<'_>|->Result<()> {
+            let plan=candidate.owner(id)?;
+            ensure!(plan.location==candidate.location() && plan.bytes==allocation.buffer.bytes as u64,
+                "inkling2 candidate backing {id} differs from exact payload");
+            Ok(())
+        };
+        verify(&format!("{prefix}.active"),&bank.active)?;
+        verify(&format!("{prefix}.conv"),&bank.conv)?;
+        if let Some(mark)=&bank.marks {verify(&format!("{prefix}.marks"),mark)?;}
+        let pools=bank.layout.global_layers.iter().map(|&visit|Ok((visit,bank.global(visit)?))).collect::<Result<Vec<_>>>()?;
+        // SAFETY: bank retains all global page owners and the reader stream,
+        // drops the bound BMS owner before pools, and drains on retirement.
+        let bms=unsafe { super::bms::RankBms::allocate_and_bind(programs,stream,candidate,&pools)? };
+        // Store before enqueue so failure also drains the staging owner
+        // in CacheBank::drop, before it can be released.
+        bank.bms=Some(bms);
+        // SAFETY: the one rank's prefix fence joins the retained reader stream.
+        unsafe { bank.bms.as_ref().expect("bound BMS owner").initialize(&bank.copies)?; }
+        Ok(bank)
+    }
+
+    pub(crate) fn bms(&self)->Option<&super::bms::RankBms<'a>> {self.bms.as_ref()}
+
     pub fn field(&self, sequence: usize, layer: usize, name: &str) -> Result<Buffer> {
         if name == "ring" {
             let span = self.layout.ring_field(sequence, layer)?;
@@ -101,7 +143,12 @@ impl<'a> CacheBank<'a> {
                 self.readers[0].device.library.cuda_zero_bytes_async(rings, rings.bytes, stream)?;
                 self.readers[0].device.library.cuda_zero_bytes_async(conv, conv.bytes, stream)
             }
-        })
+        })?;
+        if let Some(bms)=&self.bms {
+            // SAFETY: bank owns staging and its copy fence joins all readers.
+            unsafe { bms.reset_slot(&self.copies,sequence)?; }
+        }
+        Ok(())
     }
     pub fn conv_for_sequence(&self, sequence: usize) -> Result<Buffer> {
         ensure!(sequence < self.layout.sequences, "Inkling convolution sequence outside cache");
@@ -109,7 +156,8 @@ impl<'a> CacheBank<'a> {
         view(self.conv.buffer, sequence*bytes, bytes)
     }
     pub fn conv_backing(&self) -> Buffer { self.conv.buffer }
-    fn state_copy(&self, sequence: usize, slot: usize, capture: bool) -> Result<()> {
+    fn state_copy(&self, sequence: usize, slot: usize, capture: bool, len: Option<usize>) -> Result<()> {
+        ensure!(self.bms.is_none() || len.is_some(),"BMS mark requires an exact committed frontier");
         let mark = self.mark(slot)?;
         let rings = self.rings_for_sequence(sequence)?;
         let conv = self.conv_for_sequence(sequence)?;
@@ -119,10 +167,23 @@ impl<'a> CacheBank<'a> {
             else { vec![(0, rings, saved_rings), (0, conv, saved_conv)] };
         // SAFETY: exact disjoint ring/convolution views share registered readers;
         // one prefix fence orders both backings before snapshot publication.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)?; }
+        if let Some(bms)=&self.bms {
+            // SAFETY: mark and staging are retained by the bank and both
+            // copies use the same fence. Caller supplies committed frontier.
+            unsafe { bms.copy_mark(&self.copies,sequence,mark,len.expect("checked BMS frontier"),capture)?; }
+        }
+        Ok(())
     }
-    pub fn capture(&self, sequence: usize, slot: usize) -> Result<()> { self.state_copy(sequence, slot, true) }
-    pub fn restore(&self, slot: usize, sequence: usize) -> Result<()> { self.state_copy(sequence, slot, false) }
+    pub fn capture(&self, sequence: usize, slot: usize) -> Result<()> { self.state_copy(sequence, slot, true,None) }
+    pub fn restore(&self, slot: usize, sequence: usize) -> Result<()> { self.state_copy(sequence, slot, false,None) }
+    pub fn capture_at(&self,sequence:usize,slot:usize,len:usize)->Result<()> {
+        self.state_copy(sequence,slot,true,Some(len))
+    }
+    pub fn restore_at(&self,slot:usize,sequence:usize,len:usize)->Result<()> {
+        self.state_copy(sequence,slot,false,Some(len))
+    }
+
     fn copy(&self, dst: Buffer, src: Buffer) -> Result<()> {
         ensure!(dst.bytes == src.bytes && dst.ptr != src.ptr, "Inkling cache copy extent/alias");
         // SAFETY: checked disjoint sequence/mark regions survive all fenced
@@ -158,6 +219,7 @@ impl<'a> CacheBank<'a> {
         self.conv.inventory(inventory, &format!("inkling2.cache.{gpu}.conv"))?;
         if let Some(marks) = &self.marks { marks.inventory(inventory, &format!("inkling2.cache.{gpu}.marks"))?; }
         for (layer, owner) in &self.pages { owner.inventory(inventory, &format!("inkling2.kv.{layer}.{gpu}.records"))?; }
+        if let Some(bms)=&self.bms {bms.inventory(inventory)?;}
         self.copies.allocation_receipts(inventory, &format!("inkling2.cache.{gpu}.copies"))
     }
 }
@@ -295,7 +357,7 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
         if len != placement.len || len != placement.state_len {
             return Err("Inkling snapshot frontier does not match committed causal state".into());
         }
-        for bank in self.banks() { bank.capture(placement.slot,slot.0 as usize)?; }
+        for bank in self.banks() { bank.capture_at(placement.slot,slot.0 as usize,len)?; }
         if let Some(draft)=&self.draft{
             let (origin,frontier)=draft.drafter.frontier(placement.slot)?;
             if frontier!=len || draft.marks.len()!=draft.ranks().count(){return Err("draft snapshot frontier or ranks differ from target".into());}
@@ -309,7 +371,7 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
         -> Result<(), cuteafd_engine::prefix::BoxError> {
         self.validate(placement, len)?;
         let slot = mark.context("Inkling exact restore requires its SWA/convolution mark")?;
-        for bank in self.banks() { bank.restore(slot.0 as usize, placement.slot)?; }
+        for bank in self.banks() { bank.restore_at(slot.0 as usize, placement.slot,len)?; }
         if let Some(draft)=&self.draft{
             if draft.marks.len()!=draft.ranks().count(){return Err("draft snapshot rank marks missing".into());}
             for (rank,marks) in draft.ranks().zip(&draft.marks){
@@ -655,7 +717,8 @@ mod tests {
 impl crate::shared::prefix::cuda_copy::SnapshotOwner for CacheBank<'_> {
     fn snapshot_buffers(&self) -> Result<Vec<Buffer>> {
         Ok([self.active.buffer,self.conv.buffer].into_iter().chain(self.marks.iter().map(|owner| owner.buffer))
-            .chain(self.pages.values().map(|owner| owner.buffer)).collect())
+            .chain(self.pages.values().map(|owner| owner.buffer))
+            .chain(self.bms.iter().flat_map(|bms|bms.device_buffers())).collect())
     }
 }
 

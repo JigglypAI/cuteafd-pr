@@ -108,8 +108,8 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
 
 /// Candidate inventory for an exact native Inkling BMS head partition.
 /// Runtime admission remains fail-closed in `validate_integer_target_records`.
-pub fn validate_bms_target_records(manifest: Option<&serde_json::Value>, mini: bool,
-    parts: usize, decode_rows: usize, layout: cuteafd_core::GqaBmsKvLayout) -> anyhow::Result<()> {
+pub fn bms_target_names(mini: bool, parts: usize, decode_rows: usize,
+    layout: cuteafd_core::GqaBmsKvLayout) -> anyhow::Result<Vec<String>> {
     cuteafd_ffi::inkling2::records::BmsGeometry::new(mini, parts, layout)?;
     anyhow::ensure!((1..=128).contains(&decode_rows), "Inkling BMS decode capacity outside native range");
     let family = if mini { "inkling2_mini" } else { "inkling2" };
@@ -121,12 +121,18 @@ pub fn validate_bms_target_records(manifest: Option<&serde_json::Value>, mini: b
         format!("{family}_kv_pack_{tag}_f32_v2{tp}"),
         format!("{family}_global_attention_prefill_{tag}_v2_m4096{tp}"),
         format!("{family}_global_attention_decode_{tag}_v2_m{cap}{tp}"),
-        format!("{family}_bms_seal_kv_{tag}{tp}"),
-        format!("{family}_bms_seal_from_kv_{tag}{tp}"),
     ];
+    names.extend(cuteafd_core::bms_seal_names(family,&format!("{}{tp}",layout.program_suffix())));
     if mini && cap == 128 {
         names.push(format!("{family}_global_attention_decode_{tag}_v2_m64"));
     }
+    Ok(names)
+}
+
+pub fn validate_bms_target_records(manifest: Option<&serde_json::Value>, mini: bool,
+    parts: usize, decode_rows: usize, layout: cuteafd_core::GqaBmsKvLayout) -> anyhow::Result<()> {
+    let family=if mini {"inkling2_mini"} else {"inkling2"};
+    let names=bms_target_names(mini,parts,decode_rows,layout)?;
     let entries = manifest.and_then(|m| m["programs"].as_array()).map(Vec::as_slice).unwrap_or_default();
     cuteafd_core::require_bms_exported(family, "GQA_KV_CACHE", layout.label(), &names,
         |name| entries.iter().any(|entry| entry["name"] == name))?;

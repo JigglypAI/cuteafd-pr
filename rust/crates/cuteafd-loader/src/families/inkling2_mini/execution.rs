@@ -33,6 +33,8 @@ pub struct MiniMetadataLayout {
     pub table_indices: std::ops::Range<usize>,
     pub page_table: std::ops::Range<usize>,
     pub page_table_width: usize,
+    /// Present only in explicitly planned private BMS candidates.
+    pub bms_staging_slots: Option<std::ops::Range<usize>>,
     pub bytes: usize,
 }
 
@@ -78,12 +80,14 @@ impl MiniMetadataLayout {
             table_indices,
             page_table,
             page_table_width,
+            bms_staging_slots: None,
             bytes: cursor,
         })
     }
 
     pub fn span(&self, name: &str) -> Option<std::ops::Range<usize>> {
         Some(match name {
+            "bms_staging_slots" => self.bms_staging_slots.clone()?,
             "positions" => self.positions.clone(),
             "cache_slots" => self.cache_slots.clone(),
             "global_slots" => self.global_slots.clone(),
@@ -349,7 +353,9 @@ impl MiniCacheLayout {
     /// local rings and contiguous FP32 convolution lags in the marks, and the drafter records
     /// a snapshot retains. Distinct from Inkling 2 Small's.
     pub fn prefix_identity(&self, draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
-        let identity = cuteafd_core::PrefixIdentity::new("inkling2_mini_swa_rings_conv_f32_v1", self.records).with_draft(draft);
+        let schema = if self.kv_format.bms_layout().is_some() {"inkling2_mini_swa_rings_conv_f32_bms_v1"}
+            else {"inkling2_mini_swa_rings_conv_f32_v1"};
+        let identity = cuteafd_core::PrefixIdentity::new(schema, self.records).with_draft(draft);
         self.swa_records.map_or(identity, |records| identity.with_swa(records))
     }
 

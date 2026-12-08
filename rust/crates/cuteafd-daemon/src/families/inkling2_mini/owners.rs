@@ -164,6 +164,9 @@ pub(crate) struct UnitOwner<'a> {
     buffers: BTreeMap<String, Allocation<'a>>,
     replay: std::cell::Cell<Option<(Buffer, usize)>>,
     pub decode_attention: bool,
+    bms_unit: Option<(cuteafd_loader::families::inkling2::bms_admission::UnitCandidate,usize)>,
+    bms_launch: std::cell::RefCell<Option<super::super::inkling2::bms::PreparedLaunch>>,
+    bms_ready: std::cell::Cell<bool>,
 }
 
 impl<'a> UnitOwner<'a> {
@@ -302,14 +305,29 @@ impl<'a> UnitOwner<'a> {
             row_cursor += member.rows.len();
         }
 
+        if let Some((plan,sequences))=&self.bms_unit {
+            let launch=self.bms_launch.borrow();
+            let launch=launch.as_ref().context("Mini BMS staging slots not prepared at begin_unit")?;
+            let metadata=members.iter().map(|m|super::super::inkling2::bms::LaunchMember {
+                sequence:m.sequence,rows:m.rows.clone(),metadata:&m.metadata,call_end:None
+            }).collect::<Vec<_>>();
+            launch.validate(&metadata,row_cursor,self.decode_attention,cache.layout.sequences,
+                self.layout.rows,cache.layout.pool_pages)?;
+            plan.pack_slots(&mut packed,launch.slots(),*sequences)?;
+        }
         // SAFETY: one batched H2D copy into the contiguous admitted `"metadata"` owner.
         unsafe {
             uploads.upload(self.buffer("metadata")?, &packed, self.stream.raw)?;
         }
+        if self.bms_unit.is_some() {self.bms_ready.set(true);}
         Ok(())
     }
 
     pub fn new(stream: Rc<Stream<'a>>, layout: MiniUnitLayout) -> Result<Self> {
+        ensure!(layout.kv_format.bms_layout().is_none(),"inkling2_mini BMS requires private candidate unit constructor");
+        Self::allocate(stream,layout)
+    }
+    fn allocate(stream:Rc<Stream<'a>>,layout:MiniUnitLayout)->Result<Self> {
         let buffers = layout
             .buffers
             .iter()
@@ -326,9 +344,55 @@ impl<'a> UnitOwner<'a> {
             buffers,
             replay: std::cell::Cell::new(None),
             decode_attention: false,
+            bms_unit:None,bms_launch:std::cell::RefCell::new(None),bms_ready:std::cell::Cell::new(false),
         };
         owner.zero()?;
         Ok(owner)
+    }
+
+    pub(crate) fn new_bms_candidate(stream:Rc<Stream<'a>>,cfg:&cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig,
+        rank:&cuteafd_loader::families::inkling2::bms_admission::RankCandidate,decode:bool)->Result<Self> {
+        let layout=rank.mini_unit_layout(cfg,decode)?;
+        let mut owner=Self::allocate(stream,layout)?;
+        owner.decode_attention=decode;
+        let plan=if decode {&rank.decode} else {&rank.prefill};
+        let expected=rank.owner(&plan.backing)?;
+        let actual=owner.buffer("metadata")?;
+        ensure!(actual.bytes as u64==expected.bytes,"inkling2_mini stage metadata backing differs from admitted payload");
+        owner.bms_unit=Some((plan.clone(),rank.shape.sequences));
+        Ok(owner)
+    }
+
+    /// Prepare the staging-slot plane for exactly one ordered unit. No
+    /// graph or other wave may reuse it before this unit's layer walk.
+    pub(crate) fn is_decode_attention(&self)->bool {self.decode_attention}
+
+    pub(crate) fn prepare_bms_launch(&self,launch:super::super::inkling2::bms::PreparedLaunch)->Result<()> {
+        self.bms_unit.as_ref().context("inkling2_mini unit was not admitted as BMS candidate")?;
+        ensure!(launch.decode()==self.decode_attention && launch.slots().len()<=self.layout.rows,
+            "inkling2_mini BMS prepared mode/rows differ");
+        self.bms_ready.set(false);
+        self.bms_launch.replace(Some(launch));
+        Ok(())
+    }
+
+    pub(crate) fn finish_bms_launch(&self) {
+        self.bms_ready.set(false);
+        self.bms_launch.replace(None);
+    }
+
+    /// Called by the actual packed global attention layer. Revalidate the
+    /// prepared stage table against this layer's metadata and cache geometry.
+    pub(crate) fn with_bms_launch<T>(&self,cache:&super::cache::CacheBank<'a>,members:&[PackedMember],rows:usize,
+        f:impl FnOnce(&super::super::inkling2::bms::PreparedLaunch)->Result<T>)->Result<T> {
+        ensure!(self.bms_ready.get(),"inkling2_mini BMS stage table not uploaded before attention");
+        let launch=self.bms_launch.borrow();
+        let launch=launch.as_ref().context("inkling2_mini BMS launch absent")?;
+        let metadata=members.iter().map(|m|super::super::inkling2::bms::LaunchMember {
+            sequence:m.sequence,rows:m.rows.clone(),metadata:&m.metadata,call_end:None
+        }).collect::<Vec<_>>();
+        launch.validate(&metadata,rows,self.decode_attention,cache.layout.sequences,self.layout.rows,cache.layout.pool_pages)?;
+        f(launch)
     }
 
     pub fn buffer(&self, name: &str) -> Result<Buffer> {

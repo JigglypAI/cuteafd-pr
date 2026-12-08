@@ -167,6 +167,10 @@ impl<'a> BlockVerifyTarget for Target<'_, 'a> {
             p.state_len = frontier;
             ensure!(frontier >= saved.len, "Mini accepted prefix precedes mark");
         }
+        if self.execution.requests.cache.bms().is_some() {
+            let before=mark.placements.iter().map(|p|(p.slot,p.len)).collect::<Vec<_>>();
+            self.execution.seal_bms_commits(self.placements,&before)?;
+        }
         Ok(())
     }
 }

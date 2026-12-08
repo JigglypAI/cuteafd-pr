@@ -2,7 +2,7 @@
 use super::{cache::Placement, experts::Dispatcher, head::Head, layers::Kernels,
     owners::RequestOwners, prefill::{HeadRows, Stateful, TokenIo}, weights::TargetWeights};
 use crate::shared::{prefill_pipeline::Unit, spark_intake::SparkLink, token_io::DeviceLogits};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader::families::inkling2::Inkling2Config;
 
 use super::graphs::{DecodeGraphs, Mode};
@@ -65,6 +65,29 @@ impl<'a> Execution<'a> {
     }
     /// Finish a published step or quiesce both ranks for graph upkeep. A
     /// timed-out peer wait can skip itself, so check liveness after draining.
+    /// Seal only the completed accepted pages, never submitted verify rows.
+    /// This private candidate hook runs on every rank's owning stream and
+    /// drains before the accepted state can be exposed to prefix capture.
+    pub(super) fn seal_bms_commits(&self,placements:&[Placement],starts:&[(usize,usize)])->Result<()> {
+        if self.requests.cache.bms().is_none() {return Ok(());}
+        ensure!(placements.len()==starts.len(),"inkling2 BMS accepted frontier count differs");
+        let mut seals=Vec::new();
+        for (p,&(slot,before)) in placements.iter().zip(starts) {
+            ensure!(p.slot==slot && p.slot<self.requests.cache.layout.sequences && p.len==p.state_len
+                && p.units.iter().all(|&page|(page as usize)<self.requests.cache.layout.pool_pages),
+                "inkling2 BMS accepted frontier identity or page bounds differ");
+            seals.extend(super::bms::commit_list(slot,&p.units,before,p.len)?);
+        }
+        if seals.is_empty() {return Ok(());}
+        for requests in self.request_ranks() {
+            let rank=requests.cache.bms().context("Inkling BMS peer rank owner missing")?;
+            rank.require_stream(&requests.decode.stream)?;
+            rank.seal_commits(&seals)?;
+        }
+        for requests in self.request_ranks() {requests.decode.stream.drain()?;}
+        Ok(())
+    }
+
     fn completed(&self) -> Result<()> {
         self.requests.decode.stream.drain()?;
         if let Some(peer) = &self.peer {
@@ -95,7 +118,7 @@ impl<'a> Execution<'a> {
             let (peer_head, peer_units) = self.peer.as_mut().map(|peer| peer.units(false)).unzip();
             let mut io = TokenIo { kernels: &self.kernels, head: &self.head, peer_head, cache: &self.requests.cache,
                 target: &self.target, cfg: &self.cfg, tokens, media: &media, starts: &starts, slots: &slots, retained_rows: false, head_rows, draft:self.draft.as_deref(),publish_draft:true,trace:None,on_logits };
-            Stateful { graphs: None, peer: peer_units, kernels: &self.kernels, owners: &self.requests.prefill, cache: &self.requests.cache,
+            Stateful { bms_schedule:None, graphs: None, peer: peer_units, kernels: &self.kernels, owners: &self.requests.prefill, cache: &self.requests.cache,
                 target: &self.target, cfg: &self.cfg, ingress: &self.ingress, placements, uploads: &mut self.requests.prefill_uploads,
                 waves, onboarded: self.local.len(), local: &self.local, next_identity: &mut self.next_identity,
                 placement_version: version, kind: cuteafd_transport::ExpertV2SourceKind::Prefill, io: &mut io }.run(units)?;
@@ -120,6 +143,8 @@ impl<'a> Execution<'a> {
     fn decode_inner(&mut self, placements: &mut [Placement], tokens: &[&[u32]], unit: &Unit,
         version: u64, staged: bool) -> Result<DeviceLogits> {
         self.require_live()?;
+        ensure!(self.requests.cache.bms().is_none() || self.graphs.is_none()
+            && self.peer.as_ref().is_none_or(|p|p.graphs.is_none()),"Inkling BMS candidate requires noncaptured decode");
         ensure!(!placements.is_empty() && placements.len() == tokens.len()
             && unit.rows.len() <= self.requests.decode.layout.rows && unit.slot == 0, "Inkling decode exceeds admitted head/owner");
         let mode = if self.requests.decode.replaying() { Mode::Verify } else { Mode::Decode };
@@ -135,11 +160,15 @@ impl<'a> Execution<'a> {
             let mut io = TokenIo { kernels: &self.kernels, head: &self.head, peer_head, cache: &self.requests.cache,
                 target: &self.target, cfg: &self.cfg, tokens, media: &media, starts: &starts, slots: &slots, retained_rows: true, head_rows: HeadRows::All, draft:self.draft.as_deref(),publish_draft:false,trace:self.width_trace.as_ref(),
                 on_logits: &mut |_, _, _| Ok(()) };
-            Stateful { graphs: self.graphs.as_mut(), peer: peer_units, kernels: &self.kernels, owners: std::slice::from_ref(&self.requests.decode),
+            Stateful { bms_schedule:None, graphs: self.graphs.as_mut(), peer: peer_units, kernels: &self.kernels, owners: std::slice::from_ref(&self.requests.decode),
                 cache: &self.requests.cache, target: &self.target, cfg: &self.cfg, ingress: &self.ingress, placements,
                 uploads: std::slice::from_mut(&mut self.requests.decode_uploads), waves,
                 onboarded: self.local.len(), local: &self.local, next_identity: &mut self.next_identity,
                 placement_version: version, kind: cuteafd_transport::ExpertV2SourceKind::Decode, io: &mut io }.run(std::slice::from_ref(unit))?;
+            if !staged && self.requests.cache.bms().is_some() {
+                let before=slots.iter().copied().zip(starts.iter().copied()).collect::<Vec<_>>();
+                self.seal_bms_commits(placements,&before)?;
+            }
             let first_touch = self.graphs.as_ref().is_some_and(DecodeGraphs::first_touch_pending)
                 || self.peer.as_ref().and_then(|p| p.graphs.as_ref()).is_some_and(DecodeGraphs::first_touch_pending);
             self.for_each_graph(DecodeGraphs::tick);

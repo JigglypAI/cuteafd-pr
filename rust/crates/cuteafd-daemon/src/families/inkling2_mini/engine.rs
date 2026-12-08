@@ -10,7 +10,7 @@ use super::{
     weights::MiniTargetWeights,
 };
 use crate::shared::{decode_graph::device::Cycle, prefill_pipeline::Unit, token_io::DeviceLogits};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader::families::inkling2_mini::{Inkling2MiniConfig, LoopVisit};
 
 pub(crate) struct Execution<'a> {
@@ -73,6 +73,27 @@ impl<'a> Execution<'a> {
             .stream
             .device
             .run(|| draft.verify.restore(&mark.conv, self.requests.cache.conv_backing()))?;
+        Ok(())
+    }
+
+    /// Seal only the completed accepted pages, never submitted verify rows.
+    /// This private candidate hook runs on every rank's owning stream and
+    /// drains before the accepted state can be exposed to prefix capture.
+    pub(super) fn seal_bms_commits(&self,placements:&[Placement],starts:&[(usize,usize)])->Result<()> {
+        if self.requests.cache.bms().is_none() {return Ok(());}
+        ensure!(placements.len()==starts.len(),"inkling2_mini BMS accepted frontier count differs");
+        let mut seals=Vec::new();
+        for (p,&(slot,before)) in placements.iter().zip(starts) {
+            ensure!(p.slot==slot && p.slot<self.requests.cache.layout.sequences && p.len==p.state_len
+                && p.units.iter().all(|&page|(page as usize)<self.requests.cache.layout.pool_pages),
+                "inkling2_mini BMS accepted frontier identity or page bounds differ");
+            seals.extend(super::super::inkling2::bms::commit_list(slot,&p.units,before,p.len)?);
+        }
+        if seals.is_empty() {return Ok(());}
+        let rank=self.requests.cache.bms().context("Mini BMS rank owner missing")?;
+        rank.require_stream(&self.requests.decode.stream)?;
+        rank.seal_commits(&seals)?;
+        self.requests.decode.stream.drain()?;
         Ok(())
     }
 
@@ -170,6 +191,7 @@ impl<'a> Execution<'a> {
         use_graphs: bool,
     ) -> Result<DeviceLogits> {
         self.require_live()?;
+        ensure!(self.requests.cache.bms().is_none() || self.graphs.is_none(),"Mini BMS candidate requires noncaptured decode");
         ensure!(
             !placements.is_empty()
                 && placements.len() == tokens.len()
@@ -230,6 +252,10 @@ impl<'a> Execution<'a> {
                 io: &mut io,
             }
             .run(std::slice::from_ref(unit))?;
+            if !staged && self.requests.cache.bms().is_some() {
+                let before=slots.iter().copied().zip(starts.iter().copied()).collect::<Vec<_>>();
+                self.seal_bms_commits(placements,&before)?;
+            }
             let first_touch = use_graphs && self.graphs.as_ref().is_some_and(DecodeGraphs::first_touch_pending);
             if use_graphs {
                 if let Some(graphs) = &mut self.graphs { graphs.tick(); }
