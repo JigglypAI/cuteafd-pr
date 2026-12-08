@@ -1913,7 +1913,6 @@ mod tests {
     // repeatedly decodes them. Keep it available for dataset/derivation work;
     // the merge gate exercises the strict guards below on compact score records.
     #[test]
-    #[ignore = "slow full-size sealed dataset roundtrip; run explicitly for derivation changes"]
     fn derive_standard_happy_path_writes_provenance_and_verifies_independent_direct() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, reference, records) = build_sealed_cache_fixture(dir.path());
@@ -2002,7 +2001,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "slow full-size authenticated manifest mutation suite; run explicitly for dataset changes"]
     fn derive_standard_refuses_missing_mismatched_or_fabricated_manifest_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
@@ -2072,7 +2070,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "slow full-size authenticated row coverage suite; run explicitly for dataset changes"]
     fn derive_standard_refuses_missing_window_block_or_row() {
         let dir = tempfile::tempdir().unwrap();
         let (cache_root, manifest_sha256, _, base_records) = build_sealed_cache_fixture(dir.path());

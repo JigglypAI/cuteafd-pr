@@ -294,6 +294,10 @@ PLACEMENT_INPUT_REASONS = (
 )
 # Hermetic matrices still >=10s on raptor (2026-11-07), plus external inputs.
 FULL_TESTS = (
+    # Full-size sealed derivation remains on the release gate; merge uses the compact strict guards.
+    'fidelity_cli::tests::derive_standard_happy_path_writes_provenance_and_verifies_independent_direct',
+    'fidelity_cli::tests::derive_standard_refuses_missing_mismatched_or_fabricated_manifest_metadata',
+    'fidelity_cli::tests::derive_standard_refuses_missing_window_block_or_row',
     'plan::families::step5::admission::tests::reused_header_contract_preserves_every_candidate_and_resolved_plan',
     'plan::families::muse_spark::tests::layout_plans_every_spark_world_on_one_rtx',
     'shared::spark_topology::tests::eight_rank_user_launch_chain_has_no_hidden_count_caps',
