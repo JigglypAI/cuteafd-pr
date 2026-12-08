@@ -1236,7 +1236,9 @@ if family == "hy4" and decode_rows > 128:
     sys.exit("hy4 supports DECODE_ROWS up to 128 (missing hy4_*_m256)")
 if family == "ernie55_flash" and decode_rows > 128:
     sys.exit("ernie55_flash supports DECODE_ROWS up to 128 (missing ernie55f_*_m256)")
-if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash") and decode_rows > 64:
+if family == "ergo" and decode_rows > 128:
+    sys.exit("ergo supports DECODE_ROWS up to 128 (missing ergo_*_m256)")
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash", "ergo") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -2847,6 +2849,35 @@ def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
         assert "--decode-graph-buckets" not in serve
     else:
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
+
+
+@pytest.mark.parametrize("rtx", [1, 2])
+def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
+    auto = _family_launch_result(
+        tmp_path / "auto", ERGO_FIXTURE_CONFIG, "test/ergo",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\n",
+    )
+    assert auto.returncode == 0, auto.stderr
+    auto_serve = next(line for line in auto.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    assert "--decode-rows" not in auto_serve
+
+    wide = _family_launch_result(
+        tmp_path / "wide", ERGO_FIXTURE_CONFIG, "test/ergo",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=16\nDECODE_ROWS=128\n",
+    )
+    assert wide.returncode == 0, wide.stderr
+    wide_serve = next(line for line in wide.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    wide_plan = next(line for line in wide.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(wide_serve, "--decode-rows") == "128"
+    assert _kv_flag(wide_plan, "--decode-rows") == "128"
+
+    too_wide = _family_launch_result(
+        tmp_path / "too_wide", ERGO_FIXTURE_CONFIG, "test/ergo",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT=6\nCONCURRENCY=32\nDECODE_ROWS=256\n",
+    )
+    assert too_wide.returncode != 0
+    assert "ergo_*_m256" in too_wide.stderr
+    assert "serve-ergo --snapshot" not in too_wide.stderr
 
 
 def _qwen4_moe_config() -> dict:

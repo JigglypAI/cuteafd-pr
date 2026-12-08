@@ -501,7 +501,7 @@ def test_optional_levers_are_default_off_and_documented():
             elif key == "DECODE_ROWS":
                 assert lever["families"] == [
                     "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiniMax", "Inkling",
-                    "Inkling Mini", "Kimi K3", "Qwen4", "Muse", "Hy4-flash", "Hy4", "ERNIE",
+                    "Inkling Mini", "Kimi K3", "Qwen4", "Muse", "Hy4-flash", "Hy4", "ERNIE", "Ergo",
                 ]
                 assert default == "auto"
                 assert "`DECODE_ROWS=128`" in lever["enable"]
