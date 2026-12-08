@@ -964,8 +964,12 @@ ensure_local_container() {
       [[ "$(realpath -m "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$coordinator_container")")" == "$(realpath "$wip_mount_root")" ]] ||
         release_die "$coordinator_container has a different /wip build mount; rerun ./wip.sh --recreate"
     fi
-    # Prepare mode: a stopped container still binds these host directories, and docker start fails if one has vanished.
-    cuteafd_build_cache_docker_args "$wip_mount_root" /wip/home "$wip_toolchain_hash" >/dev/null
+    # A stopped container still binds its recorded host directories and docker start
+    # fails if one has vanished. Re-create exactly those sources (not a fresh plan,
+    # which differs under other CUTEAFD_* settings) with the plan's ownership checks.
+    docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$coordinator_container" |
+      python3 "$repo_root/scripts/build/precreate-binds.py" "$(cuteafd_cache_root)" "$wip_mount_root" ||
+      release_die "$coordinator_container bind sources cannot be prepared; rerun ./wip.sh --recreate"
     [[ "$(docker inspect -f '{{.State.Running}}' "$coordinator_container")" == true ]] ||
       docker start "$coordinator_container" >/dev/null
     docker exec "$coordinator_container" test -d /export-slots ||
