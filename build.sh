@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/build/compiler-cache.sh"
 source "$repo_root/scripts/build/build-caches.sh"
+source "$repo_root/scripts/build/release-export-memory.sh"
 cuteafd_build_cache_defaults
 native_build_jobs="${CUTEAFD_RELEASE_NATIVE_BUILD_JOBS:-}"
 [[ -z "$native_build_jobs" || "$native_build_jobs" =~ ^[1-9][0-9]*$ ]] ||
@@ -44,6 +45,9 @@ a GPU: both coordinator (SM120) and Spark (SM121) AOT exports run CPU-only
 Set CUTEAFD_RELEASE_NATIVE_BUILD_JOBS to a positive integer to bound concurrent
 native compile/export jobs on both hosts (e.g. 1 for the full family matrix on
 unified-memory Sparks). Unset keeps the build tool's existing concurrency.
+Set CUTEAFD_EXPORT_MEMORY to a docker size (e.g. 16g) to cap the coordinator
+AOT export container; its cargo/cmake job budget is derived from the cap and a
+cap below 10.5g is refused. Unset adds no cap and no job override.
 Set CUTEAFD_RELEASE_SSH_CONFIG to an ssh config file that every remote step should
 use (default empty: stock OpenSSH resolution, so a build host's ~/.ssh/config keeps
 working, with BatchMode forced either way). Pass /dev/null to discard a system
@@ -687,9 +691,20 @@ compiler_cache_args=()
 cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$release_source_parent}" "$(release_build_container_home "$release_build_root")" "$release_toolchain_hash")" || release_die "cache plan failed"
 mapfile -t compiler_cache_args <<<"$cache_plan"
 mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$COORDINATOR_DOCKER_DEV" /output/EXPORT_CACHE_STATS.jsonl)
+# CUTEAFD_EXPORT_MEMORY caps the coordinator export container and derives its
+# cargo/cmake job budget from the cap. Unset leaves both arrays empty, so the
+# docker run argv is byte-identical to the previous build.sh.
+release_export_memory_args=()
+release_export_jobs_env_args=()
+if [[ -n "${CUTEAFD_EXPORT_MEMORY:-}" ]]; then
+  release_export_memory_validate "$CUTEAFD_EXPORT_MEMORY" || exit 2
+  mapfile -t release_export_memory_args < <(release_export_memory_flags "$CUTEAFD_EXPORT_MEMORY")
+  mapfile -t release_export_jobs_env_args < <(release_export_jobs_flags "$CUTEAFD_EXPORT_MEMORY")
+fi
 timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_export_container" \
   --ipc=host \
   --ulimit memlock=-1:-1 \
+  ${release_export_memory_args[@]+"${release_export_memory_args[@]}"} \
   -e "CUDA_VISIBLE_DEVICES=" \
   -e "NVIDIA_VISIBLE_DEVICES=void" \
   "${release_build_user_args[@]}" \
@@ -702,6 +717,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_AUDIO_AOT=$audio_aot" \
   -e "CUTEAFD_RELEASE_VISION_ATTENTION_AOT=${CUTEAFD_RELEASE_VISION_ATTENTION_AOT:-ON}" \
   ${native_build_env_args[@]+"${native_build_env_args[@]}"} \
+  ${release_export_jobs_env_args[@]+"${release_export_jobs_env_args[@]}"} \
   -e "CUTEAFD_RELEASE_DSV4_AOT=${CUTEAFD_RELEASE_DSV4_AOT:-ON}" \
   -e "CUTEAFD_RELEASE_DSV4_MAX_CONTEXT=${CUTEAFD_RELEASE_DSV4_MAX_CONTEXT:-1048576}" \
   -e "CUTEAFD_RELEASE_GLM_AOT=${CUTEAFD_RELEASE_GLM_AOT:-OFF}" \
