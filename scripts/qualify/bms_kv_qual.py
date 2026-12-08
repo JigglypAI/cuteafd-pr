@@ -948,7 +948,16 @@ def extract_topology(
     expert_port = int(port_raw)
 
     instance = (instance_override if instance_override is not None else config.get("INSTANCE", "")).strip()
-    if instance and not INSTANCE_RE.fullmatch(instance):
+    if not instance:
+        # A config that sets only WIP_INSTANCE must not launch under the shared default
+        # container (cuteafd-coordinator), which concurrent launches would collide on.
+        instance = (config.get("WIP_INSTANCE") or "").strip()
+    if not instance:
+        raise ValueError(
+            "no INSTANCE or WIP_INSTANCE: refusing to launch under the shared default "
+            "container name; set INSTANCE (or pass --instance)"
+        )
+    if not INSTANCE_RE.fullmatch(instance):
         raise ValueError(f"invalid INSTANCE {instance!r}; expected [A-Za-z0-9_.-]")
 
     rtx_gpus = (config.get("RTX_GPUS") or "auto").strip()

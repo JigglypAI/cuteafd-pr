@@ -36,7 +36,7 @@ def write_sample_config(
     spark_count: int = 2,
     rtx_gpus: int = 1,
     api_key_file: Path | None = None,
-    instance: str | None = None,
+    instance: str | None = "qual-test",
 ) -> Path:
     lines = [
         f"MODEL_ID={model_id}",
@@ -2789,3 +2789,19 @@ def test_harness_and_tests_have_no_private_hostnames_or_legacy_cache_paths():
             text = "\n".join(lines[:start] + lines[end + 1 :])
         found = [tok for tok in forbidden if tok in text]
         assert not found, f"{path.name} contains forbidden private/legacy tokens: {found}"
+
+
+def test_instance_defaults_to_wip_instance_and_refuses_shared_default(tmp_path: Path):
+    mod = load_module()
+    only_wip = write_sample_config(tmp_path, instance=None)
+    only_wip.write_text(only_wip.read_text(encoding="utf-8") + "WIP_INSTANCE=claude-qual\n", encoding="utf-8")
+    topo = mod.extract_topology(only_wip, mod.parse_config_file(only_wip))
+    assert topo.instance == "claude-qual"
+    both = write_sample_config(tmp_path, instance="serve-a")
+    both.write_text(both.read_text(encoding="utf-8") + "WIP_INSTANCE=claude-qual\n", encoding="utf-8")
+    assert mod.extract_topology(both, mod.parse_config_file(both)).instance == "serve-a"
+    neither = write_sample_config(tmp_path, instance=None)
+    with pytest.raises(ValueError, match="shared default container"):
+        mod.extract_topology(neither, mod.parse_config_file(neither))
+    topo = mod.extract_topology(neither, mod.parse_config_file(neither), instance_override="cli-inst")
+    assert topo.instance == "cli-inst"
