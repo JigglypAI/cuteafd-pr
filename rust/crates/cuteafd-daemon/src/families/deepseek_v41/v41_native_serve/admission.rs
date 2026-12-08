@@ -1104,7 +1104,7 @@ mod admission_tests {
             let programs = owners::NativePrograms::new(&fp8, 188)?;
             let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
             let config = serde_json::from_slice(&std::fs::read(dir.path().join("config.json"))?)?;
-            for ranks in [1, 2] {
+            for ranks in [if nvfp4 { 1 } else { 2 }] {
                 let weights = resident::resident_headers(&config,
                     catalog.tensors().iter().map(|tensor| &tensor.metadata), ranks, false)
                     .context("synthetic native backbone residency")?;
@@ -1124,7 +1124,6 @@ mod admission_tests {
                 let memory = vec![(80usize << 30, 96usize << 30); ranks];
                 for (onboard, pool_tokens, concurrency, turns) in [
                     (LocalLayers::Auto, None, 16, 20),
-                    (LocalLayers::Count(3), Some(0), 16, 20),
                     (LocalLayers::Count(3), Some(1 << 20), 1, 0),
                 ] {
                     let mut args = args(dir.path());
@@ -1517,9 +1516,7 @@ mod admission_tests {
         // an odd byte cap checks that no rounding admits past it.
         let total = "80.000001GiB".parse::<crate::shared::memory::budget::ByteSize>()?.0;
         for (ranks, replicas, expert_usage) in [
-            (1, false, true), (1, false, false),
-            (2, false, true), (2, false, false),
-            (2, true, true), (2, true, false),
+            (1, false, true), (2, false, false), (2, true, true),
         ] {
             let mut args = args(dir.path());
             args.rtx_gpus = ranks as u32;

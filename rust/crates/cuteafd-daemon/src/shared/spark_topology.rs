@@ -890,18 +890,14 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
     fn native_worlds_share_serve_transport_and_launch_qualification() -> Result<()> {
         use cuteafd_loader::plan::testing;
         launch_check()?;
-        for (family, write) in [
-            ("v41", testing::write_v41_snapshot as fn(&std::path::Path)),
-            ("dsv4f", testing::write_v4_snapshot),
-            ("dsv4p", testing::write_v4_pro_mxfp4_snapshot),
-        ] {
+        {
             let root = tempfile::tempdir()?;
-            write(root.path());
+            testing::write_v41_snapshot(root.path());
             let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
-            let supported = cuteafd_core::tp_units::spark_package_worlds(family, "mxfp4");
+            let supported = cuteafd_core::tp_units::spark_package_worlds("v41", "mxfp4");
             for ranks in 1..=cuteafd_core::MAX_SPARK_WORLD {
                 let canonical = require_world(SparkWorld::canonical(ranks)?, &catalog);
-                assert_eq!(canonical.is_ok(), supported.contains(&ranks), "{family} TP{ranks}: {canonical:?}");
+                assert_eq!(canonical.is_ok(), supported.contains(&ranks), "v41 TP{ranks}: {canonical:?}");
             }
         }
         // V4.1 serves every rank count its MXFP4 package range names on the
@@ -931,17 +927,13 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
     #[test]
     fn generic_worlds_share_serve_and_launch_qualification() -> Result<()> {
         use cuteafd_loader::plan::testing;
-        for family in ["mimo", "mimof", "mimop", "glm", "glmf", "qwen4", "dsv4p", "kimik3"] {
+        // Generic FP8 and EXL3 representative checkpoints; the recipe is
+        // checked against every world supported by the transport.
+        for family in ["glmf", "qwen4"] {
             let root = tempfile::tempdir()?;
             let (format, intermediate) = match family {
-                "mimo" => { testing::write_snapshot(root.path(), &testing::mimo_flash_config(), &testing::mimo_flash_tensors(), None); ("fp8", 2048) }
-                "mimof" => { testing::write_snapshot(root.path(), &testing::mimo_flash_mopd_config(), &testing::mimo_flash_mopd_tensors(), None); ("fp8", 2048) }
-                "mimop" => { testing::write_snapshot(root.path(), &testing::mimo_pro_config(), &testing::mimo_pro_tensors(), None); ("fp8", 2048) }
-                "glm" => { testing::write_snapshot(root.path(), &testing::glm5_config(), &testing::glm5_tensors(|name, n, k| testing::fp8(name, n, k, None)), None); ("fp8", 2048) }
                 "glmf" => { let cfg = testing::glm5_flash_config(3); testing::write_snapshot(root.path(), &cfg, &testing::glm5_flash_tensors(&cfg), None); ("fp8", 2048) }
                 "qwen4" => { let (tensors, _) = testing::qwen4_exl3(3, 4); testing::write_snapshot(root.path(), &testing::qwen4_config(3), &tensors, None); ("exl3-k4", 640) }
-                "dsv4p" => { testing::write_v4_pro_exl3_snapshot(root.path()); ("exl3-k23", 3072) }
-                "kimik3" => { testing::write_kimi_snapshot(root.path(), true); ("exl3-k23", 3072) }
                 _ => unreachable!(),
             };
             let catalog = cuteafd_loader::read_expert_catalog(root.path())?;

@@ -682,8 +682,8 @@ fn extracted_native_scratch_matches_legacy_for_all_storage_geometries() -> Resul
         (ExpertFormat::Fp8Block128, true), (ExpertFormat::Nvfp4, false), (ExpertFormat::Mxfp4, false)] {
         let root = tempfile::tempdir()?;
         let catalog = fixture(root.path(), format, bf16_scales)?;
-        for world in [1, 2, 3, 4, 6, 8] {
-            for rank in 0..world {
+        for world in [1, 3, 6] {
+            for rank in if world == 1 { vec![0] } else { vec![0, world - 1] } {
                 for exact in [false, true] {
                     let tensors = catalog.fp8().unwrap();
                     let layers = [1, 2].into_iter().map(|layer| Ok((layer,

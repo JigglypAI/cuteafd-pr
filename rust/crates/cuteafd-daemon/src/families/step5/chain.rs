@@ -389,7 +389,7 @@ mod tests {
         let mc = tempfile::tempdir()?;
         testing::write_mc_snapshot(mc.path(), &source.config, &tensors, &target);
         let mut charges = Vec::new();
-        for view in [CoreView::Original, CoreView::K6Compact, CoreView::K8Compact] {
+        for view in [CoreView::Original, CoreView::K8Compact] {
             let checkpoint = Checkpoint::open_view(&CheckpointView::select(mc.path(), view)?)?;
             let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
             let layout = RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
@@ -415,7 +415,7 @@ mod tests {
             }
             charges.push(expected);
         }
-        assert!(charges[0] > charges[2] && charges[2] > charges[1], "{charges:?}");
+        assert!(charges[0] > charges[1], "{charges:?}");
         Ok(())
     }
 

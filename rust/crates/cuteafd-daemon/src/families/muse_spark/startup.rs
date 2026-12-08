@@ -230,15 +230,15 @@ mod tests {
         Ok(())
     }
 
-    /// Plan == serve admission for every override serve-muse takes: the
+    /// Plan == serve admission for representative serve-muse overrides: the
     /// partial-reply cutoff and wide format, the drafter (none, RadixArk d128,
     /// NVIDIA d64) and its ring format. The coordinator ledgers match item by
     /// item; the Spark rings and the coordinator intake are what the serve
     /// path seals (`admission::spark_plan`, `shared::intake`); the host
     /// transport is `shared::host_transport` at the serve cutoff, nonzero.
     #[test]
-    fn plan_equals_serve_admission_for_every_override() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, WideFormat, DEFAULT_BF16_MAX_ROWS};
+    fn plan_equals_serve_admission_for_representative_overrides() -> Result<()> {
+        use cuteafd_loader::families::muse_spark::replies::{Cutoff, DEFAULT_BF16_MAX_ROWS};
         use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::{Bf16, Fp8, Nvfp4}};
         let dir = tempfile::tempdir()?;
@@ -252,28 +252,18 @@ mod tests {
         let image = dir.path().join("image");
         let path = testing::write_muse_exl3_capacities(&image);
         std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
-        let mut cases = [(DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, None, GqaPlaneKvLayout::Fp8),
-            (128, WideFormat::Nvfp4, None, GqaPlaneKvLayout::Fp8), (512, WideFormat::Fp8, None, GqaPlaneKvLayout::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, WideFormat::Fp8, Some("radixark.json"), GqaPlaneKvLayout::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, Some("radixark.json"), GqaPlaneKvLayout::Bf16),
-            (128, WideFormat::Nvfp4, Some("nvidia.json"), GqaPlaneKvLayout::Fp8)]
-            .into_iter().map(|(rows, wide, draft, kv)| (rows, SparkReplyFormats {
-                prefill: Some(match wide { WideFormat::Bf16 => Bf16, WideFormat::Fp8 => Fp8, WideFormat::Nvfp4 => Nvfp4 }),
-                decode: None }, draft, kv)).collect::<Vec<_>>();
-        cases.extend([
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Bf16), decode: Some(Fp8) }, None, GqaPlaneKvLayout::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Fp8), decode: Some(Nvfp4) }, None, GqaPlaneKvLayout::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: None, decode: Some(Bf16) }, None, GqaPlaneKvLayout::Fp8),
-        ]);
+        // Representative default, whole draft and TP2 draft configurations;
+        // cover both cache formats, split/whole ownership, and reply overrides
+        // without repeatedly rebuilding identical checkpoint metadata.
+        use cuteafd_core::GqaRowKvLayout;
+        let cases = [
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Nvfp4), decode: None }, None, GqaPlaneKvLayout::Fp8, false, GqaRowKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Nvfp4), decode: None }, Some("radixark.json"), GqaPlaneKvLayout::Bf16, false, GqaRowKvLayout::Bf16),
+            (128, SparkReplyFormats { prefill: Some(Nvfp4), decode: None }, Some("nvidia.json"), GqaPlaneKvLayout::Fp8, true, GqaRowKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Bf16), decode: Some(Fp8) }, None, GqaPlaneKvLayout::Fp8, false, GqaRowKvLayout::Bf16),
+        ];
         let mut host_rings = std::collections::BTreeSet::new();
-        let cases = cases.into_iter().flat_map(|(cutoff, formats, draft, kv)| {
-            let mut cases = vec![(cutoff, formats, draft, kv, false)];
-            if draft.is_some() { cases.push((cutoff, formats, draft, kv, true)); }
-            cases
-        });
-        let cases = cases.flat_map(|case| [cuteafd_core::GqaRowKvLayout::Bf16,
-            cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (case, format)));
-        for ((cutoff_rows, formats, drafter, draft_kv, tp2), target_kv) in cases {
+        for (cutoff_rows, formats, drafter, draft_kv, tp2, target_kv) in cases {
             let label = format!("cutoff {cutoff_rows} {formats:?} drafter {drafter:?} {draft_kv:?} TP2={tp2} target={target_kv:?}");
             let snapshot = drafter.map(|name| -> Result<_> {
                 let dir = tempfile::tempdir()?;

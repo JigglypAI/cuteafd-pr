@@ -206,7 +206,7 @@ mod tests {
         enum Op { Push(u32), Wait(u32), Read(u32) }
         let mut worst = BTreeMap::<Channel, usize>::new();
         for waves in 1..=3 {
-            for units in 1..=6usize {
+            for units in [1usize, 3, 6] {
                 for onboarded in [vec![], vec![0], vec![1], vec![2], vec![0, 2], vec![0, 1, 2]] {
                     let routes: Vec<FfnRoute> = (0..3).map(|l| if onboarded.contains(&l) { FfnRoute::Local }
                         else { FfnRoute::Spark }).collect();

@@ -5389,7 +5389,28 @@ mod tests {
         for (reserve, bootstrap, failures, retained) in [(100, 10, 11, 10), (1_000_000, 1, 65_537, 65_536)] {
             let mut cache = test_cache(-995, reserve);
             let site = Site { bootstrap, ..site(Preference::Capture) };
-            for n in 0..failures {
+            // Populate the count-bound fixture in linear time using a real
+            // OOM ghost as its template. The final insert still traverses the
+            // actual miss/capture_oom/trim path at the 65,536-record boundary.
+            let start = if retained > 10 {
+                let Miss::Capture(id) = cache.miss(key(0), site, None, false) else { panic!() };
+                assert!(cache.capture_oom(id));
+                let mut template = cache.records[&id].clone();
+                template.list = None;
+                template.previous = None;
+                template.next = None;
+                for n in 1..retained {
+                    cache.next_id += 1;
+                    let id = cache.next_id;
+                    let mut record = template.clone();
+                    record.identity = key(n as u64);
+                    cache.identities.insert(record.identity.clone(), id);
+                    cache.records.insert(id, record);
+                    cache.push(id, List::RecentGhost);
+                }
+                retained as u64
+            } else { 0 };
+            for n in start..failures {
                 let Miss::Capture(id) = cache.miss(key(n), site, None, false) else { panic!() };
                 assert!(cache.capture_oom(id));
             }
@@ -5406,28 +5427,12 @@ mod tests {
     }
 
     #[test]
-    fn stats_publish_cost_with_five_thousand_graph_records() {
-        use std::hint::black_box;
+    fn snapshot_top_hits_is_bounded_after_refresh() {
         let mut cache = test_cache(-991, 100_000);
-        for n in 0..5_000 {
+        for n in 0..20 {
             let id = capture(&mut cache, n, false);
             cache.hit(id);
         }
-        let publish = || serde_json::json!({"requests": 1, "generated_tokens": 128,
-            "active": 16, "prefilling": 0, "prefix_cache": {}, "verify": {},
-            "draft_policy": null, "kv_reserve": {}, "media": {}});
-        let rounds = 256;
-        let before = Instant::now();
-        for _ in 0..rounds {
-            let mut stats = publish();
-            stats["graph_cache"] = serde_json::json!([cache.snapshot()]);
-            black_box(stats);
-        }
-        let before_us = before.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
-        let after = Instant::now();
-        for _ in 0..rounds { black_box(publish()); }
-        let after_us = after.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
-        eprintln!("stats publish, 5000 hit records, {rounds} rounds, graph inventory inline -> lazy: {before_us:.2} -> {after_us:.2} us/round");
         cache.refresh_rankings();
         assert_eq!(cache.snapshot().top_hits.len(), 16);
     }

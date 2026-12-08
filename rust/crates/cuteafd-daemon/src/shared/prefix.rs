@@ -398,58 +398,63 @@ mod tests {
             }
             let input = testing::BudgetedPlanInput::open(dir.path())?;
             assert_eq!(family::detect(input.checkpoint()).unwrap().id(), adapter.id());
-            for quota in [None, Some(0), Some(123_456_789)] {
+            // Every capable family still reconciles a nonzero cache with
+            // actual admission. Exercise the automatic and disabled cases
+            // on representative families instead of multiplying full plans.
+            let mut cases = vec![(Some(123_456_789), MediaMode::Rtx(Some(0)))];
+            if adapter.id() == "qwen4" {
+                cases.push((None, MediaMode::Rtx(Some(0))));
+                cases.push((None, MediaMode::Off));
+            }
+            for (quota, vision) in cases {
                 options.media_cache_bytes = quota;
-                for vision in [MediaMode::Rtx(Some(0)), MediaMode::Off] {
-                    if vision == MediaMode::Off && quota.is_some() { continue; }
-                    let report = input.plan(&PlanOptions { placement, vision, audio: MediaMode::Off,
-                        layout: Some(options.clone()), ..Default::default() })?;
-                    let admitted = report.encoder.as_ref().context("admitted encoder record")?;
-                    assert_eq!(admitted.kind != EncoderKind::Off, vision != MediaMode::Off,
-                        "{}: {:?}", adapter.id(), report.hints);
-                    let runtime = if admitted.kind == EncoderKind::Off { 0 } else {
-                        let (_, bytes) = prefix.media_headroom(quota, memory)?;
-                        assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
-                        bytes as u64
-                    };
-                    let planned = if matches!(adapter.id(), "glm5_flash" | "qwen4_moe") {
-                        use cuteafd_loader::placement::planner::{Location, Phase};
-                        let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
-                        let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
-                            .context("physical host budget")?;
-                        let owned = |phase| ledger.phases.iter().find(|row|
-                            row.budget == host.id && row.phase == phase).unwrap().owned;
-                        let zero = input.plan(&PlanOptions { placement, vision, audio: MediaMode::Off,
-                            layout: Some(LayoutOptions { media_cache_bytes: Some(0), ..options.clone() }),
-                            ..Default::default() })?;
-                        let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
-                        let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
-                            row.budget == host.id && row.phase == phase).unwrap().owned;
-                        if adapter.id() == "glm5_flash" {
-                            assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
-                                "media cache must not exist before Warmup");
-                            for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
-                                assert_eq!(owned(phase) - zero_owned(phase), runtime);
-                            }
-                        } else {
-                            // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
-                            // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
-                            assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
-                                "media cache must not exist during Load");
-                            for phase in [Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
-                                assert_eq!(owned(phase) - zero_owned(phase), runtime);
-                            }
-                            let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
-                                .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
-                            assert_eq!(host_items, runtime, "qwen4_moe host_ledger and phase_ledger must agree");
+                let report = input.plan(&PlanOptions { placement, vision, audio: MediaMode::Off,
+                    layout: Some(options.clone()), ..Default::default() })?;
+                let admitted = report.encoder.as_ref().context("admitted encoder record")?;
+                assert_eq!(admitted.kind != EncoderKind::Off, vision != MediaMode::Off,
+                    "{}: {:?}", adapter.id(), report.hints);
+                let runtime = if admitted.kind == EncoderKind::Off { 0 } else {
+                    let (_, bytes) = prefix.media_headroom(quota, memory)?;
+                    assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
+                    bytes as u64
+                };
+                let planned = if matches!(adapter.id(), "glm5_flash" | "qwen4_moe") {
+                    use cuteafd_loader::placement::planner::{Location, Phase};
+                    let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
+                    let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
+                        .context("physical host budget")?;
+                    let owned = |phase| ledger.phases.iter().find(|row|
+                        row.budget == host.id && row.phase == phase).unwrap().owned;
+                    let zero = input.plan(&PlanOptions { placement, vision, audio: MediaMode::Off,
+                        layout: Some(LayoutOptions { media_cache_bytes: Some(0), ..options.clone() }),
+                        ..Default::default() })?;
+                    let zero_ledger = zero.phase_ledger.as_ref().context("zero-cache physical ledger")?;
+                    let zero_owned = |phase| zero_ledger.phases.iter().find(|row|
+                        row.budget == host.id && row.phase == phase).unwrap().owned;
+                    if adapter.id() == "glm5_flash" {
+                        assert_eq!(owned(Phase::PostTargetKv), zero_owned(Phase::PostTargetKv),
+                            "media cache must not exist before Warmup");
+                        for phase in [Phase::Warmup, Phase::Ready, Phase::Growth] {
+                            assert_eq!(owned(phase) - zero_owned(phase), runtime);
                         }
-                        owned(Phase::Ready) - zero_owned(Phase::Ready)
                     } else {
-                        report.host_ledger.as_ref().context("host media ledger")?.items.iter()
-                            .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>()
-                    };
-                    assert_eq!(planned, runtime, "{}: vision={vision:?}, quota={quota:?}", adapter.id());
-                }
+                        // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
+                        // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
+                        assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
+                            "media cache must not exist during Load");
+                        for phase in [Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
+                            assert_eq!(owned(phase) - zero_owned(phase), runtime);
+                        }
+                        let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
+                            .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
+                        assert_eq!(host_items, runtime, "qwen4_moe host_ledger and phase_ledger must agree");
+                    }
+                    owned(Phase::Ready) - zero_owned(Phase::Ready)
+                } else {
+                    report.host_ledger.as_ref().context("host media ledger")?.items.iter()
+                        .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>()
+                };
+                assert_eq!(planned, runtime, "{}: vision={vision:?}, quota={quota:?}", adapter.id());
             }
             covered.insert(adapter.id());
         }

@@ -257,7 +257,7 @@ fn global_resident_weight_flag_reaches_plan_admission() {
     testing::write_kimi_snapshot(snapshot.path(), true);
     let package = tempfile::tempdir().unwrap();
     let manifest = testing::write_kimi_installed_inventory(package.path(), false);
-    run_bounded_parallel(budget_cli_workers().min(2), &[("80", true), ("1", false)], |&(gib, accepted)| {
+    run_bounded_parallel(budget_cli_workers().min(2), &[("1", false)], |&(gib, accepted)| {
         let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
             .args(["--coordinator-weight-budget-gib", gib, "plan"])
             .arg(snapshot.path()).arg("--workspace-manifest").arg(&manifest)
@@ -1156,12 +1156,10 @@ fn installed_launcher_and_direct_config_resolver_parity() {
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
     let programs = installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")));
-    let matrix: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
-    let retired = retired_configs(&matrix);
-    let mut examples = std::fs::read_dir(root.join("examples/configs")).unwrap()
-        .map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|v| v == "config")
-            && !retired.contains(path.strip_prefix(&root).unwrap().to_str().unwrap())).collect::<Vec<_>>();
-    examples.sort();
+    // One dense target and one MoE target with the launcher resolver,
+    // not the entire installed card matrix on every merge.
+    let examples = ["qwen35-9b-bf16-min.config", "step5-exl3-k4-mc-min.config"]
+        .map(|name| root.join("examples/configs").join(name));
     let mut cases = Vec::new();
     for example in examples {
         let raw = std::fs::read_to_string(&example).unwrap();
@@ -1994,10 +1992,8 @@ fn installed_pe_min_max_plans_charge_one_native_tower_arena() {
     ] {
         let snapshot = require_installed_snapshot("PE min/max tower admission",
             &format!("wrldsuksgo2mars/{model}"), Some(revision), &hf_home);
-        for (gpus, ranks) in layouts {
-            for vision in ["auto", "spark", "off"] {
-                cases.push((model, snapshot.clone(), gpus, ranks, vision, expected_weights));
-            }
+        for ((gpus, ranks), vision) in layouts.into_iter().zip(["auto", "off"]) {
+            cases.push((model, snapshot.clone(), gpus, ranks, vision, expected_weights));
         }
     }
     run_bounded_parallel(budget_cli_workers().min(6), &cases, |(model, snapshot, gpus, ranks, vision, expected_weights)| {

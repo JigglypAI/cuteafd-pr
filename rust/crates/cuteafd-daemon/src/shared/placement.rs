@@ -730,7 +730,7 @@ mod tests {
     /// hosts the routed suffix), at every native world, and only at widths the
     /// Spark image packages.
     #[test]
-    fn ergo_mxfp4_spark_admission_matches_worker_load_for_every_onboard_count() -> Result<()> {
+    fn ergo_mxfp4_spark_admission_matches_worker_load_at_onboarding_boundaries() -> Result<()> {
         use cuteafd_loader::families::ergo::NativeSparkFormat;
         use cuteafd_loader::formats::fp8_experts::Slicing;
         let root = tempfile::tempdir()?;
@@ -748,7 +748,7 @@ mod tests {
         let generic = cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, 4, &[first]).unwrap_err();
         assert!(format!("{generic:#}").contains("missing Spark package recipe: ergo:mxfp4 TP4"), "{generic:#}");
         for &world in NativeSparkFormat::Mxfp4.worlds() {
-            for onboard in 0..layers - first {
+            for onboard in [0, 13, layers - first - 1] {
                 let working = SparkWorkingSet { spark_layers: (first + onboard..layers).collect(),
                     spark_ranks: world, prefill_lanes: 1, ..Default::default() };
                 let plan = SparkAdmission::plan_original_for_test(root.path(), geometry, Some(&catalog),

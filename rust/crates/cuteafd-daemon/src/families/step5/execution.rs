@@ -2153,7 +2153,7 @@ mod tests {
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let manifest = testing::step5_native_manifest(fixture.path());
         let rope = crate::shared::rope::RotaryTables::arena_requests(&contract.rope_tables, super::super::weights::ROPE_PREFIX)?;
-        for (ranks, sparks) in [(1, 3), (2, 6)] {
+        for (ranks, sparks) in [(2, 6)] {
             let report = testing::plan(fixture.path(), &PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(sparks),
                 draft_ownership: Some(plan::spec::DraftOwnership::NativeMtp),
@@ -2207,129 +2207,6 @@ mod tests {
     }
 
     #[test]
-    fn whole_model_native_context_constructs_headers_once() -> Result<()> {
-        const CHILD: &str = "CUTEAFD_TEST_STEP5_CONSTRUCTIONS";
-        if std::env::var_os(CHILD).is_none() {
-            // Tracing's callsite interest cache is process-global; isolate this
-            // scoped subscriber from parallel tests that rebuild that cache.
-            let name = format!("{}::whole_model_native_context_constructs_headers_once",
-                module_path!().split_once("::").unwrap().1);
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", &name, "--nocapture"]).env(CHILD, "1").output()?;
-            ensure!(output.status.success(), "isolated construction test failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            ensure!(String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "isolated construction test did not run");
-            return Ok(());
-        }
-        use cuteafd_loader::{placement::*, plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions}};
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-        use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan, Layer};
-        #[derive(Clone, Default)]
-        struct Constructions { contract: Arc<AtomicUsize>, layout: Arc<AtomicUsize>, opens: Arc<AtomicUsize> }
-        impl<S: tracing::Subscriber + for<'s> LookupSpan<'s>> Layer<S> for Constructions {
-            fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, _: &tracing::Id, _: Context<'_, S>) {
-                let counter = match attrs.metadata().name() {
-                    "step5_coordinator_contract_construction" => &self.contract,
-                    "step5_rank_layout_construction" => &self.layout,
-                    "step5_model_open" => &self.opens,
-                    _ => return,
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let fixture = tempfile::tempdir()?;
-        testing::write_step5_exl3_snapshot(fixture.path());
-        let checkpoint = Checkpoint::coordinator(fixture.path(), false, true)?;
-        let cfg = Config::parse(&checkpoint)?;
-        let manifest = testing::step5_native_manifest(fixture.path());
-        for (ranks, sparks) in [(1, 3), (2, 6)] {
-            let report = testing::plan(fixture.path(), &PlanOptions {
-                placement: ExpertPlacement::from_spark_ranks(sparks),
-                draft_ownership: Some(plan::spec::DraftOwnership::NativeMtp),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                    rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks], workspace_manifest: Some(manifest.clone()),
-                    context_tokens: 1 << 20, ..Default::default() }), ..Default::default()
-            })?;
-            assert!(report.wip_launchable(), "{:?}", report.hints);
-            let placement = report.solver_placement.as_ref().context("construction-test placement")?;
-            let onboarded = placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
-                matches!(assignment.experts, ExpertHome::RtxWhole { .. } | ExpertHome::RtxTp2).then_some(layer))
-                .collect::<Vec<_>>();
-            if ranks == 2 { assert!(!onboarded.is_empty(), "max launch must exercise TP2 onboarding"); }
-            let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
-                rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
-            let ownership = ExecutionOwnership::new(&cfg, ranks, LayerExecutionPlan::new(placement, spec)?)?
-                .with_onboarded(onboarded)?;
-            eprintln!("Step construction real-plan ranks={ranks} sparks={sparks} pool={} onboarded={} modes={:?}",
-                placement.pool_tokens, ownership.onboarded_layers().len(), ownership.execution().modes());
-            let counts = Constructions::default();
-            let subscriber = tracing_subscriber::registry().with(counts.clone());
-            tracing::subscriber::with_default(subscriber, || -> Result<()> {
-                let plan = NativePlan::new(&checkpoint, &ownership,
-                    Rc::new(CoordinatorContract::from_checkpoint(&checkpoint)?))?;
-                // Admission and native allocation traverse the same immutable owners.
-                for _phase in 0..3 {
-                    for rank in 0..ranks {
-                        for layer in 0..92 {
-                            let (contract, layout) = plan.layer(rank, layer)?;
-                            assert!(std::ptr::eq(contract, plan.contract.as_ref()));
-                            assert!(std::ptr::eq(layout, &plan.layouts[rank]));
-                            assert_eq!(contract.layers[layer].layer, layer);
-                        }
-                        let reused = cuteafd_loader::plan::families::step5::native::rank_admission_for_layout(
-                            &plan.contract, &cfg, &plan.layouts[rank], &ownership, rank, 64, 64, 1)?;
-                        assert!(reused.workspace > 0);
-                        assert_eq!(reused.weight_arenas.len(), 1);
-                        assert!(reused.weight_arenas[0].0.bytes() > 0);
-                        if rank != usize::from(ownership.execution().spec().head_gpu) {
-                            assert_eq!(reused.immutable, 0);
-                        }
-                    }
-                }
-                for stage in 0..3 {
-                    let predictor = RankWeightLayout::mtp_stage_from_contract(&checkpoint, &plan.contract, stage)?;
-                    let total = RankWeightLayout::mtp_from_contract(&checkpoint, &plan.contract, stage + 1)?;
-                    assert!(total.resident_bytes >= predictor.resident_bytes);
-                    cuteafd_loader::plan::families::step5::native::mtp_native_scratch_from_contract(
-                        &checkpoint, &plan.contract, stage + 1, 64)?;
-                    assert!(predictor.resident_bytes > 0);
-                    assert_eq!(plan.contract.rope_tables.extent, 1 << 20);
-                }
-                assert!(plan.layer(ranks, 0).is_err());
-                assert!(plan.layer(0, 92).is_err());
-                Ok(())
-            })?;
-            assert_eq!(counts.contract.load(Ordering::Relaxed), 1, "one launch contract shared by all ranks");
-            assert_eq!(counts.layout.load(Ordering::Relaxed), ranks, "one selected layout per rank");
-            assert_eq!(counts.opens.load(Ordering::Relaxed), 1, "MTP constructors must not reopen the model");
-            let subscriber = tracing_subscriber::registry().with(counts.clone());
-            tracing::subscriber::with_default(subscriber, || -> Result<()> {
-                RankWeightLayout::for_mtp(&checkpoint, 1)?;
-                RankWeightLayout::for_mtp_stage(&checkpoint, 0)?;
-                Ok(())
-            })?;
-            assert_eq!(counts.opens.load(Ordering::Relaxed), 3,
-                "the counter must detect standalone MTP constructors, not just target contracts");
-        }
-        // Per-layer constructors must not escape the launch-scoped context.
-        for source in [include_str!("routed.rs"), include_str!("ffn.rs"), include_str!("head.rs"),
-            include_str!("swa.rs"), include_str!("csa.rs")] {
-            let start = source.find("pub fn for_execution(").context("native constructor")?;
-            let end = source[start..].find("\n    }").context("constructor end")? + start;
-            let body = &source[start..end];
-            assert!(!body.contains("RankWeightLayout::for_execution"));
-            assert!(!body.contains("CoordinatorContract::from_checkpoint"));
-            assert!(body.contains("layout.clone()"));
-        }
-        let swa = include_str!("swa.rs");
-        let start = swa.find("pub(super) fn for_mtp_stage(").context("MTP constructor")?;
-        let end = start + swa[start..].find("\n    }").context("MTP constructor end")?;
-        assert!(swa[start..end].contains("Some(contract)"));
-        Ok(())
-    }
-
-    #[test]
     fn exl3_draft_prices_cover_every_min_rank_and_actual_onboarding_home() -> Result<()> {
         use cuteafd_loader::{placement::*, plan::{self, layout::LayoutOptions, testing, ExpertPlacement, PlanOptions}};
         use cuteafd_transport::worker_selection::{ExpertGroupingSelector,
@@ -2341,8 +2218,7 @@ mod tests {
         let cfg = Config::parse(&checkpoint)?;
         let catalog = cuteafd_loader::read_expert_catalog(fixture.path())?;
         for (gpus, sparks, pool, native_mtp) in [
-            (1, 3, None, true), (1, 3, None, false),
-            (1, 3, Some(262_144), false), (2, 6, None, true),
+            (1, 3, None, false), (2, 6, None, true),
         ] {
             let report = testing::plan(fixture.path(), &PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(sparks),

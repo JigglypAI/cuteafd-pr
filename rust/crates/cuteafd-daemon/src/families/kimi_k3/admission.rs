@@ -2831,6 +2831,9 @@ pub(super) mod tests {
             assert_eq!(request.pool.compiled_context(), cfg.max_position as u64);
             assert!(request.pool.target() > request.pool.floor());
             assert!(solve(&request)?.pool_tokens > request.pool.floor());
+            // Both runtime formats reach the same automatic context contract;
+            // one complete plan verifies the external report/notes seam.
+            if format != cuteafd_core::MlaKvLayout::Fp8 { continue; }
             let report = plan_input.plan(&PlanOptions {
                 attention_placement: Some(AttentionPlacement::Layers),
                 placement: ExpertPlacement::Sparks { ranks: 6 },
