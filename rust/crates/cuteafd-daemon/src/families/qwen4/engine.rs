@@ -6235,8 +6235,10 @@ mod verify_invariance_tests {
         assert_eq!(bms_split_head_rows(58, 100, 42), (0, 42, 0));
         assert_eq!(bms_split_head_rows(58, 100, 60), (18, 42, 18));
         assert_eq!(bms_split_head_rows(28, 30, 4), (2, 2, 2));
-        // Serving prefill always passes `logit_rows = 1`, which never straddles chunk 1 (`first_head == 0`),
-        // so prepared serving workspaces (`w.logit_rows == 1`) never trigger `ensure_prefill_workspace_logits`.
+        // Pure split-head arithmetic invariant relied on by serving (`scheduler.rs:1373` passes
+        // `logit_rows = 1`; multi-row scoring uses `prefill_scoring`): `logit_rows = 1` always
+        // yields `first_head == 0` so `straddled_device` is false and `ensure_prefill_workspace_logits`
+        // is not entered.
         for lead in 1..64usize {
             assert_eq!(bms_split_head_rows(lead, 64, 1), (0, 1, 0));
             assert_eq!(bms_split_head_rows(lead, 100, 1), (0, 1, 0));
