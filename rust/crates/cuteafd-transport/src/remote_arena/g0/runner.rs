@@ -32,7 +32,8 @@ use crate::remote_arena::g0::payload::{
     verify_arena_slices, verify_contiguous_buffer, verify_poison_intact,
 };
 use crate::remote_arena::g0::protocol::{
-    configure_control_stream, read_frame, verify_auth_token, write_frame, ControlRequest,
+    compute_hello_auth_proof, configure_control_stream, decode_hex_32, encode_hex,
+    generate_challenge_nonce, read_frame, verify_hello_auth_proof, write_frame, ControlRequest,
     ControlResponse, ProtocolError, ThpVerificationStats, WireArenaCaps, WireOp, WireQpDesc,
     G0_PROTOCOL_VERSION,
 };
@@ -495,6 +496,17 @@ fn authenticate_hello(
     expected_rank: usize,
     expected_auth_token: Option<&str>,
 ) -> Result<(String, u32), G0Error> {
+    // Issue a fresh per-connection 32-byte random challenge so the initiator proves possession
+    // of `auth_token` via one-shot HMAC-SHA256 without ever transmitting the raw token.
+    let challenge_nonce = generate_challenge_nonce()?;
+    write_frame(
+        stream,
+        &ControlResponse::Challenge {
+            protocol_version: G0_PROTOCOL_VERSION,
+            challenge_nonce_hex: encode_hex(&challenge_nonce),
+        },
+    )?;
+
     let hello: ControlRequest = read_frame(reader)?;
     match hello {
         ControlRequest::Hello {
@@ -502,10 +514,16 @@ fn authenticate_hello(
             session_id,
             expected_rank: req_rank,
             qps,
-            auth_token,
+            auth_proof,
         } => {
             if let Some(expected) = expected_auth_token {
-                if !verify_auth_token(expected, auth_token.as_deref()) {
+                if !verify_hello_auth_proof(
+                    expected,
+                    &challenge_nonce,
+                    &session_id,
+                    req_rank,
+                    auth_proof.as_deref(),
+                ) {
                     let _ = write_frame(
                         stream,
                         &ControlResponse::Error {
@@ -545,6 +563,60 @@ fn authenticate_hello(
             Err(G0Error::Runtime(err))
         }
     }
+}
+
+/// Client side of the one-shot server-challenge HMAC-SHA256 `Hello` handshake.
+/// Reads `ControlResponse::Challenge`, computes `auth_proof` when `auth_token` is present, and
+/// sends `ControlRequest::Hello` without ever placing the raw bearer token on the wire.
+fn client_send_hello_handshake(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    session_id: &str,
+    rank: usize,
+    qps: u32,
+    auth_token: Option<&str>,
+) -> Result<(), G0Error> {
+    let challenge_nonce = match read_frame::<ControlResponse>(reader)? {
+        ControlResponse::Challenge {
+            protocol_version,
+            challenge_nonce_hex,
+        } => {
+            if protocol_version != G0_PROTOCOL_VERSION {
+                return Err(ProtocolError::VersionMismatch {
+                    expected: G0_PROTOCOL_VERSION,
+                    actual: protocol_version,
+                }
+                .into());
+            }
+            decode_hex_32(&challenge_nonce_hex).ok_or_else(|| {
+                G0Error::Runtime(format!(
+                    "invalid challenge nonce from rank {rank} (expected 64 hex chars)"
+                ))
+            })?
+        }
+        ControlResponse::Error { message } => {
+            return Err(ProtocolError::RemoteError(message).into());
+        }
+        other => {
+            return Err(G0Error::Runtime(format!(
+                "expected Challenge from rank {rank}, got {other:?}"
+            )));
+        }
+    };
+
+    let auth_proof = auth_token
+        .map(|tok| compute_hello_auth_proof(tok, &challenge_nonce, session_id, rank));
+    write_frame(
+        stream,
+        &ControlRequest::Hello {
+            protocol_version: G0_PROTOCOL_VERSION,
+            session_id: session_id.to_owned(),
+            expected_rank: rank,
+            qps,
+            auth_proof,
+        },
+    )?;
+    Ok(())
 }
 
 /// Runs the production Spark responder role:
@@ -1242,15 +1314,13 @@ impl RdmaClusterSession {
 
         for (rank, (peer_addr, mut stream)) in streams.into_iter().enumerate() {
             let mut reader = BufReader::new(stream.try_clone()?);
-            write_frame(
+            client_send_hello_handshake(
                 &mut stream,
-                &ControlRequest::Hello {
-                    protocol_version: G0_PROTOCOL_VERSION,
-                    session_id: session_id.clone(),
-                    expected_rank: rank,
-                    qps: cfg.matrix.qps_per_rank,
-                    auth_token: cfg.auth_token.clone(),
-                },
+                &mut reader,
+                &session_id,
+                rank,
+                cfg.matrix.qps_per_rank,
+                cfg.auth_token.as_deref(),
             )?;
             let resp: ControlResponse = read_frame(&mut reader)?;
             let (
@@ -2118,6 +2188,56 @@ impl MockClusterSession {
     }
 }
 
+/// RAII scope guard that temporarily enables `LoopbackLocalRegion::inject_write_corruption`
+/// and deterministically restores the prior value on every exit path (normal completion, `?`,
+/// or unwind).
+struct TempWriteCorruptionGuard {
+    local_regions: Arc<Mutex<BTreeMap<u32, LoopbackLocalRegion>>>,
+    region_id: u32,
+    prev_flag: bool,
+    active: bool,
+}
+
+impl TempWriteCorruptionGuard {
+    fn activate(
+        local_regions: Arc<Mutex<BTreeMap<u32, LoopbackLocalRegion>>>,
+        region_id: u32,
+        enable: bool,
+    ) -> Result<(Arc<Mutex<Vec<u8>>>, Self), G0Error> {
+        let mut map = local_regions.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = map
+            .get_mut(&region_id)
+            .ok_or_else(|| G0Error::Runtime("missing mock local region".into()))?;
+        let prev_flag = reg.inject_write_corruption;
+        if enable {
+            reg.inject_write_corruption = true;
+        }
+        let local_arc = Arc::clone(&reg.bytes);
+        drop(map);
+        Ok((
+            local_arc,
+            Self {
+                local_regions,
+                region_id,
+                prev_flag,
+                active: enable,
+            },
+        ))
+    }
+}
+
+impl Drop for TempWriteCorruptionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = map.get_mut(&self.region_id) {
+                reg.inject_write_corruption = self.prev_flag;
+            }
+            self.active = false;
+        }
+    }
+}
+
 impl G0ClusterSession for MockClusterSession {
     fn metadata(&self) -> G0Metadata {
         self.metadata.clone()
@@ -2164,17 +2284,11 @@ impl G0ClusterSession for MockClusterSession {
                 || (!cell.relaxed_read_source
                     && self.mock_options.ro0_inject_warmup_only_write_corruption));
 
-        let (local_arc, prev_corrupt) = {
-            let mut map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
-            let reg = map
-                .get_mut(&local_region)
-                .ok_or_else(|| G0Error::Runtime("missing mock local region".into()))?;
-            let prev = reg.inject_write_corruption;
-            if temp_corrupt {
-                reg.inject_write_corruption = true;
-            }
-            (Arc::clone(&reg.bytes), prev)
-        };
+        let (local_arc, corrupt_guard) = TempWriteCorruptionGuard::activate(
+            Arc::clone(&self.local_regions),
+            local_region,
+            temp_corrupt,
+        )?;
 
         let mut per_rank_offsets = Vec::with_capacity(active);
         let mut expected_shas = Vec::with_capacity(active);
@@ -2284,12 +2398,7 @@ impl G0ClusterSession for MockClusterSession {
                 })
                 .collect()
         });
-        if temp_corrupt {
-            let mut map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reg) = map.get_mut(&local_region) {
-                reg.inject_write_corruption = prev_corrupt;
-            }
-        }
+        drop(corrupt_guard);
 
         let init_after = read_optional_counters(
             &self.sysfs_root,
@@ -3478,10 +3587,78 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_authentication_rejects_unauthorized_and_accepts_authorized_peer() {
+    fn mock_warmup_corruption_guard_restores_flag_on_early_error() {
+        let sysfs_dir = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        let mut cfg = fast_mock_config(out_dir.path(), sysfs_dir.path());
+        cfg.mock_ranks = 2;
+        cfg.mock_arena_bytes = 4 * 1024 * 1024;
+        cfg.mock_options.ro1_inject_warmup_only_write_corruption = true;
+        cfg.mock_options.ro1_inject_write_corruption = false;
+
+        let mut session = MockClusterSession::new(&cfg).unwrap();
+        assert!(
+            !session.local_regions.lock().unwrap()[&REGION_MOCK_GPU_RO1].inject_write_corruption
+        );
+
+        // Trigger an early `?` error inside `run_trial` (payload exceeds mock arena bytes,
+        // failing inside `generate_offsets`) during a warmup trial while temporary corruption
+        // is active. The RAII guard MUST still restore `inject_write_corruption == false`.
+        let failing_warmup = PlannedCell {
+            cell_id: "s4_gpu0_kv_write_oversized_ro1".into(),
+            suite: G0Suite::GpuRoAb,
+            opcode: RemoteArenaOpcode::Write,
+            memory: InitiatorMemory::GpuDmabuf,
+            payload_bytes: cfg.mock_arena_bytes + 4096,
+            batch_per_rank: 1,
+            rank_count: 1,
+            max_inflight_write_bytes: None,
+            relaxed_read_source: true,
+        };
+        let err = session
+            .run_trial(
+                &failing_warmup,
+                "s4_gpu0_kv_write_oversized_ro1_warmup_0",
+                0,
+                100,
+                200,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, G0Error::Payload(_)),
+            "expected Payload error from oversized offset generation, got: {err:?}"
+        );
+        assert!(
+            !session.local_regions.lock().unwrap()[&REGION_MOCK_GPU_RO1].inject_write_corruption,
+            "TempWriteCorruptionGuard must restore inject_write_corruption=false on early error"
+        );
+
+        // Confirm a subsequent valid non-warmup RO=1 WRITE trial passes 100% byte verification.
+        let valid_timed = PlannedCell {
+            cell_id: "s4_gpu0_kv_write_41984b_ro1".into(),
+            suite: G0Suite::GpuRoAb,
+            opcode: RemoteArenaOpcode::Write,
+            memory: InitiatorMemory::GpuDmabuf,
+            payload_bytes: 41_984,
+            batch_per_rank: 4,
+            rank_count: 1,
+            max_inflight_write_bytes: None,
+            relaxed_read_source: true,
+        };
+        let sample = session
+            .run_trial(&valid_timed, "s4_gpu0_kv_write_41984b_ro1_rep_0", 0, 300, 400)
+            .unwrap();
+        assert!(
+            sample.all_bytes_verified,
+            "subsequent timed trial must remain uncorrupted after failed warmup"
+        );
+    }
+
+    #[test]
+    fn server_hello_authentication_uses_challenge_hmac_and_rejects_replay() {
         let secret = "deadbeef0123456789abcdef";
 
-        // 1. Unauthorized peer (missing token) is rejected and disconnected.
+        // 1. Unauthorized peer (missing auth_proof) is rejected and disconnected.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3494,19 +3671,12 @@ mod tests {
             let mut client = TcpStream::connect(addr).unwrap();
             configure_control_stream(&client, Duration::from_secs(5)).unwrap();
             let mut reader = BufReader::new(client.try_clone().unwrap());
-            write_frame(
-                &mut client,
-                &ControlRequest::Hello {
-                    protocol_version: G0_PROTOCOL_VERSION,
-                    session_id: "unauth-1".into(),
-                    expected_rank: 0,
-                    qps: 4,
-                    auth_token: None,
-                },
-            )
-            .unwrap();
+            client_send_hello_handshake(&mut client, &mut reader, "unauth-1", 0, 4, None).unwrap();
             let resp: ControlResponse = read_frame(&mut reader).unwrap();
-            assert!(matches!(resp, ControlResponse::Error { ref message } if message.contains("authentication failed")));
+            assert!(matches!(
+                resp,
+                ControlResponse::Error { ref message } if message.contains("authentication failed")
+            ));
             assert!(matches!(
                 read_frame::<ControlResponse>(&mut reader),
                 Err(ProtocolError::UnexpectedEof)
@@ -3518,7 +3688,7 @@ mod tests {
             ));
         }
 
-        // 2. Unauthorized peer (wrong token) is rejected and disconnected.
+        // 2. Unauthorized peer (wrong token or raw bearer token sent directly as proof) is rejected.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3531,6 +3701,7 @@ mod tests {
             let mut client = TcpStream::connect(addr).unwrap();
             configure_control_stream(&client, Duration::from_secs(5)).unwrap();
             let mut reader = BufReader::new(client.try_clone().unwrap());
+            let _challenge: ControlResponse = read_frame(&mut reader).unwrap();
             write_frame(
                 &mut client,
                 &ControlRequest::Hello {
@@ -3538,12 +3709,15 @@ mod tests {
                     session_id: "unauth-2".into(),
                     expected_rank: 0,
                     qps: 4,
-                    auth_token: Some("wrong-token".into()),
+                    auth_proof: Some(secret.into()),
                 },
             )
             .unwrap();
             let resp: ControlResponse = read_frame(&mut reader).unwrap();
-            assert!(matches!(resp, ControlResponse::Error { ref message } if message.contains("authentication failed")));
+            assert!(matches!(
+                resp,
+                ControlResponse::Error { ref message } if message.contains("authentication failed")
+            ));
             let srv_res = srv.join().unwrap();
             assert!(matches!(
                 srv_res,
@@ -3551,7 +3725,10 @@ mod tests {
             ));
         }
 
-        // 3. Authorized peer (exact matching token) succeeds.
+        // 3. Authorized peer succeeds via challenge-response HMAC, never puts the raw token on
+        // the wire, and a captured proof from connection A is rejected when replayed on B.
+        let captured_proof: String;
+        let nonce_a: [u8; 32];
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3563,6 +3740,56 @@ mod tests {
             });
             let mut client = TcpStream::connect(addr).unwrap();
             configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let challenge: ControlResponse = read_frame(&mut reader).unwrap();
+            nonce_a = match challenge {
+                ControlResponse::Challenge {
+                    challenge_nonce_hex,
+                    ..
+                } => decode_hex_32(&challenge_nonce_hex).unwrap(),
+                other => panic!("expected Challenge, got {other:?}"),
+            };
+            captured_proof = compute_hello_auth_proof(secret, &nonce_a, "auth-ok", 3);
+            let hello = ControlRequest::Hello {
+                protocol_version: G0_PROTOCOL_VERSION,
+                session_id: "auth-ok".into(),
+                expected_rank: 3,
+                qps: 4,
+                auth_proof: Some(captured_proof.clone()),
+            };
+            let wire_json = serde_json::to_string(&hello).unwrap();
+            assert!(
+                !wire_json.contains(secret),
+                "raw bearer token must never appear on the wire"
+            );
+            write_frame(&mut client, &hello).unwrap();
+            let (sess, qps) = srv.join().unwrap().unwrap();
+            assert_eq!(sess, "auth-ok");
+            assert_eq!(qps, 4);
+        }
+
+        // Replay the exact captured proof on a fresh connection (nonce_b != nonce_a) -> rejected!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(5)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                authenticate_hello(&mut stream, &mut reader, 3, Some(secret))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let challenge_b: ControlResponse = read_frame(&mut reader).unwrap();
+            let nonce_b = match challenge_b {
+                ControlResponse::Challenge {
+                    challenge_nonce_hex,
+                    ..
+                } => decode_hex_32(&challenge_nonce_hex).unwrap(),
+                other => panic!("expected Challenge, got {other:?}"),
+            };
+            assert_ne!(nonce_a, nonce_b);
             write_frame(
                 &mut client,
                 &ControlRequest::Hello {
@@ -3570,12 +3797,39 @@ mod tests {
                     session_id: "auth-ok".into(),
                     expected_rank: 3,
                     qps: 4,
-                    auth_token: Some(secret.into()),
+                    auth_proof: Some(captured_proof),
                 },
             )
             .unwrap();
+            let resp: ControlResponse = read_frame(&mut reader).unwrap();
+            assert!(matches!(
+                resp,
+                ControlResponse::Error { ref message } if message.contains("authentication failed")
+            ));
+            let srv_res = srv.join().unwrap();
+            assert!(matches!(
+                srv_res,
+                Err(G0Error::Protocol(ProtocolError::Unauthorized))
+            ));
+        }
+
+        // 4. Full helper round-trip via `client_send_hello_handshake` with matching secret succeeds.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(5)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                authenticate_hello(&mut stream, &mut reader, 5, Some(secret))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            client_send_hello_handshake(&mut client, &mut reader, "auth-helper", 5, 4, Some(secret))
+                .unwrap();
             let (sess, qps) = srv.join().unwrap().unwrap();
-            assert_eq!(sess, "auth-ok");
+            assert_eq!(sess, "auth-helper");
             assert_eq!(qps, 4);
         }
     }

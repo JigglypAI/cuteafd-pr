@@ -53,7 +53,9 @@ pub struct PortCounterSnapshot {
     /// Raw numeric PFC / pause / RoCE / error counters from mapped netdevs
     /// (pause/PFC keys preserve source identity as `sysfs:<ndev>:<stat>` or `ethtool:<ndev>:<stat>`).
     pub netdev_counters: BTreeMap<String, u64>,
-    /// Selected collection source for per-priority PFC frame counters (`sysfs:<ndev>` or `ethtool:<ndev>`).
+    /// Selected collection source for per-priority PFC frame counters (`sysfs:<ndev>`,
+    /// `ethtool:<ndev>`, or `mixed:<ndev>` when sysfs provides a partial subset supplemented
+    /// with missing priorities/directions from ethtool).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pfc_source: Option<String>,
 }
@@ -116,7 +118,8 @@ pub struct PortCounterDelta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reset_counters: Vec<String>,
     /// Populated when `before` and `after` collected per-priority PFC frame counters from different
-    /// netdevs or collection sources (e.g., `sysfs:eth0 -> sysfs:eth1` or `sysfs:eth0 -> ethtool:eth0`).
+    /// netdevs or collection sources (e.g., `sysfs:eth0 -> sysfs:eth1`, `sysfs:eth0 -> ethtool:eth0`,
+    /// or a per-key source flip between `sysfs` and `ethtool` within `mixed:<ndev>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pfc_source_mismatch: Option<String>,
 }
@@ -192,6 +195,18 @@ fn is_per_priority_pfc_frame_key(key: &str) -> bool {
     is_rx_pfc_frame_key(key) || is_tx_pfc_frame_key(key)
 }
 
+/// True iff `leaves` (lowercased stat names) covers all 16 IEEE 802.1Qbb per-priority PFC frame
+/// counters (`rx_prio0..7_pause` and `tx_prio0..7_pause`).
+fn has_complete_pfc_coverage(leaves: &BTreeSet<String>) -> bool {
+    if leaves.len() < 16 {
+        return false;
+    }
+    (0..8).all(|prio| {
+        leaves.contains(&format!("rx_prio{prio}_pause"))
+            && leaves.contains(&format!("tx_prio{prio}_pause"))
+    })
+}
+
 /// Reads sysfs IB/RoCE and netdev PFC/pause counters for `(device, port)` from the real `/sys` tree.
 pub fn read_port_counters(device: &str, port: u32) -> Result<PortCounterSnapshot, CounterError> {
     read_port_counters_from(Path::new("/sys"), device, port, true)
@@ -199,9 +214,10 @@ pub fn read_port_counters(device: &str, port: u32) -> Result<PortCounterSnapshot
 
 /// Reads sysfs IB/RoCE and netdev PFC/pause counters for `(device, port)` under an arbitrary
 /// `sys_root` (e.g. a synthetic fixture tree in unit tests). When `allow_ethtool` is true and
-/// `sys_root == Path::new("/sys")`, supplements via `SIOCETHTOOL` (`crate::bond::pause_counters`)
-/// whenever sysfs does not directly expose per-priority `rx_prio<N>_pause` / `tx_prio<N>_pause`
-/// frame counters, while retaining aggregate pause statistics separately.
+/// `sys_root == Path::new("/sys")`, supplements missing per-priority `rx_prio<N>_pause` /
+/// `tx_prio<N>_pause` frame counters via `SIOCETHTOOL` (`crate::bond::pause_counters`) whenever
+/// sysfs omits all or a subset of the 16 priority/direction counters, without double-counting
+/// any key already present in sysfs.
 pub fn read_port_counters_from(
     sys_root: &Path,
     device: &str,
@@ -281,6 +297,7 @@ where
 
     for ndev in &netdevs {
         let mut sysfs_prio_pfc = BTreeMap::new();
+        let mut sysfs_prio_leaves = BTreeSet::new();
         for subdir in ["statistics", "hw_counters"] {
             let dir = net_root.join(ndev).join(subdir);
             for (k, v) in read_u64_dir(&dir) {
@@ -290,6 +307,7 @@ where
                 let lower = k.to_ascii_lowercase();
                 if is_per_priority_pfc_frame_key(&k) {
                     sysfs_prio_pfc.insert(format!("sysfs:{ndev}:{k}"), v);
+                    sysfs_prio_leaves.insert(lower);
                 } else if lower.contains("pause") || lower.contains("pfc") {
                     // Retain aggregate pause / duration / transition stats separately under
                     // explicit source-qualified keys; never let them block ethtool PFC frames.
@@ -301,28 +319,46 @@ where
         }
 
         if pfc_source.is_none() {
-            if !sysfs_prio_pfc.is_empty() {
-                // Multiple GID/netdev aliases can expose the same physical PFC table; take once
-                // while preserving exact source identity (`sysfs:<ndev>:<stat>`).
-                netdev_counters.extend(sysfs_prio_pfc);
-                pfc_source = Some(format!("sysfs:{ndev}"));
-            } else if let Some(ref fallback) = ethtool_fallback {
-                if let Ok(ethtool_stats) = fallback(ndev) {
-                    let mut ethtool_prio_pfc = BTreeMap::new();
-                    for (raw_k, v) in ethtool_stats {
-                        let stat = raw_k.strip_prefix("pfc/").unwrap_or(&raw_k);
-                        let key = format!("ethtool:{ndev}:{stat}");
-                        if is_per_priority_pfc_frame_key(stat) {
-                            ethtool_prio_pfc.insert(key, v);
-                        } else {
-                            netdev_counters.insert(key, v);
+            let mut ethtool_prio_pfc = BTreeMap::new();
+            // Whenever sysfs does not cover all 16 per-priority rx/tx PFC frame counters,
+            // query ethtool and supplement ONLY missing priority/direction keys so existing
+            // sysfs keys are never double-counted.
+            if !has_complete_pfc_coverage(&sysfs_prio_leaves) {
+                if let Some(ref fallback) = ethtool_fallback {
+                    if let Ok(ethtool_stats) = fallback(ndev) {
+                        for (raw_k, v) in ethtool_stats {
+                            let stat = raw_k.strip_prefix("pfc/").unwrap_or(&raw_k);
+                            let key = format!("ethtool:{ndev}:{stat}");
+                            if is_per_priority_pfc_frame_key(stat) {
+                                if !sysfs_prio_leaves.contains(&stat.to_ascii_lowercase()) {
+                                    ethtool_prio_pfc.insert(key, v);
+                                }
+                            } else {
+                                netdev_counters.insert(key, v);
+                            }
                         }
                     }
-                    if !ethtool_prio_pfc.is_empty() {
-                        netdev_counters.extend(ethtool_prio_pfc);
-                        pfc_source = Some(format!("ethtool:{ndev}"));
-                    }
                 }
+            }
+
+            // Multiple GID/netdev aliases can expose the same physical PFC table; take once
+            // while preserving exact per-key source identity (`sysfs:<ndev>:<stat>` vs
+            // `ethtool:<ndev>:<stat>`).
+            match (!sysfs_prio_pfc.is_empty(), !ethtool_prio_pfc.is_empty()) {
+                (true, true) => {
+                    netdev_counters.extend(sysfs_prio_pfc);
+                    netdev_counters.extend(ethtool_prio_pfc);
+                    pfc_source = Some(format!("mixed:{ndev}"));
+                }
+                (true, false) => {
+                    netdev_counters.extend(sysfs_prio_pfc);
+                    pfc_source = Some(format!("sysfs:{ndev}"));
+                }
+                (false, true) => {
+                    netdev_counters.extend(ethtool_prio_pfc);
+                    pfc_source = Some(format!("ethtool:{ndev}"));
+                }
+                (false, false) => {}
             }
         }
     }
@@ -380,22 +416,52 @@ fn sum_matching<'a>(
 }
 
 impl PortCounterSnapshot {
+    fn pfc_frame_key_sources(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for k in self.netdev_counters.keys() {
+            if is_per_priority_pfc_frame_key(k) {
+                let leaf = stat_leaf_name(k).to_ascii_lowercase();
+                if let Some((prefix, _)) = k.rsplit_once(':') {
+                    out.insert(leaf, prefix.to_owned());
+                }
+            }
+        }
+        out
+    }
+
     fn effective_pfc_source(&self) -> Option<String> {
         if let Some(src) = &self.pfc_source {
             return Some(src.clone());
         }
-        self.netdev_counters.keys().find_map(|k| {
+        let mut prefixes = BTreeSet::new();
+        for k in self.netdev_counters.keys() {
             if is_per_priority_pfc_frame_key(k) {
-                k.rsplit_once(':').map(|(prefix, _)| prefix.to_owned())
-            } else {
-                None
+                if let Some((prefix, _)) = k.rsplit_once(':') {
+                    prefixes.insert(prefix.to_owned());
+                }
             }
-        })
+        }
+        match prefixes.len() {
+            0 => None,
+            1 => prefixes.into_iter().next(),
+            _ => {
+                let ndevs: BTreeSet<&str> = prefixes
+                    .iter()
+                    .filter_map(|p| p.split_once(':').map(|(_, ndev)| ndev))
+                    .collect();
+                if ndevs.len() == 1 {
+                    Some(format!("mixed:{}", ndevs.into_iter().next().unwrap()))
+                } else {
+                    Some(prefixes.into_iter().collect::<Vec<_>>().join("+"))
+                }
+            }
+        }
     }
 
     /// Computes exact per-counter deltas between `self` (before) and `after`.
     /// Records any decreasing counters in `reset_counters` without wrapping, and records
-    /// `pfc_source_mismatch` when the per-priority PFC source/netdev changed between snapshots.
+    /// `pfc_source_mismatch` when the per-priority PFC source/netdev (or any individual
+    /// per-priority PFC key's source) changed between snapshots.
     pub fn delta(&self, after: &Self) -> Result<PortCounterDelta, CounterError> {
         if self.device != after.device || self.port != after.port {
             return Err(CounterError::PortMismatch {
@@ -415,7 +481,21 @@ impl PortCounterSnapshot {
                 after_pfc_src.as_deref().unwrap_or("absent")
             ))
         } else {
-            None
+            let before_keys = self.pfc_frame_key_sources();
+            let after_keys = after.pfc_frame_key_sources();
+            let mut flipped = Vec::new();
+            for (leaf, b_src) in &before_keys {
+                if let Some(a_src) = after_keys.get(leaf) {
+                    if b_src != a_src {
+                        flipped.push(format!("{leaf}: {b_src} -> {a_src}"));
+                    }
+                }
+            }
+            if flipped.is_empty() {
+                None
+            } else {
+                Some(format!("per-key source changed: {}", flipped.join(", ")))
+            }
         };
 
         let mut reset_counters = Vec::new();
@@ -914,5 +994,143 @@ mod tests {
         assert_eq!(agg.out_of_sequence, Some(5));
         assert_eq!(agg.pfc_rx_pause_total, Some(10));
         assert_eq!(agg.np_ecn_marked_roce_packets, None);
+    }
+
+    #[test]
+    fn partial_sysfs_pfc_supplements_missing_keys_from_ethtool_without_double_counting() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let port = root.join("class/infiniband/mlx5_0/ports/1");
+        write_file(&port.join("gid_attrs/ndevs/0"), "enp1s0np0\n");
+
+        // Sysfs exposes ONLY rx_prio3_pause (incomplete coverage: missing tx and other priorities).
+        let stats = root.join("class/net/enp1s0np0/statistics");
+        write_file(&stats.join("rx_prio3_pause"), "100\n");
+
+        let before = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|ndev: &str| {
+                assert_eq!(ndev, "enp1s0np0");
+                let mut m = BTreeMap::new();
+                // Overlaps sysfs rx_prio3_pause (must be ignored to prevent double-counting!)
+                m.insert("pfc/rx_prio3_pause".to_string(), 900);
+                // Missing in sysfs (must be supplemented from ethtool!)
+                m.insert("pfc/tx_prio3_pause".to_string(), 200);
+                m.insert("pfc/rx_prio4_pause".to_string(), 10);
+                Ok(m)
+            }),
+        )
+        .unwrap();
+        assert_eq!(before.pfc_source.as_deref(), Some("mixed:enp1s0np0"));
+        assert!(before
+            .netdev_counters
+            .contains_key("sysfs:enp1s0np0:rx_prio3_pause"));
+        assert!(
+            !before
+                .netdev_counters
+                .contains_key("ethtool:enp1s0np0:rx_prio3_pause"),
+            "existing sysfs key must never also be ingested from ethtool"
+        );
+        assert!(before
+            .netdev_counters
+            .contains_key("ethtool:enp1s0np0:tx_prio3_pause"));
+        assert!(before
+            .netdev_counters
+            .contains_key("ethtool:enp1s0np0:rx_prio4_pause"));
+
+        // Advance counters in both sysfs and ethtool (with huge bogus jump on overlapping ethtool rx_prio3_pause).
+        write_file(&stats.join("rx_prio3_pause"), "140\n");
+        let after = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|_ndev: &str| {
+                let mut m = BTreeMap::new();
+                m.insert("pfc/rx_prio3_pause".to_string(), 99_999);
+                m.insert("pfc/tx_prio3_pause".to_string(), 215);
+                m.insert("pfc/rx_prio4_pause".to_string(), 13);
+                Ok(m)
+            }),
+        )
+        .unwrap();
+        assert_eq!(after.pfc_source.as_deref(), Some("mixed:enp1s0np0"));
+
+        let delta = before.delta(&after).unwrap();
+        assert_eq!(delta.pfc_source_mismatch, None);
+        assert!(delta.reset_counters.is_empty());
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_prio3_pause"),
+            Some(&40)
+        );
+        assert!(!delta
+            .highlights
+            .pfc_counters
+            .contains_key("ethtool:enp1s0np0:rx_prio3_pause"));
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("ethtool:enp1s0np0:tx_prio3_pause"),
+            Some(&15)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("ethtool:enp1s0np0:rx_prio4_pause"),
+            Some(&3)
+        );
+        // RX total = 40 (sysfs rx_prio3) + 3 (ethtool rx_prio4) = 43 (zero double-count of rx_prio3!).
+        assert_eq!(delta.highlights.pfc_rx_pause_total, Some(43));
+        assert_eq!(delta.highlights.pfc_tx_pause_total, Some(15));
+
+        // If individual keys flip between sysfs and ethtool while both snapshots remain mixed:<ndev>,
+        // delta() must flag pfc_source_mismatch and never subtract across sources.
+        fs::remove_file(stats.join("rx_prio3_pause")).unwrap();
+        write_file(&stats.join("tx_prio3_pause"), "5\n");
+        let after_flipped = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|_ndev: &str| {
+                let mut m = BTreeMap::new();
+                m.insert("pfc/rx_prio3_pause".to_string(), 5);
+                m.insert("pfc/tx_prio3_pause".to_string(), 220);
+                Ok(m)
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_flipped.pfc_source.as_deref(), Some("mixed:enp1s0np0"));
+        let delta_flipped = before.delta(&after_flipped).unwrap();
+        assert!(delta_flipped.reset_counters.is_empty());
+        assert_eq!(delta_flipped.highlights.pfc_rx_pause_total, None);
+        assert_eq!(delta_flipped.highlights.pfc_tx_pause_total, None);
+        let mismatch = delta_flipped
+            .pfc_source_mismatch
+            .as_deref()
+            .expect("expected per-key source flip mismatch");
+        assert!(mismatch.contains("rx_prio3_pause: sysfs:enp1s0np0 -> ethtool:enp1s0np0"));
+        assert!(mismatch.contains("tx_prio3_pause: ethtool:enp1s0np0 -> sysfs:enp1s0np0"));
+
+        // When sysfs provides all 16 canonical rx/tx prio0..7 counters, ethtool is not invoked.
+        for prio in 0..8 {
+            write_file(&stats.join(format!("rx_prio{prio}_pause")), "10\n");
+            write_file(&stats.join(format!("tx_prio{prio}_pause")), "20\n");
+        }
+        let full_sysfs = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|_ndev: &str| -> Result<BTreeMap<String, u64>, String> {
+                panic!("ethtool fallback must not run when sysfs covers all 16 PFC counters");
+            }),
+        )
+        .unwrap();
+        assert_eq!(full_sysfs.pfc_source.as_deref(), Some("sysfs:enp1s0np0"));
     }
 }

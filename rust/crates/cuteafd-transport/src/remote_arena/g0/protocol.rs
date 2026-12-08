@@ -38,19 +38,138 @@ pub enum ProtocolError {
     RemoteError(String),
 }
 
-/// Constant-time authentication token verification using fixed-width SHA-256 digests so
-/// neither byte-position nor length early-exit leaks timing information.
-pub fn verify_auth_token(expected: &str, provided: Option<&str>) -> bool {
-    let Some(provided) = provided else {
-        return false;
-    };
-    let expected_hash = Sha256::digest(expected.as_bytes());
-    let provided_hash = Sha256::digest(provided.as_bytes());
+/// Domain separation prefix for the one-shot G0 control-channel `Hello` HMAC-SHA256 proof.
+pub const G0_HELLO_AUTH_DOMAIN: &[u8] = b"cuteafd-g0-hello-v1:";
+
+const SHA256_BLOCK_BYTES: usize = 64;
+
+/// Standard RFC 2104 HMAC-SHA256 implemented over `sha2::Sha256`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block_key = [0u8; SHA256_BLOCK_BYTES];
+    if key.len() > SHA256_BLOCK_BYTES {
+        let digest = Sha256::digest(key);
+        block_key[..32].copy_from_slice(&digest);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; SHA256_BLOCK_BYTES];
+    let mut opad = [0x5cu8; SHA256_BLOCK_BYTES];
+    for i in 0..SHA256_BLOCK_BYTES {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
+/// Encodes arbitrary bytes as lowercase hexadecimal.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decodes an exact 64-character hexadecimal string into 32 raw bytes.
+pub fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let raw = hex.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = nibble(raw[2 * i])?;
+        let lo = nibble(raw[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Generates a fresh 32-byte random per-connection server challenge nonce from `/dev/urandom`.
+pub fn generate_challenge_nonce() -> Result<[u8; 32], ProtocolError> {
+    let mut nonce = [0u8; 32];
+    let mut urandom = std::fs::File::open("/dev/urandom")?;
+    urandom.read_exact(&mut nonce)?;
+    Ok(nonce)
+}
+
+fn hello_auth_message(challenge_nonce: &[u8; 32], session_id: &str, expected_rank: usize) -> Vec<u8> {
+    let rank_str = expected_rank.to_string();
+    let mut msg = Vec::with_capacity(
+        G0_HELLO_AUTH_DOMAIN.len() + challenge_nonce.len() + 1 + session_id.len() + 1 + rank_str.len(),
+    );
+    msg.extend_from_slice(G0_HELLO_AUTH_DOMAIN);
+    msg.extend_from_slice(challenge_nonce);
+    msg.push(b':');
+    msg.extend_from_slice(session_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(rank_str.as_bytes());
+    msg
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    for (&a, &b) in expected_hash.iter().zip(provided_hash.iter()) {
-        diff |= a ^ b;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
     std::hint::black_box(diff) == 0
+}
+
+/// Computes the hex-encoded one-shot HMAC-SHA256 `Hello` authentication proof binding `auth_token`
+/// to the server's fresh random 32-byte `challenge_nonce`, `session_id`, and `expected_rank`.
+/// The raw `auth_token` is never transmitted on the wire.
+pub fn compute_hello_auth_proof(
+    auth_token: &str,
+    challenge_nonce: &[u8; 32],
+    session_id: &str,
+    expected_rank: usize,
+) -> String {
+    let msg = hello_auth_message(challenge_nonce, session_id, expected_rank);
+    encode_hex(&hmac_sha256(auth_token.as_bytes(), &msg))
+}
+
+/// Constant-time verification of a client's hex-encoded HMAC-SHA256 `Hello` proof against the
+/// server's freshly generated per-connection 32-byte `challenge_nonce`.
+pub fn verify_hello_auth_proof(
+    expected_auth_token: &str,
+    challenge_nonce: &[u8; 32],
+    session_id: &str,
+    expected_rank: usize,
+    provided_proof_hex: Option<&str>,
+) -> bool {
+    let Some(provided_hex) = provided_proof_hex else {
+        return false;
+    };
+    let Some(provided_mac) = decode_hex_32(provided_hex) else {
+        return false;
+    };
+    let msg = hello_auth_message(challenge_nonce, session_id, expected_rank);
+    let expected_mac = hmac_sha256(expected_auth_token.as_bytes(), &msg);
+    constant_time_eq_32(&expected_mac, &provided_mac)
 }
 
 /// Serializable wire form of `CuteafdRemoteArenaCaps`.
@@ -179,13 +298,15 @@ impl From<RemoteArenaOpcode> for WireOp {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
     /// Initial handshake requesting responder capabilities, MR rkey, THP stats, and QP descriptors.
+    /// Carries an HMAC-SHA256 `auth_proof` derived from the server's one-shot `Challenge` nonce
+    /// rather than ever transmitting the raw bearer token.
     Hello {
         protocol_version: u32,
         session_id: String,
         expected_rank: usize,
         qps: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        auth_token: Option<String>,
+        auth_proof: Option<String>,
     },
     /// Initiator's QP descriptors and negotiated read depth for transitioning responder QPs to RTS.
     Connect {
@@ -226,6 +347,12 @@ pub enum ControlRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlResponse {
+    /// One-shot per-connection server challenge sent immediately after TCP accept so the
+    /// initiator proves possession of `auth_token` via HMAC-SHA256 without sending it on the wire.
+    Challenge {
+        protocol_version: u32,
+        challenge_nonce_hex: String,
+    },
     HelloAck {
         protocol_version: u32,
         session_id: String,
@@ -314,13 +441,41 @@ mod tests {
     fn control_frames_roundtrip_over_tcp_loopback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let nonce = generate_challenge_nonce().unwrap();
+        let nonce_hex = encode_hex(&nonce);
+        let secret = "per-run-secret";
 
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             configure_control_stream(&sock, Duration::from_secs(5)).unwrap();
             let mut reader = BufReader::new(sock.try_clone().unwrap());
+            write_frame(
+                &mut sock,
+                &ControlResponse::Challenge {
+                    protocol_version: G0_PROTOCOL_VERSION,
+                    challenge_nonce_hex: nonce_hex,
+                },
+            )
+            .unwrap();
             let req: ControlRequest = read_frame(&mut reader).unwrap();
-            assert!(matches!(req, ControlRequest::Hello { expected_rank: 2, .. }));
+            match req {
+                ControlRequest::Hello {
+                    expected_rank,
+                    session_id,
+                    auth_proof,
+                    ..
+                } => {
+                    assert_eq!(expected_rank, 2);
+                    assert!(verify_hello_auth_proof(
+                        secret,
+                        &nonce,
+                        &session_id,
+                        expected_rank,
+                        auth_proof.as_deref(),
+                    ));
+                }
+                other => panic!("expected Hello, got {other:?}"),
+            }
             write_frame(
                 &mut sock,
                 &ControlResponse::ShutdownAck {
@@ -333,6 +488,19 @@ mod tests {
         let mut client = TcpStream::connect(addr).unwrap();
         configure_control_stream(&client, Duration::from_secs(5)).unwrap();
         let mut reader = BufReader::new(client.try_clone().unwrap());
+        let challenge: ControlResponse = read_frame(&mut reader).unwrap();
+        let rx_nonce = match challenge {
+            ControlResponse::Challenge {
+                protocol_version,
+                challenge_nonce_hex,
+            } => {
+                assert_eq!(protocol_version, G0_PROTOCOL_VERSION);
+                decode_hex_32(&challenge_nonce_hex).unwrap()
+            }
+            other => panic!("expected Challenge, got {other:?}"),
+        };
+        let proof = compute_hello_auth_proof(secret, &rx_nonce, "sess-1", 2);
+        assert_ne!(proof, secret);
         write_frame(
             &mut client,
             &ControlRequest::Hello {
@@ -340,7 +508,7 @@ mod tests {
                 session_id: "sess-1".into(),
                 expected_rank: 2,
                 qps: 4,
-                auth_token: Some("per-run-secret".into()),
+                auth_proof: Some(proof),
             },
         )
         .unwrap();
@@ -355,11 +523,105 @@ mod tests {
     }
 
     #[test]
-    fn verify_auth_token_matches_exact_secret_only() {
-        assert!(verify_auth_token("s3cr3t-token", Some("s3cr3t-token")));
-        assert!(!verify_auth_token("s3cr3t-token", None));
-        assert!(!verify_auth_token("s3cr3t-token", Some("")));
-        assert!(!verify_auth_token("s3cr3t-token", Some("s3cr3t-tokeN")));
-        assert!(!verify_auth_token("s3cr3t-token", Some("s3cr3t-token-extra")));
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1: 20-byte key of 0x0b, data = "Hi There".
+        let tc1 = hmac_sha256(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            encode_hex(&tc1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?".
+        let tc2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            encode_hex(&tc2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6: key > 64-byte SHA-256 block size (131 bytes of 0xaa).
+        let tc6 = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            encode_hex(&tc6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn hello_auth_proof_verifies_exact_binding_and_rejects_replay_across_nonces() {
+        let secret = "s3cr3t-token-0123456789abcdef";
+        let nonce_a = generate_challenge_nonce().unwrap();
+        let nonce_b = generate_challenge_nonce().unwrap();
+        assert_ne!(nonce_a, [0u8; 32]);
+        assert_ne!(nonce_a, nonce_b);
+
+        let proof_a = compute_hello_auth_proof(secret, &nonce_a, "sess-alpha", 3);
+        assert_eq!(proof_a.len(), 64);
+        assert!(!proof_a.contains(secret));
+
+        // Exact match succeeds.
+        assert!(verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-alpha",
+            3,
+            Some(&proof_a)
+        ));
+        // Replay on a different challenge nonce MUST fail.
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_b,
+            "sess-alpha",
+            3,
+            Some(&proof_a)
+        ));
+        // Binding to session_id, rank, and secret MUST all be enforced.
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-beta",
+            3,
+            Some(&proof_a)
+        ));
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-alpha",
+            4,
+            Some(&proof_a)
+        ));
+        assert!(!verify_hello_auth_proof(
+            "wrong-secret",
+            &nonce_a,
+            "sess-alpha",
+            3,
+            Some(&proof_a)
+        ));
+        // Missing, raw-token, truncated, or non-hex proofs MUST fail.
+        assert!(!verify_hello_auth_proof(secret, &nonce_a, "sess-alpha", 3, None));
+        assert!(!verify_hello_auth_proof(secret, &nonce_a, "sess-alpha", 3, Some("")));
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-alpha",
+            3,
+            Some(secret)
+        ));
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-alpha",
+            3,
+            Some(&proof_a[..62])
+        ));
+        assert!(!verify_hello_auth_proof(
+            secret,
+            &nonce_a,
+            "sess-alpha",
+            3,
+            Some(&format!("{}zz", &proof_a[..62]))
+        ));
     }
 }

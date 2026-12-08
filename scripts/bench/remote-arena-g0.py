@@ -5,6 +5,12 @@ Coordinates Spark responder servers (`cuteafd bench-remote-arena --mode server`)
 the RTX initiator client (`cuteafd bench-remote-arena --mode client`) on the coordinator host,
 capturing all 4 G0 suites into `results.json`, `REPORT.md`, and `SHA256SUMS`.
 
+By default, every Spark responder binds strictly to loopback (`127.0.0.1:<port>`) and its TCP
+control channel is tunneled over the authenticated, encrypted SSH connection (`ssh -L
+127.0.0.1:<local_port>:127.0.0.1:<remote_port>`) in addition to the per-connection one-shot
+HMAC-SHA256 challenge-response handshake. Passing explicit `--peer-ips` opts into direct
+non-tunneled control links (still authenticated via challenge-response HMAC-SHA256).
+
 Hardware leases are NEVER auto-acquired by this script; wrap real hardware runs inside:
     peerswarm resource exec --locks sparks,gpu0,rhea,moa --max-run 1800 -- \
         python3 scripts/bench/remote-arena-g0.py ...
@@ -79,10 +85,35 @@ class SparkTarget:
     fabric_ip: str
     port: int
     container_name: str
+    local_port: int | None = None
+    control_tunneled: bool = True
+
+    @property
+    def bind_endpoint(self) -> str:
+        """Responder TCP bind address on the Spark host (strictly loopback when SSH-tunneled)."""
+        if self.control_tunneled:
+            return f"127.0.0.1:{self.port}"
+        return f"{self.fabric_ip}:{self.port}"
+
+    @property
+    def peer_endpoint(self) -> str:
+        """Initiator TCP connect address on the coordinator host."""
+        if self.control_tunneled:
+            lp = self.local_port if self.local_port is not None else self.port
+            return f"127.0.0.1:{lp}"
+        return f"{self.fabric_ip}:{self.port}"
+
+    @property
+    def ssh_local_forward(self) -> str | None:
+        """SSH `-L` bind:target spec forwarding local loopback to remote Spark loopback."""
+        if not self.control_tunneled:
+            return None
+        lp = self.local_port if self.local_port is not None else self.port
+        return f"127.0.0.1:{lp}:127.0.0.1:{self.port}"
 
     @property
     def endpoint(self) -> str:
-        return f"{self.fabric_ip}:{self.port}"
+        return self.peer_endpoint
 
     @property
     def pidfile(self) -> str:
@@ -103,6 +134,7 @@ class FleetPlan:
     spark_cleanup_commands: dict[str, list[str]]
     coordinator_command: list[str]
     output_dir: str
+    control_transport: str = "ssh_tunnel"
 
 
 def required_hardware_locks(hosts: Sequence[str], cuda_device: int) -> list[str]:
@@ -164,6 +196,7 @@ def resolve_hosts_and_targets(
             f"--peer-ips count ({len(explicit_ips)}) must match --hosts count ({len(hosts)})"
         )
 
+    control_tunneled = explicit_ips is None
     targets: list[SparkTarget] = []
     for rank, host in enumerate(hosts):
         ip = explicit_ips[rank] if explicit_ips is not None else SPARK_FABRIC_IPS.get(host)
@@ -182,6 +215,8 @@ def resolve_hosts_and_targets(
                 fabric_ip=ip,
                 port=port,
                 container_name=f"cuteafd-g0-{safe_sess}-r{rank}",
+                local_port=port if control_tunneled else None,
+                control_tunneled=control_tunneled,
             )
         )
     return targets
@@ -275,7 +310,7 @@ def build_spark_ssh_command(
         "--mode",
         "server",
         "--listen",
-        target.endpoint,
+        target.bind_endpoint,
         "--rank",
         str(target.rank),
         "--arena-bytes",
@@ -294,7 +329,7 @@ def build_spark_ssh_command(
     if gid_index is not None:
         server_argv += ["--gid-index", str(gid_index)]
 
-    ssh_base = [
+    ssh_common = [
         "ssh",
         "-T",
         "-o",
@@ -302,11 +337,37 @@ def build_spark_ssh_command(
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
-        "ClearAllForwardings=yes",
-        "-o",
         "ForwardAgent=no",
         "-o",
+        "ForwardX11=no",
+        "-o",
         "ConnectTimeout=8",
+    ]
+    if target.ssh_local_forward is not None:
+        # Carry the responder control channel over the authenticated, encrypted SSH tunnel.
+        # ClearAllForwardings=no is required so ssh_config cannot strip the explicit -L forward;
+        # ExitOnForwardFailure=yes fails closed immediately if the local loopback port is busy.
+        ssh_launch_base = [
+            *ssh_common,
+            "-o",
+            "ClearAllForwardings=no",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            target.ssh_local_forward,
+            target.host,
+        ]
+    else:
+        ssh_launch_base = [
+            *ssh_common,
+            "-o",
+            "ClearAllForwardings=yes",
+            target.host,
+        ]
+    ssh_cleanup_base = [
+        *ssh_common,
+        "-o",
+        "ClearAllForwardings=yes",
         target.host,
     ]
 
@@ -351,9 +412,9 @@ def build_spark_ssh_command(
             "export CUTEAFD_G0_AUTH_TOKEN; "
             f"exec {shlex.join(docker_argv)} </dev/null"
         )
-        launch = [*ssh_base, remote_docker_script]
+        launch = [*ssh_launch_base, remote_docker_script]
         cleanup = [
-            *ssh_base,
+            *ssh_cleanup_base,
             f"docker rm -f {shlex.quote(target.container_name)} >/dev/null 2>&1 || true",
         ]
         return launch, cleanup
@@ -378,9 +439,9 @@ def build_spark_ssh_command(
         f'{int(target.rank)} {q_sess_json} "$CHILD_PID"; '
         'wait "$CHILD_PID"'
     )
-    launch = [*ssh_base, remote_script]
+    launch = [*ssh_launch_base, remote_script]
     cleanup = [
-        *ssh_base,
+        *ssh_cleanup_base,
         build_session_cleanup_script(session_id=session_id, pidfile=target.pidfile),
     ]
     return launch, cleanup
@@ -433,7 +494,7 @@ def build_coordinator_command(
             str(args.mock_arena_bytes),
         ]
     else:
-        cmd += ["--peers", ",".join(t.endpoint for t in targets)]
+        cmd += ["--peers", ",".join(t.peer_endpoint for t in targets)]
         if coordinator_native_lib:
             cmd += ["--native-lib", coordinator_native_lib]
     if args.rdma_device:
@@ -488,6 +549,7 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
             spark_cleanup_commands={},
             coordinator_command=coord_cmd,
             output_dir=str(args.output_dir),
+            control_transport="mock",
         )
 
     if not c_lib or not s_lib:
@@ -629,6 +691,7 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         spark_cleanup_commands=spark_cleanups,
         coordinator_command=coord_cmd,
         output_dir=str(args.output_dir),
+        control_transport="ssh_tunnel" if all(t.control_tunneled for t in targets) else "direct",
     )
 
 
@@ -905,7 +968,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--peer-ips",
         default=None,
-        help="Optional comma-separated RoCE fabric IPs matching --hosts (default: 10.55.0.1..6)",
+        help=(
+            "Optional comma-separated direct bind/peer IPs matching --hosts for explicit "
+            "non-tunneled control links (default: bind responders strictly to 127.0.0.1 and "
+            "tunnel every control port over ssh -L)"
+        ),
     )
     parser.add_argument("--base-port", type=int, default=18760)
     parser.add_argument(

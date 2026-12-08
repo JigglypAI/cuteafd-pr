@@ -77,6 +77,7 @@ def test_dry_run_builds_complete_six_spark_rdma_plan_without_locks(tmp_path: Pat
     )
     plan = json.loads(result.stdout)
     assert plan["mode"] == "rdma"
+    assert plan["control_transport"] == "ssh_tunnel"
     assert plan["required_locks"] == ["sparks", "gpu0", "rhea", "moa"]
     assert plan["lease_command"][:6] == [
         "peerswarm",
@@ -103,28 +104,44 @@ def test_dry_run_builds_complete_six_spark_rdma_plan_without_locks(tmp_path: Pat
         "10.55.0.5",
         "10.55.0.6",
     ]
-    # Coordinator command exercises all 4 suites, exact write-limits, and all 6 peers.
+    assert all(t["control_tunneled"] is True for t in plan["targets"])
+    # Coordinator command exercises all 4 suites, exact write-limits, and loopback SSH-tunneled peers.
     coord = plan["coordinator_command"]
     assert coord[0] == "/caches/wip-roots/agy-m2a-hw-460/coordinator/workspace/.cuteafd-wip/cuteafd"
     assert "bench-remote-arena" in coord
     assert "--peers" in coord
     peers_arg = coord[coord.index("--peers") + 1]
     assert peers_arg == (
-        "10.55.0.1:18760,10.55.0.2:18761,10.55.0.3:18762,"
-        "10.55.0.4:18763,10.55.0.5:18764,10.55.0.6:18765"
+        "127.0.0.1:18760,127.0.0.1:18761,127.0.0.1:18762,"
+        "127.0.0.1:18763,127.0.0.1:18764,127.0.0.1:18765"
     )
     assert coord[coord.index("--write-limits") + 1] == "1048576,2097152,unbounded"
     assert coord[coord.index("--engram-batches") + 1] == "4,256,11008"
     assert coord[coord.index("--kv-sizes") + 1] == "41984,91136"
     assert coord[coord.index("--rank-counts") + 1] == "1,2,6"
-    # Every Spark SSH command sets ulimit -l unlimited and remote timeout watchdog.
-    for host in ("ostrich", "dodo", "emu", "kiwi", "rhea", "moa"):
+    # Every Spark SSH command binds responder strictly to 127.0.0.1 behind an ssh -L tunnel,
+    # sets ulimit -l unlimited and remote timeout watchdog, and keeps cleanup forwarding-free.
+    for rank, host in enumerate(("ostrich", "dodo", "emu", "kiwi", "rhea", "moa")):
+        port = 18760 + rank
+        fabric_ip = f"10.55.0.{rank + 1}"
         ssh_cmd = plan["spark_commands"][host]
         assert ssh_cmd[0] == "ssh"
         assert host in ssh_cmd
+        assert "-L" in ssh_cmd
+        assert ssh_cmd[ssh_cmd.index("-L") + 1] == f"127.0.0.1:{port}:127.0.0.1:{port}"
+        assert "ClearAllForwardings=no" in ssh_cmd
+        assert "ClearAllForwardings=yes" not in ssh_cmd
+        assert "ExitOnForwardFailure=yes" in ssh_cmd
+        assert "ForwardAgent=no" in ssh_cmd
+        assert "ForwardX11=no" in ssh_cmd
         assert "ulimit -l unlimited" in ssh_cmd[-1]
         assert "timeout --signal=TERM --kill-after=5s" in ssh_cmd[-1]
-        assert "bench-remote-arena --mode server" in ssh_cmd[-1]
+        assert f"bench-remote-arena --mode server --listen 127.0.0.1:{port}" in ssh_cmd[-1]
+        assert fabric_ip not in ssh_cmd[-1]
+
+        cleanup_cmd = plan["spark_cleanup_commands"][host]
+        assert "-L" not in cleanup_cmd
+        assert "ClearAllForwardings=yes" in cleanup_cmd
     # Dry-run creates zero side-effect directories.
     assert not out_dir.exists()
 
@@ -152,10 +169,20 @@ def test_dry_run_containerized_spark_commands_and_mock_plan(tmp_path: Path):
         ]
     )
     plan = mod.build_fleet_plan(args, session_id="sess42")
+    assert plan.control_transport == "ssh_tunnel"
     assert plan.required_locks == ["sparks", "gpu1", "moa"]
-    assert "docker run --rm --name cuteafd-g0-sess42-r0" in plan.spark_commands["ostrich"][-1]
-    assert "--device=/dev/infiniband" in plan.spark_commands["ostrich"][-1]
+    ostrich_ssh = plan.spark_commands["ostrich"]
+    assert "-L" in ostrich_ssh
+    assert ostrich_ssh[ostrich_ssh.index("-L") + 1] == "127.0.0.1:18760:127.0.0.1:18760"
+    assert "ExitOnForwardFailure=yes" in ostrich_ssh
+    assert "docker run --rm --name cuteafd-g0-sess42-r0" in ostrich_ssh[-1]
+    assert "--listen 127.0.0.1:18760" in ostrich_ssh[-1]
+    assert "--device=/dev/infiniband" in ostrich_ssh[-1]
     assert "docker rm -f cuteafd-g0-sess42-r0" in plan.spark_cleanup_commands["ostrich"][-1]
+    assert "-L" not in plan.spark_cleanup_commands["ostrich"]
+    assert plan.coordinator_command[plan.coordinator_command.index("--peers") + 1] == (
+        "127.0.0.1:18760,127.0.0.1:18761"
+    )
 
     mock_args = parser.parse_args(
         [
@@ -170,6 +197,7 @@ def test_dry_run_containerized_spark_commands_and_mock_plan(tmp_path: Path):
     )
     mock_plan = mod.build_fleet_plan(mock_args, session_id="mock1")
     assert mock_plan.mode == "mock"
+    assert mock_plan.control_transport == "mock"
     assert mock_plan.required_locks == []
     assert "--mock" in mock_plan.coordinator_command
     assert "--peers" not in mock_plan.coordinator_command
@@ -302,6 +330,14 @@ def test_lease_command_replays_exact_displayed_plan_with_all_effective_options(
     ]
     args = parser.parse_args(argv)
     plan = mod.build_fleet_plan(args, session_id="replay-sess-1")
+    # Explicit --peer-ips selects direct-connect mode (no -L tunnel, ClearAllForwardings=yes).
+    assert plan.control_transport == "direct"
+    assert plan.coordinator_command[plan.coordinator_command.index("--peers") + 1] == (
+        "10.99.0.11:24500,10.99.0.15:24501"
+    )
+    assert "-L" not in plan.spark_commands["ostrich"]
+    assert "ClearAllForwardings=yes" in plan.spark_commands["ostrich"]
+    assert "--listen 10.99.0.11:24500" in plan.spark_commands["ostrich"][-1]
 
     sep = plan.lease_command.index("--")
     self_cmd = plan.lease_command[sep + 1 :]
@@ -327,6 +363,43 @@ def test_lease_command_replays_exact_displayed_plan_with_all_effective_options(
     replayed_args = parser.parse_args(self_cmd[2:])
     replayed_plan = mod.build_fleet_plan(replayed_args, session_id="replay-sess-1")
     assert replayed_plan == plan
+
+    # Also verify default SSH-tunneled mode (no --peer-ips) replays identically!
+    tunneled_args = parser.parse_args(
+        [
+            "--hosts",
+            "ostrich,rhea",
+            "--base-port",
+            "24600",
+            "--wip-slot",
+            "agy-custom",
+            "--cache-root",
+            "/custom-caches",
+            "--output-dir",
+            str(tmp_path / "tunneled-replay-out"),
+            "--dry-run",
+        ]
+    )
+    tunneled_plan = mod.build_fleet_plan(tunneled_args, session_id="replay-tunnel-1")
+    assert tunneled_plan.control_transport == "ssh_tunnel"
+    assert tunneled_plan.coordinator_command[
+        tunneled_plan.coordinator_command.index("--peers") + 1
+    ] == "127.0.0.1:24600,127.0.0.1:24601"
+    assert "-L" in tunneled_plan.spark_commands["ostrich"]
+    assert (
+        tunneled_plan.spark_commands["ostrich"][
+            tunneled_plan.spark_commands["ostrich"].index("-L") + 1
+        ]
+        == "127.0.0.1:24600:127.0.0.1:24600"
+    )
+    assert "--listen 127.0.0.1:24600" in tunneled_plan.spark_commands["ostrich"][-1]
+    t_sep = tunneled_plan.lease_command.index("--")
+    t_self_cmd = tunneled_plan.lease_command[t_sep + 1 :]
+    assert "--peer-ips" not in t_self_cmd
+    replayed_tunneled = mod.build_fleet_plan(
+        parser.parse_args(t_self_cmd[2:]), session_id="replay-tunnel-1"
+    )
+    assert replayed_tunneled == tunneled_plan
 
     # Also verify non-wip-slot env-resolved CUTEAFD_NATIVE_LIB replays identically without env.
     monkeypatch.setenv("CUTEAFD_NATIVE_LIB", "/env/lib/libcuteafd_native.so")
