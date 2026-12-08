@@ -17,7 +17,8 @@ use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::prefix::cuda_copy::{Regions, SnapshotOwner};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_core::remote_arena::{
-    split_striped_extent, StripeSlice, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_STRIPE_BYTES,
+    split_striped_extent, StripeSlice, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_DRAIN_BOUND_MS,
+    REMOTE_ARENA_STRIPE_BYTES,
 };
 use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
@@ -31,23 +32,39 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Host-page alignment enforced for GPUDirect dma-buf device exports (`native.cc:4714-4720`).
-pub(crate) fn dmabuf_export_align() -> usize {
+/// Default upper bound for [`CopyEngine::release_barrier`] waiting on live Spark CQEs before
+/// escalating to `#408` terminal drain (`10 * REMOTE_ARENA_DRAIN_BOUND_MS` = 5 s).
+pub(crate) const DEFAULT_RELEASE_BARRIER_TIMEOUT: Duration =
+    Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS * 10);
+/// Hard ceiling on configurable release-barrier deadlines so callers cannot disable the bound.
+pub(crate) const MAX_RELEASE_BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn validate_dmabuf_host_page_size(host_page: isize) -> Result<usize> {
+    ensure!(
+        host_page > 0,
+        "failed to query host page size for GPUDirect dma-buf export (sysconf returned {host_page})"
+    );
+    let page = host_page as usize;
+    ensure!(
+        page.is_power_of_two() && page <= REMOTE_ARENA_DMABUF_ALIGN,
+        "host page size {page} B exceeds pinned REMOTE_ARENA_DMABUF_ALIGN ({REMOTE_ARENA_DMABUF_ALIGN} B); planner and runtime require <=4 KiB host pages for GPUDirect dma-buf exports"
+    );
+    Ok(REMOTE_ARENA_DMABUF_ALIGN)
+}
+
+/// Pinned host-page alignment enforced for GPUDirect dma-buf device exports (`native.cc:4714-4720`).
+/// Fails closed if the host kernel page size exceeds [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) so
+/// planner budgets and physical dma-buf receipts can never diverge.
+pub(crate) fn dmabuf_export_align() -> Result<usize> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no safety preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page > 0 {
-        let p = page as usize;
-        if p.is_power_of_two() && p >= REMOTE_ARENA_DMABUF_ALIGN {
-            return p;
-        }
-    }
-    REMOTE_ARENA_DMABUF_ALIGN
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as isize;
+    validate_dmabuf_host_page_size(page)
 }
 
 /// Validates that `buffer` is non-null, nonzero, and host-page-aligned in both base and length
 /// for GPUDirect dma-buf MR export (RFC #425 R2 B2, `native.cc:4716-4720`).
 pub(crate) fn validate_dmabuf_export_buffer(buffer: CuteafdDeviceBuffer) -> Result<()> {
-    let align = dmabuf_export_align();
+    let align = dmabuf_export_align()?;
     let ptr = buffer.ptr as usize;
     ensure!(
         ptr != 0 && buffer.bytes > 0 && buffer.device_id >= 0,
@@ -126,9 +143,9 @@ pub(crate) struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemote
     ranks: Vec<RemoteRankEndpoint<B>>,
     rank_arena_bytes: u64,
     chunks: Vec<Option<VirtualChunk>>,
-    chunk_stride: u64,
     next_flat_offset: u64,
     started: Instant,
+    barrier_timeout: Duration,
     submissions: u64,
     issue_seq: u64,
     stream_last_seq: [u64; 2],
@@ -290,9 +307,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             ranks,
             rank_arena_bytes,
             chunks: Vec::new(),
-            chunk_stride: 0,
             next_flat_offset: 0,
             started: Instant::now(),
+            barrier_timeout: DEFAULT_RELEASE_BARRIER_TIMEOUT,
             submissions: 0,
             issue_seq: 0,
             stream_last_seq: [0; 2],
@@ -321,6 +338,18 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
 
     pub(crate) fn is_drain_quiescent(&self) -> bool {
         matches!(self.terminal, TerminalState::Quiescent { .. })
+    }
+
+    /// Configures a bounded deadline for [`CopyEngine::release_barrier`] (clamped to
+    /// [`MAX_RELEASE_BARRIER_TIMEOUT`]).
+    pub(crate) fn with_barrier_timeout(mut self, timeout: Duration) -> Self {
+        self.barrier_timeout = timeout.min(MAX_RELEASE_BARRIER_TIMEOUT);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_barrier_timeout(&mut self, timeout: Duration) {
+        self.barrier_timeout = timeout.min(MAX_RELEASE_BARRIER_TIMEOUT);
     }
 
     #[cfg(test)]
@@ -618,16 +647,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
         self.ensure_active()?;
         ensure!(bytes > 0, "RemoteArena chunk size must be positive");
         let id = u32::try_from(self.chunks.len()).context("too many RemoteArena chunks")?;
-        let base_flat_offset = if self.chunk_stride == 0 {
-            self.chunk_stride = bytes as u64;
-            0
-        } else if bytes as u64 == self.chunk_stride {
-            (id as u64)
-                .checked_mul(self.chunk_stride)
-                .context("RemoteArena virtual chunk offset overflow")?
-        } else {
-            self.next_flat_offset
-        };
+        let base_flat_offset = self.next_flat_offset;
         let end_flat = base_flat_offset
             .checked_add(bytes as u64)
             .context("RemoteArena virtual chunk end overflow")?;
@@ -647,7 +667,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
             &mut check,
         )
         .map_err(|e| anyhow!("{e}"))?;
-        self.next_flat_offset = self.next_flat_offset.max(end_flat);
+        self.next_flat_offset = end_flat;
         self.chunks.push(Some(VirtualChunk {
             base_flat_offset,
             bytes,
@@ -737,6 +757,10 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
             TerminalState::Active => {}
         }
         let stream_i = stream_index(stream);
+        let bounded_timeout = self.barrier_timeout.min(MAX_RELEASE_BARRIER_TIMEOUT);
+        let now = Instant::now();
+        let deadline = now.checked_add(bounded_timeout).unwrap_or(now);
+        let mut spins = 0u32;
         loop {
             if let Err(err) = self.poll_all_ranks() {
                 return match &self.terminal {
@@ -747,7 +771,23 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
             if self.stream_transfers[stream_i].is_empty() {
                 return Ok(());
             }
-            std::hint::spin_loop();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let reason = format!(
+                    "RemoteArena release_barrier timed out after {} ms on {stream:?}",
+                    bounded_timeout.as_millis()
+                );
+                if self.fail_all_ranks(reason.clone()) {
+                    return Ok(());
+                }
+                bail!("{reason}; DMA quiescence unproven");
+            }
+            spins = spins.saturating_add(1);
+            if spins < 64 || remaining <= Duration::from_micros(50) {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(remaining.min(Duration::from_micros(100)));
+            }
         }
     }
 
@@ -827,7 +867,7 @@ mod tests {
     use cuteafd_hostcache::config::Config;
     use cuteafd_hostcache::pool::Layout;
     use cuteafd_hostcache::snapshot::{DevicePageId, SnapshotMeta};
-    use cuteafd_hostcache::{SnapshotKind, COMPRESSORS, PAGE_BANKS};
+    use cuteafd_hostcache::{SnapshotKind, PAGE_BANKS};
     use cuteafd_transport::remote_arena::{
         EngineConfig, FailureSink, MockFault, MockLocalMemory, MockRemoteArenaBackend,
     };
@@ -1226,6 +1266,241 @@ mod tests {
             assert!(
                 weak.upgrade().is_some(),
                 "unproven drain quiescence must retain device owners (mem::forget) to prevent use-after-DMA"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dmabuf_export_align_pins_4k_and_refuses_larger_host_pages() {
+        assert_eq!(validate_dmabuf_host_page_size(4096).unwrap(), REMOTE_ARENA_DMABUF_ALIGN);
+        assert!(validate_dmabuf_host_page_size(16_384).is_err());
+        assert!(validate_dmabuf_host_page_size(65_536).is_err());
+        assert!(validate_dmabuf_host_page_size(3000).is_err());
+        assert!(validate_dmabuf_host_page_size(0).is_err());
+        assert!(validate_dmabuf_host_page_size(-1).is_err());
+        assert_eq!(dmabuf_export_align().unwrap(), REMOTE_ARENA_DMABUF_ALIGN);
+    }
+
+    #[test]
+    fn release_barrier_and_drop_time_out_on_hung_rank_and_cascade_408_drain() -> Result<()> {
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+
+        // Case A: Hung Spark rank (never emits CQE while QP stays in RTS), local HCA flushes #408
+        // drain marker cleanly -> release_barrier times out promptly, cascades fail_all_ranks,
+        // proves quiescence, returns Ok(()), and Drop frees device owners cleanly.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                256,
+                crate::shared::memory::TEST,
+            )?);
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, _shared, failures) = make_mock_cluster(
+                2,
+                2 << 20,
+                &[(owner.buffer.ptr as u64, owner.buffer.bytes, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            copy.rank_engine_mut(0).backend_mut().auto_execute_on_post = false;
+
+            let chunk = copy.allocate_chunk(2 << 20)?;
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: weak.upgrade().unwrap().buffer.ptr as u64,
+                    bytes: 4096,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: 4096,
+                },
+            )?;
+            let started = Instant::now();
+            copy.release_barrier(Stream::Store)?;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "release_barrier must not hang on stuck rank (elapsed={elapsed:?})"
+            );
+            assert!(copy.is_terminal());
+            assert!(copy.is_drain_quiescent());
+            for r in 0..2 {
+                assert!(copy.rank_engine(r).is_terminal());
+                assert!(copy.rank_engine(r).backend().destroyed);
+            }
+            assert!(
+                failures
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("release_barrier timed out")),
+                "failure sink must record release_barrier timeout: {:?}",
+                failures.lock().unwrap()
+            );
+            drop(copy);
+            assert!(
+                weak.upgrade().is_none(),
+                "quiescent drain after barrier timeout must drop owners cleanly"
+            );
+        }
+
+        // Case B: Hung Spark rank + DropMarkerFlush (unproven quiescence) -> release_barrier
+        // returns Err promptly AND Drop retains Rc<Allocation> owner without hanging!
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                256,
+                crate::shared::memory::TEST,
+            )?);
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, _shared, _failures) = make_mock_cluster(
+                2,
+                2 << 20,
+                &[(owner.buffer.ptr as u64, owner.buffer.bytes, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            copy.rank_engine_mut(0).backend_mut().auto_execute_on_post = false;
+            copy.rank_engine_mut(0)
+                .backend_mut()
+                .push_fault(MockFault::DropMarkerFlush { qp_idx: 0 });
+
+            let chunk = copy.allocate_chunk(2 << 20)?;
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: weak.upgrade().unwrap().buffer.ptr as u64,
+                    bytes: 4096,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: 4096,
+                },
+            )?;
+            let started = Instant::now();
+            let err = copy.release_barrier(Stream::Store).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(
+                err.to_string().contains("release_barrier timed out"),
+                "unexpected error: {err:#}"
+            );
+            assert!(copy.is_terminal());
+            assert!(!copy.is_drain_quiescent());
+            drop(copy);
+            assert!(
+                weak.upgrade().is_some(),
+                "unproven quiescence after hung barrier timeout must retain device owners"
+            );
+        }
+
+        // Case C: Dropping an Active engine directly with a hung rank must exit promptly instead
+        // of spinning forever in Drop.
+        {
+            let owner = Rc::new(Allocation::dmabuf_exportable(
+                device,
+                256,
+                crate::shared::memory::TEST,
+            )?);
+            let weak = Rc::downgrade(&owner);
+            let (mut copy, _shared, failures) = make_mock_cluster(
+                2,
+                2 << 20,
+                &[(owner.buffer.ptr as u64, owner.buffer.bytes, 0, false)],
+                vec![Rc::clone(&owner)],
+                None,
+            )?;
+            drop(owner);
+            copy.set_barrier_timeout(Duration::from_millis(15));
+            copy.rank_engine_mut(0).backend_mut().auto_execute_on_post = false;
+
+            let chunk = copy.allocate_chunk(2 << 20)?;
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: weak.upgrade().unwrap().buffer.ptr as u64,
+                    bytes: 4096,
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: 4096,
+                },
+            )?;
+            let started = Instant::now();
+            drop(copy);
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(weak.upgrade().is_none());
+            assert!(!failures.lock().unwrap().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_chunk_sizes_never_overlap_remote_stripes() -> Result<()> {
+        let small = 1usize << 20; // 1 MiB
+        let large = 3usize << 20; // 3 MiB (> small)
+        let gpu_base = 0x4000_0000u64;
+        let (mut copy, shared, _failures) =
+            make_mock_cluster(4, 4 << 20, &[(gpu_base, 4 << 20, 0, false)], Vec::new(), None)?;
+
+        let c0 = copy.allocate_chunk(small)?;
+        let c1 = copy.allocate_chunk(large)?;
+        let c2 = copy.allocate_chunk(small)?;
+
+        let p0: Vec<u8> = (0..small).map(|i| (i.wrapping_mul(17) ^ 0x11) as u8).collect();
+        let p1: Vec<u8> = (0..large).map(|i| (i.wrapping_mul(31) ^ 0x55) as u8).collect();
+        let p2: Vec<u8> = (0..small).map(|i| (i.wrapping_mul(43) ^ 0x99) as u8).collect();
+
+        for (chunk, payload) in [(c0, &p0), (c1, &p1), (c2, &p2)] {
+            shared.write(0, 0, payload);
+            copy.d2h(
+                Stream::Store,
+                DeviceRange {
+                    addr: gpu_base,
+                    bytes: payload.len(),
+                },
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: payload.len(),
+                },
+            )?;
+            copy.release_barrier(Stream::Store)?;
+        }
+
+        for (chunk, expected) in [(c0, &p0), (c1, &p1), (c2, &p2)] {
+            shared.write(0, 0, &vec![0u8; expected.len()]);
+            copy.h2d(
+                Stream::Restore,
+                HostRange {
+                    chunk: chunk.id,
+                    offset: 0,
+                    bytes: expected.len(),
+                },
+                DeviceRange {
+                    addr: gpu_base,
+                    bytes: expected.len(),
+                },
+            )?;
+            copy.release_barrier(Stream::Restore)?;
+            assert_eq!(
+                shared.read(0, 0, expected.len()),
+                *expected,
+                "chunk {} aliased by mixed-size allocation",
+                chunk.id
             );
         }
         Ok(())

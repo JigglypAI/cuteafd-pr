@@ -266,10 +266,15 @@ pub fn mimo_capacity_profiles(
             reserve_bytes: 0,
         });
         if options.mark_slots > 0 && mark_bytes > 0 {
-            let marks = product(
+            let logical = product(
                 "MiMo retained marks",
                 &[options.mark_slots, storage.retained_mark_bytes],
             )?.max(256);
+            let marks = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                usize::try_from(logical).map_err(|_| CacheGeometryError::Overflow("MiMo retained marks"))?,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .map_err(|_| CacheGeometryError::Overflow("MiMo retained marks"))? as u64;
             reserve(&mut costs, "prefix.exact_mark_arena", marks);
             // One device mark arena backing per rank, rounded independently.
             let tail = independent_backing_slack([marks]).map_err(|error|
@@ -493,7 +498,14 @@ mod tests {
                     .unwrap()
                     .bytes
             };
-            assert_eq!(arena(0), 42 * 128 * record / 2);
+            assert_eq!(
+                arena(0),
+                cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    (42 * 128 * record / 2) as usize,
+                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                )
+                .unwrap() as u64
+            );
             assert_eq!(arena(0), arena(1));
             assert!(profile
                 .devices

@@ -233,7 +233,6 @@ pub struct StubRemoteArena {
     regions: Vec<StubDeviceRegion>,
     ranks: Vec<StubRank>,
     chunks: Vec<Option<VirtualChunk>>,
-    chunk_stride: u64,
     next_flat_offset: u64,
     now_ns: u64,
     op_seq: u64,
@@ -293,7 +292,6 @@ impl StubRemoteArena {
             regions,
             ranks,
             chunks: Vec::new(),
-            chunk_stride: 0,
             next_flat_offset: 0,
             now_ns: 0,
             op_seq: 0,
@@ -822,16 +820,7 @@ impl PinnedMemory for StubRemoteArena {
     fn allocate_chunk(&mut self, bytes: usize) -> Result<HostChunk> {
         ensure!(bytes > 0, "remote arena chunk size must be positive");
         let id = u32::try_from(self.chunks.len()).map_err(|_| anyhow!("too many chunks"))?;
-        let base_flat_offset = if self.chunk_stride == 0 {
-            self.chunk_stride = bytes as u64;
-            0
-        } else if bytes as u64 == self.chunk_stride {
-            (id as u64)
-                .checked_mul(self.chunk_stride)
-                .ok_or_else(|| anyhow!("virtual chunk offset overflow"))?
-        } else {
-            self.next_flat_offset
-        };
+        let base_flat_offset = self.next_flat_offset;
         let end_flat = base_flat_offset
             .checked_add(bytes as u64)
             .ok_or_else(|| anyhow!("virtual chunk end overflow"))?;
@@ -851,7 +840,7 @@ impl PinnedMemory for StubRemoteArena {
             &mut check,
         )
         .map_err(|e| anyhow!("{e}"))?;
-        self.next_flat_offset = self.next_flat_offset.max(end_flat);
+        self.next_flat_offset = end_flat;
         self.chunks.push(Some(VirtualChunk {
             base_flat_offset,
             bytes,

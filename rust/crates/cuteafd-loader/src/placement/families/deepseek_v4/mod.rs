@@ -274,8 +274,15 @@ pub fn fixed_demands(inputs: &V4Inputs) -> Result<(Vec<Demand>, Vec<u64>), Place
         }
         let basis = if inputs.workspace.is_some() { Basis::Formula } else { Basis::Estimated };
         if inputs.mark_slots > 0 && cache.retained_mark_bytes > 0 {
-            demands.push(Demand::new(gpu, Category::Prefix, "marks",
-                mul(cache.retained_mark_bytes, inputs.mark_slots, "V4 marks")?, Basis::Formula));
+            let logical = mul(cache.retained_mark_bytes, inputs.mark_slots, "V4 marks")?.max(256);
+            let logical_usize = usize::try_from(logical)
+                .map_err(|_| PlacementError::Overflow("V4 marks"))?;
+            let raw = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                logical_usize,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .map_err(|_| PlacementError::Overflow("V4 marks"))? as u64;
+            demands.push(Demand::new(gpu, Category::Prefix, "marks", raw, Basis::Formula));
         }
         demands.push(Demand::new(gpu, Category::Workspace, "steps", workspace, basis));
         if gpus == 2 {
@@ -474,7 +481,16 @@ mod default_tests {
                 for (rank, cache) in two.ranks.iter().enumerate() {
                     let charged = demands.iter().filter(|d| d.gpu == rank as u8 && d.category == Category::Prefix)
                         .map(|d| d.bytes).sum::<u64>();
-                    assert_eq!(charged, expected * cache.retained_mark_bytes);
+                    let expected_bytes = if expected == 0 {
+                        0
+                    } else {
+                        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                            (expected * cache.retained_mark_bytes).max(256) as usize,
+                            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                        )
+                        .unwrap() as u64
+                    };
+                    assert_eq!(charged, expected_bytes);
                 }
             }
         }

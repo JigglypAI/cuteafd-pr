@@ -5462,11 +5462,22 @@ fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
             let marked = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
             let bytes = marked.devices[0].items.iter().find(|i| i.group == "DFlash context marks").unwrap().bytes;
             let mark_bytes = 5 * 1024 * 2 * plane_bytes + 8;
-            assert_eq!(bytes, mark_bytes * cuteafd_core::prefix::mark_slots_with_host(16, 20, 1, u64::MAX, true));
-            assert_eq!(marked.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, 16 * 8);
+            let slots = cuteafd_core::prefix::mark_slots_with_host(16, 20, 1, u64::MAX, true);
+            let expected_marks = cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
+                (mark_bytes * slots) as usize,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64;
+            let expected_floors = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                16 * 8,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64;
+            assert_eq!(bytes, expected_marks);
+            assert_eq!(marked.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, expected_floors);
             options.layout.as_mut().unwrap().draft_context_slots = Some(25);
             let overridden = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
-            assert_eq!(overridden.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, 16 * 8);
+            assert_eq!(overridden.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, expected_floors);
             assert!(overridden.notes.iter().any(|note| note.contains("context slots 25")));
             std::fs::write(draft.join("config.json"), "{}").unwrap();
             let malformed = plan(dir.path(), &options).unwrap();

@@ -393,7 +393,6 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
                         ),
                     });
                 }
-                self.posted_local_regions.push((opcode, op.local_region));
             }
         }
 
@@ -403,6 +402,9 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
         {
             let prefix = (posted as usize).min(ops.len());
             for (i, op) in ops[..prefix].iter().enumerate() {
+                if self.shared_local.is_some() {
+                    self.posted_local_regions.push((opcode, op.local_region));
+                }
                 // RFC B3: in a WRITE chain, only original index ops.len()-1 was signaled,
                 // so a partial prefix 0..prefix has ZERO signaled WRs!
                 let signaled =
@@ -439,6 +441,9 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
             .is_some();
 
         for (i, op) in ops.iter().enumerate() {
+            if self.shared_local.is_some() {
+                self.posted_local_regions.push((opcode, op.local_region));
+            }
             let signaled = opcode == RemoteArenaOpcode::Read || (i + 1 == ops.len());
             self.qps[qp_idx].sq.push_back(MockSqEntry {
                 wr_id: op.wr_id,
@@ -1707,6 +1712,50 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         assert!(
             elapsed < Duration::from_secs(5),
             "Duration::MAX drain_timeout must clamp to bounded deadline and not hang, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn mock_posted_local_regions_records_only_validated_and_actually_posted_ops() {
+        let shared = MockLocalMemory::new();
+        shared.insert_region(0, 4096);
+        shared.insert_ro1_alias(1, 0);
+        let mut backend = MockRemoteArenaBackend::with_shared_local(2, 16, shared, 4096, 0x55);
+        let mk_op = |wr_id: u64, local_region: u32| CuteafdRemoteArenaOp {
+            wr_id,
+            local_region,
+            local_offset: 0,
+            remote_offset: 0,
+            rkey: 0x55,
+            bytes: 64,
+        };
+
+        // 1. Batch whose second op violates RO=1 on READ rejects the whole batch with zero entries recorded.
+        let bad_batch = [mk_op(1, 0), mk_op(2, 1)];
+        let err = backend
+            .post(0, RemoteArenaOpcode::Read, &bad_batch)
+            .unwrap_err();
+        assert_eq!(err.posted, 0);
+        assert!(
+            backend.posted_local_regions.is_empty(),
+            "rejected batch must not pollute posted_local_regions: {:?}",
+            backend.posted_local_regions
+        );
+
+        // 2. PartialPost fault records strictly the posted prefix, not unposted tail ops.
+        backend.push_fault(MockFault::PartialPost {
+            qp_idx: 0,
+            posted: 1,
+        });
+        let partial_batch = [mk_op(3, 1), mk_op(4, 0), mk_op(5, 1)];
+        let err = backend
+            .post(0, RemoteArenaOpcode::Write, &partial_batch)
+            .unwrap_err();
+        assert_eq!(err.posted, 1);
+        assert_eq!(
+            backend.posted_local_regions,
+            vec![(RemoteArenaOpcode::Write, 1)],
+            "PartialPost must record only the posted prefix"
         );
     }
 }

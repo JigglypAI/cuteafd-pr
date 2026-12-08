@@ -351,7 +351,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let dspark_inventory = if args.dspark {
         Some(devices[1].run(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::distributed_inventory(
             &lib, &catalog, capacity, decode_rows, args.concurrency, lanes, draft_width, args.tp2_dspark_experts,
-            64640, super::prefix::Arenas::draft_mark_bytes(snapshot_slots)))?)
+            64640, super::prefix::Arenas::draft_mark_bytes(snapshot_slots)?))?)
     } else { None };
     // Vision and target snapshot copies use GPU0. These allocations precede KV sizing.
     // A local tower records on its owner thread and joins the coordinator group.
@@ -360,7 +360,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     if let Some(records) = records.as_mut() { records.extend(vision_push.records()); }
     memory_checkpoint("vision")?;
     let prefix_arenas = super::prefix::Arenas::new(devices[0], None, snapshot_slots)?;
-    let snapshot_bytes = super::prefix::Arenas::device_bytes(snapshot_slots, args.dspark);
+    let snapshot_bytes = super::prefix::Arenas::device_bytes(snapshot_slots, args.dspark)?;
     memory_checkpoint("target snapshot arenas")?;
     // Every other persistent owner is now live. Reserve both transport lanes,
     // minimum routed weights, KV and setup headroom before filling extra layers.

@@ -357,7 +357,16 @@ fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
                 for (gpu, rank) in geometry.ranks.iter().enumerate() {
                     let planned: u64 = layout.devices[gpu].items.iter().filter(|i| i.category == Category::Prefix).map(|i| i.bytes).sum();
                     let served: u64 = runtime.items[gpu].iter().filter(|i| i.category == Category::Prefix).map(|i| i.bytes).sum();
-                    assert_eq!((planned, served), (slots * rank.retained_mark_bytes, slots * rank.retained_mark_bytes),
+                    let expected = if slots == 0 {
+                        0
+                    } else {
+                        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                            (slots * rank.retained_mark_bytes).max(256) as usize,
+                            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                        )
+                        .unwrap() as u64
+                    };
+                    assert_eq!((planned, served), (expected, expected),
                         "host={host}, rtx={rtx}, attention={attention:?}, gpu={gpu}");
                 }
             }

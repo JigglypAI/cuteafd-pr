@@ -504,11 +504,18 @@ fn plan_matrix(column: usize) {
             let mark_bytes = crate::placement::families::muse_spark::mark_bytes(&cfg, 1);
             let budget = layout::LayoutOptions::default().mimo_prefix_mark_bytes;
             let marks = budget / mark_bytes;
+            let mark_bytes_per_rank = crate::placement::families::muse_spark::mark_bytes(&cfg, rtx);
+            let expected_prefix_bytes = rtx as u64
+                * cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    (marks * mark_bytes_per_rank).max(256) as usize,
+                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                )
+                .unwrap() as u64;
             let devices: Vec<_> = memory.devices.iter().filter(|device|
                 device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).collect();
             let prefix_bytes: u64 = devices.iter().flat_map(|device| &device.items).filter(|item|
                 item.category == cuteafd_core::memory_layout::Category::Prefix).map(|item| item.bytes).sum();
-            assert_eq!(prefix_bytes, marks * mark_bytes, "host-off marks obey the aggregate byte budget");
+            assert_eq!(prefix_bytes, expected_prefix_bytes, "host-off marks obey the aggregate byte budget plus dma-buf slack");
             assert!(memory.notes.iter().any(|note|
                 note.contains(&format!("host prefix tier off: retains {marks} exact prefix marks"))));
             // The shared pool policy is the only pool rule: a 2M target, never
@@ -1071,7 +1078,12 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
                     .map(|item| item.bytes).sum::<u64>();
                 assert_eq!(group("full-layer KV"), 262144 * 16 * record);
                 assert_eq!(group("sliding rings"), 46 * 2112 * 16 * record);
-                assert_eq!(group("Muse exact sliding marks"), 46 * 2048 * record);
+                let expected_marks = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    (46 * 2048 * record).max(256) as usize,
+                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                )
+                .unwrap() as u64;
+                assert_eq!(group("Muse exact sliding marks"), expected_marks);
                 assert_eq!(group("Muse KV FP32 scale plane"), 0, "aliases never add a charge");
                 let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
                 let shape = report.prefill_unit_rows.unwrap() as usize;

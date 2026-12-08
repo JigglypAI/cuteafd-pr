@@ -112,7 +112,7 @@ impl<'a> DeviceAllocation<'a> {
     /// in `self.buffer` while tracking and freeing the exact raw allocation in `memory_ledger`.
     #[track_caller]
     pub(crate) fn dmabuf_exportable(library: &'a NativeLibrary, logical_bytes: usize, tag: Tag) -> Result<Self> {
-        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
         let raw_bytes = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
             .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))?;
         let mut raw = library.alloc_device_buffer(raw_bytes, tag)?;
@@ -124,7 +124,9 @@ impl<'a> DeviceAllocation<'a> {
         ) {
             Ok(interior) => interior,
             Err(err) => {
-                let _ = library.free_device_buffer(&mut raw);
+                if let Err(free_err) = library.free_device_buffer(&mut raw) {
+                    tracing::error!(error = %free_err, "freeing device dma-buf allocation during alignment rollback");
+                }
                 return Err(anyhow::anyhow!("dma-buf interior alignment failed: {err}"));
             }
         };

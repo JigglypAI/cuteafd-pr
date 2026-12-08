@@ -228,9 +228,23 @@ pub const fn prefix_mark_bytes(dspark: bool) -> u64 {
 
 pub fn prefix_arena_bytes(slots: u64, dspark: bool, ranks: usize) -> Vec<u64> {
     let mut bytes = vec![0; ranks];
-    let target = (40 * (128 * 528 + 8) + 4 * 4096u64).div_ceil(256) * 256;
-    bytes[0] = slots * target;
-    if dspark { bytes[ranks - 1] += slots * 3 * 128 * 528; }
+    if slots == 0 {
+        return bytes;
+    }
+    // Match `v41_backbone_cache::BackboneMark::BYTES` (`40 * WINDOW_PREFIX_BYTES + 4 * COMPRESSOR_PREFIX_BYTES`)
+    // and `v41_native_serve::prefix::Arenas::new` (`Allocation::dmabuf_exportable`).
+    let target = 40 * (128 * 528 + 8) + 4 * 4096u64;
+    let dmabuf = |logical: u64| {
+        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+            usize::try_from(logical).expect("V4.1 prefix arena size fits usize"),
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+        )
+        .expect("V4.1 prefix arena dma-buf size overflow") as u64
+    };
+    bytes[0] = dmabuf(slots * target);
+    if dspark {
+        bytes[ranks - 1] += dmabuf(slots * 3 * 128 * 528);
+    }
     bytes
 }
 
@@ -378,7 +392,22 @@ mod tests {
         let one = prefix_bytes(20, true, 1);
         let two = prefix_bytes(20, true, 2);
         assert_eq!(one[0], two.iter().sum::<u64>());
-        assert_eq!(two[1], 42 * 3 * 128 * 528);
+        assert_eq!(
+            two[0],
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                42 * (40 * (128 * 528 + 8) + 4 * 4096),
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64
+        );
+        assert_eq!(
+            two[1],
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                42 * 3 * 128 * 528,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64
+        );
         assert_eq!(prefix_bytes(0, true, 2), vec![0, 0]);
         assert_eq!(dspark_cache_bytes(16, 4096), 15_831_552);
     }

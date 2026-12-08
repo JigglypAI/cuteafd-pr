@@ -321,6 +321,10 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         &self.state
     }
 
+    pub fn config(&self) -> EngineConfig {
+        self.config
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, EngineState::Terminal { .. })
     }

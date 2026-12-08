@@ -164,10 +164,33 @@ mod draft_prefix_tests {
                                 }), ..Default::default()
                             }).unwrap().memory_layout.unwrap();
                             let bytes = |name| layout.devices[0].items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
-                            assert_eq!(bytes("marks"), target * slots, "C{concurrency}, warm={enabled}, MiB={mib}: {:?}", layout.notes);
+                            let expected_marks = if slots == 0 {
+                                0
+                            } else {
+                                cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                                    (target * slots).max(256) as usize,
+                                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                                )
+                                .unwrap() as u64
+                            };
+                            assert_eq!(bytes("marks"), expected_marks, "C{concurrency}, warm={enabled}, MiB={mib}: {:?}", layout.notes);
                             let reservations = draft_prefix_reservations(enabled, draft, slots, concurrency as u64).unwrap();
                             assert_eq!(bytes("DFlash context marks"), reservations.first().map_or(0, |r| r.bytes));
                             assert_eq!(bytes("DFlash valid-floor transfer"), reservations.get(1).map_or(0, |r| r.bytes));
+                            // Physical combined mark arena (`dmabuf_exportable`) matches marks + DFlash context marks byte-for-byte.
+                            if slots > 0 {
+                                let logical_combined = (slots * (target + if enabled { draft } else { 0 })).max(256) as usize;
+                                let physical_combined = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                                    logical_combined,
+                                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                                )
+                                .unwrap() as u64;
+                                assert_eq!(
+                                    bytes("marks") + bytes("DFlash context marks"),
+                                    physical_combined,
+                                    "C{concurrency}, warm={enabled}, MiB={mib}: combined dmabuf mark arena parity"
+                                );
+                            }
                         }
                     }
                 }
@@ -194,8 +217,22 @@ mod draft_prefix_tests {
         assert_eq!(bytes(false), target);
         assert!(draft_prefix_reservations(false, draft + 8, 42, 18).unwrap().is_empty());
         let enabled = draft_prefix_reservations(true, draft + 8, 42, 18).unwrap();
-        assert_eq!(enabled[0].bytes, (draft + 8) * 42);
-        assert_eq!(enabled[1].bytes, 18 * 8);
+        assert_eq!(
+            enabled[0].bytes,
+            cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
+                ((draft + 8) * 42) as usize,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64
+        );
+        assert_eq!(
+            enabled[1].bytes,
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                18 * 8,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64
+        );
         assert_eq!(bytes(true), target + draft + 8);
         assert!(draft_prefix_reservations(true, draft + 8, u64::MAX, 18).is_err());
     }

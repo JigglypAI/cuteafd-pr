@@ -180,7 +180,7 @@ impl<'a> Allocation<'a> {
     #[track_caller]
     pub fn dmabuf_exportable(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
-        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
         let raw_bytes = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
             .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))?;
         let mut raw = device.run(|| device.library.alloc_device_buffer(raw_bytes, tag))?;
@@ -192,7 +192,9 @@ impl<'a> Allocation<'a> {
         ) {
             Ok(interior) => interior,
             Err(err) => {
-                let _ = device.run(|| device.library.free_device_buffer(&mut raw));
+                if let Err(free_err) = device.run(|| device.library.free_device_buffer(&mut raw)) {
+                    tracing::error!(error = %free_err, "freeing device-owned dma-buf allocation during alignment rollback");
+                }
                 return Err(anyhow::anyhow!("dma-buf interior alignment failed: {err}"));
             }
         };
@@ -328,7 +330,7 @@ mod allocation_lifetime_tests {
         let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 0 };
-        let align = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
         let tag = crate::shared::memory::Tag::prefix("test/dmabuf-snapshot");
 
         for logical in [256usize, 202_752, 2_720_064] {

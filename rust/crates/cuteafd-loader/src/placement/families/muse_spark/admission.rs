@@ -474,7 +474,18 @@ impl<'a> ProductionInput<'a> {
                     ByteCurve::fixed(rows, maximum_pages), maximum_pages));
             }
             if mark_slots > 0 {
-                components.extend(buffer(format!("muse.marks.{gpu}"), location, marks * mark_slots,
+                let logical = marks
+                    .checked_mul(mark_slots)
+                    .ok_or(Refusal::Overflow("Muse exact sliding marks"))?
+                    .max(256);
+                let logical_usize = usize::try_from(logical)
+                    .map_err(|_| Refusal::Overflow("Muse exact sliding marks"))?;
+                let raw = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    logical_usize,
+                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                )
+                .map_err(|_| Refusal::Overflow("Muse exact sliding marks"))? as u64;
+                components.extend(buffer(format!("muse.marks.{gpu}"), location, raw,
                     Lifetime::RESIDENT, Category::Prefix,
                     &format!("Muse exact sliding marks, {mark_slots} slots"), maximum_pages));
             }
@@ -1121,7 +1132,13 @@ mod contract_tests {
             for rank in 0..ranks {
                 let read = |id: &str| facts.allocations.iter().find(|owner| owner.id == id).unwrap().bytes;
                 assert_eq!(read(&format!("muse.rings.{rank}")), state.active_bytes());
-                assert_eq!(read(&format!("muse.marks.{rank}")), 3 * state.mark_bytes());
+                assert_eq!(
+                    read(&format!("muse.marks.{rank}")),
+                    cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                        (3 * state.mark_bytes()).max(256) as usize,
+                        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                    )? as u64
+                );
                 for (layer, kind) in cfg.attention.iter().enumerate() {
                     if *kind == MuseAttention::Full {
                         assert_eq!(read(&format!("muse.kv.{rank}.{layer}")), PAGE_ROWS * cache.record_bytes);

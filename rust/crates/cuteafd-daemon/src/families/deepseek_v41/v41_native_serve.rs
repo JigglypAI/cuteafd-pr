@@ -662,7 +662,7 @@ fn worker(
     let prefix_arenas = prefix::Arenas::new(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
         draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?;
-    let snapshot_bytes = prefix::Arenas::device_bytes(snapshot_slots, draft.is_some());
+    let snapshot_bytes = prefix::Arenas::device_bytes(snapshot_slots, draft.is_some())?;
     tracing::info!(snapshot_slots, snapshot_bytes, "snapshot arenas reserved before serving");
     admission::startup_phase(&lib, "v41/prefix-snapshots", device_total)?;
     // Verify native expert geometry against the pre-weight admission.

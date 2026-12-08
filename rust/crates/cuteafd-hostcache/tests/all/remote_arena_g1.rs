@@ -548,6 +548,43 @@ fn drain_timeout_keeps_storage_held_and_cancel_then_drain_orders_holds_strictly_
     }
 }
 
+#[test]
+fn stub_remote_arena_mixed_chunk_sizes_never_overlap() {
+    // Regression for Review #1229 Finding #4: allocating [S, T > S, S] must place every chunk at
+    // strictly disjoint flat offsets instead of aliasing chunk 2 inside chunk 1.
+    let small = 1 << 20; // 1 MiB
+    let large = 3 << 20; // 3 MiB (> small)
+    let model = RemoteArenaModel::for_cluster(4, 16 << 20);
+    let mut engine = StubRemoteArena::new(model, 4 << 20).unwrap();
+
+    let c0 = engine.allocate_chunk(small).unwrap();
+    let c1 = engine.allocate_chunk(large).unwrap();
+    let c2 = engine.allocate_chunk(small).unwrap();
+
+    let p0 = patterned(small, 0x11);
+    let p1 = patterned(large, 0x55);
+    let p2 = patterned(small, 0x99);
+
+    for (chunk, payload) in [(c0, &p0), (c1, &p1), (c2, &p2)] {
+        let dev = DeviceRange { addr: 0, bytes: payload.len() };
+        let host = HostRange { chunk: chunk.id, offset: 0, bytes: payload.len() };
+        engine.write_device(dev, payload);
+        engine.d2h(Stream::Store, dev, host).unwrap();
+        let ev = engine.record(Stream::Store).unwrap();
+        assert!(engine.wait(ev, u64::MAX / 2).unwrap());
+    }
+
+    for (chunk, expected) in [(c0, &p0), (c1, &p1), (c2, &p2)] {
+        let dev = DeviceRange { addr: 0, bytes: expected.len() };
+        let host = HostRange { chunk: chunk.id, offset: 0, bytes: expected.len() };
+        engine.write_device(dev, &vec![0u8; expected.len()]);
+        engine.h2d(Stream::Restore, host, dev).unwrap();
+        let ev = engine.record(Stream::Restore).unwrap();
+        assert!(engine.wait(ev, u64::MAX / 2).unwrap());
+        assert_eq!(engine.read_device(dev), *expected, "chunk {} corrupted by overlap", chunk.id);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

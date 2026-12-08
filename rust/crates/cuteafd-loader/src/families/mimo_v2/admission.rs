@@ -427,10 +427,35 @@ pub fn transport_reservations(cfg: &MimoV2Config, ranks: usize, rank: usize,
 
 pub fn draft_prefix_reservations(enabled: bool, mark: u64, slots: u64, rings: u64) -> Result<Vec<MemoryReservation>> {
     if !enabled { return Ok(Vec::new()); }
-    Ok(vec![MemoryReservation { name: "prefix.dflash_context_marks".into(),
-        bytes: mark.checked_mul(slots).context("DFlash prefix marks overflow")? },
-        MemoryReservation { name: "prefix.dflash_valid_floor_transfer".into(),
-            bytes: rings.checked_mul(8).context("DFlash ring metadata overflow")? }])
+    let marks_logical = mark.checked_mul(slots).context("DFlash prefix marks overflow")?;
+    // Draft marks live inside the per-rank `dmabuf_exportable` mark arena (`mimo/prefix-marks`),
+    // whose extra host-page slack is charged on `prefix.exact_mark_arena`; round the draft slice
+    // up to `REMOTE_ARENA_DMABUF_ALIGN` so `exact_mark_arena + dflash_context_marks` equals the
+    // physical `dmabuf_overalloc_bytes(slots * (target + draft), 4096)` allocation.
+    let marks_bytes = if marks_logical == 0 {
+        0
+    } else {
+        cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
+            usize::try_from(marks_logical).context("DFlash prefix marks exceed usize")?,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+        )
+        .context("DFlash prefix marks dma-buf alignment overflow")? as u64
+    };
+    let floors_logical = rings.checked_mul(8).context("DFlash ring metadata overflow")?;
+    // `mimo/prefix-draft-floors` is its own `Allocation::dmabuf_exportable` on rank 0 (`rings > 0`).
+    let floors_bytes = if floors_logical == 0 {
+        0
+    } else {
+        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+            usize::try_from(floors_logical).context("DFlash ring metadata exceeds usize")?,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+        )
+        .context("DFlash ring metadata dma-buf alignment overflow")? as u64
+    };
+    Ok(vec![
+        MemoryReservation { name: "prefix.dflash_context_marks".into(), bytes: marks_bytes },
+        MemoryReservation { name: "prefix.dflash_valid_floor_transfer".into(), bytes: floors_bytes },
+    ])
 }
 
 /// Pure counterparts of the handwritten draft kernels' workspace queries.

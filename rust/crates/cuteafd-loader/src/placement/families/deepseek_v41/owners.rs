@@ -816,10 +816,14 @@ mod tests {
             runtime: vec![demand(0, "draft runtime", 70)], ..Default::default() };
         let mut single = TargetOwners::new(weights, target, 1, 200, 2)?;
         single.add_vision(demand(0, "vision", 300))?;
+        let snapshots_2 = super::super::resident::prefix_arena_bytes(2, false, 1)[0];
         // Transport already exists. Vision, target snapshots, draft runtime and
         // marks allocate after draft weights, and cannot enter this phase.
         assert_eq!(single.draft_load_phases(&draft)?[0].bytes, 682_599_765);
-        assert_eq!(single.fixed.iter().map(|d| d.bytes).sum::<u64>(), 688_039_877);
+        assert_eq!(
+            single.fixed.iter().map(|d| d.bytes).sum::<u64>(),
+            682_599_365 + snapshots_2
+        );
         assert!(single.fixed.iter().all(|d| d.lifetime == ItemLifetime::ReadyResident));
         assert_eq!(super::super::admission::draft_owners(&draft, 1)?.iter().map(|o| o.bytes).sum::<u64>(), 720);
 
@@ -833,11 +837,11 @@ mod tests {
         // Decoder weights/lanes + draft only: later transport (200) and both
         // 64 MiB setup reserves are absent. GPU0 also has vision and snapshots.
         assert_eq!(phases.iter().map(|d| (d.gpu, d.bytes)).collect::<Vec<_>>(),
-            vec![(1, 940), (0, 5_441_392)]);
+            vec![(1, 940), (0, 880 + snapshots_2)]);
         let totals = |lifetime| (0..2).map(|gpu| dual.fixed.iter()
             .filter(|d| d.gpu == gpu && d.lifetime == lifetime).map(|d| d.bytes).sum::<u64>())
             .collect::<Vec<_>>();
-        assert_eq!(totals(ItemLifetime::ReadyResident), vec![5_440_942, 440]);
+        assert_eq!(totals(ItemLifetime::ReadyResident), vec![430 + snapshots_2, 440]);
         assert_eq!(totals(ItemLifetime::PostReadyReserve), vec![67_108_864; 2]);
         // Renaming owners must not change their structural phase membership.
         for owner in &mut dual.fixed { owner.group = "renamed".into(); }

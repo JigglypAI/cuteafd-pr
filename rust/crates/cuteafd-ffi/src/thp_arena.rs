@@ -28,11 +28,11 @@ use thiserror::Error;
 /// Linux UAPI `MADV_COLLAPSE` (Linux 6.1+): synchronously collapse anonymous pages into 2 MiB PMDs.
 const MADV_COLLAPSE: libc::c_int = 25;
 
-/// Process-wide lock serializing THP `RLIMIT_MEMLOCK` admission checks and unregistered-byte
-/// reservation/MR-registration transitions so concurrent arena allocations cannot race past
-/// `RLIMIT_MEMLOCK` or observe transient double-counting against kernel `VmPin`.
-/// Released before slow `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` work so multi-GB allocations
-/// never stall other threads' `set_mr_registered` or drops.
+/// Process-wide lock serializing THP admission checks (`MemAvailable`/`CommitLimit`/
+/// `RLIMIT_MEMLOCK`) and reservation/MR-registration transitions so concurrent arena allocations
+/// cannot race past memory headroom or `RLIMIT_MEMLOCK` or observe transient double-counting
+/// against kernel `VmPin`. Released before slow `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` work so
+/// multi-GB allocations never stall other threads' `set_mr_registered` or drops.
 static THP_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Total bytes of live or in-progress [`ThpHostArena`] allocations not currently pinned in kernel
@@ -40,22 +40,35 @@ static THP_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 /// and re-registration). Disjoint from `/proc/self/status` `VmPin + VmLck`.
 static UNREGISTERED_THP_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Total bytes of in-progress [`ThpHostArena`] allocations that have passed admission under
+/// `THP_ADMISSION_LOCK` and are executing `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` outside the
+/// lock. Subtracted from live `/proc/meminfo` headroom (`admissible_bytes` and
+/// `commit_available_bytes`) so concurrent allocations cannot double-spend uncommitted RAM before
+/// fault-in completes.
+static IN_FLIGHT_THP_RESERVATION_BYTES: AtomicU64 = AtomicU64::new(0);
+
 fn thp_admission_lock() -> MutexGuard<'static, ()> {
     THP_ADMISSION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Fail-closed atomic subtraction for `UNREGISTERED_THP_BYTES` (never wraps `u64` in release).
-fn checked_sub_counter(counter: &AtomicU64, bytes: u64, context: &'static str) -> bool {
+/// Fail-closed atomic subtraction for THP accounting counters (never wraps `u64` in release).
+fn checked_sub_counter(
+    counter: &AtomicU64,
+    counter_name: &'static str,
+    bytes: u64,
+    context: &'static str,
+) -> bool {
     match counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         current.checked_sub(bytes)
     }) {
         Ok(_) => true,
         Err(current) => {
             tracing::error!(
+                counter = counter_name,
                 current,
                 requested = bytes,
                 context,
-                "UNREGISTERED_THP_BYTES underflow prevented; counter left unchanged"
+                "THP accounting counter underflow prevented; counter left unchanged"
             );
             false
         }
@@ -63,7 +76,21 @@ fn checked_sub_counter(counter: &AtomicU64, bytes: u64, context: &'static str) -
 }
 
 fn sub_unregistered_thp_bytes(bytes: u64, context: &'static str) -> bool {
-    checked_sub_counter(&UNREGISTERED_THP_BYTES, bytes, context)
+    checked_sub_counter(
+        &UNREGISTERED_THP_BYTES,
+        "UNREGISTERED_THP_BYTES",
+        bytes,
+        context,
+    )
+}
+
+fn sub_in_flight_thp_bytes(bytes: u64, context: &'static str) -> bool {
+    checked_sub_counter(
+        &IN_FLIGHT_THP_RESERVATION_BYTES,
+        "IN_FLIGHT_THP_RESERVATION_BYTES",
+        bytes,
+        context,
+    )
 }
 
 /// RAII rollback guard for bytes reserved in `UNREGISTERED_THP_BYTES` while slow `mmap`,
@@ -88,10 +115,30 @@ impl Drop for UnregisteredReservationGuard {
     }
 }
 
+/// RAII guard for bytes reserved in `IN_FLIGHT_THP_RESERVATION_BYTES` across `mmap`, fault-in,
+/// `MADV_COLLAPSE`, and `smaps` verification. Always releases on exit (after `RawMmapGuard` unmaps
+/// on error rollback, or after fault-in + collapse complete on success).
+struct InFlightReservationGuard {
+    bytes: u64,
+}
+
+impl Drop for InFlightReservationGuard {
+    fn drop(&mut self) {
+        let _admission_guard = thp_admission_lock();
+        sub_in_flight_thp_bytes(self.bytes, "ThpHostArena::allocate in-flight release");
+    }
+}
+
 /// Returns the current byte total of live [`ThpHostArena`] allocations not yet accounted in
 /// kernel `VmPin` via an active RDMA MR.
 pub fn unregistered_thp_bytes() -> u64 {
     UNREGISTERED_THP_BYTES.load(Ordering::Acquire)
+}
+
+/// Returns the current byte total of in-progress [`ThpHostArena`] allocations awaiting
+/// fault-in and `MADV_COLLAPSE` completion.
+pub fn in_flight_thp_reservation_bytes() -> u64 {
+    IN_FLIGHT_THP_RESERVATION_BYTES.load(Ordering::Acquire)
 }
 
 /// Typed errors from the strict 2 MiB THP host arena allocator.
@@ -543,13 +590,16 @@ fn check_thp_admission_locked(
 
     let arena_u64 = bytes as u64;
     let base_u64 = base_page as u64;
+    let in_flight_bytes = IN_FLIGHT_THP_RESERVATION_BYTES.load(Ordering::Acquire);
     let mem_available_bytes = mem.mem_available_kib.unwrap().saturating_mul(1024);
     let mem_free_plus_inactive_file_bytes = mem
         .mem_free_kib
         .unwrap()
         .saturating_add(mem.inactive_file_kib.unwrap())
         .saturating_mul(1024);
-    let admissible_bytes = mem_available_bytes.min(mem_free_plus_inactive_file_bytes);
+    let admissible_bytes = mem_available_bytes
+        .min(mem_free_plus_inactive_file_bytes)
+        .saturating_sub(in_flight_bytes);
     let zone_high_low_bytes = watermark_pages.saturating_mul(base_u64);
     // R2 memory.hpp:153: one PTE (8 B) + one pin descriptor (8 B) per base page.
     let page_metadata_bytes = (arena_u64 / base_u64).saturating_mul(16);
@@ -561,7 +611,10 @@ fn check_thp_admission_locked(
 
     let commit_limit = mem.commit_limit_kib.unwrap();
     let committed_as = mem.committed_as_kib.unwrap();
-    let commit_available_bytes = commit_limit.saturating_sub(committed_as).saturating_mul(1024);
+    let commit_available_bytes = commit_limit
+        .saturating_sub(committed_as)
+        .saturating_mul(1024)
+        .saturating_sub(in_flight_bytes);
     let commit_ok = overcommit != 2 || commit_available_bytes >= arena_u64;
 
     if admissible_bytes < required_bytes || !commit_ok {
@@ -774,24 +827,29 @@ impl ThpHostArena {
     }
 
     /// Allocates a strict 2 MiB THP host arena with an explicit `memory_ledger::Tag` and
-    /// injectable [`ThpSystem`] probe. Checks admission and reserves `UNREGISTERED_THP_BYTES`
-    /// under [`THP_ADMISSION_LOCK`], then releases the lock across slow `mmap`/fault-in/
-    /// `MADV_COLLAPSE`/`smaps` work and rolls back the reservation cleanly on any failure.
+    /// injectable [`ThpSystem`] probe. Checks admission and reserves both `UNREGISTERED_THP_BYTES`
+    /// and `IN_FLIGHT_THP_RESERVATION_BYTES` under [`THP_ADMISSION_LOCK`], then releases the lock
+    /// across slow `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` work and releases/rolls back the
+    /// reservations cleanly on completion or failure.
     #[track_caller]
     pub fn allocate_with_system(
         tag: Tag,
         bytes: usize,
         sys: &dyn ThpSystem,
     ) -> Result<Self, ThpArenaError> {
-        let (admission, reservation_guard) = {
+        let (admission, reservation_guard, _in_flight_guard) = {
             let _admission_guard = thp_admission_lock();
             let admission = check_thp_admission_locked(bytes, sys)?;
             UNREGISTERED_THP_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
+            IN_FLIGHT_THP_RESERVATION_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
             (
                 admission,
                 UnregisteredReservationGuard {
                     bytes: bytes as u64,
                     armed: true,
+                },
+                InFlightReservationGuard {
+                    bytes: bytes as u64,
                 },
             )
         };
@@ -1420,9 +1478,9 @@ Committed_AS:    10000000 kB\n"
 
         // 1) Fail-closed checked_sub never wraps u64 on underflow.
         let counter = AtomicU64::new(4096);
-        assert!(!checked_sub_counter(&counter, 8192, "unit_test_underflow"));
+        assert!(!checked_sub_counter(&counter, "TEST_COUNTER", 8192, "unit_test_underflow"));
         assert_eq!(counter.load(Ordering::Acquire), 4096);
-        assert!(checked_sub_counter(&counter, 4096, "unit_test_exact"));
+        assert!(checked_sub_counter(&counter, "TEST_COUNTER", 4096, "unit_test_exact"));
         assert_eq!(counter.load(Ordering::Acquire), 0);
 
         // 2) A slow allocation (sleeping in smaps verification) must NOT hold THP_ADMISSION_LOCK,
@@ -1477,8 +1535,10 @@ Committed_AS:    10000000 kB\n"
                 std::thread::yield_now();
             }
             // While slow allocation is inside smaps_delay, both reservation bytes are already
-            // visible (2 * thp), and set_mr_registered + drop complete without blocking 80 ms!
+            // visible (2 * thp) and the slow allocation's bytes are held in-flight (thp), while
+            // set_mr_registered + drop complete without blocking 80 ms!
             assert_eq!(unregistered_thp_bytes(), 2 * thp);
+            assert_eq!(in_flight_thp_reservation_bytes(), thp);
             let t0 = std::time::Instant::now();
             existing.set_mr_registered(true);
             existing.set_mr_registered(false);
@@ -1492,6 +1552,7 @@ Committed_AS:    10000000 kB\n"
             handle.join().unwrap().unwrap()
         });
         assert_eq!(unregistered_thp_bytes(), thp);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
 
         // 3) transition_mr_registration leaves state untouched on Err and updates atomically on Ok.
         let mut slow_arena = slow_arena;
@@ -1506,6 +1567,144 @@ Committed_AS:    10000000 kB\n"
         assert_eq!(unregistered_thp_bytes(), 0);
         drop(slow_arena);
         assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_thp_allocations_cannot_double_spend_mem_available_or_commit_limit() {
+        let _ledger = memory_ledger::test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert_eq!(in_flight_thp_reservation_bytes(), 0);
+        let thp = REMOTE_ARENA_THP_BYTES as u64;
+
+        // Case A: MemAvailable headroom fits exactly ONE 2 MiB arena (+ 2 MiB collapse scratch +
+        // 80 KiB zone watermarks + 8 KiB metadata = 4,184 KiB), NOT two racing allocations!
+        {
+            let mut sys = FakeThpSystem::synthetic_thp();
+            sys.meminfo = "\
+MemTotal:       196608000 kB\n\
+MemFree:             5000 kB\n\
+MemAvailable:        5000 kB\n\
+Inactive(file):         0 kB\n\
+CommitLimit:     98304000 kB\n\
+Committed_AS:    10000000 kB\n"
+                .into();
+            sys.smaps_delay = Some(std::time::Duration::from_millis(30));
+
+            let barrier = std::sync::Barrier::new(2);
+            let outcomes: Vec<Result<ThpHostArena, ThpArenaError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..2)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            ThpHostArena::allocate_with_system(
+                                RemoteArenaOwner::Kv.tag(),
+                                REMOTE_ARENA_THP_BYTES,
+                                &sys,
+                            )
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut ok_arenas = Vec::new();
+            let mut headroom_errs = Vec::new();
+            for outcome in outcomes {
+                match outcome {
+                    Ok(arena) => ok_arenas.push(arena),
+                    Err(err @ ThpArenaError::InsufficientHeadroom { .. }) => {
+                        headroom_errs.push(err)
+                    }
+                    Err(other) => panic!("unexpected error in MemAvailable race: {other:?}"),
+                }
+            }
+            assert_eq!(
+                ok_arenas.len(),
+                1,
+                "in-flight THP reservation must block second concurrent allocation against live MemAvailable"
+            );
+            assert_eq!(headroom_errs.len(), 1);
+            assert_eq!(in_flight_thp_reservation_bytes(), 0);
+            assert_eq!(unregistered_thp_bytes(), thp);
+            drop(ok_arenas);
+            assert_eq!(unregistered_thp_bytes(), 0);
+        }
+
+        // Case B: overcommit_memory=2 with CommitLimit - Committed_AS = 3 MiB (3072 kB): fits
+        // exactly ONE 2 MiB arena, NOT two racing allocations before fault-in!
+        {
+            let mut sys = FakeThpSystem::synthetic_thp();
+            sys.overcommit = 2;
+            sys.meminfo = "\
+MemTotal:       196608000 kB\n\
+MemFree:        100000000 kB\n\
+MemAvailable:   120000000 kB\n\
+Inactive(file):  30000000 kB\n\
+CommitLimit:     10003072 kB\n\
+Committed_AS:    10000000 kB\n"
+                .into();
+            sys.smaps_delay = Some(std::time::Duration::from_millis(30));
+
+            let barrier = std::sync::Barrier::new(2);
+            let outcomes: Vec<Result<ThpHostArena, ThpArenaError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..2)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            ThpHostArena::allocate_with_system(
+                                RemoteArenaOwner::Engram.tag(),
+                                REMOTE_ARENA_THP_BYTES,
+                                &sys,
+                            )
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut ok_arenas = Vec::new();
+            let mut commit_errs = Vec::new();
+            for outcome in outcomes {
+                match outcome {
+                    Ok(arena) => ok_arenas.push(arena),
+                    Err(
+                        err @ ThpArenaError::InsufficientHeadroom {
+                            overcommit_mode: 2,
+                            ..
+                        },
+                    ) => commit_errs.push(err),
+                    Err(other) => panic!("unexpected error in CommitLimit race: {other:?}"),
+                }
+            }
+            assert_eq!(
+                ok_arenas.len(),
+                1,
+                "in-flight THP reservation must block second concurrent allocation against CommitLimit under overcommit=2"
+            );
+            assert_eq!(commit_errs.len(), 1);
+            assert_eq!(in_flight_thp_reservation_bytes(), 0);
+            assert_eq!(unregistered_thp_bytes(), thp);
+            drop(ok_arenas);
+            assert_eq!(unregistered_thp_bytes(), 0);
+        }
+
+        // Case C: Rollback on smaps failure releases IN_FLIGHT_THP_RESERVATION_BYTES cleanly.
+        {
+            let mut failing = FakeThpSystem::healthy();
+            failing.smaps_override = Some(
+                "7f0000000000-7f0000200000 rw-p 00000000 00:00 0\nRss: 2048 kB\nAnonHugePages: 0 kB\n"
+                    .into(),
+            );
+            assert!(ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Kv.tag(),
+                REMOTE_ARENA_THP_BYTES,
+                &failing,
+            )
+            .is_err());
+            assert_eq!(in_flight_thp_reservation_bytes(), 0);
+            assert_eq!(unregistered_thp_bytes(), 0);
+        }
     }
 
     #[test]

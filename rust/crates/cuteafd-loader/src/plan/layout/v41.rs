@@ -125,8 +125,20 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         // The drafter always loads its full native block; DRAFT_LENGTH only caps what is verified.
         let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
         let dense = v41::weight_layout::draft_layout_from_headers(checkpoint.tensors.iter().map(|tensor| &tensor.meta))?;
+        let draft_marks = if marks == 0 {
+            0
+        } else {
+            let logical = marks
+                .checked_mul(3 * 128 * 528)
+                .context("V4.1 draft marks overflow")?;
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                usize::try_from(logical).context("V4.1 draft marks exceed usize")?,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .context("V4.1 draft marks dma-buf size overflow")? as u64
+        };
         let mut draft = DraftInventory { resident: bytes, runtime: programs.dspark(&manifest, rows, decode_rows, shape.concurrency, u64::from(lanes), width, ranks,
-            mode)?, marks: marks * 3 * 128 * 528,
+            mode)?, marks: draft_marks,
             staging: [staging, 0], loading_experts: [3 * native_expert_bytes(128, 5120, 2304), 0],
             loader_peak: [bytes, 0], dense: Some(dense), ..Default::default() };
         if options.tp2_dspark_experts {

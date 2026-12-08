@@ -116,28 +116,29 @@ impl<'a> Arenas<'a> {
         }
         Ok(self)
     }
-    pub fn draft_mark_bytes(slots: usize) -> usize {
+    pub fn draft_mark_bytes(slots: usize) -> Result<usize> {
         if slots == 0 {
-            0
-        } else {
-            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                slots * super::speculative::DRAFT_MARK_BYTES,
-                crate::shared::prefix::remote_copy::dmabuf_export_align(),
-            )
-            .expect("V4.1 draft mark dma-buf size overflow")
+            return Ok(0);
         }
+        let logical = slots
+            .checked_mul(super::speculative::DRAFT_MARK_BYTES)
+            .context("V4.1 draft mark size overflow")?;
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical, align)
+            .context("V4.1 draft mark dma-buf size overflow")
     }
-    pub fn device_bytes(slots: usize, draft: bool) -> usize {
+    pub fn device_bytes(slots: usize, draft: bool) -> Result<usize> {
         if slots == 0 {
-            0
-        } else {
-            let target = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                slots * BackboneMark::BYTES,
-                crate::shared::prefix::remote_copy::dmabuf_export_align(),
-            )
-            .expect("V4.1 target mark dma-buf size overflow");
-            target + if draft { Self::draft_mark_bytes(slots) } else { 0 }
+            return Ok(0);
         }
+        let target_logical = slots
+            .checked_mul(BackboneMark::BYTES)
+            .context("V4.1 target mark size overflow")?;
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let target = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(target_logical, align)
+            .context("V4.1 target mark dma-buf size overflow")?;
+        let draft_bytes = if draft { Self::draft_mark_bytes(slots)? } else { 0 };
+        target.checked_add(draft_bytes).context("V4.1 prefix arena size overflow")
     }
     fn target(&self, slot: MarkSlot) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         let arena = self.target.as_ref().context("no prefix mark arena")?;
@@ -657,6 +658,26 @@ mod tests {
             assert!(layout.rule.partial());
             assert_eq!(layout.mark_bytes, mark_bytes(draft));
         }
+    }
+
+    #[test]
+    fn arena_device_bytes_match_loader_dmabuf_charges_and_propagate_overflow() -> Result<()> {
+        use cuteafd_loader::placement::families::deepseek_v41::resident::prefix_arena_bytes;
+        assert_eq!(Arenas::draft_mark_bytes(0)?, 0);
+        assert_eq!(Arenas::device_bytes(0, false)?, 0);
+        assert_eq!(Arenas::device_bytes(0, true)?, 0);
+        for slots in [1usize, 2, 16, 42] {
+            let one_no_draft = prefix_arena_bytes(slots as u64, false, 1);
+            let one_draft = prefix_arena_bytes(slots as u64, true, 1);
+            let two_draft = prefix_arena_bytes(slots as u64, true, 2);
+            assert_eq!(Arenas::device_bytes(slots, false)? as u64, one_no_draft[0]);
+            assert_eq!(Arenas::device_bytes(slots, true)? as u64, one_draft[0]);
+            assert_eq!(Arenas::draft_mark_bytes(slots)? as u64, two_draft[1]);
+        }
+        assert!(Arenas::draft_mark_bytes(usize::MAX).is_err());
+        assert!(Arenas::device_bytes(usize::MAX, false).is_err());
+        assert!(Arenas::device_bytes(usize::MAX, true).is_err());
+        Ok(())
     }
 
     #[test]

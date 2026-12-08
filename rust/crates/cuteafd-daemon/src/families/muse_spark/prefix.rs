@@ -84,8 +84,9 @@ fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<Cute
 }
 
 impl<'r, 'a> MusePrefix<'r, 'a> {
-    /// `slots`: device mark slots (the shared prefix rule; admission charged
-    /// `slots x mark bytes` per GPU); `sequences`: the ring slots; `pages`: the pool.
+    /// `slots`: device mark slots (the shared prefix rule; admission charges
+    /// `dmabuf_overalloc_bytes((slots * mark).max(256), REMOTE_ARENA_DMABUF_ALIGN)` per GPU);
+    /// `sequences`: the ring slots; `pages`: the pool.
     pub(crate) fn new(cfg: &MuseSparkConfig, ranks: &'r [RankResources<'a>], streams: &[*mut std::ffi::c_void],
         sequences: u64, pages: usize, slots: usize) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("prefix");
@@ -323,8 +324,8 @@ mod tests {
         Ok(())
     }
 
-    /// The mark arena each rank allocates is the placement's "exact sliding
-    /// marks" charge: `slots x (sliding layers x window x record / ranks)`.
+    /// Each rank's logical mark matches `total_mark_bytes / ranks`, and its physical dma-buf
+    /// exportable mark arena matches `dmabuf_overalloc_bytes((slots * mark).max(256), 4096)`.
     #[test]
     fn mark_arena_equals_the_charge() -> anyhow::Result<()> {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};
@@ -339,6 +340,19 @@ mod tests {
                     let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks, format);
                     assert_eq!(state.mark_bytes() * ranks as u64, aggregate, "{ranks} ranks, {heads} heads, {format:?}");
                     assert_eq!(super::mark_bytes_with_sliding_format(&cfg, ranks, format)? as u64, aggregate);
+                    let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+                    assert_eq!(align, cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN);
+                    let physical_per_rank = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                        (3 * state.mark_bytes() as usize).max(256),
+                        align,
+                    )?;
+                    assert_eq!(
+                        physical_per_rank as u64,
+                        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                            (3 * state.mark_bytes()).max(256) as usize,
+                            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                        )? as u64
+                    );
                 }
             }
         }
