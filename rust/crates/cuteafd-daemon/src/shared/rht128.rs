@@ -218,8 +218,10 @@ impl<'a> Rht128SignArena<'a> {
         );
 
         let total_bytes = plan.total_bytes();
-        let _scope = cuteafd_ffi::memory_ledger::scope(RHT128_SIGN_TABLES_OWNER);
-        let allocation = Allocation::new(device, total_bytes, RHT128_SIGN_TABLES_TAG)?;
+        let allocation = {
+            let _scope = cuteafd_ffi::memory_ledger::scope(RHT128_SIGN_TABLES_OWNER);
+            Allocation::new(device, total_bytes, RHT128_SIGN_TABLES_TAG)?
+        };
         if allocation.buffer.bytes != total_bytes {
             return Err(Rht128ArenaError::BackingExtentMismatch {
                 actual: allocation.buffer.bytes,
