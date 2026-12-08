@@ -1530,7 +1530,7 @@ pub(crate) fn exl3_snapshot() -> tempfile::TempDir {
     dir
 }
 
-fn exl3_core_snapshot() -> tempfile::TempDir {
+pub(crate) fn exl3_core_snapshot() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     testing::write_step5_exl3_snapshot_layers(dir.path(), &[3]);
     dir
@@ -1639,7 +1639,7 @@ fn exl3_contract_refuses_nonshipping_core_widths() {
 #[test]
 fn exl3_rank_layouts_own_native_core_with_head_split_sides() -> anyhow::Result<()> {
     use crate::formats::dense_trellis::TrellisSide;
-    let fixture = exl3_snapshot();
+    let fixture = exl3_core_snapshot();
     let cp = Checkpoint::open(fixture.path())?;
     let contract = coordinator::CoordinatorContract::from_checkpoint(&cp)?;
     assert_eq!(contract.retained_sync_h2d_bytes()?, 128896 * 4096 * 6 / 8);
@@ -2009,7 +2009,7 @@ fn fp8_tp5_uses_width_recipe_but_still_requires_memory() {
 }
 
 fn native_outputs_snapshot() -> tempfile::TempDir {
-    let dir = exl3_snapshot();
+    let dir = exl3_core_snapshot();
     let root = dir.path();
     let mut index: Value = serde_json::from_slice(&std::fs::read(root.join("model.safetensors.index.json")).unwrap()).unwrap();
     let mut quant: Value = serde_json::from_slice(&std::fs::read(root.join("quantize_config.json")).unwrap()).unwrap();
@@ -2193,7 +2193,9 @@ fn mc_target_views_preserve_fixed_k4_mtp_contract() -> anyhow::Result<()> {
 #[test]
 fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result<()> {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
-    let source = exl3_snapshot();
+    // Keep full core/predictor geometry and one expert layer from each tier.
+    let source = tempfile::tempdir()?;
+    testing::write_step5_exl3_snapshot_layers(source.path(), &[3, 88]);
     let cp = Checkpoint::open(source.path())?;
     let cfg = Config::parse(&cp)?;
     let tensors = cp.tensors.iter().map(|t| (t.meta.name.clone(),
@@ -2237,6 +2239,8 @@ fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result
         let headers = checkpoint.tensors.iter().filter(|tensor| tensor.meta.name.contains(".moe.experts."))
             .map(|tensor| (tensor.meta.name.clone(), tensor.shard.clone(), tensor.meta.dtype.clone(),
                 tensor.meta.shape.clone(), tensor.meta.byte_length)).collect::<Vec<_>>();
+        assert!(headers.iter().any(|header| header.0.starts_with("model.layers.3.")));
+        assert!(headers.iter().any(|header| header.0.starts_with("model.layers.88.")));
         if let Some(expected) = &experts { assert_eq!(expected, &headers); } else { experts = Some(headers); }
         if view == CoreView::Original { original_charge = charged; }
         else { compact_charge = charged; }

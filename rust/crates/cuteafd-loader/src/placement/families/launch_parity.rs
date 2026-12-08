@@ -476,12 +476,13 @@ fn named_bad_card_plans_give_the_results_written_here() {
     let manifest = with_constructed_records(&published());
     let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
     let (mut checked, mut failures) = (0, Vec::new());
-    for (group, entry, precision, expected) in CASES {
-        for value in [Value::Null] {
+    for (case, (group, entry, precision, expected)) in CASES.into_iter().enumerate() {
+        let value = if case % 2 == 0 { Value::Null } else { json!("not a list") };
+        {
             let broken = with_card_plans(&manifest, entry, &value);
             let raw = raw(&broken);
             for family in ["glm5_flash"] {
-                for sms in [170] {
+                for sms in [if case % 2 == 0 { 170 } else { 188 }] {
                     checked += 1;
                     if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
                         failures.push(format!("{group}: {entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
