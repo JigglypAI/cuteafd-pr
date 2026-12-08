@@ -319,7 +319,7 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
 }
 
 
-struct Qwen4Backend<'e, 'a> {
+pub(super) struct Qwen4Backend<'e, 'a> {
     engine: &'e Qwen4Engine<'a>,
     opened: &'e super::Opened,
 }

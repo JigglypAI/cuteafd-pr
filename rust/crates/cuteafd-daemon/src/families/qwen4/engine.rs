@@ -2662,6 +2662,16 @@ impl<'a> Qwen4Engine<'a> {
         self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced_checked, logit_rows.clamp(1, t))
     }
 
+    /// Ensure the prefill workspace's logits plane can hold all `logit_rows` before chunk 1 of a
+    /// straddled offline/diagnostic `prefill_device` call (`first_head > 0`, `logit_rows >= 2`) so
+    /// chunk 2 never reallocates and wipes chunk 1's projected logits.
+    ///
+    /// Serving contract parity with non-BMS `step_inner`/`step_placed`: `prepare_serving_workspaces`
+    /// fixes prefill `w.logit_rows = 1`, serving prefill always calls `prefill_device(..., 1)`
+    /// (`first_head == 0`, so this helper is never entered), and multi-row serving scoring always
+    /// uses `prefill_scoring` (`streamed_prefill_scoring() == true`, `scoring.is_some()`). Any
+    /// attempt to grow or create a workspace after `workspaces_prepared` fails closed via
+    /// `allow_workspace_creation()`.
     fn ensure_prefill_workspace_logits(&self, logit_rows: usize) -> Result<()> {
         let capacity = self.prefill_rows;
         for owner in 0..self.gdn_banks.len() {
@@ -2673,6 +2683,7 @@ impl<'a> Qwen4Engine<'a> {
                     *slot.borrow_mut() = None;
                 }
                 if slot.borrow().is_none() {
+                    self.allow_workspace_creation()?;
                     *slot.borrow_mut() = Some(self.workspace(capacity, false, logit_rows.max(1))?);
                 }
                 Ok(())
@@ -6224,7 +6235,11 @@ mod verify_invariance_tests {
         assert_eq!(bms_split_head_rows(58, 100, 42), (0, 42, 0));
         assert_eq!(bms_split_head_rows(58, 100, 60), (18, 42, 18));
         assert_eq!(bms_split_head_rows(28, 30, 4), (2, 2, 2));
-        // `prefill_device` handles straddling logit_rows directly without refusing `logit_rows > t - lead`.
-        assert!(!body.contains("Qwen4 BMS mid-page split prefill_device requested"));
+        // Serving prefill always passes `logit_rows = 1`, which never straddles chunk 1 (`first_head == 0`),
+        // so prepared serving workspaces (`w.logit_rows == 1`) never trigger `ensure_prefill_workspace_logits`.
+        for lead in 1..64usize {
+            assert_eq!(bms_split_head_rows(lead, 64, 1), (0, 1, 0));
+            assert_eq!(bms_split_head_rows(lead, 100, 1), (0, 1, 0));
+        }
     }
 }

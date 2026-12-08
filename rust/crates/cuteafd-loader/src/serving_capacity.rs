@@ -1043,9 +1043,10 @@ pub fn qwen_cache_geometry_rows(
     } else {
         0
     };
+    let retained_base = sum("Qwen retained marks", &[mark, if mtp { hc_width * 2 } else { 0 }])?;
     let retained_mark_bytes = match kv_format.bms_layout() {
         Some(bms) if full > 0 => {
-            let base = usize::try_from(mark)
+            let base = usize::try_from(retained_base)
                 .map_err(|_| CacheGeometryError::Overflow("Qwen mark bytes"))?;
             let (_, end) = cuteafd_core::BmsMarkSegment {
                 layers: full as usize,
@@ -1056,8 +1057,7 @@ pub fn qwen_cache_geometry_rows(
             u64::try_from(end)
                 .map_err(|_| CacheGeometryError::Overflow("Qwen BMS mark segment"))?
         }
-        Some(_) => mark,
-        None => sum("Qwen retained marks", &[mark, if mtp { hc_width * 2 } else { 0 }])?,
+        Some(_) | None => retained_base,
     };
     // One 256-row Qwen4 unit holds four 64-row KV pages (each 64 records plus any BMS block headers)
     // plus 256 token-key rows (128 BF16 = 256 B) and 64 pooled block-key rows (256 B).
@@ -1520,6 +1520,19 @@ mod tests {
             // Zero full layers (layers = 3, all GDN) adds no BMS segment or alignment padding.
             let gdn_only = qwen_cache_geometry(&cfg, 3, false, format).unwrap();
             assert_eq!(gdn_only.ranks[0].retained_mark_bytes, 30);
+
+            // Native MTP with BMS KV is currently refused up front per RFC #402 C2; retained_base
+            // still includes the MTP term unconditionally so lifting that guard cannot under-count.
+            let err = qwen_cache_geometry(&cfg, 4, true, format).unwrap_err();
+            assert!(
+                matches!(err, CacheGeometryError::Unsupported { family: "qwen4", .. }),
+                "expected RFC #402 C2 refusal for BMS + MTP, got {err:?}"
+            );
+            let err_gdn = qwen_cache_geometry(&cfg, 3, true, format).unwrap_err();
+            assert!(
+                matches!(err_gdn, CacheGeometryError::Unsupported { family: "qwen4", .. }),
+                "expected RFC #402 C2 refusal for GDN-only BMS + MTP, got {err_gdn:?}"
+            );
         }
     }
 

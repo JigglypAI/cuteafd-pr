@@ -455,8 +455,12 @@ mod tests {
         };
         use crate::shared::draft::length::DraftLength;
 
-        let serve_src = include_str!("serve.rs");
-        assert!(serve_src.contains("fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer>"));
+        fn check_bms_sealer<'r, 'e, 'a>(
+            backend: &'r super::super::serve::Qwen4Backend<'e, 'a>,
+        ) -> Option<&'r dyn crate::shared::bms_seal::BmsPageSealer> {
+            crate::shared::qwen::scheduler::Backend::bms_sealer(backend)
+        }
+        let _ = check_bms_sealer;
 
         // Qwen4 allocates 256-row units (4 x 64-row BMS subpages per unit): unit 7 covers
         // positions 0..256 with subpage rows 0, 64, 128, 192.

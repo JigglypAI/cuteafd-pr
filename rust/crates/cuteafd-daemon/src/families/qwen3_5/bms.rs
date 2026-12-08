@@ -522,10 +522,14 @@ mod tests {
         };
         use crate::shared::draft::length::DraftLength;
 
-        // 1. Serving backend exposes `bms_sealer` so `shared::qwen::scheduler` activates the
+        // 1. Serving backend implements `Backend::bms_sealer` so `shared::qwen::scheduler` activates the
         //    RFC #402 C5 verify clamp (`DraftLength::page_clamp`), `append_pieces`, and commit seals.
-        let serve_src = include_str!("serve.rs");
-        assert!(serve_src.contains("fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer>"));
+        fn check_bms_sealer<'r, 'e, 'a>(
+            backend: &'r super::super::serve::DenseBackend<'e, 'a>,
+        ) -> Option<&'r dyn crate::shared::bms_seal::BmsPageSealer> {
+            crate::shared::qwen::scheduler::Backend::bms_sealer(backend)
+        }
+        let _ = check_bms_sealer;
 
         // 2. Speculative verify window (draft_len=3 -> 4 rows) starting at pos=62 or pos=63:
         //    the page clamp keeps the launch inside page 0, commit seals page 0 once, and the next

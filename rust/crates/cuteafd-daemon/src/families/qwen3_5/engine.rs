@@ -662,6 +662,8 @@ impl<'a> DenseEngine<'a> {
     /// Project the trailing `unit_head` residual rows of a split prefill unit into
     /// `self.logits` starting at `dst_row` before the next unit or drafter reuses `residual`.
     pub(crate) fn project_prefill_head_into(&mut self, rows: usize, unit_head: usize, dst_row: usize) -> Result<()> {
+        ensure!(self.healthy && self.verification.pending.is_none(),
+            "dense split head requires committed healthy state");
         ensure!(unit_head > 0 && unit_head <= rows && rows <= ROWS, "dense split head extent");
         ensure!(dst_row.checked_add(unit_head).is_some_and(|end| end <= self.head_rows),
             "dense split head rows {dst_row}+{unit_head} exceed admitted {}", self.head_rows);
