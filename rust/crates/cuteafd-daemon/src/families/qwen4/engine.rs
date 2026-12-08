@@ -1350,6 +1350,7 @@ fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
 /// Where the step's streams live after each layer (for callbacks and forcing).
 type LayerHook<'h> = Option<&'h mut dyn FnMut(usize, &[u8]) -> Result<()>>;
 type Forced<'h> = Option<&'h dyn Fn(usize) -> Option<Vec<u8>>>;
+type CheckedForced<'h> = Option<&'h dyn Fn(usize) -> Result<Option<Vec<u8>>>>;
 
 impl<'a> Qwen4Engine<'a> {
     pub(crate) fn decode_cap(&self) -> &'static str {
@@ -1968,6 +1969,12 @@ impl<'a> Qwen4Engine<'a> {
             cases.extend([(2100, 1, 1, false), (2100, 1, 5, true), (2100, 1, 13, true)]);
         }
         for (prefill, sequences, width, spec) in cases {
+            // RFC #402 C5: a BMS verify round stays inside its anchor's 64-token page.
+            let width = if self.bms.is_some() {
+                width.min(cuteafd_core::max_verify_drafts(prefill) + 1)
+            } else {
+                width
+            };
             let mut allocator = Allocator::new(self.pages, self.slots, &self.cfg);
             let mut placements: Vec<_> = (0..sequences).map(|_| allocator.admit(prefill + width + 1)).collect::<Result<_>>()?;
             for placement in &mut placements {
@@ -2645,17 +2652,33 @@ impl<'a> Qwen4Engine<'a> {
         if self.bms.is_some() && start % cuteafd_core::KV_BMS_SEAL_ROWS != 0 {
             let lead = cuteafd_core::prefill_unit_end(start, call_end, max_chunk)? - start;
             if lead < t {
-                ensure!(
-                    logit_rows <= t - lead,
-                    "Qwen4 BMS mid-page split prefill_device requested {logit_rows} logit rows (> post-boundary chunk {}); use prefill_consumer",
-                    t - lead
-                );
                 return self.prefill_device_split(
                     placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, None,
                 );
             }
         }
-        self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced, logit_rows)
+        let forced_checked_fn = |layer: usize| -> Result<Option<Vec<u8>>> { Ok(forced.and_then(|f| f(layer))) };
+        let forced_checked: CheckedForced<'_> = forced.map(|_| &forced_checked_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
+        self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced_checked, logit_rows.clamp(1, t))
+    }
+
+    fn ensure_prefill_workspace_logits(&self, logit_rows: usize) -> Result<()> {
+        let capacity = self.prefill_rows;
+        for owner in 0..self.gdn_banks.len() {
+            self.on_owner(owner, || {
+                let slot = self.workspace_slot(owner, false)?;
+                if slot.borrow().as_ref().is_some_and(|w| w.logit_rows < logit_rows || w.rows < capacity) {
+                    self.allow_workspace_creation()?;
+                    self.drain_state()?;
+                    *slot.borrow_mut() = None;
+                }
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(self.workspace(capacity, false, logit_rows.max(1))?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2672,10 +2695,18 @@ impl<'a> Qwen4Engine<'a> {
     ) -> Result<Option<DeviceLogits>> {
         let t = tokens.len();
         let stream_row = HC * self.cfg.hidden * 2;
-        let (first_head, second_head, second_offset) = bms_split_head_rows(lead, t, logit_rows);
+        let requested_logits = if scoring.is_some() { logit_rows } else { logit_rows.clamp(1, t) };
+        let (first_head, second_head, second_offset) = bms_split_head_rows(lead, t, requested_logits);
+        let straddled_device = scoring.is_none() && first_head > 0;
+        if straddled_device {
+            // Ensure the logits plane fits all requested rows before chunk 1 writes `[0..first_head]`,
+            // so chunk 2 never reallocates and wipes chunk 1's projected logits.
+            self.ensure_prefill_workspace_logits(requested_logits)?;
+        }
         let mut first_layers: Vec<Option<Vec<u8>>> = Vec::new();
         let forced_first_fn = |layer: usize| slice_forced_bytes(forced, layer, 0, lead, t, stream_row);
-        let forced_first = forced.map(|_| &forced_first_fn as &dyn Fn(usize) -> Option<Vec<u8>>);
+        let forced_first: CheckedForced<'_> = forced.map(|_| &forced_first_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
+        let first_logits_req = if straddled_device { first_head } else { 0 };
         let first = if on_layer.is_some() {
             let mut capture = |layer: usize, bytes: &[u8]| -> Result<()> {
                 if first_layers.len() <= layer {
@@ -2685,9 +2716,9 @@ impl<'a> Qwen4Engine<'a> {
                 Ok(())
             };
             let mut hook: LayerHook<'_> = Some(&mut capture);
-            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut hook, forced_first, 1)?
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut hook, forced_first, first_logits_req)?
         } else {
-            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, 1)?
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, first_logits_req)?
         };
         if first.is_none() {
             return Ok(None);
@@ -2701,8 +2732,8 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         let forced_second_fn = |layer: usize| slice_forced_bytes(forced, layer, lead, t, t, stream_row);
-        let forced_second = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Option<Vec<u8>>);
-        let second_logits_req = if scoring.is_some() { 1 } else { logit_rows.clamp(1, t - lead) };
+        let forced_second: CheckedForced<'_> = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Result<Option<Vec<u8>>>);
+        let second_logits_req = if scoring.is_some() || straddled_device { 0 } else { second_head };
         let second = if let Some(user_hook) = on_layer.as_deref_mut() {
             let mut stitch = |layer: usize, second_bytes: &[u8]| -> Result<()> {
                 let mut combined = first_layers
@@ -2735,12 +2766,31 @@ impl<'a> Qwen4Engine<'a> {
                     )
                 })?;
             }
+            return Ok(second);
+        }
+        if straddled_device {
+            return self.on_owner(0, || {
+                let workspace = self.workspace.borrow();
+                let w = workspace.as_ref().context("Qwen split workspace")?;
+                let (_, cur) = self.last_streams.get();
+                w.logit_offset.set(second_offset);
+                let projected = self.head(
+                    w,
+                    &w.streams[cur],
+                    t - lead,
+                    Scalar::I32(i32::try_from(t - lead)?),
+                    second_head,
+                );
+                w.logit_offset.set(0);
+                projected?;
+                Ok(Some(self.device_logits(w, requested_logits, false)))
+            });
         }
         Ok(second)
     }
 
     fn prefill_device_chunk(&self, placement: &mut Qwen4Placement, tokens: &[u32], call_end: usize,
-        on_layer: &mut LayerHook<'_>, forced: Forced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
+        on_layer: &mut LayerHook<'_>, forced: CheckedForced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
         let (t, start) = (tokens.len(), placement.len);
         if start == 0 {
             self.start(placement)?;
@@ -2759,7 +2809,7 @@ impl<'a> Qwen4Engine<'a> {
             None => None,
         };
         let mut hook = on_layer.as_mut().map(|f| -> &mut dyn FnMut(usize, &[u8]) -> Result<()> { &mut **f });
-        let logits = self.step(&Arc::new(tables), tokens, logit_rows.clamp(1, t), hook.take(), forced, &media, true)?;
+        let logits = self.step(&Arc::new(tables), tokens, logit_rows.min(t), hook.take(), forced, &media, true)?;
         drop(_bms_prefill);
         placement.len += t;
         placement.state_len = placement.len;
@@ -3482,7 +3532,7 @@ impl<'a> Qwen4Engine<'a> {
 
 
     fn step(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, on_layer: LayerHook<'_>,
-        forced: Forced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
             self.begin_graph_cycle()?;
             let output = self.step_inner(tables, tokens, logit_rows, on_layer, forced, media, graphs)?;
@@ -3492,7 +3542,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn step_inner(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, mut on_layer: LayerHook<'_>,
-        forced: Forced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
         self.last_stream_offset.set(0);
         self.graph_cycle(tables);
         if let Some(w) = self.workspace.borrow().as_ref() {
@@ -3566,7 +3616,7 @@ impl<'a> Qwen4Engine<'a> {
             self.post_pre(w, cur, layer, "mlp", rows)?;
             cur ^= 1;
             self.moe(w, index, layer, t, rows, tables.decode)?;
-            let forced_rows = forced.and_then(|f| f(index));
+            let forced_rows = forced.map(|f| f(index)).transpose()?.flatten();
             match layers.get(index + 1) {
                 Some(next) => {
                     let has_ple = self.cfg.ple_layers.contains(&(index + 1));
@@ -3603,7 +3653,9 @@ impl<'a> Qwen4Engine<'a> {
             self.drain_partial_step()?;
             return Ok(None);
         }
-        self.head(w, &w.streams[cur], t, rows, logit_rows)?;
+        if logit_rows > 0 {
+            self.head(w, &w.streams[cur], t, rows, logit_rows)?;
+        }
         Ok(Some(self.device_logits(w, logit_rows, false)))
     }
 
@@ -3638,7 +3690,7 @@ impl<'a> Qwen4Engine<'a> {
     /// the new owner. Same-owner boundaries retain the fused post/pre path.
     #[allow(clippy::too_many_arguments)]
     fn step_placed(&self, tables: &Arc<StepTables>, tokens: &[u32], logit_rows: usize, mut on_layer: LayerHook<'_>,
-        forced: Forced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
+        forced: CheckedForced<'_>, media: &cuteafd_engine::media::MediaChunk, graphs: bool) -> Result<Option<DeviceLogits>> {
         let graphed = graphs && self.use_graphs && tables.decode
             && on_layer.is_none() && forced.is_none() && media.indices.is_empty();
         let hops = self.hops.as_ref().context("Qwen dual residual hops")?;
@@ -3697,7 +3749,7 @@ impl<'a> Qwen4Engine<'a> {
             })?;
             let next = layers.get(index + 1);
             let next_owner = next.map(|_| self.state_map.layers[index + 1].owner);
-            let forced_rows = forced.and_then(|force| force(index));
+            let forced_rows = forced.map(|force| force(index)).transpose()?.flatten();
             let materialize = next.is_none() || next_owner != Some(owner) || on_layer.is_some()
                 || forced_rows.is_some() || self.cfg.ple_layers.contains(&(index + 1));
             self.on_owner(owner, || {
@@ -3741,7 +3793,9 @@ impl<'a> Qwen4Engine<'a> {
             unsafe { crate::shared::memory::device::copy_device_ordered(self.library, dst, src, t * HC * h * 2, self.execution_stream())?; }
             self.last_streams.set((tables.decode, cur[0]));
             if layers.len() < self.cfg.layers { self.drain_partial_step()?; return Ok(None); }
-            self.head(work[0], &work[0].streams[cur[0]], t, rows, logit_rows)?;
+            if logit_rows > 0 {
+                self.head(work[0], &work[0].streams[cur[0]], t, rows, logit_rows)?;
+            }
             Ok(Some(self.device_logits(work[0], logit_rows, false)))
         })
     }
@@ -3870,7 +3924,13 @@ impl<'a> Qwen4Engine<'a> {
     /// GEMM, or the E4M3 `qwen4_head_fp8` in spans of 16 rows.
     fn logits(&self, w: &Workspace<'_>, x: *mut c_void, rows: usize) -> Result<()> {
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
-        ensure!(rows <= w.logit_rows, "{rows} logits rows exceed the workspace's {}", w.logit_rows);
+        ensure!(
+            w.logit_offset.get().checked_add(rows).is_some_and(|end| end <= w.logit_rows),
+            "{}+{} logits rows exceed the workspace's {}",
+            w.logit_offset.get(),
+            rows,
+            w.logit_rows
+        );
         if rows == 0 {
             return Ok(());
         }
@@ -4900,13 +4960,27 @@ fn slice_forced_bytes(
     row_end: usize,
     total_rows: usize,
     stream_row_bytes: usize,
-) -> Option<Vec<u8>> {
-    let bytes = forced?(layer)?;
-    let expected = total_rows.checked_mul(stream_row_bytes)?;
+) -> Result<Option<Vec<u8>>> {
+    let Some(f) = forced else { return Ok(None); };
+    let Some(bytes) = f(layer) else { return Ok(None); };
+    let expected = total_rows
+        .checked_mul(stream_row_bytes)
+        .with_context(|| format!("Qwen4 forced row bytes overflow ({total_rows} * {stream_row_bytes})"))?;
+    let start = row_start
+        .checked_mul(stream_row_bytes)
+        .with_context(|| format!("Qwen4 forced row start overflow ({row_start} * {stream_row_bytes})"))?;
+    let end = row_end
+        .checked_mul(stream_row_bytes)
+        .with_context(|| format!("Qwen4 forced row end overflow ({row_end} * {stream_row_bytes})"))?;
     if bytes.len() != expected {
-        return Some(bytes);
+        return Ok(Some(bytes));
     }
-    Some(bytes[row_start * stream_row_bytes..row_end * stream_row_bytes].to_vec())
+    ensure!(
+        start <= end && end <= bytes.len(),
+        "Qwen4 forced row slice {start}..{end} outside {} B",
+        bytes.len()
+    );
+    Ok(Some(bytes[start..end].to_vec()))
 }
 
 fn bms_split_head_rows(lead: usize, total: usize, logit_rows: usize) -> (usize, usize, usize) {
@@ -6133,17 +6207,24 @@ mod verify_invariance_tests {
             Some((0u8..40).collect()) // 5 rows * 8 bytes
         };
         let forced: Forced<'_> = Some(&forced_fn);
-        assert_eq!(slice_forced_bytes(forced, 2, 0, 2, 5, row_bytes), None);
-        assert_eq!(slice_forced_bytes(forced, 3, 0, 2, 5, row_bytes), Some((0u8..16).collect()));
-        assert_eq!(slice_forced_bytes(forced, 3, 2, 5, 5, row_bytes), Some((16u8..40).collect()));
+        assert_eq!(slice_forced_bytes(forced, 2, 0, 2, 5, row_bytes).unwrap(), None);
+        assert_eq!(slice_forced_bytes(forced, 3, 0, 2, 5, row_bytes).unwrap(), Some((0u8..16).collect()));
+        assert_eq!(slice_forced_bytes(forced, 3, 2, 5, 5, row_bytes).unwrap(), Some((16u8..40).collect()));
         // Wrong-sized teacher buffer passes through unchanged so `step` reports the length error.
         let short_fn = |_layer: usize| Some(vec![1u8, 2, 3]);
-        assert_eq!(slice_forced_bytes(Some(&short_fn), 0, 0, 2, 5, row_bytes), Some(vec![1u8, 2, 3]));
+        assert_eq!(slice_forced_bytes(Some(&short_fn), 0, 0, 2, 5, row_bytes).unwrap(), Some(vec![1u8, 2, 3]));
+        // Byte-size arithmetic overflow propagates an explicit error instead of silently returning None.
+        assert!(slice_forced_bytes(Some(&short_fn), 0, 0, 2, usize::MAX, row_bytes).is_err());
+        assert!(slice_forced_bytes(forced, 3, 0, 6, 5, row_bytes).is_err());
 
-        // 3. Split scoring head distribution across chunk 1 (0..lead) and chunk 2 (lead..total).
+        // 3. Split head distribution across chunk 1 (0..lead) and chunk 2 (lead..total), including
+        //    straddling `logit_rows > total - lead` on both device and scoring paths.
         assert_eq!(bms_split_head_rows(58, 100, 100), (58, 42, 58));
         assert_eq!(bms_split_head_rows(58, 100, 1), (0, 1, 0));
         assert_eq!(bms_split_head_rows(58, 100, 42), (0, 42, 0));
         assert_eq!(bms_split_head_rows(58, 100, 60), (18, 42, 18));
+        assert_eq!(bms_split_head_rows(28, 30, 4), (2, 2, 2));
+        // `prefill_device` handles straddling logit_rows directly without refusing `logit_rows > t - lead`.
+        assert!(!body.contains("Qwen4 BMS mid-page split prefill_device requested"));
     }
 }

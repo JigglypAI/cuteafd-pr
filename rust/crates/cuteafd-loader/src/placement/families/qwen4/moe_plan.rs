@@ -689,6 +689,8 @@ pub struct QwenMoe<'a> {
     counts: Vec<usize>,
     /// Legal layer owners in `Variable::AttentionProfiles` choice order.
     profiles: Vec<Vec<usize>>,
+    /// Resolved unit-prefill shape validated from `shape.prefill_rows` and `shape.prefill_waves`.
+    prefill_shape: UnitPrefillShape,
 }
 
 impl<'a> QwenMoe<'a> {
@@ -720,7 +722,7 @@ impl<'a> QwenMoe<'a> {
         ensure!(!s.mtp_on_sparks, "Qwen4 MoE Spark ranks never hold the MTP experts");
         ensure!(blas_head.bf16(), "Qwen4 MoE projects its target head in BF16");
         ensure!(pending_code.len() == s.rtx, "Qwen4 MoE needs one loaded-code owner per RTX rank");
-        prefill_shape(
+        let resolved_prefill = prefill_shape(
             s.sparks,
             crate::plan::families::qwen4_moe::prefill_limits(s.sparks == 0),
             PrefillOverrides {
@@ -729,7 +731,8 @@ impl<'a> QwenMoe<'a> {
                 ..Default::default()
             },
         )
-        .context("unsupported Qwen4 MoE prefill wave shape")?;
+        .context("unsupported Qwen4 MoE prefill wave shape")?
+        .units();
         cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if s.kv_format.bms_layout().is_some() {
@@ -785,7 +788,7 @@ impl<'a> QwenMoe<'a> {
         Ok(Self { model, shape, expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
             graph_census: GraphReserveSource::Default,
-            context, pool, counts, profiles })
+            context, pool, counts, profiles, prefill_shape: resolved_prefill })
     }
 
     /// Attach shared Qwen vision encoder candidates and host media cache quota.
@@ -1128,7 +1131,7 @@ impl<'a> QwenMoe<'a> {
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, owners, self.core, &act)?;
+            self.model.core_profile(&mut c, s, self.prefill_shape, owners, self.core, &act)?;
             if s.graphs {
                 let key = QwenGraphShapeKey::resolve(s.rtx, s.sparks > 0);
                 let dual_cut = (s.rtx == 2).then(|| owners.iter().filter(|&&o| o == 0).count());
@@ -1778,6 +1781,7 @@ impl Model {
         &self,
         c: &mut Contract,
         s: &Shape,
+        prefill_shape: UnitPrefillShape,
         owners: &[usize],
         core: &CorePrograms,
         act: &Activation,
@@ -1870,7 +1874,7 @@ impl Model {
             }
             let rank_full = owners.iter().zip(&cfg.attention)
                 .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count();
-            let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, None);
+            let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, Some(prefill_shape));
             if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
                 cfg, rank_full, s.sequences as usize, bms_rows, s.decode_rows, s.kv_format,
             )? {

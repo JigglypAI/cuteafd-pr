@@ -69,8 +69,16 @@ pub(super) fn seal_owner(cfg: &Qwen4Config, layout: GqaRowServingLayout) -> Resu
 }
 
 /// Compute `staging_slots: [rows] i32` for one `attn_post` launch (SparkInfer Option (a)):
-/// - on decode/verify (`prefill == None`): every row stages in its request slot, and no two rows
-///   of the same request slot may cross a 64-token page boundary;
+/// - on decode/verify (`prefill == None`): every active row stages in its request slot into
+///   `staging[slot, pos % 64, :]`. SparkInfer's `attn_post` ABI requires every row sharing a
+///   non-negative `staging_slots[row] == slot` to lie on the same 64-token page (otherwise row 64
+///   overwrites `staging[slot, 0, :]` before page 0 seals), and RFC #402 C5 (`max_verify_drafts`)
+///   forbids a single verify launch from crossing a page boundary so every row at `p` sees pages
+///   `< p / 64` sealed and page `p / 64` open (`spec == decode` bitwise invariance, rollback
+///   safety). Serving enforces this before launch via `shared::qwen::scheduler`'s
+///   `DraftLength::page_clamp` (speculative verify) and `append_pieces` + `commit_seals` (eager
+///   appends), activated by `Qwen4Backend::bms_sealer()`; failing closed here catches any
+///   unclamped caller.
 /// - on prefill (`prefill == Some((unit, call_end))`): rows of pages sealed from staging
 ///   ([`prefill_stages`]) stage in their request slot; rows of interior complete pages pass `-1`
 ///   so `attn_post` skips `staging` and writes only `launch_rows`.
@@ -433,9 +441,61 @@ mod tests {
         let out = staging_slots(&resumed_pos, &resumed_slots, Some((&resumed_unit, 300)))?;
         assert!(out.iter().all(|&s| s == 2));
 
-        // Decode/verify: every active row stages in its slot; same-slot page crossing fails closed.
+        // Decode/verify: every active row stages in its slot; an unclamped raw launch crossing a
+        // 64-token page for the same slot fails closed (SparkInfer `attn_post` ABI & RFC #402 C5).
         assert_eq!(staging_slots(&[61, 62, 63, 128, -1], &[1, 1, 1, 2, 0], None)?, vec![1, 1, 1, 2, -1]);
         assert!(staging_slots(&[63, 64], &[1, 1], None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_bms_page_straddling_verify_and_decode_clamp_stage_and_seal_cleanly() -> Result<()> {
+        use crate::shared::bms_seal::{
+            append_pieces, commit_seals, seal_commits, BmsSeal, RecordingSealer, SealSite, FROM_STAGING,
+        };
+        use crate::shared::draft::length::DraftLength;
+
+        let serve_src = include_str!("serve.rs");
+        assert!(serve_src.contains("fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer>"));
+
+        // Qwen4 allocates 256-row units (4 x 64-row BMS subpages per unit): unit 7 covers
+        // positions 0..256 with subpage rows 0, 64, 128, 192.
+        let units = [7u32, 9];
+        for (start, expected_unit, expected_row) in [(62usize, 7u32, 0u32), (63, 7, 0), (127, 7, 64), (255, 7, 192)] {
+            let sealer = RecordingSealer::default();
+            let drafts = 3usize.min(DraftLength::page_clamp(true, start));
+            let first_end = start + 1 + drafts;
+            assert_eq!(first_end % 64, 0, "clamped verify ends on 64-token boundary for start={start}");
+            let first_pos: Vec<i64> = (start..first_end).map(|p| p as i64).collect();
+            let first_slots = vec![1i32; first_pos.len()];
+            assert_eq!(staging_slots(&first_pos, &first_slots, None)?, first_slots);
+            seal_commits(&sealer, &commit_seals(1, &units, 256, start, first_end)?)?;
+            assert_eq!(
+                sealer.launches.take(),
+                [(SealSite::Commit, vec![BmsSeal { slot: 1, unit: expected_unit, row: expected_row, start: FROM_STAGING }])]
+            );
+            // Next window on the newly opened page stages cleanly without crossing.
+            let next_pos: Vec<i64> = (first_end..first_end + 4).map(|p| p as i64).collect();
+            let next_slots = vec![1i32; 4];
+            assert_eq!(staging_slots(&next_pos, &next_slots, None)?, next_slots);
+        }
+
+        // Eager multi-row decode across 63..65 and 254..258 splits cleanly via `append_pieces`.
+        for (range, expected_unit, expected_row) in [(63..65usize, 7u32, 0u32), (254..258, 7, 192)] {
+            let sealer = RecordingSealer::default();
+            let pieces: Vec<_> = append_pieces(range.clone(), true).collect();
+            assert_eq!(pieces.len(), 2);
+            for piece in &pieces {
+                let pos: Vec<i64> = piece.clone().map(|p| p as i64).collect();
+                let slots = vec![1i32; pos.len()];
+                assert_eq!(staging_slots(&pos, &slots, None)?, slots);
+                seal_commits(&sealer, &commit_seals(1, &units, 256, piece.start, piece.end)?)?;
+            }
+            assert_eq!(
+                sealer.launches.take(),
+                [(SealSite::Commit, vec![BmsSeal { slot: 1, unit: expected_unit, row: expected_row, start: FROM_STAGING }])]
+            );
+        }
         Ok(())
     }
 
@@ -520,11 +580,11 @@ mod tests {
                     };
                     crate::shared::bms_kernels::validate_seal_spec(name, from, owner, &spec)?;
                     let mut full_entry = entry.clone();
+                    let cap = if from { 4096u64 } else { 64u64 };
                     full_entry["family"] = serde_json::json!(prefix);
+                    full_entry["capacity_rows"] = serde_json::json!(cap);
                     if prefix == "qwen4moe" {
-                        let cap = if from { 4096u64 } else { 64u64 };
                         full_entry["op"] = serde_json::json!(name.strip_prefix("qwen4moe_").unwrap());
-                        full_entry["capacity_rows"] = serde_json::json!(cap);
                         full_entry["params"] = serde_json::json!({
                             "max_rows": cap,
                             "kv_format": layout.label(),

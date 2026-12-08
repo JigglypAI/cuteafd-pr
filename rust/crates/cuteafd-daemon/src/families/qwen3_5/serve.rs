@@ -49,25 +49,30 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
         ensure!(!tokens.is_empty() && logit_rows <= tokens.len(), "dense prefill scoring extent");
         ensure!(self.pending.borrow().is_none(), "dense prefill during pending verify");
         let mut engine = self.engine.borrow_mut();
+        ensure!(scoring.is_some() || logit_rows <= engine.head_rows(), "dense prefill head rows outside admission");
         ensure!(engine.slot_position(placement.slot)? == placement.len, "dense prefill placement/state frontier differs");
         engine.bind_slot(placement.slot, &placement.units)?;
         let mut output = None;
+        let mut written = 0usize;
         // Each tap tile is consumed before the target reuses its residual plane.
         let tile = if self.drafter.is_some() { TAP_ROWS } else { tokens.len() };
         let units = crate::shared::bms_seal::call_units(
             self.bms_sealer.is_some(), placement.len, tokens.len(), tile.max(64), 1, 1,
         )?;
         let call_end = placement.len.checked_add(tokens.len()).context("dense prefill call_end overflow")?;
+        let head_first = tokens.len() - logit_rows;
         for unit in units {
             let first = unit.rows.start;
             let end = unit.rows.end;
             let chunk = &tokens[first..end];
-            let head_first = tokens.len() - logit_rows;
-            ensure!(scoring.is_some() || logit_rows <= chunk.len() || head_first >= end,
-                "dense tapped prefill requires bounded scoring rows");
+            let (unit_head, direct) = if scoring.is_none() {
+                super::engine::bms_split_unit_head(&unit.rows, tokens.len(), logit_rows, written)
+            } else {
+                (0, false)
+            };
             let last_layer = engine.cfg.attention.len() - 1;
-            output = Some(engine.prefill_tapped_at(placement.slot, chunk,
-                if scoring.is_none() && end == tokens.len() { logit_rows } else { 0 }, call_end, |layer, hidden| {
+            let unit_logits = engine.prefill_tapped_at(placement.slot, chunk,
+                if direct { logit_rows } else { 0 }, call_end, |layer, hidden| {
                     if let Some(draft) = &self.drafter {
                         draft.tap_streams_at(layer, hidden.ptr, 1, 0, chunk.len(), 0)?;
                     }
@@ -75,7 +80,14 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
                         if let Some(mtp) = &self.mtp { mtp.capture_hidden(hidden, chunk.len())?; }
                     }
                     Ok(())
-                })?);
+                })?;
+            if direct {
+                output = Some(unit_logits);
+                written += logit_rows;
+            } else if unit_head > 0 {
+                engine.project_prefill_head_into(chunk.len(), unit_head, written)?;
+                written += unit_head;
+            }
             if let Some(scoring) = scoring {
                 let first_scored = first.max(head_first);
                 if first_scored < end {
@@ -93,7 +105,12 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
                 draft.update(&rows)?;
             }
         }
-        let output = output.context("empty dense prefill")?;
+        let output = if scoring.is_none() {
+            ensure!(written == logit_rows, "dense split prefill produced {written}/{logit_rows} logit rows");
+            output.unwrap_or_else(|| engine.device_logits(logit_rows))
+        } else {
+            engine.device_logits(0)
+        };
         placement.len += tokens.len();
         placement.state_len = placement.len;
         Ok((logit_rows > 0).then_some(if scoring.is_some() { crate::shared::probe::ScoreLogits::Recorded }
@@ -778,7 +795,10 @@ mod tests {
         let prefill = source.split_once("    fn prefill_with(").unwrap().1
             .split_once("    /// Retained weight owners").unwrap().0;
         assert!(prefill.contains("if self.drafter.is_some() { TAP_ROWS } else { tokens.len() }"));
-        assert!(prefill.contains("if scoring.is_none() && end == tokens.len() { logit_rows } else { 0 }"));
+        assert!(prefill.contains("if direct { logit_rows } else { 0 }"));
+        assert!(prefill.find("engine.prefill_tapped").unwrap() < prefill.find("engine.project_prefill_head_into").unwrap());
+        assert!(prefill.find("engine.project_prefill_head_into").unwrap() < prefill.find("mtp.update_captured").unwrap());
+        assert!(prefill.find("engine.project_prefill_head_into").unwrap() < prefill.find("draft.update(&rows)").unwrap());
         assert!(prefill.find("engine.prefill_tapped").unwrap() < prefill.find("engine.record_prefill_head").unwrap());
         assert!(prefill.find("engine.record_prefill_head").unwrap() < prefill.find("mtp.update_captured").unwrap());
         assert!(prefill.find("engine.record_prefill_head").unwrap() < prefill.find("draft.update(&rows)").unwrap());
@@ -788,6 +808,49 @@ mod tests {
         assert!(head.contains("head_spans(logit_rows, HEAD_ROWS)"));
         assert!(head.find("self.target_head(").unwrap() < head.find("scoring.record(").unwrap());
         assert!(!head.contains("alloc"));
+    }
+
+    #[test]
+    fn split_prefill_device_logits_carry_rows_straddling_unit_boundaries() -> Result<()> {
+        // Cover every split source: BMS mid-page resume, drafter TAP_ROWS tile, and both combined,
+        // including `logit_rows > last_unit.len()` (which previously failed closed).
+        let cases = [
+            // (bms, start, span, tile, logit_rows, expected_units)
+            (true, 100usize, 30usize, 64usize, 4usize, vec![0..28, 28..30]),
+            (true, 100, 30, 64, 30, vec![0..28, 28..30]),
+            (false, 0, TAP_ROWS + 2, TAP_ROWS, 4, vec![0..TAP_ROWS, TAP_ROWS..TAP_ROWS + 2]),
+            (true, 100, 28 + TAP_ROWS + 60, TAP_ROWS, 64,
+                vec![0..28, 28..28 + TAP_ROWS, 28 + TAP_ROWS..28 + TAP_ROWS + 60]),
+            (true, 100, 30, 64, 1, vec![0..28, 28..30]),
+            (true, 100, 30, 64, 0, vec![0..28, 28..30]),
+        ];
+        for (bms, start, span, tile, logit_rows, expected_units) in cases {
+            let units = crate::shared::bms_seal::call_units(bms, start, span, tile, 1, 1)?;
+            let ranges: Vec<_> = units.iter().map(|u| u.rows.clone()).collect();
+            assert_eq!(ranges, expected_units, "bms={bms} start={start} span={span} tile={tile}");
+            let mut written = 0usize;
+            let mut projected_rows = Vec::new();
+            let mut direct_used = false;
+            for unit in &units {
+                let (unit_head, direct) =
+                    super::super::engine::bms_split_unit_head(&unit.rows, span, logit_rows, written);
+                if direct {
+                    assert!(!direct_used && written == 0 && unit.rows.end == span && unit_head == logit_rows);
+                    projected_rows.extend(unit.rows.end - logit_rows..unit.rows.end);
+                    written += logit_rows;
+                    direct_used = true;
+                } else if unit_head > 0 {
+                    assert!(unit_head <= unit.rows.len());
+                    projected_rows.extend(unit.rows.end - unit_head..unit.rows.end);
+                    written += unit_head;
+                }
+            }
+            assert_eq!(written, logit_rows, "bms={bms} start={start} span={span} logit_rows={logit_rows}");
+            assert_eq!(projected_rows, (span - logit_rows..span).collect::<Vec<_>>());
+            let last_len = units.last().unwrap().rows.len();
+            assert_eq!(direct_used, logit_rows > 0 && logit_rows <= last_len);
+        }
+        Ok(())
     }
 
     #[test]

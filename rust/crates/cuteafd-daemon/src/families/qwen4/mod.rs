@@ -2607,14 +2607,21 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
     let mut decode_logits: Vec<f32> = Vec::new();
     let mut position = prefill;
     let mut spec_steps = 0usize;
+    let bms = engine.bms_sealer().is_some();
     while position < tokens.len() {
-        let n = args.step_rows.min(tokens.len() - position);
+        let n = golden_decode_step_rows(position, tokens.len() - position, args.step_rows, bms);
         let first = position;
         let rows = &tokens[position..position + n];
         let Some(keep) = args.spec_keep else {
             if let Some(logits) = engine.verify(&mut [(&mut placement, rows)],
                 Some(&mut |layer, streams| compare(layer, first, streams, &mut decode_worst)))? {
                 decode_logits.extend(logits);
+            }
+            if let Some(sealer) = engine.bms_sealer() {
+                let seals = crate::shared::bms_seal::commit_seals(
+                    placement.slot, &placement.units, engine::UNIT_ROWS, first, placement.len,
+                )?;
+                crate::shared::bms_seal::seal_commits(sealer, &seals)?;
             }
             position += n;
             continue;
@@ -2626,6 +2633,12 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
             Some(&mut |layer, streams| compare(layer, first, streams, &mut decode_worst)))?;
         engine.commit(&[(placement.slot, 0, keep)])?;
         engine.rewind(&mut placement, first, history, &rows[..keep])?;
+        if let Some(sealer) = engine.bms_sealer() {
+            let seals = crate::shared::bms_seal::commit_seals(
+                placement.slot, &placement.units, engine::UNIT_ROWS, first, placement.len,
+            )?;
+            crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+        }
         if let Some(logits) = logits {
             decode_logits.extend_from_slice(&logits[..keep * cfg.vocab_size]);
         }
@@ -2700,8 +2713,15 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
         let mut produced = Vec::new();
         // Capture the complete decode shape and warm its kernels before timing.
         let warm = [token];
+        let before = placement.len;
         if let Some(logits) = engine.verify(&mut [(&mut placement, &warm[..])], None)? {
             token = argmax(&logits);
+        }
+        if let Some(sealer) = engine.bms_sealer() {
+            let seals = crate::shared::bms_seal::commit_seals(
+                placement.slot, &placement.units, engine::UNIT_ROWS, before, placement.len,
+            )?;
+            crate::shared::bms_seal::seal_commits(sealer, &seals)?;
         }
         let warm_graphs = engine.captured_graphs();
         *engine.profile.borrow_mut() = [0.0; 2];
@@ -2710,7 +2730,14 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
         for _ in 0..args.bench_decode {
             let started = Instant::now();
             let step = [token];
+            let before = placement.len;
             let logits = engine.verify(&mut [(&mut placement, &step[..])], None)?;
+            if let Some(sealer) = engine.bms_sealer() {
+                let seals = crate::shared::bms_seal::commit_seals(
+                    placement.slot, &placement.units, engine::UNIT_ROWS, before, placement.len,
+                )?;
+                crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+            }
             times.push(started.elapsed().as_secs_f64());
             if let Some(logits) = logits {
                 for v in &logits {
@@ -2798,6 +2825,25 @@ mod golden_tests {
         std::fs::write(dir.path().join("manifest.json"), b"{}").unwrap();
         assert!(fidelity_windows(dir.path(), None, false).unwrap_err().to_string().contains("immutable publication"));
     }
+
+    #[test]
+    fn golden_decode_step_rows_clamps_bms_at_page_boundaries() {
+        // Non-BMS leaves step_rows untouched even across 64-token boundaries.
+        assert_eq!(super::golden_decode_step_rows(63, 10, 4, false), 4);
+        assert_eq!(super::golden_decode_step_rows(62, 10, 4, false), 4);
+        // BMS clamps to max_verify_drafts(pos) + 1 so each launch stays in one 64-token page.
+        assert_eq!(super::golden_decode_step_rows(63, 10, 4, true), 1);
+        assert_eq!(super::golden_decode_step_rows(62, 10, 4, true), 2);
+        assert_eq!(super::golden_decode_step_rows(60, 10, 4, true), 4);
+        assert_eq!(super::golden_decode_step_rows(64, 10, 4, true), 4);
+    }
+}
+
+/// Rows one golden decode/verify step may launch from `position` (RFC #402 C5: on BMS, every
+/// decode/verify launch stays inside its first row's 64-token page before committing and sealing).
+fn golden_decode_step_rows(position: usize, remaining: usize, step_rows: usize, bms: bool) -> usize {
+    let n = step_rows.max(1).min(remaining);
+    if bms { n.min(cuteafd_core::max_verify_drafts(position) + 1) } else { n }
 }
 
 /// `--token-check N`: prefill the golden prompt, then [`crate::shared::token_io::gate`]
@@ -2817,8 +2863,16 @@ fn token_check(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<
     let last = last.ok_or_else(|| anyhow::anyhow!("--token-check needs every layer"))?.row_host(&opened.library, 0)?;
     let first = cuteafd_core::TargetSamplingParams::greedy().select_token(&last, None, 0)? as u32;
     let result = crate::shared::token_io::gate(&opened.library, &engine.embedding, first, steps, |token| {
-        engine.verify_device(&mut [(&mut placement, &[token][..])], false)?
-            .ok_or_else(|| anyhow::anyhow!("decode needs every layer"))
+        let before = placement.len;
+        let logits = engine.verify_device(&mut [(&mut placement, &[token][..])], false)?
+            .ok_or_else(|| anyhow::anyhow!("decode needs every layer"))?;
+        if let Some(sealer) = engine.bms_sealer() {
+            let seals = crate::shared::bms_seal::commit_seals(
+                placement.slot, &placement.units, engine::UNIT_ROWS, before, placement.len,
+            )?;
+            crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+        }
+        Ok(logits)
     });
     allocator.release(placement);
     result

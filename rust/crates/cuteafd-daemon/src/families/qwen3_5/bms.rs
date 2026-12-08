@@ -60,8 +60,16 @@ pub(super) fn seal_owner(cfg: &Qwen35Config, layout: GqaRowServingLayout) -> Res
 }
 
 /// Compute `staging_slots: [rows] i32` for one `attn_post` launch (SparkInfer Option (a)):
-/// - on decode/verify (`prefill == None`): every active row stages in its request slot, and no
-///   two rows of the same request slot may cross a 64-token page boundary;
+/// - on decode/verify (`prefill == None`): every active row stages in its request slot into
+///   `staging[slot, pos % 64, :]`. SparkInfer's `attn_post` ABI requires every row sharing a
+///   non-negative `staging_slots[row] == slot` to lie on the same 64-token page (otherwise row 64
+///   overwrites `staging[slot, 0, :]` before page 0 seals), and RFC #402 C5 (`max_verify_drafts`)
+///   forbids a single verify launch from crossing a page boundary so every row at `p` sees pages
+///   `< p / 64` sealed and page `p / 64` open (`spec == decode` bitwise invariance, rollback
+///   safety). Serving enforces this before launch via `shared::qwen::scheduler`'s
+///   `DraftLength::page_clamp` (speculative verify) and `append_pieces` + `commit_seals` (eager
+///   appends), activated by `DenseBackend::bms_sealer()`; failing closed here catches any
+///   unclamped caller.
 /// - on prefill (`prefill == Some((unit, call_end))`): rows of pages sealed from staging
 ///   ([`prefill_stages`]) stage in their request slot; rows of interior complete pages pass `-1`
 ///   so `attn_post` skips `staging` and writes only `launch_rows`.
@@ -500,9 +508,67 @@ mod tests {
         let out = staging_slots(&rpos, &rslots, Some((&runit, 256)))?;
         assert!(out.iter().all(|&s| s == 0));
 
-        // Decode/verify: each active row stages in its slot; same-slot page crossing fails closed.
+        // Decode/verify: each active row stages in its slot; an unclamped raw launch crossing a
+        // 64-token page for the same slot fails closed (SparkInfer `attn_post` ABI & RFC #402 C5).
         assert_eq!(staging_slots(&[62, 63, 64, -1], &[0, 0, 1, 2], None)?, vec![0, 0, 1, -1]);
         assert!(staging_slots(&[63, 64], &[0, 0], None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_qwen_bms_page_straddling_verify_and_decode_clamp_stage_and_seal_cleanly() -> Result<()> {
+        use crate::shared::bms_seal::{
+            append_pieces, commit_seals, seal_commits, BmsSeal, RecordingSealer, SealSite, FROM_STAGING,
+        };
+        use crate::shared::draft::length::DraftLength;
+
+        // 1. Serving backend exposes `bms_sealer` so `shared::qwen::scheduler` activates the
+        //    RFC #402 C5 verify clamp (`DraftLength::page_clamp`), `append_pieces`, and commit seals.
+        let serve_src = include_str!("serve.rs");
+        assert!(serve_src.contains("fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer>"));
+
+        // 2. Speculative verify window (draft_len=3 -> 4 rows) starting at pos=62 or pos=63:
+        //    the page clamp keeps the launch inside page 0, commit seals page 0 once, and the next
+        //    launch stages page 1 cleanly with zero error.
+        let units = [10u32, 11];
+        for start in [62usize, 63] {
+            let sealer = RecordingSealer::default();
+            let drafts = 3usize.min(DraftLength::page_clamp(true, start));
+            let first_end = start + 1 + drafts;
+            assert_eq!(first_end, 64, "clamped verify window ends on page 0 boundary for start={start}");
+            let first_pos: Vec<i64> = (start..first_end).map(|p| p as i64).collect();
+            let first_slots = vec![0i32; first_pos.len()];
+            assert_eq!(staging_slots(&first_pos, &first_slots, None)?, first_slots);
+            seal_commits(&sealer, &commit_seals(0, &units, 64, start, first_end)?)?;
+            assert_eq!(
+                sealer.launches.take(),
+                [(SealSite::Commit, vec![BmsSeal { slot: 0, unit: 10, row: 0, start: FROM_STAGING }])]
+            );
+            // Subsequent verify window on page 1 (pos 64..68) stages cleanly into slot 0.
+            let next_drafts = 3usize.min(DraftLength::page_clamp(true, first_end));
+            assert_eq!(next_drafts, 3);
+            let next_pos: Vec<i64> = (first_end..first_end + 1 + next_drafts).map(|p| p as i64).collect();
+            let next_slots = vec![0i32; next_pos.len()];
+            assert_eq!(staging_slots(&next_pos, &next_slots, None)?, next_slots);
+        }
+
+        // 3. Multi-row decode append across [63, 64] (and 62..66) splits at the 64-token boundary
+        //    via `append_pieces`, stages each piece cleanly, and seals page 0 between pieces.
+        for range in [63..65usize, 62..66] {
+            let sealer = RecordingSealer::default();
+            let pieces: Vec<_> = append_pieces(range.clone(), true).collect();
+            assert_eq!(pieces, vec![range.start..64, 64..range.end]);
+            for piece in &pieces {
+                let pos: Vec<i64> = piece.clone().map(|p| p as i64).collect();
+                let slots = vec![0i32; pos.len()];
+                assert_eq!(staging_slots(&pos, &slots, None)?, slots);
+                seal_commits(&sealer, &commit_seals(0, &units, 64, piece.start, piece.end)?)?;
+            }
+            assert_eq!(
+                sealer.launches.take(),
+                [(SealSite::Commit, vec![BmsSeal { slot: 0, unit: 10, row: 0, start: FROM_STAGING }])]
+            );
+        }
         Ok(())
     }
 
@@ -578,6 +644,7 @@ mod tests {
                     let mut full_entry = entry.clone();
                     full_entry["family"] = serde_json::json!(prefix);
                     full_entry["op"] = serde_json::json!(if from { "bms_seal_from" } else { "bms_seal" });
+                    full_entry["capacity_rows"] = serde_json::json!(if from { 4096u64 } else { 64u64 });
                     full_entry["params"] = serde_json::json!({
                         "kv_format": layout.label(),
                         "mode": cuteafd_core::bms_seal_abi(from).2,

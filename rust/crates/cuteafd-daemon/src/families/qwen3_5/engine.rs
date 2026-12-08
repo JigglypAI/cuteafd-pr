@@ -417,6 +417,11 @@ impl<'a> DenseEngine<'a> {
 
     pub(crate) fn slot_count(&self) -> usize { self.slots.len() }
     pub(crate) fn decode_rows(&self) -> usize { HEAD_ROWS }
+    pub(crate) fn head_rows(&self) -> usize { self.head_rows }
+    pub(crate) fn device_logits(&self, rows: usize) -> DeviceLogits {
+        DeviceLogits { ptr: self.logits.buffer.ptr, rows, vocab: self.cfg.vocab,
+            stride: self.cfg.vocab, stream: self.stream.raw, greedy: None }
+    }
     pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.bms.as_ref().map(super::bms::DenseBms::sealer)
     }
@@ -561,30 +566,12 @@ impl<'a> DenseEngine<'a> {
                     }
                     self.prefill_tapped_at(slot, chunk, 0, call_end, |_, _| Ok(()))?;
                     if unit_head > 0 {
-                        let norm = self.programs.program(&format!("{}_norm", self.admitted.prefix), &["x", "weight", "out"])?;
-                        let hidden = CuteafdDeviceBuffer {
-                            ptr: self.planes.residual.ptr.cast::<u8>()
-                                .wrapping_add((chunk.len() - unit_head) * self.cfg.hidden * 2).cast(),
-                            bytes: unit_head * self.cfg.hidden * 2,
-                            ..self.planes.residual
-                        };
-                        // SAFETY: selected hidden rows and owned norm/logits slices remain live on the target stream.
-                        unsafe {
-                            norm.launch(&[hidden.ptr, self.weights.norm.buffer.ptr, self.planes.norm.ptr],
-                                &[Scalar::I32(i32::try_from(unit_head)?)], self.stream.raw)?;
-                        }
-                        let dst = crate::shared::prefix::view(
-                            self.logits.buffer, written * self.cfg.vocab * 4, unit_head * self.cfg.vocab * 4,
-                        )?;
-                        self.target_head(self.planes.norm, dst, unit_head)?;
+                        self.project_prefill_head_into(chunk.len(), unit_head, written)?;
                         written += unit_head;
                     }
                 }
                 ensure!(written == logit_rows, "dense BMS split prefill produced {written}/{logit_rows} logit rows");
-                return Ok(DeviceLogits {
-                    ptr: self.logits.buffer.ptr, rows: logit_rows, vocab: self.cfg.vocab,
-                    stride: self.cfg.vocab, stream: self.stream.raw, greedy: None,
-                });
+                return Ok(self.device_logits(logit_rows));
             }
         }
         self.prefill_tapped(slot, tokens, logit_rows, |_, _| Ok(()))
@@ -670,6 +657,33 @@ impl<'a> DenseEngine<'a> {
         self.position = self.slots[0].position;
         self.healthy = true;
         Ok(output)
+    }
+
+    /// Project the trailing `unit_head` residual rows of a split prefill unit into
+    /// `self.logits` starting at `dst_row` before the next unit or drafter reuses `residual`.
+    pub(crate) fn project_prefill_head_into(&mut self, rows: usize, unit_head: usize, dst_row: usize) -> Result<()> {
+        ensure!(unit_head > 0 && unit_head <= rows && rows <= ROWS, "dense split head extent");
+        ensure!(dst_row.checked_add(unit_head).is_some_and(|end| end <= self.head_rows),
+            "dense split head rows {dst_row}+{unit_head} exceed admitted {}", self.head_rows);
+        self.healthy = false;
+        let norm = self.programs.program(&format!("{}_norm", self.admitted.prefix), &["x", "weight", "out"])?;
+        let hidden = CuteafdDeviceBuffer {
+            ptr: self.planes.residual.ptr.cast::<u8>()
+                .wrapping_add((rows - unit_head) * self.cfg.hidden * 2).cast(),
+            bytes: unit_head * self.cfg.hidden * 2,
+            ..self.planes.residual
+        };
+        // SAFETY: selected hidden rows and owned norm/logits slices remain live on the target stream.
+        unsafe {
+            norm.launch(&[hidden.ptr, self.weights.norm.buffer.ptr, self.planes.norm.ptr],
+                &[Scalar::I32(i32::try_from(unit_head)?)], self.stream.raw)?;
+        }
+        let dst = crate::shared::prefix::view(
+            self.logits.buffer, dst_row * self.cfg.vocab * 4, unit_head * self.cfg.vocab * 4,
+        )?;
+        self.target_head(self.planes.norm, dst, unit_head)?;
+        self.healthy = true;
+        Ok(())
     }
 
     /// Consume the terminal residual before MTP or the next serving call reuses it.
@@ -903,7 +917,7 @@ impl Drop for DenseEngine<'_> {
     }
 }
 
-fn bms_split_unit_head(
+pub(super) fn bms_split_unit_head(
     unit_rows: &std::ops::Range<usize>,
     total_rows: usize,
     logit_rows: usize,

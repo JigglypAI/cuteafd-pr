@@ -264,6 +264,7 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
         }
         Qwen4BmsProgram::SealStaging | Qwen4BmsProgram::SealFromLaunchRows => {
             let is_staging = kind == Qwen4BmsProgram::SealStaging;
+            let expected_cap = if is_staging { 64u64 } else { 4096u64 };
             let mode = if is_staging { "staging" } else { "launch_rows" };
             let expected_op = if is_moe {
                 suffix
@@ -273,20 +274,21 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 "bms_seal_from"
             };
             ensure!(entry["op"] == expected_op, "{name}: expected BMS seal op {expected_op}");
+            ensure!(
+                entry["capacity_rows"] == expected_cap
+                    && entry["params"].get("kv_format").is_none_or(|v| v == bms.label())
+                    && entry["params"].get("mode").is_none_or(|v| v == mode),
+                "{name}: BMS seal capacity or params differ"
+            );
             if is_moe {
-                let expected_cap = if is_staging { 64u64 } else { 4096u64 };
                 ensure!(
-                    entry["capacity_rows"] == expected_cap
-                        && entry["params"]["max_rows"] == expected_cap
-                        && entry["params"].get("kv_format").is_none_or(|v| v == bms.label())
-                        && entry["params"].get("mode").is_none_or(|v| v == mode),
-                    "{name}: BMS MoE seal capacity or params differ"
+                    entry["params"]["max_rows"] == expected_cap,
+                    "{name}: BMS MoE seal params.max_rows differs"
                 );
             } else {
                 ensure!(
-                    entry["params"].get("kv_format").is_none_or(|v| v == bms.label())
-                        && entry["params"].get("mode").is_none_or(|v| v == mode),
-                    "{name}: BMS seal params differ"
+                    entry["params"].get("max_rows").is_none_or(|v| v == expected_cap),
+                    "{name}: BMS seal params.max_rows differs"
                 );
             }
             validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
@@ -498,14 +500,13 @@ mod tests {
                     let mut wrong_op = entry.clone();
                     wrong_op["op"] = "wrong_op".into();
                     assert!(validate_record_entry(&name, &wrong_op).is_err(), "{name} op");
+                    let mut wrong_cap = entry.clone();
+                    wrong_cap["capacity_rows"] = 128.into();
+                    assert!(validate_record_entry(&name, &wrong_cap).is_err(), "{name} capacity_rows");
                     if entry["params"].get("max_rows").is_some() {
                         let mut wrong_rows = entry.clone();
                         wrong_rows["params"]["max_rows"] = 128.into();
-                        if !is_moe && name.contains("bms_seal") {
-                            // non-MoE seal entries do not require params.max_rows
-                        } else {
-                            assert!(validate_record_entry(&name, &wrong_rows).is_err(), "{name} params.max_rows");
-                        }
+                        assert!(validate_record_entry(&name, &wrong_rows).is_err(), "{name} params.max_rows");
                     }
                     let mut wrong_fmt = entry.clone();
                     wrong_fmt["params"]["kv_format"] = "fp8".into();

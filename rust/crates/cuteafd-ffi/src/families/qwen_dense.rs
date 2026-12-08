@@ -141,13 +141,16 @@ fn validate_bms_entry(name: &str, entry: &Value, heads: usize, bms: GqaBmsKvLayo
         }
         DenseQwenBmsProgram::SealStaging | DenseQwenBmsProgram::SealFromLaunchRows => {
             let is_staging = kind == DenseQwenBmsProgram::SealStaging;
+            let expected_cap = if is_staging { 64u64 } else { 4096u64 };
             let expected_op = if is_staging { "bms_seal" } else { "bms_seal_from" };
             let mode = if is_staging { "staging" } else { "launch_rows" };
             ensure!(
                 entry["op"] == expected_op
+                    && entry["capacity_rows"] == expected_cap
+                    && entry["params"].get("max_rows").is_none_or(|v| v == expected_cap)
                     && entry["params"].get("kv_format").is_none_or(|v| v == bms.label())
                     && entry["params"].get("mode").is_none_or(|v| v == mode),
-                "{name}: BMS dense Qwen seal op or params differ"
+                "{name}: BMS dense Qwen seal op, capacity, or params differ"
             );
             crate::qwen4::validate_gqa_split_seal_entry(name, entry, kv_heads, head_dim, bms, is_staging)
         }
@@ -305,7 +308,8 @@ mod tests {
                 }
                 let seal_staging = json!({
                     "family": prefix, "op": "bms_seal",
-                    "params": { "kv_format": bms.label(), "mode": "staging" },
+                    "capacity_rows": 64,
+                    "params": { "max_rows": 64, "kv_format": bms.label(), "mode": "staging" },
                     "geometry": {
                         "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": bms.label(), "kv_cache": bms.label(),
                         "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
@@ -329,9 +333,16 @@ mod tests {
                 let mut wrong_seal_op = seal_staging.clone();
                 wrong_seal_op["op"] = json!("bms_seal_from");
                 assert!(validate_record_entry(&seal_name, &wrong_seal_op).is_err());
+                let mut wrong_seal_cap = seal_staging.clone();
+                wrong_seal_cap["capacity_rows"] = json!(128);
+                assert!(validate_record_entry(&seal_name, &wrong_seal_cap).is_err());
+                let mut wrong_seal_rows = seal_staging.clone();
+                wrong_seal_rows["params"]["max_rows"] = json!(128);
+                assert!(validate_record_entry(&seal_name, &wrong_seal_rows).is_err());
                 let seal_from = json!({
                     "family": prefix, "op": "bms_seal_from",
-                    "params": { "kv_format": bms.label(), "mode": "launch_rows" },
+                    "capacity_rows": 4096,
+                    "params": { "max_rows": 4096, "kv_format": bms.label(), "mode": "launch_rows" },
                     "geometry": {
                         "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": bms.label(), "kv_cache": bms.label(),
                         "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
@@ -354,6 +365,12 @@ mod tests {
                 let mut wrong_family = seal_from.clone();
                 wrong_family["family"] = json!("qwen4");
                 assert!(validate_record_entry(&seal_from_name, &wrong_family).is_err());
+                let mut wrong_from_cap = seal_from.clone();
+                wrong_from_cap["capacity_rows"] = json!(64);
+                assert!(validate_record_entry(&seal_from_name, &wrong_from_cap).is_err());
+                let mut wrong_from_rows = seal_from.clone();
+                wrong_from_rows["params"]["max_rows"] = json!(64);
+                assert!(validate_record_entry(&seal_from_name, &wrong_from_rows).is_err());
             }
         }
         for bad in [

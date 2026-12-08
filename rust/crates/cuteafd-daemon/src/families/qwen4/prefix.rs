@@ -743,8 +743,15 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
         let (mut next_a, mut next_b) = (argmax(&straight.last), argmax(&restored.last));
         let mut decode_equal = next_a == next_b;
         for _ in 0..decode {
+            let before_a = a.len;
             let la = engine.verify(&mut [(&mut a, &[next_a][..])], None)?.context("decode logits")?;
+            let before_b = b.len;
             let lb = engine.verify(&mut [(&mut b, &[next_b][..])], None)?.context("decode logits")?;
+            if let Some(sealer) = engine.bms_sealer() {
+                let mut seals = crate::shared::bms_seal::commit_seals(a.slot, &a.units, UNIT_ROWS, before_a, a.len)?;
+                seals.extend(crate::shared::bms_seal::commit_seals(b.slot, &b.units, UNIT_ROWS, before_b, b.len)?);
+                crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+            }
             decode_equal &= la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
             (next_a, next_b) = (argmax(&la), argmax(&lb));
         }

@@ -1043,14 +1043,21 @@ pub fn qwen_cache_geometry_rows(
     } else {
         0
     };
-    let bms_mark = match kv_format.bms_layout() {
-        Some(bms) => cuteafd_core::BmsMarkSegment {
-            layers: full as usize,
-            channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
+    let retained_mark_bytes = match kv_format.bms_layout() {
+        Some(bms) if full > 0 => {
+            let base = usize::try_from(mark)
+                .map_err(|_| CacheGeometryError::Overflow("Qwen mark bytes"))?;
+            let (_, end) = cuteafd_core::BmsMarkSegment {
+                layers: full as usize,
+                channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
+            }
+            .extend(base)
+            .ok_or(CacheGeometryError::Overflow("Qwen BMS mark segment"))?;
+            u64::try_from(end)
+                .map_err(|_| CacheGeometryError::Overflow("Qwen BMS mark segment"))?
         }
-        .checked_bytes()
-        .ok_or(CacheGeometryError::Overflow("Qwen BMS mark segment"))? as u64,
-        None => 0,
+        Some(_) => mark,
+        None => sum("Qwen retained marks", &[mark, if mtp { hc_width * 2 } else { 0 }])?,
     };
     // One 256-row Qwen4 unit holds four 64-row KV pages (each 64 records plus any BMS block headers)
     // plus 256 token-key rows (128 BF16 = 256 B) and 64 pooled block-key rows (256 B).
@@ -1069,7 +1076,7 @@ pub fn qwen_cache_geometry_rows(
             )?,
             pool_metadata_unit_bytes: 0,
             active_state_per_sequence_bytes: sum("Qwen active state", &[mark, mtp_pending])?,
-            retained_mark_bytes: sum("Qwen retained marks", &[mark, bms_mark, if mtp { hc_width * 2 } else { 0 }])?,
+            retained_mark_bytes,
             speculative_replay_bytes: sum(
                 "Qwen replay storage",
                 &[
@@ -1484,6 +1491,36 @@ mod tests {
             mtp.ranks[0].retained_mark_bytes,
             plain.ranks[0].retained_mark_bytes + cfg.hc_width() as u64 * 2
         );
+    }
+
+    #[test]
+    fn qwen_bms_retained_mark_uses_aligned_bms_mark_segment_extend() {
+        let mut cfg = Qwen4Config::from_hf(&qwen4_config(4)).unwrap();
+        // Force a non-16-byte-aligned base GDN mark (1 * 1 * 1 * 4 + 1 * 3 * 2 = 10 B per GDN layer,
+        // 3 GDN layers -> 30 B; PLE empty) so BmsMarkSegment::extend must align 30 -> 32 B.
+        cfg.gdn_key_heads = 1;
+        cfg.gdn_value_heads = 1;
+        cfg.gdn_head_dim = 1;
+        cfg.conv_kernel = 2;
+        cfg.ple_layers.clear();
+        let fp8 = qwen_cache_geometry(&cfg, 4, false, GqaRowServingLayout::Fp8).unwrap();
+        assert_eq!(fp8.ranks[0].retained_mark_bytes, 30);
+        for (format, bms) in [
+            (GqaRowServingLayout::I4m, cuteafd_core::GqaBmsKvLayout::I4m),
+            (GqaRowServingLayout::I8I4m, cuteafd_core::GqaBmsKvLayout::I8I4m),
+        ] {
+            let geom = qwen_cache_geometry(&cfg, 4, false, format).unwrap();
+            let seg = cuteafd_core::BmsMarkSegment {
+                layers: 1,
+                channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
+            };
+            let (offset, expected) = seg.extend(30).unwrap();
+            assert_eq!(offset, 32, "16-byte aligned mark segment offset");
+            assert_eq!(geom.ranks[0].retained_mark_bytes, expected as u64);
+            // Zero full layers (layers = 3, all GDN) adds no BMS segment or alignment padding.
+            let gdn_only = qwen_cache_geometry(&cfg, 3, false, format).unwrap();
+            assert_eq!(gdn_only.ranks[0].retained_mark_bytes, 30);
+        }
     }
 
     #[test]

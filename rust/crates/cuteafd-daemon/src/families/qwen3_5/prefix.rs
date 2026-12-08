@@ -275,14 +275,26 @@ pub(crate) fn check_backend_frontiers(engine: &RefCell<DenseEngine<'_>>, tokens:
                 previous = proposed[0].clone();
             }
         }
-        let start = placement.len;
-        let logits = backend.verify_device(&mut [(placement, inputs)], speculative, &pool)?
-            .context("dense direct prefix check requires logits")?.to_host(library)?;
-        let mut draft = super::super::serve::DraftState::default();
-        if speculative { placement.len = start + inputs.len(); }
-        backend.accept(&mut [Verified { placement, seq: &mut draft, start, history: (), rows: inputs,
-            first_row: 0, kept: Some((inputs.len(), 42)), finished: false, neural: speculative }], speculative)?;
-        Ok(logits)
+        let base = placement.len;
+        let mut all_logits = Vec::new();
+        for piece in crate::shared::bms_seal::append_pieces(base..base + inputs.len(), backend.bms_sealer().is_some()) {
+            let chunk = &inputs[piece.start - base..piece.end - base];
+            let start = placement.len;
+            let logits = backend.verify_device(&mut [(placement, chunk)], speculative, &pool)?
+                .context("dense direct prefix check requires logits")?.to_host(library)?;
+            let mut draft = super::super::serve::DraftState::default();
+            if speculative { placement.len = start + chunk.len(); }
+            backend.accept(&mut [Verified { placement, seq: &mut draft, start, history: (), rows: chunk,
+                first_row: 0, kept: Some((chunk.len(), 42)), finished: false, neural: speculative }], speculative)?;
+            if let Some(sealer) = backend.bms_sealer() {
+                let seals = crate::shared::bms_seal::commit_seals(
+                    i32::try_from(placement.slot)?, &placement.units, 64, start, placement.len,
+                )?;
+                crate::shared::bms_seal::seal_commits(sealer, &seals)?;
+            }
+            all_logits.extend_from_slice(&logits);
+        }
+        Ok(all_logits)
     };
     let continuation = tokens.iter().copied().cycle().take(3).collect::<Vec<_>>();
     for len in [63usize, 65, 129] {
