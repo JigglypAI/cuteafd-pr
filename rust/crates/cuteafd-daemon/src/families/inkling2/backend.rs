@@ -1,6 +1,6 @@
 //! Inkling adapter for the shared request scheduler; no family scheduling loop.
 use super::{cache::{InklingPrefix, Placement}, engine::Execution, prefill::HeadRows};
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs}, probe,
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs}, probe,
     prefill_packing::{Limits, MemberOutcome}, prefill_pipeline::{sequence_units, Unit, UnitSegment},
     qwen::scheduler::{self, Backend}, token_io::{DeviceLogits, TokenSelector}};
 use anyhow::{ensure, Context, Result};
@@ -248,12 +248,12 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
         Ok(())
     }
     fn prefix_cache(&self, args: &PrefixArgs, concurrency: usize)
-        -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+        -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(concurrency == self.concurrency && args.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Inkling prefix geometry requires exact admitted frontiers");
         let bank = self.execution.borrow().requests.cache.clone();
         let host = self.host.clone().map(|config| {
-            CudaCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners()).map(|engine| (config, engine))
+            HostCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners()).map(|engine| (config, engine))
         }).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let layout = self.family.layout();

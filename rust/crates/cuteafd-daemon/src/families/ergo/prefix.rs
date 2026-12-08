@@ -6,7 +6,7 @@ use crate::shared::{
         Tag,
         device::{Allocation, Device},
     },
-    prefix::{self, CudaCopyEngine, PrefixArgs, Reader, Toggle},
+    prefix::{self, HostCopyEngine, PrefixArgs, Reader, Toggle},
     qwen::scheduler,
 };
 use anyhow::{Context, Result, ensure};
@@ -256,7 +256,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         lanes: usize,
         context: usize,
         admitted_host_bytes: u64,
-    ) -> Result<(Self, PrefixCache<CudaCopyEngine<'a>, ()>)> {
+    ) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
             "Ergo restores exact committed frontiers only"
@@ -274,7 +274,7 @@ impl<'r, 'a> ErgoPrefix<'r, 'a> {
         let host = admitted
             .resolve_host_config(layout, context, lanes)?
             .map(|config| {
-                CudaCopyEngine::registered_owned(r.device.library, family.snapshot_owners())
+                HostCopyEngine::registered_owned(r.device.library, family.snapshot_owners())
                     .map(|copy| (config, copy))
             })
             .transpose()?;

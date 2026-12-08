@@ -44,7 +44,7 @@ use crate::families::deepseek_v41::v41_backbone_cache::{BackboneMark, CacheLease
 use crate::families::deepseek_v41::v41_requests::RequestMark;
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device};
-use crate::shared::prefix::{cuda_copy::range, CudaCopyEngine};
+use crate::shared::prefix::{cuda_copy::range, HostCopyEngine};
 use cuteafd_engine::prefix::{
     After, BoxError, CaptureTicket, Captured, Eviction, FamilyLayout, Mark, MarkSlot, MarkStore,
     PrefixCache, PrefixConfig, PrefixFamily, RestoreCandidate, RestoreContext, RestorePlan, ReuseRule, TailCopy,
@@ -98,10 +98,10 @@ pub(crate) struct Arenas<'a> {
 impl<'a> Arenas<'a> {
     pub fn new(target: Device<'a>, draft: Option<Device<'a>>, slots: usize) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("prefix/snapshot");
-        let target = (slots > 0).then(|| Allocation::new(target, slots * BackboneMark::BYTES, Tag::prefix("v41/prefix-snapshots")).map(std::rc::Rc::new))
+        let target = (slots > 0).then(|| Allocation::dmabuf_exportable(target, slots * BackboneMark::BYTES, Tag::prefix("v41/prefix-snapshots")).map(std::rc::Rc::new))
             .transpose()?;
         let draft = match draft {
-            Some(device) if slots > 0 => Some(std::rc::Rc::new(Allocation::new(device, slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?)),
+            Some(device) if slots > 0 => Some(std::rc::Rc::new(Allocation::dmabuf_exportable(device, slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?)),
             _ => None,
         };
         Ok(Self { target, draft, slots })
@@ -112,13 +112,32 @@ impl<'a> Arenas<'a> {
         ensure!(self.draft.is_none(), "draft mark arena already allocated");
         if self.slots > 0 {
             let _scope = cuteafd_ffi::memory_ledger::scope("prefix/snapshot");
-            self.draft = Some(std::rc::Rc::new(Allocation::new(draft, self.slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?));
+            self.draft = Some(std::rc::Rc::new(Allocation::dmabuf_exportable(draft, self.slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?));
         }
         Ok(self)
     }
-    pub fn draft_mark_bytes(slots: usize) -> usize { slots * super::speculative::DRAFT_MARK_BYTES }
+    pub fn draft_mark_bytes(slots: usize) -> usize {
+        if slots == 0 {
+            0
+        } else {
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                slots * super::speculative::DRAFT_MARK_BYTES,
+                crate::shared::prefix::remote_copy::dmabuf_export_align(),
+            )
+            .expect("V4.1 draft mark dma-buf size overflow")
+        }
+    }
     pub fn device_bytes(slots: usize, draft: bool) -> usize {
-        slots * (BackboneMark::BYTES + if draft { super::speculative::DRAFT_MARK_BYTES } else { 0 })
+        if slots == 0 {
+            0
+        } else {
+            let target = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                slots * BackboneMark::BYTES,
+                crate::shared::prefix::remote_copy::dmabuf_export_align(),
+            )
+            .expect("V4.1 target mark dma-buf size overflow");
+            target + if draft { Self::draft_mark_bytes(slots) } else { 0 }
+        }
     }
     fn target(&self, slot: MarkSlot) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         let arena = self.target.as_ref().context("no prefix mark arena")?;
@@ -385,7 +404,7 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
 /// The scheduler's prefix cache: the engine's [`PrefixCache`] with V4.1's metadata, plus the
 /// family's arenas and the capture lanes' pending tickets.
 pub(crate) struct V41Cache<'a> {
-    cache: PrefixCache<CudaCopyEngine<'a>, V41Meta>,
+    cache: PrefixCache<HostCopyEngine<'a>, V41Meta>,
     arenas: Arenas<'a>,
     pending: [Option<CaptureTicket>; 2],
     capture_session: Option<String>,
@@ -402,7 +421,7 @@ pub(crate) struct Restored {
 
 impl<'a> V41Cache<'a> {
     pub fn new(arenas: Arenas<'a>, config: PrefixConfig,
-        host: Option<(cuteafd_hostcache::config::Config, CudaCopyEngine<'a>)>, layout: FamilyLayout) -> Result<Self> {
+        host: Option<(cuteafd_hostcache::config::Config, HostCopyEngine<'a>)>, layout: FamilyLayout) -> Result<Self> {
         ensure!(layout.rule == ReuseRule::V41, "V4.1 requires its bounded replay reuse rule");
         let cache = PrefixCache::new(layout, config, host).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Self { cache, arenas, pending: [None, None], capture_session: None })
@@ -421,7 +440,7 @@ impl<'a> V41Cache<'a> {
         Self::new(Arenas { target: None, draft: None, slots: 0 }, config, None, layout(1, false))
             .expect("a fixture prefix cache")
     }
-    pub fn engine(&self) -> &PrefixCache<CudaCopyEngine<'a>, V41Meta> { &self.cache }
+    pub fn engine(&self) -> &PrefixCache<HostCopyEngine<'a>, V41Meta> { &self.cache }
     pub fn family<'r, 'w, C: DraftChain<'a>>(&'r self, requests: &'r mut Requests<'a>,
         draft: Option<&'r mut DraftRuntime<'w, 'a, C>>) -> V41Prefix<'r, 'a, 'w, C> {
         V41Prefix::new(requests, draft, &self.arenas)

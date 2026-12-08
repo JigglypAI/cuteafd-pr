@@ -553,7 +553,7 @@ impl<'a> RawScales<'a> {
     /// Frees the images (their packs ran).
     pub(crate) fn release(&self) {
         if let (Some(library), Some(buffer)) = (self.library, self.buffer.take()) {
-            drop(DeviceAllocation { library, buffer, backing: None });
+            drop(DeviceAllocation::from_raw(library, buffer));
         }
     }
 }

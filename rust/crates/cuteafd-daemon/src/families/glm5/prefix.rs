@@ -163,7 +163,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
                     Device { library: engine.library, id: engine.on(0, || engine.library.cuda_get_device())? }
                 };
                 Some(device.run(|| Ok(DraftMarks {
-                    storage: DeviceAllocation::new(engine.library, bytes.max(256), Tag::prefix("glm/prefix-draft-marks"))?,
+                    storage: DeviceAllocation::dmabuf_exportable(engine.library, bytes.max(256), Tag::prefix("glm/prefix-draft-marks"))?,
                     header: RefCell::new(HostAllocation::new(engine.library, DRAFT_MARK_HEADER,
                         Tag::prefix("glm/prefix-draft-header"))?),
                     landed: Event::new(device)?, windows, slots: mark_slots,
@@ -172,7 +172,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
             _ => None,
         };
         Ok(Self { engine, paged, partial, copies, draft_marks,
-            scratch: DeviceAllocation::new(engine.library, 256, Tag::prefix("glm/prefix-tail"))? })
+            scratch: DeviceAllocation::dmabuf_exportable(engine.library, 256, Tag::prefix("glm/prefix-tail"))? })
     }
 
     pub(crate) fn allocation_receipts(&self,
@@ -182,9 +182,9 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
         use cuteafd_loader::placement::planner::{Lifetime, Phase};
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.prefix",
             Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Prefix, "prefix owners");
-        inventory.device("scratch", self.scratch.buffer)?;
+        self.scratch.inventory(&mut inventory, "scratch")?;
         if let Some(marks) = &self.draft_marks {
-            inventory.device("draft_marks", marks.storage.buffer)?;
+            marks.storage.inventory(&mut inventory, "draft_marks")?;
             inventory.pinned("draft_header", marks.header.borrow().buffer)?;
         }
         // Paged descriptors borrow target KV/index storage; charge only their host container here.

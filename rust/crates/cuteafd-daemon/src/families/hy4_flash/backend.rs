@@ -2,7 +2,7 @@
 use super::cache::{Hy4Placement, Hy4Prefix};
 use super::execution::{HeadMode, Hy4Engine};
 use crate::shared::{
-    prefix::{CudaCopyEngine, PrefixArgs},
+    prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome},
     bms_seal::call_units,
     prefill_pipeline::{sequence_units, Unit, UnitSegment},
@@ -339,7 +339,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         &self,
         args: &PrefixArgs,
         concurrency: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(
             concurrency == self.concurrency && args.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Hy4 prefix geometry requires exact admitted frontiers"
@@ -349,7 +349,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             .host
             .clone()
             .map(|config| {
-                CudaCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners())
+                HostCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners())
                     .map(|engine| (config, engine))
             })
             .transpose()?;

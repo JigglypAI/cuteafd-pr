@@ -45,17 +45,26 @@ impl PrefixBuffers {
         if self.device > 1 {
             return Err(Refusal::InvalidFact("invalid GLM prefix device".into()));
         }
-        // NativePrefix owns one scratch and optional mark arena on its lead,
-        // not one copy per attention rank. Match its receipt identities.
+        // NativePrefix owns one dma-buf exportable scratch and optional mark arena on its lead,
+        // not one copy per attention rank. Match its physical receipt identities (RFC #425 R2 B2).
+        let dmabuf_bytes = |logical: u64| -> Result<u64, Refusal> {
+            let logical_usize = usize::try_from(logical)
+                .map_err(|_| Refusal::Overflow("GLM prefix dma-buf backing"))?;
+            let raw = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                logical_usize,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .map_err(|_| Refusal::Overflow("GLM prefix dma-buf backing"))?;
+            Ok(raw as u64)
+        };
         let mut owners = vec![Allocation::buffer("glm.prefix.scratch",
-            Location::coordinator(self.device), FLOOR, lifetime, Category::Prefix, "GLM prefix storage")];
+            Location::coordinator(self.device), dmabuf_bytes(FLOOR)?, lifetime, Category::Prefix, "GLM prefix storage")];
         if let Some(windows) = self.draft_windows.filter(|_| self.mark_slots > 0) {
             let mark = if windows == 0 { 0 } else {
                 windows.checked_add(super::DRAFT_MARK_HEADER as u64)
                     .ok_or(Refusal::Overflow("GLM prefix mark header"))?
             };
-            let bytes = mul(mark, self.mark_slots)?.max(FLOOR);
-            usize::try_from(bytes).map_err(|_| Refusal::Overflow("GLM prefix marks"))?;
+            let bytes = dmabuf_bytes(mul(mark, self.mark_slots)?.max(FLOOR))?;
             owners.push(Allocation::buffer("glm.prefix.draft_marks",
                 Location::coordinator(self.device), bytes, lifetime, Category::Prefix, "GLM prefix storage"));
         }

@@ -6,7 +6,7 @@ use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome},
     bms_seal::call_units,
     prefill_pipeline::{Unit, UnitSegment},
-    prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+    prefix::{HostCopyEngine, PrefixArgs, Toggle},
     probe::{self, ProbeRef, ScoreLogits},
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
@@ -329,7 +329,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         &self,
         args: &PrefixArgs,
         concurrency: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
             "ERNIE needs exact prefix frontiers"

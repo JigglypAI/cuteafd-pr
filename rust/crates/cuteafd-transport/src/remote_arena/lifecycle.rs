@@ -143,14 +143,12 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         let registration_bytes = arena.admission().registration_estimate_bytes;
 
         // SAFETY: `arena` owns `[ptr, ptr+bytes)` and stays alive until `deregister` succeeds.
-        let mr = match unsafe {
-            registrar.register_host(arena.as_void_ptr(), bytes, access, true)
-        } {
-            Ok(mr) => {
-                // Kernel `VmPin` now accounts for this arena; clear from unregistered THP bytes.
-                arena.set_mr_registered(true);
-                mr
-            }
+        // Serialized via `transition_mr_registration` so kernel `VmPin` and `UNREGISTERED_THP_BYTES`
+        // transition atomically with zero transient double-counting window.
+        let mr = match arena.transition_mr_registration(true, |ptr, len| unsafe {
+            registrar.register_host(ptr, len, access, true)
+        }) {
+            Ok(mr) => mr,
             Err(err) => {
                 // Dropping `arena` here immediately munmaps, clears unregistered THP bytes, and
                 // retires the memory_ledger entry.
@@ -233,11 +231,10 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
-            if let Some(arena) = self.arena.as_mut() {
-                arena.set_mr_registered(false);
-            }
         }
         // Only drop (`munmap` + `memory_ledger::record_released`) after MR deregistration succeeded.
+        // `arena.mr_registered` remains true (bytes are already absent from `UNREGISTERED_THP_BYTES`),
+        // avoiding a redundant lock+add right before drop's lock+subtract.
         self.arena.take();
         Ok(())
     }
@@ -327,31 +324,27 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
             return Ok(current);
         }
 
-        // Step 1: mark unregistered before deregistering the temporary writable fill MR so a
-        // concurrent admission check never observes a gap between VmPin drop and re-registration;
-        // restore `mr_registered = true` if deregister fails.
+        // Step 1: deregister temporary writable fill MR and transition to unregistered atomically
+        // under `THP_ADMISSION_LOCK` so concurrent admission sees neither double-count nor gap.
         let arena = self.arena.as_mut().ok_or_else(|| {
             RemoteArenaError::InvalidArgument("Engram arena backing missing".into())
         })?;
-        arena.set_mr_registered(false);
-        if let Err(err) = self.registrar.deregister(current.region) {
-            arena.set_mr_registered(true);
-            return Err(err);
-        }
+        arena.transition_mr_registration(false, |_ptr, _len| {
+            self.registrar.deregister(current.region)
+        })?;
         self.mr = None;
 
-        // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0.
-        let bytes = arena.len();
+        // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0,
+        // clearing `UNREGISTERED_THP_BYTES` atomically upon registration success.
         // SAFETY: `arena` remains live and pinned until deregistered in `release`/`Drop`.
-        let new_mr = unsafe {
+        let new_mr = arena.transition_mr_registration(true, |ptr, len| unsafe {
             self.registrar.register_host(
-                arena.as_void_ptr(),
-                bytes,
+                ptr,
+                len,
                 RemoteArenaAccess::ENGRAM_SERVING,
                 true,
-            )?
-        };
-        arena.set_mr_registered(true);
+            )
+        })?;
         self.mr = Some(new_mr);
         Ok(new_mr)
     }
@@ -365,10 +358,11 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
-            if let Some(arena) = self.arena.as_mut() {
-                arena.set_mr_registered(false);
-            }
         }
+        // When `self.mr` was live, `arena.mr_registered` is already true so dropping `arena`
+        // skips touching `UNREGISTERED_THP_BYTES` (no redundant add+sub). When `self.mr` is
+        // already `None` (e.g. after a failed re-registration), `arena.mr_registered` is false and
+        // `ThpHostArena::drop` subtracts its unregistered reservation cleanly.
         self.arena.take();
         Ok(())
     }

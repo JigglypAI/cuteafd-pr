@@ -9,8 +9,11 @@ pub(crate) mod budget;
 pub(crate) use budget::HostBudget;
 pub(crate) mod cuda_copy;
 pub(crate) mod copy_stream;
+pub(crate) mod host_copy;
+pub(crate) mod remote_copy;
 pub(crate) use copy_stream::{PrefixCopies, Reader};
 pub(crate) use cuda_copy::CudaCopyEngine;
+pub(crate) use host_copy::HostCopyEngine;
 
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
@@ -213,12 +216,12 @@ impl PrefixArgs {
         layout.host_geometry().chunk_bytes()
     }
 
-    /// Single-device copy engine for the resolved retained-prefix budget.
-    pub fn host_tier<'a>(&self, library: &'a NativeLibrary, template: CuteafdDeviceBuffer,
+    /// Registered host-tier copy engine for the resolved retained-prefix budget.
+    pub fn host_tier<'a>(&self, library: &'a NativeLibrary, buffers: &[CuteafdDeviceBuffer],
         layout: FamilyLayout, max_context: usize, concurrency: usize)
-        -> Result<Option<(cuteafd_hostcache::config::Config, CudaCopyEngine<'a>)>> {
+        -> Result<Option<(cuteafd_hostcache::config::Config, HostCopyEngine<'a>)>> {
         self.host_config(layout, max_context, concurrency)?.map(|config|
-            CudaCopyEngine::new(library, template).map(|engine| (config, engine))).transpose()
+            HostCopyEngine::registered(library, buffers).map(|engine| (config, engine))).transpose()
     }
 }
 

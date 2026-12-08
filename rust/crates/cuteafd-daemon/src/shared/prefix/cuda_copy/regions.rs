@@ -39,19 +39,41 @@ impl Regions {
     /// is submitted until every copy in the enclosing batch has validated.
     pub fn route(&self, host: HostRange, device: DeviceRange,
         out: &mut Vec<(usize, HostRange, CuteafdDeviceBuffer)>) -> Result<()> {
+        let start = out.len();
+        self.route_indices(host, device, out)?;
+        for (slot, _, _) in &mut out[start..] {
+            let device_id = self.buffers[*slot].device_id;
+            *slot = self.devices.binary_search(&device_id).expect("registered device");
+        }
+        Ok(())
+    }
+
+    /// Append a complete copy, partitioned by sorted registration index (`0..self.buffers.len()`).
+    /// On error `out` is truncated back to its prior length.
+    pub fn route_indices(&self, host: HostRange, device: DeviceRange,
+        out: &mut Vec<(usize, HostRange, CuteafdDeviceBuffer)>) -> Result<()> {
         ensure!(host.bytes == device.bytes, "copy length mismatch");
         let end = device.addr.checked_add(device.bytes as u64).context("snapshot copy address overflow")?;
         host.offset.checked_add(host.bytes).context("snapshot host offset overflow")?;
+        let start = out.len();
         let mut address = device.addr;
         while address < end {
             let index = self.buffers.partition_point(|buffer| buffer.ptr as u64 <= address);
-            let buffer = index.checked_sub(1).and_then(|index| self.buffers.get(index))
-                .context("snapshot copy address is not registered")?;
+            let Some(buf_idx) = index.checked_sub(1) else {
+                out.truncate(start);
+                anyhow::bail!("snapshot copy address is not registered");
+            };
+            let Some(buffer) = self.buffers.get(buf_idx) else {
+                out.truncate(start);
+                anyhow::bail!("snapshot copy address is not registered");
+            };
             let limit = buffer.ptr as u64 + buffer.bytes as u64;
-            ensure!(address < limit, "snapshot copy crosses an unregistered address gap");
+            if address >= limit {
+                out.truncate(start);
+                anyhow::bail!("snapshot copy crosses an unregistered address gap");
+            }
             let bytes = (end.min(limit) - address) as usize;
-            let rank = self.devices.binary_search(&buffer.device_id).expect("registered device");
-            out.push((rank, HostRange { chunk: host.chunk,
+            out.push((buf_idx, HostRange { chunk: host.chunk,
                 offset: host.offset + (address - device.addr) as usize, bytes },
                 CuteafdDeviceBuffer { ptr: address as *mut std::ffi::c_void, bytes, ..*buffer }));
             address += bytes as u64;

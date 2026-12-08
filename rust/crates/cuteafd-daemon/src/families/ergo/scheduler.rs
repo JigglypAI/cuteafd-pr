@@ -6,7 +6,7 @@ use super::prefix::{ErgoPrefix, RankCache};
 use crate::shared::{
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
-    prefix::{CudaCopyEngine, PrefixArgs, Reader},
+    prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{Encoder, scheduler as common},
     token_io::{DeviceLogits, SelectPlacement, TokenSelector},
@@ -511,7 +511,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         &self,
         args: &PrefixArgs,
         lanes: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, ()>)> {
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ErgoPrefix::create_cache(
             self.cfg,
             self.caches,

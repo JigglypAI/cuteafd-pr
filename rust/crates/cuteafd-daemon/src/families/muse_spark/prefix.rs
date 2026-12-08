@@ -107,7 +107,7 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         }
         let mark = usize::try_from(state.mark_bytes())?;
         let arenas = if slots > 0 {
-            ranks.iter().map(|r| Allocation::new(Device { library, id: r.device.id },
+            ranks.iter().map(|r| Allocation::dmabuf_exportable(Device { library, id: r.device.id },
                 (slots * mark).max(256), Tag::prefix("muse/prefix-marks")).map(Rc::new))
                 .collect::<Result<Vec<_>>>()?
         } else { Vec::new() };

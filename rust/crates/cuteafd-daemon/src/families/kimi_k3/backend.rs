@@ -1,6 +1,6 @@
 //! Text-only target and opt-in native MLA adapter to the shared scheduler.
 use super::{engine::Engine, prefix::{KimiPrefix, Placement}};
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs, Toggle},
     qwen::scheduler::{self, Backend}, token_io::DeviceLogits};
 use anyhow::{ensure, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -54,14 +54,14 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn message_starts(&self) -> &[&str] { &["<|open|>"] }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.engine.library() }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
-    fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, Self::Meta>)> {
+    fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, Self::Meta>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Kimi restores exact KDA/MLA snapshots only");
         let score_rows = self.geometry.decode_rows;
         let args = args.with_scoring(score_rows, self.geometry.prefill_rows, self.geometry.vocab_size)?;
         let family = self.engine.prefix_family()?;
         let layout = family.layout();
         let host = self.engine.host_prefix.clone().map(|config|
-            CudaCopyEngine::registered_retained(self.library(), family.snapshot_owners(), family.snapshot_retained()).map(|copy| (config, copy)))
+            HostCopyEngine::registered_retained(self.library(), family.snapshot_owners(), family.snapshot_retained()).map(|copy| (config, copy)))
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(),
@@ -386,7 +386,7 @@ mod tests {
         let tokens = (0..131).map(|i| source[i % source.len()]).collect::<Vec<_>>();
         let build = |slot| move |units| Placement { media_spans: Vec::new(), units, slot, len: 0, state_len: 0 };
         let chunk = layout.mark_bytes.max(layout.page_bytes) as u64;
-        let copy = CudaCopyEngine::registered_retained(backend.library(), family.snapshot_owners(), family.snapshot_retained())?;
+        let copy = HostCopyEngine::registered_retained(backend.library(), family.snapshot_owners(), family.snapshot_retained())?;
         let mut cache = PrefixCache::new(layout, PrefixConfig {
             entries: 4, mark_slots: family.slots(), keep_logits: true, min_tokens: 1,
         }, Some((Config { bytes: chunk * 12, chunk_bytes: chunk, min_tokens: 1,

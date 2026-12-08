@@ -17,7 +17,7 @@
 //!   restored prefix does not have).
 use super::{engine::RankResources, experts::{SparkExperts, WaveSegment, WaveStep}, forward, prefill::{MusePrefill, PrefillCall},
     prefix::{MusePrefix, Placement}, step::{StepMetadata, StepSequence}};
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs, Toggle},
     qwen::scheduler::{self, Backend}, token_io::{DeviceLogits, TokenEmbedding}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -367,7 +367,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     fn message_starts(&self) -> &[&str] { &[cuteafd_api::openai::chat::muse::START] }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
-    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, ()>)> {
+    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Muse restores exact frontiers only");
         let family = MusePrefix::new(self.cfg, self.ranks, &self.streams, self.slots as u64, self.pages,
             args.mark_rule(lanes).slots(super::prefix::mark_bytes_with_sliding_format(self.cfg, self.ranks.len(), self.ranks[0].kv.sliding_format)?))?;
@@ -376,7 +376,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
         let mut admitted = args.clone();
         admitted.host_cache_bytes = crate::shared::prefix::budget::HostBudget::Bytes(self.host_prefix_bytes);
         let host = admitted.resolve_host_config(layout, self.context, lanes)?.map(|config|
-            CudaCopyEngine::registered_owned(self.library, family.snapshot_owners()).map(|copy| (config, copy)))
+            HostCopyEngine::registered_owned(self.library, family.snapshot_owners()).map(|copy| (config, copy)))
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(), keep_logits: true,

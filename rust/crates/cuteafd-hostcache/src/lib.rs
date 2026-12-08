@@ -25,6 +25,7 @@ pub mod config;
 pub mod copy;
 pub mod metrics;
 pub mod pool;
+pub mod remote_arena_stub;
 pub mod sim;
 pub mod snapshot;
 

@@ -21,7 +21,7 @@ use super::mtp::MtpSeq;
 use super::engine::{MimoEngine, MimoPlacement, DECODE_ROWS, PAGE_ROWS};
 use super::prefix::MimoPrefix;
 use super::serve_failures::FailureRecipients;
-use crate::shared::prefix::CudaCopyEngine;
+use crate::shared::prefix::HostCopyEngine;
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaReady, MediaWaiter, RequestMedia, MediaKeys};
 use cuteafd_engine::prefix::{After, MarkArena, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
@@ -455,7 +455,7 @@ impl Reserving for Active<'_> {
 
 /// The prefix cache over `engine` (always present: with zero entries it is the page allocator).
 pub(super) fn prefix_cache<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize)
-    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>>)> {
+    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let rows = 64;
     let args = args.with_scoring(rows, rows, engine.cfg.vocab_size)?;
     prefix_cache_with(engine, &args, concurrency, |layout| args.host_config(layout, engine.max_context, concurrency))
@@ -464,7 +464,7 @@ pub(super) fn prefix_cache<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs
 fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize,
     host_config: impl FnOnce(cuteafd_engine::prefix::FamilyLayout)
         -> Result<Option<cuteafd_hostcache::config::Config>>)
-    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>>)> {
+    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let entries = args.prefix_cache_entries;
     let family = MimoPrefix::new_with_draft(engine, |mark| args.mark_rule(concurrency).slots(mark),
         args.prefix_partial == Toggle::On, args.mimo_prefix_draft)?;
@@ -478,7 +478,7 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
         // engine and transport owners now resident, without charging them twice.
         crate::shared::prefix::budget::admit(config.bytes, scoring.scoring_host_bytes,
             args.host_cache_headroom_bytes)?;
-        CudaCopyEngine::registered_owned(engine.library, family.host_owners()).map(|copy| (config, copy))
+        HostCopyEngine::registered_owned(engine.library, family.host_owners()).map(|copy| (config, copy))
     }).transpose()?;
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
     let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
@@ -493,7 +493,7 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
 }
 
 /// Gives a finished or failed sequence's pages, ring and drafter slot back.
-fn release(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>, rings: &mut Vec<i32>,
+fn release(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, rings: &mut Vec<i32>,
     slots: &mut Vec<usize>, placement: &MimoPlacement, slot: Option<usize>) {
     if let Err(error) = cache.release(family, &placement.pages) {
         tracing::error!(%error, "releasing a MiMo sequence's pages");
@@ -904,7 +904,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<CudaCopyEngine<'_>>, placement: &MimoPlacement| {
+                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>>, placement: &MimoPlacement| {
                     if let Some(prompt) = &prompt {
                         let after = logits.as_deref().map_or_else(After::default, |l| After::from_logits(l, true));
                         cache.capture_session(session.clone());
@@ -1093,7 +1093,7 @@ impl LaneCommit for DraftContext<'_, '_> {
 async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draft: bool,
     lane: &mut DecodeLane, active: &mut Vec<Active<'_>>,
     shared: &mut Option<DraftPolicy>, selector: &mut TokenSelector<'_>,
-    family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>, free_rings: &mut Vec<i32>,
+    family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, free_rings: &mut Vec<i32>,
     free_slots: &mut Vec<usize>, failures: &mut FailureRecipients,
     trace: &mut Option<crate::shared::speculation_trace::Trace>, cycle: Instant) -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
@@ -1357,7 +1357,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<CudaCopyEngine<'_>>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
+    cache: &PrefixCache<HostCopyEngine<'_>>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, reserve: &Reserve, stalled: usize) {
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1551,7 +1551,7 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
 }
 
 fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
-    cache: &mut PrefixCache<CudaCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
+    cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
     let timer = Instant::now();
     for p in group.iter() {
@@ -1627,7 +1627,7 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
 }
 
 fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
-    cache: &mut PrefixCache<CudaCopyEngine<'_>>, selector: &mut TokenSelector<'_>, p: &mut Prefill<'_>)
+    cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, p: &mut Prefill<'_>)
     -> Result<Chunk> {
     if p.done == p.tokens.len() {
         return Ok(Chunk::Done);
@@ -1666,7 +1666,7 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     complete_prefill_chunk(family, cache, p)
 }
 
-fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>,
+fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     p: &mut Prefill<'_>) -> Result<Chunk> {
     // Intermediate snapshot points this chunk reaches (off unless configured).
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {

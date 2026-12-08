@@ -60,6 +60,70 @@ struct MockQp {
     fail_drain_qp: bool,
 }
 
+#[derive(Debug, Clone)]
+struct MockLocalRegion {
+    bytes: Vec<u8>,
+    /// True for RO=1 read-source-only MRs (restricted to RDMA_WRITE source reads per RFC §1).
+    relaxed_read_source: bool,
+}
+
+/// Shared in-memory local device region store for multi-rank CPU tests (models multiple Spark
+/// rank QP sets sharing one coordinator HCA protection domain over GPU VRAM).
+#[derive(Clone, Default)]
+pub struct MockLocalMemory {
+    regions: Arc<Mutex<BTreeMap<u32, MockLocalRegion>>>,
+    /// Optional aliasing map: maps an RO=1 region ID to its backing RO=0 region ID so writes from
+    /// an RO=1 alias read the exact same simulated GPU VRAM bytes as the RO=0 landing region!
+    aliases: Arc<Mutex<BTreeMap<u32, (u32, bool)>>>,
+}
+
+impl MockLocalMemory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_region(&self, region_id: u32, bytes: usize) {
+        self.regions.lock().unwrap().insert(
+            region_id,
+            MockLocalRegion {
+                bytes: vec![0u8; bytes],
+                relaxed_read_source: false,
+            },
+        );
+    }
+
+    /// Registers an RO=1 read-source alias over an existing `backing_region_id`.
+    pub fn insert_ro1_alias(&self, alias_region_id: u32, backing_region_id: u32) {
+        self.aliases
+            .lock()
+            .unwrap()
+            .insert(alias_region_id, (backing_region_id, true));
+    }
+
+    pub fn write(&self, region_id: u32, offset: usize, data: &[u8]) {
+        let mut map = self.regions.lock().unwrap();
+        let region = map.get_mut(&region_id).expect("mock shared local region");
+        region.bytes[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    pub fn read(&self, region_id: u32, offset: usize, len: usize) -> Vec<u8> {
+        let map = self.regions.lock().unwrap();
+        let region = map.get(&region_id).expect("mock shared local region");
+        region.bytes[offset..offset + len].to_vec()
+    }
+
+    fn resolve_access(&self, region_id: u32) -> Option<(u32, bool)> {
+        if let Some(&(backing, ro1)) = self.aliases.lock().unwrap().get(&region_id) {
+            return Some((backing, ro1));
+        }
+        self.regions
+            .lock()
+            .unwrap()
+            .get(&region_id)
+            .map(|r| (region_id, r.relaxed_read_source))
+    }
+}
+
 /// Pure-CPU in-memory one-sided RDMA mock backend that copies real bytes between local
 /// host regions and a remote arena buffer while deterministically modeling SQ ordering,
 /// partial posts, coalesced completions, unsignaled WRITE chains, mid-chain errors,
@@ -69,6 +133,7 @@ pub struct MockRemoteArenaBackend {
     window_per_qp: usize,
     max_msg_sz: u32,
     local_regions: BTreeMap<u32, Vec<u8>>,
+    shared_local: Option<MockLocalMemory>,
     remote_arena: Vec<u8>,
     remote_rkey: u32,
     cq: VecDeque<CuteafdRemoteArenaWc>,
@@ -77,6 +142,7 @@ pub struct MockRemoteArenaBackend {
     pub auto_execute_on_post: bool,
     pub destroyed: bool,
     fail_destroy_set: bool,
+    pub posted_local_regions: Vec<(RemoteArenaOpcode, u32)>,
 }
 
 impl MockRemoteArenaBackend {
@@ -102,6 +168,7 @@ impl MockRemoteArenaBackend {
             window_per_qp,
             max_msg_sz: 64 * 1024 * 1024,
             local_regions,
+            shared_local: None,
             remote_arena: vec![0u8; remote_bytes],
             remote_rkey: 0x55aa_0001,
             cq: VecDeque::new(),
@@ -110,6 +177,42 @@ impl MockRemoteArenaBackend {
             auto_execute_on_post: true,
             destroyed: false,
             fail_destroy_set: false,
+            posted_local_regions: Vec::new(),
+        }
+    }
+
+    /// Creates a mock backend backed by a shared [`MockLocalMemory`] across multiple Spark ranks.
+    pub fn with_shared_local(
+        num_qps: usize,
+        window_per_qp: usize,
+        shared_local: MockLocalMemory,
+        remote_bytes: usize,
+        remote_rkey: u32,
+    ) -> Self {
+        let qps = (0..num_qps)
+            .map(|i| MockQp {
+                qp_num: 1000 + i as u32,
+                errored: false,
+                sq: VecDeque::new(),
+                drop_marker_flush: false,
+                fail_drain_qp: false,
+            })
+            .collect();
+        Self {
+            qps,
+            window_per_qp,
+            max_msg_sz: 64 * 1024 * 1024,
+            local_regions: BTreeMap::new(),
+            shared_local: Some(shared_local),
+            remote_arena: vec![0u8; remote_bytes],
+            remote_rkey,
+            cq: VecDeque::new(),
+            faults: VecDeque::new(),
+            trace: Arc::new(Mutex::new(Vec::new())),
+            auto_execute_on_post: true,
+            destroyed: false,
+            fail_destroy_set: false,
+            posted_local_regions: Vec::new(),
         }
     }
 
@@ -197,6 +300,25 @@ impl MockRemoteArenaBackend {
     }
 
     fn execute_copy(&mut self, entry: &MockSqEntry) {
+        if let Some(shared) = &self.shared_local {
+            let (backing_id, _ro1) = shared
+                .resolve_access(entry.local_region)
+                .expect("valid shared mock local region");
+            let mut regions = shared.regions.lock().unwrap();
+            let local = &mut regions.get_mut(&backing_id).expect("backing local region").bytes;
+            match entry.opcode {
+                RemoteArenaOpcode::Write => {
+                    self.remote_arena[entry.remote_offset..entry.remote_offset + entry.bytes]
+                        .copy_from_slice(&local[entry.local_offset..entry.local_offset + entry.bytes]);
+                }
+                RemoteArenaOpcode::Read => {
+                    local[entry.local_offset..entry.local_offset + entry.bytes].copy_from_slice(
+                        &self.remote_arena[entry.remote_offset..entry.remote_offset + entry.bytes],
+                    );
+                }
+            }
+            return;
+        }
         let local = self
             .local_regions
             .get_mut(&entry.local_region)
@@ -250,6 +372,29 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
                 requested,
                 detail: "mock QP destroyed or in ERR state".into(),
             });
+        }
+        if let Some(shared) = &self.shared_local {
+            for op in ops {
+                let Some((_, ro1)) = shared.resolve_access(op.local_region) else {
+                    return Err(BackendPostError {
+                        posted: 0,
+                        requested,
+                        detail: format!("unknown shared local region {}", op.local_region),
+                    });
+                };
+                // RFC §1 / remote_arena.cc:385: RO=1 read-source regions are restricted to WRITE only.
+                if ro1 && opcode == RemoteArenaOpcode::Read {
+                    return Err(BackendPostError {
+                        posted: 0,
+                        requested,
+                        detail: format!(
+                            "RO=1 region {} cannot be used as RDMA_READ landing",
+                            op.local_region
+                        ),
+                    });
+                }
+                self.posted_local_regions.push((opcode, op.local_region));
+            }
         }
 
         // Check partial post fault first.
@@ -417,6 +562,9 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
     }
 
     fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+        if self.destroyed {
+            return Ok(());
+        }
         if self.fail_destroy_set {
             self.trace
                 .lock()

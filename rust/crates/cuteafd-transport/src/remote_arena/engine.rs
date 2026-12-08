@@ -276,6 +276,9 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     window: CreditWindow,
     config: EngineConfig,
     state: EngineState,
+    /// True iff `fail_and_drain` proved full DMA quiescence (every QP drained, every marker
+    /// flushed, zero residual WRs, and QP set destroyed).
+    drain_quiescent: bool,
     failure_sink: FailureSink,
     next_transfer_id: u64,
     next_qp_cursor: usize,
@@ -304,6 +307,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             window,
             config,
             state: EngineState::Active,
+            drain_quiescent: false,
             failure_sink,
             next_transfer_id: 1,
             next_qp_cursor: 0,
@@ -319,6 +323,12 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, EngineState::Terminal { .. })
+    }
+
+    /// Returns `true` iff this engine is terminal AND `#408` drain proved full DMA quiescence
+    /// (all QPs transitioned to ERR, all markers flushed, zero residual WRs, QP set destroyed).
+    pub fn is_drain_quiescent(&self) -> bool {
+        self.is_terminal() && self.drain_quiescent
     }
 
     pub fn backend(&self) -> &B {
@@ -786,6 +796,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
         // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
         let quiescent = drain_notes.is_empty();
+        self.drain_quiescent = quiescent;
         let full_reason = if quiescent {
             reason
         } else {

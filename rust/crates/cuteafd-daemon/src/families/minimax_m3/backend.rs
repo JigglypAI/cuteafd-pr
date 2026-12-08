@@ -1,7 +1,7 @@
 //! Text-only MiniMax adapter; admission, lanes and selection stay in the shared scheduler.
 use super::{cache::{Placement, PAGE_ROWS}, engine::{Requests, ServingPrefill, ServingRequest},
     prefix::MiniMaxPrefix, owners::Owners};
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs, Toggle},
     prefill_packing::{Limits, MemberOutcome}, probe,
     qwen::scheduler::{self, Backend}, token_io::{DeviceLogits, TokenSelector}};
 use anyhow::{ensure, Context, Result};
@@ -361,12 +361,12 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         Ok(())
     }
     fn prefix_cache(&self, args: &PrefixArgs, concurrency: usize)
-        -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+        -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         self.idle()?;
         validate_prefix_concurrency(concurrency, self.geometry().slots)?;
         ensure!(args.prefix_partial == Toggle::Off, "MiniMax requires exact prefix restores");
         let family = self.owners.storage.prefix.clone();
-        let host = self.host.clone().map(|config| CudaCopyEngine::registered_owned(self.library(),
+        let host = self.host.clone().map(|config| HostCopyEngine::registered_owned(self.library(),
             family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let layout = family.layout();
@@ -1226,7 +1226,7 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let (bank, family) = family(&library)?;
-        let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(family.layout(), PrefixConfig {
+        let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(family.layout(), PrefixConfig {
             entries: 8, mark_slots: 0, keep_logits: true, min_tokens: 1 }, None)?;
         let tokens = (0..end).map(|i| (i * 73 + i / 7) as u32 % 251).collect::<Vec<_>>();
         let mut original = cache.admit(&family, &tokens[..65], 256, false,

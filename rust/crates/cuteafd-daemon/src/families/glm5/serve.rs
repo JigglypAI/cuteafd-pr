@@ -20,7 +20,7 @@ use super::engine::{GlmEngine, GlmPlacement, DECODE_ROWS, PAGE_ROWS};
 use crate::shared::kv_reserve::{reserved_drafts, Holding, Reserve, Reserving};
 use cuteafd_engine::reserve::Lease;
 use super::prefix::GlmPrefix;
-use crate::shared::prefix::CudaCopyEngine;
+use crate::shared::prefix::HostCopyEngine;
 use crate::shared::prefix::{PrefixArgs, Toggle};
 use crate::shared::probe;
 use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
@@ -477,27 +477,21 @@ impl Active<'_> {
 
 /// The prefix cache over `engine` (always present: with zero entries it is the page allocator).
 fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurrency: usize)
-    -> Result<(GlmPrefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>>)> {
+    -> Result<(GlmPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     let entries = args.prefix_cache_entries;
     let family = GlmPrefix::new(engine, args.prefix_partial == Toggle::On, engine.draft_window_marks)?;
-    let template = engine.paged_buffers().iter().find_map(|(records, _)| records.map(|(buffer, _)| buffer))
-        .context("GLM has no latent-owning layers")?;
-    // The pinned host tier: one GPU's pages, or under context each page from its owner
-    // (both GPUs' pools registered, so every copy runs on its owner's copy streams). A heads
-    // split keeps replicated pages on both GPUs and stays device-resident.
+    // The host tier routes every page/mark through registered `Regions` on its owning GPU
+    // (1 or 2 GPUs). A heads split keeps replicated pages on both GPUs and stays device-resident.
     let host = if engine.ranks() > 1 && !engine.context_kv() && !engine.layers_kv() {
         if args.host_cache_bytes.enabled() && args.prefix_cache_entries > 0 {
             tracing::warn!("GLM heads split: the prefix cache's host tier is off (device-resident snapshots only)");
         }
         None
-    } else if engine.ranks() > 1 {
+    } else {
         // SAFETY of the registration: the engine (and its pools) outlives the cache, which
         // `schedule` drops first.
         engine.admitted_host_config.clone().map(|config|
-            CudaCopyEngine::registered(engine.library, &family.buffers()).map(|copy| (config, copy))).transpose()?
-    } else {
-        engine.admitted_host_config.clone().map(|config|
-            CudaCopyEngine::new(engine.library, template).map(|copy| (config, copy))).transpose()?
+            HostCopyEngine::registered(engine.library, &family.buffers()).map(|copy| (config, copy))).transpose()?
     };
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
     let layout = family.layout();
@@ -513,7 +507,7 @@ fn prefix_cache<'e, 'a>(engine: &'e GlmEngine<'a>, args: &PrefixArgs, _concurren
 }
 
 /// Gives a finished or failed sequence's pages and drafter slot back.
-fn release(family: &GlmPrefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>, slots: &mut Vec<usize>,
+fn release(family: &GlmPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, slots: &mut Vec<usize>,
     placement: &GlmPlacement, slot: Option<usize>) {
     if let Err(error) = cache.release(family, &placement.pages) {
         tracing::error!(%error, "releasing a GLM sequence's pages");
@@ -530,7 +524,7 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
 }
 
 fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
-    cache: &mut PrefixCache<CudaCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
+    cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
     let timer = Instant::now();
     for p in group.iter() {
@@ -606,7 +600,7 @@ fn prefill_group(engine: &GlmEngine<'_>, family: &GlmPrefix<'_, '_>,
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<CudaCopyEngine<'_>>, reserve: &Reserve, stalled: usize) {
+    cache: &PrefixCache<HostCopyEngine<'_>>, reserve: &Reserve, stalled: usize) {
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
         crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
@@ -1006,7 +1000,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 let prompt = (resume < p.tokens.len()).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<CudaCopyEngine<'_>>, placement: &GlmPlacement| {
+                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>>, placement: &GlmPlacement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         cache.capture_session(session.clone());
                         if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
@@ -1213,7 +1207,7 @@ impl probe::verify_timing::VerifyTarget for TimingTarget<'_, '_, '_, '_> {
 /// every page goes back before the next request.
 #[allow(clippy::too_many_arguments)]
 fn verify_timing<'a>(engine: &GlmEngine<'_>, opened: &Opened, family: &GlmPrefix<'_, 'a>,
-    cache: &mut PrefixCache<CudaCopyEngine<'a>>, selector: &mut TokenSelector<'_>, transport: Option<&mut SparkLink<'_>>,
+    cache: &mut PrefixCache<HostCopyEngine<'a>>, selector: &mut TokenSelector<'_>, transport: Option<&mut SparkLink<'_>>,
     runtime: &tokio::runtime::Runtime, job: NativeRequest, tokens: Vec<u32>,
     timing: Result<cuteafd_api::openai::probe::verify_timing::VerifyTiming>) {
     let probe = job.probe.clone().expect("verify timing is a probe");
@@ -1255,7 +1249,7 @@ fn verify_timing<'a>(engine: &GlmEngine<'_>, opened: &Opened, family: &GlmPrefix
 async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Opened,
     transport: &mut Option<&mut SparkLink<'_>>, runtime: &tokio::runtime::Runtime, phases: &mut [f64; 8],
     active: &mut Vec<Active<'_>>, shared: &mut Option<DraftPolicy>,
-    selector: &mut TokenSelector<'_>, family: &GlmPrefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>,
+    selector: &mut TokenSelector<'_>, family: &GlmPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     free_slots: &mut Vec<usize>, trace: Option<&crate::shared::speculation_trace::Trace>,
     trace_round: &mut u64) -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();

@@ -1,6 +1,6 @@
 //! Dense target adapter for the shared Qwen request lifecycle.
 use super::engine::{DenseEngine, DenseMark, prefix::{DensePrefix, Placement}};
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs, Toggle},
     qwen::scheduler::{self, Backend}, speculation::target::{AcceptedPrefix, BlockVerifyTarget, VerifyRequest, VerifyRow},
     token_io::DeviceLogits};
 use anyhow::{ensure, Context, Result};
@@ -196,7 +196,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
     }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
-    fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+    fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(args.prefix_partial == Toggle::Off, "dense Qwen supports exact prefix frontiers only");
         let family = if let Some(mtp) = &self.mtp { DensePrefix::with_mtp(self.engine, mtp.clone())? }
             else { DensePrefix::with_draft(self.engine, self.drafter.clone())? };
@@ -205,7 +205,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         let args = &args.with_scoring(shape.decode_rows,
             shape.prefill_rows, shape.vocab_size)?;
         let host = self.engine.borrow().admitted_host_config.clone().map(|config|
-            CudaCopyEngine::registered_retained(self.library, family.snapshot_owners(),
+            HostCopyEngine::registered_retained(self.library, family.snapshot_owners(),
                 self.drafter.iter().cloned().map(|draft| draft as Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>)
                     .chain(self.mtp.iter().cloned().map(|mtp| mtp as Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>))
                     .collect()).map(|copy| (config, copy))).transpose()?;

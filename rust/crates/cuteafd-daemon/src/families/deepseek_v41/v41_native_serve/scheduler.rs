@@ -223,7 +223,7 @@ pub(super) fn prepare_prefix_cache<'a>(lib: &'a NativeLibrary, args: &crate::cli
             tracing::warn!(conversations_50k, desired = args.concurrency + 4,
                 "host prefix quota holds fewer 50K conversations than concurrency plus four");
         }
-        let engine = crate::shared::prefix::CudaCopyEngine::registered_with_owners(lib,
+        let engine = crate::shared::prefix::HostCopyEngine::registered_with_owners(lib,
             &requests.cache().source_buffers(), arenas.owners())?;
         tracing::info!(target: "cuteafd::host_cache", config = ?config, "host snapshot cache enabled");
         Some((config, engine))

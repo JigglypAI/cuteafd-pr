@@ -13,7 +13,7 @@
 use super::pool::Placement;
 use super::prefix::Dsv4Prefix;
 use super::{with_engine, EngineArgs};
-use crate::shared::prefix::CudaCopyEngine;
+use crate::shared::prefix::HostCopyEngine;
 use crate::shared::prefix::{PrefixArgs, Toggle};
 use crate::shared::probe;
 use crate::shared::console;
@@ -550,30 +550,26 @@ fn mark_slots(engine: &super::engine::Engine<'_>, args: &PrefixArgs, mark: usize
 /// The prefix cache over `engine` (always present: with zero entries it is the unit allocator).
 fn prefix_cache<'e, 'a>(engine: &'e super::engine::Engine<'a>, args: &PrefixArgs,
     host_config: Option<cuteafd_hostcache::config::Config>)
-    -> Result<(Dsv4Prefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>>)> {
+    -> Result<(Dsv4Prefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
     anyhow::ensure!(args.prefix_partial == Toggle::Off,
         "DeepSeek V4 restores exact snapshots only (window and compressor state)");
     let entries = args.prefix_cache_entries;
     let family = Dsv4Prefix::new(engine, |mark| mark_slots(engine, args, mark))?;
-    // The pinned host tier copies through one GPU's copy engine; a heads split keeps its
-    // (replicated) state on both GPUs, so it keeps device-resident snapshots only. Under context
-    // each unit's C4 pages come from their owner and the replicated bytes from GPU0 (both GPUs'
-    // pools and mark arenas registered, so every copy runs on its owner's copy streams).
+    // The pinned host tier copies through registered `Regions` (1 or 2 GPUs); a heads split keeps
+    // its (replicated) state on both GPUs, so it keeps device-resident snapshots only. Under
+    // context each unit's C4 pages come from their owner and the replicated bytes from GPU0.
     let host = if !cuteafd_loader::placement::families::deepseek_v4::host_marks_enabled(
         engine.ranks(), engine.context_kv(), true) {
         if args.host_cache_bytes.enabled() && args.prefix_cache_entries > 0 {
             tracing::warn!("DeepSeek V4 head split: the prefix cache's host tier is off (device-resident snapshots only)");
         }
         None
-    } else if engine.ranks() > 1 {
+    } else {
         // SAFETY of the registration: the engine (and its pools) outlives the cache, which
         // `schedule` drops first.
         host_config.map(|config|
-            crate::shared::prefix::CudaCopyEngine::registered(engine.library, &family.buffers())
+            HostCopyEngine::registered(engine.library, &family.buffers())
                 .map(|copy| (config, copy))).transpose()?
-    } else {
-        host_config.map(|config| crate::shared::prefix::CudaCopyEngine::new(engine.library, family.template())
-            .map(|copy| (config, copy))).transpose()?
     };
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
     let layout = family.layout();
@@ -589,7 +585,7 @@ fn prefix_cache<'e, 'a>(engine: &'e super::engine::Engine<'a>, args: &PrefixArgs
 }
 
 /// Gives a finished or failed sequence's units and state slot back.
-fn release(family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>, states: &mut Vec<usize>,
+fn release(family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, states: &mut Vec<usize>,
     placement: &Placement) {
     if let Err(error) = cache.release(family, &placement.units) {
         tracing::error!(%error, "releasing a DeepSeek V4 sequence's units");
@@ -600,7 +596,7 @@ fn release(family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(engine: &super::engine::Engine<'_>, stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<CudaCopyEngine<'_>>, reserve: &Reserve, stalled: usize) {
+    cache: &PrefixCache<HostCopyEngine<'_>>, reserve: &Reserve, stalled: usize) {
     if active == 0 && prefilling == 0 { cache.refresh_serving_stats(); }
     let prefix_stats = cache.serving_stats();
     if requests > 0 {
@@ -625,7 +621,7 @@ fn packed_chunk(p: &Prefill<'_>) -> Option<(usize, usize)> {
 }
 
 fn prefill_group(engine: &super::engine::Engine<'_>, loaded: &super::Loaded,
-    family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>,
+    family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     selector: &mut TokenSelector<'_>, transports: &mut [crate::shared::spark_intake::SparkLink<'_>],
     group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
     let timer = Instant::now();
@@ -975,7 +971,7 @@ fn schedule(
                 // The prompt snapshot, taken once the first token is out (it only enqueues copies).
                 let prompt_row = p.prompt_row.take();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<CudaCopyEngine<'_>>, tokens: &[u32], placement: &Placement| {
+                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>>, tokens: &[u32], placement: &Placement| {
                     if let Some(row) = &prompt_row {
                         cache.capture_session(session.clone());
                         if let Err(error) = cache.capture(&family, SnapshotKind::Prompt, tokens, placement,
@@ -1111,7 +1107,7 @@ impl LaneCommit for Committed {
 async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, eos: u32,
     transports: &mut [crate::shared::spark_intake::SparkLink<'_>], runtime: &tokio::runtime::Runtime,
     lane: &mut DecodeLane, active: &mut Vec<Active<'_>>, shared: &mut Option<DraftPolicy>,
-    selector: &mut TokenSelector<'_>, family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<CudaCopyEngine<'_>>,
+    selector: &mut TokenSelector<'_>, family: &Dsv4Prefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     states: &mut Vec<usize>, cycle: Instant) -> Result<Option<Vec<bool>>> {
     let mut tally = console::Step::begin(lease.index());
     let engine_before = tally.live().then(|| engine.profile.borrow().seconds);

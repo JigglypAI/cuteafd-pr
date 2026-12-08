@@ -3,7 +3,7 @@ use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, EncoderClient, MediaKeys, RequestMedia};
 use cuteafd_ffi::NativeLibrary;
-use crate::shared::{prefix::{CudaCopyEngine, PrefixArgs}, token_io::DeviceLogits};
+use crate::shared::{prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
 use std::{cell::RefCell, path::Path};
 
 #[derive(Debug, Clone, Copy)]
@@ -121,7 +121,7 @@ pub(crate) trait Backend<'a> {
     /// admission charges eager sampler storage reserve and reconcile it here.
     fn selector_ready(&self, _selector: &mut TokenSelector<'a>) -> Result<()> { Ok(()) }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize)
-        -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, Self::Meta>)>;
+        -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, Self::Meta>)>;
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)>;
     fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia,
         cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()>;
@@ -645,7 +645,7 @@ mod verify_tests {
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<CudaCopyEngine<'_>, M>, media: &MediaAdmission<Prompt, E>,
+    cache: &PrefixCache<HostCopyEngine<'_>, M>, media: &MediaAdmission<Prompt, E>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, verify: &VerifyStats, reserve: &Reserve, stalled: usize) {
     if active == 0 && prefilling == 0 { cache.refresh_serving_stats(); }
     let prefix_stats = cache.serving_stats();
@@ -935,7 +935,7 @@ pub(crate) fn observe_prefill<T>(body: impl FnOnce() -> Result<T>) -> Result<(T,
 }
 
 fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
-    cache: &mut PrefixCache<CudaCopyEngine<'a>, B::Meta>, selector: &mut TokenSelector<'a>,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, selector: &mut TokenSelector<'a>,
     group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
     use crate::shared::prefill_packing::{member_outcomes, row_shares};
     let timer = Instant::now();
@@ -1437,7 +1437,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<CudaCopyEngine<'_>, B::Meta>, placement: &B::Placement| {
+                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>, B::Meta>, placement: &B::Placement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         cache.capture_session(session.clone());
                         if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
@@ -1642,7 +1642,7 @@ fn draft_room(room: usize, per_sequence: Option<usize>) -> usize {
 async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geometry: &Geometry, drafts: Drafts,
     lane: &mut DecodeLane, active: &mut Vec<Active<'_, B::Placement, B::Draft>>,
     shared: &mut Option<Policy>, selector: &mut TokenSelector<'_>,
-    cache: &mut PrefixCache<CudaCopyEngine<'a>, B::Meta>, family: &B::Prefix, free_slots: &mut Vec<i32>,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, family: &B::Prefix, free_slots: &mut Vec<i32>,
     trace: &mut Option<Trace>, cycle: Instant) -> Result<Option<Vec<bool>>> {
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut tally = console::Step::begin(lease.index());
@@ -2537,7 +2537,7 @@ mod probed_decode_tests {
         }
         fn library(&self) -> &'a NativeLibrary { self.library }
         fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
-        fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(Family, PrefixCache<CudaCopyEngine<'a>, ()>)> {
+        fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
             unreachable!()
         }
         fn prepare(&self, _: NativeRequest, _: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> { unreachable!() }
@@ -2625,7 +2625,7 @@ mod probed_decode_tests {
         ] {
             engine.packed.replace(Some(pass));
             let family = Family::default();
-            let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
                 entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
             let mut receivers = Vec::new();
             let mut group = Vec::new();
@@ -2689,7 +2689,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let geometry = engine.geometry();
         let family = Family::default();
-        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
         let steps = 3;
@@ -2761,7 +2761,7 @@ mod probed_decode_tests {
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default() };
             let geometry = engine.geometry();
             let family = Family::default();
-            let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
                 entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
             let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
             let (mut request, _receive) = request(&dir, 0, None);

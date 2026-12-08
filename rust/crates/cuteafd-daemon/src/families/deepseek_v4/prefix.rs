@@ -120,7 +120,7 @@ impl<'e, 'a> Dsv4Prefix<'e, 'a> {
         let slots = slots(rank_mark_bytes.iter().copied().max().unwrap_or(0));
         let arenas = if slots > 0 {
             rank_mark_bytes.iter().enumerate().map(|(rank, &bytes)| {
-                engine.on(rank, || DeviceAllocation::new(engine.library, (slots * bytes).max(256), PREFIX_MARKS))
+                engine.on(rank, || DeviceAllocation::dmabuf_exportable(engine.library, (slots * bytes).max(256), PREFIX_MARKS))
             }).collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()

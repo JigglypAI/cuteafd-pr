@@ -2,7 +2,7 @@
 use super::{cache::CacheRank, execution::Execution, prefix::{Frontier, Placement, Step5Prefix},
     transaction::{Pending, SequenceRows, Step}};
 use crate::shared::{memory::{device::{Allocation, Device}, Tag},
-    prefix::{CudaCopyEngine, PrefixArgs, Toggle}, qwen::scheduler::{self, Backend},
+    prefix::{HostCopyEngine, PrefixArgs, Toggle}, qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenEmbedding}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -19,7 +19,7 @@ fn verify_kind(speculative: bool) -> cuteafd_transport::ExpertV2SourceKind {
 
 const H: usize = 4096;
 const V: usize = 128896;
-type Evidence<'e, 'a> = Step<'e, 'a, CudaCopyEngine<'a>>;
+type Evidence<'e, 'a> = Step<'e, 'a, HostCopyEngine<'a>>;
 
 #[derive(Debug)]
 struct ImmediateSequence {
@@ -517,7 +517,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize)
-        -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, Frontier>)> {
+        -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, Frontier>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Step-5 supports exact prefix frontiers only");
         let family = Step5Prefix::with_pending(self.ranks.clone(), self.state.pending.clone())?;
         let shape = self.geometry();
@@ -538,7 +538,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
             None => args.host_config(layout, shape.max_context, lanes)?,
         };
         let host = config.map(|config|
-            CudaCopyEngine::registered_owned(self.library, family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
+            HostCopyEngine::registered_owned(self.library, family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };

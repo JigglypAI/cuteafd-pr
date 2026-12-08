@@ -4,7 +4,7 @@ use super::{
     engine::Execution,
 };
 use crate::shared::{
-    prefix::{CudaCopyEngine, PrefixArgs},
+    prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome},
     prefill_pipeline::{sequence_units, Unit, UnitSegment},
     probe,
@@ -400,7 +400,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
         &self,
         args: &PrefixArgs,
         concurrency: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(
             concurrency == self.concurrency && args.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Inkling 2 Mini prefix geometry requires exact admitted frontiers"
@@ -410,7 +410,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             .host
             .clone()
             .map(|config| {
-                CudaCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners())
+                HostCopyEngine::registered_retained(self.library, vec![], self.family.snapshot_owners())
                     .map(|engine| (config, engine))
             })
             .transpose()?;

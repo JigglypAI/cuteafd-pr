@@ -8,7 +8,7 @@ use crate::shared::{
     decode_graph::device::Cycle,
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
-    prefix::{CudaCopyEngine, PrefixArgs, Toggle},
+    prefix::{HostCopyEngine, PrefixArgs, Toggle},
     probe,
     qwen::{
         scheduler::{self, Backend},
@@ -239,7 +239,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         &self,
         args: &PrefixArgs,
         _lanes: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
             "LFM3 convolution requires exact prefix marks"
@@ -259,7 +259,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
                             .chain(r.cache.marks.iter().map(Rc::clone))
                     })
                     .collect();
-                CudaCopyEngine::registered_owned(self.library(), owners).map(|copy| (config, copy))
+                HostCopyEngine::registered_owned(self.library(), owners).map(|copy| (config, copy))
             })
             .transpose()?;
         let conf = PrefixConfig {

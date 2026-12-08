@@ -26,7 +26,7 @@
 use super::engine::{Qwen4Engine, DECODE_ROWS};
 use super::prefix::Qwen4Prefix;
 use super::open;
-use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, prefix::CudaCopyEngine,
+use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
     prefill_share::DecodeShareArgs};
 pub(crate) use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
@@ -290,7 +290,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
 /// The prefix cache over `engine` (always present: with zero entries it is the page allocator),
 /// its mark arena sized for `lanes` decoding sequences.
 fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: usize)
-    -> Result<(Qwen4Prefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>, super::prefix::Frontier>)> {
+    -> Result<(Qwen4Prefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
     let entries = args.prefix_cache_entries;
     let label = match engine.cfg.architecture {
         cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
@@ -299,7 +299,7 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
     let family = Qwen4Prefix::new(engine, |mark| args.mark_rule(lanes).slots(mark))?;
     let host = engine.host_prefix_config.clone().map(|config|
-        CudaCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
+        HostCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
         .transpose()?;
     let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
     let layout = family.layout();
@@ -353,7 +353,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.engine.library }
     fn profile(&self) -> &std::cell::RefCell<[f64; 2]> { &self.engine.profile }
-    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, super::prefix::Frontier>)> {
+    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
         prefix_cache(self.engine, args, lanes)
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>)

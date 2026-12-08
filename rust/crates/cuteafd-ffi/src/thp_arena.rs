@@ -28,18 +28,64 @@ use thiserror::Error;
 /// Linux UAPI `MADV_COLLAPSE` (Linux 6.1+): synchronously collapse anonymous pages into 2 MiB PMDs.
 const MADV_COLLAPSE: libc::c_int = 25;
 
-/// Process-wide lock serializing THP `RLIMIT_MEMLOCK` admission checks through mapping,
-/// `memory_ledger` recording, and unregistered-byte accounting transitions so concurrent arena
-/// allocations cannot race past `RLIMIT_MEMLOCK`.
+/// Process-wide lock serializing THP `RLIMIT_MEMLOCK` admission checks and unregistered-byte
+/// reservation/MR-registration transitions so concurrent arena allocations cannot race past
+/// `RLIMIT_MEMLOCK` or observe transient double-counting against kernel `VmPin`.
+/// Released before slow `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` work so multi-GB allocations
+/// never stall other threads' `set_mr_registered` or drops.
 static THP_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 
-/// Total bytes of live [`ThpHostArena`] allocations not currently pinned in kernel `VmPin`
-/// (newly allocated arenas prior to `ibv_reg_mr`, or arenas temporarily between MR deregistration
+/// Total bytes of live or in-progress [`ThpHostArena`] allocations not currently pinned in kernel
+/// `VmPin` (reserved prior to fault-in/registration, or temporarily between MR deregistration
 /// and re-registration). Disjoint from `/proc/self/status` `VmPin + VmLck`.
 static UNREGISTERED_THP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn thp_admission_lock() -> MutexGuard<'static, ()> {
     THP_ADMISSION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Fail-closed atomic subtraction for `UNREGISTERED_THP_BYTES` (never wraps `u64` in release).
+fn checked_sub_counter(counter: &AtomicU64, bytes: u64, context: &'static str) -> bool {
+    match counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        current.checked_sub(bytes)
+    }) {
+        Ok(_) => true,
+        Err(current) => {
+            tracing::error!(
+                current,
+                requested = bytes,
+                context,
+                "UNREGISTERED_THP_BYTES underflow prevented; counter left unchanged"
+            );
+            false
+        }
+    }
+}
+
+fn sub_unregistered_thp_bytes(bytes: u64, context: &'static str) -> bool {
+    checked_sub_counter(&UNREGISTERED_THP_BYTES, bytes, context)
+}
+
+/// RAII rollback guard for bytes reserved in `UNREGISTERED_THP_BYTES` while slow `mmap`,
+/// fault-in, `MADV_COLLAPSE`, and `smaps` verification run outside `THP_ADMISSION_LOCK`.
+struct UnregisteredReservationGuard {
+    bytes: u64,
+    armed: bool,
+}
+
+impl UnregisteredReservationGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnregisteredReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _admission_guard = thp_admission_lock();
+            sub_unregistered_thp_bytes(self.bytes, "ThpHostArena::allocate rollback");
+        }
+    }
 }
 
 /// Returns the current byte total of live [`ThpHostArena`] allocations not yet accounted in
@@ -728,16 +774,27 @@ impl ThpHostArena {
     }
 
     /// Allocates a strict 2 MiB THP host arena with an explicit `memory_ledger::Tag` and
-    /// injectable [`ThpSystem`] probe. Holds [`THP_ADMISSION_LOCK`] across admission check,
-    /// mapping/THP verification, ledger recording, and unregistered-byte accounting.
+    /// injectable [`ThpSystem`] probe. Checks admission and reserves `UNREGISTERED_THP_BYTES`
+    /// under [`THP_ADMISSION_LOCK`], then releases the lock across slow `mmap`/fault-in/
+    /// `MADV_COLLAPSE`/`smaps` work and rolls back the reservation cleanly on any failure.
     #[track_caller]
     pub fn allocate_with_system(
         tag: Tag,
         bytes: usize,
         sys: &dyn ThpSystem,
     ) -> Result<Self, ThpArenaError> {
-        let _admission_guard = thp_admission_lock();
-        let admission = check_thp_admission_locked(bytes, sys)?;
+        let (admission, reservation_guard) = {
+            let _admission_guard = thp_admission_lock();
+            let admission = check_thp_admission_locked(bytes, sys)?;
+            UNREGISTERED_THP_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
+            (
+                admission,
+                UnregisteredReservationGuard {
+                    bytes: bytes as u64,
+                    armed: true,
+                },
+            )
+        };
         let base_page = admission.base_page_bytes as usize;
         let huge = REMOTE_ARENA_THP_BYTES;
 
@@ -835,7 +892,7 @@ impl ThpHostArena {
         let data = unsafe { NonNull::new_unchecked(inner_addr as *mut u8) };
 
         memory_ledger::record_tagged(Space::Pinned, -1, inner_addr, bytes, tag);
-        UNREGISTERED_THP_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
+        reservation_guard.disarm();
 
         Ok(Self {
             reservation,
@@ -909,15 +966,38 @@ impl ThpHostArena {
         }
         let _admission_guard = thp_admission_lock();
         if registered {
-            let prev = UNREGISTERED_THP_BYTES.fetch_sub(self.bytes as u64, Ordering::AcqRel);
-            debug_assert!(
-                prev >= self.bytes as u64,
-                "UNREGISTERED_THP_BYTES underflow on set_mr_registered(true)"
-            );
+            sub_unregistered_thp_bytes(self.bytes as u64, "ThpHostArena::set_mr_registered(true)");
         } else {
             UNREGISTERED_THP_BYTES.fetch_add(self.bytes as u64, Ordering::AcqRel);
         }
         self.mr_registered = registered;
+    }
+
+    /// Runs an RDMA MR registration (`target_registered = true`) or deregistration
+    /// (`target_registered = false`) serialized with `THP_ADMISSION_LOCK` and updates
+    /// `UNREGISTERED_THP_BYTES` atomically before releasing the lock.
+    ///
+    /// Eliminates any transient double-counting or gap window between kernel `VmPin`
+    /// transitions and `UNREGISTERED_THP_BYTES` for concurrent `RLIMIT_MEMLOCK` checks.
+    pub fn transition_mr_registration<T, E>(
+        &mut self,
+        target_registered: bool,
+        op: impl FnOnce(*mut c_void, usize) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _admission_guard = thp_admission_lock();
+        let result = op(self.data.as_ptr().cast(), self.bytes)?;
+        if self.mr_registered != target_registered {
+            if target_registered {
+                sub_unregistered_thp_bytes(
+                    self.bytes as u64,
+                    "ThpHostArena::transition_mr_registration(true)",
+                );
+            } else {
+                UNREGISTERED_THP_BYTES.fetch_add(self.bytes as u64, Ordering::AcqRel);
+            }
+            self.mr_registered = target_registered;
+        }
+        Ok(result)
     }
 }
 
@@ -925,11 +1005,7 @@ impl Drop for ThpHostArena {
     fn drop(&mut self) {
         if !self.mr_registered {
             let _admission_guard = thp_admission_lock();
-            let prev = UNREGISTERED_THP_BYTES.fetch_sub(self.bytes as u64, Ordering::AcqRel);
-            debug_assert!(
-                prev >= self.bytes as u64,
-                "UNREGISTERED_THP_BYTES underflow on ThpHostArena::drop"
-            );
+            sub_unregistered_thp_bytes(self.bytes as u64, "ThpHostArena::drop");
             self.mr_registered = true;
         }
         let addr = self.data.as_ptr() as usize;
@@ -1333,6 +1409,102 @@ Committed_AS:    10000000 kB\n"
         assert_eq!(unregistered_thp_bytes(), 2 * thp);
 
         drop(ok_arenas);
+        assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    #[test]
+    fn slow_thp_allocation_does_not_block_set_mr_registered_or_drop_and_checked_sub_prevents_wrap() {
+        let _ledger = memory_ledger::test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        let thp = REMOTE_ARENA_THP_BYTES as u64;
+
+        // 1) Fail-closed checked_sub never wraps u64 on underflow.
+        let counter = AtomicU64::new(4096);
+        assert!(!checked_sub_counter(&counter, 8192, "unit_test_underflow"));
+        assert_eq!(counter.load(Ordering::Acquire), 4096);
+        assert!(checked_sub_counter(&counter, 4096, "unit_test_exact"));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        // 2) A slow allocation (sleeping in smaps verification) must NOT hold THP_ADMISSION_LOCK,
+        //    so another thread's `set_mr_registered` and `Drop` finish immediately.
+        let fast_sys = FakeThpSystem::synthetic_thp();
+        let mut existing = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Kv.tag(),
+            REMOTE_ARENA_THP_BYTES,
+            &fast_sys,
+        )
+        .unwrap();
+
+        let mut slow_sys = FakeThpSystem::synthetic_thp();
+        slow_sys.smaps_delay = Some(std::time::Duration::from_millis(80));
+        let entered_smaps = std::sync::atomic::AtomicBool::new(false);
+        struct NotifyingSys<'a> {
+            inner: &'a FakeThpSystem,
+            entered: &'a std::sync::atomic::AtomicBool,
+        }
+        impl ThpSystem for NotifyingSys<'_> {
+            fn base_page_size(&self) -> Result<usize, ThpArenaError> { self.inner.base_page_size() }
+            fn read_thp_enabled(&self) -> Result<String, ThpArenaError> { self.inner.read_thp_enabled() }
+            fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> { self.inner.read_hpage_pmd_size() }
+            fn read_meminfo(&self) -> Result<String, ThpArenaError> { self.inner.read_meminfo() }
+            fn read_zoneinfo(&self) -> Result<String, ThpArenaError> { self.inner.read_zoneinfo() }
+            fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError> { self.inner.read_overcommit_memory() }
+            fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> { self.inner.memlock_limit_bytes() }
+            fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> { self.inner.read_self_status() }
+            fn read_self_smaps(&self) -> Result<String, ThpArenaError> { self.inner.read_self_smaps() }
+            fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
+                self.entered.store(true, Ordering::Release);
+                self.inner.read_self_smaps_for(start, bytes)
+            }
+            unsafe fn collapse_huge_pages(&self, ptr: *mut c_void, bytes: usize) -> Result<(), ThpArenaError> {
+                unsafe { self.inner.collapse_huge_pages(ptr, bytes) }
+            }
+        }
+        let notifying = NotifyingSys {
+            inner: &slow_sys,
+            entered: &entered_smaps,
+        };
+
+        let slow_arena = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                ThpHostArena::allocate_with_system(
+                    RemoteArenaOwner::Engram.tag(),
+                    REMOTE_ARENA_THP_BYTES,
+                    &notifying,
+                )
+            });
+            while !entered_smaps.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // While slow allocation is inside smaps_delay, both reservation bytes are already
+            // visible (2 * thp), and set_mr_registered + drop complete without blocking 80 ms!
+            assert_eq!(unregistered_thp_bytes(), 2 * thp);
+            let t0 = std::time::Instant::now();
+            existing.set_mr_registered(true);
+            existing.set_mr_registered(false);
+            drop(existing);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(40),
+                "set_mr_registered/drop blocked behind slow allocation ({elapsed:?})"
+            );
+            assert_eq!(unregistered_thp_bytes(), thp);
+            handle.join().unwrap().unwrap()
+        });
+        assert_eq!(unregistered_thp_bytes(), thp);
+
+        // 3) transition_mr_registration leaves state untouched on Err and updates atomically on Ok.
+        let mut slow_arena = slow_arena;
+        let err: Result<(), &str> = slow_arena.transition_mr_registration(true, |_, _| Err("boom"));
+        assert!(err.is_err());
+        assert!(!slow_arena.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), thp);
+        slow_arena
+            .transition_mr_registration::<(), &str>(true, |_, _| Ok(()))
+            .unwrap();
+        assert!(slow_arena.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), 0);
+        drop(slow_arena);
         assert_eq!(unregistered_thp_bytes(), 0);
     }
 

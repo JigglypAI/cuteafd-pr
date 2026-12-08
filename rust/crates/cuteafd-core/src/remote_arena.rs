@@ -172,12 +172,133 @@ pub enum RemoteArenaContractError {
     UnsupportedHugePageSize { expected: u64, actual: u64 },
     #[error("invalid host base page size {page_bytes}")]
     InvalidBasePageSize { page_bytes: u64 },
+    #[error("RemoteArena requires at least one Spark rank (got {ranks})")]
+    InvalidRankCount { ranks: usize },
+    #[error("RemoteArena max_msg_bytes must be positive (got {bytes})")]
+    InvalidMaxMsgBytes { bytes: usize },
+    #[error(
+        "striped extent [{flat_offset}, +{bytes}) exceeds rank {rank} arena capacity ({rank_arena_bytes} B)"
+    )]
+    ExtentOutOfBounds {
+        flat_offset: u64,
+        bytes: usize,
+        rank: usize,
+        rank_arena_bytes: u64,
+    },
     #[error("RemoteArena arithmetic overflow")]
     Overflow,
     #[error("invalid RemoteArena Engram column layout: {detail}")]
     InvalidColumnLayout { detail: String },
     #[error("RemoteArena Engram row {row} out of range for layer {layer} ({rows} rows)")]
     RowOutOfRange { layer: usize, row: u64, rows: u64 },
+}
+
+/// One contiguous RDMA slice produced by splitting a flat virtual extent at 2 MiB stripe
+/// boundaries and `max_msg_bytes` (RFC #425 R2 §4a, N3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripeSlice {
+    pub rank: usize,
+    pub remote_offset: u64,
+    pub offset_in_extent: usize,
+    pub bytes: usize,
+}
+
+/// Maps a flat virtual offset (`chunk_id * chunk_bytes + offset`) to `(rank, remote_offset,
+/// bytes_to_stripe_end)` using 2 MiB round-robin striping across `num_ranks` Spark ranks
+/// (RFC #425 R2 §4a, N3).
+pub fn stripe_location(
+    flat_offset: u64,
+    num_ranks: usize,
+) -> Result<(usize, u64, u64), RemoteArenaContractError> {
+    if num_ranks == 0 {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
+    let ranks = num_ranks as u64;
+    let stripe_index = flat_offset / stripe;
+    let offset_in_stripe = flat_offset % stripe;
+    let rank = (stripe_index % ranks) as usize;
+    let rank_stripe = stripe_index / ranks;
+    let remote_offset = rank_stripe
+        .checked_mul(stripe)
+        .and_then(|base| base.checked_add(offset_in_stripe))
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let stripe_remaining = stripe - offset_in_stripe;
+    Ok((rank, remote_offset, stripe_remaining))
+}
+
+/// Splits a flat virtual extent `[flat_offset, flat_offset + bytes)` at 2 MiB stripe boundaries
+/// and `max_msg_bytes`, appending every slice to `out`. On error `out` is restored to its prior
+/// length so callers never observe partial splits.
+pub fn split_striped_extent(
+    flat_offset: u64,
+    bytes: usize,
+    num_ranks: usize,
+    rank_arena_bytes: u64,
+    max_msg_bytes: usize,
+    out: &mut Vec<StripeSlice>,
+) -> Result<(), RemoteArenaContractError> {
+    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
+    if num_ranks == 0 {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    if rank_arena_bytes == 0 || rank_arena_bytes % stripe != 0 {
+        return Err(RemoteArenaContractError::UnalignedArenaSize {
+            bytes: rank_arena_bytes,
+            thp_bytes: stripe,
+        });
+    }
+    if max_msg_bytes == 0 {
+        return Err(RemoteArenaContractError::InvalidMaxMsgBytes { bytes: 0 });
+    }
+    flat_offset
+        .checked_add(bytes as u64)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    if bytes == 0 {
+        return Ok(());
+    }
+
+    let initial_len = out.len();
+    let mut consumed = 0usize;
+    while consumed < bytes {
+        let cur_flat = flat_offset + consumed as u64;
+        let (rank, remote_offset, stripe_rem) = match stripe_location(cur_flat, num_ranks) {
+            Ok(v) => v,
+            Err(err) => {
+                out.truncate(initial_len);
+                return Err(err);
+            }
+        };
+        let remaining = bytes - consumed;
+        let piece_u64 = (remaining as u64)
+            .min(stripe_rem)
+            .min(max_msg_bytes as u64);
+        let piece = piece_u64 as usize;
+        let remote_end = match remote_offset.checked_add(piece_u64) {
+            Some(end) => end,
+            None => {
+                out.truncate(initial_len);
+                return Err(RemoteArenaContractError::Overflow);
+            }
+        };
+        if remote_end > rank_arena_bytes {
+            out.truncate(initial_len);
+            return Err(RemoteArenaContractError::ExtentOutOfBounds {
+                flat_offset,
+                bytes,
+                rank,
+                rank_arena_bytes,
+            });
+        }
+        out.push(StripeSlice {
+            rank,
+            remote_offset,
+            offset_in_extent: consumed,
+            bytes: piece,
+        });
+        consumed += piece;
+    }
+    Ok(())
 }
 
 /// Models NIC/kernel registration metadata overhead (`remote-arena/registration`) strictly as
@@ -1100,5 +1221,59 @@ mod tests {
         assert_eq!(EngramPlacementMode::from_str("spark").unwrap(), EngramPlacementMode::Spark);
         assert!(EngramPlacementMode::from_str("AUTO").is_err());
         assert!(EngramPlacementMode::from_str("remote").is_err());
+    }
+
+    #[test]
+    fn striped_extent_splitting_is_bijective_and_balanced_across_ranks() {
+        let s = REMOTE_ARENA_STRIPE_BYTES as u64;
+        // Single-rank identity mapping across multiple 2 MiB stripes.
+        let mut out = Vec::new();
+        split_striped_extent(s - 512, 2048, 1, 2 * s, 64 << 20, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                StripeSlice {
+                    rank: 0,
+                    remote_offset: s - 512,
+                    offset_in_extent: 0,
+                    bytes: 512,
+                },
+                StripeSlice {
+                    rank: 0,
+                    remote_offset: s,
+                    offset_in_extent: 512,
+                    bytes: 1536,
+                },
+            ]
+        );
+
+        // 6 ranks, 2 stripes (4 MiB) per rank = 24 MiB cluster; extent crossing 3 stripe boundaries
+        // and bounded by max_msg_bytes = 1 MiB.
+        out.clear();
+        let start = s + (s / 2); // stripe 1 (rank 1), offset 1 MiB
+        let len = (3 * s) as usize; // spans stripes 1 (1 MiB), 2 (2 MiB), 3 (2 MiB), 4 (1 MiB)
+        split_striped_extent(start, len, 6, 2 * s, (s / 2) as usize, &mut out).unwrap();
+        assert_eq!(out.iter().map(|x| x.bytes).sum::<usize>(), len);
+        assert_eq!(out.len(), 6);
+        assert_eq!((out[0].rank, out[0].remote_offset, out[0].bytes), (1, s / 2, (s / 2) as usize));
+        assert_eq!((out[1].rank, out[1].remote_offset, out[1].bytes), (2, 0, (s / 2) as usize));
+        assert_eq!((out[2].rank, out[2].remote_offset, out[2].bytes), (2, s / 2, (s / 2) as usize));
+        assert_eq!((out[3].rank, out[3].remote_offset, out[3].bytes), (3, 0, (s / 2) as usize));
+        assert_eq!((out[4].rank, out[4].remote_offset, out[4].bytes), (3, s / 2, (s / 2) as usize));
+        assert_eq!((out[5].rank, out[5].remote_offset, out[5].bytes), (4, 0, (s / 2) as usize));
+
+        // Wrap-around to second stripe on rank 0 (stripe 6 -> rank 0, remote_offset = 2 MiB).
+        let (rank, remote_offset, rem) = stripe_location(6 * s + 123, 6).unwrap();
+        assert_eq!((rank, remote_offset, rem), (0, s + 123, s - 123));
+
+        // Out-of-bounds fails closed and leaves caller output untouched.
+        let prev = out.len();
+        let err = split_striped_extent(12 * s - 64, 128, 6, 2 * s, 64 << 20, &mut out).unwrap_err();
+        assert!(matches!(err, RemoteArenaContractError::ExtentOutOfBounds { .. }));
+        assert_eq!(out.len(), prev);
+        assert!(matches!(
+            stripe_location(0, 0),
+            Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 })
+        ));
     }
 }

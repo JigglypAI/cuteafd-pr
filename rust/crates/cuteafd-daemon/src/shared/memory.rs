@@ -65,16 +65,28 @@ pub(crate) struct DeviceAllocation<'a> {
     pub(crate) library: &'a NativeLibrary,
     pub(crate) buffer: CuteafdDeviceBuffer,
     pub(crate) backing: Option<device::Allocation<'a>>,
+    dmabuf_raw: Option<CuteafdDeviceBuffer>,
 }
 impl<'a> DeviceAllocation<'a> {
     pub(crate) fn from_allocation(allocation: device::Allocation<'a>) -> Self {
-        Self { library: allocation.device.library, buffer: allocation.buffer, backing: Some(allocation) }
+        Self { library: allocation.device.library, buffer: allocation.buffer, backing: Some(allocation), dmabuf_raw: None }
+    }
+
+    pub(crate) fn from_raw(library: &'a NativeLibrary, buffer: CuteafdDeviceBuffer) -> Self {
+        Self { library, buffer, backing: None, dmabuf_raw: None }
+    }
+
+    pub(crate) fn raw_buffer(&self) -> CuteafdDeviceBuffer {
+        match &self.backing {
+            Some(allocation) => allocation.raw_buffer(),
+            None => self.dmabuf_raw.unwrap_or(self.buffer),
+        }
     }
 
     pub(crate) fn inventory(&self, inventory: &mut receipts::Inventory<'_>, name: &str) -> Result<()> {
         match &self.backing {
             Some(allocation) => allocation.inventory(inventory, name),
-            None => inventory.device(name, self.buffer),
+            None => inventory.device(name, self.raw_buffer()),
         }
     }
 
@@ -92,7 +104,36 @@ impl<'a> DeviceAllocation<'a> {
     /// Device memory on the current device holding `tag`.
     #[track_caller]
     pub(crate) fn new(library: &'a NativeLibrary, bytes: usize, tag: Tag) -> Result<Self> {
-        Ok(Self { library, buffer: library.alloc_device_buffer(bytes, tag)?, backing: None })
+        Ok(Self { library, buffer: library.alloc_device_buffer(bytes, tag)?, backing: None, dmabuf_raw: None })
+    }
+
+    /// GPUDirect dma-buf exportable device allocation on the current device holding `tag`
+    /// (RFC #425 R2 B2): over-allocates by one host page and exposes the 4 KiB-aligned interior
+    /// in `self.buffer` while tracking and freeing the exact raw allocation in `memory_ledger`.
+    #[track_caller]
+    pub(crate) fn dmabuf_exportable(library: &'a NativeLibrary, logical_bytes: usize, tag: Tag) -> Result<Self> {
+        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let raw_bytes = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
+            .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))?;
+        let mut raw = library.alloc_device_buffer(raw_bytes, tag)?;
+        let interior = match cuteafd_core::remote_arena::dmabuf_interior_range(
+            raw.ptr as usize,
+            raw.bytes,
+            logical_bytes,
+            page_bytes,
+        ) {
+            Ok(interior) => interior,
+            Err(err) => {
+                let _ = library.free_device_buffer(&mut raw);
+                return Err(anyhow::anyhow!("dma-buf interior alignment failed: {err}"));
+            }
+        };
+        let buffer = CuteafdDeviceBuffer {
+            ptr: interior.interior_ptr as *mut c_void,
+            bytes: interior.interior_bytes,
+            ..raw
+        };
+        Ok(Self { library, buffer, backing: None, dmabuf_raw: Some(raw) })
     }
 
     /// Kind and owner as the ledger recorded them (`None` for empty backing).
@@ -101,7 +142,7 @@ impl<'a> DeviceAllocation<'a> {
     }
 
     fn tag_of_buffer(&self) -> Option<Tag> {
-        cuteafd_ffi::memory_ledger::tag_of(self.buffer.ptr as usize)
+        cuteafd_ffi::memory_ledger::tag_of(self.raw_buffer().ptr as usize)
     }
 }
 impl Drop for DeviceAllocation<'_> {
@@ -112,8 +153,14 @@ impl Drop for DeviceAllocation<'_> {
             // Retain this allocation until process teardown on that path.
             return;
         }
-        if let Err(error) = self.library.free_device_buffer(&mut self.buffer) {
+        let mut raw = self.raw_buffer();
+        if let Err(error) = self.library.free_device_buffer(&mut raw) {
             tracing::error!(%error, "freeing V4.1 device allocation");
+        }
+        self.buffer.ptr = std::ptr::null_mut();
+        self.buffer.bytes = 0;
+        if self.dmabuf_raw.is_some() {
+            self.dmabuf_raw = Some(raw);
         }
     }
 }

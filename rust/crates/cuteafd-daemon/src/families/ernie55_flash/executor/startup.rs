@@ -379,10 +379,10 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
 pub(crate) fn serving_cache<'a>(
     library: &'a NativeLibrary, family: &super::super::cache::TargetPrefix<'a>, fit: &fit::Fit,
     args: &crate::shared::prefix::PrefixArgs, concurrency: usize, slabs: Option<StagedChunks>,
-) -> Result<cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::cuda_copy::CudaCopyEngine<'a>>> {
+) -> Result<cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::HostCopyEngine<'a>>> {
     use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily};
     use cuteafd_loader::{families::ernie55_flash::execution::TargetCacheGeometry, placement::planner::Location};
-    use crate::shared::prefix::cuda_copy::CudaCopyEngine;
+    use crate::shared::prefix::HostCopyEngine;
     let layout = family.layout();
     let admitted = fit.target_ranks.first().context("missing ERNIE cache rank")?.cache;
     ensure!(fit.target_ranks.len() == family.rank_count() && fit.target_ranks.iter().all(|r|
@@ -405,7 +405,7 @@ pub(crate) fn serving_cache<'a>(
         let future = fit.selector.iter().filter(|owner| owner.location == Location::PINNED)
             .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
         ensure!(!future.is_empty(), "ERNIE host admission lacks future selector pins");
-        let mut copy = CudaCopyEngine::registered_retained(library, vec![], family.snapshot_owners())?;
+        let mut copy = HostCopyEngine::registered_retained(library, vec![], family.snapshot_owners())?;
         let additional = if let Some(staged) = slabs { copy.adopt(staged)?; 0 } else { config.bytes };
         crate::shared::memory::budget::admit_host_memory(
             additional, &future, args.scoring_host_bytes, args.host_cache_headroom_bytes)?;

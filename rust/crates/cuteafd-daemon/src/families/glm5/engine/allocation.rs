@@ -344,7 +344,7 @@ impl GlmEngine<'_> {
     /// establish observed lifetimes or replace measured runtime/RSS deltas.
     pub(crate) fn allocation_census(&self,
         prefix: &super::super::prefix::GlmPrefix<'_, '_>,
-        cache: &cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::CudaCopyEngine<'_>>,
+        cache: &cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::HostCopyEngine<'_>>,
         selector: &crate::shared::token_io::TokenSelector<'_>,
         decode_link: Option<&crate::shared::spark_intake::SparkLink<'_>>)
         -> Result<crate::shared::memory::receipts::Census> {

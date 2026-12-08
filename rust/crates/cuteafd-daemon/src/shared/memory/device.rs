@@ -123,10 +123,19 @@ impl<F: Future> Drop for DeviceFuture<'_, F> {
     }
 }
 
+/// Raw physical allocation retained beneath a host-page-aligned dma-buf interior view
+/// (RFC #425 R2 B2, §7 M2b).
+#[derive(Clone, Copy)]
+struct DmabufBacking {
+    raw: CuteafdDeviceBuffer,
+    logical_bytes: usize,
+}
+
 pub(crate) struct Allocation<'a> {
     pub device: Device<'a>,
     pub buffer: CuteafdDeviceBuffer,
     backing: Option<std::rc::Rc<Allocation<'a>>>,
+    dmabuf: Option<DmabufBacking>,
     weight_id: Option<(String, super::MemoryKind)>,
     arena_registration: Option<cuteafd_ffi::memory_ledger::fault::ArenaRegistration>,
 }
@@ -160,14 +169,64 @@ impl<'a> Allocation<'a> {
     pub fn new(device: Device<'a>, bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
         let buffer = device.run(|| device.library.alloc_device_buffer(bytes, tag))?;
-        Ok(Self { device, buffer, backing: None, weight_id: None, arena_registration: None })
+        Ok(Self { device, buffer, backing: None, dmabuf: None, weight_id: None, arena_registration: None })
+    }
+
+    /// GPUDirect dma-buf exportable device allocation on `device` holding `tag` (RFC #425 R2 B2):
+    /// over-allocates by one host page (`dmabuf_overalloc_bytes`) so `self.buffer` exposes a
+    /// host-page-aligned interior `[interior_ptr, interior_ptr + align_up(logical_bytes, 4 KiB))`
+    /// strictly inside the raw `cudaMalloc` backing. `Drop`, `tag()`, and `inventory()` all operate
+    /// on the exact raw backing recorded in `memory_ledger` (`other_bytes == 0`).
+    #[track_caller]
+    pub fn dmabuf_exportable(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
+        let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
+        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let raw_bytes = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
+            .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))?;
+        let mut raw = device.run(|| device.library.alloc_device_buffer(raw_bytes, tag))?;
+        let interior = match cuteafd_core::remote_arena::dmabuf_interior_range(
+            raw.ptr as usize,
+            raw.bytes,
+            logical_bytes,
+            page_bytes,
+        ) {
+            Ok(interior) => interior,
+            Err(err) => {
+                let _ = device.run(|| device.library.free_device_buffer(&mut raw));
+                return Err(anyhow::anyhow!("dma-buf interior alignment failed: {err}"));
+            }
+        };
+        let buffer = CuteafdDeviceBuffer {
+            ptr: interior.interior_ptr as *mut std::ffi::c_void,
+            bytes: interior.interior_bytes,
+            ..raw
+        };
+        Ok(Self {
+            device,
+            buffer,
+            backing: None,
+            dmabuf: Some(DmabufBacking { raw, logical_bytes }),
+            weight_id: None,
+            arena_registration: None,
+        })
+    }
+
+    /// Underlying physical `cudaMalloc` buffer recorded in `memory_ledger` (differs from
+    /// `self.buffer` only for dma-buf over-allocated interior exports).
+    pub(crate) fn raw_buffer(&self) -> CuteafdDeviceBuffer {
+        self.dmabuf.map_or(self.buffer, |backing| backing.raw)
+    }
+
+    /// Logical byte request before dma-buf host-page padding.
+    pub(crate) fn logical_bytes(&self) -> usize {
+        self.dmabuf.map_or(self.buffer.bytes, |backing| backing.logical_bytes)
     }
 
     /// Kind and owner of the physical backing (a view reports its arena's).
     pub fn tag(&self) -> Option<super::Tag> {
         match &self.backing {
             Some(backing) => backing.tag(),
-            None => cuteafd_ffi::memory_ledger::tag_of(self.buffer.ptr as usize),
+            None => cuteafd_ffi::memory_ledger::tag_of(self.raw_buffer().ptr as usize),
         }
     }
 
@@ -195,7 +254,7 @@ impl<'a> Allocation<'a> {
                             carveout_bytes = lease.bytes(), tail_bytes = tail,
                             attic_version = %lease.version, "expert weight arena backed by the GB10 display carveout");
                         cuteafd_ffi::attic::retain(lease);
-                        Self { device, buffer, backing: None, weight_id: None, arena_registration: None }
+                        Self { device, buffer, backing: None, dmabuf: None, weight_id: None, arena_registration: None }
                     }
                     Err(error) => {
                         tracing::warn!(arena = id, %error, "spark-attic: mapping the display carveout failed; running without it");
@@ -220,7 +279,7 @@ impl<'a> Allocation<'a> {
     pub(crate) fn inventory(&self, inventory: &mut super::receipts::Inventory<'_>, name: &str) -> Result<()> {
         match self.weight_backing() {
             Some(backing) => inventory.weight_view(name, self.buffer, backing),
-            None => inventory.device(name, self.buffer),
+            None => inventory.device(name, self.raw_buffer()),
         }
     }
 
@@ -232,7 +291,7 @@ impl<'a> Allocation<'a> {
             .ok_or_else(|| anyhow::anyhow!("device allocation view address overflow"))?;
         ensure!(address % 256 == 0, "weight arena view requires 256-byte alignment");
         Ok(Self { device: owner.device, buffer: CuteafdDeviceBuffer {
-            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), weight_id: None, arena_registration: None })
+            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), dmabuf: None, weight_id: None, arena_registration: None })
     }
 }
 impl Drop for Allocation<'_> {
@@ -242,8 +301,14 @@ impl Drop for Allocation<'_> {
             // Match legacy allocations: cudaFree may wait on unproved work.
             return;
         }
-        if let Err(error) = self.device.run(|| self.device.library.free_device_buffer(&mut self.buffer)) {
+        let mut raw = self.raw_buffer();
+        if let Err(error) = self.device.run(|| self.device.library.free_device_buffer(&mut raw)) {
             tracing::error!(%error, "freeing device-owned allocation");
+        }
+        self.buffer.ptr = std::ptr::null_mut();
+        self.buffer.bytes = 0;
+        if let Some(backing) = &mut self.dmabuf {
+            backing.raw = raw;
         }
     }
 }
@@ -252,6 +317,62 @@ impl Drop for Allocation<'_> {
 mod allocation_lifetime_tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+    #[test]
+    fn dmabuf_exportable_allocations_are_4k_aligned_and_keep_ledger_and_receipts_exact() -> Result<()> {
+        use crate::shared::memory::receipts::Inventory;
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_core::remote_arena::{dmabuf_aligned_export_bytes, dmabuf_overalloc_bytes};
+        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align();
+        let tag = crate::shared::memory::Tag::prefix("test/dmabuf-snapshot");
+
+        for logical in [256usize, 202_752, 2_720_064] {
+            let expected_export = dmabuf_aligned_export_bytes(logical, align)?;
+            let expected_raw = dmabuf_overalloc_bytes(logical, align)?;
+
+            let alloc = Allocation::dmabuf_exportable(device, logical, tag)?;
+            assert_eq!(alloc.buffer.ptr as usize % align, 0);
+            assert_eq!(alloc.buffer.bytes, expected_export);
+            assert_eq!(alloc.logical_bytes(), logical);
+            assert_eq!(alloc.raw_buffer().bytes, expected_raw);
+            assert!(alloc.buffer.ptr as usize >= alloc.raw_buffer().ptr as usize);
+            assert!(
+                alloc.buffer.ptr as usize + alloc.buffer.bytes
+                    <= alloc.raw_buffer().ptr as usize + alloc.raw_buffer().bytes
+            );
+            assert_eq!(alloc.tag(), Some(tag));
+            crate::shared::prefix::remote_copy::validate_dmabuf_export_buffer(alloc.buffer)?;
+
+            let physical = [0];
+            let devices = CoordinatorDevices::new(&physical)?;
+            let mut inv = Inventory::new(devices, "dmabuf", Lifetime::TARGET, Category::Prefix, "prefix");
+            alloc.inventory(&mut inv, "arena")?;
+            assert_eq!(inv.receipts.len(), 1);
+            assert_eq!(inv.receipts[0].address, alloc.raw_buffer().ptr as u64);
+            assert_eq!(inv.receipts[0].allocation.bytes, expected_raw as u64);
+
+            let raw_addr = alloc.raw_buffer().ptr as usize;
+            drop(alloc);
+            assert_eq!(cuteafd_ffi::memory_ledger::tag_of(raw_addr), None);
+
+            // Also verify `DeviceAllocation::dmabuf_exportable` (used by GLM5 & DeepSeek V4).
+            let dev_alloc = crate::shared::memory::DeviceAllocation::dmabuf_exportable(&library, logical, tag)?;
+            assert_eq!(dev_alloc.buffer.ptr as usize % align, 0);
+            assert_eq!(dev_alloc.buffer.bytes, expected_export);
+            assert_eq!(dev_alloc.raw_buffer().bytes, expected_raw);
+            assert_eq!(dev_alloc.tag(), Some(tag));
+            crate::shared::prefix::remote_copy::validate_dmabuf_export_buffer(dev_alloc.buffer)?;
+            let raw_addr = dev_alloc.raw_buffer().ptr as usize;
+            drop(dev_alloc);
+            assert_eq!(cuteafd_ffi::memory_ledger::tag_of(raw_addr), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn scopes_bind_context_even_when_runtime_reports_the_owner_ordinal() {

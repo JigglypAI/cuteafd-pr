@@ -164,7 +164,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             debug_assert_eq!((offsets[0] - draft_offset) as u64,
                 cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                     drafter.cfg.layers as u64, drafter.cfg.kv_heads as u64, drafter.cfg.head_dim as u64, drafter.kv_cache)?);
-            Some(Rc::new(Allocation::new(Device { library: engine.library, id: engine.kv_layer_on(0, 0).1.device_id },
+            Some(Rc::new(Allocation::dmabuf_exportable(Device { library: engine.library, id: engine.kv_layer_on(0, 0).1.device_id },
                 engine.rings * 8, Tag::drafter_workspace("mimo/prefix-draft-floors"))?))
         } else { None };
         let mark_bytes: usize = offsets.iter().sum();
@@ -172,7 +172,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         let arenas = if slots > 0 && mark_bytes > 0 {
             offsets.iter().enumerate().map(|(rank, &bytes)| {
                 let device = Device { library: engine.library, id: engine.kv_layer_on(rank, 0).1.device_id };
-                Allocation::new(device, (slots * bytes).max(256), Tag::prefix("mimo/prefix-marks")).map(Rc::new)
+                Allocation::dmabuf_exportable(device, (slots * bytes).max(256), Tag::prefix("mimo/prefix-marks")).map(Rc::new)
             }).collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()

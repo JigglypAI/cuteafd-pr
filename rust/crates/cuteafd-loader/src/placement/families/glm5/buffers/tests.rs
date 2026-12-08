@@ -145,9 +145,15 @@ fn prefix_backings_charge_tail_and_window_marks_but_no_target_or_draft_aliases()
                 let owners = spec.allocations(life).unwrap();
                 assert_eq!(owners.len(), 1 + usize::from(windows.is_some() && slots > 0));
                 assert_eq!(owners[0].id, "glm.prefix.scratch");
-                assert_eq!(owners[0].bytes, 256);
+                assert_eq!(owners[0].bytes, 8192);
                 if let Some(windows) = windows.filter(|_| slots > 0) {
-                    assert_eq!(owners[1].bytes, if windows == 0 {256} else {((windows + 16) * slots).max(256)});
+                    let logical = if windows == 0 { 256 } else { ((windows + 16) * slots).max(256) };
+                    let expected = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                        logical as usize,
+                        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+                    )
+                    .unwrap() as u64;
+                    assert_eq!(owners[1].bytes, expected);
                     assert_eq!(owners[1].id, "glm.prefix.draft_marks");
                 }
                 assert!(owners.iter().all(|a| a.view.is_none() && a.lifetime == life

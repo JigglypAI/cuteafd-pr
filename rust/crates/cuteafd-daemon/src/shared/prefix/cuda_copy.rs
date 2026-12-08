@@ -15,7 +15,7 @@ use crate::shared::memory::Tag;
 mod regions;
 mod staged;
 pub(crate) use staged::StagedChunks;
-use regions::Regions;
+pub(super) use regions::Regions;
 use crate::shared::memory::device::{Allocation, Device};
 use std::rc::Rc;
 
@@ -153,8 +153,8 @@ impl<'a> CudaCopyEngine<'a> {
         if let Some(regions) = &self.regions { regions.allocation_receipts(inventory, &format!("{name}.regions"))?; }
         Ok(())
     }
-    /// Legacy single-stream-device mode. Peer-addressed ranges retain their
-    /// existing behavior; registered families select the allocation owner.
+    /// Legacy single-stream-device mode (test-only; all serving sites use registered `Regions`).
+    #[cfg(test)]
     pub fn new(library: &'a NativeLibrary, template: CuteafdDeviceBuffer) -> Result<Self> {
         Self::create(library, template, None)
     }
