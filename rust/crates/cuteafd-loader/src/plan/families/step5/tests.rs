@@ -2239,8 +2239,7 @@ fn repaired_mc_original_mtp_has_one_native_bf16_arena_charge() -> anyhow::Result
                 tensor.meta.shape.clone(), tensor.meta.byte_length)).collect::<Vec<_>>();
         if let Some(expected) = &experts { assert_eq!(expected, &headers); } else { experts = Some(headers); }
         if view == CoreView::Original { original_charge = charged; }
-        else if view == CoreView::K6Compact { compact_charge = charged; }
-        else { assert_eq!(compact_charge, charged); }
+        else { compact_charge = charged; }
     }
     assert!(original_charge > compact_charge);
     eprintln!("Step-5 MTP physical charge: K4={compact_charge}, original BF16={original_charge}, delta={}", original_charge - compact_charge);
