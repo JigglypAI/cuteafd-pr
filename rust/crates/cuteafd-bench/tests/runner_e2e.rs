@@ -41,11 +41,11 @@ async fn share_run_completes_and_locks_out_other_clients() {
     let base2 = base.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let agent = ureq::agent();
-        let started: Value = agent.post(&format!("{base2}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").send_json(json!({"profile": "share"}))
+        let started: Value = agent.post(&format!("{base2}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").send_json(json!({"profile": "share", "fabric": false}))
             .unwrap().into_json().unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         // A second run is refused while one is active.
-        let busy = agent.post(&format!("{base2}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").send_json(json!({"profile": "share"}));
+        let busy = agent.post(&format!("{base2}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key").send_json(json!({"profile": "share", "fabric": false}));
         assert!(matches!(busy, Err(ureq::Error::Status(409, _))));
         // Other clients are locked out with Retry-After.
         let chat = agent.post(&format!("{base2}/v1/chat/completions")).set("Authorization", "Bearer integration-test-key").send_json(json!({

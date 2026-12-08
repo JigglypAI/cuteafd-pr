@@ -32,7 +32,7 @@ pub fn with_fake_token_count(router: axum::Router) -> axum::Router {
 
 /// A worker that streams 2 ms tokens and honours probes with fake rows.
 pub fn fake_engine(receive: mpsc::Receiver<NativeRequest>) {
-    fake_engine_with_timing(receive, Duration::from_millis(2), None);
+    fake_engine_with_timing(receive, Duration::from_millis(2), 48, None);
 }
 
 /// The runner contract needs completion and report data, not a fake token
@@ -41,13 +41,14 @@ pub fn fake_engine(receive: mpsc::Receiver<NativeRequest>) {
 /// continue using fake_engine() and its timed stream.
 pub fn fast_gated_engine(receive: mpsc::Receiver<NativeRequest>) -> std::sync::mpsc::Sender<()> {
     let (release, first_request) = std::sync::mpsc::channel();
-    fake_engine_with_timing(receive, Duration::ZERO, Some(first_request));
+    fake_engine_with_timing(receive, Duration::ZERO, 8, Some(first_request));
     release
 }
 
 fn fake_engine_with_timing(
     mut receive: mpsc::Receiver<NativeRequest>,
     token_delay: Duration,
+    max_fake_tokens: usize,
     mut first_request: Option<std::sync::mpsc::Receiver<()>>,
 ) {
     cuteafd_bench::context::set_resolved("prefill-units", "2752");
@@ -78,7 +79,7 @@ fn fake_engine_with_timing(
                         probe.row(ids.len(), &logits);
                     }
                 }
-                for i in 0..job.max_tokens.min(48) {
+                for i in 0..job.max_tokens.min(max_fake_tokens) {
                     if !token_delay.is_zero() { std::thread::sleep(token_delay); }
                     if let Some(probe) = &job.probe {
                         probe.token(7 + i as u32);
