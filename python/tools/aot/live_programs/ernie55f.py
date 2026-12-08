@@ -35,6 +35,9 @@ NATIVE_FAMILIES = ("ernie55f", "ernie55")
 # Startup/context-extent tables: no per-step rows to bound.
 PHASE_TABLES = frozenset({("ernie55f", "phase_target"), ("ernie55", "mla_phase")})
 CONTEXT_PREFIX = "context_"
+# BMS MLA programs (#418) stay exact-row and export no *_live twins.
+BMS_PREFIX = "mla_bms_"
+BMS_SUFFIXES = ("_i4m", "_i4m_i8")
 # ERNIE target trellis projections are MUL1 only (``RankProjections`` refuses any other).
 CODEBOOK = "mul1"
 
@@ -50,7 +53,8 @@ def _twin_factory(name: str, factory):
 def native_live(family: str, suffix: str) -> bool:
     """Whether an exact ERNIE target program has a live twin."""
     return (family in NATIVE_FAMILIES and (family, suffix) not in PHASE_TABLES
-            and not suffix.startswith(CONTEXT_PREFIX) and not suffix.endswith("_live"))
+            and not suffix.startswith(CONTEXT_PREFIX) and not suffix.startswith(BMS_PREFIX)
+            and not suffix.endswith(BMS_SUFFIXES) and not suffix.endswith("_live"))
 
 
 def target_shapes() -> frozenset[tuple[int, int, int]]:

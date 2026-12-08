@@ -944,11 +944,13 @@ def ernie55_target_manifest_ok(manifest):
                        for member in ('native_program', 'native_input', 'output_program'))}
     # A CUTEAFD_LIVE_ROW_FAMILIES=...,ernie55f build (#314) adds exactly one `*_live` twin
     # (params.live_rows) of every ernie55f and ernie55 (MLA/DSA, HCA query) program except
-    # the phase tables and the context-split programs; any other build adds none.
+    # the phase tables, context-split programs, and BMS MLA programs (#418: BMS stays exact-row);
+    # any other build adds none.
     mla = [p for p in programs if p.get('family') == 'ernie55' and not live(p)]
     twins = ({f'ernie55f_{name}_live' for name in expected - {'phase_target'}}
              | {f"{p.get('name')}_live" for p in mla if p.get('name') != 'ernie55_mla_phase'
-                and not str(p.get('name')).startswith('ernie55_context_')})
+                and not str(p.get('name')).startswith(('ernie55_context_', 'ernie55_mla_bms_'))
+                and not str(p.get('name')).endswith(('_i4m', '_i4m_i8'))})
     live_names = [p.get('name') for p in programs if p.get('family') in ('ernie55f', 'ernie55') and live(p)]
     return (len(target) == len(expected) == 23
             and {p.get('name') for p in target} == {f'ernie55f_{name}' for name in expected}

@@ -517,10 +517,12 @@ fn missing_bms_kernels(manifest: &serde_json::Value, format: MlaKvLayout, stride
 const LIVE_FAMILY_MARKER: &str = "ernie55f_router_live";
 
 /// Live twins are charged only where live buckets can run: captured graphs
-/// with a nonzero reserve, no context split, and an ERNIE live export.
-fn preloads_live_twins(attention: crate::placement::AttentionPlacement,
+/// with a nonzero reserve, no context split, non-BMS MLA pages, and an ERNIE
+/// live export.
+fn preloads_live_twins(attention: crate::placement::AttentionPlacement, bms: bool,
     reserve: &[crate::placement::graph_reserve::Resolved], available: &BTreeSet<&str>) -> bool {
-    attention != crate::placement::AttentionPlacement::Context
+    !bms
+        && attention != crate::placement::AttentionPlacement::Context
         && reserve.iter().any(|policy| policy.bytes > 0)
         && available.contains(LIVE_FAMILY_MARKER)
 }
@@ -575,7 +577,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
         let available: BTreeSet<&str> = entries.iter()
             .filter_map(|entry| entry["name"].as_str()).collect();
-        if preloads_live_twins(request.attention, &request.graph_reserve, &available) {
+        if preloads_live_twins(request.attention, request.formats.mla.is_bms(), &request.graph_reserve, &available) {
             for name in &target_names {
                 let live = cuteafd_ffi::live_program_name(name);
                 if !available.contains(live.as_str()) { continue; }
@@ -697,11 +699,12 @@ mod tests {
         // A default (glmf-only) build exports overlapping shared twins but no ERNIE twins.
         let glmf: BTreeSet<&str> = ["ernie55f_router", "dense_trellis_k6_live"].into();
         let reserved = [policy(256 << 20), policy(0)];
-        assert!(preloads_live_twins(AttentionPlacement::Layers, &reserved, &ernie));
-        assert!(!preloads_live_twins(AttentionPlacement::Layers, &reserved, &glmf));
-        assert!(!preloads_live_twins(AttentionPlacement::Context, &reserved, &ernie));
-        assert!(!preloads_live_twins(AttentionPlacement::Layers, &[policy(0), policy(0)], &ernie));
-        assert!(!preloads_live_twins(AttentionPlacement::Layers, &[], &ernie));
+        assert!(preloads_live_twins(AttentionPlacement::Layers, false, &reserved, &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, true, &reserved, &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, false, &reserved, &glmf));
+        assert!(!preloads_live_twins(AttentionPlacement::Context, false, &reserved, &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, false, &[policy(0), policy(0)], &ernie));
+        assert!(!preloads_live_twins(AttentionPlacement::Layers, false, &[], &ernie));
     }
 
     #[test]

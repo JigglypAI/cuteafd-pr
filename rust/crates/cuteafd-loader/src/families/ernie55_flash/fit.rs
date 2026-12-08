@@ -650,6 +650,8 @@ impl FitRequest {
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= WIDE_VERIFY_ROWS as u32, "ERNIE decode row capacity");
+        ensure!(!self.formats.mla.is_bms() || self.decode_rows as usize <= cuteafd_core::KV_BMS_SEAL_ROWS,
+            "{}", cuteafd_core::BmsError::DecodeRows(self.decode_rows as usize));
         ensure!(!self.formats.mla.is_bms() || self.attention != crate::placement::AttentionPlacement::Context,
             "ERNIE MLA_KV_CACHE={} has no ContextSplit page writer: use ATTENTION_PLACEMENT=layers on two RTX",
             self.formats.mla.label());

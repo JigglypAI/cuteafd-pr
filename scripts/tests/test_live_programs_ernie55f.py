@@ -229,3 +229,55 @@ def test_ernie_seal_accepts_exactly_the_exported_twins(ernie):
     assert not seal(manifest(exact_programs + twins + [twins[0]])), "a duplicate twin"
     router = next(p for p in exact_programs if p["name"] == "ernie55f_router")
     assert not seal(manifest([p for p in exact_programs if p is not router] + twins))
+
+
+def test_ernie_bms_programs_get_zero_live_twins_and_seal_cleanly(ernie, monkeypatch):
+    """#314 x #418: when SparkInfer exposes ERNIE BMS exports (`mla_bms_*` and `*_i4m`/`*_i4m_i8`),
+    `live_programs/ernie55f.py` emits zero BMS `*_live` twins (preserving the 47 exact live twins)
+    and `ernie55_target_manifest_ok` seals that manifest while refusing any spurious BMS live twin."""
+    exporter, dense, live = ernie
+    mla = sys.modules["b12x.integration.cuteafd.ernie55_mla_dsa"]
+    bms_inventory = {
+        "ernie55_mla_bms_latent": (4096, lambda: ("bms_latent",)),
+        "ernie55_mla_bms_latent_s640": (4096, lambda: ("bms_latent_s640",)),
+        "ernie55_mla_bms_open_write_i4m": (4096, lambda: ("bms_open_write_i4m",)),
+        "ernie55_mla_bms_seal_i4m": (64, lambda: ("bms_seal_i4m",)),
+        "ernie55_mla_bms_seal_from_i4m": (4096, lambda: ("bms_seal_from_i4m",)),
+        "ernie55_mla_attention_i4m": (4096, lambda: ("bms_attn_i4m",)),
+        "ernie55_mla_bms_open_write_i4m_i8": (4096, lambda: ("bms_open_write_i4m_i8",)),
+        "ernie55_mla_bms_seal_i4m_i8": (64, lambda: ("bms_seal_i4m_i8",)),
+        "ernie55_mla_bms_seal_from_i4m_i8": (4096, lambda: ("bms_seal_from_i4m_i8",)),
+        "ernie55_mla_attention_i4m_i8": (4096, lambda: ("bms_attn_i4m_i8",)),
+    }
+    monkeypatch.setattr(mla, "ernie55_bms_program_inventory",
+                        lambda **kwargs: bms_inventory, raising=False)
+    work = _worklist(exporter, dense)
+    assert sum(f == "ernie55" for f, *_ in work) == 48  # 38 base + 10 BMS
+    live.append_live_work(work, _context(("ernie55f", "dense_trellis_k6")))
+    twins = _native_twins(work)
+    assert len(twins) == 47
+    assert not any("mla_bms_" in s or s.endswith(("_i4m_live", "_i4m_i8_live")) for _, s in twins)
+    sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+    try:
+        import wip_aot_scopes
+    finally:
+        sys.path.remove(str(ROOT / "scripts" / "lib"))
+    exact_programs = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params}
+                      for f, s, op, params, _ in work if not params.get("live_rows")]
+    live_programs_list = [{"family": f, "name": f"{f}_{s}", "op": op, "params": params}
+                          for f, s, op, params, _ in work if params.get("live_rows")]
+    policies = [dict(input_features=k, output_features=n, sharded_side=side, codebook="mul1",
+                     **({} if bits == 6 else {"bits": bits}),
+                     native_program=f"p{k}_{n}_{side}_{bits}", native_input=f"i{k}", output_program=f"o{n}")
+                for k, n, side in live.target_shapes() for bits in (6, 8)]
+    dense_names = [{"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{p[m]}", "params": {}}
+                   for p in policies for m in ("native_program", "native_input", "output_program")]
+    manifest = lambda programs: {
+        "families": {"ernie55f": {"target_only": True},
+                     "dense_trellis_k6": {"architectures": ["ernie55f"], "row_policies": policies}},
+        "programs": dense_names + programs}
+    assert wip_aot_scopes.ernie55_target_manifest_ok(manifest(exact_programs))
+    assert wip_aot_scopes.ernie55_target_manifest_ok(manifest(exact_programs + live_programs_list))
+    for bad in ("ernie55_mla_bms_latent_live", "ernie55_mla_attention_i4m_live"):
+        extra = {"family": "ernie55", "name": bad, "params": {"live_rows": True}}
+        assert not wip_aot_scopes.ernie55_target_manifest_ok(manifest(exact_programs + live_programs_list + [extra]))
