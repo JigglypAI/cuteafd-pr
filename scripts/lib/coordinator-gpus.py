@@ -108,6 +108,9 @@ def parse_args() -> argparse.Namespace:
     select.add_argument("--retained-turns", type=int, required=True)
     select.add_argument("--kv-pool-size", default="")
     select.add_argument("--gpu-memory-cap", default="", help="GPU_MEMORY_CAP: per-GPU total ceiling (a size)")
+    select.add_argument("--mps", action="store_true",
+                        help="the launch is one CUDA MPS client: budget the cap, not live free memory "
+                             "(the other replica's allocation is a peer, not an unavailable device)")
     select.add_argument("--compact-spark", "--compact-spark-tp2", dest="compact_spark",
                         action="store_true",
                         help="single-RTX compact Spark EXL3 layout (TP2 or TP3): "
@@ -121,6 +124,8 @@ def parse_args() -> argparse.Namespace:
     admit = commands.add_parser("admit", help="check the selected GPUs against a deployment plan")
     admit.add_argument("--uuids", required=True, help="selected GPU UUIDs, logical order")
     admit.add_argument("--deployment", required=True, help="deployment plan JSON file")
+    admit.add_argument("--budget", default="",
+                       help="a CUDA MPS client's per-replica ceiling (a size): budget it instead of live free memory")
     admit.add_argument("--reclaim-pid", action="append", type=int, default=[])
     admit.add_argument("--total-capacity", action="store_true",
                        help="check total GPU capacity only; do not read live free memory")
@@ -271,10 +276,23 @@ def required_mib(role: int, groups: int, minimum_expert_layers: int = 20,
     return math.ceil(required / MIB)
 
 
+def budget_mib(gpu: Gpu, cap: str, mps: bool) -> int:
+    """The memory this launch may plan into: live free, or an MPS client's cap.
+
+    Under CUDA MPS the device is shared: the other replica's allocation is a
+    peer, not an unavailable device, so a client budgets its own pinned limit
+    (GPU_MEMORY_CAP) instead of the live free-memory sample."""
+    if not mps:
+        return gpu.effective_free_mib
+    if not cap:
+        raise SelectionError("--mps requires --gpu-memory-cap")
+    return min(gpu.total_mib, cap_bytes(cap, gpu.total_mib) // MIB)
+
+
 def fits(gpu: Gpu, role: int, groups: int, cap: str, minimum_expert_layers: int = 20,
-         expert_format: str = "native") -> bool:
+         expert_format: str = "native", mps: bool = False) -> bool:
     required = required_mib(role, groups, minimum_expert_layers, expert_format)
-    if gpu.total_mib < required or gpu.effective_free_mib < required:
+    if gpu.total_mib < required or budget_mib(gpu, cap, mps) < required:
         return False
     return not cap or cap_bytes(cap, gpu.total_mib) >= required * MIB
 
@@ -325,10 +343,11 @@ def select(args: argparse.Namespace) -> dict:
             raise SelectionError(f"COORDINATOR_GPUS={args.selectors}: GPUs {primary.index} and {second.index} "
                                  "lack bidirectional peer reads")
         unfit = [f"GPU {gpu.index} ({gpu.uuid}) as logical GPU {role} needs {requirements[role]} MiB, "
-                 f"has {gpu.effective_free_mib}/{gpu.total_mib} MiB effective-free/total"
+                 f"has {budget_mib(gpu, args.gpu_memory_cap, args.mps)}/{gpu.total_mib} MiB "
+                 f"{'budget' if args.mps else 'effective-free'}/total"
                  for role, gpu in enumerate((primary, second))
                  if not fits(gpu, role, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                             args.expert_format)]
+                             args.expert_format, args.mps)]
         if unfit:
             raise SelectionError(f"COORDINATOR_GPUS={args.selectors} cannot serve two-RTX V4.1: " + "; ".join(unfit))
         selected = [primary, second]
@@ -340,13 +359,13 @@ def select(args: argparse.Namespace) -> dict:
                 if gpu.uuid != primary.uuid
                 and bidirectional(peers, primary, gpu)
                 and fits(gpu, 1, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                         args.expert_format)
+                         args.expert_format, args.mps)
             ),
             key=lambda gpu: (gpu.effective_free_mib, gpu.total_mib, -gpu.index),
             reverse=True,
         )
         dual = fits(primary, 0, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                    args.expert_format) and bool(candidates)
+                    args.expert_format, args.mps) and bool(candidates)
         if args.mode == "2" and not dual:
             raise SelectionError(
                 f"forced two-RTX mode is infeasible; logical GPUs need {requirements[0]}/{requirements[1]} MiB; "
@@ -390,10 +409,17 @@ def admit(args: argparse.Namespace) -> None:
         raise SelectionError(f"the deployment plan names no coordinator memory layout: {error}") from error
     if len(required) != len(selected):
         raise SelectionError(f"the deployment plans {len(required)} coordinator GPU(s) for {len(selected)} selected")
+    # --budget: a CUDA MPS client's per-replica ceiling. The device is shared,
+    # so the other replica's allocation is a peer, not an unavailable device;
+    # budget the pinned limit instead of the live free-memory sample.
+    budget = parse_bytes(args.budget) if args.budget else None
+    def available_mib(gpu: Gpu) -> int:
+        return min(gpu.total_mib, budget // MIB) if budget is not None else gpu.effective_free_mib
     unfit = [f"GPU {gpu.index} ({gpu.uuid}) as logical GPU {logical} needs {math.ceil(need / MIB)} MiB "
-             f"for its fixed owners, has {gpu.effective_free_mib}/{gpu.total_mib} MiB effective-free/total"
+             f"for its fixed owners, has {available_mib(gpu)}/{gpu.total_mib} MiB "
+             f"{'budget' if budget is not None else 'effective-free'}/total"
              for logical, (gpu, need) in enumerate(zip(selected, required))
-             if gpu.effective_free_mib * MIB < need]
+             if available_mib(gpu) * MIB < need]
     if unfit:
         raise SelectionError("coordinator GPU cannot hold this deployment: " + "; ".join(unfit)
                              + "; free it or name other GPUs with COORDINATOR_GPUS")

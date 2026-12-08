@@ -962,6 +962,10 @@ these are not `KEY=VALUE` launch-config keys.
 | `MAPPED_SCALE_PRELOAD_GIB` | `0` | GiB | Host-RAM cap for preloading mapped tables (V4.1 Engram); 0 keeps all mapped. |
 | `ENGRAM_WARM` | `off` | `on`, `off` | V4.1 only: read both Engram tables into page cache after readiness. |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
+| `MPS` | `off` | `on`, `off` | V4.1 only: this launch is one CUDA MPS client sharing its RTX with another replica. `on` requires `GPU_MEMORY_CAP` and `RTX_GPUS=1`; the launcher passes `CUDA_MPS_PIPE_DIRECTORY`, `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` and `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<cap>` into the coordinator and mounts the control pipe, and the GPU admission budgets the cap instead of live free memory. Start the daemon with `scripts/launch/mps.sh start`. |
+| `MPS_ACTIVE_THREAD_PERCENTAGE` | `50` | 1–100 | V4.1 only, with `MPS=on`: the client's SM share (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`). |
+| `MPS_PIPE_DIRECTORY` | `/tmp/nvidia-mps` | absolute path | V4.1 only, with `MPS=on`: the MPS control pipe directory, mounted into the coordinator at the same path. |
+| `MPS_DEVICE_MEM_LIMIT` | `GPU_MEMORY_CAP` | size | V4.1 only, with `MPS=on`: the client's pinned memory ceiling (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`); unset uses `GPU_MEMORY_CAP`. |
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
 | `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Spark prefill replies; FP8/NVFP4 exported only in release builds. |
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Same for decode replies. |
@@ -1633,6 +1637,10 @@ original core is already FP8, not an MC publication.
 | `MAPPED_SCALE_PRELOAD_GIB` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `ENGRAM_WARM` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `CUDA_MODULE_LOADING` | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `MPS` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `MPS_ACTIVE_THREAD_PERCENTAGE` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `MPS_PIPE_DIRECTORY` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `MPS_DEVICE_MEM_LIMIT` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `SPARK_INTAKE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `MIMO_WEIGHT_POLICY` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MIMO_PREFIX_DRAFT` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |

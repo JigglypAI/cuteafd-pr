@@ -45,6 +45,9 @@ QUALIFICATION = {"ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-m
                  "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config"} | ML4_QUALIFICATION | NEW_PUBLICATIONS
 V4_PREP = {"qwen35-9b-bf16-min.config", "glm53-exlr8-min.config", "glm53-exlr8-max.config",
            "qwen38-27b-bf16-min.config", "qwen38-27b-fp8-min.config"}
+# Two replicas of one release card, not a release card of their own.
+# They are checked by scripts/tests/test_mps44_launcher.py.
+MPS_REPLICAS = {"deepseek-v41-mps44-a.config", "deepseek-v41-mps44-b.config"}
 FP8_EXAMPLES = {"glm53-flash-exl3-k4-mc-fp8-max.config"}
 PRIVATE = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/", "/mnt/",
            "sparknest")
@@ -122,7 +125,8 @@ POOL_EXCEPTIONS = {("deepseek_v41", "POOL_TOKENS"): "auto"}
 
 
 def starting_configs() -> list[Path]:
-    return sorted(p for p in EXAMPLES.glob("*.config") if p.name not in QUALIFICATION | V4_PREP | FP8_EXAMPLES)
+    return sorted(p for p in EXAMPLES.glob("*.config")
+                  if p.name not in QUALIFICATION | V4_PREP | FP8_EXAMPLES | MPS_REPLICAS)
 
 
 def keys(path: Path) -> dict[str, str]:

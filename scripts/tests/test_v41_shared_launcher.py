@@ -271,6 +271,11 @@ def test_draft_length_reaches_serve_and_verify_budget_plan(tmp_root, monkeypatch
 
 def test_goldens_cover_every_v41_example_and_archived_gate_card() -> None:
     examples = {p.stem for p in (ROOT / "examples" / "configs").glob("deepseek-v41-*.config")}
+    # The MPS replica examples have no single-replica golden: their launch path is
+    # EXECUTED by test_mps44_launcher.py.
+    mps = {name for name in examples if name.startswith("deepseek-v41-mps")}
+    assert mps == {"deepseek-v41-mps44-a", "deepseek-v41-mps44-b"}
+    examples -= mps
     assert examples <= set(CASES) | set(SHOWCASE_BASELINES)
     assert set(SHOWCASE_BASELINES) <= examples
     assert set(SHOWCASE_BASELINES.values()) <= set(CASES)

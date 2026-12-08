@@ -675,6 +675,28 @@ case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2"
   release_die "DeepSeek V4.1 RTX_EXPERT_LAYERS must be auto, all or a non-negative layer count"
 # V4.1 has 40 routed-expert layers, so `all` is exactly 40 here.
 [[ "$RTX_EXPERT_LAYERS" != all ]] || RTX_EXPERT_LAYERS=40
+# MPS (on|off; default off): two coordinators share one RTX through the CUDA
+# Multi-Process Service. On requires the per-replica ceiling
+# (GPU_MEMORY_CAP) and one RTX; the client environment and the control-pipe
+# mount are added below, and the GPU admission budgets the cap instead of live
+# free memory (the other replica's allocation is not unavailable to this one).
+v41_mps="$(get MPS off)"
+case "$v41_mps" in on|off) ;; *) release_die "MPS must be on or off" ;; esac
+v41_mps_threads="$(get MPS_ACTIVE_THREAD_PERCENTAGE 50)"
+[[ "$v41_mps_threads" =~ ^([1-9][0-9]?|100)$ ]] || release_die "MPS_ACTIVE_THREAD_PERCENTAGE must be in 1..100"
+v41_mps_pipe="$(get MPS_PIPE_DIRECTORY /tmp/nvidia-mps)"
+[[ "$v41_mps_pipe" == /* ]] || release_die "MPS_PIPE_DIRECTORY must be an absolute path"
+v41_mps_limit="$(get MPS_DEVICE_MEM_LIMIT "")"
+if [[ "$v41_mps" == on ]]; then
+  [[ -n "$(get GPU_MEMORY_CAP)" ]] ||
+    release_die "MPS=on requires GPU_MEMORY_CAP (the per-replica RTX ceiling)"
+  [[ "$RTX_GPUS" != 2 ]] ||
+    release_die "MPS=on shares one RTX; RTX_GPUS=2 is not the two-replica shape"
+  [[ -z "$v41_mps_limit" ]] || release_validate_memory_value GPU_MEMORY_CAP "$v41_mps_limit"
+  # A launch needs the daemon's control pipe; a dry run only validates the keys.
+  ((dry_run != 0)) || [[ -d "$v41_mps_pipe" ]] ||
+    release_die "MPS=on requires the control pipe directory $v41_mps_pipe (run scripts/launch/mps.sh start)"
+fi
 ((!RELEASE_CONCURRENCY_EXPLICIT)) || [[ "$CONCURRENCY" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || release_die "CONCURRENCY must be in 1..64"
 [[ "$PREFIX_CACHE_ENTRIES" == auto || "$PREFIX_CACHE_ENTRIES" =~ ^[0-9]+$ ]] || release_die "PREFIX_CACHE_ENTRIES must be auto or non-negative"
 [[ "$MAX_CONTEXT_TOKENS" == auto ]] || { [[ "$MAX_CONTEXT_TOKENS" =~ ^[1-9][0-9]{0,6}$ ]] && ((MAX_CONTEXT_TOKENS <= 1048576)); } || release_die "MAX_CONTEXT_TOKENS must be auto or in 1..1048576"
@@ -734,6 +756,10 @@ if [[ "$gpu_selection_mode" == auto && "$COORDINATOR_GPUS" != *,* ]] &&
 fi
 compact_selection_args=()
 ((dry_run_total_capacity == 0)) || compact_selection_args+=(--total-capacity)
+# MPS=on: the per-replica cap is the budget, not live free memory (the other
+# replica's allocation is this client's peer, not an unavailable device).
+mps_selection_args=()
+[[ "$v41_mps" != on ]] || mps_selection_args+=(--mps)
 gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --selectors "$COORDINATOR_GPUS" \
   --mode "$gpu_selection_mode" \
@@ -744,6 +770,7 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --kv-pool-size "$KV_POOL_SIZE" \
   --gpu-memory-cap "$GPU_MEMORY_CAP" \
   --expert-format "$expert_format" \
+  "${mps_selection_args[@]}" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
 release_resolve_tp2_dspark_experts deepseek_v41 "$RELEASE_RTX_GPUS"
@@ -870,7 +897,9 @@ release_validate_deployment "$count_plan" deepseek_v41 ||
   { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
 v41_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$count_plan")"
 release_deployment_spark_roles "$count_plan" "$SPARK_COUNT"
-release_admit_coordinator_gpus "$gpu_uuid_csv" "$count_plan" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
+mps_admit_args=()
+[[ "$v41_mps" != on ]] || mps_admit_args+=(--budget "$GPU_MEMORY_CAP")
+release_admit_coordinator_gpus "$gpu_uuid_csv" "$count_plan" "${mps_admit_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
 resolved_decode_lanes="$(jq -er '.decode_lanes | select(. == 1 or . == 2)' <<<"$count_plan")" ||
   release_die "DeepSeek V4.1 deployment does not name one or two decode lanes"
 resolved_decode_rows="$(jq -er '.decode_rows | select(type == "number" and . >= 1)' <<<"$count_plan")" ||
@@ -1058,6 +1087,20 @@ shared_probe_args
 shared_profile_args "$count_plan" "$COORDINATOR_DOCKER_INFERENCE"
 shared_graph_census_args
 shared_thermal_args
+# MPS=on: the client environment and the control-pipe mount. The pinned limit
+# names CUDA ordinal 0 because CUDA_VISIBLE_DEVICES already narrows the
+# container to this replica's one GPU; the limit defaults to the same
+# GPU_MEMORY_CAP the planner and the admission budget use.
+mps_env_args=() mps_mount_args=()
+if [[ "$v41_mps" == on ]]; then
+  mps_limit="${v41_mps_limit:-$(get GPU_MEMORY_CAP)}"
+  # CUDA_MPS_PINNED_DEVICE_MEM_LIMIT takes bytes or a K/M/G suffix, not the
+  # launcher's GiB spelling: pass the exact byte count.
+  mps_env_args=(-e "CUDA_MPS_PIPE_DIRECTORY=$v41_mps_pipe"
+    -e "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$v41_mps_threads"
+    -e "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=$(release_size_bytes "$mps_limit")")
+  mps_mount_args=(-v "$v41_mps_pipe:$v41_mps_pipe")
+fi
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -1073,6 +1116,7 @@ if ((dry_run)); then
     echo "  Spark image must advertise V41 expert role: $spark_tp_roles_required (selected rank advertises: ${spark_advertised_roles:-<unreadable>})"
   echo "  graph node padding: ${GRAPH_NODE_PADDING:-2.5%} (independent of GPU_RESERVE)"
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
+  [[ "$v41_mps" != on ]] || echo "  MPS: pipe=$v41_mps_pipe thread=${v41_mps_threads}% limit=${mps_limit} (client env + pipe mount)"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
   [[ -z "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" ]] || echo "  RDMA device map: $CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP"
@@ -1227,6 +1271,7 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "$
   -e "CUTEAFD_V41_IMAGE_ADMISSIONS=${CUTEAFD_V41_IMAGE_ADMISSIONS:-2}" \
   "${rdma_env_args[@]}" "${bench_nonce_env_args[@]}" "${trace_args[@]}" "${graph_census_args[@]}" ${profile_args[@]+"${profile_args[@]}"} \
   "${shared_env_args[@]}" "${thermal_args[@]}" "${probe_args[@]}" \
+  ${mps_env_args[@]+"${mps_env_args[@]}"} ${mps_mount_args[@]+"${mps_mount_args[@]}"} \
   "${wip_mount_args[@]}" \
   "${api_mount_args[@]}" -e "CUTEAFD_IMAGE=$COORDINATOR_DOCKER_INFERENCE" -v "$bench_dir:/run/cuteafd/bench" -v "$fidelity_cache:/run/cuteafd/fidelity" -e CUTEAFD_FIDELITY_CACHE=/run/cuteafd/fidelity \
   ${profile_wrapper_args[@]+"${profile_wrapper_args[@]}"} \
