@@ -63,20 +63,16 @@ impl Rank<'_> {
 
 struct Quantizer<'a> {
     program: Program<'a>,
+    /// The `ergo_attention_expert_input_quant_live` twin, loaded by
+    /// [`Self::bind_live`] only once bucketed decode resolves active.
+    live: Option<Program<'a>>,
     grid: Fp8QuantizeGrid,
 }
 impl<'a> Quantizer<'a> {
+    const POINTERS: [&'static str; 4] = ["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"];
     fn load(programs: &'a Programs<'a>, device: Device<'a>) -> Result<Self> {
         device.run(|| {
-            let p = programs.program(
-                "ergo_attention_expert_input_quant",
-                &[
-                    "source_ptr",
-                    "values_ptr",
-                    "scale_rows_ptr",
-                    "scale_mma_ptr",
-                ],
-            )?;
+            let p = programs.program("ergo_attention_expert_input_quant", &Self::POINTERS)?;
             let geometry = &p.spec().geometry;
             ensure!(
                 geometry.get("hidden").and_then(|v| v.as_u64()) == Some(8192)
@@ -87,9 +83,28 @@ impl<'a> Quantizer<'a> {
             );
             Ok(Self {
                 program: p,
+                live: None,
                 grid: Fp8QuantizeGrid::new(device.library.sm_count()?, None)?,
             })
         })
+    }
+    /// The twin a bucketed section needs and the package does not export (manifest only).
+    fn missing_live(&self) -> Option<String> {
+        let name = cuteafd_ffi::live_program_name(&self.program.spec().name);
+        (!matches!(self.program.sibling_spec(&name), Ok(Some(_)))).then_some(name)
+    }
+    /// Loads the validated twin on the quantizer's device.
+    fn bind_live(&mut self) -> Result<()> {
+        if self.live.is_some() {
+            return Ok(());
+        }
+        let name = cuteafd_ffi::live_program_name(&self.program.spec().name);
+        let spec = self.program.sibling_spec(&name)?.with_context(|| format!("bucketed Ergo decode requires {name}"))?;
+        cuteafd_ffi::validate_live_twin(self.program.spec(), spec, &[])?;
+        let mut names = Self::POINTERS.to_vec();
+        names.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+        self.live = Some(self.program.load_sibling(&name, &names)?);
+        Ok(())
     }
     fn run(&self, rank: &Rank<'_>, rows: usize, wave: usize) -> Result<()> {
         let x = rank.p("normed", wave)?;
@@ -98,24 +113,22 @@ impl<'a> Quantizer<'a> {
             rows > 0 && rows <= 4096 && x.bytes >= rows * 8192 * 2 && wire.bytes >= rows * 8448,
             "Ergo wire extent"
         );
+        let live = super::live_rows::current();
         rank.device().run(|| {
             // SAFETY: quantizer's wire-row ABI uses the interleaved scale
             // pointer H bytes into the wire and does not use scale_mma_ptr.
-            unsafe {
-                self.program.launch(
-                    &[
-                        x.ptr,
-                        wire.ptr,
-                        wire.ptr.cast::<u8>().add(8192).cast(),
-                        wire.ptr,
-                    ],
-                    &[
-                        Scalar::I32(rows as i32),
-                        Scalar::I32(self.grid.blocks(rows, 8192) as i32),
-                    ],
-                    rank.raw(),
-                )
+            let scales = unsafe { wire.ptr.cast::<u8>().add(8192).cast() };
+            let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.grid.blocks(rows, 8192) as i32)];
+            if live.is_null() {
+                // SAFETY: as above.
+                return unsafe { self.program.launch(&[x.ptr, wire.ptr, scales, wire.ptr], &scalars, rank.raw()) };
             }
+            // A bucketed section quantizes only the live rows the wire ships.
+            let program = self.live.as_ref().context(
+                "bucketed Ergo decode requires ergo_attention_expert_input_quant_live (refusing exact-row fallback)")?;
+            let pointers = [x.ptr, wire.ptr, scales, wire.ptr, live.cast_mut().cast()];
+            // SAFETY: as above, plus the rank's step header outlives every replay.
+            unsafe { program.launch(&pointers, &scalars, rank.raw()) }
         })
     }
 }
@@ -165,6 +178,8 @@ pub(crate) struct Mounted<'r, 'a> {
     local_combine: Option<CoordinatorCombine<'a>>,
     onboarded: usize,
     graphs: Option<JoinedGraphs<'a>>,
+    /// Whether the banks capture: `--decode-graphs` and a nonzero reserve on some rank.
+    graph_state: crate::shared::decode_graph::DecodeGraphState,
     graph_active: bool,
     selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
     head: Allocation<'a>,
@@ -321,6 +336,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
             stored + trimmed,
             Tag::workspace("ergo/head-logits"),
         )?;
+        let graph_state = crate::shared::decode_graph::DecodeGraphState::effective(
+            graph_policies.is_some(), graph_policies.iter().flatten().copied());
         let graphs = graph_policies
             .map(|policies| {
                 JoinedGraphs::new(
@@ -352,6 +369,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             onboarded,
             local_combine,
             graphs,
+            graph_state,
             graph_active: false,
             selector_owners,
             head,
@@ -363,6 +381,68 @@ impl<'r, 'a> Mounted<'r, 'a> {
             route_ordinal: 0,
             partial_ordinal: 0,
         })
+    }
+    /// Resolves `--decode-graph-buckets` for this mounted lane at startup,
+    /// before the prewarm, through the shared resolver on the banks' graph
+    /// state. Unset, `auto` (until Ergo qualifies) and `off` return before
+    /// probing: no `*_live` module loads, the banks keep the padded ladder and
+    /// every launch is dev's exact-row one. Only a resolved `on` binds the
+    /// twins on each owner's device and switches the banks to the zero-waste
+    /// ladder (`live_rows::ladder`, keyed by `graphs::bucket_rows`).
+    pub(crate) fn resolve_live_rows(
+        &mut self,
+        mode: crate::shared::decode_graph::DecodeGraphBuckets,
+        has_exl3: bool,
+    ) -> Result<bool> {
+        use super::live_rows;
+        let decode_rows = self.shape.decode_rows;
+        let active = live_rows::resolve(mode, live_rows::QUALIFIED, self.graph_state, decode_rows,
+            has_exl3, || self.live_requirements())?;
+        if active {
+            self.bind_live_twins()?;
+            self.graphs
+                .as_mut()
+                .context("Ergo live buckets without graph banks")?
+                .use_live_ladder(live_rows::ladder(decode_rows))?;
+        }
+        Ok(active)
+    }
+    /// Loads every `_live` twin [`Self::live_requirements`] probed, each on its
+    /// owner's device; any absent twin fails closed.
+    fn bind_live_twins(&mut self) -> Result<()> {
+        for r in &mut self.ranks {
+            let device = r.stream.device;
+            device.run(|| r.core.bind_live())?;
+        }
+        for (local, r) in self.local.iter_mut().zip(&self.ranks) {
+            r.device().run(|| local.bind_live())?;
+        }
+        if let Some(combine) = self.local_combine.as_mut() {
+            self.ranks[0].device().run(|| combine.bind_live())?;
+        }
+        if let Some(quant) = self.quant.as_mut() {
+            self.ranks[self.spark].device().run(|| quant.bind_live())?;
+        }
+        Ok(())
+    }
+    /// What a bucketed decode step launches inside its sections and the
+    /// admitted core or the package lacks. The Spark combine, embedding and
+    /// head stay outside the graphs at exact live rows and need no twin.
+    fn live_requirements(&self) -> crate::shared::decode_graph::LiveDecodeRequirements {
+        let mut ineligible = Vec::new();
+        let mut missing = Vec::new();
+        for r in &self.ranks {
+            ineligible.extend(r.core.live_ineligible());
+            missing.extend(r.core.missing_live());
+        }
+        for local in &self.local {
+            missing.extend(local.missing_live());
+        }
+        missing.extend(self.local_combine.as_ref().and_then(CoordinatorCombine::missing_live));
+        missing.extend(self.quant.as_ref().and_then(Quantizer::missing_live));
+        missing.sort();
+        missing.dedup();
+        crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, missing)
     }
     /// Startup prewarm of every decode row bucket on scratch slots and pages,
     /// before the scheduler owns them (`GRAPH_PREWARM`, #2303). Ergo segments
@@ -478,6 +558,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         // the caller's device would launch rank 0's kernels on GPU 1. Every
         // segment, eager or captured, prefill or decode, enters the rank's
         // device scope here, once, through the shared `Device::run`.
+        // A bucketed decode section launches every kernel's live form against
+        // this rank's step header, eager first touch and captured replay alike.
+        let _live = self.live_scope(rank)?;
         let owner = self.ranks.get(rank).context("Ergo segment rank outside owners")?;
         owner.device().run(|| {
             if !self.graph_active {
@@ -508,6 +591,23 @@ impl<'r, 'a> Mounted<'r, 'a> {
     /// Rank 0's local combine tables: its own exchange when the Spark home is rank 1.
     fn local_tables(&self) -> &Exchange<'a> {
         self.local_exchange.as_ref().unwrap_or(&self.exchange)
+    }
+    /// Whether this cycle runs zero-waste `*d_live_rows` bucketed sections.
+    fn live_step(&self) -> bool {
+        self.graph_active && self.graphs.as_ref().is_some_and(JoinedGraphs::live)
+    }
+    /// The live-row scope of `rank`'s sections on a bucketed step: its step
+    /// header's `*d_live_rows`, stable for every capture and replay.
+    fn live_scope(&self, rank: usize) -> Result<Option<super::live_rows::Scope>> {
+        if !self.live_step() {
+            return Ok(None);
+        }
+        let owner = self.ranks.get(rank).context("Ergo segment rank outside owners")?;
+        Ok(Some(super::live_rows::scope(owner.step.live_rows_ptr()?)))
+    }
+    /// The live row count TP2 pushes ship on a bucketed step (`None`: every row).
+    fn push_live(&self, wave: usize) -> Result<Option<usize>> {
+        Ok(self.live_step().then_some(self.work(wave)?.live_rows))
     }
     fn work(&self, wave: usize) -> Result<&Work> {
         self.works
@@ -545,8 +645,11 @@ impl<'r, 'a> Mounted<'r, 'a> {
         );
         let rows = pad_to.unwrap_or(live_rows);
         ensure!(rows >= live_rows, "Ergo bucket rows below live rows");
+        // A bucketed live step embeds, ships and reads only its live rows; the
+        // padded metadata stays as a second guard behind the live kernels.
+        let live = pad_to.is_some() && self.live_step();
         let mut padded_tokens;
-        let upload_tokens = if rows > live_rows {
+        let upload_tokens = if rows > live_rows && !live {
             metadata.pad_to(rows)?;
             padded_tokens = Vec::with_capacity(rows);
             padded_tokens.extend_from_slice(tokens);
@@ -565,15 +668,24 @@ impl<'r, 'a> Mounted<'r, 'a> {
         for r in &self.ranks {
             r.step.upload(bank, &metadata, r.raw())?;
         }
+        if live {
+            ensure!(bank == self.step.decode_bank(), "Ergo live step outside the decode bank");
+            let header = cuteafd_ffi::DecodeStepHeader::new(live_rows, rows,
+                kind == ExpertV2SourceKind::MtpVerify)?;
+            for r in &self.ranks {
+                r.step.upload_header(&header, r.raw())?;
+            }
+        }
+        let embedded = if live { live_rows } else { rows };
         rank.core.embed(
             &rank.weights,
-            rows,
+            embedded,
             input,
             rank.p("residual", wave)?,
             rank.raw(),
         )?;
         if let Some(peer) = &self.peer {
-            self.direct(peer, wave, "residual", rows * self.cfg.hidden * 4)?;
+            self.direct(peer, wave, "residual", embedded * self.cfg.hidden * 4)?;
         }
         // Spark origins are the live rows only: graph-bucket padding stays on
         // the coordinator and never reaches the wire or the expert workers.
@@ -677,9 +789,13 @@ impl<'r, 'a> Mounted<'r, 'a> {
             if full { kv } else { r.p("kv_step", wave)? },
         )?;
         let out = r.p("attention", wave)?;
+        // Every post, attention and commit launch of a bucketed section skips
+        // the rows at or above the live count: no KV, ring or output write.
+        let live = super::live_rows::current();
         r.device().run(|| unsafe {
             if full {
                 if shared && segments.len() > 1 {
+                    ensure!(live.is_null(), "Ergo packed shared-table attention is prefill-only");
                     let page_table = r.m("page_table", decode_bank)?;
                     let mut batches = Vec::with_capacity(segments.len());
                     for (seg_idx, seg) in segments.iter().enumerate() {
@@ -702,25 +818,27 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     }
                     Ok(())
                 } else {
-                    r.core.attention.full(
+                    r.core.attention.full_live(
                         &post,
                         r.m("page_table", bank)?,
                         stride,
                         shared,
                         out,
+                        live,
                         r.raw(),
                     )
                 }
             } else {
-                r.core.attention.sliding(
+                r.core.attention.sliding_live(
                     &post,
                     kv,
                     r.m("ring_slots", bank)?,
                     r.m("seq_first", bank)?,
                     out,
+                    live,
                     r.raw(),
                 )?;
-                r.core.attention.commit.launch(
+                r.core.attention.commit.launch_live(
                     &SwaCommitBatch {
                         rows,
                         kv_step: post.cache,
@@ -728,6 +846,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                         ring_slots: r.m("ring_slots", bank)?,
                         seq_first: r.m("seq_first", bank)?,
                     },
+                    live,
                     r.raw(),
                 )
             }
@@ -814,7 +933,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             .attention_ordinal
             .checked_add(1)
             .context("Ergo exchange ordinal overflow")?;
-        let nbytes = rows * self.cfg.hidden * 4;
+        let nbytes = super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 4);
         let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
         for (i, r) in self.ranks.iter().enumerate() {
             peer.push(i, slot, r.p("o_core", wave)?.ptr, nbytes)?;
@@ -923,7 +1042,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             })?;
         }
         let (slot, parity) = self.next_ffn_slot()?;
-        let nbytes = rows * self.cfg.hidden * 4;
+        let nbytes = super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 4);
         let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
         for (i, r) in self.ranks.iter().enumerate() {
             peer.push(i, slot, r.p("down_core", wave)?.ptr, nbytes)?;
@@ -1084,7 +1203,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 })?;
             }
             let (slot, parity) = self.next_ffn_slot()?;
-            let nbytes = rows * self.cfg.hidden * 4;
+            let nbytes = super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 4);
             let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
             for (i, r) in self.ranks.iter().enumerate() {
                 peer.push(i, slot, r.p("down_core", wave)?.ptr, nbytes)?;
@@ -1137,6 +1256,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             .context("Ergo mounted routed layer missing expert output norm")?
             .buffer;
         let routed = r.p("routed_out", wave)?;
+        let live_step = self.live_step();
         r.device().run(|| unsafe {
             combine.launch(
                 &TpCombineBatch {
@@ -1152,10 +1272,11 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 },
                 r.raw(),
             )?;
-            if rows > live {
+            if rows > live && !live_step {
                 // Padded bucket rows got no Spark reply. Give them a fixed
                 // zero routed output so the bucket-shaped graph replay reads
-                // defined values; no live row reads a padded row.
+                // defined values; no live row reads a padded row. Live
+                // sections never read past the live count, so they skip it.
                 let row_bytes = self.cfg.hidden * 2;
                 let tail = view(routed, live * row_bytes, (rows - live) * row_bytes)?;
                 self.library.cuda_zero_bytes_async(tail, tail.bytes, r.raw())?;
@@ -1256,7 +1377,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
             })?;
         }
         let (ffn_slot, ffn_parity) = self.next_ffn_slot()?;
-        let nbytes = rows * self.cfg.hidden * 4;
+        let pushed = self.push_live(wave)?;
+        let nbytes = super::live_rows::push_bytes(pushed, rows, self.cfg.hidden * 4);
         let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
         for (i, r) in self.ranks.iter().enumerate() {
             peer.push(i, ffn_slot, r.p("down_core", wave)?.ptr, nbytes)?;
@@ -1308,7 +1430,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             0,
             r_slot,
             self.ranks[0].p("route_ids", wave)?.ptr,
-            rows * self.cfg.topk * 4,
+            super::live_rows::push_bytes(pushed, rows, self.cfg.topk * 4),
         )?;
         peer.wait(1, r_slot)?;
 
@@ -1332,7 +1454,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             1,
             p_slot,
             self.local[1].output().ptr,
-            rows * self.cfg.topk * self.cfg.hidden * 2,
+            super::live_rows::push_bytes(pushed, rows, self.cfg.topk * self.cfg.hidden * 2),
         )?;
         peer.wait(0, p_slot)?;
 
@@ -1378,7 +1500,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             .routed_ordinal
             .checked_add(1)
             .context("Ergo routed output ordinal overflow")?;
-        peer.push(0, ro_slot, routed.ptr, rows * self.cfg.hidden * 2)?;
+        peer.push(0, ro_slot, routed.ptr, super::live_rows::push_bytes(pushed, rows, self.cfg.hidden * 2))?;
         peer.wait(1, ro_slot)?;
         let r1 = &self.ranks[1];
         let remote_routed = peer.recv_buffer(1, ro_slot)?;
@@ -1413,7 +1535,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             home,
             ro_slot,
             self.ranks[home].p("routed_out", wave)?.ptr,
-            rows * self.cfg.hidden * 2,
+            super::live_rows::push_bytes(self.push_live(wave)?, rows, self.cfg.hidden * 2),
         )?;
         peer.wait(other, ro_slot)?;
         for (i, r) in self.ranks.iter().enumerate() {
@@ -1434,6 +1556,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
     }
 
     fn logits(&self, wave: usize, range: Range<usize>, exec_rows: Option<usize>) -> Result<DeviceLogits> {
+        // A bucketed live step keeps the head outside its graphs at the exact
+        // live rows (`live_rows::TAIL_CAPTURE_POLICY`).
+        let tail_outside = self.live_step() && !super::live_rows::TAIL_CAPTURE_POLICY.captures_in_bucketed_graph();
+        let exec_rows = exec_rows.filter(|_| !tail_outside);
         let work = self.work(wave)?;
         ensure!(
             !range.is_empty()
@@ -1461,25 +1587,25 @@ impl<'r, 'a> Mounted<'r, 'a> {
             0,
             compute_rows * self.cfg.vocab_size * 4,
         )?;
-        self.segment(
-            self.ranks.len() - 1,
-            self.cfg.layers,
-            wave,
-            Section::Head,
-            || {
-                r.core
-                    .final_norm(&r.weights, compute_rows, residual, norm, r.raw())?;
-                r.core.project(
-                    &r.weights,
-                    0,
-                    ProjectionId::Head,
-                    compute_rows,
-                    norm,
-                    out,
-                    r.raw(),
-                )
-            },
-        )?;
+        let head = || {
+            r.core
+                .final_norm(&r.weights, compute_rows, residual, norm, r.raw())?;
+            r.core.project(
+                &r.weights,
+                0,
+                ProjectionId::Head,
+                compute_rows,
+                norm,
+                out,
+                r.raw(),
+            )
+        };
+        if tail_outside {
+            // Eager on the head rank's device, no live pointer: exact programs.
+            r.device().run(head)?;
+        } else {
+            self.segment(self.ranks.len() - 1, self.cfg.layers, wave, Section::Head, head)?;
+        }
         Ok(DeviceLogits {
             ptr: out.ptr,
             rows: range.len(),
@@ -1902,6 +2028,51 @@ impl Drop for Mounted<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    /// Unset, `auto` and `off` run dev's exact launch path. Everything live
+    /// hangs off one switch: `JoinedGraphs::use_live_ladder` (the only writer
+    /// of `live`) and the twin binding run once, inside `resolve_live_rows`,
+    /// after the shared resolver returned active, which off and unqualified
+    /// auto never do (live_rows.rs). Without it `live_step()` is false, so no
+    /// section enters a live scope (every `live_rows::current()` read is null:
+    /// the exact programs, `unbound_ergo_twins_load_nothing_and_launch_exact`
+    /// in the FFI), padded rows keep dev's metadata padding and zeroed routed
+    /// tail, TP2 pushes ship every bucket row and the head stays in its graph.
+    #[test]
+    fn off_and_auto_keep_the_exact_launch_path() {
+        let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let graphs = include_str!("graphs.rs").split("\n#[cfg(test)]").next().unwrap();
+        let method = |signature: &str| source.split(signature).nth(1).unwrap().split("\n    }\n").next().unwrap();
+        // The one switch, set once and only after the resolver says active.
+        assert_eq!(graphs.matches("self.live = true;").count(), 1);
+        let ladder = graphs.split("pub(crate) fn use_live_ladder(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(ladder.contains("self.live = true;") && ladder.contains("self.progress() == 0"));
+        assert_eq!(source.matches(".use_live_ladder(").count(), 1);
+        assert_eq!(source.matches("self.bind_live_twins()").count(), 1);
+        assert_eq!(source.matches(".bind_live()").count(), 4);
+        let resolve = method("pub(crate) fn resolve_live_rows(");
+        let at = |needle: &str| resolve.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("live_rows::resolve(") < at("if active {")
+            && at("if active {") < at("self.bind_live_twins()?")
+            && at("self.bind_live_twins()?") < at(".use_live_ladder("));
+        assert!(resolve.contains("self.graph_state"), "resolves on the banks' DecodeGraphState");
+        let bind = method("fn bind_live_twins(");
+        assert!(bind.contains("r.core.bind_live()") && bind.contains("local.bind_live()")
+            && bind.contains("combine.bind_live()") && bind.contains("quant.bind_live()"));
+        // Every live branch keys off live_step(), itself the banks' live switch.
+        assert!(method("fn live_step(").contains("self.graph_active && self.graphs.as_ref().is_some_and(JoinedGraphs::live)"));
+        assert_eq!(source.matches("live_rows::scope(").count(), 1);
+        assert!(method("fn live_scope(").contains("if !self.live_step() {\n            return Ok(None);"));
+        assert!(method("fn push_live(").contains("self.live_step().then_some("));
+        assert!(source.contains("let live = pad_to.is_some() && self.live_step();"));
+        assert!(source.contains("let upload_tokens = if rows > live_rows && !live {"));
+        assert!(source.contains("let embedded = if live { live_rows } else { rows };"));
+        assert!(source.contains("if rows > live && !live_step {"));
+        assert!(source.contains("let tail_outside = self.live_step() && "));
+        assert!(source.contains("self.segment(self.ranks.len() - 1, self.cfg.layers, wave, Section::Head, head)?;"));
+        // A null live word is the exact push extent: every executed row.
+        assert_eq!(super::super::live_rows::push_bytes(None, 48, 7), 48 * 7);
+    }
+
     #[test]
     fn complete_has_no_unconditional_drain_and_no_single_partial_barrier() {
         let source = include_str!("execution.rs")

@@ -16,6 +16,77 @@ use std::ffi::c_void;
 
 pub mod core_ops;
 
+/// Every Ergo-native zero-waste entry point a bucketed decode graph dispatches,
+/// with the shared ones the Ergo core launches (#300 W2). Each takes the
+/// exact-row arguments plus a device `const uint32_t* live_rows_ptr`; rows at
+/// or above `*live_rows_ptr` are skipped whole and a null pointer is the
+/// exact-row entry point.
+pub const ERGO_LIVE_DECODE_SYMBOLS: [&str; 5] = [
+    "cuteafd_ergo_router_select_live",
+    "cuteafd_cuda_relu_squared_bf16_inplace_live_async",
+    "cuteafd_cuda_residual_add_f32_live_async",
+    "cuteafd_load_narrow_f32_bf16_live",
+    "cuteafd_add_tp2_shared_live_async",
+];
+
+impl crate::NativeLibrary {
+    /// The Ergo zero-waste entry points this library does not export.
+    pub fn ergo_missing_live_symbols(&self) -> Vec<String> {
+        ERGO_LIVE_DECODE_SYMBOLS.iter().filter(|symbol| {
+            // SAFETY: presence lookup only; the pointer is never called.
+            unsafe { self.lib.get::<*const c_void>(symbol.as_bytes()).is_err() }
+        }).map(|symbol| (*symbol).to_owned()).collect()
+    }
+}
+
+/// Binds the validated zero-waste twin (`{name}_live`: the exact ABI plus a
+/// trailing `live_rows_ptr`, geometry plus `live_rows: true`) of a bound Ergo
+/// program from its own table on its own device. Startup binds twins only once
+/// `--decode-graph-buckets` resolves active: unset, `auto` and `off` load no
+/// `*_live` module and launch exactly the exact programs.
+fn bind_live_twin<'a>(exact: &Program<'a>, live: &mut Option<Program<'a>>, pointers: &[&str]) -> Result<()> {
+    if live.is_some() {
+        return Ok(());
+    }
+    let name = crate::live_program_name(&exact.spec().name);
+    let spec = exact.sibling_spec(&name)?
+        .with_context(|| format!("bucketed Ergo decode requires {name}, which the package does not export"))?;
+    crate::validate_live_twin(exact.spec(), spec, &[])?;
+    let mut names = pointers.to_vec();
+    names.push(crate::LIVE_ROWS_POINTER);
+    *live = Some(exact.load_sibling(&name, &names)?);
+    Ok(())
+}
+
+/// The twin a bucketed decode graph needs and the package does not export.
+/// Reads the manifest only, so the probe loads nothing.
+fn missing_live_twin(exact: &Program<'_>) -> Option<String> {
+    let name = crate::live_program_name(&exact.spec().name);
+    (!matches!(exact.sibling_spec(&name), Ok(Some(_)))).then_some(name)
+}
+
+/// Launches `exact`, or with a non-null `live_rows_ptr` its `_live` twin at
+/// the same bucket scalars (never an exact-row fallback).
+///
+/// # Safety
+/// As [`Program::launch`] for `pointers`/`scalars`; a non-null `live_rows_ptr`
+/// is a 4-byte aligned device word on the launch device that outlives every
+/// replay of the enclosing graph.
+unsafe fn launch_twin(exact: &Program<'_>, live: Option<&Program<'_>>, pointers: &[*mut c_void],
+    scalars: &[Scalar], live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+    if live_rows_ptr.is_null() {
+        // SAFETY: forwarded caller contract.
+        return unsafe { exact.launch(pointers, scalars, stream) };
+    }
+    let live = live.with_context(|| format!("bucketed Ergo decode requires {} (refusing exact-row fallback)",
+        crate::live_program_name(&exact.spec().name)))?;
+    ensure!(live_rows_ptr as usize % 4 == 0, "unaligned live_rows_ptr for {}", live.spec().name);
+    let mut pointers = pointers.to_vec();
+    pointers.push(live_rows_ptr.cast_mut().cast());
+    // SAFETY: the twin's ABI is the exact one plus the trailing live word (validated at load).
+    unsafe { live.launch(&pointers, scalars, stream) }
+}
+
 pub const HIDDEN: usize = 8192;
 pub const INTERMEDIATE: usize = 4096;
 pub const EXPERTS: usize = 256;
@@ -521,6 +592,7 @@ pub struct Mxfp4PartialsBatch {
 /// Bound `ergo_mxfp4_{input}_w{width}_partials_{format}` program.
 pub struct Mxfp4Partials<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     slice_width: usize,
     input: Mxfp4InputFormat,
     output: PartialFormat,
@@ -535,7 +607,7 @@ impl<'a> Mxfp4Partials<'a> {
         let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
         let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
         Self::validate_manifest(program.spec(), slice_width, input, output, max_rows)?;
-        Ok(Self { program, slice_width, input, output, max_rows, scratch_at_capacity })
+        Ok(Self { program, live: None, slice_width, input, output, max_rows, scratch_at_capacity })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
@@ -594,6 +666,12 @@ impl<'a> Mxfp4Partials<'a> {
         validate_program_operands(&self.program, "ergo_mxfp4_partials", &ops)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, MXFP4_PARTIALS_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay live and unmodified
@@ -605,6 +683,18 @@ impl<'a> Mxfp4Partials<'a> {
     ///   expert indices in `0..EXPERTS` (`0..256`); entries `< 0` or
     ///   `>= EXPERTS` act as masked-route sentinels whose partials are zeroed.
     pub unsafe fn launch(&self, b: &Mxfp4PartialsBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &Mxfp4PartialsBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
             b.x.ptr, b.ids.ptr, b.up.ptr, b.up_scale.ptr,
@@ -612,7 +702,7 @@ impl<'a> Mxfp4Partials<'a> {
         ];
         let scalars = [Scalar::I32(b.region_rows as i32), Scalar::I32(b.rows as i32)];
         // SAFETY: pointer count, order, scalar types, alignments, extents, device identity, and writer disjointness checked above.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -633,6 +723,7 @@ pub struct TpCombineBatch {
 /// Bound `ergo_tp_combine_{format}` program.
 pub struct TpCombine<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     format: PartialFormat,
 }
 
@@ -641,7 +732,7 @@ impl<'a> TpCombine<'a> {
         let name = format!("ergo_tp_combine_{}", format.label());
         let program = programs.program(&name, TP_COMBINE_POINTERS)?;
         Self::validate_manifest(program.spec(), format)?;
-        Ok(Self { program, format })
+        Ok(Self { program, live: None, format })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<()> {
@@ -676,6 +767,12 @@ impl<'a> TpCombine<'a> {
         validate_program_operands(&self.program, "ergo_tp_combine", &ops)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, TP_COMBINE_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay live and unmodified
@@ -693,6 +790,18 @@ impl<'a> TpCombine<'a> {
     ///   expert indices in `0..EXPERTS` (`0..256`); sentinel values `>= EXPERTS`
     ///   skip reading `rank_regions` and `scale`.
     pub unsafe fn launch(&self, b: &TpCombineBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &TpCombineBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
             b.rank_regions.ptr, b.row_map.ptr, b.ids.ptr,
@@ -704,7 +813,7 @@ impl<'a> TpCombine<'a> {
             Scalar::I32(b.rows as i32),
         ];
         // SAFETY: pointer order, scalar types, alignments, extents, device identity, and writer disjointness checked above.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -726,6 +835,7 @@ pub struct QkvPostBatch {
 /// Bound `ergo_attention_qkv_post_h{heads}_{kind}_{kv}` program.
 pub struct QkvPost<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     heads: usize,
     kv_heads: usize,
     kind: AttentionKind,
@@ -742,7 +852,7 @@ impl<'a> QkvPost<'a> {
         let name = Self::program_name(heads, kind, kv);
         let program = programs.program(&name, QKV_POST_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kind, kv)?;
-        Ok(Self { program, heads, kv_heads, kind, record_bytes })
+        Ok(Self { program, live: None, heads, kv_heads, kind, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kind: AttentionKind, kv: KvLayout) -> Result<()> {
@@ -758,6 +868,12 @@ impl<'a> QkvPost<'a> {
         validate_qkv_post_launch_on(Some(&self.program), self.heads, self.kv_heads, self.kind, self.record_bytes, b)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, QKV_POST_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay valid through
@@ -769,6 +885,18 @@ impl<'a> QkvPost<'a> {
     ///   so active rows never race writing the same cache record; negative entries
     ///   skip writing to `b.cache`.
     pub unsafe fn launch(&self, b: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &QkvPostBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
             b.qkv.ptr, b.q_weight.ptr, b.k_weight.ptr, b.positions.ptr,
@@ -776,7 +904,7 @@ impl<'a> QkvPost<'a> {
         ];
         let scalars = [Scalar::I32(b.rows as i32)];
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -807,6 +935,7 @@ impl AttentionFullBatch {
 /// Bound `ergo_attention_gqa_h{heads}_full_{kv}` program.
 pub struct AttentionFull<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     heads: usize,
     record_bytes: usize,
 }
@@ -821,7 +950,7 @@ impl<'a> AttentionFull<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, ATTENTION_FULL_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        Ok(Self { program, heads, record_bytes })
+        Ok(Self { program, live: None, heads, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -849,6 +978,12 @@ impl<'a> AttentionFull<'a> {
         validate_attention_full_launch_on(Some(&self.program), self.heads, self.record_bytes, b)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, ATTENTION_FULL_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay valid through
@@ -859,11 +994,23 @@ impl<'a> AttentionFull<'a> {
     /// - When `b.shared_page_table` is `true`, `b.page_table` backs
     ///   `[1, b.table_stride]` and `table_stride = 0` is emitted to broadcast row 0.
     pub unsafe fn launch(&self, b: &AttentionFullBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &AttentionFullBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.q.ptr, b.kv.ptr, b.positions.ptr, b.page_table.ptr, b.out.ptr];
         let scalars = Self::launch_scalars(b);
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -883,6 +1030,7 @@ pub struct AttentionSwaBatch {
 /// Bound `ergo_attention_gqa_h{heads}_swa_{kv}` program.
 pub struct AttentionSwa<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     heads: usize,
     record_bytes: usize,
 }
@@ -897,7 +1045,7 @@ impl<'a> AttentionSwa<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, ATTENTION_SWA_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        Ok(Self { program, heads, record_bytes })
+        Ok(Self { program, live: None, heads, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -919,6 +1067,12 @@ impl<'a> AttentionSwa<'a> {
         validate_attention_swa_launch_on(Some(&self.program), self.heads, self.record_bytes, b)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, ATTENTION_SWA_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay valid through
@@ -928,6 +1082,18 @@ impl<'a> AttentionSwa<'a> {
     ///   inactive rows) must index allocated `576`-record rings in `b.ring` and
     ///   valid rows in `b.kv_step`.
     pub unsafe fn launch(&self, b: &AttentionSwaBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &AttentionSwaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
             b.q.ptr, b.kv_step.ptr, b.ring.ptr, b.positions.ptr,
@@ -935,7 +1101,7 @@ impl<'a> AttentionSwa<'a> {
         ];
         let scalars = [Scalar::I32(b.rows as i32)];
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -952,6 +1118,7 @@ pub struct SwaCommitBatch {
 /// Bound `ergo_attention_swa_commit_h{heads}_{kv}` program.
 pub struct SwaCommit<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     record_bytes: usize,
 }
 
@@ -965,7 +1132,7 @@ impl<'a> SwaCommit<'a> {
         let name = Self::program_name(heads, kv);
         let program = programs.program(&name, SWA_COMMIT_POINTERS)?;
         Self::validate_manifest(program.spec(), heads, kv)?;
-        Ok(Self { program, record_bytes })
+        Ok(Self { program, live: None, record_bytes })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
@@ -985,6 +1152,12 @@ impl<'a> SwaCommit<'a> {
         validate_swa_commit_launch_on(Some(&self.program), self.record_bytes, b)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, SWA_COMMIT_POINTERS) }
+
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
     ///   `self` was loaded (and active at launch), and stay valid through
@@ -993,11 +1166,23 @@ impl<'a> SwaCommit<'a> {
     ///   (`i32` in `0..b.rows` or sentinel) must index allocated `576`-record
     ///   rings in `b.ring` without write collisions.
     pub unsafe fn launch(&self, b: &SwaCommitBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &SwaCommitBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.kv_step.ptr, b.ring.ptr, b.ring_slots.ptr, b.seq_first.ptr];
         let scalars = [Scalar::I32(b.rows as i32)];
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -1166,6 +1351,7 @@ pub struct NormBatch {
 /// Bound `ergo_attention_norm_{pre,post}` program.
 pub struct Norm<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     kind: NormKind,
 }
 
@@ -1178,7 +1364,7 @@ impl<'a> Norm<'a> {
         let name = Self::program_name(kind);
         let program = programs.program(&name, NORM_POINTERS)?;
         Self::validate_manifest(program.spec(), kind)?;
-        Ok(Self { program, kind })
+        Ok(Self { program, live: None, kind })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, kind: NormKind) -> Result<()> {
@@ -1203,16 +1389,34 @@ impl<'a> Norm<'a> {
         validate_program_operands(&self.program, "ergo_norm", &ops)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, NORM_POINTERS) }
+
     /// # Safety
     /// Every buffer in `b` and `stream` must belong to the CUDA device where
     /// `self` was loaded (and active at launch), and stay live and unmodified
     /// through `stream` completion.
     pub unsafe fn launch(&self, b: &NormBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &NormBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.x.ptr, b.weight.ptr, b.out.ptr];
         let scalars = [Scalar::I32(b.rows as i32)];
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -1230,13 +1434,14 @@ pub struct ResidualGateBatch {
 /// Bound `ergo_attention_residual_gate` program (`out = b * branch + r * residual`, F32).
 pub struct ResidualGate<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
 }
 
 impl<'a> ResidualGate<'a> {
     pub fn load(programs: &'a Programs<'a>) -> Result<Self> {
         let program = programs.program("ergo_attention_residual_gate", RESIDUAL_GATE_POINTERS)?;
         Self::validate_manifest(program.spec())?;
-        Ok(Self { program })
+        Ok(Self { program, live: None })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec) -> Result<()> {
@@ -1261,17 +1466,35 @@ impl<'a> ResidualGate<'a> {
         validate_program_operands(&self.program, "ergo_residual_gate", &ops)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, RESIDUAL_GATE_POINTERS) }
+
     /// # Safety
     /// Every buffer in `b` and `stream` must belong to the CUDA device where
     /// `self` was loaded (and active at launch) and stay live until `stream`
     /// completes; `out` may equal `residual` identically or be disjoint from all
     /// inputs.
     pub unsafe fn launch(&self, b: &ResidualGateBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &ResidualGateBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.branch.ptr, b.residual.ptr, b.b.ptr, b.r.ptr, b.out.ptr];
         let scalars = [Scalar::I32(b.rows as i32)];
         // SAFETY: validated operand extents, alignments, device id, and exact-or-disjoint alias rules.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -1323,6 +1546,7 @@ pub struct Exl3GroupedBatch {
 
 pub struct Exl3Grouped<'a> {
     program: Program<'a>,
+    live: Option<Program<'a>>,
     width: usize,
     max_rows: usize,
 }
@@ -1336,7 +1560,7 @@ impl<'a> Exl3Grouped<'a> {
         let max_rows = program.spec().capacity_rows as usize;
         Self::validate_manifest(program.spec(), width, max_rows)?;
         ensure!((1..=max_rows).contains(&rows), "{name}: live capacity exceeds native export");
-        Ok(Self { program, width, max_rows })
+        Ok(Self { program, live: None, width, max_rows })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize) -> Result<()> {
@@ -1379,19 +1603,37 @@ impl<'a> Exl3Grouped<'a> {
         validate_program_operands(&self.program, "Ergo grouped EXL3", &ops)
     }
 
+    /// The `_live` twin a bucketed decode graph needs and the package lacks.
+    pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
+
+    /// Loads the validated `_live` twin once bucketed decode resolves active.
+    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, EXL3_GROUPED_POINTERS) }
+
     /// # Safety
     /// `addresses` is a startup-sealed exact TP1/TP2 array of 256x6
     /// pointers into the retained rank-local arenas, using the manifest's
     /// order. Their contents, input, output and scratch remain live through
     /// completion; no caller mutates them during a captured replay.
     pub unsafe fn launch(&self, b: &Exl3GroupedBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract; a null live word is the exact program.
+        unsafe { self.launch_live(b, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste [`Self::launch`] (#300): with a non-null `live_rows_ptr` the
+    /// `_live` twin runs at the same bucket scalars and skips rows at or above
+    /// `*live_rows_ptr`; a null pointer is [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus a non-null `live_rows_ptr` is a 4-byte aligned
+    /// device word on the launch device that outlives every graph replay.
+    pub unsafe fn launch_live(&self, b: &Exl3GroupedBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.x.ptr, b.ids.ptr, b.addresses.ptr,
             b.scratch[0].ptr, b.scratch[1].ptr, b.scratch[2].ptr, b.scratch[3].ptr,
             b.scratch[4].ptr, b.scratch[5].ptr, b.scratch[6].ptr, b.out.ptr];
         let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.cta_limit as i32)];
         // SAFETY: operands checked and embedded weight owners sealed by caller.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        unsafe { launch_twin(&self.program, self.live.as_ref(), &ptrs, &scalars, live_rows_ptr, stream) }
     }
 }
 
@@ -1886,6 +2128,186 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zero-waste twin of `base` as the exporter writes it: the exact ABI
+    /// plus a trailing `live_rows_ptr`, the same scalars, capacity and scratch,
+    /// and the geometry plus `live_rows: true`.
+    fn live_spec(base: &ProgramSpec) -> ProgramSpec {
+        let mut live = base.clone();
+        live.name = crate::live_program_name(&base.name);
+        live.pointers.push(crate::LIVE_ROWS_POINTER.into());
+        live.geometry["live_rows"] = serde_json::json!(true);
+        live
+    }
+
+    #[test]
+    fn every_ergo_section_program_validates_its_exported_live_twin_and_rejects_drift() {
+        let spec = |name: String, pointers: &[&str], scalars: &[u8], geometry: serde_json::Value| ProgramSpec {
+            name, pointers: pointers.iter().map(|p| p.to_string()).collect(), scalar_kinds: scalars.to_vec(),
+            scratch: Default::default(), capacity_rows: 4096, geometry,
+        };
+        let geometry = serde_json::json!({"width": HIDDEN, "max_rows": 4096});
+        let bases = [
+            spec(Norm::program_name(NormKind::Pre), NORM_POINTERS, b"i", geometry.clone()),
+            spec(Norm::program_name(NormKind::Post), NORM_POINTERS, b"i", geometry.clone()),
+            spec("ergo_attention_residual_gate".into(), RESIDUAL_GATE_POINTERS, b"i", geometry.clone()),
+            spec(QkvPost::program_name(64, AttentionKind::Full, KvLayout::Fp8), QKV_POST_POINTERS, b"i", geometry.clone()),
+            spec(AttentionFull::program_name(64, KvLayout::Fp8), ATTENTION_FULL_POINTERS, b"ii", geometry.clone()),
+            spec(AttentionSwa::program_name(32, KvLayout::Bf16), ATTENTION_SWA_POINTERS, b"i", geometry.clone()),
+            spec(SwaCommit::program_name(32, KvLayout::Bf16), SWA_COMMIT_POINTERS, b"i", geometry.clone()),
+            spec("ergo_tp_combine_bf16".into(), TP_COMBINE_POINTERS, b"iii", geometry.clone()),
+            spec("ergo_mxfp4_bf16_w2048_partials_bf16".into(), MXFP4_PARTIALS_POINTERS, b"ii", geometry.clone()),
+            spec(Exl3Grouped::program_name(4096), EXL3_GROUPED_POINTERS, b"ii", geometry.clone()),
+        ];
+        for base in &bases {
+            let live = live_spec(base);
+            assert!(live.name.ends_with("_live") && live.name.starts_with("ergo_"), "{}", live.name);
+            crate::validate_live_twin(base, &live, &[]).unwrap_or_else(|e| panic!("{}: {e:#}", base.name));
+            // A twin that moves the live word, changes a scalar, the capacity or
+            // the geometry is not the twin: the loader refuses to bind it.
+            let mut moved = live.clone();
+            moved.pointers.rotate_right(1);
+            assert!(crate::validate_live_twin(base, &moved, &[]).is_err(), "{}", base.name);
+            let mut scalars = live.clone();
+            scalars.scalar_kinds.push(b'i');
+            assert!(crate::validate_live_twin(base, &scalars, &[]).is_err(), "{}", base.name);
+            let mut capacity = live.clone();
+            capacity.capacity_rows = 64;
+            assert!(crate::validate_live_twin(base, &capacity, &[]).is_err(), "{}", base.name);
+            let mut drift = live.clone();
+            drift.geometry["width"] = serde_json::json!(4096);
+            assert!(crate::validate_live_twin(base, &drift, &[]).is_err(), "{}", base.name);
+            let mut unmarked = live.clone();
+            unmarked.geometry["live_rows"] = serde_json::json!(false);
+            assert!(crate::validate_live_twin(base, &unmarked, &[]).is_err(), "{}", base.name);
+        }
+    }
+
+    #[test]
+    fn every_ergo_live_entry_point_is_declared_defined_and_falls_back_on_null() {
+        let headers = [
+            include_str!("../../../../../native/shared/include/cuteafd_router.h"),
+            include_str!("../../../../../native/shared/include/cuteafd_native.h"),
+        ].concat();
+        let sources = [
+            include_str!("../../../../../native/shared/cuda/expert_router.cu"),
+            include_str!("../../../../../native/shared/cuda/mlp.cu"),
+            include_str!("../../../../../native/shared/cuda/residual.cu"),
+            include_str!("../../../../../native/shared/cuda/fp8_load_quant.cu"),
+            include_str!("../../../../../native/shared/cuda/route_reduce.cu"),
+        ].concat();
+        // The Ergo-native three are declared beside their exact-row entry points.
+        for symbol in &ERGO_LIVE_DECODE_SYMBOLS[..3] {
+            assert!(headers.contains(&format!("{symbol}(")), "{symbol} is not declared");
+        }
+        for symbol in ERGO_LIVE_DECODE_SYMBOLS {
+            assert!(symbol.ends_with("_live") || symbol.ends_with("_live_async"), "{symbol}");
+            let at = sources.find(&format!("{symbol}(")).unwrap_or_else(|| panic!("{symbol} is not defined"));
+            let body = &sources[at..];
+            let body = &body[..body.find("\n}").unwrap()];
+            assert!(body.contains("if(!live_rows_ptr)") || body.contains("if (!live_rows_ptr)"),
+                "{symbol} lacks the null exact-row fallback");
+        }
+        // The Ergo selector's live kernel masks padded rows before any read.
+        let router = include_str!("../../../../../native/shared/cuda/expert_router.cu");
+        let live = &router[router.find("select_ergo_live_kernel(float* scores").unwrap()..];
+        let live = &live[..live.find("\n}").unwrap()];
+        let guard = live.find("inactive_live_row(row,tid,topk,live_rows_ptr,ids,routing)").unwrap();
+        assert!(guard < live.find("scores[row*experts+tid]").unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_without_the_ergo_live_entry_points_reports_each_of_them() -> anyhow::Result<()> {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        assert_eq!(library.ergo_missing_live_symbols(), ERGO_LIVE_DECODE_SYMBOLS);
+        Ok(())
+    }
+
+    /// Fake-DSO trace of the off/auto launch path: loading an Ergo program and
+    /// probing its exported twin loads no `*_live` module, a null live word
+    /// launches the exact program with the exact operands, and a live word
+    /// before [`Norm::bind_live`] fails closed without launching anything. Only
+    /// a bound twin (a resolved `on`) dispatches the twin, and binding from
+    /// another current device loads it on the exact program's device.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbound_ergo_twins_load_nothing_and_launch_exact() -> anyhow::Result<()> {
+        use serde_json::json;
+        let exact = json!({
+            "name": "ergo_attention_norm_pre", "op": "ergo_norm",
+            "pointers": [{"name": "x"}, {"name": "weight"}, {"name": "out"}],
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {}, "capacity_rows": 4096,
+            "geometry": {"width": HIDDEN, "epsilon": NORM_EPS},
+        });
+        let mut twin = exact.clone();
+        twin["name"] = json!("ergo_attention_norm_pre_live");
+        twin["pointers"].as_array_mut().unwrap().push(json!({"name": crate::LIVE_ROWS_POINTER}));
+        twin["geometry"]["live_rows"] = json!(true);
+        let entries = [exact.clone(), twin];
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        fixture.configure_memory(&library, 1, 1 << 20)?;
+        library.cuda_set_device(0)?;
+        fixture.register_programs(&library, &entries)?;
+        let ready = 0x5eed_u32;
+        fixture.register_reply(&library, 0, ready, b'e')?;
+        fixture.register_reply(&library, 1, ready, b'l')?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        fixture.record_program_loads(&library)?;
+        let mut norm = Norm::load(&programs, NormKind::Pre)?;
+        let loaded = || fixture.loaded_programs(&library, &entries).map(|set| set.into_iter().collect::<Vec<_>>());
+        // The startup probe sees the exported twin and loads nothing.
+        assert_eq!(norm.missing_live(), None);
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre"]);
+        let rows = 4;
+        let mut x = vec![0u128; rows * HIDDEN * 4 / 16];
+        x[0] = u128::from(ready);
+        let batch = NormBatch {
+            rows,
+            x: Buffer { ptr: x.as_mut_ptr().cast(), bytes: rows * HIDDEN * 4, device_id: 0, flags: 0 },
+            weight: buf(0x200_0000, HIDDEN * 4),
+            out: buf(0x300_0000, rows * HIDDEN * 2),
+        };
+        let mark = || fixture.events().map(|events| events.len());
+        let since = |at: usize| fixture.events().map(|events| events[at..].replace(|c| !matches!(c, 'e' | 'l'), ""));
+        let live_word = 3u32;
+        let at = mark()?;
+        // SAFETY: fake DSO; it reads the ready word of `x` synchronously and nothing else.
+        unsafe {
+            norm.launch(&batch, std::ptr::null_mut())?;
+            norm.launch_live(&batch, std::ptr::null(), std::ptr::null_mut())?;
+            let error = norm.launch_live(&batch, &live_word, std::ptr::null_mut()).unwrap_err();
+            assert!(error.to_string().contains("refusing exact-row fallback"), "{error:#}");
+        }
+        assert_eq!(since(at)?, "ee", "off/auto launch only the exact program");
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre"]);
+        // A resolved `on` binds the twin on the exact program's device, restoring the caller's.
+        library.cuda_set_device(1)?;
+        norm.bind_live()?;
+        assert_eq!(library.cuda_get_device()?, 1);
+        library.cuda_set_device(0)?;
+        assert_eq!(loaded()?, ["ergo_attention_norm_pre", "ergo_attention_norm_pre_live"]);
+        let at = mark()?;
+        // SAFETY: as above; the live word outlives the synchronous fake launch.
+        unsafe {
+            norm.launch_live(&batch, std::ptr::null(), std::ptr::null_mut())?;
+            norm.launch_live(&batch, &live_word, std::ptr::null_mut())?;
+        }
+        assert_eq!(since(at)?, "el");
+        // A package without the twin: the probe reports it and binding fails closed.
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, std::slice::from_ref(&exact))?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": [exact]}))?;
+        let mut norm = Norm::load(&programs, NormKind::Pre)?;
+        assert_eq!(norm.missing_live().as_deref(), Some("ergo_attention_norm_pre_live"));
+        assert!(norm.bind_live().unwrap_err().to_string().contains("does not export"));
+        Ok(())
+    }
 
     fn buf(ptr: usize, bytes: usize) -> Buffer {
         Buffer { ptr: ptr as *mut c_void, bytes, device_id: 0, flags: 0 }

@@ -514,6 +514,10 @@ impl<'a> Programs<'a> {
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
             } else if name.starts_with("ergo_") {
+                // An Ergo `*_live` twin (#320) validates as its exact form; its binding
+                // re-checks it against the exact program (`validate_live_twin`).
+                let exact = live_twin_exact_form(spec, entry)?;
+                let (spec, entry) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
                 crate::ergo::validate_entry(spec, entry)?;
             }
         }
@@ -884,6 +888,31 @@ impl<'a> Program<'a> {
     /// CUDA device ordinal where this program was loaded, when the library exports `cuda_get_device`.
     pub fn loaded_device_id(&self) -> Option<i32> {
         self.loaded_device
+    }
+
+    /// `name`'s spec in this program's own table, `None` when the table lacks it.
+    /// Reads the manifest only: nothing loads.
+    pub fn sibling_spec(&self, name: &str) -> Result<Option<&'a ProgramSpec>> {
+        self.programs.spec_optional(name)
+    }
+
+    /// Loads `name` from this program's own table on the device this program was
+    /// loaded on, then restores the caller's device: for a zero-waste `*_live`
+    /// twin bound after startup resolves bucketed decode active, so that a run
+    /// that never resolves it loads no twin module.
+    pub fn load_sibling(&self, name: &str, pointer_names: &[&str]) -> Result<Program<'a>> {
+        let Some(device) = self.loaded_device else {
+            return self.programs.program(name, pointer_names);
+        };
+        let library = self.programs.library;
+        let previous = library.cuda_get_device()?;
+        library.cuda_set_device(device)?;
+        let loaded = self.programs.program(name, pointer_names);
+        let restored = library.cuda_set_device(previous);
+        let loaded = loaded?;
+        restored?;
+        ensure!(loaded.loaded_device == Some(device), "{name}: sibling loaded off device {device}");
+        Ok(loaded)
     }
 
     /// Current active CUDA device ordinal when the library supports device queries.

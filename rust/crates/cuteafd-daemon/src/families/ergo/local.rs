@@ -271,6 +271,20 @@ impl<'a> LocalRank<'a> {
     pub(crate) fn output(&self) -> Buffer {
         self.partials.buffer
     }
+    /// The `_live` twin a bucketed local-expert section needs and the package lacks.
+    pub(crate) fn missing_live(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Mxfp4 { kernel, .. } => kernel.missing_live(),
+            Backend::Exl3 { kernel, .. } => kernel.missing_live(),
+        }
+    }
+    /// Loads the local-expert `_live` twin once bucketed decode resolves active.
+    pub(crate) fn bind_live(&mut self) -> Result<()> {
+        match &mut self.backend {
+            Backend::Mxfp4 { kernel, .. } => kernel.bind_live(),
+            Backend::Exl3 { kernel, .. } => kernel.bind_live(),
+        }
+    }
     pub(crate) fn enqueue(
         &self,
         layer: usize,
@@ -312,7 +326,7 @@ impl<'a> LocalRank<'a> {
                     // SAFETY: weights and sealed addresses are held by this
                     // owner, and captured graph/caller owns input/output lifetime.
                     ensure!(index < weights.len(), "Ergo local EXL3 layer absent");
-                    kernel.launch(
+                    kernel.launch_live(
                         &Exl3GroupedBatch {
                             rows,
                             cta_limit: *cta_limit,
@@ -322,6 +336,7 @@ impl<'a> LocalRank<'a> {
                             scratch: *scratch,
                             out: self.partials.buffer,
                         },
+                        super::live_rows::current(),
                         stream,
                     )
                 }
