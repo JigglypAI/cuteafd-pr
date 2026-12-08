@@ -527,9 +527,9 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     assert "`DECODE_GRAPH_BUCKETS=off`" in DOC.read_text()
 
     # Qualified families (GLM Flash #299, MiniMax #321, DeepSeek V4 #317, V4.1 #383,
-    # GLM 5.3 / ML4 #315, Step-5 #319, MiMo V2.6 Pro #312, Qwen4 #313, Kimi K3 / K3.1 #316):
+    # GLM 5.3 / ML4 #315, Step-5 #319, MiMo V2.6 Pro #312, Qwen4 #313, Kimi K3 / K3.1 #316, ERNIE Flash #314):
     # unset/auto resolve buckets on in serve; explicit values pass the launcher.
-    qualified_families = ("glm5_flash", "minimax_m3", "deepseek_v4", "deepseek_v41", "glm5", "step5", "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3")
+    qualified_families = ("glm5_flash", "minimax_m3", "deepseek_v4", "deepseek_v41", "glm5", "step5", "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "ernie55_flash")
     for qualified_family in qualified_families:
         qualified = run_bash(f"family_supports_decode_graph_buckets {qualified_family}")
         assert qualified.returncode == 0, (qualified_family, qualified.stderr)

@@ -102,8 +102,8 @@ def test_exports_are_unchanged_without_the_namespace_and_default_on(dsv4):
     assert live_programs.parse_live_rows_namespaces("glmf") == ("glmf",)
     cmake = (ROOT / "native" / "CMakeLists.txt").read_text()
     # DeepSeek V4 (#317), GLM 5.3 / ML4 (#315), Step-5 (#319), MiMo V2.6 Pro (#312),
-    # Qwen4 (#313), and Kimi K3 / K3.1 (#316) are qualified: release builds export their twins by default.
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3" CACHE STRING' in cmake
+    # Qwen4 (#313), Kimi K3 / K3.1 (#316), and ERNIE Flash (#314) are qualified: release builds export their twins by default.
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f" CACHE STRING' in cmake
     work = _worklist(exporter)
     before = list(work)
     ctx = types.SimpleNamespace(geometries=("glm",), decode_rows=64)

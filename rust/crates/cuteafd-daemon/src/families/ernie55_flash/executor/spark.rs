@@ -373,11 +373,11 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         let attn = rank.rank_view(0, false)?;
                         let ffn = rank.rank_view(0, true)?;
                         unsafe {
-                            rank.graphs.run(
+                            rank.run_target_section(
                                 Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()),
-                                || {
-                                    ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
-                                    attn.mla_pre(layer, owned_layer, bucket_rows)
+                                actual_rows, |section_rows| {
+                                    ffn.finish_deferred_ffn_before_attn(prev, layer, section_rows, &attn)?;
+                                    attn.mla_pre(layer, owned_layer, section_rows)
                                 },
                             )?;
                             attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
@@ -387,13 +387,14 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         let attn = rank.rank_view(0, false)?;
                         let ffn = rank.rank_view(0, true)?;
                         unsafe {
-                            rank.graphs.run(
+                            rank.run_section_then(
                                 Key::new(layer, bucket_rows, Section::MlaPostLocal, false),
-                                || {
-                                    attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
-                                    attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                    finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                actual_rows, |rows| {
+                                    attn.mla_post(layer, owned_layer, rows, attn.b("delta")?)?;
+                                    attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                    finish_local_front(&ffn, layer, dense, rows)
                                 },
+                                |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                             )?;
                         }
                     } else {
@@ -401,12 +402,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                         let ffn = rank.rank_view(0, true)?;
                         let mut views = None;
                         unsafe {
-                            rank.graphs.run(
+                            rank.run_target_section(
                                 Key::new(layer, bucket_rows, Section::MlaPostSpark, false),
-                                || {
-                                    attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
-                                    attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                    views = Some(ffn.route_after_pre(layer, bucket_rows)?);
+                                actual_rows, |section_rows| {
+                                    attn.mla_post(layer, owned_layer, section_rows, attn.b("delta")?)?;
+                                    attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                                    views = Some(ffn.route_after_pre(layer, section_rows)?);
                                     Ok(())
                                 },
                             )?;
@@ -444,15 +445,16 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
                             unsafe {
-                                rank.graphs.run(
+                                rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaLocal, prev.is_some()),
-                                    || {
-                                        ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
-                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)?;
-                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
-                                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                    actual_rows, |rows| {
+                                        ffn.finish_deferred_ffn_before_attn(prev, layer, rows, &attn)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, rows, step.table_stride)?;
+                                        finish_hca_post_attn(&attn, layer, rows)?;
+                                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                        finish_local_front(&ffn, layer, dense, rows)
                                     },
+                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
                             }
                         } else {
@@ -460,14 +462,14 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let ffn = rank.rank_view(0, true)?;
                             let mut views = None;
                             unsafe {
-                                rank.graphs.run(
+                                rank.run_target_section(
                                     Key::new(layer, bucket_rows, Section::HcaSpark, prev.is_some()),
-                                    || {
-                                        ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
-                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)?;
-                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
-                                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        views = Some(ffn.route_after_pre(layer, bucket_rows)?);
+                                    actual_rows, |section_rows| {
+                                        ffn.finish_deferred_ffn_before_attn(prev, layer, section_rows, &attn)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, section_rows, step.table_stride)?;
+                                        finish_hca_post_attn(&attn, layer, section_rows)?;
+                                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                                        views = Some(ffn.route_after_pre(layer, section_rows)?);
                                         Ok(())
                                     },
                                 )?;
@@ -497,11 +499,11 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
                             unsafe {
-                                rank.graphs.run(
+                                rank.run_target_section(
                                     Key::new(layer, bucket_rows, Section::HcaPre, prev.is_some()),
-                                    || {
-                                        ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
-                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)
+                                    actual_rows, |section_rows| {
+                                        ffn.finish_deferred_ffn_before_attn(prev, layer, section_rows, &attn)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, section_rows, step.table_stride)
                                     },
                                 )?;
                                 attn.hca_commit(layer, hca_index, compress, actual_rows, &input.batch.swa_commit)?;
@@ -511,13 +513,14 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
                             unsafe {
-                                rank.graphs.run(
+                                rank.run_section_then(
                                     Key::new(layer, bucket_rows, Section::HcaPostLocal, false),
-                                    || {
-                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
-                                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                    actual_rows, |rows| {
+                                        finish_hca_post_attn(&attn, layer, rows)?;
+                                        attn.post_pre(layer, true, rows, attn.b("delta")?)?;
+                                        finish_local_front(&ffn, layer, dense, rows)
                                     },
+                                    |rows| finish_local_routed(local.as_mut(), &ffn, layer, dense, rows, &rank.stream),
                                 )?;
                             }
                         } else {
@@ -525,12 +528,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             let ffn = rank.rank_view(0, true)?;
                             let mut views = None;
                             unsafe {
-                                rank.graphs.run(
+                                rank.run_target_section(
                                     Key::new(layer, bucket_rows, Section::HcaPostSpark, false),
-                                    || {
-                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
-                                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
-                                        views = Some(ffn.route_after_pre(layer, bucket_rows)?);
+                                    actual_rows, |section_rows| {
+                                        finish_hca_post_attn(&attn, layer, section_rows)?;
+                                        attn.post_pre(layer, true, section_rows, attn.b("delta")?)?;
+                                        views = Some(ffn.route_after_pre(layer, section_rows)?);
                                         Ok(())
                                     },
                                 )?;
@@ -557,9 +560,9 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                     if let Some((p_layer, p_dense)) = land {
                         let ffn = rank.rank_view(0, true)?;
                         unsafe {
-                            rank.graphs.run(
+                            rank.run_target_section(
                                 Key::new(p_layer, bucket_rows, Section::FfnLand, false),
-                                || ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows),
+                                actual_rows, |section_rows| ffn.finish_deferred_ffn(p_layer, p_dense, section_rows),
                             )?;
                         }
                     }
@@ -570,7 +573,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             }
             let final_residual = rank.rank_view(0, false)?.residual;
             unsafe {
-                rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows)?;
+                rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows, actual_rows)?;
             }
             if !deferred {
                 if let Some(lane) = rank.draft.as_ref() {
@@ -758,21 +761,9 @@ unsafe fn finish_hca_post_attn(attn: &OrdinaryRank<'_, '_, '_>, layer: usize, ro
     }
 }
 
+/// The resident tail of a local section: dispatch and landing of routed
+/// layers (dev captured it with the section; live runs it at actual rows).
 unsafe fn finish_local_routed(
-    local: &mut Exl3Tp2<'_>,
-    ffn: &OrdinaryRank<'_, '_, '_>,
-    layer: usize,
-    rows: usize,
-    stream: &Stream<'_>,
-) -> Result<()> {
-    unsafe {
-        let route = ffn.route_after_pre(layer, rows)?;
-        super::super::experts::enqueue_resident(local, layer, rows, route, stream)?;
-        ffn.land_local(layer, rows)
-    }
-}
-
-unsafe fn finish_local_ffn(
     local: Option<&mut Exl3Tp2<'_>>,
     ffn: &OrdinaryRank<'_, '_, '_>,
     layer: usize,
@@ -781,10 +772,25 @@ unsafe fn finish_local_ffn(
     stream: &Stream<'_>,
 ) -> Result<()> {
     if dense {
+        return Ok(());
+    }
+    let local = local.context("ERNIE local routed owner missing")?;
+    unsafe {
+        super::super::experts::enqueue_resident(local, layer, rows, ffn.route_views()?, stream)?;
+        ffn.land_local(layer, rows)
+    }
+}
+
+unsafe fn finish_local_front(
+    ffn: &OrdinaryRank<'_, '_, '_>,
+    layer: usize,
+    dense: bool,
+    rows: usize,
+) -> Result<()> {
+    if dense {
         unsafe { ffn.dense_ffn_after_pre(layer, rows) }
     } else {
-        let local = local.context("ERNIE local routed owner missing")?;
-        unsafe { finish_local_routed(local, ffn, layer, rows, stream) }
+        unsafe { ffn.route_after_pre(layer, rows).map(|_| ()) }
     }
 }
 

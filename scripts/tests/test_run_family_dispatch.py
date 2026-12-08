@@ -2587,6 +2587,41 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 
 # Graphs charge the topology's working set at every prefill shape: the automatic ones
 # (max 2048 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
+    ("off", "auto", None),
+    ("off", "off", None),
+    ("on", "on", None),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_ernie_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # ERNIE 5.5 Flash is qualified (#314): unset reaches serve-ernie55f as its auto default;
+    # explicit values are forwarded and DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on.
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    keys = (
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR=127.0.0.1:8000\n"
+        f"DECODE_GRAPHS={graphs}\n"
+    )
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(
+        tmp_path, config, "test/ernie", keys,
+        extra_args=("--wip", "ernie-buckets"),
+    )
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert "serve-ernie55f --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    if buckets is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
 @pytest.mark.parametrize("addr", ["", "ADDR=0.0.0.0:8000\n", "ADDR=[::]:8000\n"])

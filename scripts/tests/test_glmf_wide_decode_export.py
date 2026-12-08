@@ -1641,12 +1641,14 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
     assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3" CACHE STRING' in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f" CACHE STRING' in top
 
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     cases = [
         # (enable_flags, live_families, context_split, expected_live_rows)
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf", "OFF", "glmf"),
+        ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", "glmf,ernie55f", "OFF", "ernie55f"),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)\nset(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", "glmf,ernie55f", "OFF", "glmf,ernie55f"),
         ("set(CUTEAFD_ENABLE_GLM_AOT ON)", "glmf", "OFF", None),
         ("set(CUTEAFD_ENABLE_MUSE_AOT ON)", "glmf", "OFF", None),
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "", "OFF", None),

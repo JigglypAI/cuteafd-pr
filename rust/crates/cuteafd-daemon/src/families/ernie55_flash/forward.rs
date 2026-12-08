@@ -46,6 +46,7 @@ pub(crate) struct Forward<'w, 'a> {
     pub native: &'w NativeTarget<'a>,
     device: Device<'a>,
     rowwise: ErnieTargetOps<'a>,
+    live_block: super::block::LiveBlock<'a>,
     query: cuteafd_ffi::programs::BoundProgram<'a>,
     query_rows: usize,
     mla: MlaNative<'a>,
@@ -122,6 +123,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             native,
             device,
             rowwise,
+            live_block: super::block::LiveBlock::new(),
             query,
             query_rows: rows,
             mla,
@@ -130,8 +132,34 @@ impl<'w, 'a> Forward<'w, 'a> {
         })
     }
 
+    pub(super) fn missing_native_live(&self, programs: &cuteafd_ffi::programs::Programs<'a>) -> Vec<String> {
+        let mut missing = self.native.missing_live(programs);
+        missing.extend(self.mla.missing_live(programs));
+        missing.extend(self.live_block.missing_live(programs, self.ranks));
+        missing
+    }
+
+    /// Bind only after the complete family live ABI and owner probe passes.
+    pub(super) fn bind_native_live(&self, programs: &cuteafd_ffi::programs::Programs<'a>) -> Result<()> {
+        self.device.run(|| {
+            self.native.bind_live(programs)?;
+            self.mla.bind_live(programs)?;
+            self.live_block.bind(programs, self.ranks)
+        })
+    }
+
+    /// # Safety
+    /// Caller has admitted every captured consumer, including shared
+    /// projections, and retains the section header through graph retirement.
+    pub(super) unsafe fn with_native_live<T>(&self, header: Buffer,
+        work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let ptr = header.ptr.cast::<u32>().cast_const();
+        unsafe { self.native.with_live(ptr, || self.mla.with_live(ptr, ||
+            self.weights.with_live(ptr, || self.live_block.scoped(header, work)))) }
+    }
+
     fn target_block(&self) -> super::block::BlockOps<'_, 'a> {
-        super::block::BlockOps { weights: self.weights, native: self.native, device: self.device, rowwise: &self.rowwise,
+        super::block::BlockOps { weights: self.weights, native: self.native, device: self.device, rowwise: &self.rowwise, live: Some(&self.live_block),
             query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, namespace: "model.layers" }
     }
 
@@ -692,6 +720,17 @@ impl OrdinaryRank<'_, '_, '_> {
         }
     }
 
+    /// The stable route planes produced by a captured frontend; retrieving
+    /// views does not launch kernels. This is safe on graph cache hits too.
+    pub(super) fn route_views(&self) -> Result<RouteViews> {
+        Ok(RouteViews {
+            latent: self.b("latent")?,
+            ids: self.b("route_ids")?,
+            weights: self.b("route_weights")?,
+            sum: self.b(if self.forward.ranks == 2 { "latent_partial" } else { "latent_sum" })?,
+        })
+    }
+
     /// Pure rank-local FFN routing frontend consuming an already-populated
     /// `normalized` buffer (`latent_route + shared_ffn`).
     pub(super) unsafe fn route_after_pre(&self, layer: usize, rows: usize) -> Result<RouteViews> {
@@ -699,10 +738,7 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |name| self.b(name);
         let tp2 = self.forward.ranks == 2;
         let stream = self.section.stream();
-        let views = RouteViews {
-            latent: b("latent")?, ids: b("route_ids")?, weights: b("route_weights")?,
-            sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
-        };
+        let views = self.route_views()?;
         unsafe {
             self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
                 views.weights, b("router_scratch")?, self.scratch, stream)?;

@@ -60,7 +60,7 @@ pub(crate) enum Section {
     MlaPost,
     /// Post-FFN completion (`[w2 egress] + latent_finish + moe_post`).
     FfnLand,
-    /// Terminal head (`prev_ffn? + copy + head_features [+ head_project + head_finish]`).
+    /// Terminal head preparation (`prev_ffn? + copy + head_features`); live-row projection/finish are eager.
     Tail,
     /// TP1 bundled dSpark complete wave (`embed + 3 stages + 7-step proposal`).
     DraftOne,
@@ -99,6 +99,14 @@ impl Section {
     pub(crate) const fn is_draft(self) -> bool {
         self.draft_max_layers().is_some()
     }
+
+    /// Whether every operation of this target section has a qualified
+    /// `*_live` twin. Live buckets capture only these with the step header
+    /// bound; every other section (HCA, tail, dSpark) captures its exact
+    /// programs at bucket rows, exactly like the padded ladder.
+    pub(crate) const fn live(self) -> bool {
+        matches!(self, Self::MlaPre | Self::MlaPostLocal | Self::MlaPostSpark | Self::MlaPost | Self::FfnLand)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,6 +125,8 @@ impl Key {
 }
 
 pub(crate) const TARGET_BASE_BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
+/// Target EXL3 `Exl3RowPolicy::Nearest` switches.
+const EXL3_EDGES: [usize; 3] = [1, 16, 80];
 pub(crate) const DSPARK_BASE_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
 
 /// Compute target decode/verify row buckets up to `head_rows`, merging any
@@ -134,7 +144,8 @@ pub(crate) fn row_buckets(head_rows: usize, thresholds: &[usize]) -> Result<Vec<
     Ok(buckets)
 }
 
-/// Target EXL3 `Exl3RowPolicy::Nearest` switches at `[1, 16, 80, ...]`.
+/// The padded family ladder, aligned to every projection route threshold and
+/// the target EXL3 `Exl3RowPolicy::Nearest` switches ([`EXL3_EDGES`]).
 pub(crate) fn validate_target_buckets(
     head_rows: usize,
     linear_thresholds: &[usize],
@@ -151,7 +162,7 @@ pub(crate) fn validate_target_buckets(
         })
         .collect();
     if has_exl3 {
-        for &edge in &[1usize, 16, 80] {
+        for edge in EXL3_EDGES {
             if edge < head_rows {
                 all_thresholds.push(edge);
                 checks.push(ProjectionThreshold {
@@ -164,6 +175,151 @@ pub(crate) fn validate_target_buckets(
     let buckets = row_buckets(head_rows, &all_thresholds)?;
     check_bucket_thresholds(&buckets, &checks)?;
     Ok(buckets)
+}
+
+/// Live mode uses the shared ladder, not ERNIE's legacy expanded projection
+/// ladder. Sections without live twins (HCA, the tail and its resident EXL3
+/// experts) capture their exact programs at these bucket rows, so the ladder
+/// must not straddle a projection or EXL3 route edge either. The native HCA
+/// exact-row dispatch uses its decode route through row 64; wider ERNIE
+/// decode remains unqualified until the strict route audit passes.
+pub(crate) fn validate_live_target_buckets(
+    head_rows: usize, linear_thresholds: &[usize], has_exl3: bool,
+) -> Result<Vec<usize>> {
+    ensure!((1..=64).contains(&head_rows), "ERNIE live decode capacity exceeds the exact HCA decode route");
+    let buckets: Vec<usize> = crate::shared::decode_graph::zero_waste_row_buckets(head_rows)
+        .iter().copied().filter(|&rows| rows < head_rows)
+        .chain(std::iter::once(head_rows)).collect();
+    let mut checks: Vec<_> = linear_thresholds.iter().copied()
+        .filter(|&skinny_rows| skinny_rows > 0 && skinny_rows < head_rows)
+        .map(|skinny_rows| ProjectionThreshold { name: "ernie55.linear", skinny_rows })
+        .collect();
+    if has_exl3 {
+        checks.extend(EXL3_EDGES.into_iter().filter(|&edge| edge < head_rows)
+            .map(|skinny_rows| ProjectionThreshold { name: "ernie55.exl3", skinny_rows }));
+    }
+    check_bucket_thresholds(&buckets, &checks)?;
+    Ok(buckets)
+}
+
+#[test]
+fn live_target_buckets_use_shared_ladder_and_reject_straddled_routes() {
+    assert_eq!(validate_live_target_buckets(64, &[1, 8, 16, 32, 48], true).unwrap(),
+        [1, 4, 8, 16, 32, 48, 64]);
+    assert_eq!(validate_live_target_buckets(17, &[8, 16], true).unwrap(), [1, 4, 8, 16, 17]);
+    assert!(validate_live_target_buckets(64, &[17], false).is_err());
+    assert!(validate_live_target_buckets(65, &[], false).is_err());
+    // The shared ladder holds the EXL3 edges below 64 (1 and 16): never straddled.
+    for head_rows in 1..=64 {
+        assert!(validate_live_target_buckets(head_rows, &[], true).is_ok(), "{head_rows}");
+    }
+}
+
+/// ERNIE cleared bitwise spec==decode + ABBA qualification for zero-waste live buckets
+/// (#314: both MC K8 compact cards), so unset/`auto` go live when every twin, ABI
+/// symbol and route threshold is present and keep the padded ladder otherwise.
+pub(crate) const LIVE_QUALIFIED: bool = true;
+
+/// The live ladder a rank captures, or `None` for the padded family ladder
+/// ([`validate_target_buckets`]). Shared resolver order: `off` and graphs that will
+/// not capture (`--decode-graphs false`, or a zero reserve on every rank) keep the
+/// padded ladder; unqualified `auto` keeps it without probing; qualified `auto` probes
+/// and keeps it on a context-split launch, a straddled route threshold or any `missing`
+/// live program, where `on` fails closed.
+pub(crate) fn resolve_live_buckets(
+    mode: decode_graph::DecodeGraphBuckets, graphs: decode_graph::DecodeGraphState,
+    context_split: bool, head_rows: usize, linear_thresholds: &[usize], has_exl3: bool,
+    missing: impl FnOnce(&[usize]) -> Vec<String>,
+) -> Result<Option<Vec<usize>>> {
+    use decode_graph::{DecodeGraphBuckets, LiveDecodeRequirements, resolve_decode_graph_buckets};
+    let buckets = validate_live_target_buckets(head_rows, linear_thresholds, has_exl3);
+    let active = resolve_decode_graph_buckets(
+        "ernie55_flash", mode, graphs, buckets.as_deref().unwrap_or(&[]),
+        || {
+            if mode == DecodeGraphBuckets::Auto && !LIVE_QUALIFIED {
+                return LiveDecodeRequirements::ineligible("ERNIE live buckets await physical qualification");
+            }
+            if context_split {
+                return LiveDecodeRequirements::ineligible("ERNIE context-split live exchange is unqualified");
+            }
+            LiveDecodeRequirements::checked(Vec::new(),
+                buckets.as_deref().map(missing).unwrap_or_default())
+        },
+        |_| buckets.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}")),
+    )?;
+    Ok(if active { Some(buckets?) } else { None })
+}
+
+#[test]
+fn live_buckets_resolve_qualified_auto_live_and_fail_on_closed() {
+    use decode_graph::{DecodeGraphBuckets::{Auto, Off, On}, DecodeGraphState::{Captured, NoReserve, Off as Eager}};
+    let edges = [8, 16, 32, 48];
+    let none = |_: &[usize]| Vec::new();
+    let ladder = vec![1, 4, 8, 16, 32, 48, 64];
+    assert!(LIVE_QUALIFIED);
+    // Qualified auto goes live with every twin and keeps the padded ladder without one.
+    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, true, none).unwrap(), Some(ladder.clone()));
+    assert_eq!(resolve_live_buckets(Auto, Captured, false, 64, &edges, true, |_| vec!["x_live".into()]).unwrap(), None);
+    // Off never probes.
+    let probe = |_: &[usize]| -> Vec<String> { panic!("off must not probe") };
+    assert_eq!(resolve_live_buckets(Off, Captured, false, 64, &edges, true, probe).unwrap(), None);
+    assert_eq!(resolve_live_buckets(On, Captured, false, 64, &edges, true, none).unwrap(), Some(ladder.clone()));
+    // Every bucket is probed for its exact route's live programs.
+    let seen = std::cell::RefCell::new(Vec::new());
+    resolve_live_buckets(On, Captured, false, 64, &edges, true, |b| { seen.borrow_mut().extend_from_slice(b); Vec::new() }).unwrap();
+    assert_eq!(*seen.borrow(), ladder);
+    // On fails closed: eager decode, an all-zero reserve, context-split, a missing twin,
+    // a straddled route edge, a decode capacity past the HCA decode route.
+    for (graphs, split, rows, edges, missing, needle) in [
+        (Eager, false, 64, &edges[..], None, "--decode-graphs true"),
+        (NoReserve, false, 64, &edges[..], None, "GPU_GRAPH_RESERVE"),
+        (Captured, true, 64, &edges[..], None, "context-split"),
+        (Captured, false, 64, &edges[..], Some("ernie55f_router_live"), "ernie55f_router_live"),
+        (Captured, false, 64, &[8, 24][..], None, "24"),
+        (Captured, false, 96, &edges[..], None, "HCA decode route"),
+    ] {
+        let err = resolve_live_buckets(On, graphs, split, rows, edges, true,
+            |_| missing.map(|m: &str| vec![m.to_owned()]).unwrap_or_default()).unwrap_err();
+        assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
+        // Qualified auto keeps the padded ladder where on fails closed.
+        assert_eq!(resolve_live_buckets(Auto, graphs, split, rows, edges, true,
+            |_| missing.map(|m: &str| vec![m.to_owned()]).unwrap_or_default()).unwrap(), None, "{needle}");
+    }
+}
+
+/// Planner/engine agreement on the graph reserve. Admission charges ERNIE's
+/// one measured census (`ernie55_graphs::reserve_policy`) whatever
+/// `DECODE_GRAPH_BUCKETS` asks, and the engine resolves every mode against
+/// that admitted reserve: `on` and qualified `auto` go live on it, `off` keeps
+/// the padded ladder, and none runs decode eagerly. The census bounds live
+/// buckets because they capture the padded walk's own section keys, one
+/// graph each (`live_buckets_replay_every_non_live_section_and_count_eager_tails`),
+/// on a ladder that adds at most the 48 rung.
+#[test]
+fn every_bucket_mode_resolves_on_the_admitted_census_reserve() -> Result<()> {
+    use cuteafd_loader::{placement::AttentionPlacement,
+        serving_capacity::ernie55_graphs::{ErnieGraphLayout, reserve_policy}};
+    use decode_graph::{DecodeGraphBuckets::{Auto, Off, On}, DecodeGraphState};
+    cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+        for (gpus, sparks) in [(1, 2), (2, 0)] {
+            let layout = ErnieGraphLayout::resolve(gpus, sparks, AttentionPlacement::Layers);
+            ensure!(layout.is_some(), "measured ERNIE layout {gpus} RTX + {sparks} Sparks");
+            let reserve = (0..gpus).map(|rank| reserve_policy(layout, gpus, rank, true))
+                .collect::<Result<Vec<_>, _>>()?;
+            ensure!(reserve.iter().all(|policy| policy.source == "working-set reserve" && policy.bytes > 0));
+            let state = DecodeGraphState::effective(true, reserve.iter().copied());
+            assert_eq!(state, DecodeGraphState::Captured);
+            for (mode, live) in [(Off, false), (Auto, true), (On, true)] {
+                let resolved = resolve_live_buckets(mode, state, false, 64, &[], true, |_| Vec::new())?;
+                assert_eq!(resolved.is_some(), live, "{mode:?} {gpus} RTX");
+            }
+        }
+        Ok(())
+    })?;
+    let padded = validate_target_buckets(64, &[], true)?;
+    let live = validate_live_target_buckets(64, &[], true)?;
+    assert_eq!(live.iter().filter(|rung| !padded.contains(rung)).collect::<Vec<_>>(), [&48]);
+    Ok(())
 }
 
 pub(crate) fn bucket_rows(rows: usize, buckets: &[usize]) -> usize {
@@ -241,6 +397,7 @@ pub(crate) struct TargetGraphs<'a> {
     limits: Limits,
     buckets: Vec<usize>,
     draft_buckets: RefCell<Vec<usize>>,
+    live_buckets: RefCell<Option<Vec<usize>>>,
 }
 
 impl<'a> TargetGraphs<'a> {
@@ -265,6 +422,7 @@ impl<'a> TargetGraphs<'a> {
             limits: Limits { layers, rows, slots },
             buckets,
             draft_buckets: RefCell::new(DSPARK_BASE_BUCKETS.to_vec()),
+            live_buckets: RefCell::new(None),
         })
     }
 
@@ -306,9 +464,24 @@ impl<'a> TargetGraphs<'a> {
     pub fn active(&self) -> bool {
         capture_cycle(self.cycle.get()) && self.attached()
     }
+    pub(super) fn live_active(&self) -> bool {
+        self.live_buckets.borrow().is_some()
+    }
+
+    /// Set only before graph attachment or any capture, after all consumer
+    /// bindings/owner admission have passed. Do not mutate a live bank's keys.
+    pub(super) fn configure_live_buckets(&self, buckets: Vec<usize>) -> Result<()> {
+        ensure!(!self.attached() && self.touched.borrow().is_empty()
+            && !buckets.is_empty() && buckets.last() == self.buckets.last(),
+            "ERNIE live bucket configuration after attachment or inconsistent capacity");
+        *self.live_buckets.borrow_mut() = Some(buckets);
+        Ok(())
+    }
+
     pub fn bucket_rows(&self, rows: usize) -> usize {
         if self.attached() {
-            bucket_rows(rows, &self.buckets)
+            let live = self.live_buckets.borrow();
+            bucket_rows(rows, live.as_deref().unwrap_or(&self.buckets))
         } else {
             rows
         }
@@ -320,8 +493,8 @@ impl<'a> TargetGraphs<'a> {
             members
         }
     }
-    pub fn target_buckets(&self) -> &[usize] {
-        &self.buckets
+    pub fn target_buckets(&self) -> Vec<usize> {
+        self.live_buckets.borrow().clone().unwrap_or_else(|| self.buckets.clone())
     }
     pub fn cycle(&self, cycle: Cycle) {
         self.cycle.set(cycle);
@@ -364,7 +537,7 @@ impl<'a> TargetGraphs<'a> {
         self.limits.validate(key)?;
         let stream = &self.stream;
         if self.eager.borrow().contains(&key) {
-            return work();
+            return self.eager(work);
         }
         if self.touched.borrow_mut().insert(key) {
             self.first_touch_pending.set(true);
@@ -454,6 +627,42 @@ impl<'a> TargetGraphs<'a> {
     ) -> Result<()> {
         debug_assert!(section.is_draft());
         unsafe { self.run(Key::new(layer, members, section, prev_ffn), work) }
+    }
+
+    /// One target section and the work that ends it: the resident expert
+    /// dispatch and local landing, or the TP1 head. Unless the section is
+    /// [`Section::live`] under live buckets, this is the padded ladder's
+    /// single bucket graph with both parts captured at bucket rows, exactly
+    /// as before live rows; that includes [`Section::Tail`] and its TP1 head
+    /// in every mode. A live section runs its frontend through `live_section`
+    /// (live twins in a bucket graph); its `tail` has no live counterpart and
+    /// runs eagerly after it at the actual rows.
+    ///
+    /// # Safety
+    /// As [`Self::run`], for the section and its tail.
+    pub(super) unsafe fn run_then(
+        &self,
+        key: Key,
+        actual_rows: usize,
+        live_section: impl FnOnce(&mut dyn FnMut(usize) -> Result<()>) -> Result<()>,
+        mut section: impl FnMut(usize) -> Result<()>,
+        mut tail: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if !self.live_active() || !key.section.live() {
+            return unsafe { self.run(key, || { section(key.rows)?; tail(key.rows) }) };
+        }
+        ensure!((1..=key.rows).contains(&actual_rows), "ERNIE live section rows");
+        live_section(&mut section)?;
+        self.eager(|| tail(actual_rows))
+    }
+
+    /// Runs work a decode/verify step keeps outside every graph, counting
+    /// it in the device's eager runs like any other eager section.
+    fn eager(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.active() {
+            self.bank.borrow_mut().cache_eager();
+        }
+        work()
     }
 
     pub fn drain(&self) -> Result<()> {
@@ -695,6 +904,184 @@ mod tests {
         ];
         assert!(variants.into_iter().all(|other| other != k));
         assert_eq!(HashSet::<Key>::from_iter(variants.into_iter().chain([k])).len(), 5);
+    }
+
+    /// The CPU fake DSO's event trace of one key over its first-touch,
+    /// capture and post-capture steps. `C` is a section operation, `J` a
+    /// tail operation, `G` the end of a capture. `dev` is the pre-live form:
+    /// one `run` whose closure enqueues the section and then its tail.
+    #[test]
+    fn run_then_keeps_dev_capture_unless_live_and_runs_live_tails_at_actual_rows() -> Result<()> {
+        use crate::shared::memory::{Tag, device::Allocation};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let plane = Allocation::new(device, 64, Tag::workspace("test/ernie-run-then"))?;
+        let other = Allocation::new(device, 64, Tag::workspace("test/ernie-run-then"))?;
+        let key = Key::new(3, 8, Section::MlaPostLocal, false);
+        let actual = 5;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Form { Dev, Off, Live }
+        let trace = |form: Form| -> Result<(Vec<String>, Vec<(char, usize)>)> {
+            let graphs = TargetGraphs::new(stream.clone(), 0, 43, 64, 1, TARGET_BASE_BUCKETS.to_vec())?;
+            if form == Form::Live {
+                graphs.configure_live_buckets(vec![1, 4, 8, 16, 32, 48, 64])?;
+            }
+            graphs.attach_for_test(-5502, 64 << 20)?;
+            graphs.cycle(Cycle::Decode);
+            let rows = RefCell::new(Vec::new());
+            let section = |n: usize| -> Result<()> {
+                rows.borrow_mut().push(('C', n));
+                // SAFETY: fake-DSO host allocations outlive the drained stream.
+                unsafe { library.copy_d2d_async(plane.buffer, other.buffer, 16, stream.raw) }
+            };
+            let tail = |n: usize| -> Result<()> {
+                rows.borrow_mut().push(('J', n));
+                let mut host = [0u8; 16];
+                // SAFETY: as above; the fixture copies immediately.
+                unsafe { library.copy_d2h_async(&mut host, plane.buffer, stream.raw) }
+            };
+            let mut steps = Vec::new();
+            for _ in 0..3 {
+                let before = fixture.events()?.len();
+                // SAFETY: rank-local ordered fixture section with retained operands.
+                unsafe {
+                    match form {
+                        Form::Dev => graphs.run(key, || { section(key.rows)?; tail(key.rows) })?,
+                        _ => graphs.run_then(key, actual, |live| graphs.run(key, || live(key.rows)),
+                            section, tail)?,
+                    }
+                }
+                steps.push(fixture.events()?[before..].chars().filter(|c| "CJG".contains(*c)).collect());
+            }
+            graphs.drain()?;
+            Ok((steps, rows.into_inner()))
+        };
+        let (dev, dev_rows) = trace(Form::Dev)?;
+        assert!(dev[1].contains('G') && dev[1].find('J') < dev[1].find('G'), "dev captures the tail: {dev:?}");
+        // Unset, auto and off: the same launches, captures and rows as dev.
+        assert_eq!(trace(Form::Off)?, (dev.clone(), dev_rows.clone()));
+        assert!(dev_rows.iter().all(|&(_, n)| n == key.rows));
+        // Live: the tail never enters a capture and covers only actual rows.
+        let (live, live_rows) = trace(Form::Live)?;
+        assert!(live[1].contains('G') && !live[1][..live[1].find('G').unwrap()].contains('J'), "{live:?}");
+        assert!(live.iter().all(|step| step.ends_with('J') && step.matches('J').count() == 1), "{live:?}");
+        assert!(live_rows.iter().all(|&(op, n)| n == if op == 'J' { actual } else { key.rows }));
+        Ok(())
+    }
+
+    /// One decode step's sections on the CPU fake DSO, as the executor runs
+    /// them (`run_target_section`, `run_section_then`, `draft_run`), with the
+    /// executor's step boundary: live buckets run off's work step for step and
+    /// at steady state replay a captured graph for every section that is not
+    /// [`Section::live`], its tail and the dSpark draft included. Only a live
+    /// section's tail stays eager, and the device counts each such run.
+    #[test]
+    fn live_buckets_replay_every_non_live_section_and_count_eager_tails() -> Result<()> {
+        use crate::shared::memory::{Tag, device::Allocation};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        // ERNIE keeps only graphs of two or more nodes (`retain`).
+        fixture.configure_capture_nodes(&library, 2)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let plane = Allocation::new(device, 64, Tag::workspace("test/ernie-live-replay"))?;
+        let other = Allocation::new(device, 64, Tag::workspace("test/ernie-live-replay"))?;
+        let actual = 5;
+        const STEPS: usize = 8;
+        // (key, ends with a tail): the max card's HCA and MLA layers, a TP1
+        // local MLA layer, the terminal tail with its TP1 head (as
+        // `finish_tail_tp1`) and a draft section.
+        let step: [(Key, bool); 8] = [
+            (Key::new(0, 8, Section::HcaProduce, false), false),
+            (Key::new(0, 8, Section::HcaFinish, false), false),
+            (Key::new(0, 8, Section::HcaPostAndRoute, false), true),
+            (Key::new(7, 8, Section::MlaPre, true), false),
+            (Key::new(7, 8, Section::MlaPost, false), false),
+            (Key::new(14, 8, Section::MlaPostLocal, false), true),
+            (Key::new(0, 8, Section::Tail, true), true),
+            (Key::new(0, 4, Section::DraftOne, false), false),
+        ];
+        type Row = (Section, char, usize);
+        let trace = |live: bool, id: i32| -> Result<(Vec<String>, Vec<Vec<Row>>, u64)> {
+            let graphs = TargetGraphs::new(stream.clone(), 0, 43, 64, 1, TARGET_BASE_BUCKETS.to_vec())?;
+            if live {
+                graphs.configure_live_buckets(vec![1, 4, 8, 16, 32, 48, 64])?;
+            }
+            graphs.attach_for_test(id, 64 << 20)?;
+            graphs.cycle(Cycle::Decode);
+            let rows = RefCell::new(Vec::new());
+            let (mut steps, mut step_rows) = (Vec::new(), Vec::new());
+            for _ in 0..STEPS {
+                let before = fixture.events()?.len();
+                for &(key, ends) in &step {
+                    let section = |n: usize| -> Result<()> {
+                        rows.borrow_mut().push((key.section, 'C', n));
+                        // SAFETY: fake-DSO host allocations outlive the drained stream.
+                        unsafe { library.copy_d2d_async(plane.buffer, other.buffer, 16, stream.raw) }
+                    };
+                    let tail = |n: usize| -> Result<()> {
+                        rows.borrow_mut().push((key.section, 'J', n));
+                        let mut host = [0u8; 16];
+                        // SAFETY: as above; the fixture copies immediately.
+                        unsafe { library.copy_d2h_async(&mut host, plane.buffer, stream.raw) }
+                    };
+                    // SAFETY: rank-local ordered fixture sections with retained operands.
+                    unsafe {
+                        if key.section.is_draft() {
+                            graphs.draft_run(key.layer, key.rows, key.section, key.prev_ffn, || section(key.rows))?;
+                        } else if ends {
+                            graphs.run_then(key, actual, |live| graphs.run(key, || live(key.rows)), section, tail)?;
+                        } else {
+                            graphs.run(key, || section(key.rows))?;
+                        }
+                    }
+                }
+                steps.push(fixture.events()?[before..].chars().filter(|c| "CJG".contains(*c)).collect());
+                step_rows.push(rows.take());
+                // The executor's step boundary (`backend.rs`): settle captures, then first touch.
+                graphs.tick();
+                stream.drain()?;
+                graphs.observed();
+            }
+            graphs.drain()?;
+            let eager = device::snapshots().into_iter().find(|row| row.device == id)
+                .and_then(|row| row.cycles.get(&Cycle::Decode).map(|c| c.eager_runs)).unwrap_or(0);
+            Ok((steps, step_rows, eager))
+        };
+        let (off, off_rows, off_eager) = trace(false, -5503)?;
+        let (live, live_rows, live_eager) = trace(true, -5504)?;
+        // Off: every section and tail at bucket rows (draft members at 4), and
+        // from some step on nothing runs outside its replayed graph.
+        assert!(off_rows.iter().flatten().all(|&(section, _, n)| n == if section.is_draft() { 4 } else { 8 }));
+        // (The fake DSO replays a graph's copies, so its trace shows captures,
+        // `G`; a closure that runs is the work outside a replay.)
+        assert!(off.iter().any(|step| step.contains('G')) && off_rows[STEPS - 2..].iter().all(Vec::is_empty), "{off_rows:?}");
+        // Live runs off's work step for step, except the live section's tail:
+        // it leaves that section's graph and runs at actual rows on every step.
+        let live_tail = (Section::MlaPostLocal, 'J', actual);
+        for (step, (live_step, off_step)) in live_rows.iter().zip(&off_rows).enumerate() {
+            assert_eq!(live_step.iter().filter(|&&row| row == live_tail).count(), 1, "step {step}: {live_step:?}");
+            let strip = |rows: &[Row]| -> Vec<Row> {
+                rows.iter().copied().filter(|&(section, op, _)| !(section == Section::MlaPostLocal && op == 'J')).collect()
+            };
+            assert_eq!(strip(live_step), strip(off_step), "step {step}");
+        }
+        assert_eq!(live.iter().map(|step| step.matches('G').count()).sum::<usize>(),
+            off.iter().map(|step| step.matches('G').count()).sum::<usize>(), "the same captures");
+        assert!(live_rows[STEPS - 2..].iter().all(|step| step[..] == [live_tail]), "{live_rows:?}");
+        // The TP1 head (Tail's tail) is captured at bucket rows in both modes.
+        let head = |rows: &[Vec<Row>]| -> Vec<Row> {
+            rows.iter().flatten().copied().filter(|&(section, op, _)| section == Section::Tail && op == 'J').collect()
+        };
+        assert!(!head(&live_rows).is_empty() && head(&live_rows) == head(&off_rows)
+            && head(&live_rows).iter().all(|&(_, _, n)| n == 8), "{live_rows:?}");
+        // The device counts each of those eager runs, and nothing else differs.
+        assert_eq!((off_eager, live_eager), (0, STEPS as u64));
+        Ok(())
     }
 
     #[test]
