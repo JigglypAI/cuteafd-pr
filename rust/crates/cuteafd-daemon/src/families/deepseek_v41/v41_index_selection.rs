@@ -14,7 +14,7 @@ use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 thread_local! {
     pub(super) static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-use std::{cell::Cell, ffi::c_void, marker::PhantomData, rc::Rc};
+use std::{cell::Cell, collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc};
 const WIDTH: usize = 16384;
 const BLOCKS: usize = WIDTH / 8;
 const DECODE_WIDTH_BUCKET: usize = 512;
@@ -83,15 +83,49 @@ fn extend_score_groups(groups: &mut Vec<ScoreGroup>, request: usize, rows: usize
     groups.push(ScoreGroup { request, offset, rows, binding });
 }
 
+/// Shape-only graph key: every word that fixes the recorded node topology and
+/// launch extents, and no pointer. The captured kernels bake their argument
+/// addresses, so a resident graph is re-bound to this call's pointers with
+/// `cudaGraphExecUpdate` (see `rebind_graph`) instead of keying on them.
 fn selection_fingerprint(query: &IndexQueryGeometry, groups: &[ScoreGroup],
-    shared: Option<CuteafdDeviceBuffer>, rows: usize, tiles: usize, width: usize,
+    _shared: Option<CuteafdDeviceBuffer>, rows: usize, tiles: usize, width: usize,
     use_candidates: bool) -> Result<Vec<usize>> {
-    let mut key = vec![query.layer, rows, query.packed.ptr as usize,
-        query.scales.ptr as usize, query.head_weights.ptr as usize];
-    for group in groups { key.push(group.rows); key.extend(group.binding); }
-    if query.layer > 20 { key.push(shared.context("candidate blocks missing")?.ptr as usize); }
+    let mut key = vec![query.layer, rows];
+    for group in groups {
+        key.push(group.rows);
+        // Pool/table extents and capacity are geometry; the six pointer words
+        // (binding[0..3], binding[7], binding[8]) are re-bound per call.
+        key.extend([group.binding[4], group.binding[5], group.binding[6], group.binding[9]]);
+    }
     key.extend([width, usize::from(use_candidates), if query.layer > 20 { 1 } else { tiles }]);
     Ok(key)
+}
+
+/// The pointer words `selection_fingerprint` no longer keys on, in a fixed
+/// order: the three query buffers, then each group's six binding pointers, then
+/// the shared candidate blocks. A resident graph whose stored set differs from
+/// this call's is re-bound before it launches.
+fn selection_pointers(query: &IndexQueryGeometry, groups: &[ScoreGroup],
+    shared: Option<CuteafdDeviceBuffer>) -> Result<Vec<usize>> {
+    let mut words = vec![query.packed.ptr as usize, query.scales.ptr as usize,
+        query.head_weights.ptr as usize];
+    for group in groups {
+        words.extend([group.binding[0], group.binding[1], group.binding[2], group.binding[3],
+            group.binding[7], group.binding[8]]);
+    }
+    if query.layer > 20 { words.push(shared.context("candidate blocks missing")?.ptr as usize); }
+    Ok(words)
+}
+
+/// Whether a resident graph must be re-bound to `current`: only when a graph is
+/// resident and its recorded pointer set is absent or different.
+fn needs_rebind(graph_resident: bool, stored: Option<&Vec<usize>>, current: &[usize]) -> bool {
+    graph_resident && stored.map_or(true, |stored| stored.as_slice() != current)
+}
+
+/// Record the pointer set a resident graph now carries after an accepted update.
+fn record_pointers(map: &mut HashMap<Vec<usize>, Vec<usize>>, key: &[usize], pointers: &[usize]) {
+    map.insert(key.to_vec(), pointers.to_vec());
 }
 
 pub(crate) struct SelectionRequest<'a> {
@@ -199,6 +233,9 @@ pub(crate) struct IndexSelectionWave<'a> {
     capacity: usize,
     graph: Option<(*mut c_void, Vec<usize>)>,
     graphs: crate::shared::decode_graph::GraphBank<Vec<usize>, crate::shared::decode_graph::GraphOwner<'a, ()>>,
+    /// The pointer set each resident shape-keyed graph currently carries. A hit
+    /// whose set differs is re-bound with `cudaGraphExecUpdate` before launch.
+    graph_pointers: HashMap<Vec<usize>, Vec<usize>>,
     capture_ticket: Option<crate::shared::decode_graph::CaptureTicket>,
     ready: Option<Ready>,
     pending: Option<Ready>,
@@ -284,7 +321,7 @@ impl<'a> IndexSelectionWave<'a> {
             storage, window: RowWindow::NONE, shared_scratch_busy: None,
             staging: LayerStaging::new(library, metadata_staging_bytes(capacity), 40, "v41/index-metadata")?, capacity,
             graph: None, graphs: crate::shared::decode_graph::GraphBank::with_family("deepseek_v41"),
-            capture_ticket: None,
+            graph_pointers: HashMap::new(), capture_ticket: None,
             ready: None, pending: None, in_flight: false, warmed: false,
             audit: std::env::var_os("CUTEAFD_V41_INDEX_AUDIT").is_some_and(|v| v == "1"),
             async_audit: AsyncAudit::new(library, capacity)?,
@@ -360,6 +397,7 @@ impl<'a> IndexSelectionWave<'a> {
         ensure!(!self.in_flight, "index selection pending");
         self.ready = None;
         self.graph = None;
+        self.graph_pointers.clear();
         Ok(())
     }
     pub(crate) fn startup_outputs(&self) -> (CuteafdDeviceBuffer, CuteafdDeviceBuffer) {
@@ -387,6 +425,7 @@ impl<'a> IndexSelectionWave<'a> {
         self.storage.stream.require_complete()?;
         let mut groups = Vec::new();
         extend_score_groups(&mut groups, 0, rows, source.binding());
+        let pointers = selection_pointers(query, &groups, shared)?;
         let Some(mut ticket) = self.graphs.cache_ticket(&key, super::graph_policy::pinned_shape(self.storage.buffers[0].buffer.device_id, rows as u32), None)
             else { return Ok(()) };
         // SAFETY: only commands are recorded; real metadata is uploaded before replay.
@@ -395,7 +434,7 @@ impl<'a> IndexSelectionWave<'a> {
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
         match (recorded, captured) {
             (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                if let Err(error) = self.insert_graph(graph, key, ticket, nodes as u64, width, spans) {
+                if let Err(error) = self.insert_graph(graph, key, pointers, ticket, nodes as u64, width, spans) {
                     // SAFETY: insertion failed before taking executable ownership.
                     unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
                     return Err(error);
@@ -433,7 +472,7 @@ impl<'a> IndexSelectionWave<'a> {
         }
         Ok(self.capture_ticket.is_some())
     }
-    fn insert_graph(&mut self, graph: *mut c_void, fingerprint: Vec<usize>, ticket: crate::shared::decode_graph::CaptureTicket, nodes: u64, width: usize, spans: bool) -> Result<()> {
+    fn insert_graph(&mut self, graph: *mut c_void, fingerprint: Vec<usize>, pointers: Vec<usize>, ticket: crate::shared::decode_graph::CaptureTicket, nodes: u64, width: usize, spans: bool) -> Result<()> {
         let device = self.storage.stream.library.cuda_get_device()?;
         // SAFETY: request/cache proposals and wave storage remain pinned by the lane.
         let owner = unsafe { crate::shared::decode_graph::GraphOwner::new(self.storage.stream.library, device, graph, ())? };
@@ -442,6 +481,7 @@ impl<'a> IndexSelectionWave<'a> {
         crate::shared::decode_graph::census::capture_device_key("deepseek_v41", "index_selection",
             &self.graphs as *const _ as usize, device, None, &fingerprint, graph);
         self.graphs.cache_commit(fingerprint.clone(), owner, ticket, nodes, width, spans);
+        record_pointers(&mut self.graph_pointers, &fingerprint, &pointers);
         self.graph = Some((graph, fingerprint));
         Ok(())
     }
@@ -451,8 +491,70 @@ impl<'a> IndexSelectionWave<'a> {
         self.storage.stream.require_complete()?;
         self.graph = None;
         self.capture_ticket = None;
+        self.graph_pointers.clear();
         self.graphs.cache_clear_drained();
         Ok(())
+    }
+    /// Re-record the resident graph with this call's pointers and update its
+    /// executable in place. Returns `true` when the update was accepted (the
+    /// graph is ready to launch); `false` when it was refused and the caller
+    /// must run eagerly. A refused update invalidates and removes the bank entry
+    /// so the next call takes the ordinary capture path.
+    ///
+    /// # Safety
+    /// The resident executable has no pending launch (`!self.in_flight`), and
+    /// every recorded operand outlives the graph.
+    unsafe fn rebind_graph(&mut self, exec: *mut c_void, key: &[usize], pointers: &[usize],
+        query: &IndexQueryGeometry, sources: &[IndexScoreGeometry], groups: &[ScoreGroup],
+        shared: Option<CuteafdDeviceBuffer>, rows: usize, tiles: usize, width: usize,
+        use_candidates: bool) -> Result<bool> {
+        let library = self.storage.stream.library;
+        let stream = self.storage.stream.raw;
+        // SAFETY: this thread owns the stream and the resident exec is idle.
+        unsafe { library.cuda_graph_begin_capture(stream)?; }
+        let recorded = unsafe {
+            self.enqueue(query, sources, groups, shared, rows, tiles, width, use_candidates)
+        };
+        // Always end the capture, even when recording failed, so the stream is
+        // never left in capture mode.
+        let source = unsafe { library.cuda_graph_capture_source(stream) }?;
+        let accepted = match recorded {
+            Ok(()) => match source.update(exec as usize) {
+                Ok(result) if result.accepted() => {
+                    // cudaGraphExecUpdate invalidates the upload; re-upload before
+                    // the next launch, as CaptureTicket::complete_source does.
+                    match unsafe { library.cuda_graph_upload(exec, stream) }
+                        .and_then(|()| unsafe { library.cuda_stream_synchronize(stream) }) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%error, "index selection rebind upload failed");
+                            false
+                        }
+                    }
+                }
+                Ok(_) => false,
+                Err(error) => {
+                    tracing::debug!(%error, "index selection rebind refused");
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::debug!(%error, "index selection rebind recording failed");
+                false
+            }
+        };
+        if accepted {
+            record_pointers(&mut self.graph_pointers, key, pointers);
+            return Ok(true);
+        }
+        // Refused: invalidate the donor, drop the bank entry, run eagerly this call.
+        if let Err(error) = library.cuda_graph_exec_invalidate(exec as usize) {
+            tracing::error!(%error, "invalidating refused index selection graph");
+        }
+        self.graphs.cache_remove_drained(|candidate| candidate.as_slice() == key);
+        self.graph = None;
+        self.graph_pointers.remove(key);
+        Ok(false)
     }
     unsafe fn enqueue(
         &self,
@@ -708,6 +810,7 @@ impl<'a> IndexSelectionWave<'a> {
         let tiles = (max_length as usize).div_ceil(width).max(1);
         let shared_blocks = shared.and_then(|s| s.blocks);
         let fingerprint = selection_fingerprint(&geometry, &groups, shared_blocks, rows, tiles, width, use_candidates)?;
+        let pointers = selection_pointers(&geometry, &groups, shared_blocks)?;
         let (host, staging) = self.staging.region(query.layer);
         stage_metadata(staging, &metadata)?;
         // Prefill tails (and any other uncached large shape) bind eagerly.
@@ -733,6 +836,21 @@ impl<'a> IndexSelectionWave<'a> {
             self.storage.stream.library.copy_h2d(metadata, &staged[..rows * 48])?;
             self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56])?;
         }
+        // A resident shape-keyed graph bakes the previous call's pointers into
+        // its kernel arguments. Re-bind it to this call's pointers before launch;
+        // a refused update invalidates the entry and runs eagerly this call.
+        if capture && self.graph.is_some() {
+            let (exec, key) = {
+                let (graph, key) = self.graph.as_ref().expect("resident graph");
+                (*graph, key.clone())
+            };
+            if needs_rebind(true, self.graph_pointers.get(&key), &pointers) {
+                // SAFETY: the resident exec has no pending launch (!self.in_flight at entry).
+                let rebound = unsafe { self.rebind_graph(exec, &key, &pointers, &geometry,
+                    &sources, &groups, shared_blocks, rows, tiles, width, use_candidates)? };
+                if !rebound { capture = false; }
+            }
+        }
         if capture && self.graph.is_none() {
             let mut ticket = ticket.context("index capture ticket missing")?;
             unsafe {
@@ -744,7 +862,7 @@ impl<'a> IndexSelectionWave<'a> {
             let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
             match (launched, captured) {
                 (Ok(()), Ok((g, nodes, parallel_width, spans, _))) => {
-                    if let Err(error) = self.insert_graph(g, fingerprint, ticket, nodes as u64, parallel_width, spans) {
+                    if let Err(error) = self.insert_graph(g, fingerprint, pointers, ticket, nodes as u64, parallel_width, spans) {
                         // SAFETY: insertion failed before taking executable ownership.
                         unsafe { self.storage.stream.library.cuda_graph_exec_destroy(g)?; }
                         return Err(error);
@@ -1049,11 +1167,16 @@ mod graph_tests {
                 extend_score_groups(&mut startup, 0, rows, source.binding());
                 assert_eq!(startup, runtime);
                 let actual = selection_fingerprint(&query, &runtime, shared, rows, 1, 512, false)?;
-                let mut legacy = vec![layer, rows, 0x1000, 0x2000, 0x3000, rows];
-                legacy.extend(source.binding());
-                if layer > 20 { legacy.push(0xa000); }
-                legacy.extend([512, 0, 1]);
-                assert_eq!(actual, legacy);
+                // Shape-only key: layer, rows, (group.rows, the four non-pointer
+                // binding words)*, width, use_candidates, tiles-or-1.
+                let binding = source.binding();
+                let mut expected = vec![layer, rows, rows, binding[4], binding[5], binding[6], binding[9]];
+                expected.extend([512, 0, 1]);
+                assert_eq!(actual, expected);
+                // No pointer word may leak into the key.
+                for pointer in [0x1000usize, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 0xa000] {
+                    assert!(!actual.contains(&pointer), "shape key must not carry pointer {pointer:#x}");
+                }
                 assert_eq!(actual, selection_fingerprint(&query, &startup, shared, rows, 1, 512, false)?);
             }
         }
@@ -1247,6 +1370,96 @@ mod graph_tests {
         unsafe { bank.cache_evict_persistent(); }
         assert!(bank.cache_ticket(&key(1024)?, false, None).is_some());
         bank.cache_clear_drained();
+        Ok(())
+    }
+
+    /// The pointer words the shape key drops, in the order `selection_pointers`
+    /// returns them. Defined here so the failing-first test compiles on the base
+    /// tree, which has no `selection_pointers`.
+    fn pointer_words(query: &IndexQueryGeometry, groups: &[ScoreGroup],
+        shared: Option<CuteafdDeviceBuffer>) -> Vec<usize> {
+        let mut words = vec![query.packed.ptr as usize, query.scales.ptr as usize,
+            query.head_weights.ptr as usize];
+        for group in groups {
+            words.extend([group.binding[0], group.binding[1], group.binding[2], group.binding[3],
+                group.binding[7], group.binding[8]]);
+        }
+        if query.layer > 20 { words.push(shared.map_or(0, |s| s.ptr as usize)); }
+        words
+    }
+
+    #[test]
+    fn identical_shape_different_pointers_share_one_bank_entry() -> Result<()> {
+        use crate::shared::decode_graph::{device::{Basis, Cycle, Preference, Site}, GraphBank};
+        let buffer = |address, bytes| CuteafdDeviceBuffer {
+            ptr: address as *mut c_void, bytes, device_id: 0, flags: 0 };
+        // Same sizes, different pointers: two requests of one shape.
+        let q_a = IndexQueryGeometry { layer: 2, packed: buffer(0x1000, 2048),
+            scales: buffer(0x2000, 128), head_weights: buffer(0x3000, 64) };
+        let q_b = IndexQueryGeometry { layer: 2, packed: buffer(0x11000, 2048),
+            scales: buffer(0x12000, 128), head_weights: buffer(0x13000, 64) };
+        let g_a = IndexScoreGeometry { packed: buffer(0x4000, 65536), scales: buffer(0x5000, 4096),
+            pool_pages: buffer(0x6000, 1024), pool_rows: buffer(0x7000, 64),
+            proposal_packed: buffer(0x8000, 64), proposal_scales: buffer(0x9000, 4), capacity: 1 };
+        let g_b = IndexScoreGeometry { packed: buffer(0x14000, 65536), scales: buffer(0x15000, 4096),
+            pool_pages: buffer(0x16000, 1024), pool_rows: buffer(0x17000, 64),
+            proposal_packed: buffer(0x18000, 64), proposal_scales: buffer(0x19000, 4), capacity: 1 };
+        let mut groups_a = Vec::new();
+        extend_score_groups(&mut groups_a, 0, 1, g_a.binding());
+        let mut groups_b = Vec::new();
+        extend_score_groups(&mut groups_b, 0, 1, g_b.binding());
+        // The pointer sets differ...
+        assert_ne!(pointer_words(&q_a, &groups_a, None), pointer_words(&q_b, &groups_b, None));
+        // ...but the shape key is identical, so one bank entry serves both.
+        let key_a = selection_fingerprint(&q_a, &groups_a, None, 1, 1, 512, false)?;
+        let key_b = selection_fingerprint(&q_b, &groups_b, None, 1, 1, 512, false)?;
+        assert_eq!(key_a, key_b);
+        let mut bank = GraphBank::<Vec<usize>, ()>::new();
+        bank.attach_device_for_test(-164_404, 64 << 20, Site { name: "index_selection", cycle: Cycle::Decode,
+            preference: Preference::Capture, bootstrap: 16, basis: Basis::Bytes, spans_devices: false })?;
+        let ticket = bank.cache_ticket(&key_a, false, None).context("first admission")?;
+        bank.cache_commit(key_a.clone(), (), ticket, 3, 1, false);
+        bank.cache_measured(16);
+        assert!(bank.cached_launch(&key_b).is_some(), "same shape must hit the resident graph");
+        assert!(bank.cache_ticket(&key_b, false, None).is_none(), "no second capture for the same shape");
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_branch_tracks_the_resident_pointer_set() {
+        let key = vec![2usize, 1, 1, 1024, 64, 65536, 1, 512, 0, 1];
+        let a = vec![0x1000usize, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000];
+        let b = vec![0x11000usize, 0x12000, 0x13000, 0x14000, 0x15000, 0x16000, 0x17000, 0x18000, 0x19000];
+        let mut pointers = HashMap::new();
+        // No resident graph: never rebind.
+        assert!(!needs_rebind(false, pointers.get(&key), &a));
+        // Resident graph with no recorded set: rebind.
+        assert!(needs_rebind(true, pointers.get(&key), &a));
+        record_pointers(&mut pointers, &key, &a);
+        // Same pointers: no rebind.
+        assert!(!needs_rebind(true, pointers.get(&key), &a));
+        // Different pointers: rebind, then the stored set follows the accepted update.
+        assert!(needs_rebind(true, pointers.get(&key), &b));
+        record_pointers(&mut pointers, &key, &b);
+        assert!(!needs_rebind(true, pointers.get(&key), &b));
+        assert_eq!(pointers.get(&key), Some(&b));
+    }
+
+    #[test]
+    fn selection_pointers_match_the_removed_words() -> Result<()> {
+        let buffer = |address, bytes| CuteafdDeviceBuffer {
+            ptr: address as *mut c_void, bytes, device_id: 0, flags: 0 };
+        for layer in [2, 20, 24] {
+            let query = IndexQueryGeometry { layer, packed: buffer(0x1000, 2048),
+                scales: buffer(0x2000, 128), head_weights: buffer(0x3000, 64) };
+            let source = IndexScoreGeometry { packed: buffer(0x4000, 65536), scales: buffer(0x5000, 4096),
+                pool_pages: buffer(0x6000, 1024), pool_rows: buffer(0x7000, 64),
+                proposal_packed: buffer(0x8000, 64), proposal_scales: buffer(0x9000, 4), capacity: 1 };
+            let shared = (layer > 20).then(|| buffer(0xa000, 8192));
+            let mut groups = Vec::new();
+            extend_score_groups(&mut groups, 0, 1, source.binding());
+            assert_eq!(selection_pointers(&query, &groups, shared)?, pointer_words(&query, &groups, shared));
+        }
         Ok(())
     }
 }

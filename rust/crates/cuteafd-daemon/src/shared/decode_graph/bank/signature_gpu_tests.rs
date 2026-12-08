@@ -368,3 +368,55 @@ fn attributes(node: &cuteafd_ffi::test_support::KernelNode) -> String {
         format!("{id}:{status}:{}", value[..used].iter().map(|byte| format!("{byte:02x}")).collect::<String>())
     }).collect::<Vec<_>>().join(",")
 }
+
+/// A shape-keyed `index_selection` graph re-bound to a second pointer set with
+/// `cudaGraphExecUpdate` must replay the second set's eager output, and the bank
+/// must hold one entry for the shape. This is the numerics proof for the
+/// shape-only key + pointer re-bind.
+#[test]
+#[ignore = "requires one CUDA GPU"]
+fn index_selection_rebind_replays_the_second_pointer_set() -> Result<()> {
+    let path = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from)
+        .with_context(|| format!("{key} is not set; this test needs a real GPU and published programs"));
+    let (native, manifest_path) = (path("CUTEAFD_NATIVE_LIB")?, path("CUTEAFD_PROGRAM_MANIFEST")?);
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    check_manifest(&manifest, PAIR, &["codebook"], false)?;
+    let library = load_sealed_library(&native)?;
+    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let programs: Programs = library.programs()?.with_manifest(&manifest_path)?;
+    let program = programs.program(PAIR[0], &POINTERS)?;
+    // Two operand sets of one shape: same extents, different pointers.
+    let operands = [Operands::new(&library, 56, 0x9e37_79b9_7f4a_7c15)?,
+        Operands::new(&library, 56, 0xd1b5_4a32_d192_ed03)?];
+    let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let gpu = Gpu { library: &library, stream: &stream, inspector: CaptureInspector::new()?,
+        ctas: (library.sm_count()? * 4).try_into()? };
+    let work = |set: usize| Work { name: PAIR[0], program: &program, operands: &operands[set] };
+    let (a, b) = (work(0), work(1));
+    let eager = [gpu.output(a, || gpu.enqueue(a))?, gpu.output(b, || gpu.enqueue(b))?];
+    assert_ne!(eager[0], eager[1], "the two pointer sets must compute different outputs");
+    // Capture with pointer set A and instantiate.
+    let (source_a, _) = gpu.capture(|| gpu.repeat(a))?;
+    let exec = source_a.instantiate(stream.raw)?;
+    // SAFETY: waits for this graph's upload; the stream is live.
+    unsafe { library.cuda_stream_synchronize(stream.raw)?; }
+    assert_eq!(gpu.run(exec, a)?, eager[0], "the captured graph matches eager for A");
+    // Re-record with pointer set B and update the resident executable in place.
+    let (source_b, _) = gpu.capture(|| gpu.repeat(b))?;
+    let updated = source_b.update(exec as usize)?;
+    assert!(updated.accepted(), "a same-shape, different-pointer update must be accepted");
+    // SAFETY: the update invalidated the upload; re-upload before launch.
+    unsafe { library.cuda_graph_upload(exec, stream.raw)?; library.cuda_stream_synchronize(stream.raw)?; }
+    assert_eq!(gpu.run(exec, b)?, eager[1], "the re-bound graph replays eager for B");
+    // One bank entry for the shape.
+    let mut bank = GraphBank::<u32, GraphOwner<'_, ()>>::new();
+    bank.attach_device(&library, 0, RESERVE, site())?;
+    let ticket = bank.cache_ticket(&0, false, None).context("admission")?;
+    // SAFETY: the graph is new and its operands outlive the bank.
+    let owner = unsafe { GraphOwner::new(&library, 0, exec, ())? };
+    bank.cache_commit(0, owner, ticket, 3, 1, false);
+    bank.cache_measured(1);
+    assert_eq!(bank.len(), 1, "one bank entry serves both pointer sets");
+    assert!(bank.contains(&0));
+    Ok(())
+}
