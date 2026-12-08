@@ -772,13 +772,17 @@ fn poll_backoff(empty_spins: &mut u32, deadline: Option<Instant>) {
 /// paths.
 ///
 /// Healthy microsecond-scale RDMA READs retire within this short window without poisoning
-/// sibling engines, whereas hung ranks escalate promptly instead of stalling the serving/decode
-/// thread for the full `REMOTE_ARENA_DRAIN_BOUND_MS` (~500 ms) before `fail_and_drain`.
+/// sibling engines, whereas hung ranks escalate promptly instead of polling here for the full
+/// `REMOTE_ARENA_DRAIN_BOUND_MS` (~500 ms) before `fail_and_drain`. Total worst-case
+/// caller-thread block on a hung rank is `poll_grace + fail_and_drain(config.drain_timeout)`
+/// (at most ~505 ms with default `REMOTE_ARENA_DRAIN_BOUND_MS = 500 ms`; microseconds on healthy
+/// ranks).
 ///
 /// When the thread is already unwinding (`std::thread::panicking()`), [`drop_drain_grace`]
 /// returns [`Duration::ZERO`] so `Drop` performs only a single non-blocking poll check and
-/// escalates directly to `#408` `fail_and_drain` — avoiding a second wait during panic
-/// unwinding while still proving DMA quiescence before releasing `DmaHold` / `ScratchLease`.
+/// escalates directly to `#408` `fail_and_drain` (total bound `<= config.drain_timeout`) —
+/// avoiding a second pre-escalation wait during panic unwinding while still proving DMA
+/// quiescence before releasing `DmaHold` / `ScratchLease`.
 const DROP_DRAIN_POLL_GRACE: Duration = Duration::from_millis(5);
 
 fn drop_drain_grace(wait_timeout: Duration) -> Duration {
@@ -884,13 +888,17 @@ impl<B: RemoteArenaBackend + 'static> ActiveRemoteEngramRead<B> {
 
 /// Proves DMA quiescence before releasing `DmaHold` and `ScratchLease` on early drop or unwinding.
 ///
-/// Blocking cost is tightly bounded:
+/// Blocking cost is bounded by pre-escalation poll grace plus `#408` `fail_and_drain`:
 /// - On normal early drop, polls pending CQs for at most [`DROP_DRAIN_POLL_GRACE`] (5 ms, capped
 ///   by `wait_timeout`) so microsecond-scale RDMA READs can retire cleanly without poisoning
-///   sibling engines, then escalates any still-pending rank to `#408` `fail_and_drain`.
+///   sibling engines, then escalates any still-pending rank to `#408` `fail_and_drain`
+///   (`config.drain_timeout`, default `REMOTE_ARENA_DRAIN_BOUND_MS` = 500 ms). Total worst-case
+///   caller-thread block is `poll_grace + fail_and_drain drain_timeout` (~505 ms on a hung rank;
+///   microseconds on healthy ranks).
 /// - During panic unwinding (`std::thread::panicking()`), skips the poll grace (`Duration::ZERO`)
-///   and escalates directly to `#408` `fail_and_drain` so unwinding never adds a second wait
-///   while still guaranteeing DMA quiescence before holds drop.
+///   and escalates directly to `#408` `fail_and_drain` (`<= config.drain_timeout`) so unwinding
+///   never adds a second pre-escalation wait while still guaranteeing DMA quiescence before holds
+///   drop.
 impl<B: RemoteArenaBackend + 'static> Drop for ActiveRemoteEngramRead<B> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
