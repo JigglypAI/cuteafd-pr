@@ -279,7 +279,8 @@ fn capture_real_fresh_kimi_layer()->Result<()> {
                 devices:[0,1],attention:Some(AttentionPlacement::Context),native_lib:&native,manifest:&manifest,
                 peers,rtx_expert_layers:onboard,rows:4096,waves:1,prefill_rows:Some(4096),slots:1,marks:0,
                 max_context:4096,context:cuteafd_loader::placement::planner::Context::pinned(4096),
-                pool_tokens:Some(8192),graphs:true,decode_graphs:true,ffn_mode:Default::default(),
+                pool_tokens:Some(8192),graphs:true,decode_graphs:true,
+                decode_graph_buckets:crate::shared::decode_graph::DecodeGraphBuckets::Auto,ffn_mode:Default::default(),
                 hosted_layers:None,draft:None,verify_rows:0,decode_rows:64,prefix:None,prove_serve_admission:false,
             })?;
         let engine=&loaded.engine;
