@@ -206,12 +206,7 @@ pub fn configure_engram_tables_with_placement(
     );
     if spark_resolved {
         // RFC §5: resolved Spark placement suppresses local preload cleanly.
-        if placement.preloaded > 0 {
-            placement.mapped += placement.preloaded;
-            placement.preloaded = 0;
-            placement.preloaded_bytes = 0;
-            placement.reason = "suppressed by ENGRAM_PLACEMENT=spark".into();
-        }
+        placement.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
     }
     let scale_bytes = placement.scale_bytes;
     let table_bytes = placement.table_bytes;

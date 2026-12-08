@@ -74,6 +74,17 @@ impl MappedPlacement {
         self.preloaded_bytes = 0;
         self.reason = format!("{what} preload unavailable: {error}");
     }
+
+    /// Suppress local host preload (e.g. when Spark RemoteArena Engram serves the tables),
+    /// returning any preloaded entries to `mapped`, zeroing `preloaded_bytes`, and recording
+    /// `reason` unconditionally so admission and runtime always produce identical state.
+    pub fn suppress_preload(&mut self, reason: &str) {
+        if self.preloaded > 0 {
+            self.mapped += std::mem::take(&mut self.preloaded);
+            self.preloaded_bytes = 0;
+        }
+        self.reason = reason.into();
+    }
 }
 
 /// Startup admission: live available RAM, bounded by every cgroup ancestor,
@@ -191,5 +202,30 @@ mod tests {
         failed.fallback(&"injected");
         assert_eq!((failed.label().as_str(), failed.preloaded_bytes), ("PLE 4 mapped", 0));
         assert_eq!(failed.reason, "table preload unavailable: injected");
+
+        // `suppress_preload` clears preloaded bytes and sets the reason identically whether
+        // entries were previously preloaded or already mapped (idempotent across admission/runtime).
+        let mut suppressed_from_preloaded = place(tables, tables);
+        suppressed_from_preloaded.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
+        assert_eq!(
+            (
+                suppressed_from_preloaded.mapped,
+                suppressed_from_preloaded.preloaded,
+                suppressed_from_preloaded.preloaded_bytes,
+                suppressed_from_preloaded.reason.as_str(),
+            ),
+            (4, 0, 0, "suppressed by ENGRAM_PLACEMENT=spark")
+        );
+        let mut suppressed_from_mapped = off;
+        suppressed_from_mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
+        assert_eq!(
+            (
+                suppressed_from_mapped.mapped,
+                suppressed_from_mapped.preloaded,
+                suppressed_from_mapped.preloaded_bytes,
+                suppressed_from_mapped.reason.as_str(),
+            ),
+            (4, 0, 0, "suppressed by ENGRAM_PLACEMENT=spark")
+        );
     }
 }

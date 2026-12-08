@@ -767,27 +767,54 @@ fn poll_backoff(empty_spins: &mut u32, deadline: Option<Instant>) {
     }
 }
 
-fn drain_bound(wait_timeout: Duration) -> Duration {
-    wait_timeout.min(Duration::from_millis(
-        cuteafd_core::remote_arena::REMOTE_ARENA_DRAIN_BOUND_MS,
-    ))
+/// Maximum synchronous CQ poll grace before escalating still-pending RDMA ranks to `#408`
+/// `fail_and_drain` on early `Drop`, peer-rank `poll` error, and `start_read` submit-failure
+/// paths.
+///
+/// Healthy microsecond-scale RDMA READs retire within this short window without poisoning
+/// sibling engines, whereas hung ranks escalate promptly instead of stalling the serving/decode
+/// thread for the full `REMOTE_ARENA_DRAIN_BOUND_MS` (~500 ms) before `fail_and_drain`.
+///
+/// When the thread is already unwinding (`std::thread::panicking()`), [`drop_drain_grace`]
+/// returns [`Duration::ZERO`] so `Drop` performs only a single non-blocking poll check and
+/// escalates directly to `#408` `fail_and_drain` — avoiding a second wait during panic
+/// unwinding while still proving DMA quiescence before releasing `DmaHold` / `ScratchLease`.
+const DROP_DRAIN_POLL_GRACE: Duration = Duration::from_millis(5);
+
+fn drop_drain_grace(wait_timeout: Duration) -> Duration {
+    if std::thread::panicking() {
+        Duration::ZERO
+    } else {
+        wait_timeout
+            .min(DROP_DRAIN_POLL_GRACE)
+            .min(Duration::from_millis(
+                cuteafd_core::remote_arena::REMOTE_ARENA_DRAIN_BOUND_MS,
+            ))
+    }
 }
 
-/// Polls remaining in-flight ranks until completion, terminal failure, or `drain_timeout`,
+/// Polls remaining in-flight ranks until completion, terminal failure, or `poll_grace`,
 /// then invokes `#408` `fail_and_drain` on any still-unretired engine so every `TransferHold`
 /// (`DmaHold` + `ScratchLease`) is released strictly after proven DMA quiescence rather than
-/// leaking across error, submit-failure, timeout, or early-drop paths.
+/// leaking across error, submit-failure, timeout, early-drop, or panic-unwinding paths.
+///
+/// When `poll_grace` is [`Duration::ZERO`] (e.g. `finish` timeout or panic unwinding inside
+/// `Drop`), performs one non-blocking CQ poll pass to retire already-completed ranks and then
+/// escalates any still-pending rank directly to `#408` `fail_and_drain` without spinning or
+/// sleeping.
 fn drain_pending_ranks<B: RemoteArenaBackend + 'static>(
     engines: &[Arc<Mutex<RemoteArenaEngine<B>>>],
     pending: &mut Vec<(usize, TransferId)>,
     any_terminal: &AtomicBool,
-    drain_timeout: Duration,
+    poll_grace: Duration,
     reason: &str,
 ) {
     if pending.is_empty() {
         return;
     }
-    let deadline = Instant::now().checked_add(drain_timeout);
+    let deadline = (!poll_grace.is_zero())
+        .then(|| Instant::now().checked_add(poll_grace))
+        .flatten();
     let mut empty_spins = 0u32;
     while !pending.is_empty() {
         let before = pending.len();
@@ -813,8 +840,8 @@ fn drain_pending_ranks<B: RemoteArenaBackend + 'static>(
                 }
             }
         }
-        if pending.is_empty() {
-            return;
+        if pending.is_empty() || poll_grace.is_zero() {
+            break;
         }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
@@ -844,21 +871,34 @@ struct ActiveRemoteEngramRead<B: RemoteArenaBackend + 'static> {
 }
 
 impl<B: RemoteArenaBackend + 'static> ActiveRemoteEngramRead<B> {
-    fn drain_remaining(&mut self, reason: &str) {
+    fn drain_remaining(&mut self, poll_grace: Duration, reason: &str) {
         drain_pending_ranks(
             &self.engines,
             &mut self.pending,
             &self.any_terminal,
-            drain_bound(self.wait_timeout),
+            poll_grace,
             reason,
         );
     }
 }
 
+/// Proves DMA quiescence before releasing `DmaHold` and `ScratchLease` on early drop or unwinding.
+///
+/// Blocking cost is tightly bounded:
+/// - On normal early drop, polls pending CQs for at most [`DROP_DRAIN_POLL_GRACE`] (5 ms, capped
+///   by `wait_timeout`) so microsecond-scale RDMA READs can retire cleanly without poisoning
+///   sibling engines, then escalates any still-pending rank to `#408` `fail_and_drain`.
+/// - During panic unwinding (`std::thread::panicking()`), skips the poll grace (`Duration::ZERO`)
+///   and escalates directly to `#408` `fail_and_drain` so unwinding never adds a second wait
+///   while still guaranteeing DMA quiescence before holds drop.
 impl<B: RemoteArenaBackend + 'static> Drop for ActiveRemoteEngramRead<B> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
+            // Bounded synchronous drain: DMA quiescence must be proven before holds release.
+            // Keep the poll grace short (5 ms max), and skip it while already unwinding.
+            let poll_grace = drop_drain_grace(self.wait_timeout);
             self.drain_remaining(
+                poll_grace,
                 "ActiveRemoteEngramRead dropped while RDMA READs were still in flight",
             );
         }
@@ -888,9 +928,12 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramRead for ActiveRemoteEngramRead
                 Err(err) => {
                     self.any_terminal.store(true, Ordering::Release);
                     self.pending.swap_remove(idx);
-                    // Retire (or #408-drain) every remaining in-flight rank so its TransferHold
-                    // (DmaHold + ScratchLease) is released instead of leaking forever.
-                    self.drain_remaining("peer rank failed during Remote Engram RDMA READ");
+                    // Retire (or #408-drain) every remaining in-flight rank under the short poll
+                    // grace so its TransferHold (DmaHold + ScratchLease) releases promptly.
+                    self.drain_remaining(
+                        drop_drain_grace(self.wait_timeout),
+                        "peer rank failed during Remote Engram RDMA READ",
+                    );
                     self.scratch = None;
                     return Err(anyhow::Error::new(err));
                 }
@@ -1038,11 +1081,13 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerRea
                     // quiescent drain instead of leaking.
                     drop(shared_hold);
                     drop(scratch);
+                    // Bound the synchronous caller-thread poll grace to `DROP_DRAIN_POLL_GRACE`
+                    // (5 ms max, or `Duration::ZERO` if unwinding) before `#408` `fail_and_drain`.
                     drain_pending_ranks(
                         &engines,
                         &mut pending,
                         &self.any_terminal,
-                        drain_bound(self.wait_timeout),
+                        drop_drain_grace(self.wait_timeout),
                         "submit failed on peer rank during Remote Engram start_read",
                     );
                     return Err(anyhow::Error::new(err));
@@ -2965,10 +3010,13 @@ Committed_AS:     1000000 kB\n"
                 .start_read(&cached_ids, &slots, Some(hold), &uncached_ids, ReadPriority::Prefill)
                 .unwrap();
 
-            let helper = complete_async.then(|| {
+            let start_barrier = complete_async.then(|| Arc::new(std::sync::Barrier::new(2)));
+            let helper = start_barrier.as_ref().map(|barrier| {
                 let comp_engines = engines.clone();
+                let b = Arc::clone(barrier);
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(5));
+                    b.wait();
+                    std::thread::yield_now();
                     for eng in &comp_engines {
                         eng.lock().unwrap().backend_mut().complete_all_qps();
                     }
@@ -2976,6 +3024,9 @@ Committed_AS:     1000000 kB\n"
             });
 
             // Drop `active` early without calling `finish()`!
+            if let Some(ref b) = start_barrier {
+                b.wait();
+            }
             drop(active);
             if let Some(h) = helper {
                 h.join().unwrap();
@@ -3302,5 +3353,278 @@ Committed_AS:     1000000 kB\n"
         .err()
         .expect("mismatched RemoteEngramLayerReader RowCache must fail closed");
         assert!(err.to_string().contains("RowCache identity mismatch"), "{err:#}");
+    }
+
+    /// Regression test for Review #1236 [IMPORTANT #1]:
+    /// Proves that `Drop` and `start_read` submit-failure tightly bound their synchronous CQ poll
+    /// grace to `DROP_DRAIN_POLL_GRACE` (5 ms, capped by `wait_timeout`) instead of stalling up
+    /// to `REMOTE_ARENA_DRAIN_BOUND_MS` (~500 ms), and that panic unwinding skips the poll grace
+    /// (`Duration::ZERO`) to escalate directly to `#408` `fail_and_drain` with zero hold leaks.
+    #[test]
+    fn drop_and_submit_failure_bound_poll_grace_and_unwinding_skips_grace() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        assert_eq!(drop_drain_grace(Duration::from_secs(5)), DROP_DRAIN_POLL_GRACE);
+        assert_eq!(
+            drop_drain_grace(Duration::from_millis(2)),
+            Duration::from_millis(2)
+        );
+
+        let cached_ids = [0u64, 32, 64]; // ranks 0, 1, 2
+        let uncached_ids = [1u64, 33, 65];
+
+        // 1. Normal early-drop on hung engines with large `wait_timeout = 5s` must NOT stall
+        //    for `REMOTE_ARENA_DRAIN_BOUND_MS` (500 ms); bounded by `DROP_DRAIN_POLL_GRACE` (5 ms).
+        {
+            let fixture = build_filled_spark_fixture(32);
+            let (sink, _) = test_failure_sink();
+            let engines: Vec<_> = (0..3)
+                .map(|_| {
+                    let mut backend = LiveMemoryRdmaBackend::new(
+                        Arc::clone(&fixture.local_reg),
+                        Arc::clone(&fixture.remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    );
+                    backend.auto_complete = false;
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            backend,
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect();
+            let table0 = &fixture.tables[0];
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register(Arc::clone(table0.cache()), Arc::clone(&fixture.local_reg))
+                    .unwrap(),
+            );
+            let scratch_pool = RegisteredScratchPool::new(
+                1,
+                64 * ENGRAM_FP8_ROW_BYTES,
+                Arc::clone(&fixture.local_reg),
+            )
+            .unwrap();
+            let reader = RemoteEngramLayerReader::new(
+                0,
+                Arc::clone(&fixture.column_map),
+                cache_mr,
+                fixture.serving_rkeys.clone(),
+                engines.clone(),
+                engines.clone(),
+                Arc::clone(&scratch_pool),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let (mut pins, lookups) = table0.cache().acquire(&cached_ids, RowClass::Prefill);
+            let slots: Vec<u32> = lookups
+                .iter()
+                .map(|l| match *l {
+                    Lookup::Fill(s) => s,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let hold = pins.hold_for_dma(&slots).unwrap();
+            let active = reader
+                .start_read(&cached_ids, &slots, Some(hold), &uncached_ids, ReadPriority::Prefill)
+                .unwrap();
+
+            let started = Instant::now();
+            drop(active);
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "early-drop poll grace must stay tightly bounded (~5 ms), took {elapsed:?}"
+            );
+            assert!(!reader.is_active());
+            assert!(engines.iter().all(|e| e.lock().unwrap().is_terminal()));
+            assert_eq!(table0.cache().dma_held_slots(), 0);
+            assert_eq!(scratch_pool.available_lanes(), 1);
+            drop(pins);
+            assert_eq!(table0.cache().dma_quarantined_slots(), 0);
+        }
+
+        // 2. Panic unwinding skips `DROP_DRAIN_POLL_GRACE` (`Duration::ZERO`) and escalates
+        //    directly to `#408` `fail_and_drain` after a single non-blocking poll check.
+        {
+            let fixture = build_filled_spark_fixture(32);
+            let (sink, _) = test_failure_sink();
+            let engines: Vec<_> = (0..3)
+                .map(|_| {
+                    let mut backend = LiveMemoryRdmaBackend::new(
+                        Arc::clone(&fixture.local_reg),
+                        Arc::clone(&fixture.remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    );
+                    backend.auto_complete = false;
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            backend,
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect();
+            let table0 = &fixture.tables[0];
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register(Arc::clone(table0.cache()), Arc::clone(&fixture.local_reg))
+                    .unwrap(),
+            );
+            let scratch_pool = RegisteredScratchPool::new(
+                1,
+                64 * ENGRAM_FP8_ROW_BYTES,
+                Arc::clone(&fixture.local_reg),
+            )
+            .unwrap();
+            let reader = RemoteEngramLayerReader::new(
+                0,
+                Arc::clone(&fixture.column_map),
+                cache_mr,
+                fixture.serving_rkeys.clone(),
+                engines.clone(),
+                engines.clone(),
+                Arc::clone(&scratch_pool),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let (mut pins, lookups) = table0.cache().acquire(&cached_ids, RowClass::Prefill);
+            let slots: Vec<u32> = lookups
+                .iter()
+                .map(|l| match *l {
+                    Lookup::Fill(s) => s,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let hold = pins.hold_for_dma(&slots).unwrap();
+            let active = reader
+                .start_read(&cached_ids, &slots, Some(hold), &uncached_ids, ReadPriority::Prefill)
+                .unwrap();
+
+            struct UnwindGraceCheck(Arc<Mutex<Option<Duration>>>);
+            impl Drop for UnwindGraceCheck {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = Some(drop_drain_grace(Duration::from_secs(5)));
+                }
+            }
+            let observed_grace = Arc::new(Mutex::new(None));
+            let started = Instant::now();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _grace_probe = UnwindGraceCheck(Arc::clone(&observed_grace));
+                let _active = active;
+                panic!("simulated panic while ActiveRemoteEngramRead is in flight");
+            }));
+            let elapsed = started.elapsed();
+
+            assert!(panicked.is_err());
+            assert_eq!(*observed_grace.lock().unwrap(), Some(Duration::ZERO));
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "unwinding drop must not wait on poll grace, took {elapsed:?}"
+            );
+            assert!(!reader.is_active());
+            for (rank, eng) in engines.iter().enumerate() {
+                let guard = eng.lock().unwrap();
+                assert!(guard.is_terminal(), "rank {rank} must be #408-drained on unwind");
+                // One non-blocking `completed()` check plus immediate marker flush in `fail_and_drain`.
+                assert!(
+                    guard.backend().poll_calls <= 4,
+                    "rank {rank} polled {} times during unwinding drop; expected immediate escalation",
+                    guard.backend().poll_calls
+                );
+            }
+            assert_eq!(table0.cache().dma_held_slots(), 0, "unwinding drop must not leak DmaHold");
+            assert_eq!(scratch_pool.available_lanes(), 1, "unwinding drop must not leak ScratchLease");
+            drop(pins);
+            assert_eq!(table0.cache().dma_quarantined_slots(), 0);
+        }
+
+        // 3. `start_read` submit-failure on rank 1 with hung rank 0 and `wait_timeout = 5s`
+        //    stays tightly bounded by `DROP_DRAIN_POLL_GRACE` and leaks zero holds.
+        {
+            let fixture = build_filled_spark_fixture(32);
+            let (sink, _) = test_failure_sink();
+            let engines: Vec<_> = (0..3)
+                .map(|rank| {
+                    let mut backend = LiveMemoryRdmaBackend::new(
+                        Arc::clone(&fixture.local_reg),
+                        Arc::clone(&fixture.remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    );
+                    if rank == 0 {
+                        backend.auto_complete = false;
+                    } else if rank == 1 {
+                        for qp in &mut backend.qps {
+                            qp.errored = true;
+                        }
+                    }
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            backend,
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect();
+            let table0 = &fixture.tables[0];
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register(Arc::clone(table0.cache()), Arc::clone(&fixture.local_reg))
+                    .unwrap(),
+            );
+            let scratch_pool = RegisteredScratchPool::new(
+                1,
+                64 * ENGRAM_FP8_ROW_BYTES,
+                Arc::clone(&fixture.local_reg),
+            )
+            .unwrap();
+            let reader = RemoteEngramLayerReader::new(
+                0,
+                Arc::clone(&fixture.column_map),
+                cache_mr,
+                fixture.serving_rkeys.clone(),
+                engines.clone(),
+                engines.clone(),
+                Arc::clone(&scratch_pool),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let (mut pins, lookups) = table0.cache().acquire(&cached_ids, RowClass::Prefill);
+            let slots: Vec<u32> = lookups
+                .iter()
+                .map(|l| match *l {
+                    Lookup::Fill(s) => s,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let hold = pins.hold_for_dma(&slots).unwrap();
+
+            let started = Instant::now();
+            assert!(reader
+                .start_read(&cached_ids, &slots, Some(hold), &uncached_ids, ReadPriority::Prefill)
+                .is_err());
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "start_read submit-failure drain must stay tightly bounded (~5 ms), took {elapsed:?}"
+            );
+            assert!(!reader.is_active());
+            assert!(engines[0].lock().unwrap().is_terminal());
+            assert_eq!(table0.cache().dma_held_slots(), 0);
+            assert_eq!(scratch_pool.available_lanes(), 1);
+            drop(pins);
+            assert_eq!(table0.cache().dma_quarantined_slots(), 0);
+        }
     }
 }

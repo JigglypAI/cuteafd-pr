@@ -980,12 +980,7 @@ impl HostFacts {
         )?;
         let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
         if spark_engram_active {
-            if mapped.preloaded > 0 {
-                mapped.mapped += mapped.preloaded;
-                mapped.preloaded = 0;
-                mapped.preloaded_bytes = 0;
-            }
-            mapped.reason = "suppressed by ENGRAM_PLACEMENT=spark".into();
+            mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
         }
         let row_bytes = headers.iter().find(|h| h.name.contains(".engram.embed."))
             .map(|h| if h.name.contains("strided_") { h.shape[1] } else {

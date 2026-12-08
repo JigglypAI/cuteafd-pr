@@ -178,9 +178,15 @@ impl EngramTable {
     }
     /// Attach a Spark RemoteArena one-sided RDMA reader before sharing the table.
     ///
-    /// Fails closed if `reader.cache()` is not the exact [`RowCache`] currently installed on this
-    /// table (`Arc::ptr_eq`), preventing one-sided RDMA landings from targeting a stale cache.
+    /// Fails closed if a reader is already attached (preventing orphaning an in-flight reader and
+    /// its `RowCache` MR registration) or if `reader.cache()` is not the exact [`RowCache`]
+    /// currently installed on this table (`Arc::ptr_eq`), preventing one-sided RDMA landings from
+    /// targeting a stale cache.
     pub fn attach_spark_reader(&mut self, reader: Arc<dyn SparkEngramReader>) -> Result<()> {
+        ensure!(
+            self.spark_reader.is_none(),
+            "EngramTable already has a SparkEngramReader attached"
+        );
         ensure!(
             Arc::ptr_eq(reader.cache(), &self.cache),
             "SparkEngramReader RowCache identity mismatch: reader targets a different RowCache than this EngramTable"
@@ -538,10 +544,28 @@ mod tests {
         let matching_reader: Arc<dyn SparkEngramReader> = Arc::new(StubReader {
             cache: Arc::clone(table.cache()),
         });
-        table.attach_spark_reader(matching_reader)?;
+        table.attach_spark_reader(Arc::clone(&matching_reader))?;
         assert!(table.is_spark_backed());
         assert!(table.set_cache_shares([8, 4]).is_err());
         assert!(table.set_cache_capacity(16, [8, 4]).is_err());
+
+        // Double attachment fails closed and preserves the originally attached reader.
+        let second_reader: Arc<dyn SparkEngramReader> = Arc::new(StubReader {
+            cache: Arc::clone(table.cache()),
+        });
+        let dup_err = table
+            .attach_spark_reader(second_reader)
+            .expect_err("double SparkEngramReader attachment must fail closed");
+        assert!(
+            dup_err
+                .to_string()
+                .contains("already has a SparkEngramReader attached"),
+            "{dup_err:#}"
+        );
+        assert!(Arc::ptr_eq(
+            table.spark_reader().expect("original reader preserved"),
+            &matching_reader
+        ));
         Ok(())
     }
 }

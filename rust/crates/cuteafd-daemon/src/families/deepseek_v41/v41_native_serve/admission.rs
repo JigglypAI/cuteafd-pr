@@ -656,24 +656,12 @@ pub(super) fn resolve_with_owners(
     let host_memory = (1u64 << 40, 1u64 << 40);
     const SPARK_ENGRAM_UNAVAILABLE_REASON: &str =
         "Spark RemoteArena Engram control plane not yet committed";
+    // TODO(#407): wire the real two-phase Spark Engram commit here; until then, explicit
+    // `ENGRAM_PLACEMENT=spark` is refused fail-closed inside `resolve_engram_placement`
+    // (invoked by `HostFacts::prepare_with_engram_placement` below) with
+    // `SPARK_ENGRAM_UNAVAILABLE_REASON`.
     let spark_engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision> = None;
     let engram_placement = args.engram_placement.into_mode();
-    ensure!(
-        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.engram_warm),
-        "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
-    );
-    ensure!(
-        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.peers.is_empty()),
-        "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
-    );
-    ensure!(
-        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark
-            && !matches!(
-                spark_engram_commit,
-                Some(cuteafd_core::remote_arena::RemoteArenaDecision::Commit)
-            )),
-        "ENGRAM_PLACEMENT=spark refused: {SPARK_ENGRAM_UNAVAILABLE_REASON}"
-    );
     let catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
     let host = admission::HostFacts::prepare_with_engram_placement(&config,
         &catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>(),
