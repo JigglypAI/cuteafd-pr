@@ -998,25 +998,34 @@ def mimo_live_manifest_ok(manifest, decode_rows=64):
 
 
 def lfm3_manifest_ok(manifest):
-    """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 exact-row programs,
-    plus, when the build lists lfm3 in CUTEAFD_LIVE_ROW_FAMILIES (#322), exactly one zero-waste
-    `*_live` twin (params.live_rows) of each of them except the rope tables (49)."""
+    """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 base exact-row
+    programs plus the 16 private BMS page programs (#413: writer, reader and both seals for
+    `i8:i4m`/`i4m` across TP1/TP2), plus, when the build lists lfm3 in
+    CUTEAFD_LIVE_ROW_FAMILIES (#322), exactly one zero-waste `*_live` twin (params.live_rows)
+    of each non-BMS program except the rope tables (49; BMS stays exact-row with zero twins)."""
     every = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
     target = [p for p in every if not (p.get('params') or {}).get('live_rows')]
     live = {p.get('name') for p in every if (p.get('params') or {}).get('live_rows')}
-    expected = {'rope_tables', 'rms_norm', 'post_norm_residual', 'post_norm_residual_pre_norm'}
+    base_expected = {'rope_tables', 'rms_norm', 'post_norm_residual', 'post_norm_residual_pre_norm'}
+    bms_expected = set()
     for world in (1, 2):
-        expected.update(f'tp{world}_{op}' for op in ('embed', 'conv', 'ffn'))
+        base_expected.update(f'tp{world}_{op}' for op in ('embed', 'conv', 'ffn'))
         for kind, fmts in (('full', ('bf16', 'fp8', 'i8', 'i8_i4', 'i4')), ('swa', ('bf16', 'fp8', 'i8'))):
             for fmt in fmts:
-                expected.add(f'tp{world}_qkvg_post_{kind}_{fmt}')
-                expected.add(f'tp{world}_{kind}_gated_{fmt}')
+                base_expected.add(f'tp{world}_qkvg_post_{kind}_{fmt}')
+                base_expected.add(f'tp{world}_{kind}_gated_{fmt}')
+        for fmt in ('i8_i4m', 'i4m'):
+            bms_expected.add(f'tp{world}_qkvg_post_full_{fmt}')
+            bms_expected.add(f'tp{world}_full_gated_{fmt}')
+            bms_expected.add(f'tp{world}_bms_seal_kv_{fmt}')
+            bms_expected.add(f'tp{world}_bms_seal_from_kv_{fmt}')
     for k, n in ((1024, 2048), (2048, 1544), (2048, 2048), (2048, 3072),
                  (2048, 3088), (2048, 6144), (2048, 64000), (2048, 128000)):
-        expected.add(f'linear_{k}_{n}')
+        base_expected.add(f'linear_{k}_{n}')
+    expected = base_expected | bms_expected
     meta = manifest.get('families', {}).get('lfm3', {})
-    twins = {f'lfm3_{name}_live' for name in expected - {'rope_tables'}}
-    return (len(target) == len(expected) == 50
+    twins = {f'lfm3_{name}_live' for name in base_expected - {'rope_tables'}}
+    return (len(target) == len(expected) == 66
             and {p.get('name') for p in target} == {f'lfm3_{name}' for name in expected}
             and len(every) - len(target) == len(live) and live in (set(), twins)
             and isinstance(meta, dict)

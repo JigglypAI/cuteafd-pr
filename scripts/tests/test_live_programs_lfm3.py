@@ -46,11 +46,14 @@ def lfm3(monkeypatch):
                     "compile_qkv_post", "compile_gqa_gated")
     pointwise = stub("b12x.integration.cuteafd.pointwise", "compile_bf16_projection_aot")
     rope = stub("b12x.integration.cuteafd.rope", "compile_rope_tables_aot")
+    gqa_bms_seal = stub("b12x.integration.cuteafd.gqa_bms_seal",
+                        "compile_gqa_bms_seal_aot", "compile_gqa_bms_seal_from_launch_rows_aot")
     stub("b12x.integration.cuteafd.fp8_moe", "compile_fp8_moe_aot",
          GEOMETRIES={"lfm3_dense_nvfp4": _Geometry()})
     stub("b12x")
     stub("b12x.integration")
-    stub("b12x.integration.cuteafd", lfm3=lfm3_mod, pointwise=pointwise, rope=rope)
+    stub("b12x.integration.cuteafd", lfm3=lfm3_mod, pointwise=pointwise, rope=rope,
+         gqa_bms_seal=gqa_bms_seal)
     monkeypatch.delitem(sys.modules, "lfm3_programs", raising=False)
     import lfm3_programs
     import live_programs.lfm3 as live
@@ -73,12 +76,20 @@ def _context(geometries, minor):
 def test_lfm3_twins_cover_every_program_a_bucketed_step_launches(lfm3):
     lfm3_programs, live = lfm3
     work = _worklist(lfm3_programs)
-    assert len(work) == 50
+    assert len(work) == 66
+    bms_names = {
+        f"lfm3_tp{world}_{stem}_{tag}"
+        for world in (1, 2)
+        for tag in ("i8_i4m", "i4m")
+        for stem in ("qkvg_post_full", "full_gated", "bms_seal_kv", "bms_seal_from_kv")
+    }
     twins = live.lfm3_live_twins(work)
     by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
-    assert len(by_name) == len(twins) == 49, "deduplicated; everything but the RoPE tables"
+    assert len(by_name) == len(twins) == 49, "deduplicated; every non-BMS program except RoPE tables"
     exact = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in work}
-    assert set(by_name) == {f"{name}_live" for name in exact} - {"lfm3_rope_tables_live"}
+    assert bms_names < set(exact)
+    assert set(by_name) == {f"{name}_live" for name in exact if name not in bms_names} - {"lfm3_rope_tables_live"}
+    assert all(f"{name}_live" not in by_name for name in bms_names), "BMS stays exact-row (zero live twins)"
     for world, vocab in ((1, 128000), (2, 64000)):
         for name in (f"tp{world}_embed", f"tp{world}_conv", f"tp{world}_ffn", f"tp{world}_qkvg_post_full_i8_i4",
                      f"tp{world}_full_gated_i4", f"tp{world}_qkvg_post_swa_fp8", f"tp{world}_swa_gated_bf16"):
@@ -136,8 +147,9 @@ def test_lfm3_namespace_is_registered_opt_in_and_hashed_for_placement(lfm3):
 
 
 def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
-    """wip_aot_scopes.lfm3_manifest_ok seals the 50 exact programs plus exactly the twins this
-    exporter appends: a live-row build seals, a build missing or adding any twin does not."""
+    """wip_aot_scopes.lfm3_manifest_ok seals the 66 exact programs (50 base + 16 BMS) plus
+    exactly the 49 non-BMS twins this exporter appends: a live-row build seals, a build
+    missing or adding any twin (including a spurious BMS live twin) does not."""
     lfm3_programs, live = lfm3
     sys.path.insert(0, str(ROOT / "scripts" / "lib"))
     try:
@@ -157,4 +169,8 @@ def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
     rope = next(p for p in exact if p["name"] == "lfm3_rope_tables")
     extra = dict(rope, name="lfm3_rope_tables_live", params={**rope["params"], "live_rows": True})
     assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins + [extra]))
+    bms_reader = next(p for p in exact if p["name"] == "lfm3_tp1_full_gated_i8_i4m")
+    extra_bms = dict(bms_reader, name="lfm3_tp1_full_gated_i8_i4m_live",
+                     params={**bms_reader["params"], "live_rows": True})
+    assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact + twins + [extra_bms]))
     assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact[1:] + twins))

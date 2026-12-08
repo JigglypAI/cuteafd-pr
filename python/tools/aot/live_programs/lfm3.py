@@ -27,11 +27,20 @@ from functools import partial
 from live_programs import LiveExportContext
 
 FAMILY = "lfm3"
-# Every op a bucketed step launches; ``rope_tables`` is startup-only.
+# Every op a bucketed step launches; ``rope_tables`` is startup-only, and BMS
+# formats (``i4m``, ``i8:i4m``) stay exact-row with no live twins (#413).
 LIVE_OPS = frozenset({
     "embedding", "rms_norm", "post_norm_residual", "post_norm_residual_pre_norm", "linear",
     "conv", "ffn", "qkvg_post", "gqa", "swa",
 })
+BMS_KV = frozenset({"i4m", "i8:i4m"})
+BMS_SUFFIXES = ("_i4m", "_i8_i4m")
+
+
+def _is_bms_entry(suffix: str, factory) -> bool:
+    if suffix.endswith(BMS_SUFFIXES):
+        return True
+    return isinstance(factory, partial) and factory.keywords.get("fmt") in BMS_KV
 
 
 def _twin_factory(suffix: str, factory):
@@ -48,7 +57,8 @@ def lfm3_live_twins(work) -> list:
     existing = {(family, suffix) for family, suffix, *_ in work}
     out = []
     for family, suffix, op, params, factory in work:
-        if family != FAMILY or op not in LIVE_OPS or params.get("live_rows") or suffix.endswith("_live"):
+        if (family != FAMILY or op not in LIVE_OPS or params.get("live_rows")
+                or suffix.endswith("_live") or _is_bms_entry(suffix, factory)):
             continue
         twin = (family, f"{suffix}_live")
         if twin in existing:
