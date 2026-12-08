@@ -548,7 +548,7 @@ release_check_decode_graph_buckets() {
     on)
       [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
       family_wires_decode_graph_buckets "$family" ||
-        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5, step5, mimo_v2); use auto or off"
+        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash, minimax_m3, deepseek_v4, deepseek_v41, glm5, step5, mimo_v2, qwen4, qwen4_moe); use auto or off"
       ;;
     auto|off) ;;
     *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;

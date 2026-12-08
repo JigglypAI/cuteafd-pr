@@ -7174,6 +7174,27 @@ fn mimo_auto_pool_and_count_admission_preserve_one_recipe() {
 }
 
 #[test]
+fn qwen_explicit_live_decode_plan_refuses_graphs_off() {
+    use crate::serving_capacity::decode_graph_buckets::BucketsMode;
+    let (dir, manifest) = qwen4_matrix_snapshot();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
+    for (gpus, head_split) in [(1, false), (2, true)] {
+        let options = PlanOptions { layout: Some(layout::LayoutOptions {
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
+            context_tokens: 8192, prefix_slots: Some(0),
+            host_cache_bytes: Some(0), host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            workspace_manifest: Some(manifest.clone()), head_split,
+            decode_graphs: false, decode_graph_buckets: BucketsMode::On,
+            ..Default::default()
+        }), placement: ExpertPlacement::Local, ..Default::default() };
+        let refused = input.plan(&options).unwrap();
+        assert!(!refused.wip_launchable(), "{}", render(&refused));
+        assert!(refused.hints.iter().any(|hint|
+            hint.what == "Qwen4 live decode requires DECODE_GRAPHS=on"), "{}", render(&refused));
+    }
+}
+
+#[test]
 fn qwen_auto_pool_is_one_recipe_and_keeps_its_typed_refusal() {
     let (dir, manifest) = qwen4_matrix_snapshot();
     let options = PlanOptions { layout: Some(layout::LayoutOptions {

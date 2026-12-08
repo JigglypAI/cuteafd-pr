@@ -542,9 +542,16 @@ mod tests {
             "qwen4_sparse_gqa_kv_fp8_m128_live"] {
             assert_eq!(integer_record_name(name)?, None);
         }
-        for name in ["qwen4_attn_post_kv_i8_live", "qwen4_sparse_gqa_kv_i8_m64_live",
-            "qwen4_sparse_gqa_kv_i8_i4_m128_live", "qwen4_attn_post_kv_i4_live"] {
-            assert!(integer_record_name(name).is_err(), "{name}");
+        // Writer tags include the unsupported _live suffix. Reader names
+        // are refused earlier because their capacity ends in _live.
+        for (name, reason) in [
+            ("qwen4_attn_post_kv_i8_live", "unknown sparse KV record tag i8_live"),
+            ("qwen4_sparse_gqa_kv_i8_m64_live", "invalid sparse reader capacity"),
+            ("qwen4_sparse_gqa_kv_i8_i4_m128_live", "invalid sparse reader capacity"),
+            ("qwen4_attn_post_kv_i4_live", "unknown sparse KV record tag i4_live"),
+        ] {
+            let err = integer_record_name(name).expect_err(name);
+            assert_eq!(err.to_string(), format!("{name}: {reason}"));
         }
         Ok(())
     }

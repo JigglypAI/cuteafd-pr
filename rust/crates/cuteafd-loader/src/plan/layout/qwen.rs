@@ -18,6 +18,12 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
             "Use SPECULATOR=off; executing multiple native MTP layers requires a new executor.");
         return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![] };
     }
+    if !options.decode_graphs
+        && options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On {
+        let what = "Qwen4 live decode requires DECODE_GRAPHS=on".to_string();
+        report.refuse_placement(what.clone(), "Enable DECODE_GRAPHS or set DECODE_GRAPH_BUCKETS=auto or off.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
     if options.qwen_kv.bms_layout().is_some()
         && options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On {
         let what = "Qwen4 BMS live decode is unqualified".to_string();

@@ -529,7 +529,8 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     # Qualified families (GLM Flash #299, MiniMax #321, DeepSeek V4 #317, V4.1 #383,
     # GLM 5.3 / ML4 #315, Step-5 #319, MiMo V2.6 Pro #312): unset/auto resolve buckets on in serve;
     # explicit values pass the launcher.
-    for qualified_family in ("glm5_flash", "minimax_m3", "deepseek_v4", "deepseek_v41", "glm5", "step5", "mimo_v2", "qwen4", "qwen4_moe"):
+    qualified_families = ("glm5_flash", "minimax_m3", "deepseek_v4", "deepseek_v41", "glm5", "step5", "mimo_v2", "qwen4", "qwen4_moe")
+    for qualified_family in qualified_families:
         qualified = run_bash(f"family_supports_decode_graph_buckets {qualified_family}")
         assert qualified.returncode == 0, (qualified_family, qualified.stderr)
         assert run_bash(f"family_wires_decode_graph_buckets {qualified_family}").returncode == 0
@@ -548,6 +549,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
         fail_unqual = run_bash(f'release_check_decode_graph_buckets {family} on on')
         assert fail_unqual.returncode == 2
         assert f"DECODE_GRAPH_BUCKETS=on is not yet qualified for {family}" in fail_unqual.stderr
+        assert f"(qualified: {', '.join(qualified_families)})" in fail_unqual.stderr
         fail_graphs = run_bash(f'release_check_decode_graph_buckets {family} off on')
         assert fail_graphs.returncode == 2
         assert "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on" in fail_graphs.stderr
