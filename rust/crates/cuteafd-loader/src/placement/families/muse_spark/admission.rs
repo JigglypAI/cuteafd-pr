@@ -43,6 +43,26 @@ fn invalid(detail: &str) -> Refusal {
 
 fn anyhow_refusal(error: anyhow::Error) -> Refusal { invalid(&format!("{error:#}")) }
 
+/// Physical dma-buf exportable mark arena bytes per coordinator rank charged by Muse admission
+/// (`dmabuf_overalloc_bytes((mark_bytes * mark_slots).max(256), REMOTE_ARENA_DMABUF_ALIGN)`).
+pub fn mark_arena_bytes(mark_bytes: u64, mark_slots: u64) -> Result<u64, Refusal> {
+    if mark_slots == 0 {
+        return Ok(0);
+    }
+    let logical = mark_bytes
+        .checked_mul(mark_slots)
+        .ok_or(Refusal::Overflow("Muse exact sliding marks"))?
+        .max(256);
+    let logical_usize = usize::try_from(logical)
+        .map_err(|_| Refusal::Overflow("Muse exact sliding marks"))?;
+    cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+        logical_usize,
+        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+    )
+    .map(|bytes| bytes as u64)
+    .map_err(|err| invalid(&format!("Muse exact sliding marks dma-buf alignment failed: {err}")))
+}
+
 /// One coordinator GPU's planned budget: the CUDA context is the forecast
 /// charge; everything else the family states as an owner.
 pub fn planned_budget(gpu: u8, physical_bytes: u64, capacity_bytes: u64, headroom_bytes: u64, context_bytes: u64) -> Budget {
@@ -474,17 +494,7 @@ impl<'a> ProductionInput<'a> {
                     ByteCurve::fixed(rows, maximum_pages), maximum_pages));
             }
             if mark_slots > 0 {
-                let logical = marks
-                    .checked_mul(mark_slots)
-                    .ok_or(Refusal::Overflow("Muse exact sliding marks"))?
-                    .max(256);
-                let logical_usize = usize::try_from(logical)
-                    .map_err(|_| Refusal::Overflow("Muse exact sliding marks"))?;
-                let raw = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                    logical_usize,
-                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-                )
-                .map_err(|_| Refusal::Overflow("Muse exact sliding marks"))? as u64;
+                let raw = mark_arena_bytes(marks, mark_slots)?;
                 components.extend(buffer(format!("muse.marks.{gpu}"), location, raw,
                     Lifetime::RESIDENT, Category::Prefix,
                     &format!("Muse exact sliding marks, {mark_slots} slots"), maximum_pages));

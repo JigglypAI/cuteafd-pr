@@ -320,6 +320,7 @@ pub(super) fn admit_startup(
     let mut target_owners = owners::TargetOwners::new(weights, target, ranks,
         owners::transports_bytes(u64::from(decode_rows), u64::from(lanes), u64::from(capacity), args.peers.len(), passes, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false))?, slots)?;
     let draft = if args.dspark {
+        let draft_marks = super::prefix::Arenas::draft_mark_bytes(usize::try_from(slots)?)?;
         let mut draft = if ranks == 1 {
             crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::single_inventory(
                 lib, catalog, capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS)?
@@ -327,9 +328,9 @@ pub(super) fn admit_startup(
             crate::shared::memory::device::Device { library: lib, id: 1 }.run(||
                 crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::distributed_inventory(
                     lib, catalog, capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS,
-                    args.tp2_dspark_experts, 64640, (slots * 3 * 128 * 528) as usize))?
+                    args.tp2_dspark_experts, 64640, draft_marks))?
         };
-        draft.marks = slots * 3 * 128 * 528;
+        draft.marks = draft_marks as u64;
         startup.extend(target_owners.draft_load_phases(&draft)?);
         Some(draft)
     } else { None };
@@ -1300,6 +1301,55 @@ mod admission_tests {
                 81 << 30, Basis::Exact)];
             assert!(resolve_with_owners(&args, &memory, no_experts(), 0, &vec![0; ranks], 0,
                 &[], &[], &peak, Some(&draft), &[]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dspark_draft_marks_match_offline_plan_and_dmabuf_overalloc() -> Result<()> {
+        use cuteafd_loader::placement::families::deepseek_v41::resident::draft_prefix_arena_bytes;
+        use cuteafd_loader::plan::{layout::LayoutOptions, testing, ExpertPlacement, MediaMode, PlanOptions};
+        let dir = tempfile::tempdir()?;
+        testing::write_v41_snapshot(dir.path());
+        let manifest = testing::write_v41_workspaces(dir.path());
+        let input = testing::BudgetedPlanInput::open(dir.path())?;
+        for slots in [0usize, 1, 2, 16, 42] {
+            let daemon_marks = super::super::prefix::Arenas::draft_mark_bytes(slots)? as u64;
+            let loader_marks = draft_prefix_arena_bytes(slots as u64)?;
+            assert_eq!(daemon_marks, loader_marks, "slots={slots}: daemon Arenas::draft_mark_bytes != loader draft_prefix_arena_bytes");
+            let options = PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 4 },
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                layout: Some(LayoutOptions {
+                    rtx_bytes: vec![96 << 30],
+                    context_tokens: 262_144,
+                    onboard: Some(OnboardSetting::Layers(0)),
+                    host_cache_bytes: Some(0),
+                    prefix_slots: Some(slots as u64),
+                    mimo_prefix_entries: 0,
+                    native_mtp_layers: 3,
+                    workspace_manifest: Some(manifest.clone()),
+                    host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let report = input.plan(&options)?;
+            ensure!(report.fits, "slots={slots}: {}", cuteafd_loader::plan::render(&report));
+            let planned_draft_marks: u64 = report
+                .solver_placement
+                .as_ref()
+                .context("V4.1 solver placement")?
+                .items[0]
+                .iter()
+                .filter(|item| item.group == "dSpark marks")
+                .map(|item| item.bytes)
+                .sum();
+            assert_eq!(
+                planned_draft_marks, daemon_marks,
+                "slots={slots}: offline plan dSpark marks != daemon admission charge"
+            );
         }
         Ok(())
     }

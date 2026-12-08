@@ -98,10 +98,29 @@ pub(crate) struct Arenas<'a> {
 impl<'a> Arenas<'a> {
     pub fn new(target: Device<'a>, draft: Option<Device<'a>>, slots: usize) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("prefix/snapshot");
-        let target = (slots > 0).then(|| Allocation::dmabuf_exportable(target, slots * BackboneMark::BYTES, Tag::prefix("v41/prefix-snapshots")).map(std::rc::Rc::new))
-            .transpose()?;
+        let target = if slots > 0 {
+            let target_logical = slots
+                .checked_mul(BackboneMark::BYTES)
+                .context("V4.1 target mark size overflow")?;
+            Some(std::rc::Rc::new(Allocation::dmabuf_exportable(
+                target,
+                target_logical,
+                Tag::prefix("v41/prefix-snapshots"),
+            )?))
+        } else {
+            None
+        };
         let draft = match draft {
-            Some(device) if slots > 0 => Some(std::rc::Rc::new(Allocation::dmabuf_exportable(device, slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?)),
+            Some(device) if slots > 0 => {
+                let draft_logical = slots
+                    .checked_mul(super::speculative::DRAFT_MARK_BYTES)
+                    .context("V4.1 draft mark size overflow")?;
+                Some(std::rc::Rc::new(Allocation::dmabuf_exportable(
+                    device,
+                    draft_logical,
+                    Tag::prefix("v41/prefix-snapshots"),
+                )?))
+            }
             _ => None,
         };
         Ok(Self { target, draft, slots })
@@ -112,7 +131,15 @@ impl<'a> Arenas<'a> {
         ensure!(self.draft.is_none(), "draft mark arena already allocated");
         if self.slots > 0 {
             let _scope = cuteafd_ffi::memory_ledger::scope("prefix/snapshot");
-            self.draft = Some(std::rc::Rc::new(Allocation::dmabuf_exportable(draft, self.slots * super::speculative::DRAFT_MARK_BYTES, Tag::prefix("v41/prefix-snapshots"))?));
+            let draft_logical = self
+                .slots
+                .checked_mul(super::speculative::DRAFT_MARK_BYTES)
+                .context("V4.1 draft mark size overflow")?;
+            self.draft = Some(std::rc::Rc::new(Allocation::dmabuf_exportable(
+                draft,
+                draft_logical,
+                Tag::prefix("v41/prefix-snapshots"),
+            )?));
         }
         Ok(self)
     }
@@ -662,17 +689,23 @@ mod tests {
 
     #[test]
     fn arena_device_bytes_match_loader_dmabuf_charges_and_propagate_overflow() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::resident::prefix_arena_bytes;
+        use cuteafd_loader::placement::families::deepseek_v41::resident::{
+            draft_prefix_arena_bytes, prefix_arena_bytes,
+        };
         assert_eq!(Arenas::draft_mark_bytes(0)?, 0);
         assert_eq!(Arenas::device_bytes(0, false)?, 0);
         assert_eq!(Arenas::device_bytes(0, true)?, 0);
         for slots in [1usize, 2, 16, 42] {
-            let one_no_draft = prefix_arena_bytes(slots as u64, false, 1);
-            let one_draft = prefix_arena_bytes(slots as u64, true, 1);
-            let two_draft = prefix_arena_bytes(slots as u64, true, 2);
+            let one_no_draft = prefix_arena_bytes(slots as u64, false, 1)?;
+            let one_draft = prefix_arena_bytes(slots as u64, true, 1)?;
+            let two_draft = prefix_arena_bytes(slots as u64, true, 2)?;
             assert_eq!(Arenas::device_bytes(slots, false)? as u64, one_no_draft[0]);
             assert_eq!(Arenas::device_bytes(slots, true)? as u64, one_draft[0]);
             assert_eq!(Arenas::draft_mark_bytes(slots)? as u64, two_draft[1]);
+            assert_eq!(
+                Arenas::draft_mark_bytes(slots)? as u64,
+                draft_prefix_arena_bytes(slots as u64)?
+            );
         }
         assert!(Arenas::draft_mark_bytes(usize::MAX).is_err());
         assert!(Arenas::device_bytes(usize::MAX, false).is_err());

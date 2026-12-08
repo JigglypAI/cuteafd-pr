@@ -20,7 +20,7 @@
 use super::engine::RankResources;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
@@ -84,6 +84,31 @@ fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<Cute
 }
 
 impl<'r, 'a> MusePrefix<'r, 'a> {
+    /// Checked logical byte request passed to `Allocation::dmabuf_exportable` for one rank's
+    /// mark arena (matches loader admission's `checked_mul` + 256 B floor).
+    pub(crate) fn arena_logical_bytes(slots: usize, mark: usize) -> Result<usize> {
+        if slots == 0 {
+            return Ok(0);
+        }
+        Ok(slots
+            .checked_mul(mark)
+            .context("Muse mark arena size overflow")?
+            .max(256))
+    }
+
+    /// Physical raw device allocation bytes for one rank's `Allocation::dmabuf_exportable` mark
+    /// arena on this coordinator host (`dmabuf_overalloc_bytes(arena_logical_bytes, align)`).
+    #[cfg(test)]
+    pub(crate) fn arena_physical_bytes(slots: usize, mark: usize) -> Result<usize> {
+        if slots == 0 {
+            return Ok(0);
+        }
+        let logical = Self::arena_logical_bytes(slots, mark)?;
+        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical, align)
+            .context("Muse mark arena dma-buf size overflow")
+    }
+
     /// `slots`: device mark slots (the shared prefix rule; admission charges
     /// `dmabuf_overalloc_bytes((slots * mark).max(256), REMOTE_ARENA_DMABUF_ALIGN)` per GPU);
     /// `sequences`: the ring slots; `pages`: the pool.
@@ -108,8 +133,9 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         }
         let mark = usize::try_from(state.mark_bytes())?;
         let arenas = if slots > 0 {
+            let logical = Self::arena_logical_bytes(slots, mark)?;
             ranks.iter().map(|r| Allocation::dmabuf_exportable(Device { library, id: r.device.id },
-                (slots * mark).max(256), Tag::prefix("muse/prefix-marks")).map(Rc::new))
+                logical, Tag::prefix("muse/prefix-marks")).map(Rc::new))
                 .collect::<Result<Vec<_>>>()?
         } else { Vec::new() };
         let copies = crate::shared::prefix::PrefixCopies::new(library, ranks.iter().zip(streams).map(|(r, &stream)|
@@ -324,11 +350,13 @@ mod tests {
         Ok(())
     }
 
-    /// Each rank's logical mark matches `total_mark_bytes / ranks`, and its physical dma-buf
-    /// exportable mark arena matches `dmabuf_overalloc_bytes((slots * mark).max(256), 4096)`.
+    /// Each rank's logical mark matches `total_mark_bytes / ranks`, and `MusePrefix`'s
+    /// dma-buf exportable mark arena sizing matches loader admission's `mark_arena_bytes`
+    /// byte-for-byte (including zero slots, tiny `< 256` B floor, and overflow refusal).
     #[test]
     fn mark_arena_equals_the_charge() -> anyhow::Result<()> {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};
+        use cuteafd_loader::placement::families::muse_spark as muse_admission;
         use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
         let mut cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         for (heads, formats) in [(cfg.kv_heads, &[Bf16, Fp8, I8][..]), (6, &[I8][..])] {
@@ -337,25 +365,30 @@ mod tests {
                 for &format in formats {
                     let cache = MuseCacheLayout::with_formats(&cfg, ranks, format, format)?;
                     let state = MuseStateLayout::new(&cfg, &cache, 1)?;
-                    let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks, format);
+                    let aggregate = muse_admission::total_mark_bytes(&cfg, ranks, format);
                     assert_eq!(state.mark_bytes() * ranks as u64, aggregate, "{ranks} ranks, {heads} heads, {format:?}");
                     assert_eq!(super::mark_bytes_with_sliding_format(&cfg, ranks, format)? as u64, aggregate);
-                    let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
-                    assert_eq!(align, cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN);
-                    let physical_per_rank = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                        (3 * state.mark_bytes() as usize).max(256),
-                        align,
-                    )?;
-                    assert_eq!(
-                        physical_per_rank as u64,
-                        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                            (3 * state.mark_bytes()).max(256) as usize,
-                            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-                        )? as u64
-                    );
+                    for slots in [0usize, 1, 3] {
+                        let daemon_physical = MusePrefix::arena_physical_bytes(slots, usize::try_from(state.mark_bytes())?)? as u64;
+                        let admission_charge = muse_admission::mark_arena_bytes(state.mark_bytes(), slots as u64)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        assert_eq!(
+                            daemon_physical, admission_charge,
+                            "{ranks} ranks, {heads} heads, {format:?}, {slots} slots: daemon physical != admission charge"
+                        );
+                    }
                 }
             }
         }
+        // Tiny < 256 B geometry applies the exact same 256 B floor on both sides.
+        assert_eq!(
+            MusePrefix::arena_physical_bytes(1, 32)? as u64,
+            muse_admission::mark_arena_bytes(32, 1).map_err(|e| anyhow::anyhow!("{e}"))?
+        );
+        // Overflow refuses cleanly on both daemon and loader admission paths.
+        assert!(MusePrefix::arena_logical_bytes(usize::MAX, 2).is_err());
+        assert!(MusePrefix::arena_physical_bytes(usize::MAX, 2).is_err());
+        assert!(muse_admission::mark_arena_bytes(u64::MAX, 2).is_err());
         // Three FP8 heads on a rank lack the required 16-byte record alignment.
         let error = MuseCacheLayout::with_formats(&cfg, 2, Fp8, Fp8).unwrap_err();
         assert!(error.to_string().contains("16-byte aligned"));

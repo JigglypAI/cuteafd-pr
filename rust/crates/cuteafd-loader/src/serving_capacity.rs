@@ -321,6 +321,8 @@ pub enum CacheGeometryError {
     },
     #[error("graph reserve: {0}")]
     GraphReserve(#[source] crate::placement::graph_reserve::Error),
+    #[error("dma-buf alignment failed for {0}: {1}")]
+    Dmabuf(&'static str, #[source] cuteafd_core::remote_arena::DmabufAlignmentError),
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

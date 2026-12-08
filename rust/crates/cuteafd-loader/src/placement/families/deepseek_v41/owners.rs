@@ -196,7 +196,7 @@ impl TargetOwners {
             && d.lifetime == ItemLifetime::ReadyResident), "invalid V4.1 target owners");
         let mut before_draft = fixed.clone();
         let deferred = deferred_owners(ranks, transport)?;
-        let snapshots = super::resident::prefix_arena_bytes(snapshot_slots, false, ranks)
+        let snapshots = super::resident::prefix_arena_bytes(snapshot_slots, false, ranks)?
             .into_iter().enumerate().map(|(gpu, bytes)| Demand::new(gpu as u8,
                 Category::Prefix, "target snapshot arenas", bytes, Basis::Formula))
             .collect::<Vec<_>>();
@@ -816,7 +816,7 @@ mod tests {
             runtime: vec![demand(0, "draft runtime", 70)], ..Default::default() };
         let mut single = TargetOwners::new(weights, target, 1, 200, 2)?;
         single.add_vision(demand(0, "vision", 300))?;
-        let snapshots_2 = super::super::resident::prefix_arena_bytes(2, false, 1)[0];
+        let snapshots_2 = super::super::resident::prefix_arena_bytes(2, false, 1)?[0];
         // Transport already exists. Vision, target snapshots, draft runtime and
         // marks allocate after draft weights, and cannot enter this phase.
         assert_eq!(single.draft_load_phases(&draft)?[0].bytes, 682_599_765);

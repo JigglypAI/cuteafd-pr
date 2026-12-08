@@ -425,22 +425,63 @@ pub fn transport_reservations(cfg: &MimoV2Config, ranks: usize, rank: usize,
     Ok(costs)
 }
 
-pub fn draft_prefix_reservations(enabled: bool, mark: u64, slots: u64, rings: u64) -> Result<Vec<MemoryReservation>> {
-    if !enabled { return Ok(Vec::new()); }
-    let marks_logical = mark.checked_mul(slots).context("DFlash prefix marks overflow")?;
-    // Draft marks live inside the per-rank `dmabuf_exportable` mark arena (`mimo/prefix-marks`),
-    // whose extra host-page slack is charged on `prefix.exact_mark_arena`; round the draft slice
-    // up to `REMOTE_ARENA_DMABUF_ALIGN` so `exact_mark_arena + dflash_context_marks` equals the
-    // physical `dmabuf_overalloc_bytes(slots * (target + draft), 4096)` allocation.
-    let marks_bytes = if marks_logical == 0 {
+/// Splits one rank's single physical `mimo/prefix-marks` dma-buf exportable arena
+/// (`dmabuf_overalloc_bytes((slots * (target_mark + draft_mark)).max(256), 4096)`) into
+/// `(exact_mark_arena, dflash_context_marks)`.
+///
+/// Computing the combined physical arena charge once and assigning the exact marginal delta
+/// `combined - target_only` to `dflash_context_marks` guarantees
+/// `exact_mark_arena + dflash_context_marks == combined` byte-for-byte for every arbitrary
+/// `(slots, target_mark, draft_mark)`, including non-4 KiB-multiple `slots * target_mark` /
+/// `slots * draft_mark` and tiny `< 256` B geometries.
+pub fn mimo_mark_arena_split(target_mark: u64, draft_mark: u64, slots: u64) -> Result<(u64, u64)> {
+    if slots == 0 || (target_mark == 0 && draft_mark == 0) {
+        return Ok((0, 0));
+    }
+    let total_mark = target_mark
+        .checked_add(draft_mark)
+        .context("MiMo combined mark bytes overflow")?;
+    let combined_logical = total_mark
+        .checked_mul(slots)
+        .context("MiMo combined prefix marks overflow")?
+        .max(256);
+    let combined = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+        usize::try_from(combined_logical).context("MiMo combined prefix marks exceed usize")?,
+        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+    )
+    .context("MiMo combined prefix marks dma-buf alignment failed")? as u64;
+    let target_only = if target_mark == 0 {
         0
     } else {
-        cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
-            usize::try_from(marks_logical).context("DFlash prefix marks exceed usize")?,
+        let target_logical = target_mark
+            .checked_mul(slots)
+            .context("MiMo target prefix marks overflow")?
+            .max(256);
+        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+            usize::try_from(target_logical).context("MiMo target prefix marks exceed usize")?,
             cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
         )
-        .context("DFlash prefix marks dma-buf alignment overflow")? as u64
+        .context("MiMo target prefix marks dma-buf alignment failed")? as u64
     };
+    let draft_share = combined
+        .checked_sub(target_only)
+        .context("MiMo draft prefix marks underflow")?;
+    Ok((target_only, draft_share))
+}
+
+pub fn draft_prefix_reservations(
+    enabled: bool,
+    target_mark: u64,
+    draft_mark: u64,
+    slots: u64,
+    rings: u64,
+) -> Result<Vec<MemoryReservation>> {
+    if !enabled { return Ok(Vec::new()); }
+    // Draft marks live inside the per-rank `dmabuf_exportable` mark arena (`mimo/prefix-marks`);
+    // charge the combined arena once and attribute its exact marginal bytes above the target-only
+    // base to `prefix.dflash_context_marks` so `exact_mark_arena + dflash_context_marks` equals
+    // `dmabuf_overalloc_bytes((slots * (target + draft)).max(256), 4096)` for every geometry.
+    let (_, marks_bytes) = mimo_mark_arena_split(target_mark, draft_mark, slots)?;
     let floors_logical = rings.checked_mul(8).context("DFlash ring metadata overflow")?;
     // `mimo/prefix-draft-floors` is its own `Allocation::dmabuf_exportable` on rank 0 (`rings > 0`).
     let floors_bytes = if floors_logical == 0 {
@@ -450,7 +491,7 @@ pub fn draft_prefix_reservations(enabled: bool, mark: u64, slots: u64, rings: u6
             usize::try_from(floors_logical).context("DFlash ring metadata exceeds usize")?,
             cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
         )
-        .context("DFlash ring metadata dma-buf alignment overflow")? as u64
+        .context("DFlash ring metadata dma-buf alignment failed")? as u64
     };
     Ok(vec![
         MemoryReservation { name: "prefix.dflash_context_marks".into(), bytes: marks_bytes },
@@ -555,4 +596,73 @@ pub fn sampling_wave_bytes(capacity: usize, vocab: usize) -> usize {
 pub fn sampling_reservations(vocab: usize) -> Result<Vec<MemoryReservation>> {
     Ok(vec![MemoryReservation { name: "sampling.selector_output".into(), bytes: 64 * 12 },
         MemoryReservation { name: "sampling.target_wave".into(), bytes: sampling_wave_bytes(64, vocab) as u64 }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mimo_mark_arena_split_matches_combined_dmabuf_for_unaligned_and_tiny_geometries() {
+        let align = cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
+        let cases: &[(u64, u64, u64)] = &[
+            // Zero-slot and zero-byte boundary cases
+            (0, 1000, 500),
+            (0, 0, 0),
+            (4, 0, 0),
+            // Tiny < 256 B geometries (floor applied to combined & target)
+            (1, 32, 48),
+            (2, 64, 60),
+            (1, 200, 100),
+            // Non-4 KiB-multiple S*T and S*D that share one 4 KiB page (previously overcharged by 4096 B)
+            (1, 3000, 500),
+            (3, 1400, 1400),
+            (5, 830, 830),
+            // Non-4 KiB-multiple S*T and S*D that cross a 4 KiB page boundary
+            (1, 3000, 2000),
+            (3, 5000, 2000),
+            (7, 1777, 1333),
+            // Exact 4 KiB target + unaligned draft (e.g. DFlash 8-byte floor word)
+            (42, 256 << 20, (20 << 20) + 8),
+            // Zero target with nonzero draft, and nonzero target with zero draft
+            (3, 0, 100),
+            (3, 0, 5000),
+            (3, 100, 0),
+            (3, 5000, 0),
+        ];
+        for &(slots, target, draft) in cases {
+            let (exact_marks, draft_marks) = mimo_mark_arena_split(target, draft, slots).unwrap();
+            let reservations = draft_prefix_reservations(true, target, draft, slots, 16).unwrap();
+            assert_eq!(reservations[0].name, "prefix.dflash_context_marks");
+            assert_eq!(reservations[0].bytes, draft_marks);
+            let expected_combined = if slots == 0 || (target == 0 && draft == 0) {
+                0
+            } else {
+                cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    ((target + draft) * slots).max(256) as usize,
+                    align,
+                )
+                .unwrap() as u64
+            };
+            assert_eq!(
+                exact_marks + draft_marks,
+                expected_combined,
+                "slots={slots}, target={target}, draft={draft}: exact={exact_marks} + draft={draft_marks} != combined={expected_combined}"
+            );
+            let expected_target = if slots == 0 || target == 0 {
+                0
+            } else {
+                cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                    (target * slots).max(256) as usize,
+                    align,
+                )
+                .unwrap() as u64
+            };
+            assert_eq!(exact_marks, expected_target, "slots={slots}, target={target}, draft={draft}");
+        }
+        // Overflow refuses cleanly.
+        assert!(mimo_mark_arena_split(u64::MAX, 1, 1).is_err());
+        assert!(mimo_mark_arena_split(1024, 1024, u64::MAX).is_err());
+        assert!(draft_prefix_reservations(true, 1024, 1024, u64::MAX, 16).is_err());
+    }
 }

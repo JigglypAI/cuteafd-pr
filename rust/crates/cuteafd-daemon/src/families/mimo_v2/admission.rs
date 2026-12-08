@@ -174,7 +174,7 @@ mod draft_prefix_tests {
                                 .unwrap() as u64
                             };
                             assert_eq!(bytes("marks"), expected_marks, "C{concurrency}, warm={enabled}, MiB={mib}: {:?}", layout.notes);
-                            let reservations = draft_prefix_reservations(enabled, draft, slots, concurrency as u64).unwrap();
+                            let reservations = draft_prefix_reservations(enabled, target, draft, slots, concurrency as u64).unwrap();
                             assert_eq!(bytes("DFlash context marks"), reservations.first().map_or(0, |r| r.bytes));
                             assert_eq!(bytes("DFlash valid-floor transfer"), reservations.get(1).map_or(0, |r| r.bytes));
                             // Physical combined mark arena (`dmabuf_exportable`) matches marks + DFlash context marks byte-for-byte.
@@ -215,12 +215,16 @@ mod draft_prefix_tests {
         assert_eq!(slots(false), cuteafd_engine::prefix::MarkArena::slots_for(16, 24, target as usize, 12usize << 30, false));
         assert!(slots(true) <= slots(false));
         assert_eq!(bytes(false), target);
-        assert!(draft_prefix_reservations(false, draft + 8, 42, 18).unwrap().is_empty());
-        let enabled = draft_prefix_reservations(true, draft + 8, 42, 18).unwrap();
+        assert!(draft_prefix_reservations(false, target, draft + 8, 42, 18).unwrap().is_empty());
+        let enabled = draft_prefix_reservations(true, target, draft + 8, 42, 18).unwrap();
+        let (expected_target, expected_draft) =
+            cuteafd_loader::families::mimo_v2::admission::mimo_mark_arena_split(target, draft + 8, 42)
+                .unwrap();
+        assert_eq!(enabled[0].bytes, expected_draft);
         assert_eq!(
-            enabled[0].bytes,
-            cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
-                ((draft + 8) * 42) as usize,
+            expected_target + enabled[0].bytes,
+            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                ((target + draft + 8) * 42) as usize,
                 cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
             )
             .unwrap() as u64
@@ -234,7 +238,7 @@ mod draft_prefix_tests {
             .unwrap() as u64
         );
         assert_eq!(bytes(true), target + draft + 8);
-        assert!(draft_prefix_reservations(true, draft + 8, u64::MAX, 18).is_err());
+        assert!(draft_prefix_reservations(true, target, draft + 8, u64::MAX, 18).is_err());
     }
 }
 
@@ -459,9 +463,13 @@ fn preflight_shape(
                 let local = draft.for_tp(if args.tp2_dflash { 2 } else { 1 })?;
                 let mark = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                     local.layers as u64, local.kv_heads as u64, local.head_dim as u64, args.draft_kv_cache)?;
-                additional.extend(draft_prefix_reservations(prefix_draft,
-                    if rank == 0 { mark } else { mark - 8 }, mark_slots,
-                    if rank == 0 { args.rings as u64 } else { 0 })?);
+                additional.extend(draft_prefix_reservations(
+                    prefix_draft,
+                    cache.ranks[rank].retained_mark_bytes,
+                    if rank == 0 { mark } else { mark - 8 },
+                    mark_slots,
+                    if rank == 0 { args.rings as u64 } else { 0 },
+                )?);
                 draft_packing[rank] = reservations.packing;
             }
         }

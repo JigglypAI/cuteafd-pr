@@ -39,6 +39,18 @@ pub(crate) const DEFAULT_RELEASE_BARRIER_TIMEOUT: Duration =
 /// Hard ceiling on configurable release-barrier deadlines so callers cannot disable the bound.
 pub(crate) const MAX_RELEASE_BARRIER_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Validates the coordinator host's kernel page size against [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB).
+///
+/// GPUDirect dma-buf exports (`Allocation::dmabuf_exportable` / `validate_dmabuf_export_buffer`)
+/// execute exclusively on the RTX coordinator side — Spark workers back their RemoteArenas with
+/// `ThpHostArena`, which handles any power-of-two base page size `<= 2 MiB`.
+///
+/// Verified `getconf PAGESIZE == 4096` across both x86_64 RTX coordinators (`raptor`, `maxq`) and
+/// aarch64 GB10 Spark hosts (`kakapo`, `cassowary`, `rhea`, `moa`). For any host kernel with
+/// `page <= 4096`, alignment is pinned to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) to match loader
+/// admission and planner budgets byte-for-byte. Hosts with `page > 4096` (e.g. 16K/64K ARM
+/// kernels) fail closed with an explicit diagnostic rather than silently diverging from the
+/// planner's 4 KiB `REMOTE_ARENA_DMABUF_ALIGN` budget.
 fn validate_dmabuf_host_page_size(host_page: isize) -> Result<usize> {
     ensure!(
         host_page > 0,
@@ -47,14 +59,19 @@ fn validate_dmabuf_host_page_size(host_page: isize) -> Result<usize> {
     let page = host_page as usize;
     ensure!(
         page.is_power_of_two() && page <= REMOTE_ARENA_DMABUF_ALIGN,
-        "host page size {page} B exceeds pinned REMOTE_ARENA_DMABUF_ALIGN ({REMOTE_ARENA_DMABUF_ALIGN} B); planner and runtime require <=4 KiB host pages for GPUDirect dma-buf exports"
+        "host page size {page} B exceeds pinned REMOTE_ARENA_DMABUF_ALIGN ({REMOTE_ARENA_DMABUF_ALIGN} B); \
+         planner and loader admission budgets assume a <=4 KiB coordinator host page size for GPUDirect \
+         dma-buf exports (verified 4096 B on x86_64 RTX coordinators and aarch64 GB10 Spark hosts); \
+         supporting >4 KiB coordinator kernels requires threading host page size into planner admission"
     );
     Ok(REMOTE_ARENA_DMABUF_ALIGN)
 }
 
-/// Pinned host-page alignment enforced for GPUDirect dma-buf device exports (`native.cc:4714-4720`).
-/// Fails closed if the host kernel page size exceeds [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) so
-/// planner budgets and physical dma-buf receipts can never diverge.
+/// Pinned host-page alignment enforced for coordinator GPUDirect dma-buf device exports
+/// (`native.cc:4714-4720`). Pins to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) on all `<=4 KiB`
+/// coordinator kernels (verified 4096 B on `raptor`, `maxq`, and GB10 Spark hosts `kakapo` /
+/// `cassowary` / `rhea` / `moa`) and fails closed if a coordinator runs a `>4 KiB` kernel so
+/// planner budgets and physical dma-buf receipts can never silently diverge.
 pub(crate) fn dmabuf_export_align() -> Result<usize> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no safety preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as isize;
@@ -338,13 +355,6 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
 
     pub(crate) fn is_drain_quiescent(&self) -> bool {
         matches!(self.terminal, TerminalState::Quiescent { .. })
-    }
-
-    /// Configures a bounded deadline for [`CopyEngine::release_barrier`] (clamped to
-    /// [`MAX_RELEASE_BARRIER_TIMEOUT`]).
-    pub(crate) fn with_barrier_timeout(mut self, timeout: Duration) -> Self {
-        self.barrier_timeout = timeout.min(MAX_RELEASE_BARRIER_TIMEOUT);
-        self
     }
 
     #[cfg(test)]
@@ -758,8 +768,7 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
         }
         let stream_i = stream_index(stream);
         let bounded_timeout = self.barrier_timeout.min(MAX_RELEASE_BARRIER_TIMEOUT);
-        let now = Instant::now();
-        let deadline = now.checked_add(bounded_timeout).unwrap_or(now);
+        let started = Instant::now();
         let mut spins = 0u32;
         loop {
             if let Err(err) = self.poll_all_ranks() {
@@ -771,7 +780,7 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
             if self.stream_transfers[stream_i].is_empty() {
                 return Ok(());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = bounded_timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 let reason = format!(
                     "RemoteArena release_barrier timed out after {} ms on {stream:?}",

@@ -215,8 +215,15 @@ fn resident_inventory<'a>(config: &serde_json::Value,
 
 /// Target snapshots always live on RTX0, even with partitioned live caches.
 /// dSpark snapshots follow its decoder-owned windows (RTX1 under CED).
-pub fn prefix_bytes(entries: u64, dspark: bool, ranks: usize) -> Vec<u64> {
-    let slots = if entries == 0 { 0 } else { 2 * entries + 2 };
+pub fn prefix_bytes(entries: u64, dspark: bool, ranks: usize) -> Result<Vec<u64>, crate::placement::PlacementError> {
+    let slots = if entries == 0 {
+        0
+    } else {
+        entries
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(2))
+            .ok_or(crate::placement::PlacementError::Overflow("V4.1 prefix mark slots"))?
+    };
     prefix_arena_bytes(slots, dspark, ranks)
 }
 
@@ -226,26 +233,63 @@ pub const fn prefix_mark_bytes(dspark: bool) -> u64 {
     40 * (128 * 528 + 8) + 4 * 4096 + if dspark { 3 * 128 * 528 } else { 0 }
 }
 
-pub fn prefix_arena_bytes(slots: u64, dspark: bool, ranks: usize) -> Vec<u64> {
+/// Physical dma-buf exportable dSpark draft-mark arena bytes for `slots` slots.
+/// Shared by offline layout (`plan/layout/v41.rs`), `prefix_arena_bytes`, and daemon admission.
+pub fn draft_prefix_arena_bytes(slots: u64) -> Result<u64, crate::placement::PlacementError> {
+    if slots == 0 {
+        return Ok(0);
+    }
+    let logical = slots
+        .checked_mul(3 * 128 * 528)
+        .ok_or(crate::placement::PlacementError::Overflow("V4.1 draft prefix mark arena"))?;
+    let logical_usize = usize::try_from(logical)
+        .map_err(|_| crate::placement::PlacementError::Overflow("V4.1 draft prefix mark arena"))?;
+    cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+        logical_usize,
+        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+    )
+    .map(|bytes| bytes as u64)
+    .map_err(|err| match err {
+        cuteafd_core::remote_arena::DmabufAlignmentError::Overflow => {
+            crate::placement::PlacementError::Overflow("V4.1 draft prefix mark arena dma-buf")
+        }
+        _ => crate::placement::PlacementError::Inventory("V4.1 draft prefix mark arena dma-buf"),
+    })
+}
+
+pub fn prefix_arena_bytes(slots: u64, dspark: bool, ranks: usize) -> Result<Vec<u64>, crate::placement::PlacementError> {
+    if ranks == 0 {
+        return Err(crate::placement::PlacementError::Inventory("V4.1 prefix arena ranks"));
+    }
     let mut bytes = vec![0; ranks];
     if slots == 0 {
-        return bytes;
+        return Ok(bytes);
     }
     // Match `v41_backbone_cache::BackboneMark::BYTES` (`40 * WINDOW_PREFIX_BYTES + 4 * COMPRESSOR_PREFIX_BYTES`)
     // and `v41_native_serve::prefix::Arenas::new` (`Allocation::dmabuf_exportable`).
     let target = 40 * (128 * 528 + 8) + 4 * 4096u64;
-    let dmabuf = |logical: u64| {
-        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-            usize::try_from(logical).expect("V4.1 prefix arena size fits usize"),
-            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-        )
-        .expect("V4.1 prefix arena dma-buf size overflow") as u64
-    };
-    bytes[0] = dmabuf(slots * target);
+    let target_logical = slots
+        .checked_mul(target)
+        .ok_or(crate::placement::PlacementError::Overflow("V4.1 target prefix mark arena"))?;
+    let target_usize = usize::try_from(target_logical)
+        .map_err(|_| crate::placement::PlacementError::Overflow("V4.1 target prefix mark arena"))?;
+    bytes[0] = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+        target_usize,
+        cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+    )
+    .map_err(|err| match err {
+        cuteafd_core::remote_arena::DmabufAlignmentError::Overflow => {
+            crate::placement::PlacementError::Overflow("V4.1 target prefix mark arena dma-buf")
+        }
+        _ => crate::placement::PlacementError::Inventory("V4.1 target prefix mark arena dma-buf"),
+    })? as u64;
     if dspark {
-        bytes[ranks - 1] += dmabuf(slots * 3 * 128 * 528);
+        let draft = draft_prefix_arena_bytes(slots)?;
+        bytes[ranks - 1] = bytes[ranks - 1]
+            .checked_add(draft)
+            .ok_or(crate::placement::PlacementError::Overflow("V4.1 combined prefix mark arena"))?;
     }
-    bytes
+    Ok(bytes)
 }
 
 /// Persistent dSpark windows and their prefill source staging, shared across
@@ -389,8 +433,8 @@ mod tests {
         let scales = 2 * stored * (1 + 2 * (hidden / 128))
             + hidden * (1 + 2 * logical.div_ceil(128));
         assert_eq!(native_expert_bytes(experts, hidden, logical), experts * (payload + scales));
-        let one = prefix_bytes(20, true, 1);
-        let two = prefix_bytes(20, true, 2);
+        let one = prefix_bytes(20, true, 1).unwrap();
+        let two = prefix_bytes(20, true, 2).unwrap();
         assert_eq!(one[0], two.iter().sum::<u64>());
         assert_eq!(
             two[0],
@@ -400,6 +444,7 @@ mod tests {
             )
             .unwrap() as u64
         );
+        assert_eq!(two[1], draft_prefix_arena_bytes(42).unwrap());
         assert_eq!(
             two[1],
             cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
@@ -408,7 +453,14 @@ mod tests {
             )
             .unwrap() as u64
         );
-        assert_eq!(prefix_bytes(0, true, 2), vec![0, 0]);
+        assert_eq!(prefix_bytes(0, true, 2).unwrap(), vec![0, 0]);
+        assert_eq!(draft_prefix_arena_bytes(0).unwrap(), 0);
+        // Overflow and invalid rank count propagate typed PlacementError instead of panicking.
+        assert!(prefix_arena_bytes(u64::MAX, false, 1).is_err());
+        assert!(prefix_arena_bytes(u64::MAX, true, 2).is_err());
+        assert!(prefix_bytes(u64::MAX, true, 2).is_err());
+        assert!(draft_prefix_arena_bytes(u64::MAX).is_err());
+        assert!(prefix_arena_bytes(1, false, 0).is_err());
         assert_eq!(dspark_cache_bytes(16, 4096), 15_831_552);
     }
 

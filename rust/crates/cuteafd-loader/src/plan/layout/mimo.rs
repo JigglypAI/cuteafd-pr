@@ -359,8 +359,13 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
             let local_mark = if options.tp2_dflash && draft_mark > 0 {
                 (draft_mark - 8) / 2 + if rank == 0 { 8 } else { 0 }
             } else { draft_mark };
-            additional.extend(draft_prefix_reservations(options.mimo_prefix_draft, local_mark, marks,
-                if rank == 0 { rings } else { 0 })?);
+            additional.extend(draft_prefix_reservations(
+                options.mimo_prefix_draft,
+                cache.ranks[rank].retained_mark_bytes,
+                local_mark,
+                marks,
+                if rank == 0 { rings } else { 0 },
+            )?);
         }
         let workspaces = workspace_options(&cfg, ranks, rank, rows as usize, context as usize,
             lanes, spark_ranks > 0, options.mimo_expert_input, MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv }, mtp,

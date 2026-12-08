@@ -274,7 +274,7 @@ pub fn mimo_capacity_profiles(
                 usize::try_from(logical).map_err(|_| CacheGeometryError::Overflow("MiMo retained marks"))?,
                 cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
             )
-            .map_err(|_| CacheGeometryError::Overflow("MiMo retained marks"))? as u64;
+            .map_err(|err| CacheGeometryError::Dmabuf("MiMo retained marks", err))? as u64;
             reserve(&mut costs, "prefix.exact_mark_arena", marks);
             // One device mark arena backing per rank, rounded independently.
             let tail = independent_backing_slack([marks]).map_err(|error|
