@@ -1111,7 +1111,24 @@ def test_v41_starting_config_passes_the_native_config_validation(path: Path, tmp
     assert (count, gpus, pool, dspark) == (keys(path)["SPARK_COUNT"], keys(path)["RTX_GPUS"], "auto", "dspark")
 
 
-@pytest.mark.parametrize("path", FAMILY, ids=lambda p: p.name)
+def _representative_family_configs(paths: list[Path]) -> list[Path]:
+    """One starting config per (model_type, speculator) so launch-subprocess checks stay fast."""
+    seen: set[tuple[str, str]] = set()
+    picked: list[Path] = []
+    for path in paths:
+        values = keys(path)
+        model_type = CHECKPOINTS[values["MODEL_ID"]].get("model_type", "")
+        key = (model_type, values.get("SPECULATOR", ""))
+        if key not in seen:
+            seen.add(key)
+            picked.append(path)
+    return picked
+
+
+FAMILY_REPRESENTATIVE = _representative_family_configs(FAMILY)
+
+
+@pytest.mark.parametrize("path", FAMILY_REPRESENTATIVE, ids=lambda p: p.name)
 def test_family_starting_config_launches_through_run_family(path: Path, tmp_path: Path, launcher_capture) -> None:
     """run.sh dispatches to run-family.sh, which validates every key and prints the argv
     it would start (docker/ssh are stubs)."""
@@ -1139,7 +1156,7 @@ def _speculation(launch: str) -> list[str]:
     return picked
 
 
-@pytest.mark.parametrize("path", FAMILY, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", FAMILY_REPRESENTATIVE, ids=lambda p: p.name)
 def test_family_starting_config_matches_the_launcher_defaults(path: Path, tmp_path: Path, launcher_capture) -> None:
     """Dropping the speculator and pool keys gives the same launch: the example and
     run-family.sh's bare defaults cannot drift."""

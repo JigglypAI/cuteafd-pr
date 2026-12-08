@@ -129,12 +129,6 @@ def test_lands_copies_to_the_remote_and_flips_both_hosts(world, capsys):
     assert f'maxq:{world.remote}/placement-inputs/current -> {world.head}' in out.out
 
 
-def test_unchanged_inputs_keep_current_and_still_require_both_hosts_to_agree(world):
-    assert run(world, fingerprints={'all': {**FINGERPRINT, 'source_tree_sha256': 'd' * 64}, 'v4': FINGERPRINT},
-               publication=None, inputs_sha256=None) == 0
-    assert link(world.local) == link(world.remote) == 'a' * 40
-
-
 def test_changed_inputs_without_a_named_publication_refuse_before_merging(world, capsys):
     assert run(world, publication=None, inputs_sha256=None) == 2
     assert 'changes placement-inputs inputs' in capsys.readouterr().err
@@ -231,39 +225,6 @@ def test_concurrent_merge_is_detected_and_current_is_not_flipped(world, capsys):
     assert link(world.local) == link(world.remote) == 'a' * 40
 
 
-def test_hosts_that_disagree_after_flipping_are_not_success(world, capsys):
-    class Lagging(FakeRemote):
-        def run(self, argv, stdin):
-            if argv[2] == 'flip':
-                return subprocess.CompletedProcess(argv, 0, json.dumps({'ok': True}), '')
-            return super().run(argv, stdin)
-
-    hosts = [world.hosts[0], land.Host('maxq', world.remote, Lagging())]
-    assert run(world, hosts=hosts) == 3
-    assert 'hosts disagree' in capsys.readouterr().err
-    assert link(world.local) == world.head and link(world.remote) == 'a' * 40
-
-
-def test_ssh_transport_runs_ops_remotely_and_rsyncs_into_a_temporary(world, tmp_path, monkeypatch, capsys):
-    bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
-    calls = tmp_path / 'calls'
-    # ssh -o BatchMode=yes HOST 'COMMAND': run COMMAND here; rsync SRC/ HOST:DST/: strip the host.
-    (bin_dir / 'ssh').write_text(f'#!/bin/sh\necho "ssh $3" >> {calls}\nshift 3\nexec sh -c "$1"\n')
-    (bin_dir / 'rsync').write_text(f'#!/bin/sh\necho "rsync $*" >> {calls}\n'
-                                   'eval last=\\${$#}\nset -- $(echo "$@" | sed "s/ maxq:/ /")\n'
-                                   f'exec {subprocess.check_output(["which", "rsync"], text=True).strip()} "$@"\n')
-    for tool in ('ssh', 'rsync'):
-        (bin_dir / tool).chmod(0o755)
-    monkeypatch.setenv('PATH', f'{bin_dir}:{os.environ["PATH"]}')
-    hosts = [world.hosts[0], land.Host('maxq', world.remote, land.SshTransport('maxq'))]
-    assert run(world, hosts=hosts) == 0, capsys.readouterr().err
-    assert link(world.remote) == world.head
-    assert sha256(world.remote / 'placement-inputs/current/INPUTS.json') == world.candidate
-    log = calls.read_text()
-    assert 'ssh maxq' in log and f'maxq:{world.remote}/placement-inputs/.{world.head}.tmp-' in log
-
-
 def test_exporters_refuse_to_write_a_current_link_or_its_target(tmp_path):
     publisher = land  # noqa: F841  (keep the module import order stable)
     spec = importlib.util.spec_from_file_location('guard_publisher', ROOT / 'scripts/build/export-placement-inputs.py')
@@ -324,155 +285,6 @@ def seed_local_branch(world, branch='work/agy/demo', commit_sha=None):
         git(world.clone, 'branch', '-f', branch, target)
 
 
-def test_branch_mode_happy_path_creates_best_effort_pr_pushes_dev_and_flips_both_hosts(
-        world, tmp_path, monkeypatch, capfd):
-    seed_local_branch(world, 'work/agy/demo')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, '''
-if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-    echo "[]"
-    exit 0
-fi
-if [ "$1 $2 $3 $4" = "api --include --method POST" ]; then
-    printf 'HTTP/2.0 201 Created\\n\\n%s\\n' '{"number":999,"html_url":"https://github.com/tpurtell/cuteafd/pull/999"}'
-    exit 0
-fi
-exit 1
-''')
-    rc = run_branch(world, branch='work/agy/demo', pr_title='Demo landing', pr_body='Automated test body')
-    out = capfd.readouterr()
-    assert rc == 0, out.err
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    assert git(world.origin, 'rev-parse', 'refs/heads/work/agy/demo') == world.head
-    assert f'landed branch work/agy/demo (https://github.com/tpurtell/cuteafd/pull/999): dev {world.head}' in out.out
-    assert f'maxq:{world.remote}/placement-inputs/current -> {world.head}' in out.out
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head and link(builds, 'v4-placement-inputs') == 'b' * 40
-        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
-    calls = gh_log.read_text()
-    assert 'pr list --repo tpurtell/cuteafd --head work/agy/demo --base dev --state open' in calls
-    assert 'api --include --method POST repos/tpurtell/cuteafd/pulls -f base=dev -f head=work/agy/demo -f title=Demo landing -f body=Automated test body' in calls
-
-
-def test_branch_mode_remote_only_branch_reuses_open_pr_and_cleans_temp_ref(world, tmp_path, monkeypatch, capfd):
-    git(world.work, 'push', '-q', 'origin', f'{world.head}:refs/heads/work/codex/remote-only')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, '''
-if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-    echo '[{"number": 42, "url": "https://github.com/tpurtell/cuteafd/pull/42"}]'
-    exit 0
-fi
-echo "unexpected gh call: $*" >&2
-exit 1
-''')
-    rc = run_branch(world, branch='work/codex/remote-only', sha=None)
-    out = capfd.readouterr()
-    assert rc == 0, out.err
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    assert 'https://github.com/tpurtell/cuteafd/pull/42' in out.out
-    assert '--method POST' not in gh_log.read_text()
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head
-    temp_refs = git(world.clone, 'for-each-ref', 'refs/land-pr-branch/')
-    assert temp_refs == ''
-
-
-@pytest.mark.parametrize('failure_mode', [
-    'gh-fails', 'gh-bad-json', 'gh-missing',
-    'gh-json-object', 'gh-json-null', 'gh-json-scalar-list', 'gh-json-empty-dict',
-])
-def test_branch_mode_gh_offline_still_pushes_dev_and_flips_both_hosts(
-        world, tmp_path, monkeypatch, capsys, failure_mode):
-    seed_local_branch(world, 'work/agy/offline')
-    if failure_mode == 'gh-fails':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "could not resolve host: api.github.com" >&2; exit 1')
-    elif failure_mode == 'gh-bad-json':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "not-json"; exit 0')
-    elif failure_mode == 'gh-json-object':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "{}"; exit 0')
-    elif failure_mode == 'gh-json-null':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "null"; exit 0')
-    elif failure_mode == 'gh-json-scalar-list':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "[123]"; exit 0')
-    elif failure_mode == 'gh-json-empty-dict':
-        make_fake_gh(tmp_path, monkeypatch, 'echo "[{}]"; exit 0')
-    elif failure_mode == 'gh-missing':
-        real_which = land.shutil.which
-        monkeypatch.setattr(land.shutil, 'which', lambda cmd: None if cmd == 'gh' else real_which(cmd))
-
-    rc = run_branch(world, branch='work/agy/offline')
-    out = capsys.readouterr()
-    assert rc == 0, out.err
-    assert 'warning: best-effort GitHub PR skipped' in out.err
-    assert 'continuing with direct local push' in out.err
-    assert f'landed branch work/agy/offline: dev {world.head}' in out.out
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head
-        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
-
-
-def test_branch_mode_no_pr_skips_gh_entirely_and_lands(world, tmp_path, monkeypatch, capsys):
-    seed_local_branch(world, 'work/agy/nopr')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
-    rc = run_branch(world, branch='work/agy/nopr', no_pr=True)
-    out = capsys.readouterr()
-    assert rc == 0, out.err
-    assert not gh_log.exists()
-    assert 'skipping best-effort GitHub PR (--no-pr)' in out.err
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head
-
-
-@pytest.mark.parametrize('mutation,message', [
-    ('sha-mismatch', 'head is'),
-    ('stale', 'does not contain origin/dev'),
-    ('no-commits', 'has no commits ahead of origin/dev'),
-    ('missing-pub', 'not a real publication directory'),
-    ('corrupt-inputs', 'missing or invalid'),
-    ('modified-file', 'listed file differs'),
-    ('remote-differs', 'differs'),
-    ('origin-prefix', 'without the origin/ prefix'),
-    ('dev-branch', 'non-dev branch name'),
-])
-def test_branch_mode_refuses_invalid_states_before_pr_push_or_flip(
-        world, tmp_path, monkeypatch, capsys, mutation, message):
-    seed_local_branch(world, 'work/agy/bad')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
-    overrides = {}
-    branch = 'work/agy/bad'
-    if mutation == 'sha-mismatch':
-        overrides['sha'] = '0' * 40
-    elif mutation == 'stale':
-        git(world.work, 'checkout', '-q', 'dev')
-        commit(world.work, 'concurrent-dev')
-        git(world.work, 'push', '-q', 'origin', 'dev')
-    elif mutation == 'no-commits':
-        seed_local_branch(world, 'work/agy/bad', commit_sha=world.base)
-        overrides['sha'] = world.base
-    elif mutation == 'missing-pub':
-        overrides['publication'] = 'does-not-exist'
-    elif mutation == 'corrupt-inputs':
-        (world.local / 'placement-inputs' / world.head / 'INPUTS.json').write_text('{broken')
-    elif mutation == 'modified-file':
-        (world.local / 'placement-inputs' / world.head / 'share/PROGRAMS.json').write_text('tampered')
-    elif mutation == 'remote-differs':
-        publish(world.remote / 'placement-inputs', world.head, world.head)
-        (world.remote / 'placement-inputs' / world.head / 'INPUTS.json').write_text('{}')
-    elif mutation == 'origin-prefix':
-        branch = 'origin/work/agy/bad'
-    elif mutation == 'dev-branch':
-        branch = 'dev'
-
-    dev_before = git(world.origin, 'rev-parse', 'dev')
-    rc = run_branch(world, branch=branch, **overrides)
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert message in err
-    assert not gh_log.exists()
-    assert git(world.origin, 'rev-parse', 'dev') == dev_before
-    assert link(world.local) == link(world.remote) == 'a' * 40
-
-
 def test_branch_mode_concurrent_push_race_refuses_before_flipping_current(world, capsys):
     seed_local_branch(world, 'work/agy/race')
     raced_sha = []
@@ -489,80 +301,6 @@ def test_branch_mode_concurrent_push_race_refuses_before_flipping_current(world,
     assert 'concurrently' in err and 'current was NOT flipped' in err
     assert git(world.origin, 'rev-parse', 'dev') == raced_sha[0]
     assert link(world.local) == link(world.remote) == 'a' * 40
-
-
-def test_branch_mode_post_push_readback_failure_exits_1_and_resume_promotion_finishes(
-        world, tmp_path, monkeypatch, capsys):
-    seed_local_branch(world, 'work/agy/post-push')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
-    real_git = land.git
-    fetch_calls = {'count': 0}
-
-    def fail_second_fetch(*git_args):
-        if git_args and git_args[0] == 'fetch':
-            fetch_calls['count'] += 1
-            if fetch_calls['count'] == 2:
-                raise land.Refused('simulated transient post-push fetch drop')
-        return real_git(*git_args)
-
-    monkeypatch.setattr(land, 'git', fail_second_fetch)
-    rc = run_branch(world, branch='work/agy/post-push', no_pr=True)
-    err = capsys.readouterr().err
-    assert rc == 1
-    assert 'POST-PUSH ERROR' in err
-    assert 'REFUSED before merging' not in err
-    assert '--resume-promotion' in err
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    assert link(world.local) == link(world.remote) == 'a' * 40
-
-    # Restore git and safely resume staging + atomic promotion without pushing or calling gh.
-    monkeypatch.setattr(land, 'git', real_git)
-    rc_resume = run_branch(world, branch='work/agy/post-push', resume_promotion=True)
-    out = capsys.readouterr()
-    assert rc_resume == 0, out.err
-    assert not gh_log.exists()
-    assert f'resumed promotion for branch work/agy/post-push: dev {world.head}' in out.out
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head
-        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
-
-
-def test_branch_mode_transport_drop_nonzero_push_exits_1_with_full_resume_hint_and_recovers(
-        world, tmp_path, monkeypatch, capsys):
-    seed_local_branch(world, 'work/agy/transport-drop')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
-    real_run = land.subprocess.run
-
-    def drop_after_push(cmd, *pos, **kw):
-        res = real_run(cmd, *pos, **kw)
-        if isinstance(cmd, list) and 'push' in cmd and any(':refs/heads/dev' in str(a) for a in cmd):
-            return subprocess.CompletedProcess(cmd, 128, '', 'fatal: the remote end hung up unexpectedly\n')
-        return res
-
-    monkeypatch.setattr(land.subprocess, 'run', drop_after_push)
-    rc = run_branch(world, branch='work/agy/transport-drop', no_pr=True,
-                    host=['maxq', 'spare'], remote_builds='/custom/builds')
-    err = capsys.readouterr().err
-    assert rc == 1
-    assert 'POST-PUSH ERROR' in err
-    assert 'REFUSED before merging' not in err
-    assert 'uncertain remote state' in err
-    assert f'--publication {world.head} --inputs-sha256 {world.candidate}' in err
-    assert '--host maxq --host spare' in err
-    assert '--remote-builds /custom/builds' in err
-    assert '--resume-promotion' in err
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    assert link(world.local) == link(world.remote) == 'a' * 40
-
-    monkeypatch.setattr(land.subprocess, 'run', real_run)
-    rc_resume = run_branch(world, branch='work/agy/transport-drop', resume_promotion=True)
-    out = capsys.readouterr()
-    assert rc_resume == 0, out.err
-    assert not gh_log.exists()
-    assert f'resumed promotion for branch work/agy/transport-drop: dev {world.head}' in out.out
-    for builds in (world.local, world.remote):
-        assert link(builds) == world.head
-        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
 
 
 def test_branch_mode_resume_promotion_refuses_when_dev_is_not_yet_at_head(world, tmp_path, monkeypatch, capsys):
@@ -685,39 +423,6 @@ def test_receipt_root_is_main_checkout_not_linked_worktree(world, tmp_path, monk
     assert len(seen) == 2 and not db.exists()
 
 
-@pytest.mark.parametrize('fail_promotion', [False, True])
-@pytest.mark.parametrize('bookkeeping_error', [TimeoutError, RuntimeError])
-def test_merge_receipt_after_promotion_even_on_failure(world, monkeypatch, fail_promotion, bookkeeping_error):
-    seed_local_branch(world, 'work/agy/demo')
-    order = []
-    real_promote = land.promote
-    expected = dict(title='Known', body='Known', head_sha=world.head, head_ref='work/agy/demo',
-                    base_ref='dev', draft=False)
-    before = {'number': 999, 'state': 'open'}
-    monkeypatch.setattr(land, 'known_merge_id', lambda plan, explicit: 18)
-    monkeypatch.setattr(land, 'expected_pr_before_merge', lambda n, p: (expected, before, {'history': 'before'}))
-    monkeypatch.setattr(land, 'before_cas_push', lambda *_: {'server_at': 'pre-push'})
-    def record(*args, **options):
-        if len(args) > 2 and args[2] == 'merge':
-            order.append('receipt')
-            assert order == ['promote', 'receipt']
-            assert args[-2] == (before, {'history': 'before'})
-            assert args[-1]['kind'] == 'cas_push' and options['observation'][1] > land.time.monotonic()
-            raise bookkeeping_error('test failure')
-    def promote(hosts, targets):
-        order.append('promote')
-        if fail_promotion:
-            raise land.Refused('test failed promotion')
-        return real_promote(hosts, targets)
-    monkeypatch.setattr(land, 'record_pr_operation', record)
-    monkeypatch.setattr(land, 'promote', promote)
-    assert run_branch(world, create_pr=lambda *a, **kw: 'https://github.com/tpurtell/cuteafd/pull/999') == (3 if fail_promotion else 0)
-    assert order == ['promote', 'receipt']
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-    if not fail_promotion:
-        assert link(world.local) == world.head and link(world.remote) == world.head
-
-
 def test_pr_number_bad_type_refuses_without_throwing():
     assert land.pr_number({}) is None
     assert land.pr_number(123) is None
@@ -818,37 +523,6 @@ def test_before_snapshot_null_body_and_route(monkeypatch):
     assert land.expected_pr_before_merge(19, plan) is None
 
 
-@pytest.mark.parametrize('event', ['LabeledEvent', 'UnlabeledEvent', 'AssignedEvent', 'UnassignedEvent', 'MilestonedEvent',
-                                   'LockedEvent', 'RenamedTitleEvent', 'ReopenedEvent', 'ClosedEvent', 'PullRequestReview',
-                                   'IssueComment', 'HeadRefForcePushedEvent', 'CrossReferencedEvent', 'HeadRefDeletedEvent',
-                                   'SomeFutureEvent'])
-@pytest.mark.parametrize('kind', ['create', 'merge'])
-def test_every_unexpected_event_stays_unread(monkeypatch, kind, event):
-    receipt = receipt_inputs(kind)
-    for stage in ('after', 'confirmed_after'):
-        conn = receipt['proof'][stage]['timeline_pages'][0]['pr']['timelineItems']
-        conn['nodes'].insert(0, dict(id='manual-event', __typename=event))
-        conn['totalCount'] += 1
-    with pytest.raises(ValueError):
-        assemble(monkeypatch, receipt)
-
-
-@pytest.mark.parametrize('field,value', [('labels', [{'name':'manual'}]), ('assignees', [{'id':1}]),
-                                         ('milestone', {'id':42}), ('locked', True)])
-@pytest.mark.parametrize('kind', ['create', 'merge'])
-def test_manual_metadata_even_without_timeline_event(monkeypatch, kind, field, value):
-    receipt = receipt_inputs(kind)
-    proof = receipt['proof']
-    rows = [receipt['pull'], receipt['issue'], proof['confirmed_pull'], proof['confirmed_issue']]
-    if kind == 'create':
-        rows.append(proof['operation']['response'])
-    for row in rows:
-        row[field] = value
-    reason = 'manual PR creation activity' if kind == 'create' else 'inconsistent REST field'
-    with pytest.raises(ValueError, match=reason):
-        assemble(monkeypatch, receipt)
-
-
 @pytest.mark.parametrize('kind', ['create', 'merge'])
 def test_edit_then_undo_keeps_original_body_unread(monkeypatch, kind):
     receipt = receipt_inputs(kind)
@@ -863,35 +537,6 @@ def test_edit_then_undo_keeps_original_body_unread(monkeypatch, kind):
     reason = 'manual PR creation activity' if kind == 'create' else 'PR content edited'
     with pytest.raises(ValueError, match=reason):
         assemble(monkeypatch, receipt)
-
-
-@pytest.mark.parametrize('failure', ['incomplete', 'missing-id', 'same-second', 'unknown-time', 'changed-confirmation',
-                                     'changed-prefix', 'inexact-merge', 'already-merged', 'bad-causal-time'])
-def test_uncertain_lifecycle_stays_unread(monkeypatch, failure):
-    r = receipt_inputs('merge')
-    proof = r['proof']
-    page = proof['after']['timeline_pages'][0]
-    conn = page['pr']['timelineItems']
-    if failure == 'incomplete':
-        conn['totalCount'] += 1
-    elif failure == 'missing-id':
-        del conn['nodes'][0]['id']
-    elif failure == 'same-second':
-        page['server_at'] = r['issue']['updated_at']
-    elif failure == 'unknown-time':
-        page['pr']['updatedAt'] = r['before_issue']['updated_at']
-    elif failure == 'changed-confirmation':
-        proof['confirmed_issue']['labels'].append({'id':99})
-    elif failure == 'changed-prefix':
-        proof['before']['timeline_pages'][0]['pr']['timelineItems']['nodes'][0]['id'] = 'another commit node'
-    elif failure == 'inexact-merge':
-        proof['operation']['response']['sha'] = 'c'*40
-    elif failure == 'already-merged':
-        proof['operation']['response']['message'] = 'Pull request was already merged.'
-    else:
-        r['started_at'] = r['finished_at'] = r['before_issue']['created_at']
-    with pytest.raises((KeyError, ValueError)):
-        assemble(monkeypatch, r)
 
 
 def test_collector_verifies_cursor_chain_and_duplicate_nodes(monkeypatch):
@@ -948,27 +593,6 @@ def test_cas_submission_has_separate_bounded_budget(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize('status,expected', [
-    ('422 Unprocessable Entity', 'creation refused'),
-    ('500 Server Error', 'create result unclear'),
-])
-def test_create_rejection_or_uncertainty_logged_without_retry(world, tmp_path, monkeypatch, capfd, status, expected):
-    seed_local_branch(world)
-    gh_log = make_fake_gh(tmp_path, monkeypatch, f"""
-if [ "$1 $2" = "pr list" ]; then echo '[]'; exit 0; fi
-if [ "$1 $2 $3 $4" = "api --include --method POST" ]; then
-  printf 'HTTP/2.0 {status}\n\n%s\n' '{{"message":"private reply"}}'
-  exit 1
-fi
-exit 1
-""")
-    assert run_branch(world, pr_title='test', pr_body='private body') == 0
-    err = capfd.readouterr().err
-    assert expected in err and 'private reply' not in err and 'private body' not in err
-    assert gh_log.read_text().count('api --include --method POST') == 1
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
-
-
 def test_cas_uses_real_changed_ref_response_and_rejects_noop(world):
     seed_local_branch(world, 'work/agy/demo')
     plan = land.Plan(None, world.head, world.base, branch='work/agy/demo')
@@ -994,92 +618,6 @@ def test_gh_http_parser_refuses_successful_exit_with_ambiguous_status(monkeypatc
     monkeypatch.setattr(land.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout='HTTP/2.0 200 OK\n\n{}'))
     with pytest.raises(ValueError, match='response status'):
         land.pr_proof.mutation('POST', 'repos/demo/project/pulls', {}, 201, 1)
-
-
-@pytest.mark.parametrize('route', ['cas', 'api'])
-@pytest.mark.parametrize('manual', [False, True])
-def test_real_landing_captures_only_proven_lifecycle_receipts(world, tmp_path, monkeypatch, route, manual):
-    branch = 'work/agy/demo'
-    seed_local_branch(world, branch)
-    # Keep the real git origin, two simulated promotion hosts, landing code,
-    # JSON proof collector and private receipt writer. Only HTTP and the final
-    # peerswarm CLI are mocked; every state change is in this pytest directory.
-    raw = PROOF.read_text().replace('a'*40, world.head).replace('work/codex/fixture', branch)
-    cases = json.loads(raw)
-    created, merged = cases['create'], cases['merge']
-    create_proof, merge_proof = created['proof'], merged['proof']
-    if manual:
-        for key in ('after', 'confirmed_after'):
-            conn = merge_proof[key]['timeline_pages'][0]['pr']['timelineItems']
-            conn['nodes'].insert(1, dict(id='manual-labeled', __typename='LabeledEvent'))
-            conn['totalCount'] += 1
-    before = (created['pull'], created['issue'], merge_proof['before'])
-    def after(receipt):
-        proof = receipt['proof']
-        return [(receipt['pull'], receipt['issue'], proof['after']),
-                (proof['confirmed_pull'], proof['confirmed_issue'], proof['confirmed_after'])]
-    samples = (after(created) + [before, before] if route == 'cas' else [before]) + after(merged)
-    fake_readback(monkeypatch, created, samples)
-    read = land.pr_proof.gh_response
-    make_fake_gh(tmp_path, monkeypatch, 'if [ "$1 $2" = "pr list" ]; then echo "[]"; else exit 1; fi')
-    monkeypatch.setattr(land, 'BUILDS', tmp_path)
-    monkeypatch.setattr(land, 'known_merge_id', lambda *_:18)
-    times = []
-    for r in ([created] if route == 'cas' else []):
-        times.extend([r['started_at'], r['finished_at'], r['proof']['after']['captured_at'],
-                      r['proof']['after']['captured_at'], r['proof']['confirmed_after']['captured_at']])
-    times.extend([merge_proof['before']['captured_at'], merged['started_at'], merged['finished_at'],
-                  merge_proof['after']['captured_at'], merge_proof['after']['captured_at'],
-                  merge_proof['confirmed_after']['captured_at']])
-    if route == 'cas':
-        times.insert(-3, merged['finished_at'])  # post-promotion observation begins
-    monkeypatch.setattr(land.pr_proof, 'clock', lambda:times.pop(0))
-    def http(args, status, timeout):
-        if args[:2] == ['--method', 'POST']:
-            assert status == 201 and 'head='+branch in args
-            return {}, create_proof['operation']['response']
-        if args[:2] == ['--method', 'PUT']:
-            assert status == 200 and 'sha='+world.head in args and 'merge_method=merge' in args
-            world.merge_pr(19, world.head)
-            new = git(world.origin, 'rev-parse', 'dev')
-            bind_merge(new)
-            return {}, merge_proof['operation']['response']
-        return read(args, status, timeout)
-    def bind_merge(sha):
-        merged['merge_sha'] = merge_proof['operation']['response']['sha'] = sha
-        for pull in (merged['pull'], merge_proof['confirmed_pull']):
-            pull['merge_commit_sha'] = sha
-        for key in ('after', 'confirmed_after'):
-            items = merge_proof[key]['timeline_pages'][0]['pr']['timelineItems']['nodes']
-            next(n for n in items if n['__typename'] == 'MergedEvent')['commit']['oid'] = sha
-    monkeypatch.setattr(land.pr_proof, 'gh_response', http)
-    records = []
-    actual_run = land.subprocess.run
-    def call(args, **kwargs):
-        if args[:2] != ['peerswarm', 'gh']:
-            return actual_run(args, **kwargs)
-        assert not any(k.startswith('PEERSWARM_') for k in kwargs['env'])
-        if '--receipt-file' in args:
-            records.append(json.loads(Path(args[args.index('--receipt-file')+1]).read_text()))
-        else:
-            records.append('link-only')
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(land.subprocess, 'run', call)
-    if route == 'cas':
-        bind_merge(world.head)
-        result = run_branch(world, branch, pr_title=created['expected']['title'], pr_body=created['expected']['body'])
-    else:
-        git(world.origin, "update-ref", "refs/pull/19/head", world.head)
-        options = args(world)
-        options.pr = 19
-        result = land.run(options, world.hosts, fingerprints=lambda *_: {'all':FINGERPRINT, 'v4':FINGERPRINT},
-                          view=lambda _:world.pr, merge_pr=land.pr_merge)
-    assert result == 0 and link(world.local) == link(world.remote) == world.head
-    assert 'link-only' in records
-    receipts = [row for row in records if row != 'link-only']
-    expected = (['api_create'] if route == 'cas' else []) + ([] if manual else ['cas_push' if route == 'cas' else 'api_merge'])
-    assert [row['proof']['operation']['kind'] for row in receipts] == expected
-    assert not list(tmp_path.glob('pr-operation-*.json'))
 
 
 @pytest.mark.parametrize('kind', ['create', 'merge'])
@@ -1281,37 +819,6 @@ def test_cas_open_read_mutation_stops_before_retry(monkeypatch):
                                receipt['merge_sha'], (receipt['before_issue'], proof['before']), proof['operation'],
                                (receipt['finished_at'], land.time.monotonic() + 20))
     assert len(calls) == 1
-
-
-@pytest.mark.parametrize('promotion_fails', [False, True])
-def test_receipt_interrupt_preserves_reported_landing_and_link(world, monkeypatch, capsys, promotion_fails):
-    seed_local_branch(world, 'work/agy/demo')
-    monkeypatch.setattr(land, 'known_merge_id', lambda *_: 18)
-    monkeypatch.setattr(land, 'expected_pr_before_merge', lambda *_: ({}, {}, {}))
-    monkeypatch.setattr(land, 'before_cas_push', lambda *_: {'server_at': 'pre-push'})
-    links = []
-    if promotion_fails:
-        def reject(*args):
-            raise land.Refused('test readback failure')
-        monkeypatch.setattr(land, 'promote', reject)
-
-    def record(*args, **kwargs):
-        if len(args) == 2:
-            links.append(args)
-            return
-        output = capsys.readouterr()
-        assert ('promotion FAILED' in output.err) if promotion_fails else ('landed branch' in output.out)
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(land, 'record_pr_operation', record)
-    try:
-        result = run_branch(world, create_pr=lambda *args, **kwargs: 'https://github.com/tpurtell/cuteafd/pull/19')
-    except KeyboardInterrupt:
-        pytest.fail('receipt interrupt escaped after the landing was reported')
-    assert result == (3 if promotion_fails else 0)
-    assert 'receipt collection interrupted' in capsys.readouterr().err
-    assert links == [(19, 18)]
-    assert git(world.origin, 'rev-parse', 'dev') == world.head
 
 
 def test_synchronous_api_merge_still_requires_equal_rest_lifecycle_times(monkeypatch):

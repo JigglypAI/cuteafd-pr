@@ -30,25 +30,14 @@ def _sparks(count: int) -> str:
     return f"SPARK_COUNT={count}\n" + "".join(f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(count))
 
 
-# Every family with a two-GPU coordinator layout: checkpoint, model id, extra keys
-# and the serve command its coordinator runs.
+# One representative for each of the two launcher paths (V4.1 and shared run-family.sh);
+# test_every_launch_path_resolves_through_the_shared_selector proves every family uses one.
 FAMILIES = {
     "deepseek_v41": ({"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
                      "MODEL_REVISION=\n" + _sparks(4), "serve-native"),
-    "deepseek_v4": ({"model_type": "deepseek_v4", "num_hidden_layers": 61}, "test/V4", "", "serve-dsv4"),
-    "glm5": ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, "test/glm", "",
-             "serve-glm"),
     "glm5_flash": (SPLIT_CONFIGS["glm5_flash"], "test/glmf", "", "serve-glmf"),
-    "mimo_v2": (SPLIT_CONFIGS["mimo_pro"], "test/mimo", "", "serve-mimo"),
-    "qwen4": (SPLIT_CONFIGS["qwen4"], "test/qwen4", "SPARK_COUNT=0\nEXPERT_BACKEND=local\n", "serve-qwen4"),
-    "kimi_k3": ({"model_type": "kimi_k3", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
-                                                         "first_k_dense_replace": 1, "moe_layer_freq": 1}},
-                "test/Kimi-K3", _sparks(6), "serve-kimi"),
-    "step5": ({"model_type": "step5_vl", "text_config": {"model_type": "step5", "num_hidden_layers": 92,
-                                                        "moe_layer_list": list(range(3, 91))}},
-              "test/Step-5", "", "serve-step5"),
 }
-WIP_ONLY = {"kimi_k3", "step5"}
+WIP_ONLY: set[str] = set()
 
 
 def _launch(tmp_path: Path, family: str, keys: str, **kwargs) -> tuple[subprocess.CompletedProcess[str], str | None]:

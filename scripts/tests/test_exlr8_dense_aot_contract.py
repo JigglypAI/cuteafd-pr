@@ -2,11 +2,33 @@
 import ast
 from functools import partial
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import sys
 import types
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import wip_aot_scopes as aot  # noqa: E402
+
+
+def cmake_flags(role, env):
+    """The CMake -D flags build-wip-artifacts.sh passes for ROLE under ENV (no build)."""
+    script = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    roles = script[script.index('case "$role" in'):script.index('[[ "$cuda_arch" =~')]
+    cmake = "cmake \\\n" + script.split("\ncmake \\\n", 1)[1].split("\n# One process budget", 1)[0]
+    command = ('set -euo pipefail\nrole=$1; cuda_arch=$2; source_dir=fixture; build_dir=fixture\n'
+               'spark_tp_roles="${CUTEAFD_WIP_SPARK_TP_ROLES:-}"; compiler_cache_cmake_args=()\n'
+               'cmake() { printf "%s\\n" "$@"; }\n'
+               + roles[roles.index("esac") + len("esac"):] + "\n" + cmake)
+    clean = {key: value for key, value in os.environ.items() if not key.startswith("CUTEAFD_WIP_")}
+    result = subprocess.run(["bash", "-c", command, "test", role, "120" if role == "coordinator" else "121"],
+                            env={**clean, **env, "coordinator_aot": "ON" if role == "coordinator" else "OFF",
+                                 "xgrammar": "OFF"},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return dict(line[2:].split("=", 1) for line in result.stdout.splitlines() if line.startswith("-D"))
 
 
 def catalog(monkeypatch, families=("glm", "glmf")):
@@ -379,7 +401,6 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
     import json
     import subprocess
     import pytest
-    from test_wip_scope_exports import aot, cmake_flags
 
     native = catalog(monkeypatch, ("minimax",))
     tree = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
@@ -795,7 +816,6 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
     assert words[0] == packager.ABI_VERSION | 7 << 8 | 4 << 16 | 1 << 24 and words[7] == 1
     assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
 
-    from test_wip_scope_exports import aot, cmake_flags
     _, scopes = aot.config_scopes(dict(FAMILY="inkling2", MODEL_ID="fixture/Inkling-2-Small-MXFP8", SPARK_COUNT="4"))
     assert scopes["CUTEAFD_WIP_INKLING2_AOT"] == "ON"
     assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "inkling2:mxfp8"
