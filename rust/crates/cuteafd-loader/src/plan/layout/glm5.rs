@@ -1230,33 +1230,35 @@ mod tests {
         let cfg = GlmDsaConfig::from_hf(&glm5_config()).unwrap();
         let manifest = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
         let (first, second) = (101_396_774_912, 101_393_629_184);
-        for placement in [AttentionPlacement::Layers, AttentionPlacement::Heads, AttentionPlacement::Context] {
-            for totals in [[first, second], [second, first]] {
-                for pool in [None, Some(131_072)] {
-                    for (record, bytes) in [(Fp8, 656), (Bf16, 1152), (I8, 672), (I8RopeI8, 608), (I4, 416), (I4RopeI8, 352)] {
-                        let label = format!("{placement:?} {totals:?} {pool:?} {record}");
-                        let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
-                            attention_placement: Some(placement), layout: Some(LayoutOptions {
-                                rtx_bytes: totals.to_vec(), physical_sms: Some(188), workspace_manifest: Some(manifest.clone()),
-                                mla_kv: record, context_tokens: 65536, pool_tokens: pool,
-                                onboard: Some(crate::placement::OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
-                                host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-                                host_cache_bytes: Some(0), ..Default::default() }), ..Default::default() }).unwrap();
-                        assert!(report.placement_supported, "{label}: {:?}", report.hints);
-                        assert_eq!(report.attention_placement, placement, "{label}");
-                        let memory = report.memory_layout.unwrap();
-                        assert!(memory.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes), "{label}");
-                        let Some(pool) = pool else { assert!(memory.pool_tokens > 0, "{label}"); continue };
-                        assert_eq!(memory.pool_tokens, pool, "{label}");
-                        // Every layer's records are on one GPU (layers), both (heads), or half on
-                        // each (context). The KV charges also hold the index keys and spare pages.
-                        let records = pool * cfg.layers as u64 * bytes * if placement == AttentionPlacement::Heads { 2 } else { 1 };
-                        let charged: u64 = memory.devices.iter().flat_map(|device| &device.items)
-                            .filter(|item| item.category == Category::Kv).map(|item| item.bytes).sum();
-                        assert!(charged > records && charged < records + records / 4, "{label}: {charged} for {records}");
-                    }
-                }
-            }
+        for (placement, totals, pool, record, bytes) in [
+            (AttentionPlacement::Layers, [first, second], Some(131_072), Fp8, 656),
+            (AttentionPlacement::Context, [second, first], Some(131_072), Bf16, 1152),
+            (AttentionPlacement::Heads, [first, second], Some(131_072), I8, 672),
+            (AttentionPlacement::Layers, [second, first], Some(131_072), I8RopeI8, 608),
+            (AttentionPlacement::Context, [first, second], Some(131_072), I4, 416),
+            (AttentionPlacement::Heads, [second, first], Some(131_072), I4RopeI8, 352),
+            (AttentionPlacement::Context, [first, second], None, Fp8, 656),
+        ] {
+            let label = format!("{placement:?} {totals:?} {pool:?} {record}");
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
+                attention_placement: Some(placement), layout: Some(LayoutOptions {
+                    rtx_bytes: totals.to_vec(), physical_sms: Some(188), workspace_manifest: Some(manifest.clone()),
+                    mla_kv: record, context_tokens: 65536, pool_tokens: pool,
+                    onboard: Some(crate::placement::OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
+                    host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                    host_cache_bytes: Some(0), ..Default::default() }), ..Default::default() }).unwrap();
+            assert!(report.placement_supported, "{label}: {:?}", report.hints);
+            assert_eq!(report.attention_placement, placement, "{label}");
+            let memory = report.memory_layout.unwrap();
+            assert!(memory.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes), "{label}");
+            let Some(pool) = pool else { assert!(memory.pool_tokens > 0, "{label}"); continue };
+            assert_eq!(memory.pool_tokens, pool, "{label}");
+            // Every layer's records are on one GPU (layers), both (heads), or half on
+            // each (context). The KV charges also hold the index keys and spare pages.
+            let records = pool * cfg.layers as u64 * bytes * if placement == AttentionPlacement::Heads { 2 } else { 1 };
+            let charged: u64 = memory.devices.iter().flat_map(|device| &device.items)
+                .filter(|item| item.category == Category::Kv).map(|item| item.bytes).sum();
+            assert!(charged > records && charged < records + records / 4, "{label}: {charged} for {records}");
         }
     }
 

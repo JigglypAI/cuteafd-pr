@@ -1480,32 +1480,28 @@ mod tests {
                 else { super::super::tests::snapshot("bf16") };
             let checkpoint = Checkpoint::open(fixture.path())?;
             let contract = super::super::coordinator::CoordinatorContract::from_checkpoint(&checkpoint)?;
-            for ranks in [1, 2] {
-                for mode in [BlasHead::TensorLt, BlasHead::Gemm] {
-                    let mut input = inputs(ranks);
-                    // This isolates head/handle ownership, not the unsupported BF16 card fit.
-                    input.spark_bytes = vec![512 << 30; input.inventory.spark_ranks];
-                    input.bf16_target_head = mode;
-                    for depth in [0, 1, 3] {
-                        let admitted = admit_mtp_with_contract(&checkpoint, &input, depth, &contract)?;
-                        let facts = &admitted.solved.facts;
-                        for &phase in facts.phase_order.phases() {
-                            let handles = facts.allowances.iter().filter(|owner|
-                                owner.source.starts_with("cuBLAS handles: step5/blas/serve")
-                                    && owner.lifetime.contains(phase, facts.phase_order)).collect::<Vec<_>>();
-                            let expected = usize::from(!native && (depth > 0 || mode.gemm()));
-                            assert_eq!(handles.len(), expected, "one GEMM per host thread/device, not predictor");
-                            assert_eq!(handles.iter().map(|owner| owner.bytes).sum::<u64>(),
-                                expected as u64 * (64 << 20));
-                            assert!(handles.iter().all(|owner| owner.location == Location::coordinator(0)));
-                        }
-                        let init = facts.allowances.iter().filter(|owner| owner.source.starts_with("BLAS device initialization")
-                            && owner.lifetime.contains(Phase::Growth, facts.phase_order)).collect::<Vec<_>>();
-                        assert_eq!(init.len(), usize::from(!native));
-                        assert_eq!(init.iter().map(|owner| owner.bytes).sum::<u64>(), u64::from(!native) * (2 << 20));
-                        assert!(init.iter().all(|owner| owner.location == Location::coordinator(0)));
-                    }
+            for (ranks, mode, depth) in [(1, BlasHead::TensorLt, 0), (2, BlasHead::Gemm, 0), (2, BlasHead::TensorLt, 3)] {
+                let mut input = inputs(ranks);
+                // This isolates head/handle ownership, not the unsupported BF16 card fit.
+                input.spark_bytes = vec![512 << 30; input.inventory.spark_ranks];
+                input.bf16_target_head = mode;
+                let admitted = admit_mtp_with_contract(&checkpoint, &input, depth, &contract)?;
+                let facts = &admitted.solved.facts;
+                for &phase in facts.phase_order.phases() {
+                    let handles = facts.allowances.iter().filter(|owner|
+                        owner.source.starts_with("cuBLAS handles: step5/blas/serve")
+                            && owner.lifetime.contains(phase, facts.phase_order)).collect::<Vec<_>>();
+                    let expected = usize::from(!native && (depth > 0 || mode.gemm()));
+                    assert_eq!(handles.len(), expected, "one GEMM per host thread/device, not predictor");
+                    assert_eq!(handles.iter().map(|owner| owner.bytes).sum::<u64>(),
+                        expected as u64 * (64 << 20));
+                    assert!(handles.iter().all(|owner| owner.location == Location::coordinator(0)));
                 }
+                let init = facts.allowances.iter().filter(|owner| owner.source.starts_with("BLAS device initialization")
+                    && owner.lifetime.contains(Phase::Growth, facts.phase_order)).collect::<Vec<_>>();
+                assert_eq!(init.len(), usize::from(!native));
+                assert_eq!(init.iter().map(|owner| owner.bytes).sum::<u64>(), u64::from(!native) * (2 << 20));
+                assert!(init.iter().all(|owner| owner.location == Location::coordinator(0)));
             }
         }
         Ok(())

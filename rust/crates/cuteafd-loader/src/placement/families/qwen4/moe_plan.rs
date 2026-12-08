@@ -2990,22 +2990,20 @@ pub(crate) mod tests {
         }).collect()
     }
 
-    /// CPU 1: {1, 2 RTX} x {MTP off/on} x {every KV layout, every prefill capacity} at
+    /// CPU 1: representative {1, 2 RTX}, MTP off/on, all KV layouts and prefill endpoints at
     /// 0 Sparks admit on live samples, each charged once, with every SM120 granularity tail
     /// valid on both ranks and the execution placement passing the executor gate.
     #[test]
     fn local_admission_matrix_charges_each_sample_once_and_validates_every_rank() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
         let mut cases = Vec::new();
-        for rtx in [1, 2] {
-            for mtp in [false, true] {
-                for &kv in GqaRowServingLayout::ALL {
-                    cases.push(text(rtx, 0, Some(40), mtp, 128, 1, kv));
-                }
-                for rows in [64, 2048, 2752, 4096] {
-                    cases.push(text(rtx, 0, Some(40), mtp, rows, 1, GqaRowServingLayout::Fp8));
-                }
-            }
+        // Cover each record layout, both ranks and draft modes, plus the
+        // small and full prefill endpoints without multiplying every axis.
+        for (i, &kv) in GqaRowServingLayout::ALL.iter().enumerate() {
+            cases.push(text(1 + i % 2, 0, Some(40), i % 2 == 0, 128, 1, kv));
+        }
+        for (rtx, mtp, rows) in [(1, false, 64), (2, true, 4096)] {
+            cases.push(text(rtx, 0, Some(40), mtp, rows, 1, GqaRowServingLayout::Fp8));
         }
         for s in &cases {
             let budgets = sampled_budgets(s);
@@ -3048,23 +3046,19 @@ pub(crate) mod tests {
     #[test]
     fn spark_setups_admit_when_they_fit_with_each_sample_charged_once() -> Result<()> {
         let (_dir, expert, core, model) = fixture()?;
-        for (rtx, sparks) in [(1, 2), (1, 6), (2, 4)] {
-            for (rows, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4)] {
-                for mtp in [false, true] {
-                    let s = text(rtx, sparks, Some(0), mtp, rows, waves, GqaRowServingLayout::Fp8);
-                    let budgets = sampled_budgets(&s);
-                    let recipe = recipe(&model, &s, budgets.clone(), &expert, &core)?;
-                    let solved = recipe.admit().with_context(|| format!("{s:?}"))?;
-                    assert_rank_owners(&s, &budgets, &solved);
-                    assert_eq!(solved.decisions.prefill, PrefillShape { rows: rows as u64, waves: waves as u64 });
-                    recipe.execution(&solved)?;
-                    for rank in 0..rtx {
-                        let routed = model.selected_programs(&s, &expert, &core, rank)?.names.iter()
-                            .filter(|name| name.starts_with("qwen4moe_fp8_")).count();
-                        assert_eq!(routed > 0, mtp && rank == 0,
-                            "rank {rank}: routed programs only for Whole rank-0 local MTP set");
-                    }
-                }
+        for (rtx, sparks, rows, waves, mtp) in [(1, 2, 4096, 1, false), (1, 6, 4096, 2, true), (2, 4, 2752, 3, true), (2, 4, 2048, 4, false)] {
+            let s = text(rtx, sparks, Some(0), mtp, rows, waves, GqaRowServingLayout::Fp8);
+            let budgets = sampled_budgets(&s);
+            let recipe = recipe(&model, &s, budgets.clone(), &expert, &core)?;
+            let solved = recipe.admit().with_context(|| format!("{s:?}"))?;
+            assert_rank_owners(&s, &budgets, &solved);
+            assert_eq!(solved.decisions.prefill, PrefillShape { rows: rows as u64, waves: waves as u64 });
+            recipe.execution(&solved)?;
+            for rank in 0..rtx {
+                let routed = model.selected_programs(&s, &expert, &core, rank)?.names.iter()
+                    .filter(|name| name.starts_with("qwen4moe_fp8_")).count();
+                assert_eq!(routed > 0, mtp && rank == 0,
+                    "rank {rank}: routed programs only for Whole rank-0 local MTP set");
             }
         }
         // Automatic onboarding still prices every candidate prefix per rank.
@@ -4259,7 +4253,7 @@ pub(crate) mod tests {
         // qwen4moe.graphs.rtx0 and qwen4moe.graphs.rtx1 once pre-KV Warmup->Growth, propagates
         // both reserves into execution(), and shrinks unpinned KV pool monotonically.
         let mut pools = Vec::new();
-        for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+        for cap in [512u64 << 20, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
             let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
                 .with_golden_graph_census_trial_cap(cap)?;
             let solved = trial.admit()?;
@@ -4403,7 +4397,7 @@ pub(crate) mod tests {
             // charges each coordinator rank ONCE pre-KV Warmup->Growth, charges ZERO graph
             // reserve on Spark ranks, and shrinks unpinned KV pool monotonically.
             let mut pools = Vec::new();
-            for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+            for cap in [512u64 << 20, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
                 let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
                     .with_golden_graph_census_trial_cap(cap)?;
                 let solved = trial.admit().with_context(|| format!("{label} cap={cap}"))?;

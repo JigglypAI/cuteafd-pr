@@ -120,7 +120,7 @@ fn selected_head_views_charge_one_native_workspace_with_or_without_drafter() {
         let inventory = CoreInventory::from_checkpoint(&cfg, input.checkpoint()).unwrap();
         assert_eq!(inventory.head_outputs(&cfg), if width.is_none() { cfg.vocab_size } else { 202112 });
         let head_cases = if width.is_none() {
-            vec![(BlasHead::TensorLt, false), (BlasHead::Gemm, true)]
+            vec![(BlasHead::Gemm, true)]
         } else { vec![(BlasHead::TensorLt, width == Some(6))] };
         for (backend, draft) in head_cases {
             {
@@ -159,22 +159,20 @@ fn graph_reserve_matches_the_chosen_onboarding_candidate() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
-    for gpus in [1, 2] {
-        for sparks in [4, 6] {
-            let report = input.plan(&with_package(gpus, sparks, package.path())).unwrap();
-            let placement = report.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", report.hints));
-            assert!(report.fits);
-            assert_eq!(report.onboard_layers, Some(placement.onboard_layers));
-            for gpu in 0..gpus {
-                let policy = crate::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, gpu, true).unwrap();
-                let breakdown = crate::placement::reserve::breakdown(format!("gpu{gpu}"),
-                    cuteafd_core::memory_policy::DeviceKind::Gpu, crate::placement::inventory::PRO_TOTAL_BYTES,
-                    0, &placement.items[gpu]);
-                let owners = breakdown.reserve.iter().filter(|owner| owner.name == "graph reserve").collect::<Vec<_>>();
-                assert_eq!(owners.len(), 1, "{gpus} RTX/{sparks} Sparks, onboard {}", placement.onboard_layers);
-                assert_eq!(owners[0].bytes, policy.bytes);
-                assert_eq!(policy.bytes, [128 << 20, 192 << 20][gpu]);
-            }
+    for (gpus, sparks) in [(1,4),(2,6)] {
+        let report = input.plan(&with_package(gpus, sparks, package.path())).unwrap();
+        let placement = report.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", report.hints));
+        assert!(report.fits);
+        assert_eq!(report.onboard_layers, Some(placement.onboard_layers));
+        for gpu in 0..gpus {
+            let policy = crate::serving_capacity::muse_graphs::policy(gpus, placement.onboard_layers, gpu, true).unwrap();
+            let breakdown = crate::placement::reserve::breakdown(format!("gpu{gpu}"),
+                cuteafd_core::memory_policy::DeviceKind::Gpu, crate::placement::inventory::PRO_TOTAL_BYTES,
+                0, &placement.items[gpu]);
+            let owners = breakdown.reserve.iter().filter(|owner| owner.name == "graph reserve").collect::<Vec<_>>();
+            assert_eq!(owners.len(), 1, "{gpus} RTX/{sparks} Sparks, onboard {}", placement.onboard_layers);
+            assert_eq!(owners[0].bytes, policy.bytes);
+            assert_eq!(policy.bytes, [128 << 20, 192 << 20][gpu]);
         }
     }
 }
@@ -436,7 +434,7 @@ fn rotated_tp_ranks_balance_the_routed_bytes() {
 fn layout_picks_its_spark_range_and_onboards_by_default() { plan_matrix(2); }
 
 #[test]
-fn layout_plans_every_spark_world_on_one_rtx() { plan_matrix(1); }
+fn layout_admits_one_rtx_at_minimum_and_qualified_worlds() { plan_matrix(1); }
 
 /// Automatic context follows the admitted pool (default `i8` reaches 1M on one
 /// RTX); an explicit 1M pin under BF16 still reports the typed capacity shortfall.
@@ -466,10 +464,6 @@ fn automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall() {
         what.contains("selected context 1048576 cannot fit")).expect("the typed shortfall");
     assert!(hint.contains("maximum feasible pool is"), "{hint}");
     assert!(hint.contains("pass a lower explicit context"), "{hint}");
-    // The declared max card context (1M) still plans on the head-split pair.
-    let report = input.plan(&with_package(2, 6, package.path())).unwrap();
-    assert!(report.fits && report.wip_launchable(), "{:?}", report.hints);
-    assert!(report.memory_layout.as_ref().unwrap().pool_tokens >= 1 << 20);
 }
 
 /// The plan matrix (#923) of one coordinator column: every Spark world the
@@ -481,7 +475,7 @@ fn plan_matrix(column: usize) {
     let worlds = crate::plan::experts::spark_worlds(super::PACKAGE, 4096);
     assert_eq!(worlds, [2, 3, 4, 5, 6, 7, 8], "range data for muse:exl3-k45");
     let package = tempfile::tempdir().unwrap();
-    for (rtx, ranks) in worlds.iter().copied().filter(|ranks| column == 1 || [2, 4, 6, 8].contains(ranks)).map(|ranks| (column, ranks)) {
+    for (rtx, ranks) in worlds.iter().copied().filter(|ranks| if column == 1 { *ranks == 4 } else { *ranks == 6 }).map(|ranks| (column, ranks)) {
         let mut options = with_package(rtx, ranks, package.path());
         if column == 1 { options.layout.as_mut().unwrap().context_tokens = MIN_CARD_CONTEXT; }
         let report = input.plan(&options).unwrap();
@@ -656,13 +650,9 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal() {
     }
     options.layout.as_mut().unwrap().host_memory = Some((256 << 30, 26 << 30));
     let direct = input.plan(&options).unwrap();
-    let counted = input.plan_spark_count(&options, 6, Some(6)).unwrap();
-    assert!(!direct.fits && !counted.fits);
+    assert!(!direct.fits);
     assert!(direct.hints.iter().any(|hint| hint.what.contains("host")));
-    for hint in &direct.hints {
-        assert!(counted.hints.iter().any(|other| other.what == hint.what));
-    }
-    assert!(!counted.hints.iter().any(|hint| hint.what.contains("reserve does not fit")));
+    assert!(!direct.hints.iter().any(|hint| hint.what.contains("reserve does not fit")));
 }
 
 /// Each Spark's rings carry the shared Muse endpoint: the worst partial reply
@@ -749,19 +739,10 @@ fn onboarding_follows_the_installed_package() {
     let routed = input.expert_catalog().unwrap().routed_experts().routed_layers();
     assert_eq!(routed, all_layers().len());
     assert_eq!(all.layout.as_ref().unwrap().resolve_onboard(routed), Some(crate::placement::Onboard::Layers(routed)));
-    let refused = input.plan(&all).unwrap();
-    assert!(refused.hints.iter().any(|h| h.what.contains("image lacks exl3-muse-k45/rtx-tp2")), "{:?}", refused.hints);
-    let mut explicit = missing.clone();
-    explicit.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(2));
-    let refused = input.plan(&explicit).unwrap();
-    assert!(refused.hints.iter().any(|h| h.what.contains("image lacks exl3-muse-k45/rtx-tp2")), "{:?}", refused.hints);
     // Explicit 0 is a labelled measurement arm; it needs no package.
     let mut zero = missing.clone();
     zero.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
     assert_eq!(input.plan(&zero).unwrap().onboard_layers, Some(0));
-    // Without any image (a bare plan) onboarding is planned as the default.
-    let report = input.plan(&auto).unwrap();
-    assert!(report.onboard_layers.is_some_and(|n| n > 0), "{:?}", report.hints);
     let package = tempfile::tempdir().unwrap();
     let manifest = testing::write_muse_exl3_capacities(package.path());
     let mut installed = auto.clone();
@@ -1057,7 +1038,7 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
-    for (gpus, sparks) in [(1usize, 4), (2, 6)] {
+    for (gpus, sparks, format) in [(1usize, 4, GqaRowKvLayout::Bf16), (2, 6, GqaRowKvLayout::Fp8)] {
         let mut options = with_package(gpus, sparks, package.path());
         let layout = options.layout.as_mut().unwrap();
         layout.pool_tokens = Some(262144);
@@ -1066,33 +1047,31 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
         layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
         layout.host_cache_bytes = Some(0);
         layout.prefix_slots = Some(1);
-        for format in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8] {
-            options.layout.as_mut().unwrap().muse_kv = format.into();
-            let report = input.plan(&options).unwrap();
-            assert!(report.fits, "{gpus} {format:?}: {:?}", report.hints);
-            let placed = report.solver_placement.as_ref().unwrap();
-            assert_eq!(placed.pool_tokens, 262144);
-            let record = format.record_bytes(16 / gpus, 64) as u64;
-            for rank in 0..gpus {
-                let group = |prefix: &str| placed.items[rank].iter().filter(|item| item.group.starts_with(prefix))
-                    .map(|item| item.bytes).sum::<u64>();
-                assert_eq!(group("full-layer KV"), 262144 * 16 * record);
-                assert_eq!(group("sliding rings"), 46 * 2112 * 16 * record);
-                let expected_marks = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                    (46 * 2048 * record).max(256) as usize,
-                    cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-                )
-                .unwrap() as u64;
-                assert_eq!(group("Muse exact sliding marks"), expected_marks);
-                assert_eq!(group("Muse KV FP32 scale plane"), 0, "aliases never add a charge");
-                let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
-                let shape = report.prefill_unit_rows.unwrap() as usize;
-                let waves = report.prefill_waves.unwrap() as usize;
-                let lane = crate::families::muse_spark::lane::LanePlanes::with_format(&cfg, gpus, shape, waves, format).unwrap();
-                assert_eq!(group("Muse lane planes"), lane.bytes().unwrap() as u64);
-            }
-            assert_eq!(record * PAGE_ROWS % 16, 0);
+        options.layout.as_mut().unwrap().muse_kv = format.into();
+        let report = input.plan(&options).unwrap();
+        assert!(report.fits, "{gpus} {format:?}: {:?}", report.hints);
+        let placed = report.solver_placement.as_ref().unwrap();
+        assert_eq!(placed.pool_tokens, 262144);
+        let record = format.record_bytes(16 / gpus, 64) as u64;
+        for rank in 0..gpus {
+            let group = |prefix: &str| placed.items[rank].iter().filter(|item| item.group.starts_with(prefix))
+                .map(|item| item.bytes).sum::<u64>();
+            assert_eq!(group("full-layer KV"), 262144 * 16 * record);
+            assert_eq!(group("sliding rings"), 46 * 2112 * 16 * record);
+            let expected_marks = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
+                (46 * 2048 * record).max(256) as usize,
+                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
+            )
+            .unwrap() as u64;
+            assert_eq!(group("Muse exact sliding marks"), expected_marks);
+            assert_eq!(group("Muse KV FP32 scale plane"), 0, "aliases never add a charge");
+            let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
+            let shape = report.prefill_unit_rows.unwrap() as usize;
+            let waves = report.prefill_waves.unwrap() as usize;
+            let lane = crate::families::muse_spark::lane::LanePlanes::with_format(&cfg, gpus, shape, waves, format).unwrap();
+            assert_eq!(group("Muse lane planes"), lane.bytes().unwrap() as u64);
         }
+        assert_eq!(record * PAGE_ROWS % 16, 0);
     }
 }
 

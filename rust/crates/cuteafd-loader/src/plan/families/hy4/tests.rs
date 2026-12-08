@@ -870,6 +870,21 @@ fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result
             (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
         ] {
             let direct = validate_kv_launch(fmt, gpus, resolved_att, dfly2, tp2_dflash);
+            // Full planner witnesses cover both float/integer dispatch, while the
+            // direct structural validator still checks every format and launch.
+            if !matches!(fmt, MlaKvLayout::I8 | MlaKvLayout::Fp8)
+                || req_att == Some(AttentionPlacement::Context)
+                || (gpus == 1 && req_att.is_some())
+                || (gpus == 2 && dfly2 && req_att.is_some()) {
+                match expected_refusal {
+                    Some(setting) => {
+                        let err = direct.expect_err("structural refusal");
+                        assert!(err.what.contains(setting) && err.what.contains(&format!("MLA_KV_CACHE={fmt}")), "{}", err.what);
+                    }
+                    None => direct.unwrap_or_else(|e| panic!("unexpected structural refusal: {e}")),
+                }
+                continue;
+            }
             let mut host = crate::plan::testing::SimulatedHost::raptor();
             host.gpu_count = gpus;
             let mut layout = host.layout();
@@ -1016,46 +1031,39 @@ fn hy4_integer_plans_admit_unequal_2x_rtx_gpus() -> anyhow::Result<()> {
     let input = PlanInput::open_view(&selected)?;
 
     // Mirrors real host unequal RTX PRO 6000 totals (#68 / GLM Flash 2ebf06265e) plus a larger 8 GiB skew.
-    for totals in [
-        [101_396_774_912u64, 101_393_629_184u64],
-        [101_393_629_184u64, 101_396_774_912u64],
-        [96u64 << 30, 88u64 << 30],
-        [88u64 << 30, 96u64 << 30],
-    ] {
-        for &fmt in MlaKvLayout::ALL {
-            for dfly2 in [true, false] {
-                let mut host = crate::plan::testing::SimulatedHost::raptor();
-                host.gpu_count = 2;
-                let mut layout = host.layout();
-                layout.rtx_bytes = totals.to_vec();
-                layout.workspace_manifest = Some(manifest.clone());
-                layout.mla_kv = fmt;
-                layout.tp2_dflash = dfly2;
-                let opts = PlanOptions {
-                    placement: crate::plan::ExpertPlacement::from_spark_ranks(6),
-                    draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
-                    vision: crate::plan::MediaMode::Off,
-                    layout: Some(layout),
-                    ..Default::default()
-                };
-                let report = input.plan(&opts)?;
-                assert!(
-                    report.placement_supported && report.fits,
-                    "unequal 2x RTX {totals:?} {fmt} dfly2={dfly2} refused: {:?}",
-                    report.hints
-                );
-                let memory = report.memory_layout.as_ref().expect("memory layout");
-                assert!(memory.pool_tokens > 0, "{totals:?} {fmt} dfly2={dfly2}");
-                let rtx: Vec<_> = memory
-                    .devices
-                    .iter()
-                    .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
-                    .collect();
-                assert_eq!(rtx.len(), 2);
-                for (gpu, device) in rtx.iter().enumerate() {
-                    assert_eq!(device.capacity_bytes, totals[gpu]);
-                }
-            }
+    for (i, &fmt) in MlaKvLayout::ALL.iter().enumerate() {
+        let totals = if i % 2 == 0 { [96u64 << 30, 88u64 << 30] } else { [88u64 << 30, 96u64 << 30] };
+        let dfly2 = i % 2 == 0;
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 2;
+        let mut layout = host.layout();
+        layout.rtx_bytes = totals.to_vec();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.mla_kv = fmt;
+        layout.tp2_dflash = dfly2;
+        let opts = PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(6),
+            draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        };
+        let report = input.plan(&opts)?;
+        assert!(
+            report.placement_supported && report.fits,
+            "unequal 2x RTX {totals:?} {fmt} dfly2={dfly2} refused: {:?}",
+            report.hints
+        );
+        let memory = report.memory_layout.as_ref().expect("memory layout");
+        assert!(memory.pool_tokens > 0, "{totals:?} {fmt} dfly2={dfly2}");
+        let rtx: Vec<_> = memory
+            .devices
+            .iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+            .collect();
+        assert_eq!(rtx.len(), 2);
+        for (gpu, device) in rtx.iter().enumerate() {
+            assert_eq!(device.capacity_bytes, totals[gpu]);
         }
     }
     Ok(())

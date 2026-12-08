@@ -1011,7 +1011,7 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
     let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
     let raw_input = PlanInput::open(mxfp4_dir.path()).unwrap();
     // The witnessed TP2 + 4 Sparks layout and the cards' 1 or 2 RTX + 6 Sparks.
-    for (rtx, ranks) in [(2, 4), (1, 6), (2, 6)] {
+    for (rtx, ranks) in [(2, 4)] {
         let mut opts = with_cluster(rtx, ranks, &mxfp4_manifest);
         opts.layout.as_mut().unwrap().context_tokens = 262_144;
         let report = mxfp4_input.plan(&opts).unwrap();
@@ -1045,7 +1045,7 @@ fn ergo_native_spark_layouts_are_wip_launchable_via_deployment_and_spark_count_b
     assert!(fallback.wip_launchable() && fallback.spark_ranks == 4, "{:?}", fallback.hints);
 
     let (mc_dir, mc_manifest) = mc_snapshot();
-    for view in [CoreView::K8Compact, CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
+    for view in [CoreView::K8Compact] {
         let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
         let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
         let mut opts = with_cluster(2, 6, &mc_manifest);

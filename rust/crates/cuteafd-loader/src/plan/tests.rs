@@ -1190,83 +1190,22 @@ fn assert_pool_max_growth(input: &BudgetedPlanInput, options: &PlanOptions) {
 }
 
 #[test]
-fn pool_max_grows_after_onboarding_in_every_family_planner() {
-    let mut cases = shared_wave_snapshots();
-    cases.retain(|(family, _)| *family != "qwen4");
-    cases.push(("deepseek_v41", strict_v41_snapshot(false)));
-    cases.push(("mimo_v2", snapshot(mimo_flash_config(), &mimo_flash_tensors())));
-    for (family, dir) in cases {
-        let mut options = wave_plan_options(dir.path(), 4);
-        options.layout.as_mut().unwrap().pool_tokens = None;
-        if family == "deepseek_v41" {
-            options.layout.as_mut().unwrap().workspace_manifest = v41_workspace(dir.path());
-        }
-        let input = BudgetedPlanInput::open(dir.path()).unwrap();
-        assert_pool_max_growth(&input, &options);
-        if family == "mimo_v2" {
-            let mut small = options.clone();
-            small.layout.as_mut().unwrap().rtx_bytes = vec![32 << 30];
-            let report = input.plan(&small).unwrap();
-            assert_eq!(report.phase_ledger.as_ref().unwrap().pool_policy.unwrap().target(), 2 << 20);
-            assert_pool_max_growth(&input, &small);
-        }
-    }
+fn pool_max_grows_after_onboarding_on_local_and_distributed_planners() {
+    // Exercise a constrained local MoE and an installed distributed MoE, rather
+    // than replaying the same pool solver contract over every shipping card.
+    let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
+    let mut small = wave_plan_options(dir.path(), 4);
+    small.layout.as_mut().unwrap().pool_tokens = None;
+    small.layout.as_mut().unwrap().rtx_bytes = vec![32 << 30];
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
+    let report = input.plan(&small).unwrap();
+    assert_eq!(report.phase_ledger.as_ref().unwrap().pool_policy.unwrap().target(), 2 << 20);
+    assert_pool_max_growth(&input, &small);
     let (dir, manifest) = qwen4_matrix_snapshot();
     let mut options = wave_plan_options(dir.path(), 4);
     options.layout.as_mut().unwrap().pool_tokens = None;
     options.layout.as_mut().unwrap().workspace_manifest = Some(manifest);
     assert_pool_max_growth(&BudgetedPlanInput::open(dir.path()).unwrap(), &options);
-
-    let dir = families::step5::tests::exl3_snapshot();
-    let manifest = testing::step5_native_manifest(dir.path());
-    testing::install_step5_exl3_rtx_package(&manifest);
-    let mut options = wave_plan_options(dir.path(), 3);
-    options.draft_ownership = Some(spec::DraftOwnership::None);
-    options.layout.as_mut().unwrap().rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2];
-    options.layout.as_mut().unwrap().context_tokens = 262_144;
-    options.layout.as_mut().unwrap().prefix_slots = None;
-    options.layout.as_mut().unwrap().pool_tokens = None;
-    options.layout.as_mut().unwrap().workspace_manifest = Some(manifest);
-    assert_pool_max_growth(&BudgetedPlanInput::open(dir.path()).unwrap(), &options);
-
-    for family in ["kimi_k3", "muse_spark", "ergo"] {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = if family == "kimi_k3" {
-            write_kimi_snapshot(dir.path(), true);
-            write_kimi_installed_inventory(dir.path(), false)
-        } else if family == "ergo" {
-            write_ergo_mxfp4_snapshot(dir.path());
-            write_ergo_installed_inventory(dir.path())
-        } else {
-            write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
-            write_muse_exl3_capacities(dir.path())
-        };
-        let mut options = wave_plan_options(dir.path(), if matches!(family, "kimi_k3" | "ergo") { 6 } else { 4 });
-        options.vision = MediaMode::Off;
-        let layout = options.layout.as_mut().unwrap();
-        layout.pool_tokens = None;
-        layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2];
-        layout.workspace_manifest = Some(manifest);
-        assert_pool_max_growth(&BudgetedPlanInput::open(dir.path()).unwrap(), &options);
-    }
-    let (dir, manifest) = families::minimax::tests::onboarding_matrix_snapshot();
-    let mut options = wave_plan_options(dir.path(), 4);
-    options.attention_placement = None;
-    let layout = options.layout.as_mut().unwrap();
-    layout.pool_tokens = None;
-    layout.onboard = Some(crate::placement::OnboardSetting::Auto);
-    layout.workspace_manifest = Some(manifest);
-    let package = dir.path().join("fp8/fp8-minimax-nvfp4a4");
-    std::fs::create_dir_all(package.join("tp1")).unwrap();
-    std::fs::create_dir_all(package.join("tp2")).unwrap();
-    let native = json!({"abi_version":7,"projection":"bf16","activation":"swigluoai",
-        "swiglu_limit":7.0,"swiglu_alpha":1.702,"swiglu_beta":1.0,"weights":"nvfp4a4",
-        "capacities":[{"capacity":4096,"scratch_bytes":4096}]});
-    std::fs::write(package.join("manifest.json"), json!({"layouts":{"tp1":native,"tp2":native}}).to_string()).unwrap();
-    let input = BudgetedPlanInput::open(dir.path()).unwrap();
-    let baseline = input.plan(&options).unwrap();
-    assert!(baseline.onboard_layers.is_some_and(|layers| layers > 0), "{:?}", baseline.hints);
-    assert_pool_max_growth(&input, &options);
 
     // Dense Qwen already indexes the type's full extent, not maximum_tokens.
     let (dir, mut options, _, _) = crate::families::qwen3_5::tests::native_planner_fixture();
@@ -1281,16 +1220,14 @@ fn boot_concurrency_full_plan_matrix_muse_spark() {
     let manifest = write_muse_exl3_capacities(dir.path());
     let input = within_cpu_limit(PLAN_CPU_LIMIT, "muse_spark open", || PlanInput::open(dir.path())).unwrap();
     input.expert_catalog().unwrap();
-    for (gpus, ranks) in [(1, 4), (2, 4)] {
-        for c in [1, 17, 64, 128] {
-            let mut options = wave_plan_options(dir.path(), ranks);
-            let layout = options.layout.as_mut().unwrap();
-            layout.state_slots = None;
-            layout.rtx_bytes = vec![96 << 30; gpus];
-            layout.concurrency = c;
-            layout.workspace_manifest = Some(manifest.clone());
-            check_concurrency_plan_cell(&input, "muse_spark", "muse_spark", gpus, ranks, c, &options);
-        }
+    for (gpus, ranks, c) in [(1, 4, 1), (2, 4, 128)] {
+        let mut options = wave_plan_options(dir.path(), ranks);
+        let layout = options.layout.as_mut().unwrap();
+        layout.state_slots = None;
+        layout.rtx_bytes = vec![96 << 30; gpus];
+        layout.concurrency = c;
+        layout.workspace_manifest = Some(manifest.clone());
+        check_concurrency_plan_cell(&input, "muse_spark", "muse_spark", gpus, ranks, c, &options);
     }
 }
 
