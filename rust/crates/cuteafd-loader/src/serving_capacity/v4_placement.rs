@@ -188,7 +188,7 @@ mod tp2_tests {
                         serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
                     }).collect::<Vec<_>>();
                     manifests.sort_by_key(|m| m["capacity"].as_u64().unwrap());
-                    assert_eq!(manifests.len(), 8, "published TP2 EXL3 capacity ladder");
+                    assert_eq!(manifests.len(), 9, "published TP2 EXL3 capacity ladder (incl. #434 m128)");
                     super::super::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap()
                         + 4096 * catalog.routed_experts().hidden as u64 * 4
                 };
