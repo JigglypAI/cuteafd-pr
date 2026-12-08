@@ -4566,7 +4566,7 @@ def inline_check_error(error, host, what, instance=None):
     lines, never the whole script. A foreign owner marker names the instance, the
     owning task and the remedy."""
     stderr = (error.stderr or '').strip()
-    foreign = re.search(r'foreign WIP owner[^\n]*?task=(\S+)', stderr)
+    foreign = re.search(r'^AssertionError: foreign WIP owner[^\n]*?task=(\S+)', stderr, re.M)
     if foreign:
         return ValueError(f'{host}: WIP root wip-{instance} is owned by task {foreign.group(1)}; use a fresh instance name '
                           '(--instance or the kit\'s instance setting); do not edit or remove another task\'s marker')

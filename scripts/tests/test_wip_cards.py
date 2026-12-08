@@ -302,3 +302,17 @@ def test_throttled_cells_excluded_from_medians_pairs_and_matched_ratio(tmp_path)
     r_rows[1]['throttle'] = {'C1': {'verdict': 'unknown'}}
     c1_none = next(p for p in cards.summary_math(r_rows, ['base', 'cand'], ('C1',))[1])
     assert c1_none['matched_ratio'] is None and c1_none['pairs'] == 0
+
+
+@pytest.mark.parametrize('label', ['', ' (pre-PeerSwarm marker)'])
+def test_inline_check_error_names_foreign_owner_from_traceback(label):
+    import subprocess
+    stderr = (
+        'Traceback (most recent call last):\n'
+        '  File "<string>", line 9, in <module>\n'
+        f"    assert got==owner, 'foreign WIP owner{label} task='+str(got.get('task') if isinstance(got,dict) else got)\n"
+        '           ^^^^^^^^^^\n'
+        f'AssertionError: foreign WIP owner{label} task=other-task\n')
+    error = subprocess.CalledProcessError(1, 'python3', stderr=stderr)
+    message = str(cards.inline_check_error(error, 'raptor', 'owner', 'x'))
+    assert 'owned by task other-task;' in message
