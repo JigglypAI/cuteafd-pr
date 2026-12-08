@@ -116,6 +116,7 @@ pub(super) fn build_shape(
         mtp: opts.native_mtp_layers > 0,
         mtp_on_sparks: false,
         graphs: opts.decode_graphs,
+        live_core: opts.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On,
         prefill_rows,
         prefill_waves,
         decode_rows: DECODE_ROWS,
@@ -241,6 +242,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let mut host_for_refusal = None;
     let context_for_refusal = shape.context_pin.unwrap_or_else(|| model.max_context());
     let result = (|| -> anyhow::Result<_> {
+        model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
+            report.vision == crate::plan::MediaMode::Off, &expert, &core)?;
         let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
             shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
         let entries = opts.prefix_entries(cfg.family_id());

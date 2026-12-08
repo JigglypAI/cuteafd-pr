@@ -212,6 +212,19 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
         return Ok(());
     }
+    // Qualification is text-only intent, not an Auto encoder's eventual fallback.
+    // The launcher preserves this decision when its encoder plan resolves Auto to Off.
+    if opened.cfg.architecture == Qwen4Architecture::Moe && vision != cuteafd_loader::plan::MediaMode::Off {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        match args.decode_graph_buckets {
+            DecodeGraphBuckets::Auto => args.decode_graph_buckets = DecodeGraphBuckets::Off,
+            DecodeGraphBuckets::On => {
+                let _ = ready.send(Err(anyhow::anyhow!("Qwen4 MoE live decode requires explicit vision off")));
+                return Ok(());
+            }
+            DecodeGraphBuckets::Off => {}
+        }
+    }
     args.serving_encoder = match super::media::ReadyVision::plan(
         &args, opened.cfg.architecture, vision, remote.as_ref(),
     ) {
@@ -426,8 +439,8 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         _pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<crate::shared::token_io::DeviceLogits>> {
         self.engine.verify_device_ungraphed(sequences, false)
     }
-    fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {
-        rows
+    fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
+        self.engine.last_verify_rows(rows, speculative)
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         self.engine.verify_attention_trace(contexts, rows)

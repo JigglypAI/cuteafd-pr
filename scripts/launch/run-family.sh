@@ -2190,6 +2190,14 @@ case $family in
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
+# Qwen4 MoE's live census is text-only. Preserve the exact graph owner if
+# encoder Auto later solves to Off; planner and daemon must not price different owners.
+if [[ "$family" == qwen4_moe && "$vision" != off ]]; then
+  case "$decode_graph_buckets" in
+    ""|auto) decode_graph_buckets=off ;;
+    on) release_die "Qwen4 MoE live decode requires VISION=off" ;;
+  esac
+fi
 if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
@@ -2994,6 +3002,10 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
+  fi
+  if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
+    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
+    [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
   fi
   if [[ "$family" == qwen4 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$kv_cache")
