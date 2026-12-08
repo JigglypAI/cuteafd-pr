@@ -42,15 +42,25 @@ static UNREGISTERED_THP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Total bytes of in-progress [`ThpHostArena`] memory headroom reserved after admission under
 /// `THP_ADMISSION_LOCK`:
-/// - Pre-fault arena bytes (`bytes`), released immediately after base-page fault-in completes
-///   (once `/proc/meminfo`'s `MemAvailable` and `MemFree` reflect the resident pages;
-///   `Committed_AS` is charged earlier at `mprotect` RW mapping setup).
+/// - Pre-fault arena bytes (`bytes`), released immediately after `write_volatile` base-page
+///   fault-in completes (once `/proc/meminfo`'s `MemAvailable` and `MemFree` reflect the resident
+///   pages).
 /// - Collapse scratch bytes (`REMOTE_ARENA_THP_BYTES`, 2 MiB), retained until `MADV_COLLAPSE`
 ///   completes (or initial `smaps` proves no collapse is needed) so concurrent admissions cannot
 ///   consume the compaction headroom budgeted by `check_thp_admission_locked`.
 ///
 /// Subtracted from live `/proc/meminfo` headroom (`admissible_bytes` and `commit_available_bytes`)
 /// so concurrent allocations cannot double-spend uncommitted RAM or collapse scratch.
+///
+/// **Deliberate conservative window under `overcommit_memory=2`:** Linux charges `Committed_AS`
+/// earlier at `mprotect(PROT_READ | PROT_WRITE)`, whereas `IN_FLIGHT_THP_RESERVATION_BYTES` holds
+/// the arena's `bytes` until `write_volatile` fault-in finishes. Between `mprotect(RW)` and the
+/// end of `write_volatile` fault-in, those arena bytes are therefore deliberately double-counted
+/// on the `overcommit=2` commit check (`Committed_AS` already charged at `mprotect` plus
+/// `IN_FLIGHT_THP_RESERVATION_BYTES`). This brief window is intentionally conservative: it can
+/// never double-spend commit headroom or risk `ENOMEM`, avoids splitting a second counter across
+/// `mprotect`, and drops immediately once fault-in completes (before `MADV_COLLAPSE`, `smaps`, or
+/// steady state).
 static IN_FLIGHT_THP_RESERVATION_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn thp_admission_lock() -> MutexGuard<'static, ()> {
@@ -839,10 +849,17 @@ impl ThpHostArena {
     /// injectable [`ThpSystem`] probe. Checks admission and reserves both `UNREGISTERED_THP_BYTES`
     /// and `IN_FLIGHT_THP_RESERVATION_BYTES` (`bytes` + `collapse_scratch_bytes`) under
     /// [`THP_ADMISSION_LOCK`], releases the lock across slow `mmap`/fault-in/`MADV_COLLAPSE`/
-    /// `smaps` work, releases the arena pre-fault reservation right after fault-in (so already-
-    /// resident pages are not double-counted against `/proc/meminfo`), retains the 2 MiB collapse
-    /// scratch reservation until `MADV_COLLAPSE` finishes (or initial `smaps` confirms 100% 2 MiB
-    /// PMDs), and rolls back cleanly on any failure.
+    /// `smaps` work, releases the arena pre-fault reservation right after `write_volatile`
+    /// fault-in (so already-resident pages are not double-counted against `/proc/meminfo`),
+    /// retains the 2 MiB collapse scratch reservation until `MADV_COLLAPSE` finishes (or initial
+    /// `smaps` confirms 100% 2 MiB PMDs), and rolls back cleanly on any failure.
+    ///
+    /// Between `mprotect(PROT_READ | PROT_WRITE)` and the end of `write_volatile` fault-in, arena
+    /// bytes are deliberately double-counted on the `overcommit_memory=2` commit check
+    /// (`Committed_AS` is already charged at `mprotect(RW)` while
+    /// `IN_FLIGHT_THP_RESERVATION_BYTES` remains held until fault-in completes). This brief window
+    /// is intentionally conservative — it can never double-spend commit headroom or risk `ENOMEM`
+    /// — and drops immediately after fault-in completes.
     #[track_caller]
     pub fn allocate_with_system(
         tag: Tag,
@@ -966,11 +983,13 @@ impl ThpHostArena {
         after_fault_in();
 
         // All base pages are now resident and reflected in `/proc/meminfo`'s `MemAvailable` and
-        // `MemFree` (`Committed_AS` was already charged at `mprotect` RW mapping setup). Release
-        // the arena's pre-fault reservation now so concurrent allocations do not double-count
-        // already-faulted pages against `/proc/meminfo`, while keeping `collapse_scratch_guard`
-        // (2 MiB) reserved until `MADV_COLLAPSE` completes (or initial `smaps` proves no collapse
-        // is needed) so concurrent admissions cannot consume our compaction headroom.
+        // `MemFree` (`Committed_AS` was already charged at `mprotect(RW)`). Release the arena's
+        // pre-fault reservation now — ending the brief conservative `overcommit=2` double-count
+        // window between `mprotect(RW)` and fault-in completion — so concurrent allocations do not
+        // double-count already-faulted pages against `/proc/meminfo`, while keeping
+        // `collapse_scratch_guard` (2 MiB) reserved until `MADV_COLLAPSE` completes (or initial
+        // `smaps` proves no collapse is needed) so concurrent admissions cannot consume our
+        // compaction headroom.
         drop(arena_in_flight_guard);
 
         // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
@@ -1779,17 +1798,24 @@ Committed_AS:    10000000 kB\n"
             assert_eq!(unregistered_thp_bytes(), 0);
         }
 
-        // Case C: Two-stage release with dynamic `/proc/meminfo` accounting (`MemAvailable` drops
-        // and `Committed_AS` rises by `faulted_kib` once fault-in runs):
-        // 1) After fault-in completes and while `MADV_COLLAPSE` is in progress, the arena's own
-        //    2 MiB pre-fault reservation has dropped while the 2 MiB collapse scratch stays
-        //    reserved (`in_flight_thp_reservation_bytes() == thp`), blocking a concurrent
-        //    allocation from stealing collapse headroom (`4952 - 2048 = 2904 < 4184 KiB`).
+        // Case C: Two-stage release with dynamic `/proc/meminfo` accounting matching Linux kernel
+        // timing (`Committed_AS` rises by `committed_kib` at `mprotect(RW)` before fault-in, while
+        // `MemAvailable`/`MemFree` drop by `faulted_kib` once `write_volatile` fault-in completes):
+        // 0) Between `mprotect(RW)` and `write_volatile` fault-in, `Committed_AS` has already
+        //    risen by 2 MiB while `MemAvailable`/`MemFree` remain at 7000 kB and
+        //    `IN_FLIGHT_THP_RESERVATION_BYTES` still holds `2 * thp` (arena + collapse scratch),
+        //    exercising the brief conservative `overcommit=2` double-count window
+        //    (`commit_available_bytes == 0`).
+        // 1) After fault-in completes and while `MADV_COLLAPSE` is in progress, `MemAvailable`/
+        //    `MemFree` have dropped by 2 MiB and the arena's own 2 MiB pre-fault reservation has
+        //    dropped while the 2 MiB collapse scratch stays reserved
+        //    (`in_flight_thp_reservation_bytes() == thp`), blocking a concurrent allocation from
+        //    stealing collapse headroom (`4952 - 2048 = 2904 < 4184 KiB`).
         // 2) Immediately after `MADV_COLLAPSE` completes — while thread 1 is still paused inside
         //    post-collapse `smaps` verification before returning — `in_flight_thp_reservation_bytes()`
         //    drops to 0. Thread 2 observes the post-fault dynamic `/proc/meminfo` (`MemAvailable =
         //    4952 kB >= 4184 kB`, `CommitLimit - Committed_AS = 2048 kB >= 2048 kB`) and succeeds,
-        //    proving zero double-counting of thread 1's already-faulted pages.
+        //    proving zero double-counting of thread 1's already-committed/faulted pages.
         {
             const INITIAL_MEM_AVAILABLE_KIB: u64 = 7000;
             const INITIAL_COMMITTED_AS_KIB: u64 = 10_000_000;
@@ -1797,10 +1823,12 @@ Committed_AS:    10000000 kB\n"
 
             let mut base_sys = FakeThpSystem::synthetic_thp();
             base_sys.overcommit = 2;
+            let committed_kib = AtomicU64::new(0);
             let faulted_kib = AtomicU64::new(0);
 
             struct DynamicMeminfoSys<'a> {
                 inner: &'a FakeThpSystem,
+                committed_kib: &'a AtomicU64,
                 faulted_kib: &'a AtomicU64,
             }
             impl ThpSystem for DynamicMeminfoSys<'_> {
@@ -1808,9 +1836,10 @@ Committed_AS:    10000000 kB\n"
                 fn read_thp_enabled(&self) -> Result<String, ThpArenaError> { self.inner.read_thp_enabled() }
                 fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> { self.inner.read_hpage_pmd_size() }
                 fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+                    let committed_delta = self.committed_kib.load(Ordering::Acquire);
                     let faulted = self.faulted_kib.load(Ordering::Acquire);
                     let avail = INITIAL_MEM_AVAILABLE_KIB.saturating_sub(faulted);
-                    let committed = INITIAL_COMMITTED_AS_KIB.saturating_add(faulted);
+                    let committed = INITIAL_COMMITTED_AS_KIB.saturating_add(committed_delta);
                     Ok(format!(
                         "MemTotal:       196608000 kB\n\
                          MemFree:        {avail} kB\n\
@@ -1835,9 +1864,12 @@ Committed_AS:    10000000 kB\n"
 
             let dynamic_sys = DynamicMeminfoSys {
                 inner: &base_sys,
+                committed_kib: &committed_kib,
                 faulted_kib: &faulted_kib,
             };
 
+            let entered_after_mprotect = AtomicBool::new(false);
+            let release_after_mprotect = AtomicBool::new(false);
             let entered_collapse = AtomicBool::new(false);
             let release_collapse = AtomicBool::new(false);
             let entered_post_collapse_smaps = AtomicBool::new(false);
@@ -1908,20 +1940,64 @@ Committed_AS:    10000000 kB\n"
                         RemoteArenaOwner::Kv.tag(),
                         REMOTE_ARENA_THP_BYTES,
                         &pausing,
-                        || {},
+                        || {
+                            // Models Linux charging Committed_AS at mprotect(PROT_READ|PROT_WRITE),
+                            // before write_volatile base-page fault-in updates MemAvailable/MemFree.
+                            committed_kib.fetch_add(thp_kib, Ordering::AcqRel);
+                            entered_after_mprotect.store(true, Ordering::Release);
+                            wait_for_flag(
+                                &release_after_mprotect,
+                                "case_c.release_after_mprotect",
+                            );
+                        },
                         || {
                             faulted_kib.fetch_add(thp_kib, Ordering::AcqRel);
                         },
                     )
                 });
+                let _release_mprotect_guard = ReleaseOnDrop(&release_after_mprotect);
                 let _release_collapse_guard = ReleaseOnDrop(&release_collapse);
                 let _release_smaps_guard = ReleaseOnDrop(&release_post_collapse_smaps);
+
+                // Phase 0: Thread 1 has completed mprotect(RW) (Committed_AS = 10_002_048 kB,
+                // MemAvailable/MemFree still 7000 kB) and is paused before write_volatile
+                // fault-in: the deliberate conservative double-count (Committed_AS + 2 * thp
+                // in-flight reservation) saturates commit_available_bytes to 0 and blocks
+                // concurrent admission under overcommit=2.
+                wait_for_worker_flag(
+                    &entered_after_mprotect,
+                    &handle,
+                    "case_c.entered_after_mprotect",
+                );
+                assert_eq!(committed_kib.load(Ordering::Acquire), thp_kib);
+                assert_eq!(faulted_kib.load(Ordering::Acquire), 0);
+                assert_eq!(in_flight_thp_reservation_bytes(), 2 * thp);
+                assert_eq!(unregistered_thp_bytes(), thp);
+                let during_prefault = ThpHostArena::allocate_with_system(
+                    RemoteArenaOwner::Engram.tag(),
+                    REMOTE_ARENA_THP_BYTES,
+                    &dynamic_sys,
+                )
+                .err();
+                assert!(
+                    matches!(
+                        during_prefault,
+                        Some(ThpArenaError::InsufficientHeadroom {
+                            overcommit_mode: 2,
+                            commit_available_bytes: 0,
+                            ..
+                        })
+                    ),
+                    "mprotect-to-fault-in window must conservatively block concurrent admission under overcommit=2, got {during_prefault:?}"
+                );
+                release_after_mprotect.store(true, Ordering::Release);
 
                 // Phase 1: Thread 1 has finished fault-in (dynamic meminfo now reflects
                 // MemAvailable = 4952 kB, Committed_AS = 10_002_048 kB) and is paused inside
                 // MADV_COLLAPSE: arena bytes are released while 2 MiB collapse scratch stays
                 // reserved (`thp`), blocking a concurrent allocation from consuming collapse RAM.
                 wait_for_worker_flag(&entered_collapse, &handle, "case_c.entered_collapse");
+                assert_eq!(committed_kib.load(Ordering::Acquire), thp_kib);
                 assert_eq!(faulted_kib.load(Ordering::Acquire), thp_kib);
                 assert_eq!(in_flight_thp_reservation_bytes(), thp);
                 assert_eq!(unregistered_thp_bytes(), thp);
@@ -1938,8 +2014,8 @@ Committed_AS:    10000000 kB\n"
 
                 // Phase 2: Release MADV_COLLAPSE and pause inside post-collapse smaps verification
                 // (still before thread 1 returns): collapse scratch has dropped to 0, dynamic
-                // meminfo reflects thread 1's faulted 2 MiB (4952 kB MemAvailable, 2048 kB
-                // CommitLimit headroom), and thread 2 MUST succeed without double-counting.
+                // meminfo reflects thread 1's committed + faulted 2 MiB (4952 kB MemAvailable,
+                // 2048 kB CommitLimit headroom), and thread 2 MUST succeed without double-counting.
                 release_collapse.store(true, Ordering::Release);
                 wait_for_worker_flag(
                     &entered_post_collapse_smaps,
@@ -1952,7 +2028,9 @@ Committed_AS:    10000000 kB\n"
                     RemoteArenaOwner::Engram.tag(),
                     REMOTE_ARENA_THP_BYTES,
                     &dynamic_sys,
-                    || {},
+                    || {
+                        committed_kib.fetch_add(thp_kib, Ordering::AcqRel);
+                    },
                     || {
                         faulted_kib.fetch_add(thp_kib, Ordering::AcqRel);
                     },
@@ -1972,6 +2050,8 @@ Committed_AS:    10000000 kB\n"
                 let arena1 = handle.join().unwrap().unwrap();
                 (arena1, arena2)
             });
+            assert_eq!(committed_kib.load(Ordering::Acquire), 2 * thp_kib);
+            assert_eq!(faulted_kib.load(Ordering::Acquire), 2 * thp_kib);
             assert_eq!(smaps_calls.load(Ordering::Acquire), 2);
             assert_eq!(in_flight_thp_reservation_bytes(), 0);
             assert_eq!(unregistered_thp_bytes(), 2 * thp);

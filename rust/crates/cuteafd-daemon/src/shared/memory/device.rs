@@ -180,8 +180,8 @@ impl<'a> Allocation<'a> {
     #[track_caller]
     pub fn dmabuf_exportable(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
-        let raw_bytes = super::dmabuf_raw_bytes(logical_bytes)?;
         let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let raw_bytes = super::dmabuf_raw_bytes_for_align(logical_bytes, page_bytes)?;
         let mut raw = device.run(|| device.library.alloc_device_buffer(raw_bytes, tag))?;
         let interior = match cuteafd_core::remote_arena::dmabuf_interior_range(
             raw.ptr as usize,
@@ -336,6 +336,7 @@ mod allocation_lifetime_tests {
             let expected_export = dmabuf_aligned_export_bytes(logical, align)?;
             let expected_raw = dmabuf_overalloc_bytes(logical, align)?;
             assert_eq!(super::dmabuf_raw_bytes(logical)?, expected_raw);
+            assert_eq!(super::dmabuf_raw_bytes_for_align(logical, align)?, expected_raw);
 
             let alloc = Allocation::dmabuf_exportable(device, logical, tag)?;
             assert_eq!(alloc.buffer.ptr as usize % align, 0);

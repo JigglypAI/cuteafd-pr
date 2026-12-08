@@ -62,14 +62,22 @@ pub(crate) mod push_native;
 pub(crate) mod push_qwen4moe;
 
 /// Single source of truth for the raw physical device allocation size backing a GPUDirect
+/// dma-buf exportable buffer for an already-queried `page_bytes` alignment from
+/// `dmabuf_export_align()`. Used by [`dmabuf_raw_bytes`], `Allocation::dmabuf_exportable`, and
+/// `DeviceAllocation::dmabuf_exportable` so alignment and raw allocation size come from one query.
+pub(crate) fn dmabuf_raw_bytes_for_align(logical_bytes: usize, page_bytes: usize) -> Result<usize> {
+    cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
+        .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))
+}
+
+/// Single source of truth for the raw physical device allocation size backing a GPUDirect
 /// dma-buf exportable buffer (`Allocation::dmabuf_exportable` and
 /// `DeviceAllocation::dmabuf_exportable`). Pins alignment via `dmabuf_export_align()`, so
 /// coordinator hosts with `> 4 KiB` page sizes fail closed rather than silently diverging from
 /// planner/loader admission budgets.
 pub(crate) fn dmabuf_raw_bytes(logical_bytes: usize) -> Result<usize> {
     let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
-    cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical_bytes, page_bytes)
-        .map_err(|e| anyhow::anyhow!("dma-buf allocation size failed: {e}"))
+    dmabuf_raw_bytes_for_align(logical_bytes, page_bytes)
 }
 
 pub(crate) struct DeviceAllocation<'a> {
@@ -123,8 +131,8 @@ impl<'a> DeviceAllocation<'a> {
     /// in `self.buffer` while tracking and freeing the exact raw allocation in `memory_ledger`.
     #[track_caller]
     pub(crate) fn dmabuf_exportable(library: &'a NativeLibrary, logical_bytes: usize, tag: Tag) -> Result<Self> {
-        let raw_bytes = dmabuf_raw_bytes(logical_bytes)?;
         let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let raw_bytes = dmabuf_raw_bytes_for_align(logical_bytes, page_bytes)?;
         let mut raw = library.alloc_device_buffer(raw_bytes, tag)?;
         let interior = match cuteafd_core::remote_arena::dmabuf_interior_range(
             raw.ptr as usize,
