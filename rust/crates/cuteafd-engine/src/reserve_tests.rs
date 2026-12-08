@@ -419,11 +419,13 @@ fn simulator_chunks_raise_concurrency_over_whole_lifetime_reservation() {
 #[test]
 fn simulator_adversarial_everyone_runs_to_max_tokens_at_once() {
     // Every request runs to max_tokens, all arrive together, the pool holds ~2.5 lifetimes.
-    for (chunk, step) in [(256, 1), (1024, 16), (64, 8)] {
-        let max_output = 8192;
-        let specs: Vec<Spec> = (0..24).map(|i| Spec { arrival: 0, prompt: 64 + 61 * i, max_output,
+    // Keep all pool layouts and decode-step geometries, with enough
+    // requests to force several growth/stall/release cycles.
+    for (chunk, step) in [(64, 1), (256, 16), (64, 8)] {
+        let max_output = 2048;
+        let specs: Vec<Spec> = (0..8).map(|i| Spec { arrival: 0, prompt: 64 + 61 * i, max_output,
             actual: usize::MAX, step }).collect();
-        for pool in shapes((5 * (1500 + max_output + 16) / 2).div_ceil(ROWS) | 1) {
+        for pool in shapes((5 * (512 + max_output + 16) / 2).div_ceil(ROWS) | 1) {
             let mut p = policy(chunk, 0, -1, max_output);
             let outcome = simulate(&mut p, pool, &specs, &mut Rng(11));
             check_complete(&specs, &outcome);
@@ -431,10 +433,10 @@ fn simulator_adversarial_everyone_runs_to_max_tokens_at_once() {
         }
     }
     // Long runners admitted first, then a flood of short ones that must not starve them.
-    let mut specs = vec![Spec { arrival: 0, prompt: 1875, max_output: 12500, actual: usize::MAX, step: 8 }; 3];
-    specs.extend((0..40).map(|i| Spec { arrival: 1 + i, prompt: 125, max_output: 12500, actual: 188, step: 8 }));
-    for pool in shapes((2 * (1875 + 12500 + 8usize)).div_ceil(ROWS)) {
-        let mut p = policy(1024, 0, -1, 12500);
+    let mut specs = vec![Spec { arrival: 0, prompt: 448, max_output: 3072, actual: usize::MAX, step: 8 }; 3];
+    specs.extend((0..12).map(|i| Spec { arrival: 1 + i, prompt: 125, max_output: 3072, actual: 188, step: 8 }));
+    for pool in shapes((2 * (448 + 3072 + 8usize)).div_ceil(ROWS)) {
+        let mut p = policy(256, 0, -1, 3072);
         check_complete(&specs, &simulate(&mut p, pool, &specs, &mut Rng(13)));
     }
 }

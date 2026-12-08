@@ -1005,10 +1005,12 @@ mod tests {
                 assert_eq!(kept.iter().filter(|n| n.starts_with("ml4_draft")).collect::<Vec<_>>(),
                     before.iter().filter(|n| n.starts_with("ml4_draft")).collect::<Vec<_>>(), "{family} {record}");
                 // Without any one of them, the launch is refused by that export's name.
+                // The full manifest was checked above. Exercise the missing-export
+                // contract over the relevant name inventory, not repeated clones
+                // of thousands of JSON descriptors belonging to unrelated families.
                 for export in selection.rename().keys() {
-                    let mut missing = published.clone();
-                    missing["programs"].as_array_mut().unwrap().retain(|p| p["name"] != export.as_str());
-                    assert_eq!(select_mla_record(family, record, names(&missing).iter().map(String::as_str)),
+                    let missing = pages.keys().filter(|name| *name != export).map(String::as_str);
+                    assert_eq!(select_mla_record(family, record, missing),
                         Err(MlaRecordError::Missing { record, export: export.clone() }));
                 }
             }

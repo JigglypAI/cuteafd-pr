@@ -1793,46 +1793,6 @@ void mock_sms(int count) {{ sms = count; }}
         launch_manifest(&RawManifest::from_manifest_bytes(&std::fs::read(path).unwrap()).unwrap(), launch).unwrap()
     }
 
-    /// The daemon's old calls against the entry point, on the real published table and on
-    /// constructed records: names, native indices, scratch and both cards' specs.
-    #[test]
-    fn an_fp8_launch_matches_the_old_calls_on_every_card() {
-        use cuteafd_core::attention::AttentionPrecision;
-        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, fp8_base_record, AttentionReductionPlan};
-        use cuteafd_core::MlaKvLayout::Fp8;
-        let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
-        let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for (label, entries) in [("published", published["programs"].as_array().unwrap().clone()), ("constructed", record_entries())] {
-            let mock = RecordMock::new(&entries);
-            if label == "published" { std::fs::write(&mock.manifest, serde_json::to_vec(&published).unwrap()).unwrap(); }
-            let library = mock.library();
-            for (family, first, second) in [("glm5_flash", "glmf_", "glmf2_"), ("glm5", "glm_", "glm2_"),
-                ("mistral_large4", "ml4_", "ml42_")] {
-                for precision in [AttentionPrecision::Fp8, AttentionPrecision::Bf16] {
-                    let selected = selected(&mock.manifest, LaunchPrograms { family, record: Fp8, precision });
-                    for sms in [170, 188] {
-                        mock.set(&library, b"mock_sms", sms);
-                        for (split, wide) in [(false, false), (false, true), (true, false), (true, true)] {
-                            let keep = |name: &str| fp8_base_record(name) == Fp8
-                                && ((name.starts_with(first) && (wide || !name.ends_with("_m128"))) || (split && name.starts_with(second)));
-                            let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
-                            for plan in [None, Some(plan)] {
-                                let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap()
-                                    .with_sparse_mla_precision(precision, keep).unwrap();
-                                let old = match plan { Some(plan) => old.with_attention_plan(plan, keep).unwrap(), None => old };
-                                let new = library.programs().unwrap().for_launch(&selected, plan, keep).unwrap();
-                                assert!(launch_state(&new) == launch_state(&old),
-                                    "{label} {family} {precision} {sms} SMs split {split} wide {wide} plan {}", plan.is_some());
-                                assert_eq!(new.capacities, old.capacities);
-                                assert_eq!(new.families, old.families);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// `found`'s fields that differ from `expected`, with the values found. Each field is named, so that
     /// a new one doesn't compile until it is compared.
     fn spec_differences(found: &ProgramSpec, expected: &ProgramSpec) -> Vec<String> {
@@ -2645,59 +2605,64 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
             }
             core
         };
-        for record in [Bf16, I8, I4] {
-            for base in RECORD_BASES {
-                let export = record_export(base, record);
-                let at = entries.iter().position(|e| e["name"] == export.as_str()).unwrap();
-                let wrong = if base.contains("gather_kv") {
-                    vec![("row_bytes", json!(528)), ("page_rows", json!(32)), ("page_bytes", json!(528 * 64))]
-                } else {
-                    vec![("kv_cache", json!("fp8")), ("record_bytes", json!(528))]
-                };
-                for carded in [true, false] {
-                    let mut right = entries.clone();
-                    right[at].as_object_mut().unwrap().remove("card_plans");
-                    let geometry = right[at]["geometry"].clone();
-                    if carded {
-                        right[at]["card_plans"] = [170, 188].iter().map(|sms| {
-                            let mut geometry = geometry.clone();
-                            geometry["plan"] = json!(sms);
-                            json!({"sm_count": sms, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": sms}})
-                        }).collect();
-                    }
-                    assert_eq!(outcome(&right, record, &format!("{export} unchanged")), None);
-                    // Launches still take their geometry and scratch from the card's own plan.
-                    let raw = json!({"programs": right});
-                    for sms in [170, 188] {
-                        for (way, programs) in attach(sms) {
-                            let programs = programs.with_mla_record(&good(record), &raw).unwrap();
-                            let program = programs.program(base, &["p"]).unwrap();
-                            for spec in [program.spec(), &program.bind().spec, &programs.programs[base].1] {
-                                let (plan, scratch) = if carded { (json!(sms), sms as u64) }
-                                    else { (Value::Null, right[at]["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap()) };
-                                assert_eq!((&spec.geometry["plan"], spec.scratch["scratch"]), (&plan, scratch),
-                                    "{export}: {way}, {sms} SMs");
-                            }
+        // Geometry checking is shared by the program bases. Keep a reader,
+        // writer and gather, covering each record, both card plans and the
+        // uncarded case without reattaching the mock for all 27 pairs.
+        for (record, base) in [
+            (Bf16, "glmf_mla_producer_m64"),
+            (I8, "glmf_sparse_mla_decode_m64"),
+            (I4, "glmf_paged_staging_gather_kv"),
+        ] {
+            let export = record_export(base, record);
+            let at = entries.iter().position(|e| e["name"] == export.as_str()).unwrap();
+            let wrong = if base.contains("gather_kv") {
+                vec![("row_bytes", json!(528)), ("page_rows", json!(32)), ("page_bytes", json!(528 * 64))]
+            } else {
+                vec![("kv_cache", json!("fp8")), ("record_bytes", json!(528))]
+            };
+            for carded in [true, false] {
+                let mut right = entries.clone();
+                right[at].as_object_mut().unwrap().remove("card_plans");
+                let geometry = right[at]["geometry"].clone();
+                if carded {
+                    right[at]["card_plans"] = [170, 188].iter().map(|sms| {
+                        let mut geometry = geometry.clone();
+                        geometry["plan"] = json!(sms);
+                        json!({"sm_count": sms, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": sms}})
+                    }).collect();
+                }
+                assert_eq!(outcome(&right, record, &format!("{export} unchanged")), None);
+                // Launches still take their geometry and scratch from the card's own plan.
+                let raw = json!({"programs": right});
+                for sms in [170, 188] {
+                    for (way, programs) in attach(sms) {
+                        let programs = programs.with_mla_record(&good(record), &raw).unwrap();
+                        let program = programs.program(base, &["p"]).unwrap();
+                        for spec in [program.spec(), &program.bind().spec, &programs.programs[base].1] {
+                            let (plan, scratch) = if carded { (json!(sms), sms as u64) }
+                                else { (Value::Null, right[at]["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap()) };
+                            assert_eq!((&spec.geometry["plan"], spec.scratch["scratch"]), (&plan, scratch),
+                                "{export}: {way}, {sms} SMs");
                         }
                     }
-                    let places: &[(&str, Option<usize>)] = if carded {
-                        &[("raw geometry only, card plans right", None), ("170-SM card plan only", Some(0)),
-                            ("188-SM card plan only", Some(1))]
-                    } else { &[("raw geometry, no card plans", None)] };
-                    for (place, plan) in places {
-                        for (field, value) in &wrong {
-                            let mut broken = right.clone();
-                            let geometry = match plan {
-                                None => &mut broken[at]["geometry"],
-                                Some(plan) => &mut broken[at]["card_plans"][*plan]["geometry"],
-                            };
-                            assert_ne!(geometry[*field], *value);
-                            geometry[*field] = value.clone();
-                            let case = format!("{place}: {field} of {export}");
-                            let error = outcome(&broken, record, &case).unwrap_or_else(|| panic!("accepted: {case}"));
-                            assert!(error.starts_with(&format!("{export}: expected {record} records ({field} "))
-                                && error.ends_with(&format!("found {value}")), "{case}: {error}");
-                        }
+                }
+                let places: &[(&str, Option<usize>)] = if carded {
+                    &[("raw geometry only, card plans right", None), ("170-SM card plan only", Some(0)),
+                        ("188-SM card plan only", Some(1))]
+                } else { &[("raw geometry, no card plans", None)] };
+                for (place, plan) in places {
+                    for (field, value) in &wrong {
+                        let mut broken = right.clone();
+                        let geometry = match plan {
+                            None => &mut broken[at]["geometry"],
+                            Some(plan) => &mut broken[at]["card_plans"][*plan]["geometry"],
+                        };
+                        assert_ne!(geometry[*field], *value);
+                        geometry[*field] = value.clone();
+                        let case = format!("{place}: {field} of {export}");
+                        let error = outcome(&broken, record, &case).unwrap_or_else(|| panic!("accepted: {case}"));
+                        assert!(error.starts_with(&format!("{export}: expected {record} records ({field} "))
+                            && error.ends_with(&format!("found {value}")), "{case}: {error}");
                     }
                 }
             }

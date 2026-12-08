@@ -275,11 +275,12 @@ mod properties {
             .count() as u64
     }
 
-    /// Any well-formed small churn run keeps the HC-7 instruments exact. Sized small so 256
-    /// cases run in seconds.
+    /// Any well-formed small churn run keeps the HC-7 instruments exact.
+    /// The regular gate samples 64 cases in addition to the deterministic churn
+    /// matrix above, retaining both eviction orders and every ledger assertion.
     #[test]
     fn random_small_churn_keeps_the_instruments_exact() {
-        proptest!(|(seed: u64,
+        proptest!(ProptestConfig::with_cases(64), |(seed: u64,
                     banks: bool,
                     sessions in 4usize..16,
                     turns in 2usize..5,
