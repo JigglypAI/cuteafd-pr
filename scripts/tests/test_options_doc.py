@@ -808,7 +808,7 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
     for column in ("MiMo", "MiniMax"):
         assert KV_CACHES["GQA_KV_CACHE"][column].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
     prose = " ".join(DOC.read_text().split())
-    assert "except MiMo and MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
+    assert "except MiMo, MiniMax and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
     assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
 
@@ -836,6 +836,17 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
     assert "The Qwen4 (`qwen4`/`qwen4_moe`) and dense Qwen (`qwen3_5`/`qwen3_8`) launchers also accept opt-in unrotated BMS `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
     assert "Qwen4 / Qwen4-MoE BMS entries have no `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row." in prose
     assert "BmsEngineNotWired" not in prose
+
+
+def test_step5_bms_pages_are_opt_in_with_defaults_unchanged():
+    """#417: Step-5 accepts the unrotated BMS pages as opt-in CSA values; the default (`fp8`), the
+    SWA ring values and the rotated values stay as they were."""
+    assert kv_caches("step5") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
+                                  "SWA_KV_CACHE": ["fp8", "bf16", "i8"]}
+    assert KV_CACHES["GQA_KV_CACHE"]["Step-5"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
+    prose = " ".join(DOC.read_text().split())
+    assert "The Step-5 launcher accepts `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
+    assert "| `i4mr` | ✗ (K dim 192) | ✗ (head dim 64) | ✓ | ✗ (head dim 192) |" in prose
 
 
 def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():
