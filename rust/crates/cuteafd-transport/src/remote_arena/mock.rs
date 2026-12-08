@@ -532,11 +532,16 @@ mod tests {
     use cuteafd_core::remote_arena::{
         dmabuf_interior_range, dmabuf_overalloc_bytes, RemoteArenaDecision, RemoteArenaGrant,
         RemoteArenaOwner, RemoteArenaRefusal, OWNER_REMOTE_ARENA_ENGRAM,
-        OWNER_REMOTE_ARENA_REGISTRATION, REMOTE_ARENA_THP_BYTES,
+        OWNER_REMOTE_ARENA_REGISTRATION, REMOTE_ARENA_DRAIN_BOUND_MS, REMOTE_ARENA_THP_BYTES,
     };
     use cuteafd_ffi::memory_ledger;
-    use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
-    use std::time::Duration;
+    use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpArenaError, ThpSystem};
+    use std::time::{Duration, Instant};
+
+    fn thp_lifecycle_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     struct DropRecorder {
         label: String,
@@ -980,6 +985,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         // RFC B4: 3 ranks requested; ranks 0 & 1 succeed (2 MiB THP + MR registered),
         // rank 2 returns Refused(ThpUnavailable). Coordinator aborts all ranks:
         // ranks 0 & 1 MUST deregister their MRs, munmap, and clear memory_ledger!
+        let _lifecycle = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
         let registrar = MockArenaRegistrar::new();
         let grant = RemoteArenaGrant {
             owner: RemoteArenaOwner::Kv,
@@ -1000,6 +1007,9 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             Arc::clone(&registrar),
         )
         .expect("rank 1 2 MiB THP staged");
+        assert!(r0.is_mr_registered());
+        assert!(r1.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), 0);
         let ptr0 = r0.ptr();
         let ptr1 = r1.ptr();
         assert_eq!(ptr0 % REMOTE_ARENA_THP_BYTES, 0);
@@ -1029,6 +1039,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         assert_eq!(registrar.deregister_count(), 2);
         assert_eq!(memory_ledger::tag_of(ptr0), None);
         assert_eq!(memory_ledger::tag_of(ptr1), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
     }
 
     #[test]
@@ -1036,6 +1047,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         // RFC §1, §2, §4b: Engram starts with ENGRAM_FILL (LOCAL_WRITE|REMOTE_WRITE), commits,
         // transitions to ENGRAM_SERVING (REMOTE_READ only, fresh rkey), reports named owners
         // (`remote-arena/engram` + `remote-arena/registration`, 0 other_bytes), then releases cleanly.
+        let _lifecycle = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
         let registrar = MockArenaRegistrar::new();
         let grant = RemoteArenaGrant {
             owner: RemoteArenaOwner::Engram,
@@ -1048,6 +1061,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             Arc::clone(&registrar),
         )
         .expect("Engram staged allocation must succeed");
+        assert!(staged.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), 0);
         let ptr = staged.ptr();
         let fill_mr = staged.mr();
         assert_eq!(fill_mr.access, RemoteArenaAccess::ENGRAM_FILL);
@@ -1055,6 +1070,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         let mut committed = resolve_cluster_two_phase(grant, 1, vec![(0, Ok(staged))])
             .expect("single-rank commit should succeed");
         let (_, mut engram_arena): (usize, CommittedRemoteArena<_>) = committed.pop().unwrap();
+        assert!(engram_arena.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), 0);
         let acc = engram_arena.accounting();
         assert_eq!(acc.other_bytes(), 0);
         assert_eq!(acc.engram_bytes, REMOTE_ARENA_THP_BYTES as u64);
@@ -1068,6 +1085,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         let serving_mr = engram_arena.transition_engram_to_serving().unwrap();
         assert_eq!(serving_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
         assert_ne!(serving_mr.rkey, fill_mr.rkey);
+        assert!(engram_arena.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(registrar.live_count(), 1);
         assert_eq!(registrar.deregister_count(), 1);
 
@@ -1075,10 +1094,30 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         assert_eq!(registrar.live_count(), 0);
         assert_eq!(registrar.deregister_count(), 2);
         assert_eq!(memory_ledger::tag_of(ptr), None);
+        assert_eq!(unregistered_thp_bytes(), 0);
+
+        // If re-registration fails mid-transition after deregister succeeded, the arena stays
+        // tracked in `unregistered_thp_bytes` until dropped so RLIMIT_MEMLOCK never undercounts.
+        let staged2 = StagedRemoteArena::allocate_with_system(
+            grant.owner,
+            grant.bytes,
+            &SyntheticThpSystem,
+            Arc::clone(&registrar),
+        )
+        .unwrap();
+        let mut engram2 = staged2.commit();
+        registrar.fail_next_register("simulated serving re-register ENOMEM");
+        assert!(engram2.transition_engram_to_serving().is_err());
+        assert!(!engram2.is_mr_registered());
+        assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
+        drop(engram2);
+        assert_eq!(unregistered_thp_bytes(), 0);
     }
 
     #[test]
     fn registration_failure_during_stage_unmaps_immediately_with_zero_leaks() {
+        let _lifecycle = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
         let registrar = MockArenaRegistrar::new();
         registrar.fail_next_register("simulated ibv_reg_mr ENOMEM");
         let err = StagedRemoteArena::allocate_with_system(
@@ -1091,6 +1130,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         .expect("injected registration failure must refuse");
         assert!(matches!(err, RemoteArenaRefusal::RegistrationFailed { .. }));
         assert_eq!(registrar.live_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
         let failed_ptr = registrar
             .last_failed_ptr()
             .expect("registrar observed the arena pointer before failing");
@@ -1197,6 +1237,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             err,
             RemoteArenaError::DrainIncomplete {
                 pending_markers: 1,
+                failed_drain_qps: 0,
                 ..
             }
         ));
@@ -1260,7 +1301,8 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             assert!(matches!(
                 err,
                 RemoteArenaError::DrainIncomplete {
-                    pending_markers: 1,
+                    pending_markers: 0,
+                    failed_drain_qps: 1,
                     ..
                 }
             ));
@@ -1350,7 +1392,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     fn transfers_map_does_not_leak_across_barrier_dropped_ids_and_failed_transfers() {
         use crate::remote_arena::window::TransferId;
 
-        let mut backend = MockRemoteArenaBackend::new(2, 16, 8192, 8192);
+        let backend = MockRemoteArenaBackend::new(2, 16, 8192, 8192);
         let rkey = backend.remote_rkey();
         let trace = Arc::clone(&backend.trace);
         let mut engine = RemoteArenaEngine::with_failure_sink(
@@ -1388,12 +1430,25 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         }
         assert_eq!(engine.in_flight_transfers_len(), 0);
 
-        // 3) Terminal failure drains transfers map AND makes TransferFailed reachable before Terminal.
+        // 3) Idempotent completed-ID re-query while active: repeated completed(retired_id) returns
+        //    Ok(true) while never-submitted IDs return Err(UnknownTransfer).
         let t_done = engine
             .submit(RemoteArenaOpcode::Read, single_op(), None)
             .unwrap();
         engine.poll_once().unwrap();
         assert_eq!(engine.in_flight_transfers_len(), 0);
+        assert!(engine.completed(t_done).unwrap());
+        assert!(engine.completed(t_done).unwrap());
+        assert!(matches!(
+            engine.completed(TransferId(0)),
+            Err(RemoteArenaError::UnknownTransfer(TransferId(0)))
+        ));
+        assert!(matches!(
+            engine.completed(TransferId(999_999)),
+            Err(RemoteArenaError::UnknownTransfer(TransferId(999_999)))
+        ));
+
+        // 4) Terminal failure drains transfers map AND makes TransferFailed reachable before Terminal.
 
         engine.backend_mut().auto_execute_on_post = false;
         let t_fail_1 = engine
@@ -1466,5 +1521,44 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             .unwrap();
         assert!(engine.wait(tid, Duration::MAX).unwrap());
         engine.release_barrier(Duration::MAX).unwrap();
+    }
+
+    #[test]
+    fn fail_and_drain_clamps_duration_max_timeout_to_drain_bound() {
+        let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+        backend.auto_execute_on_post = false;
+        backend.push_fault(MockFault::DropMarkerFlush { qp_idx: 0 });
+        let trace = Arc::clone(&backend.trace);
+        let mut engine = RemoteArenaEngine::with_failure_sink(
+            backend,
+            EngineConfig {
+                drain_timeout: Duration::MAX,
+                max_inflight_write_bytes: None,
+            },
+            test_sink(trace),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let err = engine.fail_and_drain("Duration::MAX drain bound regression");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(
+            err,
+            RemoteArenaError::DrainIncomplete {
+                pending_markers: 1,
+                failed_drain_qps: 0,
+                ..
+            }
+        ));
+        assert!(engine.is_terminal());
+        assert!(
+            elapsed >= Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS),
+            "clamped drain should wait up to REMOTE_ARENA_DRAIN_BOUND_MS, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "Duration::MAX drain_timeout must clamp to bounded deadline and not hang, elapsed={elapsed:?}"
+        );
     }
 }

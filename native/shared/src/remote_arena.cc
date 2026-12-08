@@ -684,7 +684,8 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_connect(
         if (actual.qp_state != IBV_QPS_RTS || actual.path_mtu != path_mtu ||
             actual_depth != depth || actual_init.cap.max_send_wr < set->sq_wr) {
           return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
-                      "provider altered negotiated RemoteArena QP state, path MTU, read depth, or SQ cap");
+                      "provider altered negotiated RemoteArena QP state, path MTU, "
+                      "read depth, or SQ cap");
         }
         return CUTEAFD_STATUS_OK;
       },
@@ -923,9 +924,12 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_destroy_set(void* raw_set) {
   // the set itself if any ibv_destroy_qp/ibv_destroy_cq fails so nothing frees
   // under live DMA). Zero heap allocations here; already-destroyed QPs are nulled
   // in place so retrying destroy_set on a half-destroyed set never double-frees.
+  if (set->qps.size() > CUTEAFD_REMOTE_ARENA_MAX_QPS_PER_SET) {
+    return fail(CUTEAFD_STATUS_INTERNAL_ERROR,
+                "RemoteArena destroy_set: QP count exceeds fixed teardown array; retaining set");
+  }
   ibv_qp* qp_ptrs[CUTEAFD_REMOTE_ARENA_MAX_QPS_PER_SET] = {};
-  const size_t qp_count =
-      std::min<size_t>(set->qps.size(), CUTEAFD_REMOTE_ARENA_MAX_QPS_PER_SET);
+  const size_t qp_count = set->qps.size();
   for (size_t i = 0; i < qp_count; ++i) {
     if (set->qps[i]) {
       std::lock_guard<std::mutex> qp_lock(set->qps[i]->mu);

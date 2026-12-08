@@ -47,6 +47,8 @@ pub fn production_failure_sink() -> FailureSink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Upper bound for polling `ib_drain_sq` marker flushes across all QPs (RFC §3: ~0.5 s).
+    /// Values exceeding [`REMOTE_ARENA_DRAIN_BOUND_MS`] are clamped in [`RemoteArenaEngine::fail_and_drain`]
+    /// so step 3 always enforces a bounded deadline.
     pub drain_timeout: Duration,
     /// Optional per-rank in-flight RDMA_WRITE byte bound (RFC I7: 400G->100G outcast pacing).
     pub max_inflight_write_bytes: Option<usize>,
@@ -617,7 +619,18 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     }
 
     /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
-    /// Returns `Ok(true)` once every WR of `id` has completed.
+    ///
+    /// Completion checks are intentionally **idempotent** for retired transfer IDs so the engine's
+    /// live tracking table stays strictly `O(in-flight)` without retaining unbounded ID history:
+    /// - Returns `Ok(true)` once every WR of `id` has completed, including on repeated queries of
+    ///   a previously retired ID while the engine remains active.
+    /// - Returns `Ok(false)` while `id` still has in-flight or queued WRs.
+    /// - Returns `Err(RemoteArenaError::UnknownTransfer(id))` for never-submitted IDs (`id == 0`
+    ///   or `id >= next_transfer_id`).
+    /// - Once the engine enters `EngineState::Terminal`, returns
+    ///   `Err(RemoteArenaError::TransferFailed)` (once, draining the crash-time failure record)
+    ///   for IDs that were in-flight at crash time, and `Err(RemoteArenaError::Terminal)` for
+    ///   already-retired IDs or repeat queries after `TransferFailed`.
     pub fn completed(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
         if id.0 == 0 || id.0 >= self.next_transfer_id {
             return Err(RemoteArenaError::UnknownTransfer(id));
@@ -718,16 +731,20 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             }
         }
 
-        // Step 3: Poll CQ until every posted marker flushes (bounded by RC timeout ~0.5 s).
-        let deadline = Instant::now().checked_add(self.config.drain_timeout);
+        // Step 3: Poll CQ until every posted marker flushes, always enforcing a bounded deadline
+        // clamped to `REMOTE_ARENA_DRAIN_BOUND_MS` (~0.5 s) so large/MAX timeouts cannot hang drain.
+        let bounded_timeout = self
+            .config
+            .drain_timeout
+            .min(Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS));
+        let now = Instant::now();
+        let deadline = now.checked_add(bounded_timeout).unwrap_or(now);
         let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
         while !self.window.all_posted_markers_flushed() {
             match self.backend.poll(&mut wcs) {
                 Ok(0) => {
-                    if let Some(deadline) = deadline {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
+                    if Instant::now() >= deadline {
+                        break;
                     }
                     std::hint::spin_loop();
                 }
@@ -796,10 +813,10 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // Step 6: Record process-terminal failure (`health::record_failure`).
         (self.failure_sink)(&full_reason);
 
-        let incomplete_qps = unflushed_markers.saturating_add(failed_drain_qps);
-        if incomplete_qps > 0 {
+        if unflushed_markers > 0 || failed_drain_qps > 0 {
             RemoteArenaError::DrainIncomplete {
-                pending_markers: incomplete_qps,
+                pending_markers: unflushed_markers,
+                failed_drain_qps,
                 detail: full_reason,
             }
         } else {

@@ -29,8 +29,8 @@ pub use cuteafd_core::remote_arena::{
 };
 pub use cuteafd_ffi::thp_arena::{
     check_thp_admission, parse_proc_status_pinned_bytes, parse_zoneinfo_watermark_pages,
-    verify_smaps_thp, verify_thp_enabled_mode, LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport,
-    ThpArenaError, ThpHostArena, ThpSystem,
+    unregistered_thp_bytes, verify_smaps_thp, verify_thp_enabled_mode, LinuxThpSystem,
+    SmapsVmaCheck, ThpAdmissionReport, ThpArenaError, ThpHostArena, ThpSystem,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,

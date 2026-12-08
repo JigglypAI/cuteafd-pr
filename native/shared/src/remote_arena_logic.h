@@ -113,7 +113,7 @@ inline bool remote_arena_compute_dmabuf_interior(
   return true;
 }
 
-// Resolves `ah_attr.dlid` for RTR (matching cuteafd_native.cc:358).
+// Resolves `ah_attr.dlid` for RTR (mirrors `modify_rc_qp_to_rtr` in `cuteafd_native.cc`).
 // On RoCEv2 (Ethernet), LIDs are unused (0); on native InfiniBand, uses `peer_lid`
 // (or `local_lid` for loopback when `peer_lid == 0`) and rejects 0.
 inline bool remote_arena_resolve_dlid(

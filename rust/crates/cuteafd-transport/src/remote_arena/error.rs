@@ -53,9 +53,12 @@ pub enum RemoteArenaError {
         requested: u32,
         detail: String,
     },
-    #[error("RemoteArena ib_drain_sq incomplete ({pending_markers} QP markers unflushed): {detail}")]
+    #[error(
+        "RemoteArena ib_drain_sq incomplete ({pending_markers} QP markers unflushed, {failed_drain_qps} QPs failed drain_qp): {detail}"
+    )]
     DrainIncomplete {
         pending_markers: usize,
+        failed_drain_qps: usize,
         detail: String,
     },
     #[error("RemoteArena backend error: {0}")]

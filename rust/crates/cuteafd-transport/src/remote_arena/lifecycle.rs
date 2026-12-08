@@ -146,9 +146,14 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         let mr = match unsafe {
             registrar.register_host(arena.as_void_ptr(), bytes, access, true)
         } {
-            Ok(mr) => mr,
+            Ok(mr) => {
+                // Kernel `VmPin` now accounts for this arena; clear from unregistered THP bytes.
+                arena.set_mr_registered(true);
+                mr
+            }
             Err(err) => {
-                // Dropping `arena` here immediately munmaps and retires the memory_ledger entry.
+                // Dropping `arena` here immediately munmaps, clears unregistered THP bytes, and
+                // retires the memory_ledger entry.
                 drop(arena);
                 return Err(RemoteArenaRefusal::RegistrationFailed {
                     detail: err.to_string(),
@@ -197,6 +202,12 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         self.mr.expect("staged arena holds live MR")
     }
 
+    pub fn is_mr_registered(&self) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(ThpHostArena::is_mr_registered)
+    }
+
     pub fn accounting(&self) -> RemoteArenaAccounting {
         RemoteArenaAccounting::for_arena(self.owner, self.bytes() as u64, self.registration_bytes)
     }
@@ -222,6 +233,9 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
+            if let Some(arena) = self.arena.as_mut() {
+                arena.set_mr_registered(false);
+            }
         }
         // Only drop (`munmap` + `memory_ledger::record_released`) after MR deregistration succeeded.
         self.arena.take();
@@ -277,6 +291,12 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
         self.mr
     }
 
+    pub fn is_mr_registered(&self) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(ThpHostArena::is_mr_registered)
+    }
+
     pub fn accounting(&self) -> RemoteArenaAccounting {
         RemoteArenaAccounting::for_arena(self.owner, self.bytes() as u64, self.registration_bytes)
     }
@@ -307,14 +327,20 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
             return Ok(current);
         }
 
-        // Step 1: deregister temporary writable fill MR first so no writable rkey survives.
-        self.registrar.deregister(current.region)?;
-        self.mr = None;
-
-        // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0.
+        // Step 1: mark unregistered before deregistering the temporary writable fill MR so a
+        // concurrent admission check never observes a gap between VmPin drop and re-registration;
+        // restore `mr_registered = true` if deregister fails.
         let arena = self.arena.as_mut().ok_or_else(|| {
             RemoteArenaError::InvalidArgument("Engram arena backing missing".into())
         })?;
+        arena.set_mr_registered(false);
+        if let Err(err) = self.registrar.deregister(current.region) {
+            arena.set_mr_registered(true);
+            return Err(err);
+        }
+        self.mr = None;
+
+        // Step 2: re-register the exact same 2 MiB THP backing as REMOTE_READ only at IOVA 0.
         let bytes = arena.len();
         // SAFETY: `arena` remains live and pinned until deregistered in `release`/`Drop`.
         let new_mr = unsafe {
@@ -325,6 +351,7 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
                 true,
             )?
         };
+        arena.set_mr_registered(true);
         self.mr = Some(new_mr);
         Ok(new_mr)
     }
@@ -338,6 +365,9 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
             self.mr = None;
+            if let Some(arena) = self.arena.as_mut() {
+                arena.set_mr_registered(false);
+            }
         }
         self.arena.take();
         Ok(())

@@ -336,10 +336,14 @@ pub enum RemoteArenaRefusal {
         required_bytes: u64,
         admissible_bytes: u64,
     },
-    #[error("RLIMIT_MEMLOCK ({limit_bytes} B) below required pinned bytes ({requested_bytes} B)")]
+    #[error(
+        "RLIMIT_MEMLOCK ({limit_bytes} B) below required pinned bytes ({total} B = {already_pinned_bytes} B already pinned + {arena_bytes} B arena)",
+        total = already_pinned_bytes.saturating_add(*arena_bytes)
+    )]
     MemlockInsufficient {
         limit_bytes: u64,
-        requested_bytes: u64,
+        already_pinned_bytes: u64,
+        arena_bytes: u64,
     },
     #[error("RDMA memory registration failed: {detail}")]
     RegistrationFailed { detail: String },
@@ -596,5 +600,28 @@ mod tests {
             }
             RemoteArenaDecision::Commit => panic!("missing rank must abort"),
         }
+    }
+
+    #[test]
+    fn memlock_insufficient_refusal_reports_distinct_pinned_and_arena_bytes() {
+        let refusal = RemoteArenaRefusal::MemlockInsufficient {
+            limit_bytes: 4 * 1024 * 1024,
+            already_pinned_bytes: 3 * 1024 * 1024,
+            arena_bytes: 2 * 1024 * 1024,
+        };
+        let msg = refusal.to_string();
+        assert!(msg.contains("4194304 B"), "missing limit_bytes in `{msg}`");
+        assert!(msg.contains("5242880 B"), "missing total required bytes in `{msg}`");
+        assert!(
+            msg.contains("3145728 B already pinned"),
+            "missing already_pinned_bytes in `{msg}`"
+        );
+        assert!(
+            msg.contains("2097152 B arena"),
+            "missing arena_bytes in `{msg}`"
+        );
+        let json = serde_json::to_string(&refusal).unwrap();
+        let parsed: RemoteArenaRefusal = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, refusal);
     }
 }
