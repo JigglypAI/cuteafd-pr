@@ -1094,7 +1094,7 @@ mod tests {
 
     #[test]
     fn rank_and_predictor_arenas_hold_exactly_the_final_exl3_owners() {
-        let dir = crate::plan::families::step5::tests::exl3_core_snapshot();
+        let dir = crate::plan::families::step5::tests::exl3_snapshot();
         let cp = Checkpoint::coordinator(dir.path(), false, true).unwrap();
         let one = RankWeightLayout::from_checkpoint(&cp, 0, 1).unwrap();
         assert!(!one.core.is_empty());

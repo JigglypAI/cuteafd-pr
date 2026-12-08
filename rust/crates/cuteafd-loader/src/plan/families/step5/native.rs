@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn mtp_private_scratch_matches_runtime_owner_rows() -> Result<()> {
         use crate::formats::trellis_core::ProjectionScratchLayout;
-        let fixture = super::super::tests::exl3_core_snapshot();
+        let fixture = super::super::tests::exl3_snapshot();
         let checkpoint = Checkpoint::open(fixture.path())?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let layouts = (0..3).map(|stage| RankWeightLayout::for_mtp_stage(&checkpoint, stage))
@@ -775,7 +775,7 @@ mod tests {
     fn native_k6_head_private_owner_is_not_reusable_plane_workspace() -> Result<()> {
         use crate::placement::{FfnMode, LayerMode};
         use super::super::ownership;
-        let fixture = super::super::tests::exl3_core_snapshot();
+        let fixture = super::super::tests::exl3_snapshot();
         let checkpoint = Checkpoint::open(fixture.path())?;
         let cfg = Config::parse(&checkpoint)?;
         let modes = vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
