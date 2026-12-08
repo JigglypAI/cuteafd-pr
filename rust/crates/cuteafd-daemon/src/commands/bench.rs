@@ -260,7 +260,7 @@ const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
         "kda-fp8", "kda-nvfp4-gate", "fp8-prefill"] },
     DerivedArguments { family: Some("mimo_v2"), names: &["max-sequences", "rings", "draft-sequences", "draft-context-slots",
         "http-queue-depth", "split-device", "embedding-placement", "fp8-head", "fp8-o-proj", "draft-fp8", "draft-representation"] },
-    DerivedArguments { family: Some("qwen4"), names: &["slots", "mtp"] },
+    DerivedArguments { family: Some("qwen4"), names: &["slots", "mtp", "decode-graph-buckets"] },
     DerivedArguments { family: Some("hy4_flash"), names: &["dfly2", "tp2-dflash"] },
     DerivedArguments { family: Some("hy4"), names: &["dfly2", "tp2-dflash"] },
     DerivedArguments { family: Some("deepseek_v41"), names: &["prefill-batch-tokens", "prefill-reserve-rows", "decode-lanes", "max-context-tokens", "embedding-placement", "kv-pool-size"] },
@@ -660,6 +660,8 @@ mod tests {
         assert_eq!(output.source, "default");
         assert!(!output.differs());
         assert!(!context.settings.iter().any(|s| s.name == "no-copy-drafts"));
+        assert!(context.derived.iter().any(|name| name == "decode-graph-buckets"));
+        assert_eq!(find("decode-graph-buckets").source, "unresolved");
     }
 
     #[test]

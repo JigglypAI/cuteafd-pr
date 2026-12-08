@@ -282,6 +282,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         engine.prepare_serving_workspaces()?;
         crate::shared::memory_report::log("qwen4/workspaces");
         let reserves = engine.configure_graph_cache()?;
+        // Report the admitted route, not the original Auto intent (which may
+        // resolve to exact graphs before an Auto encoder is selected).
+        cuteafd_bench::context::set_resolved("decode-graph-buckets", if engine.bucketed { "on" } else { "off" });
         tracing::info!(reserves = ?reserves, "Qwen graph reserves");
         engine.warm_decode_graphs(max_sequences, !matches!(draft, Drafts::None))?;
         crate::shared::memory_report::log("qwen4/graphs");
