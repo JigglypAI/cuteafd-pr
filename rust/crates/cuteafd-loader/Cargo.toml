@@ -33,5 +33,6 @@ rustix = { version = "1.1", features = ["fs"] }
 xxhash-rust = { version = "=0.8.15", default-features = false, features = ["xxh64"] }
 
 [dev-dependencies]
+cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 tempfile.workspace = true
 socket2 = { version = "0.6.4", features = ["all"] }
