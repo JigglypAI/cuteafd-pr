@@ -33,6 +33,8 @@ def main() -> int:
                 print(f"error: bind source {path} is missing and outside the cache and WIP roots; rerun ./wip.sh --recreate", file=sys.stderr)
                 return 1
             continue
+        if path.exists() and not path.is_dir():
+            continue  # file binds (e.g. the kache wrapper) need no directory
         try:
             filesystem.check_path(str(path))
             if path.exists() and (path.stat().st_uid != os.getuid() or not os.access(path, os.W_OK)):

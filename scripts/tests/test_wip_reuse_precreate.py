@@ -97,3 +97,13 @@ def test_reuse_refuses_unwritable_bind(tmp_path):
         ro.chmod(0o700)
     assert result.returncode != 0 and "not owned/writable" in result.stderr
     assert not (stub / "calls").exists()
+
+
+def test_reuse_skips_existing_file_bind(tmp_path):
+    wip_root = tmp_path / "wip"
+    wip_root.mkdir()
+    wrapper = wip_root / "kache"
+    wrapper.write_text("#!/bin/sh\n")
+    result, stub = run(tmp_path, [wrapper], wip_root, wip_root, tmp_path / "caches", wip_root)
+    assert result.returncode == 0, result.stderr
+    assert (stub / "calls").read_text() == "start\n"
