@@ -1,0 +1,131 @@
+"""Lean generated-vs-context provenance contract tests for scripts/bench/fidelity-set.py."""
+import importlib.util
+import pathlib
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("fidelity_set_builder", ROOT / "scripts/bench/fidelity-set.py")
+builder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(builder)
+
+
+class FakeTokenizer:
+    def encode(self, text, add_special_tokens=False):
+        return SimpleNamespace(ids=[(b % 61) + 1 for b in text.encode("latin1", "replace")[::3]])
+
+
+@pytest.fixture
+def fidelity_corpus(tmp_path):
+    files = [f"source_{i}.py" for i in range(10)]
+    for i, name in enumerate(files):
+        (tmp_path / name).write_text(f"# Synthetic module {i}\n" + "value = 1234567890\n" * 384)
+    for name in ("scripts/bench/bench-agentic-session.py", "rust/crates/cuteafd-bench/src/panels/quality.rs"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Fixed recipe provenance fixture\n")
+    return {"root": tmp_path, "files": files}
+
+
+class TemplateRenderer:
+    @staticmethod
+    def message(m):
+        text = m.get("reasoning_content", "") + "|" + (m.get("content") or "")
+        for call in m.get("tool_calls") or []:
+            text += "{" + call["function"]["name"] + ":" + call["function"]["arguments"] + "}"
+        return f"<{m['role']}>" + text + f"</{m['role']}>"
+
+    @staticmethod
+    def ids(text):
+        return [b + 100 for b in text.encode("latin1", "replace")[::4]]
+
+    def render(self, messages, generation=False):
+        out = []
+        for m in messages:
+            head = f"<{m['role']}>"
+            out += [7] + self.ids(self.message(m)[len(head):]) if m["role"] == "assistant" else self.ids(self.message(m))
+        return out + ([7] if generation else [])
+
+    def conversation_ids(self, body, messages):
+        return self.render(messages)
+
+
+class FakeAPI:
+    def __init__(self, generated=40, calls=2, tool_windows=("a", "b", "d", "e")):
+        self.renderer, self.generated, self.calls = TemplateRenderer(), generated, calls
+        self.tool_windows, self.identity, self.requests = tool_windows, {"text_source": "api"}, []
+
+    def prompt(self, body):
+        return {"probe": {"prompt_ids": self.renderer.render(body["messages"], True)}}
+
+    def conversation(self, body, messages):
+        return self.renderer.conversation_ids(body, messages)
+
+    def __call__(self, body):
+        self.requests.append(body)
+        name = body["messages"][0]["content"].split("Fidelity fixture ")[-1][:3]
+        own = sum(1 for m in body["messages"] if m["role"] == "tool" and m.get("tool_call_id", "").startswith("c"))
+        message = {"role": "assistant", "reasoning_content": "r" * 8, "content": "x" * self.generated}
+        if name[0] in self.tool_windows and own < self.calls:
+            tool = "list_dir" if body.get("tools") else "bash"
+            message["tool_calls"] = [{"id": f"c{own}", "type": "function",
+                                      "function": {"name": tool, "arguments": "{\"path\":\".\"}"}}]
+        prompt = self.renderer.render(body["messages"], True)
+        generated = self.renderer.render(body["messages"] + [message])[len(prompt):]
+        return {
+            "probe": {"prompt_ids": prompt, "generated": generated, "engine": "api"},
+            "content": message["content"],
+            "reasoning": message["reasoning_content"],
+            "tool_calls": message.get("tool_calls", []),
+            "server": {},
+        }
+
+
+class HistoryRewritingAPI(FakeAPI):
+    def conversation(self, body, messages):
+        rewritten = [dict(m, reasoning_content="") if m["role"] == "assistant" else m for m in messages]
+        return self.renderer.conversation_ids(body, rewritten)
+
+
+def make_api(probe, recipe, corpus):
+    return builder.build_set(
+        family="mistral_large4",
+        model="test-model",
+        checkpoint="test-model",
+        version="t",
+        arm={"checkpoint": "test-model", "snapshot_revision": "r", "config_sha256": "c", "tokenizer_sha256": "t"},
+        tokenizer=FakeTokenizer(),
+        probe=probe,
+        recipe=recipe,
+        **corpus,
+        legacy_reference={"schema": "cuteafd.bench.reference/1", "score_from": 64, "tokens": list(range(576))},
+        legacy_provenance={"path": "synthetic-test-anchor", "sha256": "b" * 64},
+    )
+
+
+def test_v2_earlier_turns_stay_generated_only_on_exact_prefix(fidelity_corpus):
+    probe = FakeAPI(generated=800, calls=2)
+    manifest = make_api(probe, "v2", fidelity_corpus)
+    e00 = next(w for w in manifest["windows"] if w["id"] == "e00")
+    assert e00["provenance"]["earlier_turns_ctx"] == 0
+    # Tool results stay ctx: the gen ids are exactly the generated assistant spans.
+    assert e00["roles"].count("gen") == sum(t["generated_tokens"] for t in e00["provenance"]["turns"])
+    assert e00["roles"][e00["score_from"]:].count("gen") >= 400
+
+
+def test_v2_trailing_context_marks_ctx_and_falls_back_when_renderer_rewrites_history(fidelity_corpus):
+    native = make_api(FakeAPI(generated=30, calls=0), "v2", fidelity_corpus)
+    e00_native = next(w for w in native["windows"] if w["id"] == "e00")
+    padding = e00_native["provenance"]["trailing_ctx"]
+    assert padding > 0
+    assert set(e00_native["roles"][-padding:]) == {"ctx"}
+    assert native["recipe"]["trailing_context_windows"]["native user turn"] > 0
+
+    rewritten = make_api(HistoryRewritingAPI(generated=30, calls=0), "v2", fidelity_corpus)
+    e00_rewritten = next(w for w in rewritten["windows"] if w["id"] == "e00")
+    assert e00_rewritten["provenance"]["trailing_context"].startswith("raw repository text")
+    counts = rewritten["recipe"]["trailing_context_windows"]
+    assert counts["raw repository text (renderer rewrites the scored turn)"] > 0
+    assert counts["native user turn"] == 0
+    assert rewritten["recipe"]["version"]["sha256"] == native["recipe"]["version"]["sha256"]

@@ -333,6 +333,52 @@ def _tests(sandbox, *names):
     return {f'scripts/tests/test_probe.py::{name}' for name in names}
 
 
+CANARY_PROBE = '''
+import os
+import pytest
+
+OWN = '_'.join(('OWN', 'MADE', '122'))
+
+def test_fine(): pass
+def test_assertion_prints_settings(): assert not dict(os.environ)
+def test_own_value():
+    print(OWN)
+    print('FAILED ' + OWN)
+    assert OWN == 'x', OWN + '\\nsecond line'
+
+@pytest.mark.parametrize('value', [1, 2], ids=['plain', OWN + ' | `a` - b'])
+def test_case(value): assert value == 1
+'''
+
+
+def test_failed_suite_private_vs_shared_output_canary(tmp_path):
+    """End-to-end failed-suite canary: unprotected control leaks, protected gate keeps secrets and raw text private."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    target = 'scripts/tests/test_probe.py'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_control = pool.submit(
+            lambda: Sandbox(tmp_path / 'control', probe=CANARY_PROBE, changes=UNPROTECTED).run('--scripts', target, jobs=1)
+        )
+        f_subject = pool.submit(
+            lambda: Sandbox(tmp_path / 'subject', probe=CANARY_PROBE).run('--scripts', target, jobs=1)
+        )
+        control, subject = f_control.result(), f_subject.result()
+    raw = {name: data for name, data in control.raw.items() if name.endswith('pytest.log')}
+    assert found_in(raw, FIRST), 'the unprotected copy did not leak, so this test proves nothing'
+    check_clean(subject)
+    assert not found_in(subject.shared, (OWN,)), 'a value the test made reached shared output'
+    assert found_in(subject.raw, (OWN,)), 'the private log lost the test output'
+    suite = subject.record['suites'][0]
+    assert subject.code == 1 and subject.record['verdict'] == 'failed'
+    assert (suite['exit'], suite['passed'], suite['failed']) == (1, 2, 3)
+    shown = set(suite['failing'])
+    assert _tests(subject, 'test_assertion_prints_settings', 'test_own_value', 'test_case[case 2]') <= shown
+    assert len(shown) == 4 and suite['ids_certain'] is False
+    assert b'withheld #1' in subject.shared['cpu-gate.md'] and b'Private logs: ' in subject.shared['cpu-gate.md']
+
+
+
 def _folder_choices(root):
     """name: (the caller's settings, the build folder the gate must choose)."""
     default = root / 'home/Developer/cuteafd/peerswarm.state/caches'
@@ -485,6 +531,48 @@ def _tool_folder(root, *without):
 
 
 # Not node or cmake: the gate also looks in Homebrew's folder.
+
+
+def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path):
+    """Fake roots only. The fake program records every start, so `not started` is proven."""
+    private, live, outside = tmp_path / 'private', tmp_path / 'live', tmp_path / 'outside'
+    for folder in (private / 'state', live / 'peerswarm.state/work', live / 'home', outside, tmp_path / 'bin'):
+        folder.mkdir(parents=True)
+    _write(live / 'peerswarm.toml', '')
+    _write(live / 'peerswarm.state/work/peerswarm.db', 'live')
+    _write(private / 'file', '')
+    (private / 'link').symlink_to(live / 'peerswarm.state')
+    _write(live / 'program', f'#!/bin/sh\necho started >>{tmp_path}/started\n', 0o755)
+    subprocess.run(['git', 'init', '-q', str(live)], check=True)
+    guard = privacy.write_peerswarm_guard(tmp_path / 'bin', live / 'program', private, sys.executable)
+    assert stat.S_IMODE(guard.stat().st_mode) == 0o700
+    before = _snapshot(live)
+
+    def start(*args, state=None):
+        env = {'PATH': os.environ['PATH'], 'HOME': str(live / 'home'), 'PEERSWARM_ROOT': str(live)}
+        if state is not None:
+            env['PEERSWARM_STATE_DIR'] = str(state)
+        (tmp_path / 'started').write_text('')
+        done = subprocess.run([str(guard), *args], env=env, cwd=live, capture_output=True)
+        return done.returncode, bool((tmp_path / 'started').read_text())
+
+    status, refused = ('--root', str(live), '--json', 'resource', 'status'), (privacy.PEERSWARM_REFUSED_EXIT, False)
+    assert start('--version') == (0, True)
+    for state in (private / 'state', private / 'new/state'):
+        for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
+                        ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
+            assert start(*command, state=state) == (0, True), 'an allowed command was refused'
+    for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
+                  private / 'link/new', private / 'file', f'{private}/../outside', f'{private}-other'):
+        assert start(*status, state=state) == refused, 'peerswarm started without private state'
+    for command in ((), ('job', 'run'), ('--root', str(live), 'mail', 'send'), ('resource', 'reap'), ('resource',),
+                    ('--json', 'gc'), ('--version', 'job'), ('--root',)):
+        assert start(*command, state=private / 'state') == refused, 'another command was started'
+    for option in (('--container', 'c'), ('--container=c',)):
+        assert start('resource', 'hold', '--locks', 'x', *option, state=private / 'state') == refused, \
+            '--container was started'
+    assert _snapshot(live) == before, 'the fake live root changed'
+
 
 
 def test_an_unusable_peerswarm_stops_the_gate_without_sharing_its_output(tmp_path):
