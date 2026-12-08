@@ -119,7 +119,7 @@ void fixture_extent_only(void) { extent_only = 1; immediate_copies = 1; }
 struct fixture_program_info {
     char name[128]; uint32_t pointers, scalars; char scalar_kinds[16];
 };
-enum { FIXTURE_PROGRAM_CAPACITY = 4096 };
+enum { FIXTURE_PROGRAM_CAPACITY = 16384 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
 static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
 static uint32_t draft_program_count;
