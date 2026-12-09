@@ -435,6 +435,19 @@ impl BankBms<'_> {
     }
 }
 
+/// The admitted group of the mark segments: the one BMS group with no `/v1/memory` BMS owner.
+const MARK_SEGMENTS: &str = "kv bms mark segments";
+
+/// The [`BmsOwner`] of admitted BMS group `group`: `None` for exactly the mark segments, refused
+/// for any other group, so a new or renamed BMS buffer cannot allocate unowned.
+fn bms_owner(group: &str) -> Result<Option<BmsOwner>> {
+    match BmsOwner::named(group) {
+        Some(owner) => Ok(Some(owner)),
+        None if group == MARK_SEGMENTS => Ok(None),
+        None => anyhow::bail!("MiniMax BMS group {group} has no BMS owner"),
+    }
+}
+
 /// Every BMS owner of rank `gpu` matches its admitted allocation exactly.
 fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
     gpu: usize, bms: MsaBms) -> Result<()> {
@@ -513,8 +526,8 @@ impl<'a> PageBank<'a> {
         let bms = bms.map(|plan| -> Result<_> {
             let owners = plan.buffers()?.into_iter().map(|(name, bytes, group)| {
                 let bytes = usize::try_from(bytes)?;
-                let allocation = match BmsOwner::named(group) {
-                    Some(owner) => Allocation::bms(device, owner, bytes, Tag::kv("minimax/bms"))?,
+                let allocation = match bms_owner(group)? {
+                    Some(owner) => Allocation::bms(device, owner, bytes, Tag::kv(owner.name()))?,
                     None => Allocation::new(device, bytes, Tag::kv("minimax/bms-marks"))?,
                 };
                 Ok((name, Rc::new(allocation)))
@@ -956,6 +969,16 @@ fn put(planes: &mut BTreeMap<&str, Vec<u8>>, name: &str, offset: usize, bytes: &
 mod tests {
     use super::*;
     use crate::shared::memory::device::Device;
+
+    /// Only the mark segments allocate without a BMS owner; any other unknown group is refused.
+    #[test]
+    fn only_the_mark_segments_allocate_without_a_bms_owner() {
+        assert_eq!(bms_owner(cuteafd_core::KV_BMS_STAGING_OWNER).unwrap(), Some(BmsOwner::OpenPages));
+        assert_eq!(bms_owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER).unwrap(), Some(BmsOwner::SealList));
+        assert_eq!(bms_owner(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER).unwrap(), Some(BmsOwner::LaunchRows));
+        assert_eq!(bms_owner("kv bms mark segments").unwrap(), None);
+        for unknown in ["kv bms marks", "kv bms open page", "minimax/bms"] { assert!(bms_owner(unknown).is_err(), "{unknown}"); }
+    }
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};

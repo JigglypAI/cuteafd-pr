@@ -34,19 +34,30 @@ impl BmsOwner {
     /// The owner a plan names `name` (an admitted owner group); `None` for any other group.
     pub(crate) fn named(name: &str) -> Option<Self> { Self::ALL.into_iter().find(|owner| owner.name() == name) }
 
-    /// Run `allocate` (a pinned or mapped allocation, or a family allocator) with this owner's
-    /// ledger guard held: every allocation it makes is owned by the shared name.
-    pub(crate) fn owns<T>(self, allocate: impl FnOnce() -> T) -> T {
-        let _owner = cuteafd_ffi::memory_ledger::owner(self.name());
-        allocate()
+    /// The owner a BMS storage tag label names: its open pages (or staging), seal list, launch
+    /// rows or staging slots, by the label's words; `None` for a label that names none.
+    pub(crate) fn of_label(label: &str) -> Option<Self> {
+        let label = label.to_ascii_lowercase().replace(['-', '_', '.', '/'], " ");
+        if !label.contains("bms") { return None; }
+        [("staging slots", Self::StagingSlots), ("seal list", Self::SealList), ("launch rows", Self::LaunchRows),
+            ("open pages", Self::OpenPages), ("staging", Self::OpenPages)]
+            .into_iter().find(|(words, _)| label.contains(words)).map(|(_, owner)| owner)
+    }
+
+    /// This owner's ledger guard for an allocation tagged `tag`: refused unless the tag's label
+    /// names exactly this owner, so a family cannot file one BMS buffer under another's owner.
+    pub(crate) fn guard(self, tag: super::Tag) -> Result<cuteafd_ffi::memory_ledger::Owner> {
+        anyhow::ensure!(Self::of_label(tag.owner) == Some(self),
+            "BMS allocation tag {} does not name its owner {}", tag.owner, self.name());
+        Ok(cuteafd_ffi::memory_ledger::owner(self.name()))
     }
 }
 
 impl<'a> Allocation<'a> {
-    /// Device memory on `device` holding `tag`, owned by the BMS `owner`.
+    /// Device memory on `device` holding `tag`, owned by the BMS `owner` its label names.
     #[track_caller]
     pub fn bms(device: Device<'a>, owner: BmsOwner, bytes: usize, tag: super::Tag) -> Result<Self> {
-        let _owner = cuteafd_ffi::memory_ledger::owner(owner.name());
+        let _owner = owner.guard(tag)?;
         Self::new(device, bytes, tag)
     }
 }
@@ -56,18 +67,22 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    /// Every BMS owner reaches `/v1/memory`: allocations made under it appear in the
-    /// reconciliation's owner rows of their device with their bytes, one row per owner.
+    /// Every BMS owner reaches `/v1/memory`: allocations made under its guard (as
+    /// [`Allocation::bms`] takes it) appear in the reconciliation's owner rows of their device
+    /// with their bytes, one row per owner.
     #[test]
     fn bms_owners_publish_their_allocations_in_the_memory_owner_rows() {
         use cuteafd_ffi::memory_ledger::{record_released, record_tagged, Space};
+        let tags = [super::super::Tag::kv("test/kv-bms-open-pages"), super::super::Tag::workspace("test/kv-bms-seal-list"),
+            super::super::Tag::workspace("test/kv-bms-launch-rows"), super::super::Tag::workspace("test/kv-bms-staging-slots")];
         let device = 49_501;
         let base = 0x4950_0000_0000usize;
         let mut pointers = Vec::new();
-        for (at, owner) in BmsOwner::ALL.into_iter().enumerate() {
+        for (at, (owner, tag)) in BmsOwner::ALL.into_iter().zip(tags).enumerate() {
             for copy in 0..2 {
                 let pointer = base + at * 16 + copy;
-                owner.owns(|| record_tagged(Space::Device, device, pointer, 4096 * (at + 1), super::super::TEST));
+                let _owner = owner.guard(tag).unwrap();
+                record_tagged(Space::Device, device, pointer, 4096 * (at + 1), tag);
                 pointers.push(pointer);
             }
         }
@@ -82,6 +97,23 @@ mod tests {
         assert_eq!(BmsOwner::named("kv bms mark segments"), None);
         assert_eq!(BmsOwner::ALL.map(BmsOwner::name),
             ["kv bms open pages", "kv bms seal list", "kv bms launch rows", "kv bms staging slots"]);
+    }
+
+    /// A BMS allocation is refused under any owner but the one its tag names: swapped seal-list
+    /// and launch-row owners, or a tag that names no BMS owner, never reach the ledger.
+    #[test]
+    fn a_bms_allocation_under_another_owner_is_refused() {
+        use super::super::Tag;
+        for owner in BmsOwner::ALL { assert!(owner.guard(Tag::kv(owner.name())).is_ok(), "{owner:?}"); }
+        assert!(BmsOwner::LaunchRows.guard(Tag::kv("step5/kv-bms-seal-list")).is_err());
+        assert!(BmsOwner::SealList.guard(Tag::kv("step5/kv-bms-launch-rows")).is_err());
+        assert!(BmsOwner::OpenPages.guard(Tag::workspace("qwen4/bms-staging-slots")).is_err());
+        assert!(BmsOwner::OpenPages.guard(Tag::kv("minimax/bms")).is_err());
+        assert!(BmsOwner::SealList.guard(Tag::kv("step5/kv-pages")).is_err());
+        assert_eq!(BmsOwner::of_label("hy4/bms-gathered-seal-list"), Some(BmsOwner::SealList));
+        assert_eq!(BmsOwner::of_label("kimi-bms-qual/staging_slots"), Some(BmsOwner::StagingSlots));
+        assert_eq!(BmsOwner::of_label("glm/kv-bms-staging"), Some(BmsOwner::OpenPages));
+        assert_eq!(BmsOwner::of_label("minimax/bms-marks"), None);
     }
 
     /// The families with BMS pages, by the source directories that allocate their storage.
@@ -141,25 +173,74 @@ mod tests {
         out
     }
 
-    /// Whether `label` names BMS storage: a BMS open-page, seal-list, launch-row or staging tag.
-    fn bms_storage_label(label: &str) -> bool {
-        let label = label.to_ascii_lowercase().replace(['-', '_', '.', '/'], " ");
-        label.contains("bms") && ["open pages", "staging", "seal list", "launch rows"].iter().any(|part| label.contains(part))
+    /// The BMS owner a tag's argument names: a BMS storage label, or a shared owner constant.
+    fn tagged_owner(argument: &str) -> Option<BmsOwner> {
+        [("KV_BMS_STAGING_SLOTS_OWNER", BmsOwner::StagingSlots), ("KV_BMS_STAGING_OWNER", BmsOwner::OpenPages),
+            ("KV_BMS_SEAL_LIST_OWNER", BmsOwner::SealList), ("KV_BMS_LAUNCH_ROWS_OWNER", BmsOwner::LaunchRows)]
+            .into_iter().find(|(constant, _)| argument.contains(constant)).map(|(_, owner)| owner)
+            .or_else(|| argument.split('"').skip(1).step_by(2).find_map(BmsOwner::of_label))
     }
 
-    /// Whether the tag at byte `at` names its [`BmsOwner`]: one appears after the statement's
-    /// start (the previous `;`, `{` or `}`) and after the previous tag, so each BMS tag of a
-    /// struct literal or table names its own owner.
-    fn names_its_owner(text: &str, at: usize) -> bool {
+    /// The [`BmsOwner`] variant the tag at byte `at` is allocated under: the last one named after
+    /// the statement's start (the previous `;`, `{` or `}`) and after the previous tag, so each
+    /// BMS tag of a struct literal or table names its own owner.
+    fn owner_before(text: &str, at: usize) -> Option<&str> {
         let start = text[..at].rfind([';', '{', '}']).map_or(0, |at| at + 1);
         let start = text[start..at].rfind("Tag::").map_or(start, |previous| start + previous + "Tag::".len());
-        text[start..at].contains("BmsOwner::")
+        let named = &text[start..at];
+        let variant = &named[named.rfind("BmsOwner::")? + "BmsOwner::".len()..];
+        Some(&variant[..variant.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(variant.len())])
     }
 
-    /// No family can allocate BMS storage the `/v1/memory` owner rows miss: every BMS storage
-    /// tag (a BMS-named label, or one built from a shared BMS owner constant) names its
-    /// [`BmsOwner`], every family with BMS pages allocates through it, and no family takes a
-    /// BMS owner guard itself.
+    /// One production source file's audit problems: a BMS storage tag allocated without the
+    /// exact owner it names, or an owner guard outside the BMS owner path and the non-BMS list.
+    fn audit(rel: &str, text: &str, guards: &mut Vec<(String, String)>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (at, _) in text.match_indices("Tag::") {
+            let call = &text[at..];
+            let Some(open) = call.find('(') else { continue };
+            let close = call[open..].find(')').map_or(call.len(), |close| open + close);
+            let argument = &call[open + 1..close];
+            let Some(owner) = tagged_owner(argument) else { continue };
+            let named = owner_before(text, at);
+            if named != Some(format!("{owner:?}").as_str()) {
+                problems.push(format!("{rel}: BMS storage tag {argument} ({owner:?}) allocated under {named:?}"));
+            }
+        }
+        for (at, _) in text.match_indices("memory_ledger::owner(") {
+            let call = &text[at + "memory_ledger::owner(".len()..];
+            let argument = call[..call.find(");").unwrap_or(call.len())].trim();
+            guards.push((rel.to_string(), argument.to_string()));
+            if !NON_BMS_OWNER_GUARDS.contains(&(rel, argument)) {
+                problems.push(format!("{rel}: owner guard ({argument}) outside the BMS owner path and the non-BMS list"));
+            }
+        }
+        problems
+    }
+
+    /// The audit fails a family that files a BMS tag under another owner (Step-5's seal list
+    /// and launch rows swapped), names no owner, or takes a BMS owner guard itself.
+    #[test]
+    fn the_audit_refuses_swapped_missing_and_family_owned_bms_allocations() {
+        let mut guards = Vec::new();
+        let good = r#"let storage = Storage {
+            seal_list: Allocation::bms(device, BmsOwner::SealList, list, Tag::kv("step5/kv-bms-seal-list"))?,
+            launch_rows: Allocation::bms(device, BmsOwner::LaunchRows, rows, Tag::kv("step5/kv-bms-launch-rows"))? };"#;
+        assert!(audit("step5/cache.rs", good, &mut guards).is_empty());
+        let swapped = r#"let storage = Storage {
+            seal_list: Allocation::bms(device, BmsOwner::LaunchRows, list, Tag::kv("step5/kv-bms-seal-list"))?,
+            launch_rows: Allocation::bms(device, BmsOwner::SealList, rows, Tag::kv("step5/kv-bms-launch-rows"))? };"#;
+        assert_eq!(audit("step5/cache.rs", swapped, &mut guards).len(), 2);
+        let unowned = r#"let list = Allocation::new(device, bytes, Tag::kv(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))?;"#;
+        assert_eq!(audit("step5/cache.rs", unowned, &mut guards).len(), 1);
+        let guarded = r#"let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_STAGING_OWNER);"#;
+        assert_eq!(audit("hy4/cache.rs", guarded, &mut guards).len(), 1);
+    }
+
+    /// No family can allocate BMS storage the `/v1/memory` owner rows miss or file under the
+    /// wrong owner: every BMS storage tag is allocated under exactly the [`BmsOwner`] it names,
+    /// every family with BMS pages allocates through it, and no family takes a BMS owner guard
+    /// itself.
     #[test]
     fn every_bms_family_allocates_its_storage_through_the_owned_path() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
@@ -172,27 +253,8 @@ mod tests {
             let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
             if rel.ends_with("tests.rs") || rel.contains("/tests/") { continue; }
             let text = production(&std::fs::read_to_string(path).unwrap());
-            let text = text.as_str();
             if text.contains("BmsOwner::") { owned.insert(rel.split('/').next().unwrap().to_string()); }
-            for (at, _) in text.match_indices("Tag::") {
-                let call = &text[at..];
-                let Some(open) = call.find('(') else { continue };
-                let close = call[open..].find(')').map_or(call.len(), |close| open + close);
-                let argument = &call[open + 1..close];
-                let named = argument.contains("KV_BMS_")
-                    || argument.split('"').skip(1).step_by(2).any(bms_storage_label);
-                if named && !names_its_owner(text, at) {
-                    problems.push(format!("{rel}: BMS storage tag {argument} allocated without its BmsOwner"));
-                }
-            }
-            for (at, _) in text.match_indices("memory_ledger::owner(") {
-                let call = &text[at + "memory_ledger::owner(".len()..];
-                let argument = call[..call.find(");").unwrap_or(call.len())].trim();
-                guards.push((rel.clone(), argument.to_string()));
-                if !NON_BMS_OWNER_GUARDS.contains(&(rel.as_str(), argument)) {
-                    problems.push(format!("{rel}: owner guard ({argument}) outside the BMS owner path and the non-BMS list"));
-                }
-            }
+            problems.extend(audit(&rel, &text, &mut guards));
         }
         for family in BMS_FAMILIES {
             if !owned.contains(*family) { problems.push(format!("{family}: allocates no BMS storage through BmsOwner")); }

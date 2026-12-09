@@ -39,6 +39,18 @@ pub(super) struct CacheRank<'a> {
     bms: Option<BmsStorage<'a>>,
 }
 
+/// The admitted bytes of the open pages, seal list and launch rows, in that order, each taken
+/// from the [`Step5BmsRank::owners`] component of its own name, never by position alone.
+fn bms_bytes(owners: [cuteafd_core::memory_policy::ReserveComponent; 3]) -> Result<[usize; 3]> {
+    let mut bytes = [0; 3];
+    for ((component, owner), out) in owners.iter().zip([BmsOwner::OpenPages, BmsOwner::SealList, BmsOwner::LaunchRows])
+        .zip(&mut bytes) {
+        ensure!(component.name == owner.name(), "Step-5 BMS {} sized from the {} component", owner.name(), component.name);
+        *out = usize::try_from(component.bytes)?;
+    }
+    Ok(bytes)
+}
+
 /// One rank's BMS open-page storage, each allocation its admitted named owner
 /// ([`Step5BmsRank::owners`]): the open-page staging `[sequence][CSA layer][64][C]`, the seal
 /// list and the launch rows.
@@ -145,12 +157,12 @@ impl<'a> CacheRank<'a> {
         ensure!(plan.staging.slots as u64 == self.sequences
             && plan.staging.layers == self.layout.ranks[self.rank].regions.len(),
             "Step-5 BMS staging differs from the admitted sequences or CSA layers");
-        let [staging, list, rows] = plan.owners()?;
+        let [staging, list, rows] = bms_bytes(plan.owners()?)?;
         let device = self.stream.device;
         let storage = BmsStorage { plan,
-            staging: Allocation::bms(device, BmsOwner::OpenPages, usize::try_from(staging.bytes)?, Tag::kv("step5/kv-bms-open-pages"))?,
-            seal_list: Allocation::bms(device, BmsOwner::SealList, usize::try_from(list.bytes)?, Tag::kv("step5/kv-bms-seal-list"))?,
-            launch_rows: Allocation::bms(device, BmsOwner::LaunchRows, usize::try_from(rows.bytes)?, Tag::kv("step5/kv-bms-launch-rows"))? };
+            staging: Allocation::bms(device, BmsOwner::OpenPages, staging, Tag::kv("step5/kv-bms-open-pages"))?,
+            seal_list: Allocation::bms(device, BmsOwner::SealList, list, Tag::kv("step5/kv-bms-seal-list"))?,
+            launch_rows: Allocation::bms(device, BmsOwner::LaunchRows, rows, Tag::kv("step5/kv-bms-launch-rows"))? };
         let mut guard = self.stream.cancellation_guard("Step-5 BMS staging initialization");
         device.run(|| {
             // SAFETY: the staging allocation is live through completion on the owned stream.
@@ -664,6 +676,26 @@ pub(super) mod tests {
             moe: Vec::new(), theta: Vec::new(), rotary: Vec::new(),
             rope_scaling: None, scale_full: false, scale_sliding: false,
             activation: Vec::new(), shared_activation: Vec::new(),
+        }
+    }
+
+    /// Each BMS buffer is sized from its own admitted component for i4m and i8:i4m; components
+    /// in another order or under other names are refused rather than paired by position.
+    #[test]
+    fn bms_buffers_take_the_bytes_of_their_own_named_components() {
+        use cuteafd_core::{memory_policy::ReserveComponent, GqaPlaneServingLayout};
+        for full in [GqaPlaneServingLayout::I4m, GqaPlaneServingLayout::I8I4m] {
+            let layout = Step5CacheLayout::with_formats(&config(), 1, 4096, 0, 64, 64, full, GqaPlaneServingLayout::Fp8)
+                .unwrap();
+            let plan = layout.bms_rank(0, 4, 16, 64, 64).unwrap().unwrap();
+            let owners = plan.owners().unwrap();
+            assert_eq!(bms_bytes(owners.clone()).unwrap(), owners.clone().map(|owner| owner.bytes as usize), "{full:?}");
+            assert_eq!(owners.clone().map(|owner| owner.name), [cuteafd_core::KV_BMS_STAGING_OWNER,
+                cuteafd_core::KV_BMS_SEAL_LIST_OWNER, cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER].map(String::from));
+            let [staging, list, rows] = owners;
+            assert!(bms_bytes([staging.clone(), rows.clone(), list.clone()]).is_err(), "{full:?}: swapped");
+            let renamed = ReserveComponent { name: "kv bms marks".into(), bytes: list.bytes };
+            assert!(bms_bytes([staging, renamed, rows]).is_err(), "{full:?}: renamed");
         }
     }
 
