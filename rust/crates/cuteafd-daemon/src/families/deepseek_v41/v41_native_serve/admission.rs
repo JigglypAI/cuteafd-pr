@@ -619,17 +619,18 @@ pub(super) fn resolve_with_owners(
     let host_memory = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
     #[cfg(test)]
     let host_memory = (1u64 << 40, 1u64 << 40);
-    // At startup admission time, always compute the real HostCache-first SparkRemoteArenaPlan
-    // (`remote-arena/kv` FIRST, `remote-arena/engram` SECOND) against live per-rank Spark
-    // capacities and routed-expert loads.
+    // At startup admission time, always compute the real SparkRemoteArenaPlan against live
+    // per-rank Spark capacities and routed-expert loads. `remote-arena/kv` is reserved FIRST
+    // (Decision #163 A2) ONLY when `HOST_CACHE_PLACEMENT` resolves to `spark`; when it resolves
+    // to `local` (including `auto -> local`), `0` bytes are deducted for `remote-arena/kv` on
+    // Sparks so 100% of Spark leftover RAM remains available for `remote-arena/engram` (#568).
     // - Explicit `ENGRAM_PLACEMENT=spark` passes `Some(&RemoteArenaDecision::Commit)` so startup
-    //   admits Remote Engram whenever both HostCache + Engram fit (driving SparkNest host-push or
-    //   M2c RDMA_WRITE fill during Spark admission) and fails closed with the exact HostCache-first
-    //   shortfall reason when remaining Spark RAM after HostCache is insufficient.
+    //   admits Remote Engram whenever it fits (driving SparkNest host-push or M2c RDMA_WRITE fill
+    //   during Spark admission) and fails closed with the exact shortfall reason otherwise.
     // - `ENGRAM_PLACEMENT=auto` keeps `spark_engram_commit = None` until #407 attaches the live
     //   `ENGRAM_SERVING` RDMA reader factory into `EngramPipeline::new_admitted_with_placement`,
     //   preserving existing default V4.1 6-Spark launches (where `MAPPED_SCALE_PRELOAD_GIB`
-    //   defaults to 0) while still computing and recording the HostCache-first `SparkRemoteArenaPlan`.
+    //   defaults to 0) while still computing and recording the `SparkRemoteArenaPlan`.
     let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
     let spark_engram_commit = (args.engram_placement.into_mode()
         == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
@@ -796,7 +797,8 @@ fn resolve_with_owners_for_host_with_catalog(
     }
     let host_cache_mode = args.prefix.host_cache_placement.into_mode();
     let spark_host_cache_requested =
-        host_cache_mode == cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
+        admission::resolve_v41_host_cache_target(host_cache_mode)
+            == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark;
     let dmabuf_kv_pad_bytes = if spark_host_cache_requested {
         ensure!(
             !args.peers.is_empty(),
@@ -898,6 +900,7 @@ fn resolve_with_owners_for_host_with_catalog(
             host_memory,
             preload_cap,
             None,
+            host_cache_mode,
             mode,
             args.engram_warm,
             (!leftovers.is_empty()).then_some(leftovers),
@@ -1004,8 +1007,8 @@ fn resolve_with_owners_for_host_with_catalog(
 
     // Initial Spark leftover computation uses the known local onboarding floor (`Count(n)` or
     // `minimum` for `Auto`). If `Auto` onboarding frees additional Spark RAM beyond `minimum`
-    // and the conservative estimate left Engram tight, refine once using the exact solved
-    // RTX onboarding count before deciding HostCache-first Spark Engram eligibility.
+    // and the conservative estimate left Engram or Spark HostCache tight, refine once using the
+    // exact solved RTX onboarding count before deciding Spark RemoteArena eligibility.
     let initial_onboard = match onboard {
         Onboard::Layers(count) => count,
         Onboard::Auto => minimum,
@@ -1015,14 +1018,26 @@ fn resolve_with_owners_for_host_with_catalog(
     let needs_auto_refinement = onboard == Onboard::Auto
         && !sparks.is_empty()
         && minimum < experts.len()
-        && engram_placement != cuteafd_core::remote_arena::EngramPlacementMode::Local
-        && match &initial_host {
-            Err(_) => true,
-            Ok(h) => h
-                .spark_remote_arena_plan
-                .as_ref()
-                .is_some_and(|plan| !plan.engram_granted()),
-        };
+        && ((engram_placement != cuteafd_core::remote_arena::EngramPlacementMode::Local
+            && match &initial_host {
+                Err(_) => true,
+                Ok(h) => h
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.engram_granted()),
+            })
+            || (spark_host_cache_requested
+                && initial_host
+                    .as_ref()
+                    .ok()
+                    .and_then(|h| h.spark_remote_arena_plan.as_ref())
+                    .is_some_and(|plan| {
+                        let stripe_set = (sparks.len() as u64)
+                            * cuteafd_core::remote_arena::REMOTE_ARENA_STRIPE_BYTES as u64;
+                        let max_grantable =
+                            (plan.kv.requested_cluster_bytes / stripe_set) * stripe_set;
+                        plan.kv.granted_cluster_bytes < max_grantable
+                    })));
     let (host, admitted) = if needs_auto_refinement {
         // Solve RTX onboarding under Local host facts first to determine exact Spark layers.
         let probe_host = prepare_host(
@@ -1047,24 +1062,34 @@ fn resolve_with_owners_for_host_with_catalog(
         let admitted = solve_for(&host)?;
         (host, admitted)
     };
-    let (host_cache_decision, spark_kv_grant) = match host_cache_mode {
-        cuteafd_core::remote_arena::HostCachePlacementMode::Local => (
-            cuteafd_core::remote_arena::HostCachePlacementDecision {
-                requested: host_cache_mode,
-                resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
-                reason: "explicit HOST_CACHE_PLACEMENT=local".into(),
-            },
-            None,
-        ),
-        cuteafd_core::remote_arena::HostCachePlacementMode::Auto => (
-            cuteafd_core::remote_arena::HostCachePlacementDecision {
-                requested: host_cache_mode,
-                resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
-                reason: "HOST_CACHE_PLACEMENT=auto preserves local pinned host tier until hardware G2-G6 qualification".into(),
-            },
-            None,
-        ),
-        cuteafd_core::remote_arena::HostCachePlacementMode::Spark => {
+    let (host_cache_decision, spark_kv_grant) = match admission::resolve_v41_host_cache_target(host_cache_mode) {
+        cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local => {
+            if let Some(spark_plan) = &host.spark_remote_arena_plan {
+                ensure!(
+                    spark_plan.kv.per_rank_grant.is_none()
+                        && spark_plan.kv.granted_cluster_bytes == 0,
+                    "local HostCache resolution must not reserve Spark remote-arena/kv bytes"
+                );
+            }
+            let reason = match host_cache_mode {
+                cuteafd_core::remote_arena::HostCachePlacementMode::Local => {
+                    "explicit HOST_CACHE_PLACEMENT=local".into()
+                }
+                cuteafd_core::remote_arena::HostCachePlacementMode::Auto => {
+                    "HOST_CACHE_PLACEMENT=auto preserves local pinned host tier until hardware G2-G6 qualification".into()
+                }
+                cuteafd_core::remote_arena::HostCachePlacementMode::Spark => unreachable!(),
+            };
+            (
+                cuteafd_core::remote_arena::HostCachePlacementDecision {
+                    requested: host_cache_mode,
+                    resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
+                    reason,
+                },
+                None,
+            )
+        }
+        cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark => {
             let spark_plan = host.spark_remote_arena_plan.as_ref().context(
                 "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
             )?;
@@ -1096,12 +1121,13 @@ fn resolve_with_owners_for_host_with_catalog(
         tracing::info!(
             kv_requested_bytes = spark_plan.kv.requested_cluster_bytes,
             kv_granted_bytes = spark_plan.kv.granted_cluster_bytes,
+            local_host_cache_bytes = host.prefix_bytes,
             host_cache_resolved = %host_cache_decision.resolved,
             host_cache_reason = %host_cache_decision.reason,
             engram_granted = spark_plan.engram_granted(),
             engram_resolved = %host.engram_decision.resolved,
             engram_reason = %host.engram_decision.reason,
-            "V4.1 HostCache-first Spark RemoteArena admission planned"
+            "V4.1 Spark RemoteArena admission planned"
         );
     }
     cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "deepseek_v41");
@@ -2104,22 +2130,28 @@ mod admission_tests {
     }
 
     /// Regression test for HostCache-first Spark RemoteArena admission wired into production
-    /// `v41_native_serve::admission::resolve_with_owners` (Review #1280 Finding 4 + Decision #163 A2):
-    /// - 6 spacious Sparks + `ENGRAM_PLACEMENT=spark` grants HostCache (`remote-arena/kv`) FIRST
-    ///   (floored to whole uniform stripe sets <= quota) and `remote-arena/engram` SECOND cleanly.
-    /// - 1 Spark (or tight 6 Sparks where HostCache squeezes Engram out) fails closed for
-    ///   `ENGRAM_PLACEMENT=spark` with the exact HostCache-first shortfall reason, while zeroing
-    ///   HostCache lets Engram fit and `ENGRAM_PLACEMENT=auto` falls back cleanly to `local`
-    ///   without starving HostCache.
+    /// `v41_native_serve::admission::resolve_with_owners` (Review #1280 Finding 4 + Decision #163 A2
+    /// + Item #568):
+    /// - 6 spacious Sparks + `HOST_CACHE_PLACEMENT=spark` + `ENGRAM_PLACEMENT=spark` grants
+    ///   HostCache (`remote-arena/kv`) FIRST (floored to whole uniform stripe sets <= quota) and
+    ///   `remote-arena/engram` SECOND cleanly (without double-charging coordinator host RAM),
+    ///   while default `HOST_CACHE_PLACEMENT=auto` (`-> local`) grants ONLY `remote-arena/engram`
+    ///   on Sparks and retains coordinator-local HostCache.
+    /// - 1 Spark (or tight 6 Sparks with `HOST_CACHE_PLACEMENT=spark` where Spark KV squeezes
+    ///   Engram out) fails closed for `ENGRAM_PLACEMENT=spark` with the exact HostCache-first
+    ///   shortfall reason, while keeping HostCache local (`HOST_CACHE_PLACEMENT=auto|local`) or
+    ///   zeroing HostCache lets Engram fit and `ENGRAM_PLACEMENT=auto` under `HOST_CACHE_PLACEMENT=spark`
+    ///   falls back cleanly to `local` without starving HostCache.
     /// - Existing defaults (`ENGRAM_PLACEMENT=auto` with preloaded host RAM, `local`, 0 Sparks,
     ///   `ENGRAM_WARM=on` conflict, and aborted two-phase commit) stay 100% preserved.
     #[test]
     fn resolve_wires_hostcache_first_spark_plan_with_spark_grant_refusal_and_auto_fallback() -> Result<()> {
         use crate::cli::EngramPlacementArg;
-        use crate::shared::prefix::HostBudget;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
         use cuteafd_core::remote_arena::{
-            RemoteArenaDecision, RemoteArenaOwner, ResolvedEngramPlacement, SparkEngramPlan,
-            OWNER_V41_ENGRAM_UNCACHED_SCRATCH, REMOTE_ARENA_STRIPE_BYTES,
+            RemoteArenaDecision, RemoteArenaOwner, ResolvedEngramPlacement,
+            ResolvedHostCachePlacement, SparkEngramPlan, OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+            REMOTE_ARENA_STRIPE_BYTES,
         };
 
         let dir = tempfile::tempdir()?;
@@ -2128,19 +2160,55 @@ mod admission_tests {
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
             .collect();
 
-        // 1. 6 spacious Sparks (~121 GiB each) + explicit ENGRAM_PLACEMENT=spark -> BOTH
-        //    remote-arena/kv (FIRST, floored <= quota) and remote-arena/engram (SECOND) fit!
-        let mut spark6_args = args(dir.path());
+        // 1a. 6 spacious Sparks (~121 GiB each) + default HOST_CACHE_PLACEMENT=auto (-> local) +
+        //     explicit ENGRAM_PLACEMENT=spark -> ONLY remote-arena/engram is reserved on Sparks
+        //     (zero Spark KV deduction), while coordinator keeps full local HostCache!
+        let make_spark6 = || {
+            let mut a = args(dir.path());
+            a.peers = six_peers.clone();
+            a.rtx_expert_layers = LocalLayers::Count(0);
+            a.engram_placement = EngramPlacementArg::Spark;
+            a
+        };
+        let spark6_args = make_spark6();
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         let resolve_cached = |a: &crate::cli::NativeServeArgs| {
             resolve_with_owners_with_catalog(a, &memory, no_experts(), 0, &[0], 0, &[], &[], &[], None, &[], &catalog)
         };
-        spark6_args.peers = six_peers.clone();
-        spark6_args.rtx_expert_layers = LocalLayers::Count(0);
-        spark6_args.engram_placement = EngramPlacementArg::Spark;
-        let admitted_spark = resolve_cached(&spark6_args)?;
+        let admitted_local_hc = resolve_cached(&spark6_args)?;
+        assert_eq!(admitted_local_hc.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert!(admitted_local_hc.host.spark_engram_active);
+        assert_eq!(admitted_local_hc.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+        assert!(!admitted_local_hc.spark_host_cache_active());
+        assert_eq!(admitted_local_hc.spark_kv_grant, None);
+        assert!(admitted_local_hc.host.prefix_bytes > 0);
+        assert_eq!(admitted_local_hc.host_ledger.host_budget_bytes, admitted_local_hc.host.prefix_bytes);
+        let local_hc_plan = admitted_local_hc
+            .host
+            .spark_remote_arena_plan
+            .as_ref()
+            .expect("6-Spark admission must populate SparkRemoteArenaPlan");
+        assert!(local_hc_plan.engram_granted());
+        assert_eq!(local_hc_plan.kv.requested_cluster_bytes, 0);
+        assert_eq!(local_hc_plan.kv.granted_cluster_bytes, 0);
+        assert_eq!(local_hc_plan.kv.per_rank_grant, None);
+        let local_hc_grants = local_hc_plan.two_phase_grants();
+        assert_eq!(local_hc_grants.len(), 1);
+        assert_eq!(local_hc_grants[0].owner, RemoteArenaOwner::Engram);
+        assert_eq!(local_hc_plan.total_per_rank_accounting.kv_bytes, 0);
+        assert_eq!(local_hc_plan.total_per_rank_accounting.other_bytes(), 0);
+
+        // 1b. 6 spacious Sparks + explicit HOST_CACHE_PLACEMENT=spark + ENGRAM_PLACEMENT=spark ->
+        //     BOTH remote-arena/kv (FIRST, floored <= quota) and remote-arena/engram (SECOND) fit,
+        //     with zero double-charge on coordinator host RAM!
+        let mut spark6_kv_args = make_spark6();
+        spark6_kv_args.prefix.host_cache_placement = HostCachePlacementArg::Spark;
+        let admitted_spark = resolve_cached(&spark6_kv_args)?;
         assert_eq!(admitted_spark.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert!(admitted_spark.host.spark_engram_active);
+        assert!(admitted_spark.spark_host_cache_active());
+        assert_eq!(admitted_spark.host.prefix_bytes, 0);
+        assert_eq!(admitted_spark.host_ledger.host_budget_bytes, 0);
         assert_eq!(admitted_spark.host.mapped.preloaded_bytes, 0);
         assert!(admitted_spark
             .host
@@ -2153,6 +2221,7 @@ mod admission_tests {
             .as_ref()
             .expect("6-Spark admission must populate SparkRemoteArenaPlan");
         assert!(plan.engram_granted());
+        assert!(plan.kv.granted_cluster_bytes > 0);
         assert!(plan.kv.granted_cluster_bytes <= plan.kv.requested_cluster_bytes);
         let grants = plan.two_phase_grants();
         assert_eq!(grants.len(), 2);
@@ -2161,7 +2230,7 @@ mod admission_tests {
         assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0);
 
         // 2. 1 Spark (~121 GiB) cannot hold 189 GiB FP8 Engram -> explicit Spark fails closed
-        //    with exact HostCache-first shortfall reason.
+        //    with exact shortfall reason.
         let mut spark1_args = args(dir.path());
         spark1_args.rtx_expert_layers = LocalLayers::Count(0);
         spark1_args.engram_placement = EngramPlacementArg::Spark;
@@ -2174,18 +2243,21 @@ mod admission_tests {
             "{msg}"
         );
 
-        // 3. Tight 6 Sparks (`SPARK_MEMORY_CAP`) where HostCache (32 GiB) fits FIRST and leaves
-        //    insufficient RAM for FP8 Engram (~31.5 GiB/rank):
-        //    - Explicit `ENGRAM_PLACEMENT=spark` refuses with HostCache shortfall.
-        //    - Explicit `HOST_CACHE_BYTES=0` on the EXACT same tight Spark cap grants Engram!
-        //    - `ENGRAM_PLACEMENT=auto` on tight host RAM (tables un-preloaded) falls back cleanly
-        //      to Local while preserving HostCache's full floored grant!
+        // 3. Tight 6 Sparks (`SPARK_MEMORY_CAP`) where Spark HostCache (32 GiB under
+        //    HOST_CACHE_PLACEMENT=spark) fits FIRST and leaves insufficient RAM for FP8 Engram
+        //    (~31.5 GiB/rank):
+        //    - Explicit `HOST_CACHE_PLACEMENT=spark` + `ENGRAM_PLACEMENT=spark` refuses with HostCache shortfall.
+        //    - `HOST_CACHE_PLACEMENT=auto|local` + `HOST_CACHE_BYTES=32 GiB` on the EXACT same tight
+        //      Spark cap grants Engram (no shadow Spark KV deduction) while keeping 32 GiB local HostCache!
+        //    - `HOST_CACHE_PLACEMENT=auto` + `HOST_CACHE_BYTES=0` also grants Engram cleanly.
+        //    - `HOST_CACHE_PLACEMENT=spark` + `ENGRAM_PLACEMENT=auto` on tight host RAM (tables
+        //      un-preloaded) falls back cleanly to Local while preserving HostCache's full floored grant!
         let kv_32g = 32u64 << 30;
         let stripe_set = 6 * REMOTE_ARENA_STRIPE_BYTES as u64;
         let expected_kv_32g = (kv_32g / stripe_set) * stripe_set;
         let tight_cap = {
             // Compute exact per-rank used bytes on 6 Sparks + Engram cost + 2 GiB slack
-            // (so Engram fits alone, yet 5.33 GiB/rank HostCache squeezes Engram out).
+            // (so Engram fits alone, yet 5.33 GiB/rank Spark HostCache squeezes Engram out).
             let engram_cost = plan.total_per_rank_accounting.engram_bytes
                 + cuteafd_core::remote_arena::registration_overhead_bytes(
                     plan.total_per_rank_accounting.engram_bytes,
@@ -2227,13 +2299,14 @@ mod admission_tests {
                 a.peers = six_peers.clone();
                 a.rtx_expert_layers = LocalLayers::Count(0);
                 a.engram_placement = EngramPlacementArg::Spark;
+                a.prefix.host_cache_placement = HostCachePlacementArg::Spark;
                 a.prefix.host_cache_bytes = HostBudget::Bytes(kv_32g);
                 a
             };
             let tight_spark = make_tight_spark();
             let err = resolve_cached(&tight_spark)
                 .err()
-                .expect("tight Spark cap after 32 GiB HostCache must refuse ENGRAM_PLACEMENT=spark");
+                .expect("tight Spark cap after 32 GiB Spark HostCache must refuse ENGRAM_PLACEMENT=spark");
             let msg = format!("{err:#}");
             assert!(
                 msg.contains("ENGRAM_PLACEMENT=spark refused") && msg.contains("HostCache"),
@@ -2241,18 +2314,40 @@ mod admission_tests {
             );
 
             // Allowing Auto onboarding frees Spark RAM as RTX onboards layers, so the same
-            // tight cap can admit BOTH 32 GiB HostCache and Remote Engram after refinement.
+            // tight cap can admit BOTH 32 GiB Spark HostCache and Remote Engram after refinement.
             let mut auto_onboard_spark = make_tight_spark();
             auto_onboard_spark.rtx_expert_layers = LocalLayers::Auto;
             let refined = resolve_cached(&auto_onboard_spark)?;
             assert_eq!(refined.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
             assert!(refined.host.spark_engram_active);
+            assert!(refined.spark_host_cache_active());
+            assert_eq!(refined.host.prefix_bytes, 0);
             let refined_plan = refined.host.spark_remote_arena_plan.as_ref().unwrap();
             assert_eq!(refined_plan.kv.granted_cluster_bytes, expected_kv_32g);
             assert!(refined_plan.engram_granted());
 
-            // Disabling HostCache on the exact same tight cap allows Engram to succeed!
+            // Keeping HostCache local (`auto` or `local`) with the SAME 32 GiB quota on the exact
+            // same tight Spark cap grants Engram cleanly without shadow-deducting Spark RAM!
+            for hc_mode in [HostCachePlacementArg::Auto, HostCachePlacementArg::Local] {
+                let mut local_hc = make_tight_spark();
+                local_hc.prefix.host_cache_placement = hc_mode;
+                let ok = resolve_cached(&local_hc)?;
+                assert_eq!(ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+                assert!(ok.host.spark_engram_active);
+                assert!(!ok.spark_host_cache_active());
+                assert_eq!(ok.spark_kv_grant, None);
+                assert_eq!(ok.host.prefix_bytes, kv_32g);
+                assert_eq!(ok.host_ledger.host_budget_bytes, kv_32g);
+                let ok_plan = ok.host.spark_remote_arena_plan.as_ref().unwrap();
+                assert_eq!(ok_plan.kv.granted_cluster_bytes, 0);
+                assert_eq!(ok_plan.kv.per_rank_grant, None);
+                assert!(ok_plan.engram_granted());
+            }
+
+            // Disabling HostCache (under local placement) on the exact same tight cap also grants Engram,
+            // while `HOST_CACHE_PLACEMENT=spark` + `HOST_CACHE_BYTES=0` fails closed.
             let mut zero_kv = make_tight_spark();
+            zero_kv.prefix.host_cache_placement = HostCachePlacementArg::Auto;
             zero_kv.prefix.host_cache_bytes = HostBudget::Bytes(0);
             let ok = resolve_cached(&zero_kv)?;
             assert_eq!(ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
@@ -2261,8 +2356,13 @@ mod admission_tests {
             assert_eq!(zero_plan.kv.granted_cluster_bytes, 0);
             assert!(zero_plan.engram_granted());
 
-            // Auto on tight host RAM (128 GiB: cannot locally preload 189 GiB Engram) falls back
-            // to Local while HostCache keeps its full floored 32 GiB grant!
+            let mut zero_spark_kv = make_tight_spark();
+            zero_spark_kv.prefix.host_cache_bytes = HostBudget::Bytes(0);
+            assert!(resolve_cached(&zero_spark_kv).is_err());
+
+            // Auto Engram + explicit HOST_CACHE_PLACEMENT=spark on tight host RAM (128 GiB: cannot
+            // locally preload 189 GiB Engram) falls back to Local while Spark HostCache keeps its
+            // full floored 32 GiB grant!
             let mut tight_auto = tight_spark;
             tight_auto.engram_placement = EngramPlacementArg::Auto;
             let commit = RemoteArenaDecision::Commit;
@@ -2284,6 +2384,9 @@ mod admission_tests {
             )?;
             assert_eq!(auto_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
             assert!(!auto_ok.host.spark_engram_active);
+            assert!(auto_ok.spark_host_cache_active());
+            assert_eq!(auto_ok.host.prefix_bytes, 0);
+            assert_eq!(auto_ok.host_ledger.host_budget_bytes, 0);
             assert!(
                 auto_ok.host.engram_decision.reason.contains("HostCache"),
                 "{}",
@@ -2447,6 +2550,261 @@ mod admission_tests {
             .expect("HOST_CACHE_PLACEMENT=spark without peers must fail closed");
         assert!(format!("{kv_err:#}").contains("HOST_CACHE_PLACEMENT=spark"));
         Ok(())
+    }
+
+    /// Item #568 regression test: 1×96 GiB RTX + 4×Spark host with `< 256 GiB` coordinator RAM
+    /// (`128 GiB`) and tight Spark leftovers (`49 GiB/Spark`) running official FP8 Engram
+    /// (`~47.25 GiB/Spark`) with `HOST_CACHE_BYTES=auto` (`32 GiB` = `8 GiB/Spark` on 4 Sparks):
+    /// - `HOST_CACHE_PLACEMENT=auto` (`-> local`) + `ENGRAM_PLACEMENT=auto|spark`:
+    ///   zero `remote-arena/kv` deduction on Sparks (`granted_cluster_bytes == 0`,
+    ///   `per_rank_grant == None`, `two_phase_grants() == [Engram]`), `engram_granted() == true`,
+    ///   `engram_decision.resolved == Spark`, AND `host.prefix_bytes == 32 GiB` (local coordinator
+    ///   HostCache intact, `host_ledger.host_budget_bytes == 32 GiB`).
+    /// - `HOST_CACHE_PLACEMENT=local` + `ENGRAM_PLACEMENT=auto|spark`: identical clean behavior.
+    /// - `HOST_CACHE_PLACEMENT=spark` + `HOST_CACHE_BYTES=auto` (`32 GiB` = `8 GiB/Spark`):
+    ///   Decision #163 A2 preserved (`remote-arena/kv` gets `8 GiB/Spark` FIRST leaving
+    ///   `~41 GiB/Spark < 47.25 GiB/Spark`, so `ENGRAM_PLACEMENT=auto` falls back to `local` with
+    ///   the HostCache-shortfall reason and `ENGRAM_PLACEMENT=spark` refuses fail-closed), with
+    ///   zero coordinator host double-charge (`host.prefix_bytes == 0`).
+    /// - `HOST_CACHE_PLACEMENT=auto` with `>= 256 GiB` coordinator RAM (full local Engram preload):
+    ///   `ENGRAM_PLACEMENT=auto` stays `local` as before.
+    #[test]
+    fn v41_local_host_cache_does_not_deduct_spark_leftovers_for_4_spark_engram() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaAccounting, RemoteArenaDecision, RemoteArenaOwner,
+            ResolvedEngramPlacement, ResolvedHostCachePlacement, SparkEngramPlan,
+            ENGRAM_FP8_ROW_BYTES,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let memory = [(80usize << 30, 96usize << 30)];
+        let four_peers: Vec<std::net::SocketAddr> = (1..=4)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        let make_base = || {
+            let mut a = args(dir.path());
+            a.peers = four_peers.clone();
+            a.rtx_expert_layers = LocalLayers::Count(10);
+            // Checkpoint max context (1_048_576) + concurrency 64 hits the 32 GiB auto HostCache
+            // cap on 128 GiB host RAM (`min(required, min(128 GiB / 4, 32 GiB)) = 32 GiB`).
+            a.max_context_tokens = 0;
+            a.concurrency = 64;
+            a.prefix.host_cache_bytes = HostBudget::Auto;
+            a
+        };
+        let base = make_base();
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let fp8_4_map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 4)?;
+        let engram_per_rank = fp8_4_map.per_rank_accounting(4096)?.total_bytes();
+        let target_leftover = 49u64 << 30;
+        assert!(target_leftover > engram_per_rank, "49 GiB/Spark must fit FP8 Engram (~47.25 GiB/Spark)");
+        assert!(
+            target_leftover - (8u64 << 30) < engram_per_rank,
+            "deducting 8 GiB/Spark HostCache from 49 GiB/Spark must drop below FP8 Engram (~47.25 GiB/Spark)"
+        );
+
+        let spark_cap_49g_leftover = {
+            let dummy = [128u64 << 30; 4];
+            let spark_layers: Vec<usize> = (10..40).collect();
+            let spark_io = spark_model(
+                &catalog,
+                cuteafd_core::coordinator_programs::v41_live_rows(base.prefill_batch_tokens)
+                    .context("live prefill rows")?,
+                base.prefill_waves,
+                base.resolved_decode_lanes(),
+                base.resolved_decode_rows(),
+                false,
+                base.peers.len(),
+            )?
+            .ring_bytes(catalog.routed_experts().geometry()?)? as u64;
+            let leftovers = families::deepseek_v41::admission::v41_spark_leftover_bytes(
+                &catalog,
+                &dummy,
+                &spark_layers,
+                u64::from(base.prefill_waves),
+                spark_io,
+            )?;
+            let used = dummy[0] - leftovers[0];
+            used + target_leftover
+        };
+
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let commit = RemoteArenaDecision::Commit;
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(spark_cap_49g_leftover),
+            ..Default::default()
+        };
+        policy.scoped(|| -> Result<()> {
+            // 1 & 2. HOST_CACHE_PLACEMENT=auto (-> local) and explicit local with HOST_CACHE_BYTES=auto (32 GiB):
+            //        both ENGRAM_PLACEMENT=auto (with Commit) and ENGRAM_PLACEMENT=spark admit Spark Engram
+            //        with ZERO Spark KV deduction and full 32 GiB coordinator-local HostCache intact!
+            for hc_mode in [HostCachePlacementArg::Auto, HostCachePlacementArg::Local] {
+                for engram_mode in [EngramPlacementArg::Auto, EngramPlacementArg::Spark] {
+                    let mut a = make_base();
+                    a.prefix.host_cache_placement = hc_mode;
+                    a.engram_placement = engram_mode;
+                    let admitted = resolve_with_owners_for_host_with_catalog(
+                        &a,
+                        &memory,
+                        no_experts(),
+                        0,
+                        &[0],
+                        0,
+                        &[],
+                        &[],
+                        &[],
+                        None,
+                        &[],
+                        host_128g,
+                        Some(&commit),
+                        Some(&catalog),
+                    )?;
+                    assert_eq!(admitted.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+                    assert!(!admitted.spark_host_cache_active());
+                    assert_eq!(admitted.spark_kv_grant, None);
+                    assert_eq!(admitted.dmabuf_kv_pad_bytes, vec![0]);
+                    assert_eq!(admitted.host.prefix_bytes, 32u64 << 30);
+                    assert_eq!(admitted.host_ledger.host_budget_bytes, 32u64 << 30);
+                    assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+                    assert!(admitted.host.spark_engram_active);
+
+                    let plan = admitted
+                        .host
+                        .spark_remote_arena_plan
+                        .as_ref()
+                        .expect("4-Spark admission must populate SparkRemoteArenaPlan");
+                    assert_eq!(plan.kv.requested_cluster_bytes, 0);
+                    assert_eq!(plan.kv.granted_cluster_bytes, 0);
+                    assert_eq!(plan.kv.per_rank_grant, None);
+                    assert_eq!(plan.kv.per_rank_accounting, RemoteArenaAccounting::default());
+                    assert_eq!(plan.kv.per_rank_remaining_bytes, vec![target_leftover; 4]);
+                    assert!(plan.engram_granted());
+                    assert_eq!(plan.two_phase_grants(), vec![fp8_4_map.per_rank_grant()]);
+                    assert_eq!(plan.total_per_rank_accounting.kv_bytes, 0);
+                    assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0);
+                }
+            }
+
+            // 3. HOST_CACHE_PLACEMENT=spark + HOST_CACHE_BYTES=auto (32 GiB = 8 GiB/Spark):
+            //    Decision #163 A2 preserved: remote-arena/kv takes 8 GiB/Spark FIRST leaving ~41 GiB/Spark
+            //    (< 47.25 GiB/Spark), so ENGRAM_PLACEMENT=auto falls back to local with HostCache reason
+            //    and ENGRAM_PLACEMENT=spark refuses fail-closed, with zero coordinator host double-charge!
+            let mut spark_hc_auto = make_base();
+            spark_hc_auto.prefix.host_cache_placement = HostCachePlacementArg::Spark;
+            spark_hc_auto.engram_placement = EngramPlacementArg::Auto;
+            let admitted_spark_hc = resolve_with_owners_for_host_with_catalog(
+                &spark_hc_auto,
+                &memory,
+                no_experts(),
+                0,
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_128g,
+                Some(&commit),
+                Some(&catalog),
+            )?;
+            assert_eq!(admitted_spark_hc.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
+            assert!(admitted_spark_hc.spark_host_cache_active());
+            let kv_grant = admitted_spark_hc
+                .spark_kv_grant
+                .expect("HOST_CACHE_PLACEMENT=spark must admit 8 GiB/Spark remote-arena/kv grant");
+            assert_eq!(kv_grant.owner, RemoteArenaOwner::Kv);
+            assert_eq!(kv_grant.bytes, 8usize << 30);
+            assert_eq!(admitted_spark_hc.host.prefix_bytes, 0, "no coordinator double-charge");
+            assert_eq!(admitted_spark_hc.host_ledger.host_budget_bytes, 0);
+            assert!(admitted_spark_hc.host.owners.iter().all(|o| o.group != "host prefix cache"));
+            assert_eq!(admitted_spark_hc.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(!admitted_spark_hc.host.spark_engram_active);
+            assert!(
+                admitted_spark_hc.host.engram_decision.reason.contains("HostCache"),
+                "{}",
+                admitted_spark_hc.host.engram_decision.reason
+            );
+            let spark_plan = admitted_spark_hc.host.spark_remote_arena_plan.as_ref().unwrap();
+            assert_eq!(spark_plan.kv.requested_cluster_bytes, 32u64 << 30);
+            assert_eq!(spark_plan.kv.granted_cluster_bytes, 32u64 << 30);
+            assert!(matches!(spark_plan.engram, SparkEngramPlan::Insufficient { .. }));
+            assert_eq!(spark_plan.two_phase_grants(), vec![kv_grant]);
+
+            let mut spark_hc_explicit = spark_hc_auto;
+            spark_hc_explicit.engram_placement = EngramPlacementArg::Spark;
+            let refused = resolve_with_owners_for_host_with_catalog(
+                &spark_hc_explicit,
+                &memory,
+                no_experts(),
+                0,
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_128g,
+                Some(&commit),
+                Some(&catalog),
+            )
+            .err()
+            .expect("HOST_CACHE_PLACEMENT=spark + ENGRAM_PLACEMENT=spark on 49 GiB/Spark must fail closed");
+            let refused_msg = format!("{refused:#}");
+            assert!(
+                refused_msg.contains("ENGRAM_PLACEMENT=spark refused") && refused_msg.contains("HostCache"),
+                "{refused_msg}"
+            );
+
+            // 4. HOST_CACHE_PLACEMENT=auto with >= 256 GiB coordinator RAM (full local Engram preload):
+            //    ENGRAM_PLACEMENT=auto stays local as before, while local HostCache keeps 32 GiB and
+            //    Spark KV stays 0.
+            let mut preloaded_auto = make_base();
+            preloaded_auto.prefix.host_cache_placement = HostCachePlacementArg::Auto;
+            preloaded_auto.engram_placement = EngramPlacementArg::Auto;
+            preloaded_auto.mapped_scale_preload_gib = 256.0;
+            let preloaded = resolve_with_owners_for_host_with_catalog(
+                &preloaded_auto,
+                &memory,
+                no_experts(),
+                0,
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (512u64 << 30, 480u64 << 30),
+                Some(&commit),
+                Some(&catalog),
+            )?;
+            assert_eq!(preloaded.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert_eq!(preloaded.host.prefix_bytes, 32u64 << 30);
+            assert_eq!(preloaded.host_ledger.host_budget_bytes, 32u64 << 30);
+            assert_eq!(preloaded.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(!preloaded.host.spark_engram_active);
+            assert!(
+                preloaded.host.engram_decision.reason.contains("preloaded"),
+                "{}",
+                preloaded.host.engram_decision.reason
+            );
+            let preloaded_plan = preloaded.host.spark_remote_arena_plan.as_ref().unwrap();
+            assert_eq!(preloaded_plan.kv.granted_cluster_bytes, 0);
+            assert_eq!(preloaded_plan.kv.per_rank_grant, None);
+            assert!(preloaded_plan.engram_granted());
+
+            // 5. `plan_sparks` does not initiate Spark admission when local layers cover all 40
+            //    layers and both Spark Engram and Spark HostCache are inactive.
+            let mut local_only = make_base();
+            local_only.prefill_batch_tokens = 256;
+            local_only.prefill_waves = 2;
+            assert!(plan_sparks(&local_only, &catalog, 40, 256, false, false)?.is_none());
+            Ok(())
+        })
     }
 
     /// `HOST_CACHE_PLACEMENT=spark` must charge the exact worst-case `dmabuf KV plane alignment`
