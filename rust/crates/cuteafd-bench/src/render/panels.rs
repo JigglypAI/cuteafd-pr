@@ -252,7 +252,7 @@ fn paired_status(value: &Value, legacy: bool) -> &'static str {
 }
 
 fn checked_joint_for_render(value: &Value) -> Option<crate::fidelity::FullComparison> {
-    use crate::fidelity::{Decision, DecisionScope, FullComparison};
+    use crate::fidelity::{Decision, DecisionScope, FullComparison, PairedPolicy};
     let joint: FullComparison = serde_json::from_value(value.clone()).ok()?;
     // A joint report is the checked comparator's precision result, not an
     // archived per-path pass or an unknown newer decision.
@@ -262,6 +262,12 @@ fn checked_joint_for_render(value: &Value) -> Option<crate::fidelity::FullCompar
         || joint.diagnostic_pass != Some(joint.decode.diagnostic_pass? && joint.prefill.diagnostic_pass?)
         || joint.pass != (joint.decode.pass && joint.prefill.pass)
         || joint.decision.is_none() || joint.pass != (joint.decision == Some(Decision::Pass)) {
+        return None;
+    }
+    // Preserve archived decisions as recorded; a new policy tag must agree across
+    // both paths and with the tier. Never label an old strict result as Option A.
+    if joint.decode.paired_policy != joint.prefill.paired_policy
+        || joint.decode.paired_policy.is_some_and(|policy| policy != PairedPolicy::for_tier(joint.tier.as_deref().unwrap())) {
         return None;
     }
     for path in [&joint.decode, &joint.prefill] {
@@ -300,6 +306,8 @@ fn paired_path(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, path: &str, pair: 
         paired_line(doc, y, w, &format!("{label}: {}", delta(field, scale, unit, digits)), t.ink2);
         paired_line(doc, y, w, &format!("upper95: {}", delta(upper, scale, unit, digits)), t.ink2);
     }
+    let policy = serde_json::from_value::<crate::fidelity::PairedPolicy>(pair["paired_policy"].clone());
+    paired_line(doc, y, w, policy.map_or("Paired policy not recorded", |p| p.description()), t.ink2);
     paired_line(doc, y, w, "Negative delta = improvement", t.muted);
     let margin = |field: &str, scale: f64, unit: &str| {
         pair[field].as_f64().map(|n| format!("{:.3} {unit}", n * scale)).unwrap_or_else(|| "not recorded".into())
@@ -1030,7 +1038,7 @@ mod context_load_tests {
         paired["diagnostic_pass"] = serde_json::json!(false);
         value["paired_prefill"] = value["paired"].clone();
         // Old diagnostic reports have no absolute/decision metadata; they stay readable.
-        for key in ["candidate_verdict", "baseline_verdict", "candidate_arm", "baseline_arm", "decision", "decision_scope"] {
+        for key in ["candidate_verdict", "baseline_verdict", "candidate_arm", "baseline_arm", "decision", "decision_scope", "paired_policy"] {
             value["paired_prefill"]["comparison"].as_object_mut().unwrap().remove(key);
         }
         value["paired_joint"] = serde_json::json!({"unavailable":"authentic sealed offline panel metadata unavailable"});
@@ -1044,7 +1052,7 @@ mod context_load_tests {
             assert!(svg.contains(&format!(r#"height="{height}""#)));
             for expected in ["Paired decode · path diagnostic: INCONCLUSIVE", "KL delta: -0.001230 nat",
                 "Top-1 loss: +0.250 pp", "upper95: +0.600 pp", "Paired prefill · path diagnostic: FAIL (legacy path only)",
-                "Candidate absolute: not recorded", "Joint precision qualification unavailable"] {
+                "Candidate absolute: not recorded", "Joint precision qualification unavailable", "Paired policy not recorded"] {
                 assert!(svg.contains(expected), "{expected} at {width}");
             }
             super::super::png::png(&svg, 1.0).unwrap();
