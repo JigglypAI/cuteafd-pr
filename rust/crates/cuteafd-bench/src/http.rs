@@ -847,6 +847,9 @@ mod tests {
         assert_eq!(latest["paired_prefill"]["comparison"]["pass"],true);
         assert_eq!(latest["paired"]["comparison"]["bootstrap"], crate::fidelity::PAIRED_BOOTSTRAP);
         assert_eq!(latest["paired"]["comparison"]["decision_scope"], "path_diagnostic");
+        for key in ["paired", "paired_prefill"] {
+            assert_eq!(latest[key]["comparison"]["paired_policy"], "standard_v2_point_kl_upper95");
+        }
         assert!(latest["paired_joint"]["unavailable"].is_string());
         let old = earlier.panels[0].passes.last_mut().unwrap();
         old["decode"]["tier"] = json!("standard"); old["prefill"]["tier"] = json!("standard");
