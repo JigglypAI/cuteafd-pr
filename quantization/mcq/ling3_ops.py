@@ -31,7 +31,8 @@ GROUP_TOP = 2           # the router scores a group by the sum of its two best e
 ATTENTION_ROWS = 256    # query rows per causal softmax tile
 
 # name -> (default, choices or None for a positive float, what it selects). Names, choices and
-# defaults are those of the L1 reference's ``sources.NUMERICS_DOC``.
+# defaults are those of the L1 reference's ``sources.NUMERICS_DOC``, frozen by L1b (#514) against the
+# pinned upstream backend.
 NUMERICS_DOC = {
     "swiglu_limit": ("vllm", ("vllm", "none"),
                      "D2: silu(gate).clamp(max=limit) * up.clamp(-limit, limit) on the layers whose "
@@ -39,35 +40,40 @@ NUMERICS_DOC = {
     "kda_gate": ("lower_bound", ("lower_bound", "softplus"),
                  "L1b-2: lower_bound * sigmoid(exp(A_log) * (f + dt_bias)); 'softplus' is FLA's unbounded gate"),
     "kda_beta": ("f32", ("f32", "bf16"), "L1b-1: beta = sigmoid(b_proj(x)) kept FP32; 'bf16' rounds it"),
-    "kda_conv_round": ("f32", ("f32", "bf16"),
+    "kda_conv_round": ("bf16", ("f32", "bf16"),
                        "L1b-3: the short convolution output before the in-kernel L2 norm; 'bf16' rounds it"),
     "kda_l2_eps": (1e-6, None, "L1b-3: epsilon of the in-kernel query/key L2 norm"),
+    "kda_qk_round": ("bf16", ("f32", "bf16"),
+                     "L1b-3: the normalized query and key fed to the recurrence; 'bf16' rounds them"),
     "kda_onorm_eps": ("config", None, "L1b-4: epsilon of the gated output RMSNorm; 'config' is rms_norm_eps"),
     "kda_onorm_gate": ("sigmoid", ("sigmoid", "silu"), "L1b-4: activation of the output gate g_proj(x)"),
     "mla_norm_round": ("f32", ("f32", "bf16"),
                        "L1b-6: 'bf16' rounds the normalized q_a/kv_a latents before the norm weight"),
     "rope_pairing": ("interleaved", ("interleaved", "half"),
                      "L1b-7d: rotary pairs (2k, 2k+1); 'half' pairs (k, k + dim/2)"),
+    "rope_phase_round": ("bf16", ("f32", "bf16"), "L1b-7e: 'bf16' rounds the cos/sin table"),
     "mla_softmax_scale": ("qk_head_dim", None, "L1b-8: (nope + rope)^-0.5, or an explicit float"),
     "mla_gate_input": ("normed", ("normed", "residual"),
                        "L1b-9: the head gate reads the attention input after input_layernorm; 'residual' "
                        "reads the hidden state before it"),
-    "mla_gate_round": ("f32", ("f32", "bf16"), "L1b-9: 'bf16' rounds the head gate"),
+    "mla_gate_round": ("bf16", ("f32", "bf16"), "L1b-9: 'bf16' rounds the head gate"),
 }
 
 
 @dataclass(frozen=True)
 class Numerics:
-    """One explicit choice per open numerical question; ``Numerics()`` is the provisional default."""
+    """One explicit choice per numerical question; ``Numerics()`` is the default frozen by L1b (#514)."""
     swiglu_limit: str = NUMERICS_DOC["swiglu_limit"][0]
     kda_gate: str = NUMERICS_DOC["kda_gate"][0]
     kda_beta: str = NUMERICS_DOC["kda_beta"][0]
     kda_conv_round: str = NUMERICS_DOC["kda_conv_round"][0]
     kda_l2_eps: float = NUMERICS_DOC["kda_l2_eps"][0]
+    kda_qk_round: str = NUMERICS_DOC["kda_qk_round"][0]
     kda_onorm_eps: str | float = NUMERICS_DOC["kda_onorm_eps"][0]
     kda_onorm_gate: str = NUMERICS_DOC["kda_onorm_gate"][0]
     mla_norm_round: str = NUMERICS_DOC["mla_norm_round"][0]
     rope_pairing: str = NUMERICS_DOC["rope_pairing"][0]
+    rope_phase_round: str = NUMERICS_DOC["rope_phase_round"][0]
     mla_softmax_scale: str | float = NUMERICS_DOC["mla_softmax_scale"][0]
     mla_gate_input: str = NUMERICS_DOC["mla_gate_input"][0]
     mla_gate_round: str = NUMERICS_DOC["mla_gate_round"][0]
@@ -234,7 +240,7 @@ def kda_attention(x, w, c, numerics):
     g = (lower_bound_decay(raw, dt_bias, w[p + "A_log"], c.kda_lower_bound)
          if numerics.kda_gate == "lower_bound" else softplus_decay(raw, dt_bias, w[p + "A_log"]))
     beta = _round(linear(x, w[p + "b_proj.weight"]).sigmoid(), numerics.kda_beta)
-    q, k = l2_normalize(q, numerics.kda_l2_eps), l2_normalize(k, numerics.kda_l2_eps)
+    q, k = (_round(l2_normalize(t, numerics.kda_l2_eps), numerics.kda_qk_round) for t in (q, k))
     # The chunk kernel scales the query by head_dim^-0.5 itself; the norm above replaces its own.
     o, _ = kda.chunk_kda(q[None], k[None], v[None], g[None], beta[None], use_qk_l2norm_in_kernel=False)
     eps = c.rms_norm_eps if numerics.kda_onorm_eps == "config" else numerics.kda_onorm_eps
@@ -250,8 +256,10 @@ def rope_phase(tokens, c, numerics, device):
     inverse = 1.0 / (float(c.rope_theta) ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
     freq = torch.arange(tokens, device=device).float()[:, None] * inverse.to(device)
     if numerics.rope_pairing == "half":
-        return tuple(f(freq).repeat(1, 2).unsqueeze(1) for f in (torch.cos, torch.sin))
-    return tuple(f(freq).repeat_interleave(2, dim=-1).unsqueeze(1) for f in (torch.cos, torch.sin))
+        return tuple(_round(f(freq), numerics.rope_phase_round).repeat(1, 2).unsqueeze(1)
+                     for f in (torch.cos, torch.sin))
+    return tuple(_round(f(freq), numerics.rope_phase_round).repeat_interleave(2, dim=-1).unsqueeze(1)
+                 for f in (torch.cos, torch.sin))
 
 
 def rotate(x, cos, sin, pairing):
