@@ -3682,30 +3682,51 @@ def check_bms_memory_leak(
     }
 
 
-def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, int | None]:
-    """Extracts KV pool token/page capacity from `/v1/stats` for G11 VRAM headroom deltas."""
-    if not isinstance(stats, Mapping):
-        return {"pool_tokens": None, "pages": None, "page_rows": None}
+KV_POOL_CAPACITY_UNREPORTED = (
+    "kv_pool_capacity_unreported: /v1/stats published no KV pool token count and no page size "
+    "(kv_geometry.tokens_per_page)"
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    return int(value) if _is_nonneg_int(value) and int(value) > 0 else None
+
+
+def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, Any]:
+    """KV pool token/page capacity for G11 VRAM headroom deltas, from `/v1/stats` (whose
+    `kv_geometry` is the family's admitted page geometry).
+
+    Page sizes are family-specific (ERNIE pages hold 256 tokens, most families 64), so the token count
+    is either reported (`pool_tokens`/`capacity_tokens`) or `pages x` a page size the server reports
+    (`kv_geometry.tokens_per_page`, `page_rows`). Nothing is guessed: without either, `pool_tokens` is
+    None and `pool_error` names what is missing (G11 fails closed on it)."""
+    stats = stats if isinstance(stats, Mapping) else {}
     pc = stats.get("prefix_cache") if isinstance(stats.get("prefix_cache"), Mapping) else {}
     kv = stats.get("kv_pool") if isinstance(stats.get("kv_pool"), Mapping) else {}
     kv_cache = stats.get("kv_cache") if isinstance(stats.get("kv_cache"), Mapping) else {}
+    geometry = stats.get("kv_geometry") if isinstance(stats.get("kv_geometry"), Mapping) else {}
 
-    pages = pc.get("pages") if _is_nonneg_int(pc.get("pages")) else kv.get("pages")
-    page_rows = pc.get("page_rows") or kv.get("page_rows") or KV_BMS_SEAL_ROWS
-    pool_tokens = (
-        kv.get("pool_tokens")
-        or kv.get("capacity_tokens")
-        or kv_cache.get("pool_tokens")
-        or kv_cache.get("capacity_tokens")
-        or pc.get("pool_tokens")
-        or stats.get("pool_tokens")
+    def first(*values: Any) -> int | None:
+        return next((v for v in map(_positive_int, values) if v is not None), None)
+
+    pages = first(pc.get("pages"), kv.get("pages"), geometry.get("pages"))
+    page_rows = first(geometry.get("tokens_per_page"), pc.get("page_rows"), kv.get("page_rows"))
+    pool_tokens = first(
+        kv.get("pool_tokens"),
+        kv.get("capacity_tokens"),
+        kv_cache.get("pool_tokens"),
+        kv_cache.get("capacity_tokens"),
+        pc.get("pool_tokens"),
+        stats.get("pool_tokens"),
+        geometry.get("capacity_tokens"),
     )
-    if not _is_nonneg_int(pool_tokens) and _is_nonneg_int(pages) and _is_nonneg_int(page_rows):
-        pool_tokens = int(pages) * int(page_rows)
+    if pool_tokens is None and pages is not None and page_rows is not None:
+        pool_tokens = pages * page_rows
     return {
-        "pool_tokens": int(pool_tokens) if _is_nonneg_int(pool_tokens) else None,
-        "pages": int(pages) if _is_nonneg_int(pages) else None,
-        "page_rows": int(page_rows) if _is_nonneg_int(page_rows) else None,
+        "pool_tokens": pool_tokens,
+        "pages": pages,
+        "page_rows": page_rows,
+        "pool_error": None if pool_tokens is not None else KV_POOL_CAPACITY_UNREPORTED,
     }
 
 
@@ -6279,7 +6300,12 @@ def run_g11_matched_ab_stage(
             if plan.host_role_provenance.indicative_only:
                 notes.append("host_role=correctness-indicative (timings indicative only; not formal A/B perf claims)")
 
-            if not prompts_matched or not mem_ok or not throughput_ok:
+            capacity_errors = [
+                f"{role}:{rec['vram']['pool_error']}"
+                for role, rec in (("baseline", base_rec), ("candidate", cand_rec))
+                if rec["vram"].get("pool_error")
+            ]
+            if not prompts_matched or not mem_ok or not throughput_ok or capacity_errors:
                 verdict = "FAIL"
             elif thermal_confounded or (plan.strict_like_for_like and not like_for_like):
                 verdict = "CONFOUNDED"
@@ -6305,6 +6331,7 @@ def run_g11_matched_ab_stage(
                     "thermal_confounded": thermal_confounded,
                     "confounded": bool(confound_reasons),
                     "confound_reasons": confound_reasons,
+                    "capacity_errors": capacity_errors,
                     "notes": notes,
                     "baseline_timing": base_rec["timing"],
                     "candidate_timing": cand_rec["timing"],
@@ -6637,6 +6664,10 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 if comp.get("confound_reasons"):
                     lines.append(
                         f"  - Pair {comp['pair_index']} confound reasons: {', '.join(comp['confound_reasons'])}"
+                    )
+                if comp.get("capacity_errors"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} KV pool capacity: {'; '.join(comp['capacity_errors'])}"
                     )
 
     lines.append("")
