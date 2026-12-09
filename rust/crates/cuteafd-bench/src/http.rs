@@ -339,6 +339,10 @@ pub fn export(report: &Report, file: &str) -> Result<Option<(&'static str, Vec<u
     })
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum HttpPairing { SameCheckpoint, CrossCheckpoint }
+
 #[derive(serde::Deserialize, Default)]
 struct FileQuery {
     /// Panel exports: the body alone at this width (the dashboard's chart view).
@@ -346,42 +350,89 @@ struct FileQuery {
     bare: Option<f64>,
     /// Optional saved run to compare fidelity against; never starts inference.
     compare: Option<String>,
+    pairing: Option<HttpPairing>,
 }
 
 /// `earlier(panel id)`: that panel of the saved run, read on its own (never the whole report).
-fn attach_fidelity_comparison(report: &mut Report, earlier: impl Fn(&str) -> Option<crate::report::PanelResult>, earlier_id: &str) {
+/// Only completed passes supply scored rows; nothing here writes back to history.
+pub(crate) fn attach_fidelity_comparison(report: &mut Report, earlier: impl Fn(&str) -> Option<crate::report::PanelResult>,
+    earlier_id: &str, pairing: crate::fidelity::Pairing<'_>, cache: &std::path::Path) {
+    use crate::fidelity::Run;
+    use serde::Deserialize;
+    let path = |value: Option<&serde_json::Value>, shape: &str| -> Option<Run> {
+        let run = Run::deserialize(value?.get(shape)?).ok()?;
+        (run.path_shape == format!("{shape}-shaped")).then_some(run)
+    };
+    let with_id = |mut value: serde_json::Value| { value["earlier_run"] = json!(earlier_id); value };
     for panel in report.panels.iter_mut().filter(|p| matches!(p.id.as_str(), "fidelity" | "fidelity_full")) {
+        let expected_tier = if panel.id == "fidelity_full" { "full" } else { crate::fidelity_dataset::STANDARD_TIER };
         let earlier_panel = earlier(&panel.id);
-        let previous = earlier_panel.as_ref().and_then(|p| p.latest())
-            .and_then(|v| serde_json::from_value::<crate::fidelity::Run>(v["decode"].clone()).ok());
+        let previous = earlier_panel.as_ref().and_then(|p| p.passes.last());
+        let partial = panel.partial.is_some();
         let latest = if let Some(partial) = &mut panel.partial { Some(partial) } else { panel.passes.last_mut() };
         let Some(latest) = latest else { continue };
-        let paired = match (&previous, serde_json::from_value::<crate::fidelity::Run>(latest["decode"].clone())) {
-            (Some(previous), Ok(current)) => crate::panels::fidelity::record(&current, Some(previous))["paired"].clone(),
-            (None, _) => json!({"unavailable": "selected saved run has no matching fidelity decode result"}),
-            (_, Err(_)) => json!({"unavailable": "current decode result is not complete"}),
+        let Some(object) = latest.as_object_mut() else { continue };
+        for key in ["paired", "paired_prefill", "paired_joint"] { object.remove(key); }
+
+        let dual_tier = matches!(latest["tier"].as_str(), Some("full" | crate::fidelity_dataset::STANDARD_TIER));
+        let has_prefill = dual_tier && !latest["prefill"].is_null();
+        let current_decode = if partial { None } else { path(Some(latest), "decode") };
+        let current_prefill = if partial || !has_prefill { None } else { path(Some(latest), "prefill") };
+        let previous_decode = path(previous, "decode");
+        let previous_prefill = if has_prefill { path(previous, "prefill") } else { None };
+        let diagnostic = |current: Option<&Run>, prior: Option<&Run>, shape: &str| {
+            with_id(match (current, prior) {
+                (Some(current), Some(prior)) => crate::panels::fidelity::pair_path(current, prior, pairing),
+                (_, None) => json!({"unavailable": format!("selected saved run has no matching completed fidelity {shape} result")}),
+                (None, _) => json!({"unavailable": format!("current {shape} result is not complete")}),
+            })
         };
-        latest["paired"] = paired;
-        latest["paired"]["earlier_run"] = json!(earlier_id);
-        if latest["tier"] == crate::fidelity_dataset::STANDARD_TIER && !latest["prefill"].is_null() {
-            let previous = earlier_panel.as_ref().and_then(|p| p.latest())
-                .and_then(|v| serde_json::from_value::<crate::fidelity::Run>(v["prefill"].clone()).ok());
-            latest["paired_prefill"] = match (&previous, serde_json::from_value::<crate::fidelity::Run>(latest["prefill"].clone())) {
-                (Some(previous), Ok(current)) => crate::panels::fidelity::record(&current, Some(previous))["paired"].clone(),
-                (None, _) => json!({"unavailable": "selected saved run has no matching fidelity prefill result"}),
-                (_, Err(_)) => json!({"unavailable": "current prefill result is not complete"}),
+        latest["paired"] = diagnostic(current_decode.as_ref(), previous_decode.as_ref(), "decode");
+        if has_prefill {
+            latest["paired_prefill"] = diagnostic(current_prefill.as_ref(), previous_prefill.as_ref(), "prefill");
+        }
+        if dual_tier {
+            let joint = match (current_decode.as_ref(), previous_decode.as_ref(), current_prefill.as_ref(), previous_prefill.as_ref()) {
+                (Some(ad), Some(bd), Some(ap), Some(bp)) => (|| -> Result<crate::fidelity::FullComparison> {
+                    anyhow::ensure!(ad.tier == expected_tier && bd.tier == expected_tier
+                        && latest["tier"] == expected_tier && previous.is_some_and(|v| v["tier"] == expected_tier),
+                        "completed panel tier differs from scoring run");
+                    let panel = crate::fidelity_dataset::load_cached_panel_metadata(cache, ad)?
+                        .context("authentic sealed offline panel metadata unavailable")?;
+                    crate::fidelity::compare_dual_paired(ad, bd, ap, bp, &panel, pairing)
+                })().map(|comparison| json!({"comparison": comparison}))
+                    .unwrap_or_else(|error| json!({"unavailable": error.to_string()})),
+                _ => json!({"unavailable": "both arms must have completed decode and prefill results"}),
             };
-            latest["paired_prefill"]["earlier_run"] = json!(earlier_id);
+            latest["paired_joint"] = with_id(joint);
         }
     }
 }
 
 async fn run_file(State(bench): State<Arc<Bench>>, Path((id, file)): Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<FileQuery>) -> Response {
-    let report = if id == "latest" { bench.latest() } else { bench.report(&id) };
+    if query.pairing.is_some() && query.compare.is_none() {
+        return (StatusCode::BAD_REQUEST, "pairing requires compare").into_response();
+    }
+    // SQLite history, offline authentication, paired statistics and export are
+    // synchronous CPU/file work. Keep them off the async request executor.
+    match tokio::task::spawn_blocking(move || run_file_blocking(&bench, &id, &file, query)).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("export task failed: {error}")).into_response(),
+    }
+}
+
+fn run_file_blocking(bench: &Bench, id: &str, file: &str, query: FileQuery) -> Response {
+    let report = if id == "latest" { bench.latest() } else { bench.report(id) };
     let Some(mut report) = report else { return not_found("run") };
     if let Some(earlier_id) = &query.compare {
-        attach_fidelity_comparison(&mut report, |panel| bench.panel(earlier_id, panel), earlier_id);
+        let hub = crate::fidelity_match::hub();
+        let pairing = match query.pairing.unwrap_or(HttpPairing::SameCheckpoint) {
+            HttpPairing::SameCheckpoint => crate::fidelity::Pairing::SameCheckpoint,
+            HttpPairing::CrossCheckpoint => crate::fidelity::Pairing::CrossCheckpoint { hub: &hub },
+        };
+        let cache = crate::fidelity_cli::dataset_cache_path(None);
+        attach_fidelity_comparison(&mut report, |panel| bench.panel(earlier_id, panel), earlier_id, pairing, &cache);
     }
     // The two surfaces below render the report itself rather than one of its
     // exports; `export` applies the same rule to everything else.
@@ -764,7 +815,7 @@ mod tests {
             baseline: None, panels: vec![crate::report::PanelResult {
                 id: "fidelity".into(), passes: vec![json!({"saved":true})], partial: Some(json!({"decode":null})),
                 ..Default::default() }], fabric: vec![], error: None };
-        attach_fidelity_comparison(&mut report, |_| None, "missing");
+        attach_fidelity_comparison(&mut report, |_| None, "missing", crate::fidelity::Pairing::SameCheckpoint, tempfile::tempdir().unwrap().path());
         let panel = report.panel("fidelity").unwrap();
         assert_eq!(panel.latest().unwrap()["paired"]["earlier_run"], "missing");
         assert!(panel.latest().unwrap()["paired"]["unavailable"].as_str().unwrap().contains("no matching"));
@@ -776,16 +827,71 @@ mod tests {
         let mut current = crate::sample::full_report();
         current.panels.retain(|p| p.id == "fidelity");
         let mut earlier = current.clone();
-        attach_fidelity_comparison(&mut current,|id| earlier.panel(id).cloned(),"earlier");
+        let cache = tempfile::tempdir().unwrap();
+        attach_fidelity_comparison(&mut current,|id| earlier.panel(id).cloned(),"earlier", crate::fidelity::Pairing::SameCheckpoint, cache.path());
         let latest = current.panel("fidelity").unwrap().latest().unwrap();
         assert_eq!(latest["paired"]["comparison"]["pass"],true);
         assert_eq!(latest["paired_prefill"]["comparison"]["pass"],true);
+        assert_eq!(latest["paired"]["comparison"]["bootstrap"], crate::fidelity::PAIRED_BOOTSTRAP);
+        assert_eq!(latest["paired"]["comparison"]["decision_scope"], "path_diagnostic");
+        assert!(latest["paired_joint"]["unavailable"].is_string());
         let old = earlier.panels[0].passes.last_mut().unwrap();
         old["decode"]["tier"] = json!("standard"); old["prefill"]["tier"] = json!("standard");
-        attach_fidelity_comparison(&mut current,|id| earlier.panel(id).cloned(),"legacy");
+        attach_fidelity_comparison(&mut current,|id| earlier.panel(id).cloned(),"legacy", crate::fidelity::Pairing::SameCheckpoint, cache.path());
         let latest = current.panel("fidelity").unwrap().latest().unwrap();
         assert!(latest["paired"]["unavailable"].as_str().unwrap().contains("different tiers"));
         assert!(latest["paired_prefill"]["unavailable"].as_str().unwrap().contains("different tiers"));
+    }
+
+    #[test]
+    fn full_history_uses_completed_earlier_pass_and_clears_stale_comparisons() {
+        let mut current = crate::sample::full_report();
+        current.panels.retain(|p| p.id == "fidelity_full");
+        let mut earlier = current.clone();
+        earlier.panels[0].partial = Some(json!({"decode":null,"prefill":null}));
+        let cache = tempfile::tempdir().unwrap();
+        let pairing = crate::fidelity::Pairing::SameCheckpoint;
+        attach_fidelity_comparison(&mut current, |id| earlier.panel(id).cloned(), "earlier", pairing, cache.path());
+        let latest = current.panels[0].latest().unwrap();
+        assert_eq!(latest["paired"]["comparison"]["pass"], true);
+        assert_eq!(latest["paired_prefill"]["comparison"]["pass"], true);
+        assert!(latest["paired_joint"]["unavailable"].is_string());
+        // Even complete-looking current partial rows are never evidence.
+        let pass = latest.clone();
+        current.panels[0].partial = Some(pass.clone());
+        attach_fidelity_comparison(&mut current, |id| earlier.panel(id).cloned(), "partial", pairing, cache.path());
+        let latest = current.panels[0].latest().unwrap();
+        assert!(latest["paired"]["unavailable"].is_string());
+        assert!(latest["paired_prefill"]["unavailable"].is_string());
+        assert!(latest["paired_joint"]["unavailable"].is_string());
+        assert_eq!(current.panels[0].passes.last().unwrap(), &pass);
+        // A subsequent selection without a prefill result must not keep the old paired prefill.
+        current.panels[0].partial = None;
+        current.panels[0].passes.last_mut().unwrap().as_object_mut().unwrap().remove("prefill");
+        attach_fidelity_comparison(&mut current, |id| earlier.panel(id).cloned(), "new", pairing, cache.path());
+        let latest = current.panels[0].latest().unwrap();
+        assert!(latest.get("paired_prefill").is_none());
+        assert_eq!(latest["paired_joint"]["earlier_run"], "new");
+        assert!(latest["paired_joint"]["unavailable"].is_string());
+    }
+
+    #[tokio::test]
+    async fn file_query_pairing_is_explicit_typed_and_accepts_cache_buster() {
+        use tower::ServiceExt;
+        let bench = Bench::new(crate::store::Store::memory().unwrap());
+        bench.set_api_key(cuteafd_api::openai::auth::ApiKey::new("k").unwrap());
+        let app = routes(bench);
+        for (query, status) in [
+            ("compare=earlier&pairing=bogus", StatusCode::BAD_REQUEST),
+            ("pairing=cross-checkpoint", StatusCode::BAD_REQUEST),
+            ("compare=earlier&pairing=same-checkpoint&rev=123", StatusCode::NOT_FOUND),
+            ("compare=earlier&pairing=cross-checkpoint&rev=123", StatusCode::NOT_FOUND),
+            ("compare=earlier&rev=123", StatusCode::NOT_FOUND),
+        ] {
+            let request = axum::http::Request::get(format!("/v1/bench/runs/missing/report.json?{query}"))
+                .header("Authorization","Bearer k").body(Body::empty()).unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status, "{query}");
+        }
     }
 
     #[tokio::test]

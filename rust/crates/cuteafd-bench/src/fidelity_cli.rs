@@ -603,7 +603,7 @@ fn cross_checkpoint_line(c: &CrossCheckpoints) -> String {
         c.candidate.checkpoint, c.candidate.revision, c.baseline.checkpoint, c.baseline.revision, c.reference_root)
 }
 
-fn dataset_cache_path(explicit: Option<PathBuf>) -> PathBuf {
+pub(crate) fn dataset_cache_path(explicit: Option<PathBuf>) -> PathBuf {
     explicit.or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"))
 }
@@ -2166,6 +2166,38 @@ mod tests {
         let code = compare_dual_paired(&sd, &sd, &sp, &sp, &panel, Pairing::CodeChange).unwrap();
         assert!(!code.pass && code.diagnostic_pass == Some(true));
         assert_eq!(code.decision, Some(crate::fidelity::Decision::Unqualified));
+
+        // The same already-generated sealed fixture feeds the HTTP report path.
+        // Dense tensors are still absent; both paths must use the core qualifier.
+        for (id, decode, prefill) in [("fidelity", &sd, &sp), ("fidelity_full", &fd, &fp)] {
+            let mut report = crate::sample::full_report();
+            let mut value = crate::panels::fidelity::record(decode, None);
+            for (key, field) in crate::panels::fidelity::record(prefill, None).as_object().unwrap() {
+                if key.starts_with("prefill") { value[key] = field.clone(); }
+            }
+            report.panels = vec![crate::report::PanelResult { id: id.into(), passes: vec![value], ..Default::default() }];
+            let earlier = report.clone();
+            crate::http::attach_fidelity_comparison(&mut report, |id| earlier.panel(id).cloned(), "fixture",
+                Pairing::SameCheckpoint, &cache_root);
+            let latest = report.panel(id).unwrap().latest().unwrap();
+            assert_eq!(latest["paired_joint"]["comparison"]["pass"], true);
+            assert_eq!(latest["paired_joint"]["comparison"]["diagnostic_pass"], true);
+            assert_eq!(latest["paired_joint"]["comparison"]["decode"]["decision_scope"], "precision_qualification");
+            assert_eq!(latest["paired_prefill"]["comparison"]["decision_scope"], "path_diagnostic");
+            for width in [320.0,960.0] {
+                let svg = crate::render::report::panel_body_svg(&report,id,width);
+                assert!(svg.contains("Joint precision qualification: PASS"));
+                assert!(svg.contains("Paired prefill · qualification: PASS"));
+                assert!(svg.contains("KL delta: +0.000000 nat"));
+                assert!(svg.contains("Top-1 loss: +0.000 pp"));
+            }
+            // No partial joint pass, even from complete-looking rows on a verified cache.
+            report.panels[0].partial = Some(latest.clone());
+            crate::http::attach_fidelity_comparison(&mut report, |id| earlier.panel(id).cloned(), "partial",
+                Pairing::SameCheckpoint, &cache_root);
+            assert!(report.panel(id).unwrap().latest().unwrap()["paired_joint"]["unavailable"].is_string());
+        }
+
 
     }
 

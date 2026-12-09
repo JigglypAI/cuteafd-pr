@@ -206,24 +206,30 @@ fn compare_full_paired(
     dual_statistics(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing)
 }
 
+/// Common within-arm identity check for scored Full and Standard-v2 paths.
+pub(crate) fn ensure_dual_arm_identity(decode: &Run, prefill: &Run) -> Result<()> {
+    ensure!(decode.tier == prefill.tier, "scoring paths use different tiers");
+    ensure!(decode.path_shape == "decode-shaped" && prefill.path_shape == "prefill-shaped",
+        "dual decision requires decode and prefill scoring paths");
+    ensure!(decode.arm == prefill.arm && decode.checkpoint == prefill.checkpoint
+        && decode.set_sha256 == prefill.set_sha256 && decode.reference_sha256 == prefill.reference_sha256
+        && decode.engine == prefill.engine && decode.settings == prefill.settings && decode.dataset == prefill.dataset
+        && decode.family == prefill.family && decode.kl_kind == prefill.kl_kind
+        && decode.reference_selection == prefill.reference_selection && decode.precision == prefill.precision
+        && decode.floor_top1 == prefill.floor_top1 && decode.floor_kl == prefill.floor_kl,
+        "scoring paths use different arms, references or server settings");
+    ensure!(decode.tripwire_expect == prefill.tripwire_expect,
+        "scoring paths use different calibrated tripwire expectations");
+    Ok(())
+}
+
 fn dual_statistics(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
     bootstrap: usize, seed: u64, pairing: Pairing,
 ) -> Result<FullComparison> {
-    for (decode, prefill) in [(a_decode, a_prefill), (b_decode, b_prefill)] {
-        ensure!(decode.tier == a_decode.tier && prefill.tier == a_decode.tier, "scoring paths use different tiers");
-        ensure!(decode.path_shape == "decode-shaped" && prefill.path_shape == "prefill-shaped",
-            "dual decision requires decode and prefill scoring paths");
-        ensure!(decode.arm == prefill.arm && decode.checkpoint == prefill.checkpoint
-            && decode.set_sha256 == prefill.set_sha256 && decode.reference_sha256 == prefill.reference_sha256
-            && decode.engine == prefill.engine && decode.settings == prefill.settings && decode.dataset == prefill.dataset
-            && decode.family == prefill.family && decode.kl_kind == prefill.kl_kind
-            && decode.reference_selection == prefill.reference_selection && decode.precision == prefill.precision
-            && decode.floor_top1 == prefill.floor_top1 && decode.floor_kl == prefill.floor_kl,
-            "scoring paths use different arms, references or server settings");
-        ensure!(decode.tripwire_expect == prefill.tripwire_expect,
-            "scoring paths use different calibrated tripwire expectations");
-    }
+    ensure!(a_decode.tier == b_decode.tier, "scoring paths use different tiers");
+    ensure_dual_arm_identity(a_decode, a_prefill)?;
+    ensure_dual_arm_identity(b_decode, b_prefill)?;
     let decode = compare_paired(a_decode, b_decode, PAIRED_MARGIN, PAIRED_MARGIN, bootstrap, seed, pairing)?;
     let prefill = compare_paired(a_prefill, b_prefill, PAIRED_MARGIN, PAIRED_MARGIN, bootstrap, seed, pairing)?;
     ensure!(decode.checkpoints == prefill.checkpoints, "scoring paths resolve to different checkpoints");
