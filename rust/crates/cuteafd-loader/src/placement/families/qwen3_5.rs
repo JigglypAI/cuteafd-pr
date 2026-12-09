@@ -223,26 +223,51 @@ pub fn host_prefix_geometry_for_kv(cfg: &Qwen35Config, kv: cuteafd_core::GqaRowS
         draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
+/// True iff `cfg` matches the dense `qwen3_5` 9B geometry (`H=4096, I=12288, heads=16, GDN=32`,
+/// `kv_heads=4, head_dim=256`) that passed Wave 1 physical `i4mr` qualification (#493).
+pub fn is_qwen35_9b_geometry(cfg: &Qwen35Config) -> bool {
+    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads, cfg.kv_heads, cfg.head_dim)
+        == (4096, 12288, 16, 32, 4, 256)
+}
+
 /// True iff `cfg` matches the dense `qwen3_8` 27B geometry (`H=5120, I=17408, heads=24, GDN=48`,
 /// `kv_heads=4, head_dim=256`) that passed Wave 1 physical `i4mr` qualification (#493).
-/// Keeps `qwen3_5` 9B (`H=4096, I=12288, heads=16, GDN=32`) strictly excluded.
 pub fn is_qwen38_geometry(cfg: &Qwen35Config) -> bool {
     (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads, cfg.kv_heads, cfg.head_dim)
         == (5120, 17408, 24, 48, 4, 256)
 }
 
+/// Canonical native program prefix (`"qwen38"` or `"qwen35"`) when `(cfg, kv, ranks)` is in the
+/// Wave 1 publicly promoted rotated-BMS scope (#493): `1×RTX` dense `qwen3_8` (27B) or `qwen3_5`
+/// (9B) with uniform `GQA_KV_CACHE=i4mr`. Every other tuple (`i8:i4mr`, `2×RTX`, uncertified
+/// dense geometries, etc.) returns `None` and stays fail-closed (`NeedsBmsRollout`) in default builds.
+pub fn public_rht128_i4mr_prefix(
+    cfg: &Qwen35Config,
+    kv: cuteafd_core::GqaRowServingLayout,
+    ranks: usize,
+) -> Option<&'static str> {
+    if kv != cuteafd_core::GqaRowServingLayout::I4mr || ranks != 1 {
+        return None;
+    }
+    if is_qwen38_geometry(cfg) {
+        Some("qwen38")
+    } else if is_qwen35_9b_geometry(cfg) {
+        Some("qwen35")
+    } else {
+        None
+    }
+}
+
 /// True iff `(cfg, kv, ranks)` is in the Wave 1 publicly promoted rotated-BMS scope (#493):
-/// `1×RTX` dense `qwen3_8` (27B) with uniform `GQA_KV_CACHE=i4mr`.
-/// Every other tuple (`i8:i4mr`, `2×RTX`, `qwen3_5` 9B, etc.) returns `false` and stays
-/// fail-closed (`NeedsBmsRollout`) in default builds.
+/// `1×RTX` dense `qwen3_8` (27B) or `qwen3_5` (9B) with uniform `GQA_KV_CACHE=i4mr`.
+/// Every other tuple (`i8:i4mr`, `2×RTX`, uncertified dense geometries, etc.) returns `false`
+/// and stays fail-closed (`NeedsBmsRollout`) in default builds.
 pub fn is_public_rht128_i4mr(
     cfg: &Qwen35Config,
     kv: cuteafd_core::GqaRowServingLayout,
     ranks: usize,
 ) -> bool {
-    kv == cuteafd_core::GqaRowServingLayout::I4mr
-        && ranks == 1
-        && is_qwen38_geometry(cfg)
+    public_rht128_i4mr_prefix(cfg, kv, ranks).is_some()
 }
 
 /// Every exported BMS program dense Qwen (`qwen35` / `qwen38`) requires for `kv`;
@@ -580,8 +605,8 @@ impl NativeBuffers {
 
     /// Buffer layout for one coordinator rank of a multi-GPU layer split, retaining uncompacted
     /// global HF layer indices from `global_cfg` and `owners`. Public entry point: admits Wave 1
-    /// `1×RTX` `qwen3_8` `i4mr` (`rank == 0` and all layers owned by rank 0); `2×RTX`, `qwen3_5`
-    /// 9B, and `i8:i4mr` stay fail-closed.
+    /// `1×RTX` `qwen3_8` (27B) and `qwen3_5` (9B) `i4mr` (`rank == 0` and all layers owned by
+    /// rank 0); `2×RTX`, uncertified dense geometries, and `i8:i4mr` stay fail-closed.
     pub fn new_for_owners(
         global_cfg: &Qwen35Config,
         owners: &[usize],
@@ -1070,7 +1095,7 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
 pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     if let Some(bms) = kv.bms_layout() {
-        let allowed_rotated = prefix == "qwen38" && is_public_rht128_i4mr(cfg, kv, 1);
+        let allowed_rotated = public_rht128_i4mr_prefix(cfg, kv, 1) == Some(prefix);
         ensure!(!bms.rotated() || allowed_rotated,
             "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
     }

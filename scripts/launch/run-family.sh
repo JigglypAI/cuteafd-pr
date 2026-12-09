@@ -1709,7 +1709,7 @@ if [[ -n "$p3_check_phase" ]]; then
     p3_qwen_gpus="$(get COORDINATOR_GPUS)"
     if [[ "$p3_qwen_split" != off && ( "$p3_qwen_rtx" == 2 || "$p3_qwen_split" == heads || "$p3_qwen_gpus" == *,* ) ]]; then
       p3_check_settings+=("RTX_GPUS=2")
-    elif [[ "$p3_qwen_rtx" == 1 || "$p3_qwen_rtx" == 2 ]]; then
+    elif [[ "$p3_qwen_rtx" =~ ^[0-9]+$ ]]; then
       p3_check_settings+=("RTX_GPUS=$p3_qwen_rtx")
     fi
     if [[ -n "$(get DECODE_ROWS)" ]]; then
@@ -2260,8 +2260,8 @@ if [[ "$family" == muse_spark ]]; then
   family_args+=(--gqa-kv-cache "$muse_kv_cache" --swa-kv-cache "$muse_swa_kv")
 fi
 # GQA_KV_CACHE: i8 (default), bf16, fp8, K1 integer records, opt-in unrotated BMS pages
-# (i4m, i8:i4m), or opt-in rotated BMS i4mr (1x RTX Qwen3.8-27B only; 2x RTX, Qwen3.5-9B,
-# and i8:i4mr stay refused). DRAFT_KV_CACHE stays independent.
+# (i4m, i8:i4m), or opt-in rotated BMS i4mr (1x RTX Qwen3.8-27B and Qwen3.5-9B only;
+# 2x RTX, other dense widths, and i8:i4mr stay refused). DRAFT_KV_CACHE stays independent.
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
   if [[ "$speculator" == mtp && -z "$(get DRAFT_KV_CACHE)" ]]; then

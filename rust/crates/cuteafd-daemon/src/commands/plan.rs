@@ -1432,9 +1432,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(args.rtx)
         };
-        if !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
-            &qwen_cfg, args.kv.dense_qwen, effective_rtx,
-        ) {
+        let has_sparks = args.spark_ranks.is_some_and(|n| n > 0)
+            || matches!(args.vision, cuteafd_loader::plan::MediaMode::Spark(_));
+        if has_sparks
+            || !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+                &qwen_cfg, args.kv.dense_qwen, effective_rtx,
+            )
+        {
             cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv.dense_qwen, None)?;
         }
         // `resolve_config` has already merged `DECODE_ROWS` honoring explicit CLI
@@ -7119,7 +7123,7 @@ mod tests {
     }
 
     #[test]
-    fn wave1_qwen38_1rtx_i4mr_public_promotion_and_fail_closed_matrix() {
+    fn wave1_dense_qwen_1rtx_i4mr_public_promotion_and_fail_closed_matrix() {
         use clap::Parser;
         use cuteafd_core::{GqaRowServingLayout, KvFormatError};
         use serde_json::json;
@@ -7170,6 +7174,8 @@ mod tests {
 
         let q38_dir = make_dense_snapshot(5120, 17408, 24, 48);
         let q35_dir = make_dense_snapshot(4096, 12288, 16, 32);
+        let q4b_dir = make_dense_snapshot(2560, 9216, 16, 32);
+        let q14b_dir = make_dense_snapshot(4096, 14336, 16, 32);
 
         let run_settings_only = |snapshot: &std::path::Path, extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
             let cfg_dir = (!cfg_lines.is_empty()).then(|| {
@@ -7201,7 +7207,7 @@ mod tests {
         // 1. Default dense Qwen KV remains i8 (unchanged).
         assert_eq!(resolved_kv("qwen3_5", &[]).unwrap().dense_qwen, GqaRowServingLayout::I8);
 
-        // 2. Positive: 1xRTX qwen3_8 with i4mr / i4mr:i4mr, DECODE_ROWS<=64, SPECULATOR=off|dspark.
+        // 2. Positive: 1xRTX qwen3_8 (27B) and qwen3_5 (9B) with i4mr / i4mr:i4mr, DECODE_ROWS<=64.
         assert_eq!(
             resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap().dense_qwen,
             GqaRowServingLayout::I4mr
@@ -7210,8 +7216,12 @@ mod tests {
             resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "i4mr:i4mr"), ("RTX_GPUS", "1")]).unwrap().dense_qwen,
             GqaRowServingLayout::I4mr
         );
-        run_settings_only(q38_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr"]).unwrap();
-        run_settings_only(q38_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "DECODE_ROWS=64"]).unwrap();
+        for (label, dir) in [("qwen3_8 27B", &q38_dir), ("qwen3_5 9B", &q35_dir)] {
+            run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr"])
+                .unwrap_or_else(|e| panic!("{label} i4mr: {e:#}"));
+            run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "DECODE_ROWS=64"])
+                .unwrap_or_else(|e| panic!("{label} i4mr:i4mr: {e:#}"));
+        }
         run_settings_only(q38_dir.path(), &["--speculator", "dspark"], &["GQA_KV_CACHE=i4mr"]).unwrap();
 
         let assert_needs_bms_rollout = |err: anyhow::Error, label: &str| {
@@ -7221,39 +7231,51 @@ mod tests {
             assert!(is_rollout, "{label}: expected NeedsBmsRollout, got: {err:#}");
         };
 
-        // 3. Negative: 2xRTX qwen3_8 with i4mr (default args() rtx=2, config RTX_GPUS=2, OR CLI --rtx 2) -> NeedsBmsRollout.
+        // 3. Negative: 2xRTX and Spark topologies on BOTH 27B and 9B -> NeedsBmsRollout.
         assert_needs_bms_rollout(
             resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "i4mr")]).unwrap_err(),
             "qwen3_5 default test args rtx=2",
         );
-        assert_needs_bms_rollout(
-            run_settings_only(q38_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"]).unwrap_err(),
-            "qwen3_8 2xRTX via config",
-        );
-        assert_needs_bms_rollout(
-            run_settings_only(q38_dir.path(), &["--rtx", "2", "--speculator", "off"], &["GQA_KV_CACHE=i4mr"]).unwrap_err(),
-            "qwen3_8 2xRTX via --rtx 2",
-        );
-        assert_needs_bms_rollout(
-            run_settings_only(q38_dir.path(), &["--rtx", "2", "--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err(),
-            "qwen3_8 explicit --rtx 2 overrides RTX_GPUS=1",
-        );
+        for (label, dir) in [("qwen3_8 27B", &q38_dir), ("qwen3_5 9B", &q35_dir)] {
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"]).unwrap_err(),
+                &format!("{label} 2xRTX via config"),
+            );
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--rtx", "2", "--speculator", "off"], &["GQA_KV_CACHE=i4mr"]).unwrap_err(),
+                &format!("{label} 2xRTX via --rtx 2"),
+            );
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--rtx", "2", "--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err(),
+                &format!("{label} explicit --rtx 2 overrides RTX_GPUS=1"),
+            );
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"]).unwrap_err(),
+                &format!("{label} SPARK_COUNT=1"),
+            );
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"]).unwrap_err(),
+                &format!("{label} VISION=spark"),
+            );
+        }
 
-        // 4. Negative: qwen3_5 (9B) with i4mr on BOTH 1xRTX and 2xRTX -> NeedsBmsRollout.
-        assert_needs_bms_rollout(
-            run_settings_only(q35_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err(),
-            "qwen3_5 9B 1xRTX i4mr",
-        );
-        assert_needs_bms_rollout(
-            run_settings_only(q35_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"]).unwrap_err(),
-            "qwen3_5 9B 2xRTX i4mr",
-        );
+        // 4. Negative: uncertified dense Qwen widths (4B, mutated 14B) on BOTH 1xRTX and 2xRTX -> NeedsBmsRollout.
+        for (label, dir) in [("qwen3_5 4B", &q4b_dir), ("qwen3_5 uncertified 14B", &q14b_dir)] {
+            for rtx in ["1", "2"] {
+                assert_needs_bms_rollout(
+                    run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", &format!("RTX_GPUS={rtx}")]).unwrap_err(),
+                    &format!("{label} {rtx}xRTX i4mr"),
+                );
+            }
+        }
 
-        // 5. Negative: i8:i4mr on qwen3_8 and i4mr/i8:i4mr on every other family (even on 1xRTX) -> fail closed.
-        assert_needs_bms_rollout(
-            run_settings_only(q38_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i8:i4mr"]).unwrap_err(),
-            "qwen3_8 i8:i4mr",
-        );
+        // 5. Negative: i8:i4mr on BOTH 27B and 9B, and i4mr/i8:i4mr on every other family -> fail closed.
+        for (label, dir) in [("qwen3_8 27B", &q38_dir), ("qwen3_5 9B", &q35_dir)] {
+            assert_needs_bms_rollout(
+                run_settings_only(dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i8:i4mr"]).unwrap_err(),
+                &format!("{label} i8:i4mr"),
+            );
+        }
         for family in ["qwen4", "qwen4_moe", "lfm3", "minimax_m3", "inkling2", "inkling2_mini"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 let err = resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).unwrap_err();
@@ -7273,117 +7295,131 @@ mod tests {
             "mimo_v2 i4mr must stay refused"
         );
 
-        // 6. Negative: qwen3_8 i4mr with DECODE_ROWS > 64, SPECULATOR=mtp, or DRAFT_KV_CACHE=i4m|i4mr.
-        let wide_cfg = run_settings_only(
-            q38_dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "DECODE_ROWS=128"],
-        ).unwrap_err();
-        assert!(format!("{wide_cfg:#}").contains("supported up to 64"), "{wide_cfg:#}");
-        let wide_cli = run_settings_only(
-            q38_dir.path(), &["--speculator", "off", "--decode-rows", "128"], &["GQA_KV_CACHE=i4mr"],
-        ).unwrap_err();
-        assert!(format!("{wide_cli:#}").contains("supported up to 64"), "{wide_cli:#}");
-
-        let mtp_cli = run_settings_only(
-            q38_dir.path(), &["--speculator", "mtp"], &["GQA_KV_CACHE=i4mr"],
-        ).unwrap_err();
-        assert!(format!("{mtp_cli:#}").contains("refuses native MTP"), "{mtp_cli:#}");
-        let mtp_cfg = run_settings_only(
-            q38_dir.path(), &[], &["GQA_KV_CACHE=i4mr", "SPECULATOR=mtp"],
-        ).unwrap_err();
-        assert!(format!("{mtp_cfg:#}").contains("refuses native MTP"), "{mtp_cfg:#}");
-
-        for draft in ["i4m", "i4mr"] {
-            let err = run_settings_only(
-                q38_dir.path(), &["--speculator", "off"],
-                &["GQA_KV_CACHE=i4mr", &format!("DRAFT_KV_CACHE={draft}")],
+        // 6. Negative: BOTH 27B and 9B i4mr with DECODE_ROWS > 64, SPECULATOR=mtp, or DRAFT_KV_CACHE=i4m|i4mr.
+        for (label, dir) in [("qwen3_8 27B", &q38_dir), ("qwen3_5 9B", &q35_dir)] {
+            let wide_cfg = run_settings_only(
+                dir.path(), &["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "DECODE_ROWS=128"],
             ).unwrap_err();
-            assert!(format!("{err:#}").contains("DRAFT_KV_CACHE") || format!("{err:#}").contains(draft), "{err:#}");
+            assert!(format!("{wide_cfg:#}").contains("supported up to 64"), "{label}: {wide_cfg:#}");
+            let wide_cli = run_settings_only(
+                dir.path(), &["--speculator", "off", "--decode-rows", "128"], &["GQA_KV_CACHE=i4mr"],
+            ).unwrap_err();
+            assert!(format!("{wide_cli:#}").contains("supported up to 64"), "{label}: {wide_cli:#}");
+
+            let mtp_cli = run_settings_only(
+                dir.path(), &["--speculator", "mtp"], &["GQA_KV_CACHE=i4mr"],
+            ).unwrap_err();
+            assert!(format!("{mtp_cli:#}").contains("refuses native MTP"), "{label}: {mtp_cli:#}");
+            let mtp_cfg = run_settings_only(
+                dir.path(), &[], &["GQA_KV_CACHE=i4mr", "SPECULATOR=mtp"],
+            ).unwrap_err();
+            assert!(format!("{mtp_cfg:#}").contains("refuses native MTP"), "{label}: {mtp_cfg:#}");
+
+            for draft in ["i4m", "i4mr"] {
+                let err = run_settings_only(
+                    dir.path(), &["--speculator", "off"],
+                    &["GQA_KV_CACHE=i4mr", &format!("DRAFT_KV_CACHE={draft}")],
+                ).unwrap_err();
+                assert!(format!("{err:#}").contains("DRAFT_KV_CACHE") || format!("{err:#}").contains(draft), "{label}: {err:#}");
+            }
         }
     }
 
     #[test]
-    fn wave1_qwen38_i4mr_cli_overrides_config_speculator_and_decode_rows() {
+    fn wave1_dense_qwen_i4mr_cli_overrides_config_speculator_and_decode_rows() {
         use clap::{CommandFactory, FromArgMatches};
         use serde_json::json;
 
-        let q38_dir = tempfile::tempdir().unwrap();
-        let cfg_json = json!({
-            "architectures": ["Qwen3_5ForConditionalGeneration"],
-            "model_type": "qwen3_5",
-            "text_config": {
-                "model_type": "qwen3_5_text",
-                "hidden_size": 5120,
-                "intermediate_size": 17408,
-                "num_hidden_layers": 4,
-                "vocab_size": 64,
-                "num_attention_heads": 24,
-                "num_key_value_heads": 4,
-                "head_dim": 256,
-                "linear_num_key_heads": 16,
-                "linear_num_value_heads": 48,
-                "linear_key_head_dim": 128,
-                "linear_value_head_dim": 128,
-                "linear_conv_kernel_dim": 4,
-                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-                "full_attention_interval": 4,
-                "hidden_act": "silu",
-                "attention_bias": false,
-                "attn_output_gate": true,
-                "output_gate_type": "swish",
-                "mamba_ssm_dtype": "float32",
-                "rms_norm_eps": 1e-6,
-                "max_position_embeddings": 262144,
-                "mtp_num_hidden_layers": 1,
-                "tie_word_embeddings": false,
-                "rope_parameters": {
-                    "rope_type": "default",
-                    "rope_theta": 10000000,
-                    "partial_rotary_factor": 0.25,
-                    "mrope_section": [11, 11, 10],
-                    "mrope_interleaved": true
+        for (label, hidden, intermediate, heads, values, test_dspark) in [
+            ("qwen3_8 27B", 5120usize, 17408usize, 24usize, 48usize, true),
+            ("qwen3_5 9B", 4096usize, 12288usize, 16usize, 32usize, false),
+        ] {
+            let model_dir = tempfile::tempdir().unwrap();
+            let cfg_json = json!({
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "hidden_size": hidden,
+                    "intermediate_size": intermediate,
+                    "num_hidden_layers": 4,
+                    "vocab_size": 64,
+                    "num_attention_heads": heads,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": values,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "full_attention_interval": 4,
+                    "hidden_act": "silu",
+                    "attention_bias": false,
+                    "attn_output_gate": true,
+                    "output_gate_type": "swish",
+                    "mamba_ssm_dtype": "float32",
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 262144,
+                    "mtp_num_hidden_layers": 1,
+                    "tie_word_embeddings": false,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000000,
+                        "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10],
+                        "mrope_interleaved": true
+                    }
                 }
+            });
+            std::fs::write(model_dir.path().join("config.json"), cfg_json.to_string()).unwrap();
+
+            let run_cli = |extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
+                let cfg_dir = tempfile::tempdir().unwrap();
+                let cfg_path = cfg_dir.path().join("launch.config");
+                std::fs::write(&cfg_path, cfg_lines.join("\n") + "\n").unwrap();
+                let mut argv = vec![
+                    "cuteafd".to_string(), "plan".to_string(),
+                    model_dir.path().to_str().unwrap().to_string(),
+                    "--resolve-settings-only".to_string(),
+                    "--config".to_string(),
+                    cfg_path.to_str().unwrap().to_string(),
+                ];
+                argv.extend(extra.iter().map(|s| (*s).to_string()));
+                let matches = crate::cli::Cli::command().try_get_matches_from(&argv)?;
+                let crate::cli::Commands::Plan(mut plan_args) = crate::cli::Cli::from_arg_matches(&matches)?.command
+                    else { panic!("plan") };
+                plan_args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
+                run_plan_with_host(plan_args)
+            };
+
+            // Explicit CLI `--speculator off|dspark` and `--no-speculator` override config `SPECULATOR=mtp`.
+            run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"])
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            if test_dspark {
+                run_cli(&["--speculator", "dspark"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"])
+                    .unwrap_or_else(|e| panic!("{label}: {e:#}"));
             }
-        });
-        std::fs::write(q38_dir.path().join("config.json"), cfg_json.to_string()).unwrap();
+            run_cli(&["--no-speculator"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"])
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
 
-        let run_cli = |extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
-            let cfg_dir = tempfile::tempdir().unwrap();
-            let cfg_path = cfg_dir.path().join("launch.config");
-            std::fs::write(&cfg_path, cfg_lines.join("\n") + "\n").unwrap();
-            let mut argv = vec![
-                "cuteafd".to_string(), "plan".to_string(),
-                q38_dir.path().to_str().unwrap().to_string(),
-                "--resolve-settings-only".to_string(),
-                "--config".to_string(),
-                cfg_path.to_str().unwrap().to_string(),
-            ];
-            argv.extend(extra.iter().map(|s| (*s).to_string()));
-            let matches = crate::cli::Cli::command().try_get_matches_from(&argv)?;
-            let crate::cli::Commands::Plan(mut plan_args) = crate::cli::Cli::from_arg_matches(&matches)?.command
-                else { panic!("plan") };
-            plan_args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
-            run_plan_with_host(plan_args)
-        };
+            // Explicit CLI `--decode-rows auto` and `--decode-rows 64` override config `DECODE_ROWS=128`.
+            run_cli(&["--speculator", "off", "--decode-rows", "auto"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"])
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            run_cli(&["--speculator", "off", "--decode-rows", "64"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"])
+                .unwrap_or_else(|e| panic!("{label}: {e:#}"));
 
-        // Explicit CLI `--speculator off|dspark` and `--no-speculator` override config `SPECULATOR=mtp`.
-        run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"]).unwrap();
-        run_cli(&["--speculator", "dspark"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"]).unwrap();
-        run_cli(&["--no-speculator"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"]).unwrap();
+            // Combined explicit CLI overrides suppress both config `SPECULATOR=mtp` and `DECODE_ROWS=128`.
+            run_cli(
+                &["--speculator", "off", "--decode-rows", "auto"],
+                &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp", "DECODE_ROWS=128"],
+            ).unwrap_or_else(|e| panic!("{label}: {e:#}"));
 
-        // Explicit CLI `--decode-rows auto` and `--decode-rows 64` override config `DECODE_ROWS=128`.
-        run_cli(&["--speculator", "off", "--decode-rows", "auto"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap();
-        run_cli(&["--speculator", "off", "--decode-rows", "64"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap();
-
-        // Combined explicit CLI overrides suppress both config `SPECULATOR=mtp` and `DECODE_ROWS=128`.
-        run_cli(
-            &["--speculator", "off", "--decode-rows", "auto"],
-            &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp", "DECODE_ROWS=128"],
-        ).unwrap();
-
-        // Without explicit CLI override, config `SPECULATOR=mtp` and `DECODE_ROWS=128` still fail closed.
-        let mtp_err = run_cli(&[], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"]).unwrap_err();
-        assert!(format!("{mtp_err:#}").contains("refuses native MTP"), "{mtp_err:#}");
-        let rows_err = run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
-        assert!(format!("{rows_err:#}").contains("supported up to 64"), "{rows_err:#}");
+            // Without explicit CLI override, config `SPECULATOR=mtp` and `DECODE_ROWS=128` still fail closed.
+            let mtp_err = run_cli(&[], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPECULATOR=mtp"]).unwrap_err();
+            assert!(format!("{mtp_err:#}").contains("refuses native MTP"), "{label}: {mtp_err:#}");
+            let rows_err = run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
+            assert!(format!("{rows_err:#}").contains("supported up to 64"), "{label}: {rows_err:#}");
+        }
     }
 }
