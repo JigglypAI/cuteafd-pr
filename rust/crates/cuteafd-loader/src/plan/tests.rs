@@ -325,6 +325,103 @@ fn typed_program_manifest_cache_reuses_successes_and_failures() {
 }
 
 #[test]
+fn global_manifest_cache_deduplicates_concurrent_builds_and_does_not_cache_errors() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Concurrent typed program-manifest builds share ONE read + ONE typed build.
+    let prog_path = dir.path().join("global-concurrent-programs.json");
+    std::fs::write(&prog_path, json!({"programs":[]}).to_string()).unwrap();
+    let workers = 8;
+    let barrier = Barrier::new(workers);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let barrier = &barrier;
+                let prog_path = &prog_path;
+                scope.spawn(move || {
+                    let cache = ManifestCache::default();
+                    barrier.wait();
+                    let parsed = cache.programs_with_global(prog_path, true).unwrap();
+                    let prog_parses = *cache.program_parses.lock().unwrap().get(prog_path).unwrap_or(&0);
+                    let json_parses = *cache.parses.lock().unwrap().get(prog_path).unwrap_or(&0);
+                    (parsed, prog_parses, json_parses)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (parsed, _, _) in &results {
+        assert!(Arc::ptr_eq(parsed, &results[0].0), "all concurrent callers must share one Arc<ProgramsManifest>");
+    }
+    assert_eq!(results.iter().map(|(_, p, _)| *p).sum::<usize>(), 1, "typed manifest must build once");
+    assert_eq!(results.iter().map(|(_, _, j)| *j).sum::<usize>(), 1, "JSON manifest must parse once");
+
+    // 2. Concurrent raw JSON manifest reads share ONE read + parse.
+    let raw_path = dir.path().join("global-concurrent-raw.json");
+    std::fs::write(&raw_path, json!({"programs":[]}).to_string()).unwrap();
+    let barrier = Barrier::new(workers);
+    let raw_results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let barrier = &barrier;
+                let raw_path = &raw_path;
+                scope.spawn(move || {
+                    let cache = ManifestCache::default();
+                    barrier.wait();
+                    let parsed = cache.read_with_global(raw_path, true).unwrap();
+                    let json_parses = *cache.parses.lock().unwrap().get(raw_path).unwrap_or(&0);
+                    (parsed, json_parses)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (parsed, _) in &raw_results {
+        assert!(Arc::ptr_eq(parsed, &raw_results[0].0), "all concurrent callers must share one Arc<Value>");
+    }
+    assert_eq!(raw_results.iter().map(|(_, j)| *j).sum::<usize>(), 1, "raw JSON must parse once");
+
+    // 3. After raw JSON is globally cached, a fresh ManifestCache building the typed manifest
+    //    reuses the cached JSON (0 JSON parses, 1 typed build), and the next hits both (0, 0).
+    let typed_after_raw = ManifestCache::default();
+    let typed = typed_after_raw.programs_with_global(&raw_path, true).unwrap();
+    assert_eq!(typed_after_raw.parses.lock().unwrap().get(&raw_path), None);
+    assert_eq!(typed_after_raw.program_parses.lock().unwrap().get(&raw_path), Some(&1));
+
+    let fully_cached = ManifestCache::default();
+    let cached_typed = fully_cached.programs_with_global(&raw_path, true).unwrap();
+    assert!(Arc::ptr_eq(&typed, &cached_typed));
+    assert_eq!(fully_cached.parses.lock().unwrap().get(&raw_path), None);
+    assert_eq!(fully_cached.program_parses.lock().unwrap().get(&raw_path), None);
+
+    // 4. Transient errors are NOT permanently cached in the global slots.
+    let transient = dir.path().join("global-transient-error.json");
+    std::fs::write(&transient, "not JSON").unwrap();
+    let failing = ManifestCache::default();
+    assert!(failing.programs_with_global(&transient, true).is_err());
+    assert_eq!(failing.program_parses.lock().unwrap().get(&transient), Some(&1));
+    assert_eq!(failing.parses.lock().unwrap().get(&transient), Some(&1));
+
+    std::fs::write(&transient, json!({"programs":[]}).to_string()).unwrap();
+    // Same ManifestCache keeps its per-input snapshot error.
+    assert!(failing.programs_with_global(&transient, true).is_err());
+    assert_eq!(failing.program_parses.lock().unwrap().get(&transient), Some(&1));
+
+    // A fresh ManifestCache retries the global slot and succeeds, populating the global cache.
+    let recovered = ManifestCache::default();
+    let ok = recovered.programs_with_global(&transient, true).unwrap();
+    assert_eq!(recovered.program_parses.lock().unwrap().get(&transient), Some(&1));
+    assert_eq!(recovered.parses.lock().unwrap().get(&transient), Some(&1));
+
+    let reused = ManifestCache::default();
+    assert!(Arc::ptr_eq(&ok, &reused.programs_with_global(&transient, true).unwrap()));
+    assert_eq!(reused.program_parses.lock().unwrap().get(&transient), None);
+    assert_eq!(reused.parses.lock().unwrap().get(&transient), None);
+}
+
+#[test]
 fn report_census_reuses_only_checkpoint_facts_across_options() {
     let mut tensors = mimo_flash_tensors();
     tensors.extend([

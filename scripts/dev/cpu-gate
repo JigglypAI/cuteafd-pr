@@ -1298,11 +1298,39 @@ def default_test_jobs(env=None):
     return max(1, min((os.cpu_count() or 2) // 2, 2 * host_test_capacity(env)))
 
 
-def suite_jobs(jobs, concurrent, cap):
-    """(cargo, pytest) workers from the total budget, each within the host cap."""
-    cargo = max(1, jobs // 2) if concurrent else jobs
-    pytest = max(1, jobs - cargo) if concurrent else jobs
-    return min(cap, cargo), min(cap, pytest)
+def suite_jobs(jobs, concurrent, cap, *, run_mcq=False, run_scripts=True):
+    """(cargo, pytest, mcq, mcq_concurrent) workers from the total budget, each within the host cap.
+
+    `concurrent` is True when Rust (`cargo`/`benches`) overlaps with Python (`scripts`/`mcq`).
+    When `run_mcq` is active, MCQ reserves 1 CPU (serial CPU pytest) and overlaps with
+    `scripts` only when spare worker budget exists; otherwise `scripts` and `mcq` run
+    sequentially so active concurrent workers never exceed `--jobs`.
+    """
+    if not run_mcq:
+        cargo = max(1, jobs // 2) if concurrent else jobs
+        pytest = max(1, jobs - cargo) if concurrent else jobs
+        return min(cap, cargo), min(cap, pytest), 0, False
+    mcq_workers = min(cap, 1)
+    if concurrent and run_scripts:
+        # Rust + scripts + MCQ: split total budget between Rust and the Python leg,
+        # and overlap scripts + MCQ only when the Python leg has at least 2 CPUs (jobs >= 3).
+        cargo = max(1, jobs // 2)
+        python = max(1, jobs - cargo)
+        if jobs >= 3 and python >= 2:
+            return min(cap, cargo), min(cap, python - mcq_workers), mcq_workers, True
+        return min(cap, cargo), min(cap, python), mcq_workers, False
+    if concurrent:
+        # Rust + MCQ only (no scripts): reserve 1 CPU for MCQ when jobs >= 2.
+        if jobs >= 2:
+            return min(cap, jobs - mcq_workers), min(cap, 1), mcq_workers, True
+        return min(cap, 1), min(cap, 1), mcq_workers, False
+    if run_scripts:
+        # Scripts + MCQ only (no Rust): reserve 1 CPU for MCQ when jobs >= 2.
+        if jobs >= 2:
+            return min(cap, jobs), min(cap, jobs - mcq_workers), mcq_workers, True
+        return min(cap, 1), min(cap, 1), mcq_workers, False
+    # MCQ alone.
+    return min(cap, jobs), min(cap, jobs), mcq_workers, False
 
 
 def toolchain_path(env):
@@ -2478,6 +2506,14 @@ def scripts(source, root, args, env):
     env['PATH'] = os.pathsep.join([str(tools), env['PATH']]) if env.get('PATH') else str(tools)
     # Launch helpers that look for a Python try this one first.
     env['CUTEAFD_TEST_PYTHON'] = str(python)
+    # Prevent BLAS/OpenMP thread oversubscription under pytest-xdist workers.
+    env.update(
+        OMP_NUM_THREADS='1',
+        OPENBLAS_NUM_THREADS='1',
+        MKL_NUM_THREADS='1',
+        VECLIB_MAXIMUM_THREADS='1',
+        NUMEXPR_NUM_THREADS='1',
+    )
     test_log = private_logs(root) / 'pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp',
@@ -2633,7 +2669,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-               '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'pytest_jobs', 1)),
+               '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'mcq_jobs', 1)),
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
                '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
@@ -2804,21 +2840,51 @@ def _run_side_phase_b(side, lease):
             out.append(run_benches_tests(source, root, args, side['benches_prepared']))
         return out
 
-    def python_suites():
+    def run_mcq_suite():
+        return mcq(
+            source,
+            root,
+            args,
+            side['script_env'],
+            legacy_base_head=side['head'] if side.get('owned', False) else None,
+        )
+
+    has_rust = bool(args.cargo or args.benches)
+    has_scripts = bool(args.scripts)
+    has_mcq = bool(getattr(args, 'mcq', False))
+    total_jobs = getattr(args, 'jobs', 2)
+    mcq_concurrent = getattr(args, 'mcq_concurrent', None)
+    if mcq_concurrent is None:
+        mcq_concurrent = (total_jobs >= (3 if has_rust else 2)) if (has_scripts and has_mcq) else False
+
+    def python_suites_sequential():
         out = []
-        if args.scripts:
+        if has_scripts:
             out.append(scripts(source, root, args, side['script_env']))
-        if getattr(args, 'mcq', False):
-            out.append(mcq(source, root, args, side['script_env'],
-                           legacy_base_head=side['head'] if side.get('owned', False) else None))
+        if has_mcq:
+            out.append(run_mcq_suite())
         return out
 
-    with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
-        rust = pool.submit(rust_suites) if (args.cargo or args.benches) else None
-        python = pool.submit(python_suites) if (args.scripts or getattr(args, 'mcq', False)) else None
-        suites = rust.result() if rust is not None else []
-        if python is not None:
+    if total_jobs <= 1:
+        suites = rust_suites() if has_rust else []
+        suites.extend(python_suites_sequential())
+    elif has_scripts and has_mcq and not mcq_concurrent:
+        # No spare CPU budget to overlap scripts and MCQ: run Rust alongside a sequential Python leg.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rust = pool.submit(rust_suites) if has_rust else None
+            python = pool.submit(python_suites_sequential)
+            suites = rust.result() if rust is not None else []
             suites.extend(python.result())
+    else:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            rust = pool.submit(rust_suites) if has_rust else None
+            script_job = pool.submit(scripts, source, root, args, side['script_env']) if has_scripts else None
+            mcq_job = pool.submit(run_mcq_suite) if has_mcq else None
+            suites = rust.result() if rust is not None else []
+            if script_job is not None:
+                suites.append(script_job.result())
+            if mcq_job is not None:
+                suites.append(mcq_job.result())
     return _finalize_side(source, root, side['head'], side['run_tmp'], suites,
                           side['scrubbed_env'], held, side['placement'], lease, phase_a_failed=False,
                           owned=side.get('owned', False))
@@ -3049,10 +3115,18 @@ def main():
                      '(systemd-run --setenv=PATH=...)')
     os.environ['PATH'], args.resolved_tools = resolved_child_tools(os.environ)
     log(f"resolved child tools: {json.dumps(args.resolved_tools, sort_keys=True)}")
-    concurrent = (args.scripts or args.mcq) and (args.cargo or args.benches)
+    has_rust = bool(args.cargo or args.benches)
+    has_scripts = bool(args.scripts)
+    has_mcq = bool(args.mcq)
+    concurrent = (has_scripts or has_mcq) and has_rust
     cap = host_test_capacity()
-    args.cargo_jobs, args.pytest_jobs = suite_jobs(args.jobs, concurrent, cap)
-    if (args.cargo_jobs, args.pytest_jobs) != suite_jobs(args.jobs, concurrent, args.jobs):
+    args.cargo_jobs, args.pytest_jobs, args.mcq_jobs, args.mcq_concurrent = suite_jobs(
+        args.jobs, concurrent, cap, run_mcq=has_mcq, run_scripts=has_scripts,
+    )
+    uncapped = suite_jobs(args.jobs, concurrent, args.jobs, run_mcq=has_mcq, run_scripts=has_scripts)
+    if ((has_rust and args.cargo_jobs != uncapped[0])
+            or (has_scripts and args.pytest_jobs != uncapped[1])
+            or (has_mcq and args.mcq_jobs != uncapped[2])):
         log(f'--jobs {args.jobs}: each suite capped at {cap} workers on this host (CUTEAFD_TEST_THREAD_CAP overrides)')
     if args.scripts:
         script_tools(child_env()['PATH'])

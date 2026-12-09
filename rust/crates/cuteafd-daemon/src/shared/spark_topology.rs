@@ -126,6 +126,150 @@ mod tests {
         Ok(())
     }
 
+    /// Execute `items` across up to `workers` scoped threads, stopping further claims
+    /// immediately on either an `Err` or an assertion panic while preserving the original
+    /// panic payload.
+    fn run_fail_fast_parallel<T: Sync, F>(items: &[T], workers: usize, f: F) -> Result<()>
+    where
+        F: Fn(&T, &std::sync::atomic::AtomicBool) -> Result<()> + Sync,
+    {
+        struct StopOnUnwind<'a>(
+            &'a std::sync::atomic::AtomicBool,
+            &'a std::sync::Mutex<(usize, bool)>,
+        );
+        impl Drop for StopOnUnwind<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                    self.1.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+                }
+            }
+        }
+
+        let workers = workers.max(1).min(items.len().max(1));
+        let queue_state = std::sync::Mutex::new((0usize, false));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let queue_state = &queue_state;
+                    let stop = &stop;
+                    let first_err = &first_err;
+                    let f = &f;
+                    scope.spawn(move || {
+                        let _stop_on_unwind = StopOnUnwind(stop, queue_state);
+                        loop {
+                            let idx = {
+                                let mut guard =
+                                    queue_state.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.1
+                                    || stop.load(std::sync::atomic::Ordering::Acquire)
+                                    || guard.0 >= items.len()
+                                {
+                                    break;
+                                }
+                                let idx = guard.0;
+                                guard.0 += 1;
+                                idx
+                            };
+                            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(err) = f(&items[idx], stop) {
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                drop(slot);
+                                stop.store(true, std::sync::atomic::Ordering::Release);
+                                queue_state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Err(payload) = h.join() {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        });
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fail_fast_parallel_stops_surviving_workers_on_panic_and_preserves_payload() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        use std::time::{Duration, Instant};
+
+        // Assertion panic path: surviving worker observes stop and does not claim items 2..10,
+        // and the exact original panic payload is preserved and rethrown.
+        let items: Vec<usize> = (0..10).collect();
+        let barrier = Barrier::new(2);
+        let claimed = AtomicUsize::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_fail_fast_parallel(&items, 2, |&item, stop| {
+                claimed.fetch_add(1, Ordering::SeqCst);
+                if item < 2 {
+                    barrier.wait();
+                }
+                if item == 0 {
+                    panic!("expected assertion payload #1493");
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert!(stop.load(Ordering::Acquire), "surviving worker did not observe stop on unwind");
+                Ok(())
+            });
+        }));
+        let payload = panicked.expect_err("panic payload must be rethrown");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .expect("string panic payload");
+        assert_eq!(message, "expected assertion payload #1493");
+        assert_eq!(claimed.load(Ordering::SeqCst), 2, "surviving worker claimed further cases after panic");
+
+        // Error path: surviving worker also stops claiming further cases and first error is returned.
+        let barrier = Barrier::new(2);
+        let claimed = AtomicUsize::new(0);
+        let err = run_fail_fast_parallel(&items, 2, |&item, stop| {
+            claimed.fetch_add(1, Ordering::SeqCst);
+            if item < 2 {
+                barrier.wait();
+            }
+            if item == 0 {
+                anyhow::bail!("expected error #1493");
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(stop.load(Ordering::Acquire), "surviving worker did not observe stop on error");
+            Ok(())
+        })
+        .expect_err("first worker error must be returned");
+        assert!(err.to_string().contains("expected error #1493"), "{err:#}");
+        assert_eq!(claimed.load(Ordering::SeqCst), 2, "surviving worker claimed further cases after error");
+    }
+
     #[test]
     fn eight_rank_user_launch_chain_has_no_hidden_count_caps() -> Result<()> {
         use clap::Parser;
@@ -141,12 +285,23 @@ mod tests {
         let mut spark_rank_bytes = cuteafd_loader::serving_capacity::spark_memory::serving_bytes();
         // The two simulated ranks repeat the first measured serving host.
         spark_rank_bytes.extend([spark_rank_bytes[0]; 2]);
-        let mut tested = Vec::new();
-        for (key, _) in data["entries"].as_object().unwrap() {
+        let entries: Vec<String> = data["entries"].as_object().unwrap().keys().filter(|key| {
             let (family, format) = key.split_once(':').unwrap();
             let worlds = cuteafd_core::tp_units::spark_package_worlds(family, format);
-            if !worlds.iter().any(|n| *n >= 7) { continue; }
+            if !worlds.iter().any(|n| *n >= 7) { return false; }
             assert!(worlds.contains(&8), "{key}: add N7 contract if N8 is genuinely unavailable");
+            true
+        }).cloned().collect();
+        let workers = std::env::var("RUST_TEST_THREADS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(8))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)))
+            .min(entries.len().max(1));
+        let tested = std::sync::Mutex::new(Vec::new());
+        run_fail_fast_parallel(&entries, workers, |key, stop| {
+            let (family, format) = key.split_once(':').unwrap();
             eprintln!("N8 launch-chain: {key}");
             let root = tempfile::tempdir()?;
             let snapshot = root.path().join("snapshot");
@@ -231,15 +386,16 @@ mod tests {
                     decode_graphs: family != "ernie55f",
                     ..Default::default() }), ..Default::default()
             };
-            let report = testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?;
+            let plan_input = testing::BudgetedPlanInput::open(&snapshot)?;
+            let report = plan_input.plan(&options)?;
             if key == "inkling2:nvfp4" {
                 // The mixed checkpoint's MXFP8 and NVFP4 rows use incompatible TP8 ownership.
                 assert!(!report.placement_supported && !report.executable(), "{key}: TP8 must be refused");
                 assert!(report.hints.iter().any(|hint| hint.what ==
                     "mixed Spark packages inkling2:mxfp8 + inkling2:nvfp4a4 require incompatible row ownership at TP8"),
                     "{key}: wrong refusal: {:?}", report.hints);
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             if key == "minimax:nvfp4" {
                 // When MiniMax becomes servable, replace this refusal witness with the
@@ -261,14 +417,14 @@ mod tests {
                 let mut seven = options.clone();
                 seven.placement = ExpertPlacement::from_spark_ranks(7);
                 seven.layout.as_mut().unwrap().spark_rank_bytes.truncate(7);
-                let report7 = testing::BudgetedPlanInput::open(&snapshot)?.plan(&seven)?;
+                let report7 = plan_input.plan(&seven)?;
                 check_ernie_serving_report(&report7, &spark_rank_bytes[..7])?;
                 check_ernie_topology_negative_controls(&report, &report7, &spark_rank_bytes);
                 // Keep the shipping two-Spark layout as a control.
                 let mut two = options.clone();
                 two.placement = ExpertPlacement::from_spark_ranks(2);
                 two.layout.as_mut().unwrap().spark_rank_bytes.truncate(2);
-                let report2 = testing::BudgetedPlanInput::open(&snapshot)?.plan(&two)?;
+                let report2 = plan_input.plan(&two)?;
                 check_ernie_native_layout(&report2, &spark_rank_bytes[..2])?;
                 assert!(report2.fits && report2.placement_supported, "{:?}", report2.hints);
                 for (projected, count) in [(&report, 8), (&report7, 7)] {
@@ -277,8 +433,8 @@ mod tests {
                         speculator: "off".into(), ..Default::default() };
                     assert!(DeploymentSpec::from_report(projected, &deployment)?.executable);
                 }
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             // Coverage follows each family's own runtime status: a Planned family must
             // be refused at deployment until it serves; flipping it to Serving puts it
@@ -290,8 +446,8 @@ mod tests {
                 let deployment = DeploymentSpec::from_report(&report, &refused)?;
                 assert!(!report.executable() && !deployment.executable, "{key}: a planned family must be refused at deployment");
                 eprintln!("N8 launch-chain: {key} planned; refused at deployment");
-                tested.push(key.clone());
-                continue;
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
             let deployment_options = DeploymentOptions { rtx_gpus: gpus,
@@ -312,6 +468,7 @@ mod tests {
             let temporary = root.path().join("launch");
             std::fs::create_dir(&temporary)?;
             let private = tempfile::tempdir()?;
+            if stop.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
             let output = testing::process::launcher_process(&python, private.path())?.args(["-I", "-c", r#"
 import json, sys
 from pathlib import Path
@@ -471,8 +628,11 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 assert_eq!(charged.len(), 1);
                 assert_eq!(charged[0].bytes, demand.bytes);
             }
-            tested.push(key.clone());
-        }
+            tested.lock().unwrap().push(key.clone());
+            Ok(())
+        })?;
+        let mut tested = tested.into_inner().unwrap();
+        tested.sort();
         assert!(!tested.is_empty());
         eprintln!("N8 real config -> launch -> clap -> topology -> intake: {}", tested.join(", "));
         Ok(())

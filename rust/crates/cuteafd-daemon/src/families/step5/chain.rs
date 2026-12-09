@@ -371,26 +371,63 @@ mod tests {
     fn cold_mc_views_charge_selected_core_backing_once() -> Result<()> {
         use cuteafd_loader::plan::{testing, checkpoint::{CheckpointView, CoreView},
             families::step5::{Config, exl3}};
-        let root = tempfile::tempdir()?;
-        testing::write_step5_exl3_snapshot(root.path());
-        let source = Checkpoint::open(root.path())?;
-        let cfg = Config::parse(&source)?;
-        let tensors = source.tensors.iter().map(|t| (t.meta.name.clone(),
-            match t.meta.dtype {
-                cuteafd_core::DType::Bf16 => "BF16", cuteafd_core::DType::F16 => "F16",
-                cuteafd_core::DType::F32 => "F32", cuteafd_core::DType::I16 => "I16",
-                cuteafd_core::DType::I32 => "I32", cuteafd_core::DType::U8 => "U8",
-                _ => panic!("fixture dtype"),
-            }, t.meta.shape.clone())).collect::<Vec<_>>();
-        let target = exl3::expected(&cfg).into_iter().filter(|(name, _)|
-            name == "lm_head.weight" || name.strip_prefix("model.layers.")
-                .and_then(|s| s.split('.').next()).and_then(|s| s.parse::<usize>().ok())
-                .is_some_and(|layer| layer < cfg.layers)).collect();
+        let filter_target = |cfg: &Config| -> std::collections::BTreeMap<String, Vec<usize>> {
+            exl3::expected(cfg)
+                .into_iter()
+                .filter(|(name, _)| {
+                    name == "lm_head.weight"
+                        || name
+                            .strip_prefix("model.layers.")
+                            .and_then(|s| s.split('.').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|layer| layer < cfg.layers)
+                })
+                .collect()
+        };
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"
+        ))?;
+        let config_only = Checkpoint {
+            view: None,
+            snapshot: std::path::PathBuf::new(),
+            config: fixture["config"].clone(),
+            quantize_config: None,
+            weight_map: std::collections::BTreeMap::new(),
+            tensors: Vec::new(),
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let target = filter_target(&Config::parse(&config_only)?);
+        let mut source_hash_input = Vec::new();
+        source_hash_input.extend_from_slice(include_bytes!("chain.rs"));
+        source_hash_input.extend_from_slice(include_bytes!(
+            "../../../../cuteafd-loader/src/plan/families/step5/exl3.rs"
+        ));
+        source_hash_input.extend_from_slice(include_bytes!(
+            "../../../../cuteafd-loader/src/plan/families/step5.rs"
+        ));
+        source_hash_input.extend_from_slice(&serde_json::to_vec(&target)?);
         let mc = tempfile::tempdir()?;
-        testing::write_mc_snapshot(mc.path(), &source.config, &tensors, &target);
+        testing::snapshot_with_source(mc.path(), "step5-chain-mc-v1", &source_hash_input, |dest| {
+            let root = tempfile::tempdir().unwrap();
+            testing::write_step5_exl3_snapshot(root.path());
+            let source = Checkpoint::open(root.path()).unwrap();
+            let cfg = Config::parse(&source).unwrap();
+            let tensors = source.tensors.iter().map(|t| (t.meta.name.clone(),
+                match t.meta.dtype {
+                    cuteafd_core::DType::Bf16 => "BF16", cuteafd_core::DType::F16 => "F16",
+                    cuteafd_core::DType::F32 => "F32", cuteafd_core::DType::I16 => "I16",
+                    cuteafd_core::DType::I32 => "I32", cuteafd_core::DType::U8 => "U8",
+                    _ => panic!("fixture dtype"),
+                }, t.meta.shape.clone())).collect::<Vec<_>>();
+            let built_target = filter_target(&cfg);
+            assert_eq!(built_target, target);
+            testing::write_mc_snapshot(dest, &source.config, &tensors, &built_target);
+        });
         let mut charges = Vec::new();
         for view in [CoreView::Original, CoreView::K8Compact] {
             let checkpoint = Checkpoint::open_view(&CheckpointView::select(mc.path(), view)?)?;
+            let cfg = Config::parse(&checkpoint)?;
             let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
             let layout = RankWeightLayout::from_checkpoint(&checkpoint, 0, 1)?;
             let arena = weight_layout(&layout, &contract.rope_tables, 0, cfg.layers, true)?;
