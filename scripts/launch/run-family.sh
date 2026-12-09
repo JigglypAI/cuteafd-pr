@@ -1841,6 +1841,8 @@ if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto 
     speculator=dspark
   fi
 fi
+# Ergo drafts only on request (SPECULATOR=dspark) until hardware qualification (#530);
+# the default flip is the one value on the next line: off -> dspark.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
@@ -1863,6 +1865,7 @@ default_drafter=""
 [[ "$family" != muse_spark ]] || default_drafter=nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 [[ "$family" != inkling2_mini ]] || default_drafter=incoai/Inkling-2-Mini-DFlash2
 [[ "$family" != qwen4_moe ]] || default_drafter=RadixArk/Qwen4-35B-A3B-Dflash2
+[[ "$family:$speculator" != ergo:dspark ]] || default_drafter=Amazon-FMR/Ergo-dspark
 
 if [[ -z "$speculator" ]]; then
   speculator=off
@@ -1909,7 +1912,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
+  *:off|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|glm5:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|deepseek_v4:dspark) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -2120,6 +2123,9 @@ case "$speculator" in
       fi
       if [[ -z "$draft_revision" && $family:$speculator == qwen3_5:dspark && $drafter == RadixArk/Qwen3.8-27B-DSpark ]]; then
         draft_revision=85ef153be924f17ce4bf62726954eeaa4a73e854
+      fi
+      if [[ -z "$draft_revision" && $family:$speculator == ergo:dspark && $drafter == Amazon-FMR/Ergo-dspark ]]; then
+        draft_revision=dd6ea892381880c614a3b6167efb37ebd6dc781f
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
@@ -2430,8 +2436,16 @@ fi
 if [[ $family == ergo ]]; then
   release_kv_cache ergo_kv GQA_KV_CACHE
   release_kv_cache ergo_swa_kv SWA_KV_CACHE
+  # DRAFT_KV_CACHE (fp8 default, bf16, i8) is the dSpark drafter's paged K/V planes; it is
+  # always validated, and with SPECULATOR=off there is no drafter to send it to.
+  release_kv_cache ergo_draft_kv DRAFT_KV_CACHE
   family_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv"
     --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  if [[ "$speculator" == dspark ]]; then
+    family_args+=(--draft-kv-cache "$ergo_draft_kv")
+  elif [[ -n "$(get DRAFT_KV_CACHE)" ]]; then
+    echo "note: DRAFT_KV_CACHE=$ergo_draft_kv is ignored with SPECULATOR=off" >&2
+  fi
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
@@ -2531,6 +2545,13 @@ if [[ $serve != serve-dsv4 ]]; then
       case "$(get SPECULATOR_FP8 auto)" in
         auto|on|off) ;; # Planner resolves this key and emits the sole serve flag below.
         *) release_die "Kimi SPECULATOR_FP8 must be auto, on or off" ;;
+      esac
+    elif [[ $family == ergo ]]; then
+      # auto/off keep the checkpoint BF16 drafter body; on drafts with FP8 body projections.
+      case "$(get SPECULATOR_FP8 auto)" in
+        auto|off) ;;
+        on) family_args+=(--draft-fp8 true) ;;
+        *) release_die "Ergo SPECULATOR_FP8 must be auto, on or off" ;;
       esac
     elif [[ $family == glm5 || $family == glm5_flash ]]; then
       case "$(get SPECULATOR_FP8 auto)" in
@@ -2914,7 +2935,7 @@ audio_encoder_hash=""
   [[ -z "$decode_rows" ]] || plan_draft_args+=(--decode-rows "$decode_rows")
   [[ -z "$decode_rows" || "$decode_rows" == auto || -z "${draft_length:-}" ]] || plan_draft_args+=(--draft-length "$draft_length")
   plan_draft_args+=("${attention_precision_args[@]}")
-  if [[ "$family:$speculator" == qwen3_5:dspark ]] || [[ ( "$family" == glm5 || "$family" == glm5_flash ) && $draft_model_args -gt 0 ]]; then
+  if [[ "$family:$speculator" == qwen3_5:dspark || "$family:$speculator" == ergo:dspark ]] || [[ ( "$family" == glm5 || "$family" == glm5_flash ) && $draft_model_args -gt 0 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
