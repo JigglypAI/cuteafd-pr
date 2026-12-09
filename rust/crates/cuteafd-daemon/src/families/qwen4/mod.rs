@@ -296,6 +296,15 @@ pub(crate) struct GoldenArgs {
     pub graph_census_isolate_captures: bool,
 }
 
+/// Every engine startup refuses an external drafter it would not load: `--draft` drafts for
+/// Qwen4 MoE on one RTX coordinator, instead of native MTP and without BMS KV pages.
+pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineArgs) -> Result<()> {
+    ensure!(args.draft.is_none() || architecture == Qwen4Architecture::Moe && args.mtp == 0
+        && args.split_device.is_none() && args.kv_format.bms_layout().is_none(),
+        "--draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
+    Ok(())
+}
+
 impl EngineArgs {
     fn flash_decode_shape(&self, checkpoint: &Checkpoint, experts: Option<&cuteafd_loader::OfficialV41Catalog>,
         prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, decode_rows: usize)
@@ -648,6 +657,21 @@ mod weight_representation_tests {
     struct Command {
         #[command(flatten)]
         engine: EngineArgs,
+    }
+
+    #[test]
+    fn every_engine_startup_refuses_a_drafter_it_would_not_load() {
+        use Qwen4Architecture::{FlashNext, Moe};
+        let plain = args(&[]).unwrap();
+        assert!(check_draft_target(FlashNext, &plain).is_ok() && check_draft_target(Moe, &plain).is_ok());
+        let draft = args(&["--draft", "/drafter"]).unwrap();
+        assert!(check_draft_target(Moe, &draft).is_ok());
+        // Flash Next has no external drafter path: golden and probe commands refuse it too.
+        assert!(check_draft_target(FlashNext, &draft).unwrap_err().to_string().contains("--draft"));
+        for extra in [&["--mtp", "3"][..], &["--split-device", "1"], &["--gqa-kv-cache", "i4m"]] {
+            let refused = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
+            assert!(check_draft_target(Moe, &refused).is_err(), "{extra:?}");
+        }
     }
 
     fn args(extra: &[&str]) -> std::result::Result<EngineArgs, clap::Error> {
@@ -1265,6 +1289,7 @@ impl Opened {
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        check_draft_target(self.cfg.architecture, args)?;
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }

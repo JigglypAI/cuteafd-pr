@@ -598,6 +598,14 @@ mod tests {
         use cuteafd_loader::families::qwen4::packs_prefill;
         use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
         use cuteafd_loader::serving_capacity::PrefillShape;
+        // A block drafter keeps each call's last TAP_ROWS rows, wherever the units cut them.
+        let taps = crate::shared::speculation::dflash::TAP_ROWS;
+        assert_eq!(unit_tap_span(100, &(0..100)), Some((0, 100, 0)));
+        assert_eq!(unit_tap_span(taps + 1024, &(0..1024)), None);
+        assert_eq!(unit_tap_span(taps + 1024, &(512..4096)), Some((512, taps, 0)));
+        assert_eq!(unit_tap_span(8192, &(4096..8192)), Some((taps, taps, 0)));
+        assert_eq!(unit_tap_span(8192 + 100, &(4096..8192)), Some((taps + 100, taps - 100, 0)));
+        assert_eq!(unit_tap_span(8192 + 100, &(8192..8292)), Some((0, 100, taps - 100)));
         let wave1 = Some(PrefillShape { unit_rows: 4096, waves: 1 });
         // 1-RTX with waves == 1 unit prefill keeps full unit_rows chunking even with MTP
         // (separate mtp_prefill_workspace handles MTP prefill).
@@ -5389,6 +5397,14 @@ impl<'a> Qwen4Engine<'a> {
     }
 }
 
+/// The part of a prefill unit's `rows` (call-relative) inside the call's last `TAP_ROWS` of
+/// `tokens`: (first row within the unit, rows, first tap row).
+fn unit_tap_span(tokens: usize, rows: &std::ops::Range<usize>) -> Option<(usize, usize, usize)> {
+    let tail = tokens - tokens.min(crate::shared::speculation::dflash::TAP_ROWS);
+    let first = rows.start.max(tail);
+    (first < rows.end).then(|| (first - rows.start, rows.end - first, first - tail))
+}
+
 /// Ends a packed unit's tap spans however the unit returns.
 struct ClearTapSpans<'s>(&'s RefCell<Option<Vec<(usize, usize, usize)>>>);
 
@@ -5571,15 +5587,14 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_, '_, '_> {
                 engine.finish_ple(self.workspace(owner)?)?;
             }
             let w = self.work[owner].context("Qwen unit entry workspace")?;
-            // The call's tail lands in tap rows 0.., whichever unit and wave slot holds each row.
-            let tail = self.tokens.len() - self.tokens.len().min(crate::shared::speculation::dflash::TAP_ROWS);
-            let first = unit.rows.start.max(tail);
-            *engine.tap_spans.borrow_mut() = Some(if first < unit.rows.end {
-                vec![(first - unit.rows.start, unit.rows.end - first, first - tail)] } else { Vec::new() });
-            let entered = engine.enter(w, &mut self.current[unit.index][owner], posted.then_some(()),
-                &engine.weights.layers[index], index, Scalar::I32(unit.rows.len() as i32), false);
-            *engine.tap_spans.borrow_mut() = None;
-            entered
+            // Only an entry that reads a tapped layer's output plans tap rows: the call's tail
+            // lands in tap rows 0.., whichever unit and wave slot holds each row.
+            let _spans = (index > 0 && engine.dflash.get().is_some_and(|draft| draft.taps(index - 1))).then(|| {
+                *engine.tap_spans.borrow_mut() = Some(unit_tap_span(self.tokens.len(), &unit.rows).into_iter().collect());
+                ClearTapSpans(&engine.tap_spans)
+            });
+            engine.enter(w, &mut self.current[unit.index][owner], posted.then_some(()),
+                &engine.weights.layers[index], index, Scalar::I32(unit.rows.len() as i32), false)
         })?;
         self.entered[unit.index] = true;
         Ok(())

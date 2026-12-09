@@ -803,10 +803,7 @@ impl MoeDrafter {
         use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
             draft_representation::GlmDraftCapacity};
         let draft = GlmDflashConfig::from_value(config)?;
-        ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab_size
-            && (draft.mask_token as usize) < cfg.vocab_size && draft.taps.iter().all(|&tap| tap + 1 < cfg.layers),
-            "Qwen4 MoE DFlash2 drafter hidden {} / vocabulary {} / taps {:?} do not fit the target ({}, {}, {} layers)",
-            draft.hidden, draft.vocab, draft.taps, cfg.hidden, cfg.vocab_size, cfg.layers);
+        Self::check_target(&draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
         let representation = Self::REPRESENTATION;
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
         let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
@@ -816,6 +813,19 @@ impl MoeDrafter {
             gqa_arena_requests(&draft, representation, 0, 1)?)?;
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
             sequences: capacity.max_batch_sequences, block: draft.block })
+    }
+
+    /// The drafter's own config against the target; admission and serving refuse the same drafters.
+    /// Every tap is a target layer with a successor, whose entry reads the tapped output.
+    pub fn check_target(draft: &crate::families::glm5::draft_physical::GlmDflashConfig, hidden: usize, vocab: usize,
+        layers: usize) -> Result<()> {
+        ensure!(draft.hidden == hidden && draft.vocab == vocab,
+            "Qwen4 DFlash2 drafter hidden {} / vocabulary {} differ from the target's {hidden} / {vocab}",
+            draft.hidden, draft.vocab);
+        ensure!((draft.mask_token as usize) < vocab, "Qwen4 DFlash2 mask token {} outside the vocabulary", draft.mask_token);
+        ensure!(!draft.taps.is_empty() && draft.taps.iter().all(|&tap| tap < layers.saturating_sub(1)),
+            "Qwen4 DFlash2 taps {:?} do not precede a target layer of {layers}", draft.taps);
+        Ok(())
     }
 
     /// (owner id suffix, group, the owner's device requests).
@@ -5451,6 +5461,15 @@ pub(crate) mod tests {
         other["hidden_size"] = serde_json::json!(4096);
         assert!(MoeDrafter::new(model.geometry(), &other, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
+        // Taps are bounded by the target without arithmetic on the checkpoint's own numbers.
+        for taps in [serde_json::json!([]), serde_json::json!([19, 23, 27, 31, 39]),
+            serde_json::json!([19, 23, 27, 31, u64::MAX])] {
+            let mut bad = config.clone();
+            bad["dflash_config"]["target_layer_ids"] = taps.clone();
+            let refused = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(&bad)
+                .and_then(|draft| MoeDrafter::check_target(&draft, 2048, 248_320, 40));
+            assert!(refused.is_err(), "taps {taps} must be refused");
+        }
         Ok(())
     }
 

@@ -31,13 +31,7 @@ pub(crate) struct Qwen4Dflash<'a> {
 
 /// The drafter's own config against the target.
 pub(super) fn check_config(config: &DflashConfig, hidden: usize, vocab: usize, layers: usize) -> Result<()> {
-    ensure!(config.hidden == hidden && config.vocab == vocab,
-        "Qwen4 DFlash2 drafter hidden {} / vocabulary {} differ from the target's {hidden} / {vocab}",
-        config.hidden, config.vocab);
-    ensure!((config.mask_token as usize) < vocab, "Qwen4 DFlash2 mask token {} outside the vocabulary", config.mask_token);
-    ensure!(!config.taps.is_empty() && config.taps.iter().all(|&tap| tap + 1 < layers),
-        "Qwen4 DFlash2 taps {:?} do not precede a target layer of {layers}", config.taps);
-    Ok(())
+    cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::check_target(config, hidden, vocab, layers)
 }
 
 impl<'a> Qwen4Dflash<'a> {
@@ -257,6 +251,13 @@ mod tests {
             (2048, 248_320, 36, "taps"), (2048, 200_000, 40, "vocabulary")] {
             let error = check_config(&cfg, hidden, vocab, layers).unwrap_err().to_string();
             assert!(error.contains(needle), "{error}");
+        }
+        // A tap at the last layer, or beyond any layer count, has no successor entry to read it.
+        for tap in [39u64, u64::MAX] {
+            let mut value = radixark();
+            value["dflash_config"]["target_layer_ids"][4] = serde_json::json!(tap);
+            let refused = DflashConfig::from_value(&value).and_then(|cfg| check_config(&cfg, 2048, 248_320, 40));
+            assert!(refused.is_err(), "tap {tap} must be refused");
         }
         let mut value = radixark();
         value["dflash_config"]["mask_token_id"] = serde_json::json!(248_320);
