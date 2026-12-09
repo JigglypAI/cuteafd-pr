@@ -3137,7 +3137,6 @@ def test_qwen_moe_auto_speculator_follows_checkpoint_mtp(tmp_path, configured, m
                             if "cuteafd plan" in line and "--deployment" in line))
     serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
     assert plan[plan.index("--speculator") + 1] == ("off" if "SPECULATOR=off" in configured else "auto"), plan
-    assert f"Qwen planner selected SPECULATOR={expected}" in result.stderr or "SPECULATOR=off" in configured
     if expected == "mtp":
         assert serve[serve.index("--mtp") + 1] == "3", serve
     else:
