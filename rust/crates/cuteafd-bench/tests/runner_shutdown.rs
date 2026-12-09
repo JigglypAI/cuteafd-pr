@@ -20,7 +20,7 @@ async fn discovery_then_shutdown_mid_run_is_recorded_as_interrupted() {
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
     let dir = tempfile::tempdir().unwrap();
-    let bench = cuteafd_bench::Bench::new(Store::open(dir.path()).unwrap());
+    let bench = cuteafd_bench::Bench::with_hardware_snapshot(Store::open(dir.path()).unwrap(), Default::default());
     bench.set_api_key(ApiKey::new("integration-test-key").unwrap());
     let app = cuteafd_bench::http::mount(router, bench.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

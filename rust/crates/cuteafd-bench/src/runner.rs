@@ -6,7 +6,7 @@ use crate::client::Client;
 use crate::panels::{self, Ctx, Progress, Rates};
 use crate::profiles::{self, Profile};
 use crate::report::{
-    now_rfc3339, Baseline, PanelResult, PanelStatus, PlannedPanel, Report, RunStatus, ServerInfo, SCHEMA,
+    now_rfc3339, Baseline, Hardware, PanelResult, PanelStatus, PlannedPanel, Report, RunStatus, ServerInfo, SCHEMA,
 };
 use crate::store::{self, Store};
 use cuteafd_api::openai::ConsoleHub;
@@ -165,6 +165,8 @@ pub struct Bench {
     prelude: crate::prelude::Prelude,
     instance: String,
     info: Mutex<Option<ServerInfo>>,
+    /// A supplied hardware snapshot for runners whose hardware is already known.
+    hardware_snapshot: Option<Hardware>,
     events: broadcast::Sender<Arc<str>>,
     /// The live console of the in-process server, attached at mount. A run
     /// allows token text on it: the lockout makes the run's own prompts the
@@ -188,6 +190,18 @@ pub struct UsageToggle {
 
 impl Bench {
     pub fn new(store: Store) -> Arc<Self> {
+        Self::new_inner(store, None)
+    }
+
+    /// A runner with an explicitly supplied hardware snapshot rather than host
+    /// discovery. CPU integration tests use this to run their real loopback
+    /// benchmarks without nvidia-smi or the live RDMA fabric.
+    #[doc(hidden)]
+    pub fn with_hardware_snapshot(store: Store, hardware_snapshot: Hardware) -> Arc<Self> {
+        Self::new_inner(store, Some(hardware_snapshot))
+    }
+
+    fn new_inner(store: Store, hardware_snapshot: Option<Hardware>) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store: Mutex::new(store),
@@ -198,6 +212,7 @@ impl Bench {
             prelude: crate::prelude::Prelude::default(),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             info: Mutex::new(None),
+            hardware_snapshot,
             events,
             console: OnceLock::new(),
             api_key: OnceLock::new(),
@@ -392,7 +407,10 @@ impl Bench {
         if let Some(info) = slot.as_ref().filter(|i| i.model == model) {
             return info.clone();
         }
-        let info = crate::server::server_info(model);
+        let info = match self.hardware_snapshot.as_ref() {
+            Some(hardware) => crate::server::server_info_from_context(model, &crate::context::get(), hardware.clone()),
+            None => crate::server::server_info(model),
+        };
         *slot = Some(info.clone());
         info
     }

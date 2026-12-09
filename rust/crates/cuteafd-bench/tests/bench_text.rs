@@ -36,7 +36,7 @@ async fn runs_allow_console_text_and_clear_it_on_finish_and_cancel() {
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), hub.clone());
     let dir = tempfile::tempdir().unwrap();
-    let bench = cuteafd_bench::Bench::new(Store::open(dir.path()).unwrap());
+    let bench = cuteafd_bench::Bench::with_hardware_snapshot(Store::open(dir.path()).unwrap(), Default::default());
     bench.set_console(hub.clone());
     bench.set_api_key(ApiKey::new("integration-test-key").unwrap());
     let app = common::with_fake_token_count(cuteafd_bench::http::mount(router, bench.clone()));

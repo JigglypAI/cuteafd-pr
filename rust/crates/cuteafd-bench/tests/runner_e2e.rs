@@ -29,7 +29,7 @@ async fn share_run_completes_and_locks_out_other_clients() {
     let release = fast_gated_engine(receive);
     let router = router_with_console(queue, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         Duration::from_secs(5), ConsoleHub::disabled());
-    let bench = cuteafd_bench::Bench::new(Store::open(dir.path()).unwrap());
+    let bench = cuteafd_bench::Bench::with_hardware_snapshot(Store::open(dir.path()).unwrap(), Default::default());
     bench.set_api_key(ApiKey::new("integration-test-key").unwrap());
     let app = common::with_fake_token_count(cuteafd_bench::http::mount(router, bench.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
