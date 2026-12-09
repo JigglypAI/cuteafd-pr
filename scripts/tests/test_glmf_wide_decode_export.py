@@ -57,7 +57,7 @@ def exporter(monkeypatch):
     package.kimi_mla.KimiMlaGeometry = lambda **kw: KimiGeometry(**kw)
     package.kimi_mla.MlaDraftGeometry = lambda **kw: KimiGeometry(heads=64, **kw)
     package.kimi_mla.CausalMlaDraftGeometry = lambda **kw: KimiGeometry(heads=96, window_size=1024, **kw)
-    package.kimi_mla.kimi_context_heads_per_tile = lambda *, rows: 8 if rows < 4 else 16
+    package.kimi_mla.kimi_context_heads_per_tile = lambda *, rows: 8
     @dataclasses.dataclass(frozen=True)
     class PartialProgram:
         call: tuple
@@ -824,17 +824,13 @@ def test_kimi_k31_shared_programs_keep_one_existing_runtime_namespace(exporter):
 
 def test_kimi_context_exports_native_partial_ranges_and_shared_primitives(exporter, monkeypatch):
     package = sys.modules["b12x.integration.cuteafd"]
-    # Deliberately change the fork rule: exporter/runtime metadata must not copy its threshold.
-    monkeypatch.setattr(package.kimi_mla, "kimi_context_heads_per_tile",
-                        lambda *, rows: 8 if rows in (1, 5, 11) else 16)
     programs = exporter.kimi_context_programs(64, 1048576)
     assert len(programs) == 11
     for stem, op, params, thunk in programs:
         result = thunk()
         module, fn, args, kw = result.call if op == "mla_partial" else result
         if op == "mla_partial":
-            assert result.geometry["context_heads_per_tile"] == [
-                8 if rows in (1, 5, 11) else 16 for rows in range(1, 65)]
+            assert result.geometry["context_heads_per_tile"] == [8] * 64
             assert result.geometry["heads_per_tile"] == params["heads_per_tile"]
             assert f'_t{params["heads_per_tile"]}_' in stem
             assert params["heads_per_tile"] in (8, 16)
@@ -850,6 +846,29 @@ def test_kimi_context_exports_native_partial_ranges_and_shared_primitives(export
             assert kw == params
     catalog = {stem for stem, *_ in exporter.kimi_kda_programs(GEOMETRY, 64, 4096, 1048576)}
     assert {stem for stem, *_ in programs} <= catalog
+
+
+@pytest.mark.parametrize("cap", [64, 128])
+def test_kimi_context_integer_base_exports_constant_t8_both_objects(exporter, cap):
+    programs = exporter.kimi_context_kv_variants(cap, 1048576, ("i8", "i8:i8", "i4", "i4:i8"), gather=False)
+    assert len(programs) == 16
+    for stem, op, params, thunk in programs:
+        result = thunk()
+        assert result.geometry["context_heads_per_tile"] == [8] * cap
+        assert result.geometry["heads_per_tile"] == params["heads_per_tile"]
+        assert f'_t{params["heads_per_tile"]}_' in stem
+    assert {params["heads_per_tile"] for _, _, params, _ in programs} == {8, 16}
+
+
+@pytest.mark.parametrize("cap", [64, 128])
+@pytest.mark.parametrize("policy", [lambda *, rows: 8 if rows < 4 else 16, lambda *, rows: 16])
+def test_kimi_context_base_producers_reject_nonconstant_t8(exporter, monkeypatch, cap, policy):
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package.kimi_mla, "kimi_context_heads_per_tile", policy)
+    with pytest.raises(ValueError, match="constant t8"):
+        exporter.kimi_context_programs(cap, 1048576)
+    with pytest.raises(ValueError, match="constant t8"):
+        exporter.kimi_context_kv_variants(cap, 1048576, ("i8", "i8:i8", "i4", "i4:i8"))
 
 
 def test_causal_mla_drafter_export_keeps_native_geometry_and_separate_names(exporter):

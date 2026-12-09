@@ -1875,7 +1875,7 @@ pub(super) mod tests {
                 serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch},
                     "geometry": {"num_splits":16,"runtime_splits":true,"device_splits":true,
                         "fixed_split_grid":16,"lse_base":2,"heads_per_tile":tile,
-                        "context_heads_per_tile": (1..=64).map(|rows| if rows < 4 { 8 } else { 16 }).collect::<Vec<_>>()}})
+                        "context_heads_per_tile": vec![8; 64]}})
             })
             .collect::<Vec<_>>();
         cuteafd_loader::families::kimi_k3::context::ContextLayout::from_manifest(

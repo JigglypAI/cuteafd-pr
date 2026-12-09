@@ -88,9 +88,10 @@ impl DecodeBuckets {
     }
 }
 
-/// Fork-derived tile choice for each exact row width, including verify graphs.
+/// The fork's scalar-decode tile is the normative invariant Context route.
+/// Keep capacity only; row count is an extent check, not a tile selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TilePolicy(Vec<usize>);
+pub struct TilePolicy { capacity: usize }
 
 impl TilePolicy {
     pub fn from_geometry(geometry: &serde_json::Value) -> Result<Self> {
@@ -100,22 +101,20 @@ impl TilePolicy {
     pub fn from_geometry_rows(geometry: &serde_json::Value, rows: usize) -> Result<Self> {
         let routes = geometry["context_heads_per_tile"].as_array()
             .context("Kimi context tile policy missing")?;
-        ensure!(routes.len() == rows, "Kimi context tile policy must cover rows 1..{rows}");
-        let routes = routes.iter().map(|value| -> Result<usize> {
-            let tile = value.as_u64().context("Kimi context tile policy value is not an integer")?;
-            ensure!(matches!(tile, 8 | 16), "Kimi context tile policy requires an unexported tile");
-            Ok(tile as usize)
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(Self(routes))
+        ensure!(rows > 0 && routes.len() == rows, "Kimi context tile policy must cover rows 1..{rows}");
+        ensure!(routes.iter().all(|value| value.as_u64() == Some(8)),
+            "Kimi Context tile policy must be constant t8");
+        Ok(Self { capacity: rows })
     }
 
     pub fn tile(&self, rows: usize) -> Result<usize> {
-        ensure!((1..=self.0.len()).contains(&rows), "Kimi context tile row outside policy");
-        Ok(self.0[rows - 1])
+        ensure!((1..=self.capacity).contains(&rows), "Kimi context tile row outside policy");
+        Ok(8)
     }
 
     pub fn index(&self, rows: usize) -> Result<usize> {
-        Ok(usize::from(self.tile(rows)? == 16))
+        self.tile(rows)?;
+        Ok(0)
     }
 }
 
@@ -245,6 +244,17 @@ impl ContextLayout {
                     let policy = TilePolicy::from_geometry_rows(geometry, decode_cap)?;
                     ensure!(tiles.as_ref().is_none_or(|expected| *expected == policy),
                         "Kimi context tile policies differ between programs");
+                    // The canonical placement catalog may omit live twins. If
+                    // present, they must carry the same normative route as base.
+                    let live_name = format!("{name}_live");
+                    let mut live = programs.iter().filter(|p| p["name"] == live_name);
+                    if let Some(entry) = live.next() {
+                        ensure!(live.next().is_none(), "duplicate Kimi Context {live_name}");
+                        let live_geometry = &entry["geometry"];
+                        ensure!(live_geometry["heads_per_tile"] == tile
+                            && TilePolicy::from_geometry_rows(live_geometry, decode_cap)? == policy,
+                            "Kimi Context {live_name} tile policy differs");
+                    }
                     tiles = Some(policy);
                     ensure!(geometry["num_splits"] == 16 && geometry["runtime_splits"] == true
                         && geometry["device_splits"] == true && geometry["fixed_split_grid"] == 16
@@ -349,7 +359,7 @@ pub(crate) fn add_manifest_programs(manifest: &mut serde_json::Value) {
                 } else {
                     serde_json::json!({"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
                         "heads_per_tile":if name.contains("_t8_") {8} else {16},
-                        "context_heads_per_tile":(1..=64).map(|rows| if rows < 4 {8} else {16}).collect::<Vec<_>>()})
+                        "context_heads_per_tile":vec![8; 64]})
                 };
                 programs.push(serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes},"geometry":geometry}));
             }
@@ -430,30 +440,22 @@ mod tests {
     }
 
     #[test]
-    fn context_tiles_follow_complete_package_policy_without_changing_graphs_or_storage() -> Result<()> {
+    fn context_tiles_reject_mixed_policy_and_pin_scalar_route() -> Result<()> {
         let mut manifest = native_manifest(serde_json::json!([8, 16, 32, 48]));
         add_manifest_programs(&mut manifest);
         let baseline = ContextLayout::from_manifest(&manifest, MlaKvLayout::Bf16, 8192, 128, 3)?;
-        for (rows, tile) in [(1, 8), (2, 8), (3, 8), (4, 16), (8, 16), (16, 16), (32, 16), (48, 16), (64, 16)] {
-            assert_eq!(baseline.tiles().unwrap().tile(rows)?, tile);
-            assert_eq!(baseline.tiles().unwrap().index(rows)?, usize::from(tile == 16));
+        for rows in 1..=64 {
+            assert_eq!(baseline.tiles().unwrap().tile(rows)?, 8);
+            assert_eq!(baseline.tiles().unwrap().index(rows)?, 0);
         }
         assert!(baseline.tiles().unwrap().tile(0).is_err());
         assert!(baseline.tiles().unwrap().tile(65).is_err());
-        let routes = (1..=64).map(|rows| if rows % 3 == 0 {8} else {16}).collect::<Vec<_>>();
-        for program in manifest["programs"].as_array_mut().unwrap().iter_mut()
-            .filter(|program| program["name"].as_str().unwrap().contains("_partial")) {
-            program["geometry"]["context_heads_per_tile"] = serde_json::json!(routes);
-        }
-        let changed = ContextLayout::from_manifest(&manifest, MlaKvLayout::Bf16, 8192, 128, 3)?;
-        for rows in 1..=64 { assert_eq!(changed.tiles().unwrap().tile(rows)?, routes[rows - 1]); }
-        assert_eq!(baseline.decode(), changed.decode());
-        assert_eq!(baseline.workspace(), changed.workspace());
-        assert_eq!(baseline.buffers(), changed.buffers());
         let index = manifest["programs"].as_array().unwrap().iter()
             .position(|p| p["name"] == "kimik3_mla_partial_h0_t8_m64").unwrap();
+        let mixed = (1..=64).map(|rows| if rows < 4 { 8 } else { 16 }).collect::<Vec<_>>();
         for bad in [serde_json::Value::Null, serde_json::json!([]), serde_json::json!(vec![8; 63]),
-            serde_json::json!(vec![4; 64]), serde_json::json!(vec!["8"; 64]), serde_json::json!(vec![8; 64])] {
+            serde_json::json!(vec![4; 64]), serde_json::json!(vec!["8"; 64]), serde_json::json!(vec![16; 64]),
+            serde_json::json!(mixed)] {
             let mut broken = manifest.clone();
             broken["programs"][index]["geometry"]["context_heads_per_tile"] = bad;
             assert!(ContextLayout::from_manifest(&broken, MlaKvLayout::Bf16, 8192, 128, 3).is_err());
@@ -461,6 +463,36 @@ mod tests {
         let mut broken = manifest;
         broken["programs"][index]["geometry"]["heads_per_tile"] = 16.into();
         assert!(ContextLayout::from_manifest(&broken, MlaKvLayout::Bf16, 8192, 128, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CPU only: authentic B6 manifest and explicitly staged metadata-only Batch7 candidate"]
+    fn context_tile_real_manifest_contract() -> Result<()> {
+        let read = |env| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&std::fs::read(std::env::var(env)?)?)?)
+        };
+        let old = read("CUTEAFD_KIMI_TILE_OLD_MANIFEST")?;
+        let candidate = read("CUTEAFD_KIMI_TILE_CANDIDATE_MANIFEST")?;
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8, MlaKvLayout::I8RopeI8,
+            MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
+            for cap in [64, 128] {
+                let load = |manifest| ContextLayout::from_variant(manifest, format, 8192, 128, 3, false, cap);
+                assert!(load(&old).is_err(), "old row-dependent table accepted: {format}/{cap}");
+                let layout = load(&candidate)?;
+                let policy = layout.tiles().context("missing Context tile policy")?;
+                for rows in 1..=cap {
+                    assert_eq!(policy.tile(rows)?, 8);
+                    assert_eq!(policy.index(rows)?, 0);
+                }
+                let mut mixed = candidate.clone();
+                let name = format!("kimik3_mla_partial{}_h0_t8_m{cap}_live", format.program_suffix());
+                let entry = mixed["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name)
+                    .context("actual live twin missing")?;
+                entry["geometry"]["context_heads_per_tile"][cap-1] = 16.into();
+                assert!(load(&mixed).is_err(), "mixed actual live table accepted: {format}/{cap}");
+            }
+        }
         Ok(())
     }
 
