@@ -4038,7 +4038,10 @@ def test_memory_ledger_audit_catches_forbidden_and_missing_rht128_owners_across_
         mod.RHT128_SIGN_TABLES_OWNER in v and "ready:rtx0" in v
         for v in forbid_res["violations"]
     ), forbid_res["violations"]
-    assert mod.RHT128_SIGN_TABLES_OWNER in forbid_res["bms_owners"]["rtx0"]
+    # Latest stage (`first_request`) stays canonical in `bms_owners` / `bms_staging_bytes_total`
+    # (no stale `ready`-only bytes retained), while `violations` still catches `ready:rtx0`.
+    assert mod.RHT128_SIGN_TABLES_OWNER not in forbid_res["bms_owners"]["rtx0"]
+    assert forbid_res["bms_staging_bytes_total"] == 4096
 
     # Non-BMS arm where `ready` leaks RHT128 and `first_request` has zero BMS allocs MUST fail closed.
     non_bms_ready_only = {

@@ -3561,15 +3561,19 @@ def audit_bms_memory_ledger(
                     bms_map.setdefault(scope, []).append(nbytes)
             if bms_map:
                 stage_entries.append((dev_name, bms_map))
-                merged_dev_owners = bms_owners_by_device.setdefault(dev_name, {})
+                bms_owners_by_device[dev_name] = {
+                    owner_name: list(hits)
+                    for owner_name, hits in sorted(bms_map.items())
+                }
                 for owner_name, hits in sorted(bms_map.items()):
-                    merged_dev_owners[owner_name] = list(hits)
                     if len(hits) > 1:
                         violations.append(
                             f"{dev_key}: duplicate BMS owner `{owner_name}` counted {len(hits)} times ({hits})"
                         )
                     elif hits[0] <= 0:
                         violations.append(f"{dev_key}: BMS owner `{owner_name}` has non-positive bytes ({hits[0]})")
+            else:
+                bms_owners_by_device.pop(dev_name, None)
 
     pinned_tracked: int | None = None
     top_pinned = payload.get("pinned")
