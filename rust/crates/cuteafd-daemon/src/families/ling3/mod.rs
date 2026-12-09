@@ -21,6 +21,7 @@ pub(crate) mod prefix;
 pub(crate) mod programs;
 pub(crate) mod rope;
 pub(crate) mod scheduler;
+pub(crate) mod serve;
 pub(crate) mod state;
 pub(crate) mod weights;
 pub(crate) mod workspace;

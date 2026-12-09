@@ -61,6 +61,13 @@ pub(crate) enum ExecutionError {
     NoReplay,
 }
 
+/// Refuse, before any owner is built, a launch this execution does not run yet.
+pub(crate) fn check_launch(resolved: &Resolved) -> Result<(), ExecutionError> {
+    if resolved.ranks() != 1 { return Err(ExecutionError::PeerExchange); }
+    if resolved.record.is_bms() { return Err(ExecutionError::BmsWriters(resolved.record)); }
+    Ok(())
+}
+
 /// Everything the serve startup mounts for one coordinator rank.
 pub(crate) struct Mount<'a> {
     pub programs: &'a Programs<'a>,
@@ -172,8 +179,7 @@ pub(crate) struct LingExecution<'a> {
 
 impl<'a> LingExecution<'a> {
     pub(crate) fn new(cfg: &Ling3Config, resolved: &Resolved, mount: Mount<'a>) -> Result<Self> {
-        ensure!(resolved.ranks() == 1, ExecutionError::PeerExchange);
-        ensure!(!resolved.record.is_bms(), ExecutionError::BmsWriters(resolved.record));
+        check_launch(resolved)?;
         let Mount { programs, weights, kda, mla, stream, experts } = mount;
         let device = stream.device;
         let library = device.library;
