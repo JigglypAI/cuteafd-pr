@@ -521,8 +521,10 @@ pub(super) fn dual_experts(args: &EngineArgs, catalog: &cuteafd_loader::Official
         let name = exl3.package_name("qwen4");
         let root = args.native_lib.parent().unwrap_or(std::path::Path::new(".")).join("exl3").join(name);
         let packages = [0, 1].map(|rank| root.join(format!("rtx-tp2-rank{rank}")));
-        let workspace = [Exl3Tp2::workspace_bytes_for(&packages[0], catalog.routed_experts().hidden, rows)?,
-            Exl3Tp2::workspace_bytes_for(&packages[1], catalog.routed_experts().hidden, rows)?];
+        let workspace = [Exl3Tp2::workspace_bytes_for(&packages[0], catalog.routed_experts().hidden, rows,
+            crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
+            Exl3Tp2::workspace_bytes_for(&packages[1], catalog.routed_experts().hidden, rows,
+            crate::shared::experts::exl3::execution::Exl3Prefill::A16)?];
         (packages, workspace)
     } else {
         let tensors = catalog.fp8().context("Qwen dual experts need EXL3/FP8/NVFP4")?;

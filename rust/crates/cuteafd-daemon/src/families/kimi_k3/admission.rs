@@ -680,9 +680,11 @@ impl<'a> Admission<'a> {
         let weights = match pushed {
             Some(ranks) => {
                 let pushed = ranks.try_into().map_err(|_| anyhow::anyhow!("Kimi pushed pair rank count"))?;
-                Exl3Tp2::pushed_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection, pushed)?
+                Exl3Tp2::pushed_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection,
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16, pushed)?
             }
-            None => Exl3Tp2::load_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection)?,
+            None => Exl3Tp2::load_pair_weights(pair, catalog, geometry, [&package, &package], layers, rows, budgets, selection,
+                crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
         };
         Ok(weights.into_iter().map(|w| Some(ResidentExperts::Exl3(w))).collect())
     }
