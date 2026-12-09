@@ -205,7 +205,7 @@ impl<'a> LingExecution<'a> {
             for unit in &units { unit.require_scratch(&name, needed)?; }
         }
         let kda_scratch = workspace::kda_scratch(device, 0, &step, decode_rows, decode.kda.layout.scratch)?;
-        let inv_freq = bytes(&rope::ling3_inv_freq(cfg)?, |v: f32| v.to_le_bytes().to_vec());
+        let inv_freq = bytes(&resolved.rope.inv_freq(cfg)?, |v: f32| v.to_le_bytes().to_vec());
         device.run(|| {
             for ws in std::iter::once(&decode_ws).chain(&units) { library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?; }
             Ok(())

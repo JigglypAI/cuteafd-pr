@@ -6,6 +6,7 @@
 //! Serve wiring (snapshot, native library, listener) lives with the serve
 //! command and flattens [`Args`].
 use crate::shared::{decode_graph::DecodeGraphBuckets, prefix::{PrefixArgs, Toggle}};
+use super::rope::{Rope, Yarn};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::{
     families::ling3::{cache::{self, KdaState}, Ling3Config},
@@ -101,6 +102,8 @@ pub(crate) enum OptionError {
         the ling3 MLA rank_norm_pack and q_absorb programs, which take inv_freq only; \
         serving YaRN without it would be silently wrong")]
     YarnMscale { attention_factor: f64 },
+    #[error("--rope-scaling yarn: {0:#}")]
+    RopeMscale(anyhow::Error),
     #[error("Ling restores exact KDA frontiers only: --prefix-partial must be off")]
     PartialPrefix,
     #[error(transparent)]
@@ -117,6 +120,7 @@ pub(crate) struct Resolved {
     pub concurrency: usize,
     pub record: MlaKvLayout,
     pub kda_state: KdaState,
+    pub rope: Rope,
     /// Per-request context cap.
     pub context: usize,
     pub prefill: PrefillPlan,
@@ -168,10 +172,13 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
     if context > maximum {
         return Err(OptionError::Context { requested: context, maximum, rope });
     }
-    if args.rope_scaling == RopeScaling::Yarn {
-        return Err(OptionError::YarnMscale {
-            attention_factor: super::rope::Yarn::ling3(cfg).attention_factor,
-        });
+    let rope = match args.rope_scaling {
+        RopeScaling::None => Rope::Native,
+        RopeScaling::Yarn => Rope::Yarn(Yarn::ling3(cfg)),
+    };
+    rope.mscale().map_err(OptionError::RopeMscale)?;
+    if let Rope::Yarn(yarn) = rope {
+        return Err(OptionError::YarnMscale { attention_factor: yarn.attention_factor });
     }
     if args.prefix.prefix_partial == Toggle::On { return Err(OptionError::PartialPrefix); }
     let prefill = prefill_shape(spark_ranks, prefill_limits(), PrefillOverrides {
@@ -186,6 +193,7 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
         concurrency: usize::from(args.max_sequences),
         record: args.kv_cache,
         kda_state: args.kda_state,
+        rope,
         context,
         prefill,
         decode_graphs: args.decode_graphs,

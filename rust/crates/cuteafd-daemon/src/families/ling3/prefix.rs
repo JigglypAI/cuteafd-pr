@@ -41,8 +41,9 @@ impl scheduler::Placement for Placement {
 }
 
 /// The snapshot geometry of one launch's rank layouts, checked against the loader.
-pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, ranks: &[(&StateLayout, &PageLayout)])
-    -> Result<(FamilyLayout, PrefixIdentity)> {
+/// `rope` is [`super::rope::Rope::identity`]: YaRN snapshots name their `(factor, mscale)`.
+pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, rope: Option<[u64; 2]>,
+    ranks: &[(&StateLayout, &PageLayout)]) -> Result<(FamilyLayout, PrefixIdentity)> {
     let (first_state, first_pages) = *ranks.first().context("Ling prefix has no rank owners")?;
     let (record, pages, marks) = (first_pages.record(), first_pages.pages(), first_state.marks());
     ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|(s, p)| p.record() == record && p.pages() == pages
@@ -64,6 +65,7 @@ pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, ranks: &[(&State
     let split = if ranks.len() == 1 { KvSplit::Whole } else { KvSplit::Layers { ranks: ranks.len() } };
     let identity = PrefixIdentity::new(schema, KvRecords::Mla { layout: record, latent: cfg.kv_lora_rank,
         rope: cfg.qk_rope_dim }).with_split(split);
+    let identity = match rope { Some(parts) => identity.with_geometry(&parts), None => identity };
     Ok((layout, identity))
 }
 
@@ -79,13 +81,13 @@ pub(crate) struct LingPrefix<'a> {
 }
 
 impl<'a> LingPrefix<'a> {
-    pub(crate) fn new(cfg: &Ling3Config, context: usize, kda: Vec<Rc<KdaBank<'a>>>, mla: Vec<Rc<MlaBank<'a>>>,
-        readers: Vec<Vec<Reader>>) -> Result<Self> {
+    pub(crate) fn new(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
+        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>) -> Result<Self> {
         ensure!(kda.len() == mla.len() && readers.len() == kda.len() && context > 0,
             "Ling prefix rank owners and readers differ");
         let layouts = kda.iter().zip(&mla).map(|(k, m)| (k.layout(), m.layout())).collect::<Vec<_>>();
         let state = kda.first().context("Ling prefix has no rank owners")?.layout().kda().state;
-        let (layout, identity) = family_layout(cfg, state, &layouts)?;
+        let (layout, identity) = family_layout(cfg, state, rope, &layouts)?;
         ensure!(layout.mark_bytes > 0 && kda[0].layout().marks() > 0, "Ling prefix needs retained marks");
         let library = kda[0].stream.device.library;
         let copies = PrefixCopies::new(library, readers)?;
@@ -96,11 +98,11 @@ impl<'a> LingPrefix<'a> {
 
     /// The shared cache over these owners (Ergo's flow): exact frontiers only.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_cache(cfg: &Ling3Config, context: usize, kda: Vec<Rc<KdaBank<'a>>>,
+    pub(crate) fn create_cache(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
         mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, args: &PrefixArgs, lanes: usize,
         admitted_host_bytes: u64) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(args.prefix_partial == Toggle::Off, "Ling restores exact KDA frontiers only");
-        let family = Self::new(cfg, context, kda, mla, readers)?;
+        let family = Self::new(cfg, context, rope, kda, mla, readers)?;
         let library = family.kda[0].stream.device.library;
         let mut admitted = args.clone();
         admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
@@ -260,7 +262,7 @@ mod tests {
                     let rows = if record.is_bms() { 64 } else { 128 };
                     let owned = layouts(&cfg, ranks, record, state, rows)?;
                     let refs = owned.iter().map(|(s, p)| (s, p)).collect::<Vec<_>>();
-                    let (layout, identity) = family_layout(&cfg, state, &refs)?;
+                    let (layout, identity) = family_layout(&cfg, state, None, &refs)?;
                     let planned = (0..ranks).map(|rank| cache::rank_geometry(&cfg, rank, ranks, record, state, rows as u64))
                         .collect::<Result<Vec<_>>>()?;
                     assert_eq!(layout.page_bytes as u64, planned.iter().map(|g| g.persistent_unit_bytes).sum::<u64>());
@@ -275,6 +277,7 @@ mod tests {
                     assert_eq!(identity.kv, KvRecords::Mla { layout: record, latent: 512, rope: 64 });
                     assert_eq!(identity.split, if ranks == 1 { KvSplit::Whole } else { KvSplit::Layers { ranks: 2 } });
                     assert_eq!(identity.schema, if state == KdaState::F32 { "ling3_kda_f32_v1" } else { "ling3_kda_bf16_v1" });
+                    assert_eq!(identity.geometry, 0);
                 }
             }
         }
@@ -289,10 +292,29 @@ mod tests {
         let other_pages = PageLayout::new(&cfg, 1, 2, MlaKvLayout::Fp8, 16)?;
         let one_gpu_state = StateLayout::new(&cfg, 1, KdaState::F32, 16, 4, 64, true)?;
         for (state, pages) in [(&owned[1].0, &other_record), (&owned[1].0, &other_pages), (&one_gpu_state, &owned[1].1)] {
-            assert!(family_layout(&cfg, KdaState::F32, &[(&owned[0].0, &owned[0].1), (state, pages)]).is_err());
+            assert!(family_layout(&cfg, KdaState::F32, None, &[(&owned[0].0, &owned[0].1), (state, pages)]).is_err());
         }
-        assert!(family_layout(&cfg, KdaState::Bf16, &[(&owned[0].0, &owned[0].1)]).is_err());
-        assert!(family_layout(&cfg, KdaState::F32, &[]).is_err());
+        assert!(family_layout(&cfg, KdaState::Bf16, None, &[(&owned[0].0, &owned[0].1)]).is_err());
+        assert!(family_layout(&cfg, KdaState::F32, None, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn yarn_snapshots_never_match_another_rope() -> Result<()> {
+        use super::super::rope::{Rope, Yarn};
+        let cfg = cfg();
+        let owned = layouts(&cfg, 1, MlaKvLayout::Fp8, KdaState::F32, 64)?;
+        let refs = [(&owned[0].0, &owned[0].1)];
+        let identity = |rope: Rope| -> Result<PrefixIdentity> {
+            Ok(family_layout(&cfg, KdaState::F32, rope.identity()?, &refs)?.1)
+        };
+        let yarn = Yarn::ling3(&cfg);
+        let (native, long) = (identity(Rope::Native)?, identity(Rope::Yarn(yarn))?);
+        let other = identity(Rope::Yarn(Yarn { attention_factor: 1.0, ..yarn }))?;
+        assert_eq!(native.geometry, 0);
+        assert!(native != long && long != other && native != other);
+        assert_eq!(long.geometry, cuteafd_core::geometry_fingerprint(&Rope::Yarn(yarn).identity()?.unwrap()));
+        assert!(long.to_string().contains("/geometry="), "{long}");
         Ok(())
     }
 }

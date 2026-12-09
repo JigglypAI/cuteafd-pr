@@ -11,8 +11,10 @@
 //! (reference `model.py::inv_freq`).
 //!
 //! [`Yarn`] is HF `_compute_yarn_parameters` for the long-context option. Its
-//! `attention_factor` scales cos/sin, an operand the ling3 MLA programs do not
-//! take, so the option refuses at launch ([`super::options::OptionError::YarnMscale`]).
+//! `attention_factor` scales cos/sin: one F32 rope-mscale scalar that every
+//! rope program (q and k alike) must take from the one [`Rope`]. Until the
+//! programs carry that operand the option refuses at launch
+//! ([`super::options::OptionError::YarnMscale`]).
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader::families::ling3::Ling3Config;
 
@@ -50,6 +52,46 @@ pub(crate) struct Yarn {
     pub attention_factor: f64,
 }
 
+/// Largest rope-mscale the programs admit; the smallest is above the F32 normal floor 2^-126.
+pub(crate) const MAX_MSCALE: f32 = 4.0;
+
+/// The RoPE one launch serves: the checkpoint's own, or the YaRN long-context option.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum Rope {
+    #[default]
+    Native,
+    Yarn(Yarn),
+}
+
+impl Rope {
+    /// The `inv_freq [32]` operand of every rope program.
+    pub(crate) fn inv_freq(&self, cfg: &Ling3Config) -> Result<[f32; PAIRS]> {
+        let native = ling3_inv_freq(cfg)?;
+        match self {
+            Self::Native => Ok(native),
+            Self::Yarn(yarn) => yarn.inv_freq(cfg.rope_theta),
+        }
+    }
+
+    /// The one rope-mscale scalar every rope program binds, so q and k never differ: 1 natively.
+    pub(crate) fn mscale(&self) -> Result<f32> {
+        match self {
+            Self::Native => Ok(1.0),
+            Self::Yarn(yarn) => yarn.mscale(),
+        }
+    }
+
+    /// Prefix identity parts: none natively (the checkpoint's snapshots keep their
+    /// identity); YaRN's `(factor, mscale)` bits, so KV written at one mscale is never
+    /// restored at another.
+    pub(crate) fn identity(&self) -> Result<Option<[u64; 2]>> {
+        match self {
+            Self::Native => Ok(None),
+            Self::Yarn(yarn) => Ok(Some([yarn.factor.to_bits(), u64::from(yarn.mscale()?.to_bits())])),
+        }
+    }
+}
+
 /// HF `get_mscale`.
 fn mscale(scale: f64) -> f64 {
     if scale <= 1.0 { 1.0 } else { 0.1 * scale.ln() + 1.0 }
@@ -60,6 +102,14 @@ impl Yarn {
     pub(crate) fn ling3(cfg: &Ling3Config) -> Self {
         let factor = super::options::YARN_FACTOR as f64;
         Self { factor, original: cfg.max_position, beta_fast: 32.0, beta_slow: 1.0, attention_factor: mscale(factor) }
+    }
+
+    /// `attention_factor` as the F32 scalar the programs bind: finite and within (2^-126, 4].
+    pub(crate) fn mscale(&self) -> Result<f32> {
+        let mscale = self.attention_factor as f32;
+        ensure!(mscale.is_finite() && mscale > f32::MIN_POSITIVE && mscale <= MAX_MSCALE,
+            "YaRN rope-mscale {} is outside (2^-126, {MAX_MSCALE}]", self.attention_factor);
+        Ok(mscale)
     }
 
     /// HF `find_correction_range` with `truncate`: the first and last slots of the ramp.
@@ -150,6 +200,61 @@ mod tests {
         assert!(ulps(scaled[18], base[18] * 0.625) <= 1);
         assert!(Yarn { factor: 1.0, ..yarn }.inv_freq(THETA).is_err());
         assert_eq!(mscale(1.0), 1.0);
+    }
+
+    #[test]
+    fn rope_mscale_is_one_validated_f32_scalar() {
+        let yarn = Yarn::ling3(&super::super::options::tests::config());
+        let hf = (0.1 * 4f64.ln() + 1.0) as f32;
+        assert_eq!(Rope::Native.mscale().unwrap(), 1.0);
+        assert_eq!(Rope::Yarn(yarn).mscale().unwrap(), hf);
+        assert_eq!(Yarn { attention_factor: 4.0, ..yarn }.mscale().unwrap(), 4.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0, f64::from(f32::MIN_POSITIVE), 1e-40,
+            4.000_001, 1e40] {
+            let error = Yarn { attention_factor: bad, ..yarn }.mscale().unwrap_err();
+            assert!(error.to_string().contains("rope-mscale"), "{bad}: {error}");
+            assert!(Rope::Yarn(Yarn { attention_factor: bad, ..yarn }).identity().is_err());
+        }
+        assert_eq!(Rope::Native.identity().unwrap(), None);
+        let parts = Rope::Yarn(yarn).identity().unwrap().unwrap();
+        assert_eq!(parts, [4f64.to_bits(), u64::from(hf.to_bits())]);
+        assert_ne!(Rope::Yarn(Yarn { attention_factor: 1.0, ..yarn }).identity().unwrap(), Some(parts));
+        assert_ne!(Rope::Yarn(Yarn { factor: 2.0, ..yarn }).identity().unwrap(), Some(parts));
+    }
+
+    /// Positions past the native 262,144 window, as the programs read them
+    /// (`positions [rows, 3]` times the ramped `inv_freq`).
+    #[test]
+    fn yarn_angles_past_the_native_window_interpolate_the_low_frequencies() {
+        let cfg = super::super::options::tests::config();
+        let rope = Rope::Yarn(Yarn::ling3(&cfg));
+        let (base, scaled) = (Rope::Native.inv_freq(&cfg).unwrap(), rope.inv_freq(&cfg).unwrap());
+        assert_eq!(scaled, Yarn::ling3(&cfg).inv_freq(THETA).unwrap());
+        let window = 262_144_i64;
+        let rows = text_positions(window as usize, 5).unwrap().into_iter()
+            .chain(text_positions(4 * window as usize - 3, 3).unwrap()).collect::<Vec<_>>();
+        assert_eq!((rows[0], rows[rows.len() - 1]), (window, 4 * window - 1));
+        for row in rows.chunks(3) {
+            assert!(row.iter().all(|&axis| axis == row[0] && axis >= window));
+            let position = row[0] as f32;
+            for pair in 0..PAIRS {
+                let angle = position * scaled[pair];
+                match pair {
+                    // Extrapolated high frequencies rotate exactly as natively.
+                    0..=14 => assert_eq!(angle.to_bits(), (position * base[pair]).to_bits(), "slot {pair}"),
+                    // Interpolated low frequencies: the native angle at a quarter of the position,
+                    // inside the trained window.
+                    22.. => {
+                        assert_eq!(angle.to_bits(), ((position / 4.0) * base[pair]).to_bits(), "slot {pair}");
+                        assert!(angle < window as f32 * base[pair], "slot {pair} leaves the trained range");
+                    }
+                    // The ramp lies strictly between.
+                    _ => assert!(angle < position * base[pair] && angle > (position / 4.0) * base[pair],
+                        "slot {pair}"),
+                }
+                assert!(angle.is_finite());
+            }
+        }
     }
 
     #[test]

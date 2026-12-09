@@ -269,6 +269,7 @@ mod tests {
 
     fn resolved(ranks: usize, decode_rows: usize, record: MlaKvLayout, state: KdaState) -> Resolved {
         Resolved { devices: (0..ranks as i32).collect(), decode_rows, concurrency: 16, record, kda_state: state,
+            rope: Default::default(),
             context: 262_144, prefill: PrefillPlan { unit_rows: 4096, waves: 1, span_rows: 4096 },
             decode_graphs: true, buckets: DecodeGraphBuckets::Auto }
     }

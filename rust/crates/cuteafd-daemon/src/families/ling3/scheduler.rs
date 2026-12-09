@@ -126,13 +126,16 @@ pub(crate) struct Shape {
     pub slots: usize,
     pub decode_rows: usize,
     pub host_prefix_bytes: u64,
+    /// [`super::rope::Rope::identity`] of the launch, named in every snapshot identity.
+    pub rope: Option<[u64; 2]>,
 }
 
 impl Shape {
     pub(crate) fn new(resolved: &Resolved, host_prefix_bytes: u64) -> Result<Self> {
         let shape = Self { unit_rows: usize::try_from(resolved.prefill.unit_rows)?,
             waves: usize::try_from(resolved.prefill.waves)?, context: resolved.context,
-            slots: resolved.concurrency, decode_rows: resolved.decode_rows, host_prefix_bytes };
+            slots: resolved.concurrency, decode_rows: resolved.decode_rows, host_prefix_bytes,
+            rope: resolved.rope.identity()? };
         shape.validate()?;
         Ok(shape)
     }
@@ -352,7 +355,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.submit(|e| e.selector_ready(selector))
     }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        LingPrefix::create_cache(self.cfg, self.shape.context, self.owners.kda.clone(), self.owners.mla.clone(),
+        LingPrefix::create_cache(self.cfg, self.shape.context, self.shape.rope, self.owners.kda.clone(), self.owners.mla.clone(),
             self.owners.readers.clone(), args, lanes, self.shape.host_prefix_bytes)
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
@@ -560,7 +563,7 @@ mod tests {
     }
 
     const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
-        host_prefix_bytes: 0 };
+        host_prefix_bytes: 0, rope: None };
 
     fn with_adapter(layers: usize, dense: usize,
         test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>) -> Result<()> {
