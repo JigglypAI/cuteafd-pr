@@ -333,6 +333,52 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(np.float16))
 
 
+@pytest.mark.parametrize("bits,code", [(4, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")])
+def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle(bits, code):
+    """FITQ has its own engine oracle (``fitq_trellis``): the quantizer's golden tile and random
+    tiles decode to the same FP32 format values through it and through the pinned fork."""
+    import base64
+    import numpy as np
+    codebook = encode.fork.codebook("fitq")
+    reference = verify.engine_reference(codebook)
+    assert type(reference).__name__ == "FitqReference" and reference.dtype == "float32"
+    path = verify.REPOSITORY / "third_party/sparkinfer/tests/_reference/data/mc_fitq_golden_decode.json"
+    golden = json.loads(path.read_text())["decode"][code]
+    tile = base64.b64decode(golden["tile_int16_b64"])
+    raw = tile + np.random.default_rng(bits).integers(0, 256, 7 * 32 * bits, dtype=np.uint8).tobytes()
+    expected = reference.decode_tiles(raw, bits)
+    if bits == 8:
+        codes = np.frombuffer(base64.b64decode(golden["q_i16_b64"]), dtype="<i2").astype(np.float32)
+        values = codes
+    else:
+        codes = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8).astype(np.float32)
+        centre, unit = {4: (28.5, 0x3DF62ACF), 6: (112.5, 0x3D16A4F8)}[bits]
+        values = (codes - np.float32(centre)) * np.array([unit], dtype="<u4").view("<f4")[0]
+    placed = reference.oracle.tile_matrix(torch.from_numpy(values.copy()).reshape(1, 256))[0].numpy()
+    assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
+    assert np.array_equal(expected[0].view(np.uint32), placed.view(np.uint32))
+    actual = verify.plugin_tiles(codebook, raw, bits, "cpu")
+    assert actual.dtype == np.float32 and np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    # One flipped stored bit is a different tile.
+    flipped = bytearray(raw)
+    flipped[5] ^= 1
+    assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
+
+
+def test_golden_decode_compares_in_the_reference_dtype(reference, snapshot):
+    """A reference that declares FP32 values refuses a plugin that returns F16, even with equal values."""
+    _, _, output, _ = reference
+    adapter, plan = adapter_and_plan(snapshot)
+    module = plan.modules["model.language_model.layers.0.self_attn.q_proj"]
+    plugin = Decode("mul1")
+    native = verify.engine_reference(plugin)
+    wide = SimpleNamespace(dtype="float32", comparison="wide", decode_tiles=native.decode_tiles)
+    with pytest.raises(ValueError, match="golden decode differs"):
+        verify.golden_decode(plan, plugin, output, module, 8, device="cpu", reference=wide)
+    assert verify.golden_decode(plan, plugin, output, module, 8, device="cpu")["comparison"] == \
+        "plugin-F16-vs-engine-reference-exact"
+
+
 def test_verify_measures_heldout_bars_and_checks_the_package_on_all_four_views(reference, snapshot, tmp_path,
                                                                                stubs, monkeypatch):
     recipe, root, output, _ = reference

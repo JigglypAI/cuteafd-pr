@@ -291,22 +291,45 @@ def plain_package(adapter, plan, codebook, output):
                                               lambda config: adapter.view_config("plain", config, plain.PLAIN_INDEX)))
 
 
-def engine_reference(codebook):
-    """The engine's independent MSB-first decode oracle (no kernel imports)."""
-    path = REPOSITORY / "third_party/sparkinfer/tests/_reference/native_trellis.py"
-    spec = importlib.util.spec_from_file_location("_mcq_trellis_reference", path)
+def _reference_module(name):
+    path = REPOSITORY / "third_party/sparkinfer/tests/_reference" / name
+    spec = importlib.util.spec_from_file_location("_mcq_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Reference(codebook.name)
+    return module
+
+
+class FitqReference:
+    """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale."""
+    dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-engine-reference-exact"
+
+    def __init__(self):
+        self.oracle = _reference_module("fitq_trellis.py")
+
+    def decode_tiles(self, data, bits):
+        code = next(name for name, width in self.oracle.BITS.items() if width == bits)
+        codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
+        return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
+
+
+def engine_reference(codebook):
+    """The engine's independent decode oracle for the codebook (no kernel or quantizer imports)."""
+    if codebook.name == "fitq":
+        return FitqReference()
+    return _reference_module("native_trellis.py").Reference(codebook.name)
 
 
 def plugin_tiles(codebook, raw, bits, device):
-    """Eight raw tiles through the codebook plugin's own decode: F16 ``[8, 16, 16]``."""
+    """Eight raw tiles through the codebook plugin's own decode: ``[8, 16, 16]``, F16 (FITQ: FP32
+    format values at unit row scale)."""
     import numpy as np
     packed = torch.from_numpy(np.frombuffer(raw, dtype="<i2").copy()).reshape(1, 8, -1).to(device)
     decode = getattr(codebook, "decode_tiles", None)
     if decode is not None:
         output = decode(packed, bits)
+    elif codebook.name == "fitq":
+        output = fork_module("exllamav3.modules.quant.exl3_lib.fitq").reconstruct_rotated(
+            packed, torch.ones(128, dtype=torch.float16, device=device))
     else:
         output = torch.empty((16, 128), dtype=torch.float16, device=device)
         fork_module("exllamav3.modules.quant.exl3_lib.quantize").ext.reconstruct(
@@ -328,11 +351,14 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
                        for index in chosen)
     finally:
         reader.close()
-    expected = reference.decode_tiles(raw, bits).astype(np.float16)
+    dtype = np.dtype(getattr(reference, "dtype", "float16"))
+    expected = reference.decode_tiles(raw, bits).astype(dtype)
     actual = plugin_tiles(codebook, raw, bits, device)
-    if not np.array_equal(actual.view(np.uint16), expected.view(np.uint16)):
+    if actual.dtype != dtype or not np.array_equal(actual.view(f"u{dtype.itemsize}"),
+                                                   expected.view(f"u{dtype.itemsize}")):
         raise ValueError(f"golden decode differs: {module.name} K{bits}")
-    return dict(module=module.name, bits=bits, tiles=chosen, comparison="plugin-F16-vs-engine-reference-exact")
+    return dict(module=module.name, bits=bits, tiles=chosen,
+                comparison=getattr(reference, "comparison", "plugin-F16-vs-engine-reference-exact"))
 
 
 def golden_modules(plan):
