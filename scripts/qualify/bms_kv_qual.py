@@ -5197,20 +5197,21 @@ def pin_pair_placement(
     def pinned(arm: ArmSpec) -> ArmSpec:
         return replace(arm, launch_command=[*arm.launch_command, "--set", f"RTX_EXPERT_LAYERS={pin}"])
 
-    first, second = pinned(first), pinned(second)
+    pinned_first, pinned_second = pinned(first), pinned(second)
     info["pinned_rtx_expert_layers"] = pin
     try:
-        after = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
-                 read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+        after = (read_launch_report(pinned_first, run_subprocess=run_subprocess).onboard_layers,
+                 read_launch_report(pinned_second, run_subprocess=run_subprocess).onboard_layers)
     except Exception as exc:
-        info.update(onboard_layers=None, matched=False,
-                    reason=f"placement unverified: pinned launch report failed: {exc}")
+        # A pin whose plan never verified is never launched: keep the original arms.
+        info.update(pinned_rtx_expert_layers=None, onboard_layers=list(before), matched=False,
+                    reason=f"placement unverified: pinned launch report failed (RTX_EXPERT_LAYERS={pin}): {exc}")
         return first, second, info
     matched, reason = placement_verdict(*after, spark_count=spark_count, names=names)
     if matched and after[0] != pin:
         matched, reason = False, f"placement differs: RTX_EXPERT_LAYERS={pin} planned onboard_layers={after[0]!r}"
     info.update(onboard_layers=list(after), matched=matched, reason=reason)
-    return first, second, info
+    return pinned_first, pinned_second, info
 
 
 def run_g8_invariance_stage(

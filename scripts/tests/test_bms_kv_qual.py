@@ -4432,3 +4432,26 @@ def test_launch_report_refuses_an_invalid_onboard_count():
     body = '{\n"report": {"cache_requirements": {"concurrency": 16}, "memory_layout": {"pool_tokens": 262144}, "onboard_layers": "11"}}\n'
     with pytest.raises(ValueError, match="invalid onboard count"):
         mod.parse_launch_report(body)
+
+
+def test_g8_a_pin_that_fails_its_preflight_is_never_launched():
+    """Review #1675: when the pinned plans cannot be read, G8 keeps the original unpinned arms and
+    records why; it never launches an arm carrying an unverified pin."""
+    mod = load_module(launch_report=None)
+
+    def report(arm, *, run_subprocess=None):
+        if any(t.startswith("RTX_EXPERT_LAYERS=") for t in arm.launch_command):
+            raise RuntimeError("pinned launch report failed (rc=2)")
+        spec = "SPECULATOR=auto" in arm.launch_command
+        return mod.LaunchReport(concurrency=16, pool_tokens=300, onboard_layers=17 if spec else 18)
+
+    mod.read_launch_report = report
+    decode = _g8_arm(mod, "g8-i4m-decode")
+    spec = mod.ArmSpec(**{**mod.asdict(decode), "arm_id": "g8-i4m-spec",
+                                        "launch_command": ["run.sh", "--set", "SPECULATOR=auto"]})
+    first, second, info = mod.pin_pair_placement(decode, spec, spark_count=6)
+    assert (first, second) == (decode, spec)
+    assert info["matched"] is False and info["pinned_rtx_expert_layers"] is None
+    assert info["onboard_layers"] == [18, 17]
+    assert info["reason"] == ("placement unverified: pinned launch report failed (RTX_EXPERT_LAYERS=17): "
+                              "pinned launch report failed (rc=2)")
