@@ -116,7 +116,7 @@ mod tests {
             "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
             "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128,
             "sliding_window": 2048, "vocab_size": 248320, "is_causal": true,
-            "layer_types": ["sliding_attention"; 5],
+            "layer_types": vec!["sliding_attention"; 5],
             "dflash_config": {"block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35],
                 "mask_token_id": 248077, "conv_kernel_size": 2, "conv_group_size": 16,
                 "selector_rank": 256, "selector_top_k": 16}})
