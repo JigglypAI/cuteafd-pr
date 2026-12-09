@@ -4640,8 +4640,23 @@ def _decode_proc_stream(data: str | bytes | None) -> str:
     return data
 
 
-def _format_timeout_output(exc: subprocess.TimeoutExpired) -> str:
-    return (_decode_proc_stream(exc.stderr) + "\n" + _decode_proc_stream(exc.stdout)).strip()
+def output_tails(stderr: str | bytes | None, stdout: str | bytes | None, limit: int) -> str:
+    """The last `limit` characters of each stream, labeled, stderr first.
+
+    A failing launcher writes its error to stderr. Its stdout can still end with many
+    `verified SparkInfer` provenance lines, so taking one tail of the joined streams kept
+    only those lines (#419, ML4 G9 rc=1). Each stream therefore keeps its own tail.
+    """
+    tails = []
+    for name, stream in (("stderr", stderr), ("stdout", stdout)):
+        text = _decode_proc_stream(stream).strip()
+        if text:
+            tails.append(f"[{name}] {text[-limit:]}")
+    return "\n".join(tails)
+
+
+def _format_timeout_output(exc: subprocess.TimeoutExpired, limit: int) -> str:
+    return output_tails(exc.stderr, exc.stdout, limit)
 
 
 def _format_stage_exception(stage: str, exc: BaseException, *, interrupted: bool = False) -> dict[str, Any]:
@@ -4941,7 +4956,7 @@ def read_launch_report(
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"arm {arm.arm_id} launch report timed out after {exc.timeout}s") from exc
     if proc.returncode != 0:
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"arm {arm.arm_id} launch report failed (rc={proc.returncode}): {tail}")
     try:
         return parse_launch_report(proc.stdout or "")
@@ -4976,7 +4991,7 @@ def _launch_arm(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        tail = _format_timeout_output(exc)[-1000:]
+        tail = _format_timeout_output(exc, 1000)
         raise RuntimeError(
             f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
             + (f": {tail}" if tail else "")
@@ -4997,13 +5012,13 @@ def _launch_arm(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        tail = _format_timeout_output(exc)[-1000:]
+        tail = _format_timeout_output(exc, 1000)
         raise RuntimeError(
             f"arm {arm.arm_id} launch timed out after {exc.timeout}s"
             + (f": {tail}" if tail else "")
         ) from exc
     if proc.returncode != 0:
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1000:]
+        tail = output_tails(proc.stderr, proc.stdout, 1000)
         raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={proc.returncode}): {tail}")
     client.wait_ready(timeout_s=ready_timeout_s)
     return round(time.monotonic() - started, 3)
@@ -5256,7 +5271,7 @@ def run_g8_invariance_stage(
                         check=False,
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
-                    excerpt = _format_timeout_output(exc) if isinstance(exc, subprocess.TimeoutExpired) else ""
+                    excerpt = _format_timeout_output(exc, 400) if isinstance(exc, subprocess.TimeoutExpired) else ""
                     refusal_results.append(
                         {
                             "case_id": spec.case_id,
@@ -5698,7 +5713,7 @@ def _invoke_fidelity_for_arm(
         check=False,
     )
     if proc.returncode != 0 and not fid_out.is_file():
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"fidelity command failed for {arm.arm_id} (rc={proc.returncode}): {tail}")
     if not fid_out.is_file():
         raise FileNotFoundError(f"fidelity command did not write expected output file {fid_out}")
