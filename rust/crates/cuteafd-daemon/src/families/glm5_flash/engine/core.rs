@@ -85,13 +85,17 @@ impl<'a> Rank<'a> {
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader::formats::trellis_core::ProjectionScratchLayout> = None;
             for weights in layers.iter().flat_map(|l| l.core.values()) {
+                use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
-                let mut next = cuteafd_loader::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
-                    weights.shape[1], weights.shape[0], rows, program.has_fused())?;
-                // The prefill slot carries the bound A8 programs' capacity scratch; decode never does.
-                if let Some(bytes) = program.a8_scratch_bytes().filter(|_| index == 1) {
-                    next = next.with_a8(bytes)?;
-                }
+                // The prefill slot carries the bound A8 programs' capacity scratch (decode never
+                // does) and never runs their exact core; any slot that does run the exact core
+                // holds the split-K partial for every row it writes (every row for FITQ).
+                let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
+                    Some(bytes) => ProjectionScratchLayout::new_with_fused(
+                        weights.shape[1], weights.shape[0], rows, program.has_fused())?.with_a8(bytes)?,
+                    None => ProjectionScratchLayout::for_exact_core(weights.shape[1], weights.shape[0], rows,
+                        program.has_fused(), &program.policy().codebook, weights.bits)?,
+                };
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
             ensure!(actual.as_ref() == expected, "Flash loaded/admitted projection scratch mismatch");

@@ -155,19 +155,31 @@ impl ProjectionScratchLayout {
     /// Scratch layout adding the `"fused"` route-arena extent only when the
     /// resolved projection actually runs the fused K8 decode program.
     pub fn new_with_fused(k: usize, n: usize, rows: usize, fused: bool) -> Result<Self> {
-        ensure!((1..=4096).contains(&rows) && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0,
-            "dense trellis scratch geometry");
+        Self::with_partial_rows(k, n, rows, fused, rows.min(cuteafd_ffi::dense_trellis::TRELLIS_PARTIAL_ROWS))
+    }
+
+    /// Scratch for a slot whose exact core runs at up to `rows` rows with `codebook` weights
+    /// (its SparkInfer native name): the split-K partial spans the rows that core writes
+    /// ([`cuteafd_ffi::dense_trellis::trellis_partial_rows`]; every row for FITQ K > 1024).
+    pub fn for_exact_core(k: usize, n: usize, rows: usize, fused: bool, codebook: &str, bits: usize) -> Result<Self> {
+        Self::with_partial_rows(k, n, rows, fused, cuteafd_ffi::dense_trellis::trellis_partial_rows(codebook, bits, k, rows))
+    }
+
+    fn with_partial_rows(k: usize, n: usize, rows: usize, fused: bool, split_rows: usize) -> Result<Self> {
+        ensure!((1..=4096).contains(&rows) && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0
+            && (1..=rows).contains(&split_rows), "dense trellis scratch geometry");
         let product = |values: &[usize]| values.iter().try_fold(1usize, |a, b| a.checked_mul(*b))
             .context("dense trellis scratch overflow");
-        let partial_rows = rows.min(129);
-        let partial = product(&[partial_rows, k.div_ceil(1024), n, 4])?;
+        // The fused K8 decode route never exceeds the MCG/MUL1 split-K row bound.
+        let partial_rows = rows.min(cuteafd_ffi::dense_trellis::TRELLIS_PARTIAL_ROWS);
+        let partial = product(&[split_rows, k.div_ceil(1024), n, 4])?;
         let mut extents = BTreeMap::from([
             ("rotated", product(&[rows, k, 2])?), ("table", 8), ("scales", k / 128 * 2),
             ("partial", partial),
             ("accumulator", product(&[rows, n, 4])?),
         ]);
         if fused {
-            let fused_bytes = partial.checked_add(product(&[partial_rows, k, 2])?)
+            let fused_bytes = product(&[partial_rows, k.div_ceil(1024), n, 4])?.checked_add(product(&[partial_rows, k, 2])?)
                 .context("dense trellis fused scratch overflow")?;
             extents.insert("fused", fused_bytes);
         }

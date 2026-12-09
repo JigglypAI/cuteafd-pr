@@ -5,8 +5,20 @@ use crate::CuteafdDeviceBuffer as Buffer;
 use std::ffi::c_void;
 use thiserror::Error;
 
-// Native prefill writes F32 output directly; only rows below 130 use split-K partials.
+// MCG/MUL1 native prefill writes F32 output directly; only rows below 130 use split-K partials.
 pub const TRELLIS_PARTIAL_ROWS: usize = 129;
+
+/// Rows of the split-K `partial[rows, splits, N]` F32 scratch an exact native trellis core
+/// writes at `rows` live rows. MCG/MUL1 split K only below 130 rows. The FITQ core's wide
+/// prefill (SparkInfer `_fitq_linear.FitqTrellisLinear._fitq_wide_prefill`, since 52f7efb5)
+/// also splits K at any row count once K spans more than one split (64x64 split-K mode and
+/// split-K tail), indexing the partial by absolute row, so it spans every live row.
+pub fn trellis_partial_rows(codebook: &str, bits: usize, input: usize, rows: usize) -> usize {
+    if splits_every_row(codebook, bits, input) { rows } else { rows.min(TRELLIS_PARTIAL_ROWS) }
+}
+fn splits_every_row(codebook: &str, bits: usize, input: usize) -> bool {
+    fitq_codebook(codebook, bits) && input.div_ceil(1024) > 1
+}
 
 const INPUT: &[&str] = &["input", "suh", "rotated", "input_block_scales"];
 const CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales", "partial", "output"];
@@ -210,6 +222,8 @@ pub struct DenseTrellis<'a> {
     static_prefill: bool,
     /// Bytes the core program reads after the payload tiles (FITQ row scales).
     payload_tail: usize,
+    /// The exact core splits K at every row count ([`trellis_partial_rows`]).
+    split_every_row: bool,
 }
 
 impl<'a> DenseTrellis<'a> {
@@ -246,13 +260,16 @@ impl<'a> DenseTrellis<'a> {
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self {
+        let split_every_row = splits_every_row(codebook, geometry.bits, geometry.input);
+        let mut trellis = Self {
             input, core, output, fused,
             fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None },
             geometry, workspace, ctas, static_prefill: false,
-            payload_tail: fitq_row_scale_bytes(codebook, geometry),
-        })
+            payload_tail: fitq_row_scale_bytes(codebook, geometry), split_every_row,
+        };
+        trellis.workspace.partial = trellis.partial_bytes(geometry.rows);
+        Ok(trellis)
     }
 
     /// Resolve the unfused 3-program chain and, when advertised for a K8 decode
@@ -295,13 +312,19 @@ impl<'a> DenseTrellis<'a> {
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
         Ok(Self { input, core, output, fused: None, fused_live: None,
             unfused_live: UnfusedLive { core: None, output: None }, geometry, workspace, ctas,
-            static_prefill: true, payload_tail: 0 })
+            static_prefill: true, payload_tail: 0, split_every_row: false })
     }
 
     /// The payload operand's extent: the native tiles, then a FITQ program's F16 row scales.
     pub fn payload_bytes(&self) -> usize {
         let g = self.geometry;
         g.input * g.output * g.bits / 8 + self.payload_tail
+    }
+    /// The split-K partial extent the exact core writes at `rows` live rows.
+    pub fn partial_bytes(&self, rows: usize) -> usize {
+        let g = self.geometry;
+        let rows = if self.split_every_row { rows } else { rows.min(TRELLIS_PARTIAL_ROWS) };
+        rows * g.input.div_ceil(1024) * g.output * 4
     }
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
     pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
@@ -492,7 +515,7 @@ impl<'a> DenseTrellis<'a> {
         disjoint(&[input, suh, rotated, scales])?;
         buffers("core_live", &[("pointer_table", pointer_table, 8), ("payload", payload, self.payload_bytes()),
             ("scales", scales, self.workspace.block_scales),
-            ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
+            ("partial", partial, self.partial_bytes(rows)),
             ("accumulator", accumulator, rows*g.output*4)])?;
         disjoint(&[pointer_table, payload, scales, partial, accumulator])?;
         ensure_disjoint_u32(
@@ -572,7 +595,7 @@ impl<'a> DenseTrellis<'a> {
             return Ok(());
         }
         buffers("core", &[("pointer_table", pointer_table, 8), ("payload", payload, self.payload_bytes()),
-            ("scales", scales, self.workspace.block_scales), ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
+            ("scales", scales, self.workspace.block_scales), ("partial", partial, self.partial_bytes(rows)),
             ("accumulator", accumulator, rows*g.output*4)])?;
         disjoint(&[pointer_table, payload, scales, partial, accumulator])?;
         // SAFETY: buffer metadata and scratch extents checked. The caller owns
@@ -1911,7 +1934,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         buffers("dispatch core", &[("input", b.input,rows*p.input*2),("suh", b.suh,p.input*2),
             ("rotated", b.rotated,rows*p.input*2),("pointer_table", b.pointer_table,8),
             ("payload", b.payload,self.native.payload_bytes()),("scales", b.scales,p.input/128*2),
-            ("partial", b.partial,rows.min(TRELLIS_PARTIAL_ROWS)*p.input.div_ceil(1024)*p.output*4),
+            ("partial", b.partial,self.native.partial_bytes(rows)),
             ("accumulator", b.accumulator,rows*p.output*4)])?;
         disjoint(&[b.input,b.suh,b.rotated,b.pointer_table,b.payload,b.scales,b.partial,b.accumulator])?;
         self.native.input(rows,b.input,b.suh,b.rotated,b.scales,stream)?;
@@ -2882,6 +2905,42 @@ mod a8_tests {
             assert!(validate_package_a8(&manifest(policy, vec![]), 4096, 1024, side, bits, book, 64).is_err());
             let exact = manifest(row(book, bits, side, false), vec![]);
             assert_eq!(validate_package_a8(&exact, 4096, 1024, side, bits, book, 64).unwrap(), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod partial_rows_tests {
+    use super::*;
+
+    /// The split-K partial row rule mirrors the pinned SparkInfer kernels: MCG/MUL1 split K
+    /// only below `_PREFILL_MIN_ROWS`; the FITQ wide prefill also splits K (64x64 split-K mode
+    /// and split-K tail, both writing `partial` by absolute row) whenever K spans >1 split, so
+    /// an exact FITQ prefill slot needs the partial for every row (#491: CUDA 700 on 2x RTX).
+    #[test]
+    fn split_partial_rows_follow_the_pinned_kernels() {
+        let native = include_str!("../../../../../third_party/sparkinfer/b12x/gemm/trellis_linear/_native.py");
+        assert!(native.contains(&format!("_PREFILL_MIN_ROWS = {}", TRELLIS_PARTIAL_ROWS + 1)));
+        let fitq = include_str!("../../../../../third_party/sparkinfer/b12x/gemm/trellis_linear/_fitq_linear.py");
+        let wide = fitq.split("def _fitq_wide_prefill(").nth(1).unwrap().split("@cute.jit").next().unwrap();
+        for split_k in ["self.fitq_wide.prefill_64_splitk(", "self.fitq_tail_sk.prefill_64_splitk_tail("] {
+            let call = wide.split(split_k).nth(1).unwrap_or_else(|| panic!("{split_k} left the FITQ wide prefill"));
+            assert!(call.split(')').next().unwrap().contains("partial"), "{split_k} writes the split partial");
+        }
+        assert!(fitq.contains("if rows > Int32(64):") && fitq.contains("self.splits > 1"));
+
+        for rows in [1, 64, 129, 130, 512, 4096] {
+            for (book, bits) in [("mcg", 6), ("mul1", 8), ("e4m3", 4)] {
+                assert_eq!(trellis_partial_rows(book, bits, 8192, rows), rows.min(129), "{book}");
+            }
+            for (book, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_plain8", 8)] {
+                assert_eq!(trellis_partial_rows(book, bits, 8192, rows), rows, "{book}");
+                assert_eq!(trellis_partial_rows(book, bits, 1536, rows), rows, "{book} two splits");
+                // One split: the wide prefill never takes a split-K route.
+                assert_eq!(trellis_partial_rows(book, bits, 1024, rows), rows.min(129), "{book} one split");
+            }
+            // A codebook name only counts at its own width.
+            assert_eq!(trellis_partial_rows("fitq_t6", 8, 8192, rows), rows.min(129));
         }
     }
 }

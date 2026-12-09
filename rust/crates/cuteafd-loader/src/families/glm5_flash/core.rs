@@ -1211,6 +1211,9 @@ mod tests {
         // FITQ_PREFILL=int8 (the default): the FITQ body charges one A8 program per geometry as a
         // separate bundle and one "a8" prefill extent; decode slots, the exact chain (and its fused
         // sentinel) and MUL1 admission do not move. A package without A8 programs fails closed.
+        // FITQ_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
+        // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
+        // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
         for (bits, code) in [(6usize, "fitq_t6"), (8, "fitq_plain8")] {
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
             let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
@@ -1235,17 +1238,31 @@ mod tests {
                     let widest = fast.body.iter().map(|w| w.shape[1]).max().unwrap();
                     assert_eq!(prefill.extents.get("a8").copied(),
                         Some(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, widest)?));
+                    // Split-K partial the slot's core writes for each body weight at 4096 rows.
+                    let split = |exact_core: bool| fast.body.iter().map(|w| {
+                        let rows = if exact_core { cuteafd_ffi::dense_trellis::trellis_partial_rows(code, bits, w.shape[1], 4096) }
+                            else { cuteafd_ffi::dense_trellis::TRELLIS_PARTIAL_ROWS };
+                        rows * w.shape[1].div_ceil(1024) * w.shape[0] * 4
+                    }).max().unwrap();
+                    assert!(split(true) > split(false));
+                    assert_eq!(base.extents["partial"], split(true), "exact FITQ prefill owns every split row");
+                    assert_eq!(prefill.extents["partial"], split(false), "A8 prefill never runs the exact core");
                     let mut without = prefill.clone();
                     without.extents.remove("a8");
+                    without.extents.insert("partial", split(true));
                     assert_eq!(&without, base);
                     assert!(fast.decode.as_ref().is_none_or(|d| !d.extents.contains_key("a8")));
                 }
                 let error = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &plain)
                     .unwrap_err();
                 assert!(format!("{error:#}").contains("FITQ_PREFILL=exact"), "{error:#}");
-                // Non-FITQ cores ignore the setting.
-                assert_eq!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &a8)?,
-                    CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &plain)?);
+                // Non-FITQ cores ignore the setting and keep the 129-row split bound.
+                let mul1 = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &plain)?;
+                assert_eq!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &a8)?, mul1);
+                for rank in mul1.ranks.iter().filter(|r| r.prefill.is_some()) {
+                    assert_eq!(rank.prefill.as_ref().unwrap().extents["partial"], rank.body.iter()
+                        .map(|w| 129 * w.shape[1].div_ceil(1024) * w.shape[0] * 4).max().unwrap());
+                }
             }
         }
         // A FITQ marker without its row scale, and a second marker, both fail closed.
