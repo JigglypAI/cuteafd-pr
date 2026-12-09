@@ -4967,8 +4967,10 @@ def parse_launch_report(text: str) -> LaunchReport:
     if not _is_nonneg_int(pool_tokens) or int(pool_tokens) < 1:
         raise ValueError(f"launch report has no admitted pool (report.memory_layout.pool_tokens={pool_tokens!r})")
     onboard = report.get("onboard_layers") if isinstance(report, Mapping) else None
+    if onboard is not None and not _is_nonneg_int(onboard):
+        raise ValueError(f"launch report has an invalid onboard count (report.onboard_layers={onboard!r})")
     return LaunchReport(concurrency=int(concurrency), pool_tokens=int(pool_tokens),
-                        onboard_layers=int(onboard) if _is_nonneg_int(onboard) else None)
+                        onboard_layers=None if onboard is None else int(onboard))
 
 
 def read_launch_report(
@@ -5150,10 +5152,26 @@ def _run_concurrent_width(
 # ---------------------------------------------------------------------------
 
 
+def placement_verdict(first: int | None, second: int | None, *, spark_count: int,
+                      names: tuple[str, str]) -> tuple[bool, str | None]:
+    """Two arms compare like for like only when their plans onboard the same known number of
+    expert layers. A topology without Sparks runs every expert locally, so plans that report no
+    onboarding there are one placement; with Sparks a missing count leaves placement unverified."""
+    label = f"onboard_layers {names[0]}={first!r} {names[1]}={second!r}"
+    if first is None and second is None and spark_count == 0:
+        return True, None
+    if first is None or second is None:
+        return False, f"placement unverified: {label}"
+    if first != second:
+        return False, f"placement differs: {label}"
+    return True, None
+
+
 def pin_pair_placement(
     first: ArmSpec,
     second: ArmSpec,
     *,
+    spark_count: int,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[ArmSpec, ArmSpec, dict[str, Any]]:
     """Gives two compared arms the same expert placement. A drafter's VRAM can cost the spec arm an
@@ -5161,11 +5179,18 @@ def pin_pair_placement(
     the Sparks in one arm and on the RTX in the other is a different computation. When the plans
     differ, both arms pin RTX_EXPERT_LAYERS to the smaller count; `matched` is False when the pinned
     plans still disagree."""
-    before = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
-              read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    names = ("decode", "spec")
+    try:
+        before = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
+                  read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    except Exception as exc:  # a failed preflight leaves placement unverified, never a crash
+        return first, second, {"onboard_layers_before": None, "pinned_rtx_expert_layers": None,
+                               "onboard_layers": None, "matched": False,
+                               "reason": f"placement unverified: launch report failed: {exc}"}
+    matched, reason = placement_verdict(*before, spark_count=spark_count, names=names)
     info: dict[str, Any] = {"onboard_layers_before": list(before), "pinned_rtx_expert_layers": None,
-                            "onboard_layers": list(before), "matched": before[0] == before[1]}
-    if info["matched"] or None in before:
+                            "onboard_layers": list(before), "matched": matched, "reason": reason}
+    if matched or None in before:
         return first, second, info
     pin = min(before)
 
@@ -5173,9 +5198,18 @@ def pin_pair_placement(
         return replace(arm, launch_command=[*arm.launch_command, "--set", f"RTX_EXPERT_LAYERS={pin}"])
 
     first, second = pinned(first), pinned(second)
-    after = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
-             read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
-    info.update(pinned_rtx_expert_layers=pin, onboard_layers=list(after), matched=after[0] == after[1] == pin)
+    info["pinned_rtx_expert_layers"] = pin
+    try:
+        after = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
+                 read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    except Exception as exc:
+        info.update(onboard_layers=None, matched=False,
+                    reason=f"placement unverified: pinned launch report failed: {exc}")
+        return first, second, info
+    matched, reason = placement_verdict(*after, spark_count=spark_count, names=names)
+    if matched and after[0] != pin:
+        matched, reason = False, f"placement differs: RTX_EXPERT_LAYERS={pin} planned onboard_layers={after[0]!r}"
+    info.update(onboard_layers=list(after), matched=matched, reason=reason)
     return first, second, info
 
 
@@ -5210,7 +5244,8 @@ def run_g8_invariance_stage(
             if None in idx:
                 continue
             g8_arms[idx[0]], g8_arms[idx[1]], placements[bms_fmt] = pin_pair_placement(
-                g8_arms[idx[0]], g8_arms[idx[1]], run_subprocess=run_subprocess)
+                g8_arms[idx[0]], g8_arms[idx[1]], spark_count=plan.topology.spark_count,
+                run_subprocess=run_subprocess)
 
         # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
         for arm in g8_arms:
@@ -5313,8 +5348,7 @@ def run_g8_invariance_stage(
                     # A different expert placement is a different computation: never compare the text.
                     cmp_res = {
                         "text_exact": False, "confounded": True, "like_for_like": False,
-                        "confound_reason": (f"placement differs: onboard_layers decode={placement['onboard_layers'][0]!r} "
-                                            f"spec={placement['onboard_layers'][1]!r}"),
+                        "confound_reason": placement["reason"],
                         "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
                     }
                 else:
@@ -5650,12 +5684,14 @@ def run_g9_prefix_host_stage(
         ref_rec = arm_receipts.get(ref_id)
         vs_chunk1_exact: dict[str, Any] | None = None
         chunk1_ok = True
-        if ref_rec is not None and ref_rec.get("onboard_layers") != hc_rec.get("onboard_layers"):
-            # A different expert placement is a different computation: never compare the text.
+        placement_ok, placement_reason = (True, None) if ref_rec is None else placement_verdict(
+            ref_rec.get("onboard_layers"), hc_rec.get("onboard_layers"),
+            spark_count=plan.topology.spark_count, names=("reference", "cache arm"))
+        if not placement_ok:
+            # A different or unknown expert placement is a different computation: never compare the text.
             vs_chunk1_exact = {
                 "text_exact": False, "confounded": True, "like_for_like": False,
-                "confound_reason": (f"placement differs: onboard_layers reference={ref_rec.get('onboard_layers')!r} "
-                                    f"cache arm={hc_rec.get('onboard_layers')!r}"),
+                "confound_reason": placement_reason,
                 "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
             }
             chunk1_ok = False

@@ -33,7 +33,7 @@ def load_module(*, launch_report: tuple[int, int] | None = (64, 1)):
         concurrency, pool_tokens = launch_report
 
         def fake_launch_report(arm, *, run_subprocess=None):
-            return mod.LaunchReport(concurrency=concurrency, pool_tokens=pool_tokens)
+            return mod.LaunchReport(concurrency=concurrency, pool_tokens=pool_tokens, onboard_layers=0)
 
         mod.read_launch_report = fake_launch_report
     return mod
@@ -3100,8 +3100,12 @@ def test_g9_fillers_run_until_eviction_bounded_by_the_admitted_pool(
         srv.server_close()
 
 
-@pytest.mark.parametrize("ref_onboard, ok", [(11, True), (0, False)])
-def test_g9_chunk1_reference_compares_only_the_same_expert_placement(tmp_path: Path, ref_onboard, ok):
+@pytest.mark.parametrize("ref_onboard, ok, reason", [
+    (11, True, None),
+    (0, False, "placement differs: onboard_layers reference=0 cache arm=11"),
+    (None, False, "placement unverified: onboard_layers reference=None cache arm=11"),
+])
+def test_g9_chunk1_reference_compares_only_the_same_expert_placement(tmp_path: Path, ref_onboard, ok, reason):
     """#421 Hy4: the pool cap decides how many expert layers are onboarded onto the RTX. The
     chunk-1 reference keeps the cache arm's caps, and a reference whose plan onboards a different
     count is a different computation: G9 fails it by name instead of comparing the text."""
@@ -3136,8 +3140,7 @@ def test_g9_chunk1_reference_compares_only_the_same_expert_placement(tmp_path: P
         assert comparison["chunk1_ref_ok"] is ok
         assert g9["arms"]["g9-i4m-chunk1-ref"]["onboard_layers"] == ref_onboard
         if not ok:
-            assert comparison["vs_chunk1_ref_exact"]["confound_reason"] == (
-                "placement differs: onboard_layers reference=0 cache arm=11")
+            assert comparison["vs_chunk1_ref_exact"]["confound_reason"] == reason
             assert g9["verdict"] == "FAIL"
     finally:
         srv.shutdown()
@@ -4367,7 +4370,7 @@ def test_g8_pins_the_spec_and_decode_arms_to_one_expert_placement(pinned_spec, m
             launch_command=["run.sh", "--restart", "--set", f"SPECULATOR={speculator}"],
             stop_command=["stop.sh"], launch_env={})
 
-    decode, spec, info = mod.pin_pair_placement(arm("g8-i4m-decode", "off"), arm("g8-i4m-spec", "auto"))
+    decode, spec, info = mod.pin_pair_placement(arm("g8-i4m-decode", "off"), arm("g8-i4m-spec", "auto"), spark_count=6)
     assert info["onboard_layers_before"] == [18, 17]
     assert info["pinned_rtx_expert_layers"] == 17
     assert decode.launch_command[-2:] == spec.launch_command[-2:] == ["--set", "RTX_EXPERT_LAYERS=17"]
@@ -4382,7 +4385,50 @@ def test_g8_leaves_arms_with_the_same_placement_unpinned():
         stage="g8-invariance", pair_index=0, arm_id="a", role="decode_ref", label="a", kv_key="MLA_KV_CACHE",
         kv_format="i4m", is_bms=True, speculator="off", decode_rows=64, host_cache_bytes="0", nonce_seed="n",
         config_path="c", launch_command=["run.sh"], stop_command=["stop.sh"], launch_env={})
-    first, second, info = mod.pin_pair_placement(a, a)
+    first, second, info = mod.pin_pair_placement(a, a, spark_count=6)
     assert (first, second) == (a, a)
     assert info == {"onboard_layers_before": [0, 0], "pinned_rtx_expert_layers": None,
-                    "onboard_layers": [0, 0], "matched": True}
+                    "onboard_layers": [0, 0], "matched": True, "reason": None}
+
+
+def _g8_arm(mod, arm_id="a"):
+    return mod.ArmSpec(
+        stage="g8-invariance", pair_index=0, arm_id=arm_id, role="decode_ref", label=arm_id, kv_key="MLA_KV_CACHE",
+        kv_format="i4m", is_bms=True, speculator="off", decode_rows=64, host_cache_bytes="0", nonce_seed="n",
+        config_path="c", launch_command=["run.sh"], stop_command=["stop.sh"], launch_env={})
+
+
+def test_g8_placement_preflight_failure_is_an_unverified_placement_not_a_crash():
+    """Review #1671: a launch report that times out or fails leaves the pair unverified; G8 keeps
+    going and fails the spec check by name."""
+    mod = load_module(launch_report=None)
+
+    def broken(arm, *, run_subprocess=None):
+        raise RuntimeError("arm a launch report timed out after 120s")
+
+    mod.read_launch_report = broken
+    a = _g8_arm(mod)
+    first, second, info = mod.pin_pair_placement(a, a, spark_count=6)
+    assert (first, second) == (a, a) and info["matched"] is False
+    assert info["reason"] == "placement unverified: launch report failed: arm a launch report timed out after 120s"
+
+
+@pytest.mark.parametrize("counts, sparks, matched, reason", [
+    ((None, None), 6, False, "placement unverified: onboard_layers decode=None spec=None"),
+    ((None, 3), 6, False, "placement unverified: onboard_layers decode=None spec=3"),
+    ((None, None), 0, True, None),
+    ((3, 3), 6, True, None),
+    ((3, 2), 6, False, "placement differs: onboard_layers decode=3 spec=2"),
+])
+def test_placement_needs_known_counts_unless_every_expert_is_local(counts, sparks, matched, reason):
+    """Review #1671: unknown onboard counts never match on a Spark topology; without Sparks there is
+    only one placement."""
+    mod = load_module()
+    assert mod.placement_verdict(*counts, spark_count=sparks, names=("decode", "spec")) == (matched, reason)
+
+
+def test_launch_report_refuses_an_invalid_onboard_count():
+    mod = load_module(launch_report=None)
+    body = '{\n"report": {"cache_requirements": {"concurrency": 16}, "memory_layout": {"pool_tokens": 262144}, "onboard_layers": "11"}}\n'
+    with pytest.raises(ValueError, match="invalid onboard count"):
+        mod.parse_launch_report(body)
