@@ -350,7 +350,7 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
             for name in [policy.native_input, policy.native, policy.output_program] {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
-            for name in [policy.fused_program, policy.fused_f32_program].into_iter().flatten() {
+            for name in [policy.fused_program, policy.fused_f32_program, policy.a8_program].into_iter().flatten() {
                 add(format!("dense_trellis_k6_{name}"), PackedRows)?;
             }
             if let Some(grouped) = cuteafd_ffi::dense_trellis::GroupedPolicy::parse(value)? {
@@ -3759,12 +3759,17 @@ mod packing_inventory_tests {
             {"shape":"shared", "input_features":7168, "bits":8,
              "output_features":3072, "sharded_side":1, "codebook":"mcg",
              "native_input":"input", "native_program":"core_k8", "output_program":"output",
-             "fused_program":"fused", "fused_f32_program":"fused_f32"}]});
+             "fused_program":"fused", "fused_f32_program":"fused_f32"},
+            {"shape":"shared", "input_features":7168, "bits":8,
+             "output_features":3072, "sharded_side":1, "codebook":"fitq_plain8",
+             "native_input":"input", "native_program":"core_fitq8", "output_program":"output",
+             "a8_program":"core_a8"}]});
         let catalogue = packing_inventory(Some(&core), &[])?;
         let inventory = classify_packing_inventory(catalogue.iter().map(|(name, _)| name.as_str()), &catalogue)?;
         let roles = inventory.iter().copied().collect::<BTreeMap<_, _>>();
         for name in ["kimik3_router_scores", "kimik3_ffn_gate_up_i16896", "kimik3_rmsnorm_h7168",
             "dense_trellis_k6_input", "dense_trellis_k6_core", "dense_trellis_k6_core_k8",
+            "dense_trellis_k6_core_fitq8", "dense_trellis_k6_core_a8",
             "dense_trellis_k6_output", "dense_trellis_k6_fused", "dense_trellis_k6_fused_f32",
             "dense_trellis_k6_input_g4", "dense_trellis_k6_core_g4", "dense_trellis_k6_output_g4"] {
             assert_eq!(roles[name], PackedRows, "{name}");
