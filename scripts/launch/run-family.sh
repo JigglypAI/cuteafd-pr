@@ -12,6 +12,21 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+wip_ephemeral_dirs=()
+cleanup_wip_ephemeral_dirs() {
+  local dir
+  if [[ -n "${RELEASE_WIP_ACTIVE_TMP:-}" ]]; then
+    rm -rf "$RELEASE_WIP_ACTIVE_TMP"
+    RELEASE_WIP_ACTIVE_TMP=""
+  fi
+  for dir in ${wip_ephemeral_dirs[@]+"${wip_ephemeral_dirs[@]}"}; do
+    [[ -z "$dir" ]] || rm -rf "$dir"
+  done
+  wip_ephemeral_dirs=()
+}
+trap cleanup_wip_ephemeral_dirs EXIT
+trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
+trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM
 # A failed bounded smoke teardown must be resolved before another launch or
 # dry-run preflight can reuse this coordinator/fabric.
 # A marker whose listed containers are all verifiably absent now (a slow
@@ -801,9 +816,17 @@ if [[ -n "$wip_slot" ]]; then
   # falls back to when no container (running or stopped) names its /wip mount.
   wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
-  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
   release_ensure_dev_image "$COORDINATOR_DOCKER_INFERENCE"
-  release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
+  if ((dry_run)); then
+    # Dry-run never mutates caches/wip-run/: stage into a private temp dir removed on EXIT.
+    release_stage_wip_ephemeral "$wip_coordinator_container" "$wip_slot" coordinator
+    wip_layout="$RELEASE_WIP_LAYOUT"
+    wip_ephemeral_dirs+=("$wip_layout")
+  else
+    wip_layout_base="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
+    release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
+    wip_layout="$RELEASE_WIP_LAYOUT"
+  fi
   engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
 else
   engine_commit="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"
@@ -937,9 +960,8 @@ expert_capacity="$(release_v41_expert_capacity "$PREFILL_BATCH_TOKENS")" ||
   release_die "cannot resolve expert row capacity"
 mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
-for i in "${spark_worker_ranks[@]}"; do
-  host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" <<'REMOTE'
+declare -A v41_spark_wip_layout_slot=()
+v41_spark_preflight_script="$(declare -f release_wip_tree_digest release_publish_wip_layout release_prune_stale_wip_layouts; cat <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -950,6 +972,7 @@ namespace_root="${11:-/mnt/sparknest}"
 hf_home="${12:?missing HF_HOME}"
 # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
 cache_root="${13:?missing remote cache root}"
+dry_run_mode="${14:-0}"
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
 [[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$cache_root/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
@@ -958,7 +981,7 @@ wip_cp() { # slot files come from the container when it exists, else from the WI
 }
 # Every failure names the host and the check: this block runs over SSH, so a
 # bare nonzero exit would otherwise surface as an unexplained transport error.
-# Diagnostics go to stderr; stdout stays empty on success.
+# Diagnostics go to stderr; stdout carries only WIP_STAGED_LAYOUT_SLOT when staging.
 die() { echo "spark preflight on $host: $*" >&2; exit 1; }
 docker info >/dev/null 2>&1 || die "the Docker daemon is unavailable"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -982,31 +1005,62 @@ if find "$hf_home/$snapshot_rel" -xtype l -print -quit | grep -q .; then
   die "model snapshot has dangling links: $snapshot_rel"
 fi
 if [[ "$wip_slot" != __none__ ]]; then
-  layout="$cache_root/wip-run/$wip_layout_slot"
-  rm -rf "$layout.tmp" && mkdir -p "$layout.tmp/raw"
-  wip_cp "slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/." "$layout.tmp/raw/" ||
+  if [[ "$dry_run_mode" == 1 ]]; then
+    # Dry-run verifies into a private ephemeral temp dir and never touches $cache_root/wip-run/.
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-wip-dryrun-XXXXXX")"
+  else
+    layout_base="$cache_root/wip-run/$wip_layout_slot"
+    parent="$(dirname "$layout_base")"
+    base="$(basename "$layout_base")"
+    mkdir -p "$parent"
+    tmp_dir="$(mktemp -d "$parent/.${base}.stage-XXXXXX.tmp")"
+  fi
+  chmod 0755 "$tmp_dir"
+  trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
+  raw="$tmp_dir/.raw"
+  mkdir -p "$raw" "$tmp_dir/bin" "$tmp_dir/lib" "$tmp_dir/share"
+  wip_cp "slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/." "$raw/" ||
     die "WIP slot $wip_slot has no spark-expert artifacts in $wip_spark_container or $wip_root_arg"
-  wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$layout.tmp/raw/"
-  mkdir -p "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
-  mv "$layout.tmp/raw/cuteafd" "$layout.tmp/bin/cuteafd"
-  mv "$layout.tmp/raw/libcuteafd_native.so" "$layout.tmp/lib/"
-  if [[ -d "$layout.tmp/raw/bin-variants" ]]; then cp -a "$layout.tmp/raw/bin-variants/." "$layout.tmp/bin/"; rm -rf "$layout.tmp/raw/bin-variants"; fi
-  if [[ -d "$layout.tmp/raw/lib-variants" ]]; then cp -a "$layout.tmp/raw/lib-variants/." "$layout.tmp/lib/"; rm -rf "$layout.tmp/raw/lib-variants"; fi
-  [[ ! -d "$layout.tmp/raw/exl3" ]] || mv "$layout.tmp/raw/exl3" "$layout.tmp/lib/exl3"
-  mv "$layout.tmp/raw/"* "$layout.tmp/share/"
-  mkdir -p "$layout.tmp/source/third_party" "$layout.tmp/source/scripts/build"
+  wip_cp "slots/$wip_slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/" ||
+    die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
+  mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
+  mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+  if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
+  if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
+  [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
+  [[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$tmp_dir/lib/fp8"
+  mv "$raw/"* "$tmp_dir/share/"
+  mkdir -p "$tmp_dir/source/third_party" "$tmp_dir/source/scripts/build"
   slot_source="slots/$wip_slot/spark-expert/workspace"
-  wip_cp "$slot_source/third_party/sparkinfer" "$layout.tmp/source/third_party/"
-  wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$layout.tmp/source/third_party/"
-  wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$layout.tmp/source/scripts/build/"
-  python3 "$layout.tmp/source/scripts/build/verify-sparkinfer-source.py" \
-    --source "$layout.tmp/source/third_party/sparkinfer" --lock "$layout.tmp/source/third_party/sparkinfer.lock.json" >&2 || die "slot SparkInfer verification failed"
-  rm -rf "$layout.tmp/raw" "$layout" && mv "$layout.tmp" "$layout"
+  wip_cp "$slot_source/third_party/sparkinfer" "$tmp_dir/source/third_party/"
+  wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$tmp_dir/source/third_party/"
+  wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$tmp_dir/source/scripts/build/"
+  PYTHONDONTWRITEBYTECODE=1 python3 "$tmp_dir/source/scripts/build/verify-sparkinfer-source.py" \
+    --source "$tmp_dir/source/third_party/sparkinfer" --lock "$tmp_dir/source/third_party/sparkinfer.lock.json" >&2 || die "slot SparkInfer verification failed"
+  rm -rf "$raw"
+  if [[ "$dry_run_mode" != 1 ]]; then
+    digest="$(release_wip_tree_digest "$tmp_dir")" || die "failed to hash staged WIP layout"
+    target="${layout_base}-${digest}"
+    release_publish_wip_layout "$tmp_dir" "$target" || die "failed to publish staged WIP layout $target"
+    tmp_dir=""
+    release_prune_stale_wip_layouts "$parent" "$base" "$target" || true
+    printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${wip_layout_slot}-${digest}"
+  fi
 fi
-
 REMOTE
-)" || release_die "Spark host preflight failed on $host (see the messages above)"
-
+)"
+for i in "${spark_worker_ranks[@]}"; do
+  host="${hosts[$i]}"
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" "$dry_run" <<<"$v41_spark_preflight_script")" || release_die "Spark host preflight failed on $host (see the messages above)"
+  if [[ -n "$wip_slot" && "$dry_run" == 0 ]]; then
+    staged_slot="$(printf '%s\n' "$spark_manifest" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p' | tail -n 1)"
+    if [[ -n "$staged_slot" ]]; then
+      staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}-"}"
+      [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}-"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+        release_die "unexpected Spark staged layout from $host: $staged_slot"
+      v41_spark_wip_layout_slot[$i]="$staged_slot"
+    fi
+  fi
 done
 
 # A native Spark TP other than TP4 needs the matching SM121 expert role baked
@@ -1140,6 +1194,7 @@ for i in "${spark_worker_ranks[@]}"; do
 done
 
 cleanup() {
+  cleanup_wip_ephemeral_dirs
   docker rm -f "$coordinator" >/dev/null 2>&1 || true
   for i in "${spark_worker_ranks[@]}"; do release_ssh "${hosts[$i]}" "docker rm -f '${spark_prefix}-${hosts[$i]}-${EXPERT_PORT}' >/dev/null 2>&1 || true" || true; done
 }
@@ -1279,7 +1334,11 @@ for i in "${spark_worker_ranks[@]}"; do
   # ssh joins its arguments into one remote command line, which drops empty
   # arguments and shifts every later position; quote each one explicitly.
   worker_budget="$(release_spark_role_budget "$count_plan" "$i")" || exit 1
-  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "${WIP_LAYOUT_SLOT:-${wip_slot:-__none__}}")
+  v41_worker_layout_slot="__none__"
+  if [[ -n "$wip_slot" ]]; then
+    v41_worker_layout_slot="${v41_spark_wip_layout_slot[$i]:-${WIP_LAYOUT_SLOT:-$wip_slot}}"
+  fi
+  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "$v41_worker_layout_slot")
   worker_encoder_rank=-1
   for vision_rank in "${spark_vision_ranks[@]}"; do
     [[ "$vision_rank" != "$i" ]] || worker_encoder_rank="$i"
@@ -1385,7 +1444,7 @@ until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
-trap - EXIT
+trap cleanup_wip_ephemeral_dirs EXIT
 echo "CUTEAFD native API is ready at $api_url/v1/"
 if ((console_supported)); then release_print_console_link "http://$(hostname):${ADDR##*:}"; fi
 echo "  API model: $RELEASE_NATIVE_API_MODEL_ID"
@@ -1653,9 +1712,9 @@ if [[ "$family" == qwen4_moe ]]; then
 fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
 # --wip SLOT serves a ./wip.sh slot: the development images run its artifacts, staged from
-# the WIP containers into a release-shaped /opt/cuteafd layout per host (as ./run.sh --wip
-# does for DeepSeek V4.1).
-wip_layout="" wip_mount_args=() wip_worker_args=""
+# the WIP containers into an immutable release-shaped /opt/cuteafd layout per host (as ./run.sh --wip
+# does for DeepSeek V4.1). --dry-run stages into a private ephemeral temp dir instead of wip-run/.
+wip_layout="" wip_mount_args=()
 if [[ -n "$wip_slot" ]]; then
   [[ "$wip_slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "invalid WIP slot name: $wip_slot" >&2; exit 2; }
   WIP_INSTANCE="${WIP_INSTANCE:-$(get WIP_INSTANCE)}"
@@ -1673,20 +1732,21 @@ if [[ -n "$wip_slot" ]]; then
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
   coordinator_image="$(get COORDINATOR_DOCKER_DEV cuteafd-coordinator-dev)"
   release_ensure_dev_image "$coordinator_image"
-  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
-  release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
+  if ((dry_run)); then
+    release_stage_wip_ephemeral "$wip_coordinator_container" "$wip_slot" coordinator
+    wip_layout="$RELEASE_WIP_LAYOUT"
+    wip_ephemeral_dirs+=("$wip_layout")
+  else
+    wip_layout_base="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
+    release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
+    wip_layout="$RELEASE_WIP_LAYOUT"
+  fi
   wip_mount_args=(-v "$wip_layout/bin:/opt/cuteafd/bin:ro" -v "$wip_layout/lib:/opt/cuteafd/lib:ro"
     -v "$wip_layout/share:/opt/cuteafd/share:ro"
     -v "$wip_layout/source:/source:ro" -e PYTHONPATH=/source/third_party/sparkinfer
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so
     --entrypoint /opt/cuteafd/share/release-entrypoint.sh)
-  wip_worker_args="-v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/bin:/opt/cuteafd/bin:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/lib:/opt/cuteafd/lib:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/share:/opt/cuteafd/share:ro \
-    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
-    -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
 # Any non-default P3-D record is validated by the actual Rust resolver before
 # restart. The registry supplies defaults; this does not duplicate the serving gate.
@@ -3562,14 +3622,13 @@ if [[ -n "$device_map" ]]; then
   device_map_env="-e CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP=$device_map"
   device_map_args=(-e "CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP=$device_map")
 fi
+declare -A spark_wip_layout_slot=()
 if [[ -n "$wip_slot" ]]; then
   # The slot must exist everywhere before anything starts, and the development images must
   # carry the SparkInfer revision this checkout pins.
   pinned_sparkinfer="$(python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" --source "$repo_root/third_party/sparkinfer" \
     --lock "$repo_root/third_party/sparkinfer.lock.json" --print-revision)"
-  for rank in "${spark_worker_ranks[@]}"; do
-    host="$(get "SPARK_${rank}_HOST")"
-    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<'STAGE' ||
+  spark_stage_script="$(declare -f release_wip_tree_digest release_publish_wip_layout release_prune_stale_wip_layouts; cat <<'STAGE'
 set -euo pipefail
 slot="$1" image="$2" pinned="$3"
 container="$4" layout_slot="$5"
@@ -3585,27 +3644,53 @@ wip_cp() { # slot files come from the container when it exists, else from the WI
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   registry="${image%%/*}"
   [[ "$image" == */* && ( "$registry" == *.* || "$registry" == *:* || "$registry" == localhost ) ]] || { echo "missing local dev image $image" >&2; exit 1; }
-  docker pull "$image"
+  docker pull "$image" >&2
 fi
-layout="$cache_root/wip-run/$layout_slot" raw="$cache_root/wip-run/$layout_slot.tmp/raw"
-rm -rf "$layout.tmp" && mkdir -p "$raw" "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
+layout_base="$cache_root/wip-run/$layout_slot"
+parent="$(dirname "$layout_base")"
+base="$(basename "$layout_base")"
+mkdir -p "$parent"
+tmp_dir="$(mktemp -d "$parent/.${base}.stage-XXXXXX.tmp")"
+chmod 0755 "$tmp_dir"
+trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
+raw="$tmp_dir/.raw"
+mkdir -p "$raw" "$tmp_dir/bin" "$tmp_dir/lib" "$tmp_dir/share"
 wip_cp "slots/$slot/spark-expert/workspace/.cuteafd-wip/." "$raw/"
 wip_cp "slots/$slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/"
-mv "$raw/cuteafd" "$layout.tmp/bin/cuteafd"
-mv "$raw/libcuteafd_native.so" "$layout.tmp/lib/"
-[[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$layout.tmp/lib/exl3"
-[[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$layout.tmp/lib/fp8"
-mv "$raw/"* "$layout.tmp/share/"
-mkdir -p "$layout.tmp/source/third_party" "$layout.tmp/source/scripts/build"
+mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
+mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
+if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
+[[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
+[[ ! -d "$raw/fp8" ]] || mv "$raw/fp8" "$tmp_dir/lib/fp8"
+mv "$raw/"* "$tmp_dir/share/"
+mkdir -p "$tmp_dir/source/third_party" "$tmp_dir/source/scripts/build"
 slot_source="slots/$slot/spark-expert/workspace"
-wip_cp "$slot_source/third_party/sparkinfer" "$layout.tmp/source/third_party/"
-wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$layout.tmp/source/third_party/"
-wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$layout.tmp/source/scripts/build/"
-python3 "$layout.tmp/source/scripts/build/verify-sparkinfer-source.py" \
-  --source "$layout.tmp/source/third_party/sparkinfer" --lock "$layout.tmp/source/third_party/sparkinfer.lock.json"
-rm -rf "$raw" "$layout" && mv "$layout.tmp" "$layout"
+wip_cp "$slot_source/third_party/sparkinfer" "$tmp_dir/source/third_party/"
+wip_cp "$slot_source/third_party/sparkinfer.lock.json" "$tmp_dir/source/third_party/"
+wip_cp "$slot_source/scripts/build/verify-sparkinfer-source.py" "$tmp_dir/source/scripts/build/"
+PYTHONDONTWRITEBYTECODE=1 python3 "$tmp_dir/source/scripts/build/verify-sparkinfer-source.py" \
+  --source "$tmp_dir/source/third_party/sparkinfer" --lock "$tmp_dir/source/third_party/sparkinfer.lock.json" >&2
+rm -rf "$raw"
+digest="$(release_wip_tree_digest "$tmp_dir")"
+target="${layout_base}-${digest}"
+release_publish_wip_layout "$tmp_dir" "$target"
+tmp_dir=""
+release_prune_stale_wip_layouts "$parent" "$base" "$target" || true
+printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${layout_slot}-${digest}"
 STAGE
+)"
+  for rank in "${spark_worker_ranks[@]}"; do
+    host="$(get "SPARK_${rank}_HOST")"
+    stage_out="$(ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<<"$spark_stage_script")" ||
       { echo "$host: WIP slot $wip_slot is not staged (build it with ./wip.sh --slot $wip_slot)" >&2; exit 1; }
+    staged_slot="$(printf '%s\n' "$stage_out" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p' | tail -n 1)"
+    if [[ -n "$staged_slot" ]]; then
+      staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}-"}"
+      [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}-"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+        { echo "$host: unexpected WIP staged layout: $staged_slot" >&2; exit 1; }
+      spark_wip_layout_slot[$rank]="$staged_slot"
+    fi
   done
 fi
 worker_pids=()
@@ -3639,8 +3724,18 @@ for rank in "${spark_worker_ranks[@]}"; do
   ((${#RELEASE_PROFILE_ARGS[@]} == 0)) || worker_profile=" $(printf '%q ' "${RELEASE_PROFILE_ARGS[@]}")"
   ((${#spark_profile_wrapper[@]} == 0)) || worker_wrapper="$(printf '%q ' "${spark_profile_wrapper[@]}")"
   [[ -z "$(get PROFILE_DIR)" ]] || worker_prep="mkdir -p $(printf '%q' "$(get PROFILE_DIR)") && release_require_writable_state $(printf '%q' "$(get PROFILE_DIR)") && "
+  rank_wip_worker_args=""
+  if [[ -n "$wip_slot" ]]; then
+    rank_layout_slot="${spark_wip_layout_slot[$rank]:-$WIP_LAYOUT_SLOT}"
+    rank_wip_worker_args="-v $(release_remote_cache_root)/wip-run/$rank_layout_slot/bin:/opt/cuteafd/bin:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/lib:/opt/cuteafd/lib:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/share:/opt/cuteafd/share:ro \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
+      -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
+  fi
   ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
-    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $wip_worker_args $device_map_env$worker_profile \
+    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
     \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
     ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
     $expert_args $encoder_args >/dev/null" &

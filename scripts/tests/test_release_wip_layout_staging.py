@@ -1,0 +1,927 @@
+"""Regression tests for #569: safe WIP staging and non-mutating --dry-run.
+
+Verifies that:
+1. --dry-run (non-V4.1 and DeepSeek V4.1, including remote Spark preflight)
+   never creates, deletes, or modifies anything under caches/wip-run/ and cleans
+   up its private ephemeral staging directory on exit (both success and error).
+2. release_stage_wip_layout publishes immutable content-addressed directories
+   (serve-<inst>-<16hex>) via atomic rename without deleting or overwriting
+   existing staged layouts in place across repeated, modified, or concurrent calls.
+3. Remote Spark staging scripts (non-V4.1 STAGE and DeepSeek V4.1 REMOTE)
+   publish immutable directories and pass the exact staged layout to worker launch.
+4. Opportunistic stale-layout pruning protects active/stopped container mounts
+   and fresh layouts, fails closed when Docker is unavailable, and cleans old
+   unmounted siblings cleanly; cache-gc also handles content-addressed layouts.
+5. scripts/bench/wip-cards.py stop_memory_worker accepts both legacy and
+   content-addressed mount paths while still refusing foreign workers.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from launcher_sandbox import (
+    copy_input,
+    fake_deployment_memory_layout,
+    fake_gpus,
+    fake_nvidia_smi,
+    serialized_stub_log,
+    stub_cuda_capacity,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+COMMON = ROOT / "scripts/lib/release-common.sh"
+CACHE_GC = ROOT / "scripts/dev/cache-gc"
+WIP_CARDS = ROOT / "scripts/bench/wip-cards.py"
+
+
+def _load_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def _make_wip_slot(
+    wip_root: Path,
+    slot: str,
+    role: str = "coordinator",
+    *,
+    entrypoint_body: str = "#!/usr/bin/env bash\n# v1\nexec \"$@\"\n",
+    native_bytes: bytes = b"ELF-fake-native-v1\n",
+    programs_json: str = '{"programs": []}\n',
+    verify_ok: bool = True,
+) -> Path:
+    ws = wip_root / "slots" / slot / role / "workspace"
+    art = ws / ".cuteafd-wip"
+    art.mkdir(parents=True, exist_ok=True)
+    cuteafd = art / "cuteafd"
+    cuteafd.write_text("#!/usr/bin/env bash\nexit 0\n")
+    cuteafd.chmod(0o755)
+    (art / "libcuteafd_native.so").write_bytes(native_bytes)
+    (art / "PROGRAMS.json").write_text(programs_json)
+    docker_dir = ws / "docker"
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    ep = docker_dir / "release-entrypoint.sh"
+    ep.write_text(entrypoint_body)
+    ep.chmod(0o755)
+    sp = ws / "third_party" / "sparkinfer"
+    sp.mkdir(parents=True, exist_ok=True)
+    (sp / "marker.txt").write_text("sparkinfer-fixture\n")
+    (ws / "third_party" / "sparkinfer.lock.json").write_text(
+        json.dumps({"revision": "test-pin", "ok": verify_ok}) + "\n"
+    )
+    sb = ws / "scripts" / "build"
+    sb.mkdir(parents=True, exist_ok=True)
+    verifier = sb / "verify-sparkinfer-source.py"
+    verifier.write_text(
+        "import json, pathlib, sys\n"
+        "lock = pathlib.Path(sys.argv[sys.argv.index('--lock') + 1])\n"
+        "data = json.loads(lock.read_text())\n"
+        "if not data.get('ok', True):\n"
+        "    sys.stderr.write('sparkinfer verification failed\\n')\n"
+        "    sys.exit(2)\n"
+        "print('verified SparkInfer revision=' + data.get('revision', 'test-pin'))\n"
+    )
+    return ws
+
+
+def _seed_live_layout(layout_dir: Path, sentinel_text: str = "live-sentinel-v0\n") -> dict[str, tuple[int, int, int]]:
+    """Create a realistic staged layout directory and return {rel: (dev, ino, mtime_ns)}."""
+    for sub in ("bin", "lib", "share", "source/third_party"):
+        (layout_dir / sub).mkdir(parents=True, exist_ok=True)
+    (layout_dir / "bin/cuteafd").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (layout_dir / "bin/cuteafd").chmod(0o755)
+    (layout_dir / "lib/libcuteafd_native.so").write_bytes(b"live-native\n")
+    (layout_dir / "share/release-entrypoint.sh").write_text("#!/usr/bin/env bash\n# live\nexec \"$@\"\n")
+    (layout_dir / "share/release-entrypoint.sh").chmod(0o755)
+    (layout_dir / "share/LIVE_SENTINEL").write_text(sentinel_text)
+    (layout_dir / "source/third_party/sparkinfer.lock.json").write_text('{"revision":"live"}\n')
+    return _snapshot_tree(layout_dir)
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[int, int, int]]:
+    snap: dict[str, tuple[int, int, int]] = {}
+    for cur, dirs, files in os.walk(root):
+        dirs.sort()
+        files.sort()
+        cur_p = Path(cur)
+        rel = "." if cur_p == root else str(cur_p.relative_to(root))
+        st = cur_p.lstat()
+        snap[rel] = (st.st_dev, st.st_ino, st.st_mtime_ns)
+        for name in files:
+            fp = cur_p / name
+            fst = fp.lstat()
+            snap[str(fp.relative_to(root))] = (fst.st_dev, fst.st_ino, fst.st_mtime_ns)
+    return snap
+
+
+def _stage_via_common(
+    cache_root: Path,
+    wip_root: Path,
+    slot: str,
+    layout_base: Path,
+    *,
+    role: str = "coordinator",
+    container: str = "cuteafd-coordinator-wip-absent",
+    extra_bin: Path | None = None,
+    ephemeral: bool = False,
+    tmpdir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "CUTEAFD_CACHE_ROOT": str(cache_root),
+        "WIP_ROOT": str(wip_root),
+    }
+    if tmpdir is not None:
+        env["TMPDIR"] = str(tmpdir)
+    if extra_bin is not None:
+        env["PATH"] = f"{extra_bin}:{env['PATH']}"
+    if ephemeral:
+        body = (
+            'set -euo pipefail\n'
+            'source "$1"\n'
+            'release_stage_wip_ephemeral "$2" "$3" "$4"\n'
+            'printf "LAYOUT=%s\\n" "$RELEASE_WIP_LAYOUT"\n'
+        )
+        args = ["bash", "-c", body, "test", str(COMMON), container, slot, role]
+    else:
+        body = (
+            'set -euo pipefail\n'
+            'source "$1"\n'
+            'release_stage_wip_layout "$2" "$3" "$4" "$5"\n'
+            'printf "LAYOUT=%s\\nDIGEST=%s\\n" "$RELEASE_WIP_LAYOUT" "$RELEASE_WIP_LAYOUT_DIGEST"\n'
+        )
+        args = ["bash", "-c", body, "test", str(COMMON), container, slot, role, str(layout_base)]
+    return subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _parse_kv(stdout: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+
+def _make_stub_docker(bin_dir: Path, *, inspect_fail: bool = True, ps_stdout: str = "", mounts: list[str] | None = None) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    mounts_text = "\\n".join(mounts or [])
+    script = (
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        f'  container) exit {1 if inspect_fail else 0} ;;\n'
+        '  ps)\n'
+        f'    printf "%b" {shlex.quote(ps_stdout)}\n'
+        '    exit 0 ;;\n'
+        '  inspect)\n'
+        f'    printf "%b" {shlex.quote(mounts_text + ("\\n" if mounts_text else ""))}\n'
+        '    exit 0 ;;\n'
+        '  *) exit 0 ;;\n'
+        'esac\n'
+    )
+    path = bin_dir / "docker"
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+def _setup_launcher_sandbox(
+    tmp_path: Path,
+    *,
+    family: str = "qwen4",
+    spark_count: int = 0,
+    slot: str = "slot-569",
+    instance: str = "inst569",
+    wip_instance: str = "w569",
+    execute_remote_stage: bool = False,
+) -> dict[str, Path]:
+    repo = tmp_path / "repo"
+    for sub in ("scripts/launch", "scripts/lib", "scripts/build", "docker"):
+        (repo / sub).mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "scripts/launch/run-family.sh",
+        "scripts/launch/preflight-native-media.py",
+        "scripts/launch/preflight-fp8-bf16.py",
+        "scripts/launch/preflight-spark-packages.py",
+        "scripts/launch/spark-memory-probe.py",
+        "scripts/lib/checkpoint-family.py",
+        "scripts/lib/release-common.sh",
+        "scripts/lib/cdi-gpus.sh",
+        "scripts/lib/coordinator-gpus.py",
+    ):
+        copy_input(ROOT / rel, repo / rel)
+    stub_cuda_capacity(repo / "scripts/lib/release-common.sh", 96 << 30)
+    (repo / "scripts/build/verify-sparkinfer-source.py").write_text("print('test-pin')\n")
+    (repo / "docker/seccomp-code-bench.json").write_text("{}\n")
+
+    native_v41 = family == "deepseek_v41"
+    if native_v41:
+        prog = Path("rust/crates/cuteafd-core/src/coordinator_programs.rs")
+        (repo / prog.parent).mkdir(parents=True, exist_ok=True)
+        copy_input(ROOT / prog, repo / prog)
+
+    hf = tmp_path / "hf"
+    if native_v41:
+        model_id = "deepseek-ai/DeepSeek-V4.1-Flash"
+        rev = "a" * 40
+        cfg_json = {"model_type": "deepseek_v41", "num_hidden_layers": 42, "first_k_dense_replace": 2}
+    else:
+        model_id = "test/qwen4-model"
+        rev = "b" * 40
+        cfg_json = {
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "num_hidden_layers": 2,
+                "mtp_num_hidden_layers": 1,
+                "layer_types": ["linear_attention", "full_attention"],
+            },
+        }
+    snap = hf / "hub" / f"models--{model_id.replace('/', '--')}" / "snapshots" / rev
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "config.json").write_text(json.dumps(cfg_json))
+    refs = snap.parent.parent / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "main").write_text(rev + "\n")
+
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    cache_root = home / "Developer/cuteafd/peerswarm.state/caches"
+    wip_root = cache_root / "builds" / f"wip-{wip_instance}"
+    _make_wip_slot(wip_root, slot, "coordinator")
+
+    spark_home = tmp_path / "spark-home"
+    spark_cache = spark_home / "Developer/cuteafd/peerswarm.state/caches"
+    spark_wip_root = spark_cache / "builds" / f"wip-{wip_instance}"
+    _make_wip_slot(spark_wip_root, slot, "spark-expert")
+
+    # Record WIP slot metadata so release_wip_slot_instance resolves WIP_INSTANCE.
+    slots_meta = cache_root / "wip-slots" / wip_instance
+    slots_meta.mkdir(parents=True, exist_ok=True)
+    meta_payload = json.dumps({"slot": slot, "wip_instance": wip_instance})
+    (slots_meta / f"{slot}.json").write_text(meta_payload)
+    (cache_root / "wip-slots" / f"{slot}.json").write_text(meta_payload)
+
+    dryrun_tmp = tmp_path / "dryrun-tmp"
+    dryrun_tmp.mkdir(parents=True, exist_ok=True)
+    spark_tmp = tmp_path / "spark-tmp"
+    spark_tmp.mkdir(parents=True, exist_ok=True)
+
+    # Deployment plan stub matching launcher expectations.
+    plan_stub = tmp_path / "plan-stub.py"
+    import inspect
+    layout_src = inspect.getsource(fake_deployment_memory_layout)
+    plan_stub.write_text(
+        "import json, sys\n"
+        + layout_src
+        + "\nargs = sys.argv[1:]\n"
+        f"native_v41 = {native_v41!r}\n"
+        f"ranks = {spark_count!r}\n"
+        f"family = {family!r}\n"
+        "peers = [f'10.0.0.{i+1}:18080' for i in range(ranks)]\n"
+        "roles = [{'rank': i, 'experts': True, 'layers': [], 'encoder': None, 'audio_encoder': None, "
+        "'drafter': None} for i in range(ranks)]\n"
+        "mem = fake_deployment_memory_layout(1, ranks)\n"
+        "plan = {\n"
+        "  'version': 1, 'family': family, 'executable': True, 'wip_launchable': True,\n"
+        "  'rtx_gpus': 1, 'spark_ranks': ranks, 'spark_expert_world': ranks, 'peers': peers, 'spark_roles': roles,\n"
+        "  'spark_admission': 'coordinator_authoritative',\n"
+        "  'launch': {'family': family, 'first_expert_layer': 2, 'last_expert_layer': 39},\n"
+        "  'topology': {'tp': max(ranks, 1)},\n"
+        "  'speculator': 'off', 'decode_lanes': 1, 'decode_rows': 64,\n"
+        "  'prefill_unit_rows': 4096, 'prefill_waves': 1, 'prefill_span_rows': 4096, 'prefill_reserve_rows': 8192,\n"
+        "  'admission': {'admitted_concurrency': 4, 'kv_pool_size': '16GiB', 'max_context_tokens': 32768, 'memory_policy': {}},\n"
+        "  'resolved_settings': {'coordinator_weight_budget_gib': {'value': 80.0, 'provenance': 'auto'}},\n"
+        "  'artifact_requirements': {'spark_packages': {}, 'spark_tp_role': None},\n"
+        "  'memory_layout': mem,\n"
+        "  'report': {'fits': True, 'placement_supported': True, 'admitted_concurrency': 4, 'pool_tokens': 65536, "
+        "'spark_ranks': ranks, 'memory_layout': mem},\n"
+        "}\n"
+        "print(json.dumps(plan))\n"
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub_log = serialized_stub_log(tmp_path / "stub-stderr.lock")
+
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        + stub_log
+        + 'case "$*" in\n'
+        + '  *" plan "*"--deployment"*|*" plan "*"--resolve-settings-only"*) exec python3 "$STUB_PLAN" "$@" ;;\n'
+        + '  *"/opt/cuteafd-serve-probe"*) exit 0 ;;\n'
+        + '  "container inspect"*) exit 1 ;;\n'
+        + '  "image inspect"*) echo test-pin; exit 0 ;;\n'
+        + '  "info"*) exit 0 ;;\n'
+        + '  inspect*State.Status*) echo running; exit 0 ;;\n'
+        + '  "inspect "*) exit 1 ;;\n'
+        + '  "ps -q"*) echo deadbeef0001; exit 0 ;;\n'
+        + '  "ps -aq"*) exit 0 ;;\n'
+        + '  *) exit 0 ;;\n'
+        + 'esac\n'
+    )
+    docker_stub.chmod(0o755)
+
+    ssh_stub = bin_dir / "ssh"
+    if execute_remote_stage:
+        # Execute remote bash -s -- staging/preflight scripts against spark_home/spark_tmp,
+        # while stubbing other remote commands (docker logs, ss, docker run -d, etc.).
+        ssh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            + stub_log
+            + 'if [[ "$*" == *"python3 -I -"* ]]; then\n'
+            + '  echo \'{"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": false}\'\n'
+            + '  exit 0\n'
+            + 'fi\n'
+            + 'if [[ "$*" == *"docker logs"* ]]; then\n'
+            + '  echo "worker bootstrap ready"\n'
+            + '  exit 0\n'
+            + 'fi\n'
+            + 'if [[ "$*" == *"docker ps -q"* ]]; then\n'
+            + '  echo deadbeef0002\n'
+            + '  exit 0\n'
+            + 'fi\n'
+            + 'if [[ "$*" == *"State.Status"* ]]; then\n'
+            + '  echo running\n'
+            + '  exit 0\n'
+            + 'fi\n'
+            + 'if [[ "$*" == *"bash -s --"* ]]; then\n'
+            + '  args=()\n'
+            + '  while [[ $# -gt 0 ]]; do\n'
+            + '    case "$1" in\n'
+            + '      -o) shift 2 ;;\n'
+            + '      -T|-n) shift ;;\n'
+            + '      *) break ;;\n'
+            + '    esac\n'
+            + '  done\n'
+            + '  shift # host\n'
+            + '  # Emulate OpenSSH remote shell expansion of $HOME in argv.\n'
+            + '  HOME="$STUB_SPARK_HOME" TMPDIR="$STUB_SPARK_TMPDIR" exec bash -c "$*"\n'
+            + 'fi\n'
+            + 'exit 0\n'
+        )
+    else:
+        ssh_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            + stub_log
+            + 'case "$*" in\n'
+            + '  *"python3 -I -"*) echo \'{"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": false}\'; exit 0 ;;\n'
+            + '  *"docker logs"*) echo "worker bootstrap ready"; exit 0 ;;\n'
+            + '  *"docker ps -q"*) echo deadbeef0002; exit 0 ;;\n'
+            + '  *"State.Status"*) echo running; exit 0 ;;\n'
+            + 'esac\n'
+            + 'exit 0\n'
+        )
+    ssh_stub.chmod(0o755)
+
+    (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (bin_dir / "ss").chmod(0o755)
+    served = "deepseek-ai/DeepSeek-V4.1-Flash" if native_v41 else "test/qwen4-model"
+    (bin_dir / "curl").write_text(
+        f'#!/usr/bin/env bash\nprintf \'%s\\n\' \'{{"object":"list","data":[{{"id":"{served}"}}]}}\'\n'
+    )
+    (bin_dir / "curl").chmod(0o755)
+    fake_nvidia_smi(bin_dir)
+
+    cfg = tmp_path / "launch.config"
+    lines = [
+        f"MODEL_ID={model_id}",
+        f"MODEL_REVISION={rev}",
+        f"INSTANCE={instance}",
+        f"WIP_INSTANCE={wip_instance}",
+        f"WIP_ROOT={wip_root}",
+        "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
+        "COORDINATOR_DOCKER_DEV=cuteafd-coordinator-dev:test",
+        "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
+        "SPARK_EXPERT_DOCKER_DEV=cuteafd-spark-expert-dev:test",
+        "RTX_GPUS=1",
+        f"SPARK_COUNT={spark_count}",
+        "SPECULATOR=off",
+        "VISION=off",
+        "AUDIO=off",
+        "ADDR=127.0.0.1:18999",
+        "EXPERT_PORT=18080",
+    ]
+    if not native_v41 and spark_count == 0:
+        lines.append("EXPERT_BACKEND=local")
+    for rank in range(spark_count):
+        lines.append(f"SPARK_{rank}_HOST=h{rank}")
+        lines.append(f"SPARK_{rank}_LANE_A=10.0.0.{rank + 1}")
+        if native_v41:
+            lines.append(f"SPARK_{rank}_LANE_B=10.0.1.{rank + 1}")
+    cfg.write_text("\n".join(lines) + "\n")
+
+    return {
+        "repo": repo,
+        "hf": hf,
+        "home": home,
+        "cache_root": cache_root,
+        "wip_root": wip_root,
+        "spark_home": spark_home,
+        "spark_cache": spark_cache,
+        "spark_wip_root": spark_wip_root,
+        "dryrun_tmp": dryrun_tmp,
+        "spark_tmp": spark_tmp,
+        "bin_dir": bin_dir,
+        "plan_stub": plan_stub,
+        "config": cfg,
+    }
+
+
+def _run_launcher(
+    sb: dict[str, Path],
+    *extra_args: str,
+    slot: str = "slot-569",
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "HOME": str(sb["home"]),
+        "HF_HOME": str(sb["hf"]),
+        "CUTEAFD_NAMESPACE_ROOT": str(sb["hf"].parent / "absent-namespace"),
+        "CUTEAFD_CACHE_ROOT": str(sb["cache_root"]),
+        "TMPDIR": str(sb["dryrun_tmp"]),
+        "PATH": f"{sb['bin_dir']}:{os.environ['PATH']}",
+        "FAKE_GPUS": json.dumps(fake_gpus(1)),
+        "STUB_PLAN": str(sb["plan_stub"]),
+        "STUB_SPARK_HOME": str(sb["spark_home"]),
+        "STUB_SPARK_TMPDIR": str(sb["spark_tmp"]),
+    }
+    return subprocess.run(
+        [
+            "bash",
+            str(sb["repo"] / "scripts/launch/run-family.sh"),
+            "--config",
+            str(sb["config"]),
+            "--wip",
+            slot,
+            *extra_args,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_dry_run_never_touches_live_wip_layout_and_cleans_ephemeral_tmp(tmp_path):
+    """Test 1a: non-V4.1 --dry-run leaves live wip-run dirs/inodes/sentinels untouched."""
+    sb = _setup_launcher_sandbox(tmp_path, family="qwen4", spark_count=0)
+    wip_run = sb["cache_root"] / "wip-run"
+    legacy_live = wip_run / "w569" / "slot-569" / "serve-inst569"
+    hashed_live = wip_run / "w569" / "slot-569" / "serve-inst569-0123456789abcdef"
+    _seed_live_layout(legacy_live, "legacy-sentinel\n")
+    _seed_live_layout(hashed_live, "hashed-sentinel\n")
+    before = _snapshot_tree(wip_run)
+
+    result = _run_launcher(sb, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert _snapshot_tree(wip_run) == before, "wip-run was mutated by --dry-run!"
+    assert (legacy_live / "share/LIVE_SENTINEL").read_text() == "legacy-sentinel\n"
+    assert (hashed_live / "share/LIVE_SENTINEL").read_text() == "hashed-sentinel\n"
+    # Private ephemeral dry-run staging dir must be removed on exit.
+    assert list(sb["dryrun_tmp"].iterdir()) == [], f"leaked dry-run tmp: {list(sb['dryrun_tmp'].iterdir())}"
+    # The planner container must have mounted the ephemeral dir, not wip-run/.
+    plan_lines = [line for line in result.stderr.splitlines() if " plan " in line]
+    assert plan_lines, result.stderr
+    assert str(wip_run) not in plan_lines[0]
+    assert str(sb["dryrun_tmp"]) in plan_lines[0]
+
+
+def test_dry_run_cleans_ephemeral_tmp_on_failure_and_never_touches_wip_run(tmp_path):
+    """Test 1b: failing --dry-run (bad SparkInfer lock) still cleans up and leaves wip-run untouched."""
+    sb = _setup_launcher_sandbox(tmp_path, family="qwen4", spark_count=0)
+    _make_wip_slot(sb["wip_root"], "slot-569", "coordinator", verify_ok=False)
+    wip_run = sb["cache_root"] / "wip-run"
+    live = wip_run / "w569" / "slot-569" / "serve-inst569"
+    _seed_live_layout(live)
+    before = _snapshot_tree(wip_run)
+
+    result = _run_launcher(sb, "--dry-run")
+    assert result.returncode != 0
+    assert _snapshot_tree(wip_run) == before
+    assert list(sb["dryrun_tmp"].iterdir()) == []
+
+
+def test_v41_dry_run_leaves_coordinator_and_remote_spark_wip_run_untouched(tmp_path):
+    """Test 1c: DeepSeek V4.1 --dry-run never touches coordinator OR Spark wip-run/."""
+    sb = _setup_launcher_sandbox(
+        tmp_path,
+        family="deepseek_v41",
+        spark_count=1,
+        execute_remote_stage=True,
+    )
+    coord_wip_run = sb["cache_root"] / "wip-run"
+    spark_wip_run = sb["spark_cache"] / "wip-run"
+    _seed_live_layout(coord_wip_run / "w569" / "slot-569" / "serve-inst569", "coord-live\n")
+    _seed_live_layout(spark_wip_run / "w569" / "slot-569" / "serve-inst569", "spark-live\n")
+    before_coord = _snapshot_tree(coord_wip_run)
+    before_spark = _snapshot_tree(spark_wip_run)
+
+    result = _run_launcher(sb, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "Dry-run checks passed for native V4.1" in result.stdout
+    assert _snapshot_tree(coord_wip_run) == before_coord, "V4.1 --dry-run mutated coordinator wip-run!"
+    assert _snapshot_tree(spark_wip_run) == before_spark, "V4.1 --dry-run mutated remote Spark wip-run!"
+    assert list(sb["dryrun_tmp"].iterdir()) == []
+    assert list(sb["spark_tmp"].iterdir()) == []
+
+
+def test_release_stage_wip_layout_immutable_same_and_changed_content(tmp_path):
+    """Test 2a/2b: repeated & changed staging never deletes/replaces existing layouts in place."""
+    cache = tmp_path / "caches"
+    wip_root = cache / "builds" / "wip-t"
+    bin_dir = tmp_path / "bin"
+    _make_stub_docker(bin_dir, inspect_fail=True)
+    _make_wip_slot(wip_root, "slot-a", entrypoint_body="#!/usr/bin/env bash\n# rev-1\nexec \"$@\"\n")
+
+    layout_base = cache / "wip-run" / "t" / "slot-a" / "serve-inst"
+    # Pre-seed a legacy serve-inst directory to prove staging never deletes legacy mounts either.
+    legacy_snap = _seed_live_layout(layout_base, "legacy-still-mounted\n")
+
+    # 1st staging call (content v1).
+    r1 = _stage_via_common(cache, wip_root, "slot-a", layout_base, extra_bin=bin_dir)
+    assert r1.returncode == 0, r1.stderr
+    kv1 = _parse_kv(r1.stdout)
+    p1 = Path(kv1["LAYOUT"])
+    d1 = kv1["DIGEST"]
+    assert re.fullmatch(r"[0-9a-f]{16}", d1)
+    assert p1 == Path(f"{layout_base}-{d1}")
+    assert (p1 / "share/release-entrypoint.sh").read_text().splitlines()[1] == "# rev-1"
+    # Legacy serve-inst is completely untouched.
+    assert _snapshot_tree(layout_base) == legacy_snap
+
+    inodes_1 = {
+        rel: (p1 / rel).lstat().st_ino
+        for rel in ("bin/cuteafd", "lib/libcuteafd_native.so", "share/release-entrypoint.sh", "share/PROGRAMS.json")
+    }
+    dir_ino_1 = p1.lstat().st_ino
+
+    # 2nd staging call (identical content v1) -> reuses p1 with identical inodes.
+    r2 = _stage_via_common(cache, wip_root, "slot-a", layout_base, extra_bin=bin_dir)
+    assert r2.returncode == 0, r2.stderr
+    kv2 = _parse_kv(r2.stdout)
+    assert kv2["LAYOUT"] == str(p1)
+    assert kv2["DIGEST"] == d1
+    assert p1.lstat().st_ino == dir_ino_1
+    for rel, orig_ino in inodes_1.items():
+        assert (p1 / rel).lstat().st_ino == orig_ino, f"inode of {rel} changed on idempotent restage!"
+
+    # 3rd staging call (modified content v2) -> creates new p3, leaves p1 intact & readable!
+    _make_wip_slot(
+        wip_root,
+        "slot-a",
+        entrypoint_body="#!/usr/bin/env bash\n# rev-2\nexec \"$@\"\n",
+        native_bytes=b"ELF-fake-native-v2\n",
+    )
+    r3 = _stage_via_common(cache, wip_root, "slot-a", layout_base, extra_bin=bin_dir)
+    assert r3.returncode == 0, r3.stderr
+    kv3 = _parse_kv(r3.stdout)
+    p3 = Path(kv3["LAYOUT"])
+    d3 = kv3["DIGEST"]
+    assert d3 != d1
+    assert p3 == Path(f"{layout_base}-{d3}")
+    assert (p3 / "share/release-entrypoint.sh").read_text().splitlines()[1] == "# rev-2"
+    # p1 MUST still exist with every original inode and byte intact!
+    assert p1.lstat().st_ino == dir_ino_1
+    assert (p1 / "share/release-entrypoint.sh").read_text().splitlines()[1] == "# rev-1"
+    for rel, orig_ino in inodes_1.items():
+        assert (p1 / rel).lstat().st_ino == orig_ino, f"inode of {rel} in old layout changed!"
+    assert _snapshot_tree(layout_base) == legacy_snap
+    # No stray .tmp staging dirs left behind.
+    assert not [p for p in layout_base.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_release_stage_wip_layout_concurrent_calls_preserve_inodes(tmp_path):
+    """Test 2c: overlapping concurrent release_stage_wip_layout calls never race or corrupt mounts."""
+    cache = tmp_path / "caches"
+    wip_root = cache / "builds" / "wip-conc"
+    bin_dir = tmp_path / "bin"
+    _make_stub_docker(bin_dir, inspect_fail=True)
+    _make_wip_slot(wip_root, "slot-c", entrypoint_body="#!/usr/bin/env bash\n# conc-v1\nexec \"$@\"\n")
+    layout_base = cache / "wip-run" / "conc" / "slot-c" / "serve-inst"
+
+    # Race 6 concurrent staging calls against an initially empty target directory.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda _: _stage_via_common(cache, wip_root, "slot-c", layout_base, extra_bin=bin_dir),
+                range(6),
+            )
+        )
+    for res in results:
+        assert res.returncode == 0, res.stderr
+    paths = {_parse_kv(res.stdout)["LAYOUT"] for res in results}
+    assert len(paths) == 1
+    first_layout = Path(next(iter(paths)))
+    first_ep = first_layout / "share/release-entrypoint.sh"
+    orig_ino = first_ep.lstat().st_ino
+
+    # Continuously poll the live mounted file while another 6 concurrent calls run
+    # (including after mutating slot content mid-flight).
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def live_container_reader():
+        while not stop.is_set():
+            try:
+                st = first_ep.lstat()
+                if st.st_ino != orig_ino:
+                    errors.append(f"inode changed: {orig_ino} -> {st.st_ino}")
+                    return
+                if "# conc-v1" not in first_ep.read_text():
+                    errors.append("content corrupted")
+                    return
+            except OSError as exc:
+                errors.append(f"live mount disappeared: {exc}")
+                return
+
+    reader = threading.Thread(target=live_container_reader)
+    reader.start()
+    try:
+        _make_wip_slot(wip_root, "slot-c", entrypoint_body="#!/usr/bin/env bash\n# conc-v2\nexec \"$@\"\n")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            wave2 = list(
+                pool.map(
+                    lambda _: _stage_via_common(cache, wip_root, "slot-c", layout_base, extra_bin=bin_dir),
+                    range(6),
+                )
+            )
+        for res in wave2:
+            assert res.returncode == 0, res.stderr
+    finally:
+        stop.set()
+        reader.join(timeout=10)
+
+    assert not errors, errors
+    assert first_ep.lstat().st_ino == orig_ino
+    assert not [p for p in layout_base.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_concurrent_dry_run_and_relaunch_keep_live_mounted_layout_healthy(tmp_path):
+    """Test 3: real launch mounts immutable dir; concurrent --dry-run + modified relaunch keep it healthy."""
+    sb = _setup_launcher_sandbox(tmp_path, family="qwen4", spark_count=0)
+
+    # First real launch stages content-addressed layout and mounts it in docker run -d.
+    live_launch = _run_launcher(sb)
+    assert live_launch.returncode == 0, live_launch.stderr
+    coord_runs = [line for line in live_launch.stderr.splitlines() if line.startswith("docker run -d ")]
+    assert len(coord_runs) == 1, live_launch.stderr
+    m = re.search(r"-v ([^ ]+)/share:/opt/cuteafd/share:ro", coord_runs[0])
+    assert m, coord_runs[0]
+    mounted_layout = Path(m.group(1))
+    assert re.fullmatch(r"serve-inst569-[0-9a-f]{16}", mounted_layout.name), mounted_layout
+    ep = mounted_layout / "share/release-entrypoint.sh"
+    orig_ino = ep.lstat().st_ino
+
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def monitor():
+        while not stop.is_set():
+            try:
+                if ep.lstat().st_ino != orig_ino or "# v1" not in ep.read_text():
+                    errors.append("mounted entrypoint changed or corrupted")
+                    return
+            except OSError as exc:
+                errors.append(f"mounted entrypoint vanished: {exc}")
+                return
+
+    t = threading.Thread(target=monitor)
+    t.start()
+    try:
+        # Run overlapping --dry-run calls and a relaunch after modifying the slot.
+        _make_wip_slot(sb["wip_root"], "slot-569", "coordinator", entrypoint_body="#!/usr/bin/env bash\n# v2\nexec \"$@\"\n")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_run_launcher, sb, "--dry-run") for _ in range(3)]
+            futs.append(pool.submit(_run_launcher, sb))
+            results = [f.result() for f in futs]
+        for res in results:
+            assert res.returncode == 0, res.stderr
+    finally:
+        stop.set()
+        t.join(timeout=10)
+
+    assert not errors, errors
+    assert ep.lstat().st_ino == orig_ino
+    assert "# v1" in ep.read_text()
+    assert list(sb["dryrun_tmp"].iterdir()) == []
+
+
+@pytest.mark.parametrize("family", ["qwen4", "deepseek_v41"])
+def test_remote_spark_staging_is_content_addressed_and_immutable(tmp_path, family):
+    """Test 4: both non-V4.1 and V4.1 remote Spark staging mount immutable dirs without rm -rf."""
+    sb = _setup_launcher_sandbox(
+        tmp_path,
+        family=family,
+        spark_count=1,
+        execute_remote_stage=True,
+    )
+    r1 = _run_launcher(sb)
+    assert r1.returncode == 0, r1.stderr
+
+    spark_parent = sb["spark_cache"] / "wip-run" / "w569" / "slot-569"
+    staged_1 = [p for p in spark_parent.iterdir() if re.fullmatch(r"serve-inst569-[0-9a-f]{16}", p.name)]
+    assert len(staged_1) == 1, list(spark_parent.iterdir())
+    dir_1 = staged_1[0]
+    ep_1 = dir_1 / "share/release-entrypoint.sh"
+    ino_1 = ep_1.lstat().st_ino
+    # Worker launch command must reference the exact content-addressed staged dir.
+    worker_launches = [
+        line for line in r1.stderr.splitlines()
+        if "docker run -d " in line and "cuteafd-spark-expert-h0-18080" in line and "expertd-native" in line
+    ]
+    assert worker_launches and any(f"{dir_1.name}/bin:/opt/cuteafd/bin:ro" in line for line in worker_launches), r1.stderr
+
+    # Update Spark slot and relaunch: new immutable dir is staged, old dir stays intact!
+    _make_wip_slot(
+        sb["spark_wip_root"],
+        "slot-569",
+        "spark-expert",
+        entrypoint_body="#!/usr/bin/env bash\n# spark-v2\nexec \"$@\"\n",
+    )
+    r2 = _run_launcher(sb)
+    assert r2.returncode == 0, r2.stderr
+    staged_2 = sorted(p for p in spark_parent.iterdir() if re.fullmatch(r"serve-inst569-[0-9a-f]{16}", p.name))
+    assert len(staged_2) == 2, staged_2
+    assert ep_1.exists() and ep_1.lstat().st_ino == ino_1
+    assert "# v1" in ep_1.read_text()
+    dir_2 = next(p for p in staged_2 if p != dir_1)
+    assert "# spark-v2" in (dir_2 / "share/release-entrypoint.sh").read_text()
+    worker_launches_2 = [
+        line for line in r2.stderr.splitlines()
+        if "docker run -d " in line and "cuteafd-spark-expert-h0-18080" in line and "expertd-native" in line
+    ]
+    assert worker_launches_2 and any(f"{dir_2.name}/bin:/opt/cuteafd/bin:ro" in line for line in worker_launches_2), r2.stderr
+
+
+def test_prune_stale_wip_layouts_protects_mounted_fresh_legacy_and_fails_closed(tmp_path):
+    """Test 5a: opportunistic pruning respects Docker mounts, grace window, symlinks, legacy, and fail-closed."""
+    parent = tmp_path / "wip-run" / "inst" / "slot"
+    base = "serve-x"
+    keep = parent / f"{base}-{'a' * 16}"
+    mounted_old = parent / f"{base}-{'b' * 16}"
+    unmounted_old = parent / f"{base}-{'c' * 16}"
+    fresh_sibling = parent / f"{base}-{'d' * 16}"
+    legacy_old = parent / base
+    symlink_old = parent / f"{base}-{'e' * 16}"
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "important.txt").write_text("keep\n")
+
+    for d in (keep, mounted_old, unmounted_old, fresh_sibling, legacy_old):
+        _seed_live_layout(d)
+    symlink_old.symlink_to(outside)
+
+    old_ts = time.time() - 7200
+    for d in (mounted_old, unmounted_old, legacy_old):
+        for cur, _, files in os.walk(d):
+            os.utime(cur, (old_ts, old_ts))
+            for fn in files:
+                os.utime(os.path.join(cur, fn), (old_ts, old_ts))
+
+    # First: fail-closed when docker returns non-zero (must delete nothing).
+    bin_fail = tmp_path / "bin-fail"
+    bin_fail.mkdir()
+    (bin_fail / "docker").write_text("#!/usr/bin/env bash\nexit 1\n")
+    (bin_fail / "docker").chmod(0o755)
+    run_prune = lambda b: subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1"; release_prune_stale_wip_layouts "$2" "$3" "$4" 3600',
+            "test",
+            str(COMMON),
+            str(parent),
+            base,
+            str(keep),
+        ],
+        env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_prune(bin_fail).returncode == 0
+    assert unmounted_old.exists(), "must fail closed when docker errors"
+
+    # Second: fail-closed when docker ps -aq prints non-hex garbage.
+    bin_bad = tmp_path / "bin-bad"
+    _make_stub_docker(bin_bad, ps_stdout="not-a-container-id\n")
+    assert run_prune(bin_bad).returncode == 0
+    assert unmounted_old.exists(), "must fail closed on non-hex docker ps output"
+
+    # Third: valid docker reporting mounted_old/bin mounted by a live container.
+    bin_ok = tmp_path / "bin-ok"
+    _make_stub_docker(bin_ok, ps_stdout="0123456789ab\n", mounts=[str(mounted_old / "bin")])
+    assert run_prune(bin_ok).returncode == 0
+    assert keep.exists()
+    assert mounted_old.exists(), "mounted layout was deleted!"
+    assert fresh_sibling.exists(), "fresh layout within grace window was deleted!"
+    assert legacy_old.exists(), "legacy serve-<inst> layout must not be touched by digest pruner"
+    assert symlink_old.is_symlink() and (outside / "important.txt").exists()
+    assert not unmounted_old.exists(), "stale unmounted sibling should be pruned"
+
+
+def test_cache_gc_handles_content_addressed_wip_run_layouts(tmp_path):
+    """Test 5b: scripts/dev/cache-gc discovers, protects mounted, and cleans unmounted serve-<inst>-<hex>."""
+    gc = _load_module("cache_gc_569", CACHE_GC)
+    cache = tmp_path / "cache"
+    mounted_dir = cache / "wip-run/inst/slot/serve-x-0123456789abcdef"
+    idle_dir = cache / "wip-run/inst/slot/serve-x-fedcba9876543210"
+    _seed_live_layout(mounted_dir)
+    _seed_live_layout(idle_dir)
+    old_ts = time.time() - 10 * 86400
+    for d in (mounted_dir, idle_dir):
+        for cur, _, files in os.walk(d):
+            os.utime(cur, (old_ts, old_ts))
+            for fn in files:
+                os.utime(os.path.join(cur, fn), (old_ts, old_ts))
+    os.utime(cache / "wip-run/inst/slot", (old_ts, old_ts))
+    os.utime(cache / "wip-run/inst", (old_ts, old_ts))
+
+    found = {c.path.relative_to(cache).as_posix() for c in gc.candidates(cache)}
+    assert "wip-run/inst/slot/serve-x-0123456789abcdef" in found
+    assert "wip-run/inst/slot/serve-x-fedcba9876543210" in found
+
+    bin_ok = tmp_path / "bin-gc"
+    _make_stub_docker(bin_ok, ps_stdout="abcdef012345\n", mounts=[str(mounted_dir / "share")])
+    res = subprocess.run(
+        ["python3", str(CACHE_GC), "--root", str(cache), "--days", "1", "--no-docker-prune"],
+        env={**os.environ, "PATH": f"{bin_ok}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (mounted_dir / "share/release-entrypoint.sh").exists()
+    assert not idle_dir.exists()
+
+
+def test_wip_cards_stop_memory_worker_accepts_content_addressed_and_rejects_foreign(tmp_path, monkeypatch):
+    """Test 6: wip-cards.py stop_memory_worker matches legacy + serve-<inst>-<16hex> and refuses foreign mounts."""
+    cards = _load_module("wip_cards_569", WIP_CARDS)
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, timeout=None):
+        captured.append(cmd)
+
+    monkeypatch.setattr(cards, "run", fake_run)
+    job = {
+        "entry": {
+            "run_args": ["--wip", "claude-bms483d"],
+            "set": {
+                "WIP_INSTANCE": "ch483d",
+                "INSTANCE": "ch483d",
+                "EXPERT_PORT": "18080",
+            },
+        }
+    }
+    cards.stop_memory_worker(job, "rhea")
+    assert len(captured) == 1
+    remote_argv = shlex.split(captured[0][-1])
+    # remote_argv = ['python3', '-I', '-c', program, name, layout_base]
+    program, name, layout_base = remote_argv[3], remote_argv[4], remote_argv[5]
+    assert name == "cuteafd-spark-expert-rhea-18080"
+    assert layout_base.endswith("/wip-run/ch483d/claude-bms483d/serve-ch483d")
+
+    def run_check(mount_source: str) -> subprocess.CompletedProcess[str]:
+        fake_bin = tmp_path / f"bin-{abs(hash(mount_source))}"
+        fake_bin.mkdir(exist_ok=True)
+        payload = json.dumps([{"Id": "cid123456789", "Mounts": [{"Destination": "/opt/cuteafd/bin", "Source": mount_source}]}])
+        (fake_bin / "docker").write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$1" == inspect ]]; then printf \'%s\\n\' {shlex.quote(payload)}; exit 0; fi\n'
+            'if [[ "$1" == stop ]]; then exit 0; fi\n'
+            'exit 1\n'
+        )
+        (fake_bin / "docker").chmod(0o755)
+        return subprocess.run(
+            ["python3", "-I", "-c", program, name, layout_base],
+            env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    prefix = f"/home/tj{layout_base}"
+    # Both legacy and content-addressed mounts must be accepted.
+    assert run_check(f"{prefix}/bin").returncode == 0
+    assert run_check(f"{prefix}-0123456789abcdef/bin").returncode == 0
+    # Foreign instances, wrong slots, or non-16hex suffixes must be refused.
+    assert run_check(f"{prefix}-other/bin").returncode != 0
+    assert run_check(f"{prefix}-0123456789abcde/bin").returncode != 0
+    assert run_check("/home/tj/Developer/cuteafd/peerswarm.state/caches/wip-run/ch483d/other-slot/serve-ch483d-0123456789abcdef/bin").returncode != 0

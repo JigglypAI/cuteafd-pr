@@ -2416,20 +2416,21 @@ def stop_memory_worker(job, host):
     slot = next(iter(job['entry']['run_args'][1:]), None)
     if not slot or '--wip' not in job['entry']['run_args']:
         raise ValueError('memory guard requires a WIP card with verifiable worker mounts')
-    layout = f'/{cuteafd_paths.REMOTE_CACHE_ROOT}/wip-run/' + (values.get('WIP_INSTANCE', '') + '/' if values.get('WIP_INSTANCE') else '')
-    layout += slot + '/serve-' + values['INSTANCE'] + '/bin'
+    layout_base = f'/{cuteafd_paths.REMOTE_CACHE_ROOT}/wip-run/' + (values.get('WIP_INSTANCE', '') + '/' if values.get('WIP_INSTANCE') else '')
+    layout_base += slot + '/serve-' + values['INSTANCE']
     name = 'cuteafd-spark-expert-' + host + '-' + values['EXPERT_PORT']
-    program = '''import json,subprocess,sys
-name,layout=sys.argv[1:]
+    program = '''import json,re,subprocess,sys
+name,layout_base=sys.argv[1:]
 p=subprocess.run(['docker','inspect',name],capture_output=True,text=True,timeout=2)
 if p.returncode: raise RuntimeError('card worker unavailable: '+name)
 info=json.loads(p.stdout)[0]
-if not any(m.get('Destination')=='/opt/cuteafd/bin' and m.get('Source','').endswith(layout) for m in info.get('Mounts',[])):
+pattern=re.compile(re.escape(layout_base)+r'(?:-[0-9a-f]{16})?/bin$')
+if not any(m.get('Destination')=='/opt/cuteafd/bin' and pattern.search(m.get('Source','')) for m in info.get('Mounts',[])):
     raise RuntimeError('refusing foreign card worker '+name)
 subprocess.run(['docker','stop','-t','1',info['Id']],check=True,timeout=3)
 '''
     run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=2', host,
-         shlex.join(['python3', '-I', '-c', program, name, layout])], timeout=6)
+         shlex.join(['python3', '-I', '-c', program, name, layout_base])], timeout=6)
 
 
 def spark_memory_phase(url, diagnostics, timeout=.5):
