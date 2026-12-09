@@ -369,6 +369,8 @@ FULL_TESTS = (
     'families::kimi_k3::serve::tests::shared_prefill_policy_matches_planner_and_runtime_admission',
     'plan::families::kimi::tests::direct_layout_uses_shared_host_mark_rule_and_preserves_overrides',
     'plan::tests::v41_32gib_counts_share_pool_and_local_layer_admission',
+    # Four child-process expertd workers load and admit the 50-layer witness selection (#1521).
+    'families::ergo::serve::dry_run_tests::ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu',
     # Heavy full-checkpoint / THP sweeps demoted to full tier (#538); compact unit checks stay in merge.
     'families::kimi_k3::admission::tests::installed_single_owner_planner_and_runtime_remaining_kv_match',
     'families::step5::execution::tests::planned_arena_charges_equal_the_served_arenas_and_single_tails',

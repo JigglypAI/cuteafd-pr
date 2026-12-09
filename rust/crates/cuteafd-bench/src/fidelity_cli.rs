@@ -2009,10 +2009,31 @@ mod tests {
         // Never treat another derived artifact as independent direct evidence.
         let circular_out = dir.path().join("must-not-exist-circular.json");
         let err = derive_standard(&DeriveStandardArgs {
-            verify_direct: Some(out_path), out: circular_out.clone(), ..args
+            full_decode: fd_path.clone(),
+            full_prefill: fp_path.clone(),
+            out: circular_out.clone(),
+            verify_direct: Some(out_path),
+            dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("is a derived artifact"), "{err}");
         assert!(!circular_out.exists());
+
+        // End-to-end sealed-reference verification refusal via derive_standard leaves output absent (#1521).
+        let bad_fd_path = dir.path().join("bad-ref-sha-decode.json");
+        let bad_fp_path = dir.path().join("bad-ref-sha-prefill.json");
+        let bad_sha = "f".repeat(64);
+        std::fs::write(&bad_fd_path, serde_json::to_vec(&synthetic_full_run("decode-shaped", &bad_sha, records.clone())).unwrap()).unwrap();
+        std::fs::write(&bad_fp_path, serde_json::to_vec(&synthetic_full_run("prefill-shaped", &bad_sha, records.clone())).unwrap()).unwrap();
+        let bad_out = dir.path().join("must-not-exist-bad-ref.json");
+        let err = derive_standard(&DeriveStandardArgs {
+            full_decode: bad_fd_path,
+            full_prefill: bad_fp_path,
+            out: bad_out.clone(),
+            verify_direct: None,
+            ..args
+        }).unwrap_err().to_string();
+        assert!(err.contains("reference sha256"), "{err}");
+        assert!(!bad_out.exists());
 
         // Reuse the loaded sealed reference to verify manifest-metadata and coverage refusals.
         let all_keys: std::collections::BTreeSet<RowKey> = records.iter().map(row_key).collect();

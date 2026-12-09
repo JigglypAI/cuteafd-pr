@@ -373,3 +373,10 @@ fn ergo_mxfp4_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
 fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
     dry_run(Package::Exl3K4Mc, 61)
 }
+
+/// Full tier (scripts/dev/cpu-gate FULL_TESTS): the r4-r6 witness split, TP4 with 13
+/// onboarded layers (50 Spark layers, ~107 GiB of sparse checkpoint reads per rank).
+#[test]
+fn ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
+    dry_run(Package::Mxfp4, 13)
+}
