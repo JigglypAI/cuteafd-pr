@@ -96,9 +96,8 @@ def _effective_dsa_topk_mode(
     op: str | None = None,
     stem: str = "",
     params: Mapping[str, Any] | None = None,
-    geometry: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Infer DSA top-k mode, preferring trusted worklist metadata over cached geometry."""
+    """Infer DSA top-k mode strictly from trusted caller/worklist metadata."""
     eff_mode = mode
     if eff_mode is None and params is not None:
         eff_mode = params.get("mode")
@@ -107,8 +106,6 @@ def _effective_dsa_topk_mode(
             eff_mode = "decode"
         elif (op and op.endswith("_prefill")) or "prefill" in stem:
             eff_mode = "prefill"
-    if eff_mode is None and isinstance(geometry, Mapping):
-        eff_mode = geometry.get("mode")
     return eff_mode
 
 
@@ -476,9 +473,10 @@ def validate_dsa_topk_program(
 ) -> None:
     """Post-compile / post-cache-lookup guard before writing any exported object.
 
-    For DSA decode ``index_topk`` / ``scored_index_topk`` programs (when not
-    ``allow_nondeterministic``), requires a present ``geometry`` mapping with a
-    non-empty string ``geometry["route"]`` that is not ``"paged_fused"``.
+    For DSA decode or unresolved-mode ``index_topk`` / ``scored_index_topk``
+    programs (when not ``allow_nondeterministic``), requires a present
+    ``geometry`` mapping with a non-empty string ``geometry["route"]`` that is
+    not ``"paged_fused"``.
     """
     if not is_dsa_index_topk_program(
         op=op, stem=stem, family=family, params=params, geometry=geometry,
@@ -493,7 +491,7 @@ def validate_dsa_topk_program(
     route = geometry.get("route") if has_geometry else None
     validate_dsa_topk_route(stem, route, allow_nondeterministic=False)
     eff_mode = _effective_dsa_topk_mode(
-        mode=mode, op=op, stem=stem, params=params, geometry=geometry,
+        mode=mode, op=op, stem=stem, params=params,
     )
     if require_route and eff_mode != "prefill":
         if not has_geometry:

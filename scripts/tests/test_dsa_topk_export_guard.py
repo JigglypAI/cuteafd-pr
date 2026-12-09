@@ -476,6 +476,37 @@ def test_validate_dsa_topk_program_requires_non_empty_route_for_dsa_decode(
     )
 
 
+@pytest.mark.parametrize(
+    "stem,op",
+    [
+        ("scored_index_topk", "scored_index_topk"),
+        ("dsv4_index_topk", "index_topk"),
+    ],
+)
+def test_validate_dsa_topk_program_generic_stem_rejects_untrusted_prefill_mode_without_route(stem, op):
+    """Untrusted geometry={'mode': 'prefill'} must not bypass require_route when worklist mode is unresolved."""
+    for params in ({}, None):
+        assert guard._effective_dsa_topk_mode(op=op, stem=stem, params=params) is None
+        with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+            guard.validate_dsa_topk_program(
+                stem,
+                {"mode": "prefill"},
+                op=op,
+                params=params,
+                require_route=True,
+                environ={},
+            )
+        # Genuine SparkInfer prefill metadata always carries route='packed_contiguous' and still passes.
+        guard.validate_dsa_topk_program(
+            stem,
+            {"mode": "prefill", "route": "packed_contiguous"},
+            op=op,
+            params=params,
+            require_route=True,
+            environ={},
+        )
+
+
 def test_validate_dsa_topk_program_allows_valid_decode_prefill_and_qwen4_qsa():
     # Valid deterministic DSA decode route passes.
     guard.validate_dsa_topk_program(
@@ -1306,6 +1337,80 @@ def test_dsv4_exporter_main_real_program_cache_rejects_missing_geometry_or_route
             with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
                 env.dsv4.main()
             assert list(out_dir.iterdir()) == []
+    finally:
+        for tool in (4, 3):
+            if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)
+
+
+@pytest.mark.parametrize(
+    "stem,op",
+    [
+        ("scored_index_topk", "scored_index_topk"),
+        ("dsv4_index_topk", "index_topk"),
+    ],
+)
+def test_real_program_cache_lookup_generic_stem_rejects_untrusted_prefill_mode_without_route(
+    monkeypatch, tmp_path, stem, op,
+):
+    """Real ProgramCache.lookup() with generic stem, params={}, and geometry={'mode': 'prefill'} fails closed with 0 files."""
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    build_dir = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_dir = build_dir / "seed"
+    out_dir = build_dir / "out"
+    seed_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = _export_cache.Recorder(_export_cache.Roots(ROOT, build_dir))
+    recorder.active = True
+    monkeypatch.setattr(_export_cache, "ACTIVE", recorder)
+
+    params: dict[str, object] = {}
+    identity = {"op": op, "stem": stem, "params": params}
+    cached_meta = {
+        "geometry": {"mode": "prefill"},
+        "scratch": {"scratch": 1024},
+        "abi": {"pointers": [["q", "fp8", "[rows,64,128]", "in"]], "scalars": [["rows", "int32"]]},
+        "checked": {"symbol": f"cuteafd_{stem}", "argument_count": 3},
+    }
+
+    seed_cache = _export_cache.ProgramCache(seed_dir)
+    lookup_cache = _export_cache.ProgramCache(out_dir)
+    try:
+        seed_cache.start()
+        lookup_cache.start()
+        assert seed_cache.enabled and lookup_cache.enabled
+        (seed_dir / f"{stem}.o").write_bytes(b"cached-missing-route-obj")
+        (seed_dir / f"{stem}.h").write_text("/* cached-missing-route-h */\n")
+        seed_cache.store_program(identity, _export_cache.Scope(), [f"{stem}.o", f"{stem}.h"], cached_meta)
+
+        def _validate_metadata(metadata: dict) -> bool:
+            cached_geometry = metadata.get("geometry") if isinstance(metadata, dict) else None
+            guard.validate_dsa_topk_program(
+                stem,
+                cached_geometry if isinstance(cached_geometry, dict) else None,
+                op=op,
+                params=params,
+                require_route=True,
+                environ={},
+            )
+            return True
+
+        with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+            lookup_cache.lookup(identity, validate_metadata=_validate_metadata)
+        assert list(out_dir.iterdir()) == []
+
+        # Contrast: genuine SparkInfer prefill entry with route='packed_contiguous' restores cleanly.
+        valid_identity = {"op": op, "stem": stem, "params": params, "variant": "packed_contiguous"}
+        valid_meta = {**cached_meta, "geometry": {"mode": "prefill", "route": "packed_contiguous"}}
+        seed_cache.store_program(valid_identity, _export_cache.Scope(), [f"{stem}.o", f"{stem}.h"], valid_meta)
+        restored = lookup_cache.lookup(valid_identity, validate_metadata=_validate_metadata)
+        assert restored == valid_meta
+        assert sorted(p.name for p in out_dir.iterdir()) == [f"{stem}.h", f"{stem}.o"]
     finally:
         for tool in (4, 3):
             if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
