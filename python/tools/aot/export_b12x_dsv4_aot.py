@@ -22,6 +22,7 @@ _sys.path[:0] = [str(_Path(__file__).resolve().parent), *(str(_Path(__file__).re
 
 import argparse
 import base64
+from collections.abc import Mapping
 import struct
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import dataclasses
@@ -4193,9 +4194,11 @@ def compile_program_task(payload: tuple) -> dict:
         with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
             program, plan_scratch = construct()
             # The serving-table and deterministic top-k gates precede writing any object.
-            validate_table_residency(stem, program.geometry, diagnostic=diagnostic)
+            raw_geometry = getattr(program, "geometry", None)
+            if isinstance(raw_geometry, Mapping):
+                validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
             _dsa_topk_guard.validate_dsa_topk_program(
-                stem, program.geometry, op=op, family=family, params=params,
+                stem, raw_geometry, op=op, family=family, params=params,
                 allow_nondeterministic=allow_nondet,
             )
             program.export_to_c(str(output), label, "cuteafd_" + label)
@@ -4457,12 +4460,12 @@ def main() -> None:
                          and recipe is not None and not allow_nondet)
 
             def _validate_cached_metadata(metadata: dict) -> bool:
-                cached_geometry = metadata.get("geometry")
-                if isinstance(cached_geometry, dict):
+                cached_geometry = metadata.get("geometry") if isinstance(metadata, Mapping) else None
+                if isinstance(cached_geometry, Mapping):
                     validate_table_residency(stem, cached_geometry, diagnostic=diagnostic)
                 _dsa_topk_guard.validate_dsa_topk_program(
                     stem,
-                    cached_geometry if isinstance(cached_geometry, dict) else None,
+                    cached_geometry if isinstance(cached_geometry, Mapping) else None,
                     op=op, family=family, params=params,
                     allow_nondeterministic=allow_nondet,
                 )
@@ -4550,9 +4553,11 @@ def main() -> None:
                 with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
                     program, plan_scratch = (record_construction or (lambda fn: fn()))(construct)
                     # The serving-table and deterministic top-k gates precede writing any object.
-                    validate_table_residency(stem, program.geometry, diagnostic=diagnostic)
+                    raw_geometry = getattr(program, "geometry", None)
+                    if isinstance(raw_geometry, Mapping):
+                        validate_table_residency(stem, raw_geometry, diagnostic=diagnostic)
                     _dsa_topk_guard.validate_dsa_topk_program(
-                        stem, program.geometry, op=op, family=family, params=params,
+                        stem, raw_geometry, op=op, family=family, params=params,
                         allow_nondeterministic=allow_nondet,
                     )
                     program.export_to_c(str(output), label, "cuteafd_" + label)

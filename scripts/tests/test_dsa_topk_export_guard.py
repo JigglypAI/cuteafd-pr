@@ -436,6 +436,125 @@ def test_non_dsa_programs_are_untouched_and_do_not_read_env():
         )
 
 
+@pytest.mark.parametrize(
+    "bad_geometry",
+    [
+        None,
+        [],
+        {},
+        {"topk": 512, "max_rows": 64},
+        {"route": None, "topk": 512},
+        {"route": "", "topk": 512},
+        {"route": "   ", "topk": 512},
+        {"route": 123, "topk": 512},
+        {"route": ["paged_tiled"], "topk": 512},
+        {"mode": "prefill", "topk": 512},  # untrusted geometry must not downgrade known decode entry
+        {"route": "paged_fused", "topk": 512},
+        {"route": " paged_fused ", "topk": 512},
+    ],
+)
+@pytest.mark.parametrize(
+    "stem,op,family,params",
+    [
+        ("dsv4f_index_topk_decode_m64", "index_topk", "dsv4f", {"mode": "decode", "max_rows": 64, "max_pages": 4096}),
+        ("dsv4f_scored_index_topk_decode_m64", "scored_index_topk", "dsv4f", {"mode": "decode", "max_rows": 64, "max_pages": 4096}),
+        ("hy4_index_topk_decode", "index_topk_decode", "hy4", None),
+        ("hy42_scored_index_topk_decode", "scored_index_topk_decode", "hy42", {"max_rows": 64}),
+    ],
+)
+def test_validate_dsa_topk_program_requires_non_empty_route_for_dsa_decode(
+    stem, op, family, params, bad_geometry,
+):
+    with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+        guard.validate_dsa_topk_program(
+            stem, bad_geometry, op=op, family=family, params=params, environ={},
+        )
+    # Explicit diagnostic override bypasses the route requirement.
+    guard.validate_dsa_topk_program(
+        stem, bad_geometry, op=op, family=family, params=params,
+        allow_nondeterministic=True, environ={},
+    )
+
+
+def test_validate_dsa_topk_program_allows_valid_decode_prefill_and_qwen4_qsa():
+    # Valid deterministic DSA decode route passes.
+    guard.validate_dsa_topk_program(
+        "dsv4f_index_topk_decode_m64",
+        {"route": "paged_tiled", "topk": 512, "max_rows": 64},
+        op="index_topk",
+        family="dsv4f",
+        params={"mode": "decode", "max_rows": 64, "max_pages": 4096},
+        environ={},
+    )
+    guard.validate_dsa_topk_program(
+        "hy42_scored_index_topk_decode",
+        {"route": "paged_tiled", "topk": 2048},
+        op="scored_index_topk_decode",
+        family="hy42",
+        environ={},
+    )
+    # DSA prefill (packed_contiguous or omitted route) is unaffected; explicit paged_fused still fails.
+    for prefill_geom in ({"route": "packed_contiguous", "topk": 512}, {"topk": 512}):
+        guard.validate_dsa_topk_program(
+            "dsv4f_index_topk_prefill_m4096",
+            prefill_geom,
+            op="index_topk",
+            family="dsv4f",
+            params={"mode": "prefill", "max_rows": 4096, "max_pages": 16384},
+            environ={},
+        )
+    with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+        guard.validate_dsa_topk_program(
+            "dsv4f_index_topk_prefill_m4096",
+            {"route": "paged_fused", "topk": 512},
+            op="index_topk",
+            family="dsv4f",
+            params={"mode": "prefill", "max_rows": 4096, "max_pages": 16384},
+            environ={},
+        )
+    # Non-DSA Qwen4 / Qwen4MoE QSA index_topk programs are never gated on DSA route.
+    for family, stem, op, params, geom in (
+        ("qwen4", "qwen4_index_topk_m64", "index_topk", {"max_rows": 64, "max_context": 262144}, {"blocks": 512, "block": 4, "max_rows": 64}),
+        ("qwen4", "qwen4_index_topk_m64", "index_topk", {"max_rows": 64, "max_context": 262144}, None),
+        (None, "qwen4_index_topk_m64", "index_topk", {"max_rows": 64, "max_context": 262144}, {"blocks": 512, "block": 4, "max_rows": 64}),
+        ("qwen4moe", "qwen4moe_index_topk_m64_live", "index_topk_m64_live", {"max_rows": 64, "live_rows": True}, {"blocks": 512, "block": 4}),
+    ):
+        guard.validate_dsa_topk_program(
+            stem, geom, op=op, family=family, params=params, environ={"B12X_DSA_TOPK_DETERMINISTIC": "0"},
+        )
+
+
+def test_guarded_dsa_topk_compile_requires_route_on_exportable_program(monkeypatch):
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+
+    class _ExportableNoRoute:
+        def __init__(self, geom):
+            self.geometry = geom
+
+        def export_to_c(self, dest, label, sym):
+            raise AssertionError("should fail before export_to_c")
+
+    for bad_geom in (None, {}, {"topk": 512}, {"route": ""}, {"route": 99}):
+        with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+            guard.guarded_dsa_topk_compile(
+                lambda g, **kw: _ExportableNoRoute(bad_geom),
+                FLASH_G,
+                stem="index_topk_decode_m64",
+                max_rows=64,
+                max_pages=4096,
+                mode="decode",
+            )
+    ok = guard.guarded_dsa_topk_compile(
+        lambda g, **kw: _ExportableNoRoute({"route": "paged_tiled", "topk": 512}),
+        FLASH_G,
+        stem="index_topk_decode_m64",
+        max_rows=64,
+        max_pages=4096,
+        mode="decode",
+    )
+    assert ok.geometry["route"] == "paged_tiled"
+
+
 # ---------------------------------------------------------------------------
 # 3. End-to-end exporter thunk coverage & _export_cache.recipe_identity
 # ---------------------------------------------------------------------------
@@ -1097,6 +1216,321 @@ def test_dsv4_exporter_main_real_program_cache_rejects_paged_fused_with_zero_fil
             if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
                 sys.monitoring.set_events(tool, 0)
                 sys.monitoring.free_tool_id(tool)
+
+
+@pytest.mark.parametrize("op,suffix", [
+    ("index_topk", "index_topk_decode_m64"),
+    ("scored_index_topk", "scored_index_topk_decode_m64"),
+])
+@pytest.mark.parametrize("case_name,geometry_field", [
+    ("missing_geometry_key", ...),
+    ("none_geometry", None),
+    ("missing_route_key", {"topk": 512, "max_rows": 64, "minimum_sms": 0}),
+    ("empty_route", {"route": "", "topk": 512, "max_rows": 64, "minimum_sms": 0}),
+    ("whitespace_route", {"route": "   ", "topk": 512, "max_rows": 64, "minimum_sms": 0}),
+    ("non_string_route", {"route": 123, "topk": 512, "max_rows": 64, "minimum_sms": 0}),
+])
+def test_dsv4_exporter_main_real_program_cache_rejects_missing_geometry_or_route_with_zero_files_written(
+    monkeypatch, tmp_path, op, suffix, case_name, geometry_field,
+):
+    """Cached legacy/incomplete DSA decode index_topk entries lacking geometry['route'] fail closed with 0 files."""
+    del case_name
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    env = _install_mock_b12x(monkeypatch, route="paged_tiled")
+    aot_target = types.ModuleType("b12x._lib.aot_target")
+    aot_target.describe_target = lambda cap: None
+    monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+    env.pkg.exportable_compilation = contextlib.nullcontext
+    env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+    props = types.SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    sys.modules["torch"].cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        get_device_properties=lambda idx: props,
+    )
+
+    build_dir = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_dir = build_dir / "seed"
+    out_dir = build_dir / "out"
+    seed_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = _export_cache.Recorder(_export_cache.Roots(ROOT, build_dir))
+    recorder.active = True
+    monkeypatch.setattr(_export_cache, "ACTIVE", recorder)
+
+    def _never_compile():
+        raise AssertionError("incomplete cached DSA decode entry should fail closed before compiling")
+
+    params = {"mode": "decode", "max_rows": 64, "max_pages": 4096}
+    stem = f"dsv4f_{suffix}"
+    device = [12, 0, 188]
+    recipe = _export_cache.recipe_identity(_never_compile)
+
+    seed_cache = _export_cache.ProgramCache(seed_dir)
+    try:
+        seed_cache.start()
+        assert seed_cache.enabled
+        (seed_dir / f"{stem}.o").write_bytes(b"cached-incomplete-obj")
+        (seed_dir / f"{stem}.h").write_text("/* cached-incomplete-h */\n")
+        cached_meta = {
+            "scratch": {"scratch": 1024},
+            "abi": {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]},
+            "checked": {"symbol": f"cuteafd_{stem}", "argument_count": 3},
+        }
+        if geometry_field is not ...:
+            cached_meta["geometry"] = geometry_field
+        for diagnostic_flag in (True, False):
+            identity = env.dsv4.program_identity(
+                "dsv4f", suffix, op, params, stem, None, 64, device, diagnostic_flag, recipe,
+            )
+            seed_cache.store_program(identity, _export_cache.Scope(), [f"{stem}.o", f"{stem}.h"], cached_meta)
+
+        monkeypatch.setattr(
+            env.dsv4,
+            "build_worklist",
+            lambda args, _props: (
+                {"schema": 1, "programs": []},
+                [("dsv4f", suffix, op, params, _never_compile)],
+            ),
+        )
+
+        for argv in (
+            ["export_b12x_dsv4_aot.py", "--output-dir", str(out_dir), "--geometry", "flash", "--only", suffix],
+            ["export_b12x_dsv4_aot.py", "--output-dir", str(out_dir), "--geometry", "flash"],
+        ):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+                env.dsv4.main()
+            assert list(out_dir.iterdir()) == []
+    finally:
+        for tool in (4, 3):
+            if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)
+
+
+def test_dsv4_exporter_main_real_program_cache_accepts_valid_dsa_and_qwen4_entries(monkeypatch, tmp_path):
+    """Real ProgramCache accepts DSA decode paged_tiled, DSA prefill packed_contiguous, and route-less Qwen4 QSA."""
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    env = _install_mock_b12x(monkeypatch, route="paged_tiled")
+    aot_target = types.ModuleType("b12x._lib.aot_target")
+    aot_target.describe_target = lambda cap: None
+    monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+    env.pkg.exportable_compilation = contextlib.nullcontext
+    env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+    props = types.SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    sys.modules["torch"].cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        get_device_properties=lambda idx: props,
+    )
+
+    build_dir = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_dir = build_dir / "seed"
+    out_dir = build_dir / "out"
+    seed_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = _export_cache.Recorder(_export_cache.Roots(ROOT, build_dir))
+    recorder.active = True
+    monkeypatch.setattr(_export_cache, "ACTIVE", recorder)
+
+    def _never_compile():
+        raise AssertionError("valid cached entry should hit without compiling")
+
+    device = [12, 0, 188]
+    recipe = _export_cache.recipe_identity(_never_compile)
+    entries = [
+        (
+            "dsv4f",
+            "index_topk_decode_m64",
+            "index_topk",
+            {"mode": "decode", "max_rows": 64, "max_pages": 4096},
+            {"route": "paged_tiled", "topk": 512, "max_rows": 64, "minimum_sms": 0},
+        ),
+        (
+            "dsv4f",
+            "index_topk_prefill_m4096",
+            "index_topk",
+            {"mode": "prefill", "max_rows": 4096, "max_pages": 4096},
+            {"route": "packed_contiguous", "topk": 512, "max_rows": 4096, "minimum_sms": 0},
+        ),
+        (
+            "qwen4",
+            "index_topk_m64",
+            "index_topk",
+            {"max_rows": 64, "max_context": 262144},
+            {"blocks": 512, "block": 4, "max_rows": 64, "max_context": 262144},
+        ),
+    ]
+
+    seed_cache = _export_cache.ProgramCache(seed_dir)
+    try:
+        seed_cache.start()
+        assert seed_cache.enabled
+        work = []
+        for family, suffix, op, params, geom in entries:
+            stem = f"{family}_{suffix}"
+            capacity = int(params["max_rows"])
+            (seed_dir / f"{stem}.o").write_bytes(f"obj:{stem}".encode())
+            (seed_dir / f"{stem}.h").write_text(f"/* {stem} */\n")
+            cached_meta = {
+                "geometry": geom,
+                "scratch": {"scratch": 1024},
+                "abi": {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]},
+                "checked": {"symbol": f"cuteafd_{stem}", "argument_count": 3},
+            }
+            identity = env.dsv4.program_identity(
+                family, suffix, op, params, stem, None, capacity, device, False, recipe,
+            )
+            seed_cache.store_program(identity, _export_cache.Scope(), [f"{stem}.o", f"{stem}.h"], cached_meta)
+            work.append((family, suffix, op, params, _never_compile))
+
+        monkeypatch.setattr(
+            env.dsv4,
+            "build_worklist",
+            lambda args, _props: ({"schema": 1, "programs": []}, work),
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["export_b12x_dsv4_aot.py", "--output-dir", str(out_dir), "--geometry", "flash"],
+        )
+        env.dsv4.main()
+        manifest = json.loads((out_dir / "dsv4_programs.json").read_text())
+        assert [p["name"] for p in manifest["programs"]] == [
+            "dsv4f_index_topk_decode_m64",
+            "dsv4f_index_topk_prefill_m4096",
+            "qwen4_index_topk_m64",
+        ]
+    finally:
+        for tool in (4, 3):
+            if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)
+
+
+def test_hy4_and_ernie55_exporters_reject_missing_route_before_export_to_c(monkeypatch, tmp_path):
+    """Standalone hy4 and ernie55 exporters enforce the same missing-route check before export_to_c."""
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    export_calls = []
+
+    class _FakeProgram:
+        def __init__(self, geometry):
+            self.geometry = geometry
+            self.abi = {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]}
+
+        def export_to_c(self, dest, label, sym):
+            export_calls.append(label)
+            (Path(dest) / f"{label}.o").write_bytes(b"obj")
+            (Path(dest) / f"{label}.h").write_text("/* h */\n")
+
+        def scratch_bytes(self, rows):
+            return {"scratch": 0}
+
+    # 1. export_b12x_hy4_aot.py rejects missing geometry / missing or invalid route on decode before export_to_c.
+    for idx, bad_geom in enumerate((None, {}, {"topk": 2048}, {"route": ""}, {"route": 7})):
+        export_calls.clear()
+        env = _install_mock_b12x(monkeypatch, route="paged_tiled")
+        aot_target = types.ModuleType("b12x._lib.aot_target")
+        aot_target.describe_target = lambda arch: None
+        monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+        monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+        env.pkg.exportable_compilation = contextlib.nullcontext
+        env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+        sys.modules["torch"].cuda = types.SimpleNamespace(is_initialized=lambda: False)
+        monkeypatch.setattr(
+            env.hy4,
+            "hy4_builders",
+            lambda tp, group, **kw: {"scored_index_topk_decode": lambda: _FakeProgram(bad_geom)},
+        )
+        out_dir = tmp_path / f"hy4_missing_{idx}"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "export_b12x_hy4_aot.py",
+                "--output-dir",
+                str(out_dir),
+                "--family",
+                "hy4",
+                "--tp",
+                "2",
+                "--group",
+                "indexer",
+                "--only",
+                "scored_index_topk_decode",
+            ],
+        )
+        with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+            env.hy4.main()
+        assert export_calls == []
+        assert list(out_dir.iterdir()) == []
+
+    # 2. export_b12x_ernie55_aot.py allows non-DSA ERNIE programs without route and rejects DSA decode without route.
+    env = _install_mock_b12x(monkeypatch, route="paged_tiled")
+    aot_target = types.ModuleType("b12x._lib.aot_target")
+    aot_target.describe_target = lambda cap: None
+    monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+    env.pkg.exportable_compilation = contextlib.nullcontext
+    env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+    sys.modules["torch"].cuda = types.SimpleNamespace(is_initialized=lambda: False)
+    spec = importlib.util.spec_from_file_location("export_b12x_ernie55_aot_guard_test", AOT_DIR / "export_b12x_ernie55_aot.py")
+    ernie_exp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ernie_exp)
+
+    # Normal non-DSA ERNIE program without route exports cleanly.
+    export_calls.clear()
+    monkeypatch.setattr(
+        ernie_exp,
+        "programs",
+        lambda max_rows, max_context: [
+            ("index_select", "index_select", {"max_rows": max_rows}, lambda: _FakeProgram({"topk": 2048})),
+        ],
+    )
+    ernie_ok = tmp_path / "ernie_ok"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["export_b12x_ernie55_aot.py", "--output-dir", str(ernie_ok), "--capability", "120"],
+    )
+    ernie_exp.main()
+    assert export_calls == ["ernie55f_index_select"]
+
+    # DSA decode index_topk missing geometry or route fails closed before export_to_c.
+    for idx, bad_geom in enumerate((None, {}, {"topk": 512}, {"route": ""}, {"route": "paged_fused"})):
+        export_calls.clear()
+        monkeypatch.setattr(
+            ernie_exp,
+            "programs",
+            lambda max_rows, max_context, _g=bad_geom: [
+                (
+                    "index_topk_decode_m64",
+                    "index_topk",
+                    {"mode": "decode", "max_rows": 64, "max_pages": 4096},
+                    lambda: _FakeProgram(_g),
+                ),
+            ],
+        )
+        ernie_fail = tmp_path / f"ernie_fail_{idx}"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["export_b12x_ernie55_aot.py", "--output-dir", str(ernie_fail), "--capability", "120"],
+        )
+        with pytest.raises(ValueError, match=r"paged_fused"):
+            ernie_exp.main()
+        assert export_calls == []
+        assert list(ernie_fail.iterdir()) == []
 
 
 @pytest.mark.parametrize("pin_name,make_indexer", [

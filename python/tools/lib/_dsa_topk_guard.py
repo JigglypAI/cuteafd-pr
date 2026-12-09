@@ -60,9 +60,11 @@ def is_dsa_index_topk_program(
     geometry: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True for DSA indexer top-k / scored top-k programs (excluding Qwen4 QSA)."""
-    if geometry is not None and geometry.get("route") == "paged_fused":
-        return True
-    if family == "qwen4":
+    if isinstance(geometry, Mapping):
+        route = geometry.get("route")
+        if isinstance(route, str) and route.strip() == "paged_fused":
+            return True
+    if family in ("qwen4", "qwen4moe"):
         return False
     if op in (
         "scored_index_topk",
@@ -76,7 +78,7 @@ def is_dsa_index_topk_program(
         # Qwen4 QSA index_topk carries max_context with no mode/max_pages/route.
         if params is not None and ("mode" in params or "max_pages" in params):
             return True
-        if geometry is not None and ("route" in geometry or "mode" in geometry or "topk" in geometry):
+        if isinstance(geometry, Mapping) and ("route" in geometry or "mode" in geometry or "topk" in geometry):
             return True
         return "decode" in stem or "prefill" in stem
     if stem:
@@ -88,6 +90,28 @@ def is_dsa_index_topk_program(
     return False
 
 
+def _effective_dsa_topk_mode(
+    *,
+    mode: str | None = None,
+    op: str | None = None,
+    stem: str = "",
+    params: Mapping[str, Any] | None = None,
+    geometry: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Infer DSA top-k mode, preferring trusted worklist metadata over cached geometry."""
+    eff_mode = mode
+    if eff_mode is None and params is not None:
+        eff_mode = params.get("mode")
+    if eff_mode is None:
+        if (op and op.endswith("_decode")) or "decode" in stem:
+            eff_mode = "decode"
+        elif (op and op.endswith("_prefill")) or "prefill" in stem:
+            eff_mode = "prefill"
+    if eff_mode is None and isinstance(geometry, Mapping):
+        eff_mode = geometry.get("mode")
+    return eff_mode
+
+
 def dsa_topk_deterministic_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """Return False when ``B12X_DSA_TOPK_DETERMINISTIC`` disables deterministic selection.
 
@@ -97,7 +121,7 @@ def dsa_topk_deterministic_enabled(environ: Mapping[str, str] | None = None) -> 
     or empty values preserve deterministic selection.
     """
     env = os.environ if environ is None else environ
-    raw = env.get(DETERMINISTIC_ENV)
+    raw = env.get("B12X_DSA_TOPK_DETERMINISTIC")
     if raw is None:
         return True
     normalized = raw.strip().lower()
@@ -117,7 +141,7 @@ def require_deterministic_dsa_topk_env(
         return
     env = os.environ if environ is None else environ
     if not dsa_topk_deterministic_enabled(env):
-        raw = env.get(DETERMINISTIC_ENV)
+        raw = env.get("B12X_DSA_TOPK_DETERMINISTIC")
         raise ValueError(
             f"{stem}: refusing non-deterministic DSA index_topk export with "
             f"{DETERMINISTIC_ENV}={raw!r} (#564: arrival-order / paged_fused selection "
@@ -191,14 +215,14 @@ def validate_nondeterministic_output_dir(
 
 def validate_dsa_topk_route(
     stem: str,
-    route: str | None,
+    route: Any,
     *,
     allow_nondeterministic: bool = False,
 ) -> None:
     """Refuse arrival-order ``paged_fused`` DSA index_topk routes."""
     if allow_nondeterministic:
         return
-    if route == "paged_fused":
+    if isinstance(route, str) and route.strip() == "paged_fused":
         raise ValueError(
             f"{stem}: refusing non-deterministic arrival-order DSA index_topk route "
             "'paged_fused' (#564: paged_fused breaks equal-score ties and emits winners "
@@ -373,14 +397,9 @@ def validate_dsa_topk_request(
     if allow_nondeterministic:
         return None
 
-    eff_mode = mode
-    if eff_mode is None and params is not None:
-        eff_mode = params.get("mode")
-    if eff_mode is None:
-        if (op and op.endswith("_decode")) or "decode" in stem:
-            eff_mode = "decode"
-        elif (op and op.endswith("_prefill")) or "prefill" in stem:
-            eff_mode = "prefill"
+    eff_mode = _effective_dsa_topk_mode(
+        mode=mode, op=op, stem=stem, params=params,
+    )
     if eff_mode != "decode":
         return None
 
@@ -450,10 +469,17 @@ def validate_dsa_topk_program(
     op: str | None = None,
     family: str | None = None,
     params: Mapping[str, Any] | None = None,
+    mode: str | None = None,
+    require_route: bool = True,
     allow_nondeterministic: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Post-compile / post-cache-lookup guard before writing any exported object."""
+    """Post-compile / post-cache-lookup guard before writing any exported object.
+
+    For DSA decode ``index_topk`` / ``scored_index_topk`` programs (when not
+    ``allow_nondeterministic``), requires a present ``geometry`` mapping with a
+    non-empty string ``geometry["route"]`` that is not ``"paged_fused"``.
+    """
     if not is_dsa_index_topk_program(
         op=op, stem=stem, family=family, params=params, geometry=geometry,
     ):
@@ -461,8 +487,32 @@ def validate_dsa_topk_program(
     require_deterministic_dsa_topk_env(
         stem, allow_nondeterministic=allow_nondeterministic, environ=environ,
     )
-    route = geometry.get("route") if isinstance(geometry, Mapping) else None
-    validate_dsa_topk_route(stem, route, allow_nondeterministic=allow_nondeterministic)
+    if allow_nondeterministic:
+        return
+    has_geometry = isinstance(geometry, Mapping)
+    route = geometry.get("route") if has_geometry else None
+    validate_dsa_topk_route(stem, route, allow_nondeterministic=False)
+    eff_mode = _effective_dsa_topk_mode(
+        mode=mode, op=op, stem=stem, params=params, geometry=geometry,
+    )
+    if require_route and eff_mode != "prefill":
+        if not has_geometry:
+            raise ValueError(
+                f"{stem}: refusing DSA index_topk decode export without program geometry "
+                "(#564: missing geometry['route'] cannot rule out arrival-order 'paged_fused' "
+                "and verify deterministic lower logical-index tie order via 'paged_tiled'; "
+                "recompile on a SparkInfer pin that records geometry['route'], or pass "
+                f"{ALLOW_NONDETERMINISTIC_FLAG} for non-shipping diagnostic A/B exports only)"
+            )
+        if not isinstance(route, str) or not route.strip():
+            raise ValueError(
+                f"{stem}: refusing DSA index_topk decode export with missing or invalid "
+                f"geometry['route']={route!r} (#564: cannot rule out arrival-order "
+                "'paged_fused' and verify deterministic lower logical-index tie order via "
+                "'paged_tiled'; recompile on a SparkInfer pin that records a non-empty "
+                f"string geometry['route'], or pass {ALLOW_NONDETERMINISTIC_FLAG} for "
+                "non-shipping diagnostic A/B exports only)"
+            )
 
 
 def guarded_dsa_topk_compile(
@@ -481,7 +531,8 @@ def guarded_dsa_topk_compile(
     Preserves exact compiler arguments, return values, and ``_export_cache``
     recipe identity while failing closed before and after compilation if
     ``B12X_DSA_TOPK_DETERMINISTIC`` is falsy or the route resolves to
-    ``paged_fused``.
+    ``paged_fused`` (or lacks a non-empty ``geometry["route"]`` on exportable
+    decode programs).
     """
     allow = _ALLOW_NONDETERMINISTIC.get()
     op = "scored_index_topk" if scored_logical else "index_topk"
@@ -499,11 +550,14 @@ def guarded_dsa_topk_compile(
     )
     program = compile_fn(geometry, **compile_kwargs)
     program_geometry = getattr(program, "geometry", None)
-    if isinstance(program_geometry, Mapping):
+    is_exportable = callable(getattr(program, "export_to_c", None))
+    if is_exportable or isinstance(program_geometry, Mapping):
         validate_dsa_topk_program(
             stem,
-            program_geometry,
+            program_geometry if isinstance(program_geometry, Mapping) else None,
             op=op,
+            mode=mode,
+            require_route=is_exportable,
             allow_nondeterministic=allow,
         )
     return program

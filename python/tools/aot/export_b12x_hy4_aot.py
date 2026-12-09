@@ -886,7 +886,7 @@ def main():
                 program = build()
             _dsa_topk_guard.validate_dsa_topk_program(
                 label,
-                program.geometry,
+                getattr(program, "geometry", None),
                 op=name,
                 family=tag,
                 allow_nondeterministic=allow_nondet,
