@@ -154,18 +154,18 @@ impl DecodeStepHeaderDeviceRef {
     }
 
     /// Device pointer to `DecodeStepHeader::stripe2_live_rows` (byte offset `+12`).
-    pub fn stripe2_live_rows_ptr(self) -> *const u32 {
-        // SAFETY: `from_buffer` verified non-null, 16-byte alignment, `bytes >= 16`,
-        // and non-wrapping address range; `DECODE_STEP_HEADER_STRIPE2_OFFSET` (12) is
-        // statically asserted to match `offset_of!(DecodeStepHeader, stripe2_live_rows)`.
-        unsafe {
-            self.buffer
-                .ptr
-                .cast::<u8>()
-                .add(DECODE_STEP_HEADER_STRIPE2_OFFSET)
-                .cast_const()
-                .cast::<u32>()
-        }
+    ///
+    /// Computes the byte offset with `wrapping_add` rather than `ptr::add` so safe code
+    /// never asserts Rust host allocation provenance (e.g., on device addresses or synthetic
+    /// test addresses). Callers remain responsible at the `unsafe` launch boundary for
+    /// keeping a real, resident 16-byte device allocation backing `self` on `self.device_id()`.
+    pub const fn stripe2_live_rows_ptr(self) -> *const u32 {
+        self.buffer
+            .ptr
+            .cast::<u8>()
+            .wrapping_add(DECODE_STEP_HEADER_STRIPE2_OFFSET)
+            .cast_const()
+            .cast::<u32>()
     }
 }
 
@@ -547,6 +547,12 @@ mod tests {
         let valid256 = DecodeStepHeaderDeviceRef::from_buffer(mk(0x20000, 256, 1, 0)).unwrap();
         assert_eq!(valid256.device_id(), 1);
         assert_eq!(valid256.stripe2_live_rows_ptr() as usize, 0x2000c);
+
+        // Highest 16-byte-aligned non-wrapping synthetic address (no host backing allocation).
+        let high_base = usize::MAX - 31;
+        let valid_high = DecodeStepHeaderDeviceRef::from_buffer(mk(high_base, 16, 0, 0)).unwrap();
+        assert_eq!(valid_high.live_rows_ptr() as usize, high_base);
+        assert_eq!(valid_high.stripe2_live_rows_ptr() as usize, high_base + DECODE_STEP_HEADER_STRIPE2_OFFSET);
 
         // Reject null, short (<16B), misaligned (4B/8B aligned), negative device, nonzero flags, overflow.
         for (label, bad) in [

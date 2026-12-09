@@ -1069,152 +1069,161 @@ fn run_standalone_case(
 
     // Check D: Real TP2 core -> F32-to-BF16 -> Bf16F32Add::launch_live -> output_live chain.
     let mut tp2_reduce_replays = 0usize;
-    if test_tp2_reduce && side == 2 && dispatch.has_output_live() {
-        if let Ok(add) = lib.bf16_f32_add() {
-            let payload_r1_dev = OwnedDevBuf::alloc(lib, payload_total)?;
-            let suh_r1_dev = OwnedDevBuf::alloc(lib, k * 2)?;
-            let rank0_bf16_dev = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
-            let rank1_bf16_dev = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
-            let reduced_f32_dev = OwnedDevBuf::alloc(lib, max_rows * n * 4)?;
+    if test_tp2_reduce {
+        ensure!(
+            side == 2 && dispatch.has_output_live(),
+            "{shape_label}: TP2 reduction check requires side=2 and a bound output _live twin"
+        );
+        let add = lib
+            .bf16_f32_add()
+            .with_context(|| format!("{shape_label}: failed to initialize bf16_f32_add"))?;
+        let payload_r1_dev = OwnedDevBuf::alloc(lib, payload_total)?;
+        let suh_r1_dev = OwnedDevBuf::alloc(lib, k * 2)?;
+        let rank0_bf16_dev = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
+        let rank1_bf16_dev = OwnedDevBuf::alloc(lib, max_rows * n * 2)?;
+        let reduced_f32_dev = OwnedDevBuf::alloc(lib, max_rows * n * 4)?;
 
-            let payload_r1_host = make_payload_bytes(tile_bytes, payload_total, seed ^ 0xD0D0);
-            let suh_r1_host = make_bf16_vector(k, seed ^ 0xE0E0, 1.0);
-            lib.copy_h2d(payload_r1_dev.raw(), &payload_r1_host)?;
-            lib.copy_h2d(suh_r1_dev.raw(), &u16_slice_as_bytes(&suh_r1_host))?;
+        let payload_r1_host = make_payload_bytes(tile_bytes, payload_total, seed ^ 0xD0D0);
+        let suh_r1_host = make_bf16_vector(k, seed ^ 0xE0E0, 1.0);
+        lib.copy_h2d(payload_r1_dev.raw(), &payload_r1_host)?;
+        lib.copy_h2d(suh_r1_dev.raw(), &u16_slice_as_bytes(&suh_r1_host))?;
 
-            let make_r1_buffers = |rows: usize| -> DenseTrellisBuffers {
-                let mut b = make_buffers(rows);
-                b.payload = payload_r1_dev.view(payload_total);
-                b.suh = suh_r1_dev.view(k * 2);
-                b
-            };
+        let make_r1_buffers = |rows: usize| -> DenseTrellisBuffers {
+            let mut b = make_buffers(rows);
+            b.payload = payload_r1_dev.view(payload_total);
+            b.suh = suh_r1_dev.view(k * 2);
+            b
+        };
 
-            let tp2_lives = [0usize, 1, 8, 32, 63, 64, 65, 80, 96, 112, 127, 128];
-            let mut eager_tp2: std::collections::HashMap<usize, Vec<u16>> =
-                std::collections::HashMap::new();
-            for &live in &tp2_lives {
-                if live == 0 {
-                    eager_tp2.insert(0, Vec::new());
-                    continue;
-                }
-                let x_bytes = u16_slice_as_bytes(&x_all_host[..live * k]);
-                unsafe { lib.copy_h2d_ordered(input_dev.raw(), &x_bytes, stream)? };
-                dispatch.core(live, make_buffers(live), stream)?;
-                unsafe {
-                    lib.cuda_f32_to_bf16_async(
-                        acc_dev.view(live * n * 4),
-                        rank0_bf16_dev.view(live * n * 2),
-                        live * n,
-                        stream,
-                    )?;
-                }
-                dispatch.core(live, make_r1_buffers(live), stream)?;
-                unsafe {
-                    lib.cuda_f32_to_bf16_async(
-                        acc_dev.view(live * n * 4),
-                        rank1_bf16_dev.view(live * n * 2),
-                        live * n,
-                        stream,
-                    )?;
-                }
-                dispatch.reduce_output(
-                    &add,
-                    live,
+        let tp2_lives = [0usize, 1, 8, 32, 63, 64, 65, 80, 96, 112, 127, 128];
+        let mut eager_tp2: std::collections::HashMap<usize, Vec<u16>> =
+            std::collections::HashMap::new();
+        for &live in &tp2_lives {
+            if live == 0 {
+                eager_tp2.insert(0, Vec::new());
+                continue;
+            }
+            let x_bytes = u16_slice_as_bytes(&x_all_host[..live * k]);
+            unsafe { lib.copy_h2d_ordered(input_dev.raw(), &x_bytes, stream)? };
+            dispatch.core(live, make_buffers(live), stream)?;
+            unsafe {
+                lib.cuda_f32_to_bf16_async(
+                    acc_dev.view(live * n * 4),
                     rank0_bf16_dev.view(live * n * 2),
-                    rank1_bf16_dev.view(live * n * 2),
-                    reduced_f32_dev.view(live * n * 4),
-                    svh_dev.view(n * 2),
-                    out_bf16_dev.view(live * n * 2),
+                    live * n,
                     stream,
                 )?;
-                let mut raw = vec![0u8; live * n * 2];
-                unsafe { lib.copy_d2h(&mut raw, out_bf16_dev.view(live * n * 2), stream)? };
-                eager_tp2.insert(live, bytes_to_u16_vec(&raw));
             }
-
-            for &bucket in &[64usize, 96, 128] {
-                upload_step_header(lib, header_dev.raw(), bucket, bucket, stream)?;
-                let graph = unsafe {
-                    OwnedGraphExec::capture(lib, stream, || {
-                        dispatch.core_live(bucket, make_buffers(bucket), Some(header_ref), stream)?;
-                        lib.cuda_f32_to_bf16_async(
-                            acc_dev.view(bucket * n * 4),
-                            rank0_bf16_dev.view(bucket * n * 2),
-                            bucket * n,
-                            stream,
-                        )?;
-                        dispatch.core_live(bucket, make_r1_buffers(bucket), Some(header_ref), stream)?;
-                        lib.cuda_f32_to_bf16_async(
-                            acc_dev.view(bucket * n * 4),
-                            rank1_bf16_dev.view(bucket * n * 2),
-                            bucket * n,
-                            stream,
-                        )?;
-                        dispatch.reduce_output_live(
-                            &add,
-                            bucket,
-                            rank0_bf16_dev.view(bucket * n * 2),
-                            rank1_bf16_dev.view(bucket * n * 2),
-                            reduced_f32_dev.view(bucket * n * 4),
-                            svh_dev.view(n * 2),
-                            out_bf16_dev.view(bucket * n * 2),
-                            Some(header_ref),
-                            stream,
-                        )?;
-                        Ok(())
-                    })?
-                };
-                for &live in tp2_lives.iter().filter(|&&l| l <= bucket) {
-                    poisoned_input[..live * k].copy_from_slice(&x_all_host[..live * k]);
-                    poisoned_input[live * k..bucket * k].fill(BF16_NAN_POISON);
-                    let x_bytes = u16_slice_as_bytes(&poisoned_input[..bucket * k]);
-                    unsafe {
-                        upload_step_header(lib, header_dev.raw(), live, bucket, stream)?;
-                        lib.copy_h2d_ordered(input_dev.raw(), &x_bytes, stream)?;
-                        lib.copy_h2d_ordered(rotated_dev.raw(), &rot_nan[..bucket * k * 2], stream)?;
-                        lib.copy_h2d_ordered(
-                            partial_dev.raw(),
-                            &partial_nan[..dispatch.native.partial_bytes(bucket)],
-                            stream,
-                        )?;
-                        lib.copy_h2d_ordered(
-                            acc_dev.raw(),
-                            &acc_sentinel_bytes[..bucket * n * 4],
-                            stream,
-                        )?;
-                        lib.copy_h2d_ordered(
-                            reduced_f32_dev.raw(),
-                            &acc_sentinel_bytes[..bucket * n * 4],
-                            stream,
-                        )?;
-                        lib.copy_h2d_ordered(
-                            out_bf16_dev.raw(),
-                            &bf16_sentinel_bytes[..bucket * n * 2],
-                            stream,
-                        )?;
-                        graph.launch(stream)?;
-                    }
-                    let mut raw = vec![0u8; bucket * n * 2];
-                    unsafe { lib.copy_d2h(&mut raw, out_bf16_dev.view(bucket * n * 2), stream)? };
-                    let actual = bytes_to_u16_vec(&raw);
-                    let (nz, _) = check_bf16_output(
-                        &format!("{shape_label} [TP2 core->reduce_output_live]"),
-                        &actual,
-                        &eager_tp2[&live],
-                        live,
-                        bucket,
-                        n,
-                        BF16_SENTINEL,
-                    )?;
-                    if live > 0 {
-                        ensure!(nz > 0, "{shape_label}: TP2 reduce chain all-zero at live={live}");
-                    }
-                    tp2_reduce_replays += 1;
-                }
-                unsafe { lib.cuda_stream_synchronize(stream)? };
-                drop(graph);
+            dispatch.core(live, make_r1_buffers(live), stream)?;
+            unsafe {
+                lib.cuda_f32_to_bf16_async(
+                    acc_dev.view(live * n * 4),
+                    rank1_bf16_dev.view(live * n * 2),
+                    live * n,
+                    stream,
+                )?;
             }
+            dispatch.reduce_output(
+                &add,
+                live,
+                rank0_bf16_dev.view(live * n * 2),
+                rank1_bf16_dev.view(live * n * 2),
+                reduced_f32_dev.view(live * n * 4),
+                svh_dev.view(n * 2),
+                out_bf16_dev.view(live * n * 2),
+                stream,
+            )?;
+            let mut raw = vec![0u8; live * n * 2];
+            unsafe { lib.copy_d2h(&mut raw, out_bf16_dev.view(live * n * 2), stream)? };
+            eager_tp2.insert(live, bytes_to_u16_vec(&raw));
         }
+
+        for &bucket in &[64usize, 96, 128] {
+            upload_step_header(lib, header_dev.raw(), bucket, bucket, stream)?;
+            let graph = unsafe {
+                OwnedGraphExec::capture(lib, stream, || {
+                    dispatch.core_live(bucket, make_buffers(bucket), Some(header_ref), stream)?;
+                    lib.cuda_f32_to_bf16_async(
+                        acc_dev.view(bucket * n * 4),
+                        rank0_bf16_dev.view(bucket * n * 2),
+                        bucket * n,
+                        stream,
+                    )?;
+                    dispatch.core_live(bucket, make_r1_buffers(bucket), Some(header_ref), stream)?;
+                    lib.cuda_f32_to_bf16_async(
+                        acc_dev.view(bucket * n * 4),
+                        rank1_bf16_dev.view(bucket * n * 2),
+                        bucket * n,
+                        stream,
+                    )?;
+                    dispatch.reduce_output_live(
+                        &add,
+                        bucket,
+                        rank0_bf16_dev.view(bucket * n * 2),
+                        rank1_bf16_dev.view(bucket * n * 2),
+                        reduced_f32_dev.view(bucket * n * 4),
+                        svh_dev.view(n * 2),
+                        out_bf16_dev.view(bucket * n * 2),
+                        Some(header_ref),
+                        stream,
+                    )?;
+                    Ok(())
+                })?
+            };
+            for &live in tp2_lives.iter().filter(|&&l| l <= bucket) {
+                poisoned_input[..live * k].copy_from_slice(&x_all_host[..live * k]);
+                poisoned_input[live * k..bucket * k].fill(BF16_NAN_POISON);
+                let x_bytes = u16_slice_as_bytes(&poisoned_input[..bucket * k]);
+                unsafe {
+                    upload_step_header(lib, header_dev.raw(), live, bucket, stream)?;
+                    lib.copy_h2d_ordered(input_dev.raw(), &x_bytes, stream)?;
+                    lib.copy_h2d_ordered(rotated_dev.raw(), &rot_nan[..bucket * k * 2], stream)?;
+                    lib.copy_h2d_ordered(
+                        partial_dev.raw(),
+                        &partial_nan[..dispatch.native.partial_bytes(bucket)],
+                        stream,
+                    )?;
+                    lib.copy_h2d_ordered(
+                        acc_dev.raw(),
+                        &acc_sentinel_bytes[..bucket * n * 4],
+                        stream,
+                    )?;
+                    lib.copy_h2d_ordered(
+                        reduced_f32_dev.raw(),
+                        &acc_sentinel_bytes[..bucket * n * 4],
+                        stream,
+                    )?;
+                    lib.copy_h2d_ordered(
+                        out_bf16_dev.raw(),
+                        &bf16_sentinel_bytes[..bucket * n * 2],
+                        stream,
+                    )?;
+                    graph.launch(stream)?;
+                }
+                let mut raw = vec![0u8; bucket * n * 2];
+                unsafe { lib.copy_d2h(&mut raw, out_bf16_dev.view(bucket * n * 2), stream)? };
+                let actual = bytes_to_u16_vec(&raw);
+                let (nz, _) = check_bf16_output(
+                    &format!("{shape_label} [TP2 core->reduce_output_live]"),
+                    &actual,
+                    &eager_tp2[&live],
+                    live,
+                    bucket,
+                    n,
+                    BF16_SENTINEL,
+                )?;
+                if live > 0 {
+                    ensure!(nz > 0, "{shape_label}: TP2 reduce chain all-zero at live={live}");
+                }
+                tp2_reduce_replays += 1;
+            }
+            unsafe { lib.cuda_stream_synchronize(stream)? };
+            drop(graph);
+        }
+        ensure!(
+            tp2_reduce_replays > 0,
+            "{shape_label}: TP2 reduction check completed 0 replays"
+        );
     }
 
     Ok(StandaloneCaseReport {
@@ -1597,8 +1606,9 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
         .context("dense_trellis_k6.row_policies must be an array")?;
 
     // Discover and select one compact representative per distinct installed live class:
-    // (unfused_vs_fused, bits, codebook, side, splits == 1).
-    let mut standalone_candidates: Vec<(bool, usize, String, usize, bool, usize, DenseTrellisPolicy)> =
+    // (unfused_vs_fused, bits, codebook, side, splits == 1), preferring shapes whose
+    // `output_program` also has a `_live` twin so TP2 reduction coverage is preserved.
+    let mut standalone_candidates: Vec<(bool, usize, String, usize, bool, bool, usize, DenseTrellisPolicy)> =
         Vec::new();
     let mut grouped_candidates: Vec<(usize, String, DenseTrellisPolicy, GroupedPolicy)> = Vec::new();
     let mut seen_grouped = BTreeSet::new();
@@ -1621,9 +1631,10 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
         let unfused_live_name = format!("{}_live", policy.native);
         let input_live_name = format!("{}_live", policy.native_input);
         let output_live_name = format!("{}_live", policy.output_program);
+        let has_output_live = programs.contains(&output_live_name);
         let has_unfused = programs.contains(&unfused_live_name)
             && programs.contains(&input_live_name)
-            && (policy.side == 2 || programs.contains(&output_live_name));
+            && (policy.side == 2 || has_output_live);
 
         let has_fused = policy
             .fused_program_for(TrellisDType::Bf16)
@@ -1638,6 +1649,7 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
                 policy.codebook.clone(),
                 policy.side,
                 splits1,
+                has_output_live,
                 cost,
                 policy.clone(),
             ));
@@ -1654,15 +1666,15 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
         }
     }
 
-    // Prefer smallest K*N per (has_unfused, bits, codebook, side, splits1) so every installed
-    // class runs fast and exhaustively over 0..=128.
-    standalone_candidates.sort_by_key(|c| (!c.0, c.1, c.2.clone(), c.3, !c.4, c.5));
+    // Prefer candidates with a live output twin and smallest K*N per (has_unfused, bits, codebook, side, splits1)
+    // so every installed class runs fast and exhaustively over 0..=128 without starving TP2 reduction coverage.
+    standalone_candidates.sort_by_key(|c| (!c.0, c.1, c.2.clone(), c.3, !c.4, !c.5, c.6));
     let mut selected_standalone = Vec::new();
     let mut seen_classes = BTreeSet::new();
-    for (has_unfused, bits, cb, side, splits1, _, policy) in standalone_candidates {
+    for (has_unfused, bits, cb, side, splits1, has_output_live, _, policy) in standalone_candidates {
         let key = (has_unfused, bits, cb, side, splits1);
         if seen_classes.insert(key) {
-            selected_standalone.push((has_unfused, policy));
+            selected_standalone.push((has_unfused, has_output_live, policy));
         }
     }
 
@@ -1675,18 +1687,28 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
     let mut standalone_reports = Vec::new();
     let mut tested_b80_standalone = false;
     let mut tested_tp2_reduce = false;
+    let mut any_tp2_reduce_eligible = false;
 
-    for (has_unfused, policy) in selected_standalone {
+    for (has_unfused, has_output_live, policy) in selected_standalone {
         let include_b80 = has_unfused && !tested_b80_standalone;
         if include_b80 {
             tested_b80_standalone = true;
         }
-        let run_tp2 = has_unfused && policy.side == 2 && !tested_tp2_reduce;
-        if run_tp2 {
-            tested_tp2_reduce = true;
+        let tp2_reduce_eligible = has_unfused && policy.side == 2 && has_output_live;
+        if tp2_reduce_eligible {
+            any_tp2_reduce_eligible = true;
         }
+        let run_tp2 = tp2_reduce_eligible && !tested_tp2_reduce;
         let report =
             run_standalone_case(&lib, &programs, policy, include_b80, run_tp2, stream.raw)?;
+        if run_tp2 {
+            ensure!(
+                report.tp2_reduce_replays > 0,
+                "{}: TP2 reduction case was selected but completed 0 replays",
+                report.shape
+            );
+            tested_tp2_reduce = true;
+        }
         println!(
             "  PASS standalone: {:<32} bits={} cb={:<11} side={} K={:<5} N={:<6} splits={:<2} mode={:<10} thresh={:?} replays={} reloc={} neg0={:?}/{:?} tp2_reduce={}",
             report.shape,
@@ -1705,6 +1727,14 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
             report.tp2_reduce_replays,
         );
         standalone_reports.push(report);
+    }
+
+    if any_tp2_reduce_eligible {
+        ensure!(
+            tested_tp2_reduce,
+            "manifest {} had TP2-reduce-eligible shapes but recorded 0 TP2 reduction replays",
+            manifest_path.display()
+        );
     }
 
     let mut grouped_reports = Vec::new();
@@ -1735,11 +1765,17 @@ fn dense_trellis_two_stripe_gpu_selftest() -> AnyResult<()> {
         .sum::<usize>()
         + grouped_reports.iter().map(|r| r.relocation_checks).sum::<usize>();
 
+    let total_tp2_reduce: usize = standalone_reports
+        .iter()
+        .map(|r| r.tp2_reduce_replays)
+        .sum();
+
     println!(
-        "=== SUMMARY: {} standalone + {} grouped classes PASSED | total_replays={} | relocation_checks={} | bit_diffs=0 | tail_leaks=0 | non_finite=0 ===",
+        "=== SUMMARY: {} standalone + {} grouped classes PASSED | total_replays={} | tp2_reduce_replays={} | relocation_checks={} | bit_diffs=0 | tail_leaks=0 | non_finite=0 ===",
         standalone_reports.len(),
         grouped_reports.len(),
         total_replays,
+        total_tp2_reduce,
         total_reloc
     );
     Ok(())

@@ -634,11 +634,13 @@ impl<'a> DenseTrellis<'a> {
         let acc_hi_offset = s1.checked_mul(g.output)
             .and_then(|v| v.checked_mul(4))
             .ok_or(DenseTrellisError::Invalid("striped accumulator offset overflow"))?;
-        // SAFETY: `validate_unfused_core_live_operands` verified `input.bytes >= rows*K*in_bytes > input_hi_offset`,
-        // `accumulator.bytes >= rows*N*4 > acc_hi_offset`, and non-wrapping address ranges;
-        // `K % 128 == 0` and `N % 128 == 0` guarantee 16B+ alignment for both shifted pointers.
-        let input_hi = unsafe { input.ptr.cast::<u8>().add(input_hi_offset).cast::<c_void>() };
-        let acc_hi = unsafe { accumulator.ptr.cast::<u8>().add(acc_hi_offset).cast::<c_void>() };
+        // Compute shifted device pointers with `wrapping_add` (never asserting Rust host
+        // allocation provenance); `validate_unfused_core_live_operands` verified
+        // `input.bytes >= rows*K*in_bytes > input_hi_offset`,
+        // `accumulator.bytes >= rows*N*4 > acc_hi_offset`, non-wrapping address ranges,
+        // and `K % 128 == 0`, `N % 128 == 0` guarantee 16B+ alignment for both pointers.
+        let input_hi = input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
+        let acc_hi = accumulator.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>();
         let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
         // SAFETY: both stripes serialize on `stream` so Stripe 1 completes reading `rotated`
         // and `partial` strictly before Stripe 2 reuses them from offset 0.
@@ -681,6 +683,50 @@ impl<'a> DenseTrellis<'a> {
         }
     }
 
+    fn validate_output_exact(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer) -> Result<()> {
+        self.rows(rows)?;
+        validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
+        disjoint(&[accumulator, svh, output])
+    }
+
+    fn validate_output_live<'b>(
+        &'b self,
+        stage: &'static str,
+        rows: usize,
+        accumulator: Buffer,
+        svh: Buffer,
+        output: Buffer,
+        header: crate::DecodeStepHeaderDeviceRef,
+    ) -> Result<&'b Program<'a>> {
+        self.rows(rows)?;
+        let program = self.unfused_live.output.as_ref()
+            .filter(|prog| prog.spec().capacity_rows as usize >= rows)
+            .ok_or(DenseTrellisError::Invalid("trellis output _live twin unavailable"))?;
+        validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
+        let bufs = [accumulator, svh, output];
+        disjoint(&bufs)?;
+        validate_step_header(stage, header, accumulator.device_id, &bufs)?;
+        Ok(program)
+    }
+
+    /// Validate live (or exact, when `step_header` is `None`) egress preconditions against
+    /// this projection's exact configured output dtype, live output twin presence and row
+    /// capacity, egress operand non-aliasing, device equality, and 16-byte `step_header`
+    /// non-overlap without launching any GPU work.
+    pub fn preflight_output_live(
+        &self,
+        rows: usize,
+        accumulator: Buffer,
+        svh: Buffer,
+        output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>,
+    ) -> Result<()> {
+        let Some(header) = step_header else {
+            return self.validate_output_exact(rows, accumulator, svh, output);
+        };
+        self.validate_output_live("output_live", rows, accumulator, svh, output, header).map(|_| ())
+    }
+
     /// Atomic non-fused live local projection: validates ALL core AND egress operands (including
     /// 16-byte `step_header` disjointness against `svh` and `output` and device equality) BEFORE
     /// enqueuing any stripe, then runs 1-stripe (`<=64`) or 2-stripe (`65..=128`) core followed
@@ -692,11 +738,7 @@ impl<'a> DenseTrellis<'a> {
         let live = self.validate_unfused_core_live_operands(
             rows, input, suh, rotated, pointer_table, payload, scales, partial, accumulator,
         )?;
-        let output_prog = self.unfused_live.output.as_ref()
-            .filter(|prog| prog.spec().capacity_rows as usize >= rows)
-            .ok_or(DenseTrellisError::Invalid("trellis output _live twin unavailable"))?;
-        validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
-        disjoint(&[accumulator, svh, output])?;
+        let output_prog = self.validate_output_live("local_live", rows, accumulator, svh, output, step_header)?;
         validate_step_header(
             "local_live",
             step_header,
@@ -729,14 +771,7 @@ impl<'a> DenseTrellis<'a> {
         let Some(header) = step_header else {
             return self.output(rows, accumulator, svh, output, stream);
         };
-        self.rows(rows)?;
-        let program = self.unfused_live.output.as_ref()
-            .filter(|prog| prog.spec().capacity_rows as usize >= rows)
-            .ok_or(DenseTrellisError::Invalid("trellis output _live twin unavailable"))?;
-        validate_output_buffers(rows, self.geometry.output, self.geometry.output_dtype, accumulator, svh, output)?;
-        let bufs = [accumulator, svh, output];
-        disjoint(&bufs)?;
-        validate_step_header("output_live", header, accumulator.device_id, &bufs)?;
+        let program = self.validate_output_live("output_live", rows, accumulator, svh, output, header)?;
         // SAFETY: as `output`; the caller keeps `header` valid through every replay.
         unsafe { program.launch(&[accumulator.ptr, svh.ptr, output.ptr, header.live_rows_ptr().cast_mut().cast()],
             &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)], stream)?; }
@@ -794,10 +829,7 @@ impl<'a> DenseTrellis<'a> {
     /// padded kv_a N640 must be trimmed to logical N576 by the following stage.
     pub fn output(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         stream: *mut c_void) -> Result<()> {
-        self.rows(rows)?;
-        let n = self.geometry.output;
-        validate_output_buffers(rows, n, self.geometry.output_dtype, accumulator, svh, output)?;
-        disjoint(&[accumulator, svh, output])?;
+        self.validate_output_exact(rows, accumulator, svh, output)?;
         // SAFETY: extents/devices and nonaliasing checked; caller retains storage
         // and stream until all queued work and captured replays have drained.
         unsafe { self.output.launch(&[accumulator.ptr, svh.ptr, output.ptr],
@@ -1179,6 +1211,21 @@ fn validate_step_header(
             expected_device,
             flags: b.flags,
         });
+    }
+    for &item in items {
+        if item.device_id != expected_device {
+            return Err(DenseTrellisError::Buffer {
+                stage,
+                operand: "operand",
+                reason: "device mismatch",
+                address: item.ptr as usize,
+                actual: item.bytes,
+                required: item.bytes,
+                device: item.device_id,
+                expected_device,
+                flags: item.flags,
+            });
+        }
     }
     ensure_disjoint_range(b.ptr as usize, required, items)
 }
@@ -1737,6 +1784,46 @@ mod tests {
                 assert!(text.contains(field), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn validate_step_header_checks_every_operand_device_id_explicitly() {
+        let b = |at, bytes, device_id| Buffer { ptr: at as *mut c_void, bytes, device_id, flags: 0 };
+        let hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(b(0x1000, 16, 0)).unwrap();
+        let op0 = b(0x2000, 128, 0);
+        let op1 = b(0x3000, 128, 0);
+        validate_step_header("test", hdr, 0, &[op0, op1]).unwrap();
+
+        // Any operand with a mismatched device_id must fail closed even when header matches expected_device.
+        let bad_op = b(0x3000, 128, 1);
+        let err = validate_step_header("test", hdr, 0, &[op0, bad_op]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DenseTrellisError::Buffer {
+                    stage: "test",
+                    operand: "operand",
+                    reason: "device mismatch",
+                    device: 1,
+                    expected_device: 0,
+                    ..
+                }
+            ),
+            "unexpected error for mismatched operand device_id: {err}"
+        );
+
+        let neg_op = b(0x3000, 128, -1);
+        assert!(matches!(
+            validate_step_header("test", hdr, 0, &[op0, neg_op]),
+            Err(DenseTrellisError::Buffer {
+                stage: "test",
+                operand: "operand",
+                reason: "device mismatch",
+                device: -1,
+                expected_device: 0,
+                ..
+            })
+        ));
     }
 }
 
@@ -2361,10 +2448,27 @@ impl<'a> DenseTrellisDispatch<'a> {
     }
     pub fn output(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         stream: *mut c_void) -> Result<()> { self.native.output(rows,accumulator,svh,output,stream) }
+    /// [`DenseTrellis::preflight_output_live`]: validate live (or exact, when `step_header` is
+    /// `None`) egress preconditions — exact configured output dtype, live output twin presence
+    /// and row capacity, operand non-aliasing, device match, and 16-byte `step_header`
+    /// non-overlap — before enqueuing a preceding core or reduction kernel.
+    pub fn preflight_output_live(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
+        step_header: Option<crate::DecodeStepHeaderDeviceRef>) -> Result<()> {
+        self.native.preflight_output_live(rows, accumulator, svh, output, step_header)
+    }
     /// [`DenseTrellis::output_live`]: live H128/svh egress of a caller-owned F32 accumulator.
     pub fn output_live(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         step_header: Option<crate::DecodeStepHeaderDeviceRef>, stream: *mut c_void) -> Result<()> {
         self.native.output_live(rows, accumulator, svh, output, step_header, stream)
+    }
+    /// Test-only helper to bind an explicit live output program (e.g., an undersized live output
+    /// twin whose `capacity_rows` is below the dispatch's row ceiling) so fail-closed preflight
+    /// and capacity checks can be verified end-to-end.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind_output_live_for_test(&mut self, programs: &'a Programs<'a>, name: &str) -> Result<()> {
+        let program = programs.program(name, &with_live_pointer(OUTPUT))?;
+        self.native.unfused_live.output = Some(program);
+        Ok(())
     }
 
     /// Resolve this FITQ projection's fused A8 prefill program on the caller's current device.
@@ -2520,8 +2624,11 @@ impl DenseTrellisDispatch<'_> {
     }
 
     /// Zero-waste step-header variant of [`Self::reduce_output`]: skips reading
-    /// `rank0`/`rank1` past `step_header.live_rows` during the BF16->F32 add, validating all
-    /// 16 header bytes and egress buffers before launching either kernel.
+    /// `rank0`/`rank1` past `step_header.live_rows` during the BF16->F32 add, validating the
+    /// live output twin (presence & row capacity), configured output dtype, operand aliasing,
+    /// device equality, and all 16 header bytes BEFORE launching either kernel. Fails closed
+    /// when the live output twin is missing or undersized — never enqueuing the add or falling
+    /// back to exact egress.
     #[allow(clippy::too_many_arguments)]
     pub fn reduce_output_live(&self,add:&crate::Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,
         reduced:Buffer,svh:Buffer,output:Buffer,step_header:Option<crate::DecodeStepHeaderDeviceRef>,
@@ -2529,10 +2636,8 @@ impl DenseTrellisDispatch<'_> {
         let Some(header) = step_header else {
             return self.reduce_output(add,rows,rank0,rank1,reduced,svh,output,stream);
         };
-        self.native.rows(rows)?;
         if self.policy.side!=2 { return Err(DenseTrellisError::Invalid("K-split reduction side")); }
-        validate_output_buffers(rows,self.policy.output,self.native.geometry.output_dtype,reduced,svh,output)?;
-        disjoint(&[reduced,svh,output])?;
+        let output_prog = self.native.validate_output_live("reduce_output_live", rows, reduced, svh, output, header)?;
         validate_step_header("reduce_output_live",header,rank0.device_id,&[rank0,rank1,reduced,svh,output])?;
         let live_rows_ptr = header.live_rows_ptr();
         reduced_egress(|| {
@@ -2540,11 +2645,18 @@ impl DenseTrellisDispatch<'_> {
             // above as a 16-byte aligned device `DecodeStepHeader` on `rank0.device_id`.
             unsafe { add.launch_live(rank0,rank1,reduced,rows,self.policy.output,live_rows_ptr,stream)?; }
             Ok(reduced)
-        },|sum| if self.native.has_output_live() {
-            // Same `trellis_output` arithmetic, bounded by the live rows (#309).
-            self.native.output_live(rows,sum,svh,output,Some(header),stream)
-        } else {
-            self.output(rows,sum,svh,output,stream)
+        },|sum| {
+            // SAFETY: `validate_output_live` verified `output_prog` capacity, configured output
+            // dtype/extents, `[reduced, svh, output]` disjointness, device equality, and 16-byte
+            // `header` non-overlap before either kernel was enqueued.
+            unsafe {
+                output_prog.launch(
+                    &[sum.ptr, svh.ptr, output.ptr, live_rows_ptr.cast_mut().cast()],
+                    &[Scalar::I32(rows as i32), Scalar::I32(self.native.ctas)],
+                    stream,
+                )?;
+            }
+            Ok(())
         })
     }
 }
@@ -2948,11 +3060,12 @@ impl<'a> GroupedTrellis<'a> {
         let acc_hi_offset = s1.checked_mul(n)
             .and_then(|v| v.checked_mul(4))
             .ok_or(DenseTrellisError::Invalid("grouped striped accumulator offset overflow"))?;
-        // SAFETY: `buffers` + `quarters` verified `input.bytes >= rows*k*2 > input_hi_offset` and
-        // `acc[g].bytes >= rows*n*4 > acc_hi_offset` with non-wrapping ranges and 16B+ alignment.
-        let input_hi = unsafe { input.ptr.cast::<u8>().add(input_hi_offset).cast::<c_void>() };
+        // Compute shifted device pointers with `wrapping_add` (never asserting Rust host
+        // allocation provenance); `buffers` + `quarters` verified `input.bytes >= rows*k*2 > input_hi_offset`
+        // and `acc[g].bytes >= rows*n*4 > acc_hi_offset` with non-wrapping ranges and 16B+ alignment.
+        let input_hi = input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
         let acc_hi: Vec<*mut c_void> = acc.iter()
-            .map(|b| unsafe { b.ptr.cast::<u8>().add(acc_hi_offset).cast::<c_void>() })
+            .map(|b| b.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>())
             .collect();
         let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
         // SAFETY: all operands, quarters, and 16-byte `header` validated above; Stripe 1 and
@@ -3615,6 +3728,179 @@ mod two_stripe_tests {
                 d_narrow.local_live(65, bufs, out_buf, Some(step_header), std::ptr::null_mut())
             }, "narrow_32_twin_at_65");
         }
+    }
+
+    #[test]
+    fn reduce_output_live_fails_closed_before_add_on_missing_or_undersized_output_twin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LIVE_ADD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn spy_bf16_f32_add_live(
+            _a: *const u16,
+            _b: *const u16,
+            _out: *mut f32,
+            _rows: u32,
+            _width: u32,
+            _sms: i32,
+            _live_rows_ptr: *const u32,
+            _stream: *mut c_void,
+        ) -> i32 {
+            LIVE_ADD_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        fixture.configure_memory(&library, 0, 1 << 30).unwrap();
+        fixture.immediate_copies(&library).unwrap();
+
+        let (k, n, cap) = (128usize, 256usize, 128usize);
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+        let mk_in = |live: bool| json!({
+            "name": if live { "in_live" } else { "in" }, "capacity_rows": 4096,
+            "pointers": ptrs(INPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+        });
+        let mk_core = |live: bool, rows: usize| json!({
+            "name": if live { "core_live" } else { "core" }, "capacity_rows": rows,
+            "pointers": ptrs(CORE, live), "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"partial": rows * n * 4},
+            "geometry": geom(json!({
+                "abi_version": 1, "input_features": k, "output_features": n, "bits": 6,
+                "codebook": "mcg", "sharded_side": 2, "rotation_count": 1, "max_rows": rows,
+                "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                "decode_route_thresholds": [8, 16, 32, 48],
+            }), live),
+        });
+        let mk_out = |name: &str, live: bool, rows: usize| json!({
+            "name": name, "capacity_rows": rows,
+            "pointers": ptrs(OUTPUT, live), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": geom(json!({"features": n, "output_dtype": "bf16", "max_rows": rows}), live),
+        });
+        let entries = vec![
+            mk_in(false), mk_core(false, 4096), mk_out("out", false, 4096),
+            mk_in(true), mk_core(true, 64), mk_out("out_live", true, 4096),
+            mk_out("out_live_narrow", true, 32),
+        ];
+        fixture.register_programs(&library, &entries).unwrap();
+        for (idx, tag) in [b'I', b'C', b'O', b'i', b'c', b'o', b'n'].into_iter().enumerate() {
+            fixture.register_reply(&library, idx as u32, 7, tag).unwrap();
+        }
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let policy = DenseTrellisPolicy {
+            shape: "fixture_tp2".into(), input: k, output: n, side: 2, bits: 6, codebook: "mcg".into(),
+            native: "core".into(), native_input: "in".into(), output_program: "out".into(),
+            fused_program: None, fused_f32_program: None, a8_program: None,
+        };
+
+        let mut add = library.bf16_f32_add().unwrap();
+        add.with_live_for_test(spy_bf16_f32_add_live);
+
+        let mut backing: Vec<Vec<u128>> = Vec::new();
+        let mut mk_buf = |bytes: usize| -> Buffer {
+            let words = bytes.div_ceil(16).max(1);
+            let mut v = vec![0u128; words];
+            v[0] = 7u128;
+            let ptr = v.as_mut_ptr().cast::<c_void>();
+            backing.push(v);
+            Buffer { ptr, bytes: words * 16, device_id: 0, flags: 0 }
+        };
+        let rank0 = mk_buf(cap * n * 2);
+        let rank1 = mk_buf(cap * n * 2);
+        let reduced = mk_buf(cap * n * 4);
+        let svh = mk_buf(n * 2);
+        let out_buf = mk_buf(cap * n * 2);
+        let hdr_buf = mk_buf(16);
+        let step_header = crate::DecodeStepHeaderDeviceRef::from_buffer(hdr_buf).unwrap();
+
+        let assert_zero_launch = |f: &dyn Fn() -> Result<()>, expected_msg: &str, label: &str| {
+            let before_add = LIVE_ADD_CALLS.load(Ordering::SeqCst);
+            let before_ev = fixture.events().unwrap().len();
+            let err = f().expect_err(&format!("{label}: must fail closed"));
+            assert!(
+                err.to_string().contains(expected_msg),
+                "{label}: expected `{expected_msg}`, got `{err}`"
+            );
+            assert_eq!(
+                LIVE_ADD_CALLS.load(Ordering::SeqCst),
+                before_add,
+                "{label}: bf16_f32_add_live must NOT be enqueued on failure"
+            );
+            assert_eq!(
+                fixture.events().unwrap().len(),
+                before_ev,
+                "{label}: output program must NOT be enqueued on failure"
+            );
+        };
+
+        // 1. Missing output _live twin (`d_no_out_live` binds only core_live, not out_live):
+        //    Some(header) must fail closed before launching either the live add or exact egress.
+        let mut d_no_out_live = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, TrellisDType::Bf16).unwrap();
+        assert!(d_no_out_live.bind_live_striped(&programs, TrellisRoute::Core, &[64, 96, 128], false).is_empty());
+        assert!(!d_no_out_live.has_output_live());
+        for rows in [1usize, 32, 64, 96] {
+            assert_zero_launch(
+                &|| d_no_out_live.reduce_output_live(&add, rows, rank0, rank1, reduced, svh, out_buf, Some(step_header), std::ptr::null_mut()),
+                "trellis output _live twin unavailable",
+                &format!("missing_output_live_rows_{rows}"),
+            );
+        }
+
+        // 2. Bound but undersized output _live twin (`capacity_rows == 32`, called at `rows == 64` and `96`):
+        //    must fail closed BEFORE enqueuing the live add, while `rows == 32` succeeds.
+        let mut d_narrow_out = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, TrellisDType::Bf16).unwrap();
+        assert!(d_narrow_out.bind_live_striped(&programs, TrellisRoute::Core, &[64, 96, 128], false).is_empty());
+        d_narrow_out.bind_output_live_for_test(&programs, "out_live_narrow").unwrap();
+        assert!(d_narrow_out.has_output_live());
+        for rows in [33usize, 64, 96] {
+            assert_zero_launch(
+                &|| d_narrow_out.reduce_output_live(&add, rows, rank0, rank1, reduced, svh, out_buf, Some(step_header), std::ptr::null_mut()),
+                "trellis output _live twin unavailable",
+                &format!("undersized_output_live_rows_{rows}"),
+            );
+        }
+        // Within capacity (32): launches 1 live add + narrow output twin (`n`).
+        let before_add = LIVE_ADD_CALLS.load(Ordering::SeqCst);
+        let before_ev = fixture.events().unwrap().len();
+        d_narrow_out.reduce_output_live(&add, 32, rank0, rank1, reduced, svh, out_buf, Some(step_header), std::ptr::null_mut()).unwrap();
+        assert_eq!(LIVE_ADD_CALLS.load(Ordering::SeqCst), before_add + 1);
+        let got: String = fixture.events().unwrap()[before_ev..].chars().filter(|c| matches!(c, 'O'|'o'|'n')).collect();
+        assert_eq!(got, "n");
+
+        // 3. Full live output twin: mismatched operand device_id, egress overlap, and header overlap
+        //    all fail closed with zero launches; valid call launches 1 live add + `o`.
+        let mut d_full = DenseTrellisDispatch::load_base_only(&programs, policy, cap, TrellisDType::Bf16).unwrap();
+        assert!(d_full.bind_live_striped(&programs, TrellisRoute::Core, &[64, 96, 128], true).is_empty());
+        assert_zero_launch(
+            &|| d_full.reduce_output_live(&add, 64, rank0, Buffer { device_id: 1, ..rank1 }, reduced, svh, out_buf, Some(step_header), std::ptr::null_mut()),
+            "device mismatch",
+            "mismatched_rank1_device",
+        );
+        assert_zero_launch(
+            &|| d_full.reduce_output_live(&add, 64, rank0, rank1, reduced, svh, Buffer { ptr: reduced.ptr, ..out_buf }, Some(step_header), std::ptr::null_mut()),
+            "overlapping buffers",
+            "output_aliases_reduced",
+        );
+        let bad_hdr = crate::DecodeStepHeaderDeviceRef::from_buffer(Buffer { ptr: out_buf.ptr, bytes: 16, device_id: 0, flags: 0 }).unwrap();
+        assert_zero_launch(
+            &|| d_full.reduce_output_live(&add, 64, rank0, rank1, reduced, svh, out_buf, Some(bad_hdr), std::ptr::null_mut()),
+            "decode_step_header overlaps buffer",
+            "header_overlaps_output",
+        );
+
+        let before_add = LIVE_ADD_CALLS.load(Ordering::SeqCst);
+        let before_ev = fixture.events().unwrap().len();
+        d_full.reduce_output_live(&add, 96, rank0, rank1, reduced, svh, out_buf, Some(step_header), std::ptr::null_mut()).unwrap();
+        assert_eq!(LIVE_ADD_CALLS.load(Ordering::SeqCst), before_add + 1);
+        let got: String = fixture.events().unwrap()[before_ev..].chars().filter(|c| matches!(c, 'O'|'o'|'n')).collect();
+        assert_eq!(got, "o");
     }
 }
 
