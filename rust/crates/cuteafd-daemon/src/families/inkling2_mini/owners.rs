@@ -524,20 +524,21 @@ impl<'a> RequestOwners<'a> {
         Ok(())
     }
 
-    /// Private startup only: all solved BMS payloads and every unchanged
+    /// All solved BMS payloads and every unchanged
     /// unit buffer/retained upload are checked before the first allocation.
     pub(crate) fn validate_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<()> {
+        inputs:&cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
+        admitted:&cuteafd_loader::placement::families::inkling2_mini::AdmittedMini)->Result<()> {
         use cuteafd_loader::placement::planner::Location;
-        let cfg=&solved.inputs().cfg;
-        let candidate=solved.candidate();
-        candidate.validate_solved(solved.solved())?;
+        let cfg=&inputs.cfg;
+        let candidate=admitted.bms_candidate().context("missing Mini BMS solved witness")?;
+        candidate.validate_solved(&admitted.solved)?;
         let rank_plan=candidate.ranks.get(0).context("BMS request rank outside solved plan")?;
         rank_plan.require_linked_programs(programs)?;
         let decode_layout=rank_plan.mini_unit_layout(cfg,true)?;
         let prefill_layout=rank_plan.mini_unit_layout(cfg,false)?;
         let check=|id:&str,bytes:usize,location|->Result<()> {
-            let mut found=solved.solved().facts.allocations.iter().filter(|a|a.id==id);
+            let mut found=admitted.solved.facts.allocations.iter().filter(|a|a.id==id);
             let owner=found.next().with_context(||format!("unadmitted BMS request owner {id}"))?;
             ensure!(found.next().is_none() && owner.bytes==u64::try_from(bytes)?
                 && owner.location==location,"solved BMS request owner differs {id}");
@@ -557,10 +558,11 @@ impl<'a> RequestOwners<'a> {
     }
 
     pub(crate) fn new_bms(programs:&cuteafd_ffi::programs::Programs<'a>,
-        stream:Rc<Stream<'a>>,solved:&cuteafd_loader::families::inkling2::bms_plan::SolvedMini)->Result<Self> {
-        Self::validate_bms(programs,solved)?;
-        let rank_plan=&solved.candidate().ranks[0];
-        let cfg=&solved.inputs().cfg;
+        stream:Rc<Stream<'a>>,inputs:&cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
+        admitted:&cuteafd_loader::placement::families::inkling2_mini::AdmittedMini)->Result<Self> {
+        Self::validate_bms(programs,inputs,admitted)?;
+        let rank_plan=&admitted.bms_candidate().context("missing Mini BMS solved witness")?.ranks[0];
+        let cfg=&inputs.cfg;
         let cache=Rc::new(super::cache::CacheBank::new_bms_candidate(programs,stream.clone(),cfg,rank_plan)?);
         let decode=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,true)?;
         let prefill=UnitOwner::new_bms_candidate(stream.clone(),cfg,rank_plan,false)?;
@@ -570,10 +572,15 @@ impl<'a> RequestOwners<'a> {
     }
 
     pub fn new(
+        programs: &cuteafd_ffi::programs::Programs<'a>,
         stream: Rc<Stream<'a>>,
         inputs: &cuteafd_loader::placement::families::inkling2_mini::MiniInputs,
         admitted: &cuteafd_loader::placement::families::inkling2_mini::AdmittedMini,
     ) -> Result<Self> {
+        if admitted.bms_candidate().is_some() {
+            ensure!(std::ptr::eq(stream.device.library,programs.library()),"Mini BMS stream differs from admitted role");
+            return Self::new_bms(programs,stream,inputs,admitted);
+        }
         use cuteafd_loader::placement::planner::Location;
         let cfg = &inputs.cfg;
         let sequences = usize::try_from(inputs.sequences)?;

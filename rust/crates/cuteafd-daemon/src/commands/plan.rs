@@ -219,6 +219,37 @@ fn setting<T: serde::Serialize>(value: cuteafd_core::launch_settings::Resolved<T
     cuteafd_core::launch_settings::Resolved { value: serde_json::to_value(value.value).expect("setting serialization"), provenance: value.provenance }
 }
 
+/// Mini BMS pre-restart settings-only guard uses the same typed option
+/// and manifest checks as the full admission and actual serving startup.
+fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
+    use cuteafd_loader::families::{inkling2::{bms_admission::CandidateAdmission,bms_plan},
+        inkling2_mini::{admission::require_bms_options,Inkling2MiniConfig}};
+    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape,PrefillOverrides};
+    use cuteafd_loader::plan::families::inkling2_mini::INKLING2_MINI;
+    use cuteafd_loader::placement::planner::PrefillShape;
+    if args.kv.inkling.bms_layout().is_none() { return Ok(()); }
+    let prefill=prefill_shape(0,cuteafd_loader::plan::Family::prefill_limits(&INKLING2_MINI),
+        PrefillOverrides {unit_rows:(args.prefill_rows!=0).then_some(args.prefill_rows),
+            waves:(args.prefill_waves!=0).then_some(args.prefill_waves), ..Default::default()})?;
+    let prefill=PrefillShape {rows:prefill.unit_rows,waves:prefill.waves};
+    let rows=args.decode_rows.as_option().unwrap_or(64);
+    let layout=require_bms_options(args.kv.inkling,args.kv.inkling_swa,args.decode_graphs!="off",
+        args.vision,(args.speculator=="dspark").then_some(args.draft_kv_cache),
+        args.drafter_snapshot.is_some() || (args.speculator!="off" && args.speculator!="dspark"),
+        match args.host_cache_bytes {
+            crate::shared::prefix::HostBudget::Auto=>None,
+            crate::shared::prefix::HostBudget::Bytes(bytes)=>Some(bytes),
+        },rows,prefill)?.context("Mini BMS format absent")?;
+    let cfg=Inkling2MiniConfig::from_hf(config)?;
+    let candidate=CandidateAdmission::mini(&cfg,layout,args.kv.inkling_swa,
+        bms_plan::shape(args.concurrency.max(1),args.context_tokens.filter(|&v|v>0).unwrap_or(cfg.text.max_position as u64),
+            rows,prefill,0,1)?)?;
+    let path=args.workspace_manifest.as_deref().unwrap_or_else(||std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let manifest:serde_json::Value=cuteafd_loader::read_json_file(path)
+        .with_context(||format!("Mini BMS requires the pinned role manifest {}",path.display()))?;
+    bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
+}
+
 /// [`check_record_programs`] for a GLM Flash launch.
 fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::Path,
     manifest: Option<&std::path::Path>) -> Result<()> {
@@ -1068,7 +1099,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     kv.ergo, set.gqa, set.swa)?;
             }
             "inkling2" | "inkling2_mini" => {
-                kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
+                kv.inkling = set.gqa.map(|format| if family == "inkling2_mini" {
+                    cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms(format)
+                } else { cuteafd_core::GqaRowServingLayout::resolve(format) }).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
@@ -1507,6 +1540,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     if args.resolve_settings_only {
+        if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
             let ml4_draft = active_ml4_draft(&args, family)?;
@@ -3103,6 +3137,42 @@ mod tests {
         args.gqa_kv_cache = Some(GqaKvFormat::uniform(KvPrecision::Bf16));
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
         assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Bf16);
+    }
+
+    #[test]
+    fn mini_bms_resolves_only_unrotated_opt_in_values() {
+        for value in ["i4m","i8:i4m"] {
+            let kv = resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).unwrap();
+            assert_eq!(kv.inkling.to_string(), value);
+            assert!(resolved_kv("inkling2", &[("GQA_KV_CACHE",value)]).is_err());
+        }
+        for value in ["i4mr","i8:i4mr"] {
+            assert!(resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).is_err());
+        }
+    }
+
+    #[test]
+    fn mini_bms_pre_restart_checks_real_option_tuple_before_manifest() -> Result<()> {
+        use cuteafd_loader::plan::MediaMode;
+        let mut req = args(std::path::Path::new("/not-read"), 1, false);
+        req.kv.inkling = cuteafd_core::GqaRowServingLayout::I4m;
+        req.speculator = "off".into();
+        req.decode_rows = "128".parse().unwrap();
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert_eq!(err.downcast_ref::<cuteafd_core::BmsError>(),Some(&cuteafd_core::BmsError::DecodeRows(128)));
+        req.decode_rows = "64".parse().unwrap();
+        req.decode_graphs = "off".into();
+        req.vision = MediaMode::Off;
+        req.host_cache_bytes = crate::shared::prefix::HostBudget::Auto;
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert!(err.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
+        assert!(err.to_string().contains("HOST_CACHE_BYTES=0"));
+        req.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
+        req.speculator = "dflash2".into();
+        let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
+        assert!(err.downcast_ref::<cuteafd_core::BmsEngineNotWired>().is_some());
+        assert!(err.to_string().contains("bundled dspark"));
+        Ok(())
     }
 
     #[test]

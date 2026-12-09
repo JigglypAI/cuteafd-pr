@@ -362,7 +362,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
-        default_g8_speculator="auto",
+        default_g8_speculator="dspark",
         reuse_rule="exact",
         golden_family="inkling2_mini",
     ),
