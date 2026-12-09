@@ -1317,6 +1317,7 @@ fn workspace_scratch_programs(
     let namespace = prefix(arch);
     let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
         FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+    if arch == Qwen4Architecture::Moe { names.push(FixedProgram::Scores.name(arch).to_owned()); }
     ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
     let ple_program = match (arch, ple) {
         (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
@@ -5133,8 +5134,11 @@ impl<'a> Qwen4Engine<'a> {
         let h = self.cfg.hidden;
         let experts = self.experts.as_ref().with_context(|| format!(
             "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
-        self.run(FixedProgram::Scores.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
-            ("logits", w.router_logits.buffer.ptr)], &[rows])?;
+        let scores = [("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
+            ("logits", w.router_logits.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
+        // Qwen4 MoE's split-K router folds FP32 partials from the step scratch; Flash Next's takes none.
+        let scores = if self.cfg.architecture == Qwen4Architecture::Moe { &scores[..] } else { &scores[..3] };
+        self.run(FixedProgram::Scores.name(self.cfg.architecture), scores, &[rows])?;
         // SAFETY: logits and route outputs are live buffers of `t` rows.
         unsafe {
             self.library.router_select_softmax(w.router_logits.buffer.ptr, w.route_ids.buffer.ptr,
@@ -6427,7 +6431,7 @@ mod prefill_unit_tests {
         assert_eq!(r1_ple, None);
 
         // Decode workspace: rank 0 includes `qwen4moe_ple_fp8` (234,881,024 B);
-        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (138,444,800 B), zero PLE inflation.
+        // rank 1 omits it and drops back to `qwen4moe_hc_pre` (139,493,376 B), zero PLE inflation.
         for decode_rows in [64usize, 128] {
             let (r0_names, _) = workspace_scratch_programs(
                 Qwen4Architecture::Moe, true, decode_rows, GqaRowServingLayout::Fp8, r0_ple, false,
@@ -6438,8 +6442,8 @@ mod prefill_unit_tests {
             assert!(r0_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert!(!r1_names.iter().any(|n| n == "qwen4moe_ple_fp8"));
             assert_eq!(max_scratch(&r0_names), 234_881_024);
-            assert_eq!(max_scratch(&r1_names), 138_444_800);
-            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 96_436_224);
+            assert_eq!(max_scratch(&r1_names), 139_493_376);
+            assert_eq!(max_scratch(&r0_names) - max_scratch(&r1_names), 95_387_648);
 
             // Rank 1 decode workspace omits both `ple_rows` and `local` PLE IDs.
             let r0_req = qwen_step_workspace_requests(
@@ -6452,7 +6456,7 @@ mod prefill_unit_tests {
             );
             let ple_staging = decode_rows as u64 * cfg.ple_rows() as u64 * (8 + row_bytes as u64);
             assert_eq!(r0_req.activation.len() - r1_req.activation.len(), 2);
-            assert_eq!(r0_req.bytes() - r1_req.bytes(), 96_436_224 + ple_staging);
+            assert_eq!(r0_req.bytes() - r1_req.bytes(), 95_387_648 + ple_staging);
         }
 
         // Prefill workspace: rank 1 omits `qwen4moe_ple_fp8`, `ple_rows`, and `local` PLE IDs;
