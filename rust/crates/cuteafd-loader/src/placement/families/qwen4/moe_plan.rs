@@ -789,21 +789,28 @@ pub struct MoeDrafter {
 
 impl MoeDrafter {
     pub const ARENA: &'static str = "qwen4/dflash2/gpu0";
+    /// FP8 body weights through the shared native FP8 linear (W8A16 rows): the Qwen4 MoE
+    /// program kit carries no drafter BF16 projection programs.
+    pub const REPRESENTATION: crate::families::glm5::draft_representation::GlmDraftRepresentation =
+        crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only;
+    /// `Fp8Rows::W8a16`'s native mode code.
+    pub const FP8_MODE: u8 = 0;
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
     pub fn new(cfg: &Qwen4Config, config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
         kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
         use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
-            draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}};
+            draft_representation::GlmDraftCapacity};
         let draft = GlmDflashConfig::from_value(config)?;
         ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab_size
             && (draft.mask_token as usize) < cfg.vocab_size && draft.taps.iter().all(|&tap| tap + 1 < cfg.layers),
             "Qwen4 MoE DFlash2 drafter hidden {} / vocabulary {} / taps {:?} do not fit the target ({}, {}, {} layers)",
             draft.hidden, draft.vocab, draft.taps, cfg.hidden, cfg.vocab_size, cfg.layers);
-        let representation = GlmDraftRepresentation::Bf16Only;
+        let representation = Self::REPRESENTATION;
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?, 0, kv_cache)?;
+        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
+            Self::FP8_MODE, kv_cache)?;
         let (resident, scratch) = layout.device_requests();
         let arena = crate::serving_capacity::WeightArenaLayout::new(Self::ARENA,
             gqa_arena_requests(&draft, representation, 0, 1)?)?;

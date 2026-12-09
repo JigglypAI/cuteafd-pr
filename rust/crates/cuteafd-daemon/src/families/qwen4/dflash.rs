@@ -18,7 +18,6 @@ use crate::shared::speculation::dflash::{self, ContextRow, DflashConfig, DflashD
     TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
 /// The target's HC stream count: a tap is the mean of a layer's output streams.
@@ -52,7 +51,7 @@ impl<'a> Qwen4Dflash<'a> {
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
-        let requests = DflashDrafter::arena_requests(snapshot, GlmDraftRepresentation::Bf16Only, &[device.id], 0)?
+        let requests = DflashDrafter::arena_requests(snapshot, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, &[device.id], 0)?
             .remove(&device.id).context("Qwen4 DFlash2 arena lacks the coordinator device")?;
         let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
             cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
@@ -65,7 +64,7 @@ impl<'a> Qwen4Dflash<'a> {
                 dflash::prefetch(snapshot).join().map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 read panicked"))??
             };
             DflashDrafter::load_with(library, engine.programs, TargetProjection::Bf16, snapshot, file, engine.stream,
-                engine.slots, sequences, mask, true, GlmDraftRepresentation::Bf16Only,
+                engine.slots, sequences, mask, true, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
                 crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16, kv_cache,
                 |id, name, bytes| {
                     ensure!(id == device.id, "Qwen4 DFlash2 weight {name} requested on GPU {id}, not {}", device.id);
