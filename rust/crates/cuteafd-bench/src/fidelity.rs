@@ -57,6 +57,9 @@ pub struct Comparison {
     pub diagnostic_pass: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_scope: Option<DecisionScope>,
+    /// The rule used to produce this result; absent on archived comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_policy: Option<PairedPolicy>,
     pub positions: usize,
     pub windows: usize,
     pub baseline_only: usize,
@@ -93,6 +96,34 @@ pub enum Decision { Pass, Fail, Inconclusive, Unqualified }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionScope { PathDiagnostic, PrecisionQualification }
+
+/// Operator Ask #194: relax only the Standard-v2 top-1 uncertainty gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairedPolicy { StrictBothUpper95, StandardV2PointKlUpper95 }
+
+impl PairedPolicy {
+    pub fn for_tier(tier: &str) -> Self {
+        if tier == crate::fidelity_dataset::STANDARD_TIER { Self::StandardV2PointKlUpper95 }
+        else { Self::StrictBothUpper95 }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::StrictBothUpper95 => "Point margins inclusive; both upper95 strict.",
+            Self::StandardV2PointKlUpper95 => "Point margins inclusive; KL upper95 strict; top-1 upper95 report-only.",
+        }
+    }
+
+    fn decision(self, absolute_or_tripwire_failure: bool, enough_windows: bool,
+        [top1_loss, kl_delta]: [f64; 2], [top_upper, kl_upper]: [f64; 2],
+        [top1_margin, kl_margin]: [f64; 2]) -> Decision {
+        if absolute_or_tripwire_failure || top1_loss > top1_margin || kl_delta > kl_margin { Decision::Fail }
+        else if enough_windows && kl_upper < kl_margin
+            && (self == Self::StandardV2PointKlUpper95 || top_upper < top1_margin) { Decision::Pass }
+        else { Decision::Inconclusive }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -874,15 +905,16 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
     if !aggregate_only && ac.positions > 0 && ac.nll - bc.nll > 0.01 { tripwires.push("human code NLL increases >0.01 nat".into()); }
     // One cluster cannot estimate window uncertainty. Never certify by silently treating it as zero.
     let enough_windows = by_window.len() >= 2;
-    let observed_failure = !absolute_pass || !tripwires.is_empty() || loss > top1_margin || kl_delta > kl_margin;
+    let absolute_or_tripwire_failure = !absolute_pass || !tripwires.is_empty();
     if !enough_windows { tripwires.push("insufficient windows for clustered uncertainty".into()); }
-    let decision = if observed_failure { Decision::Fail }
-        else if enough_windows && top_upper < top1_margin && kl_upper < kl_margin { Decision::Pass }
-        else { Decision::Inconclusive };
+    let policy = PairedPolicy::for_tier(&a.tier);
+    let decision = policy.decision(absolute_or_tripwire_failure, enough_windows, [loss, kl_delta],
+        [top_upper, kl_upper], [top1_margin, kl_margin]);
     let pass = decision == Decision::Pass;
     Ok(Comparison { pass, candidate_verdict: Some(candidate_verdict), baseline_verdict: Some(baseline_verdict),
         candidate_arm: Some(a.arm.clone()), baseline_arm: Some(b.arm.clone()),
         decision: Some(decision), diagnostic_pass: Some(pass), decision_scope: Some(DecisionScope::PathDiagnostic),
+        paired_policy: Some(policy),
         positions: n, windows: by_window.len(), baseline_only: b_only, candidate_only: a_only,
         discordance: discordant as f64 / n as f64, top1_loss: loss, top1_upper95: top_upper,
         top1_se_bootstrap: se, kl_delta, kl_upper95: kl_upper,
@@ -1738,6 +1770,74 @@ mod tests {
         let result = compare(&candidate, &baseline, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
         assert_eq!(result.decision, Some(Decision::Fail));
         assert!(result.top1_loss > PAIRED_MARGIN && !result.pass);
+    }
+
+    #[test]
+    fn tied_arms_top1_uncertainty_passes_standard_v2_only() {
+        // Statistical unit test using the existing generated-row test helper, not a reference fixture.
+        // Equal and opposite disagreements are correlated within each window.
+        let mut baseline = run(2, 1000);
+        let mut candidate = baseline.clone();
+        for p in candidate.score.records.iter_mut().filter(|p| p.window == "0" && p.position < 6) {
+            p.agree = false;
+        }
+        for p in baseline.score.records.iter_mut().filter(|p| p.window == "1" && p.position < 6) {
+            p.agree = false;
+        }
+        for tier in ["full", "standard-v2", "standard", "quick"] {
+            baseline.tier = tier.into();
+            candidate.tier = tier.into();
+            let comparison = compare(&candidate, &baseline, PAIRED_MARGIN, PAIRED_MARGIN,
+                PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
+            assert_eq!(comparison.top1_loss, 0.0);
+            assert_eq!(comparison.kl_upper95, 0.0);
+            assert!((0.0065..0.0075).contains(&comparison.top1_upper95), "{:?}", comparison.top1_upper95);
+            assert!(comparison.absolute_pass && comparison.tripwires.is_empty());
+            assert_eq!(comparison.pass, tier == "standard-v2");
+            assert_eq!(comparison.decision, Some(if tier == "standard-v2" { Decision::Pass } else { Decision::Inconclusive }));
+            assert_eq!(comparison.paired_policy, Some(PairedPolicy::for_tier(tier)));
+            // This is still only a single-path diagnostic.
+            assert_eq!(comparison.decision_scope, Some(DecisionScope::PathDiagnostic));
+        }
+    }
+
+    #[test]
+    fn tier_policy_keeps_strict_kl_and_inclusive_points() {
+        for policy in [PairedPolicy::StrictBothUpper95, PairedPolicy::StandardV2PointKlUpper95] {
+            let decide = |hard_failure, enough_windows, top, kl| policy.decision(
+                hard_failure, enough_windows, [0.0; 2], [top, kl], [PAIRED_MARGIN; 2]);
+            let points = |top, kl, top_upper, kl_upper| policy.decision(
+                false, true, [top, kl], [top_upper, kl_upper], [PAIRED_MARGIN; 2]);
+            assert_eq!(points(PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_MARGIN), Decision::Inconclusive);
+            assert_eq!(points(0.006, 0.0, 0.006, 0.0), Decision::Fail);
+            assert_eq!(points(0.0, 0.006, 0.0, 0.006), Decision::Fail);
+            assert_eq!(decide(false, true, 0.004, 0.004), Decision::Pass);
+            assert_eq!(decide(false, true, 0.004, PAIRED_MARGIN), Decision::Inconclusive);
+            assert_eq!(decide(false, true, 0.004, 0.006), Decision::Inconclusive);
+            assert_eq!(decide(false, false, 0.0, 0.0), Decision::Inconclusive);
+            assert_eq!(decide(true, true, 0.0, 0.0), Decision::Fail);
+            assert_eq!(decide(false, true, PAIRED_MARGIN, 0.0),
+                if policy == PairedPolicy::StandardV2PointKlUpper95 { Decision::Pass } else { Decision::Inconclusive });
+        }
+
+        let mut baseline = run(2, 1000);
+        for tier in ["full", "standard-v2"] {
+            baseline.tier = tier.into();
+            let mut candidate = baseline.clone();
+            for p in candidate.score.records.iter_mut().filter(|p| p.position < 5) { p.agree = false; }
+            let compare_candidate = |a: &Run| compare(a, &baseline,
+                PAIRED_MARGIN, PAIRED_MARGIN, PAIRED_BOOTSTRAP, PAIRED_SEED).unwrap();
+            let at_margin = compare_candidate(&candidate);
+            assert_eq!(at_margin.top1_loss, PAIRED_MARGIN);
+            // Exact point equality is not a hard fail. Full's strict upper bound is still decisive.
+            assert_eq!(at_margin.decision, Some(if tier == "standard-v2" { Decision::Pass } else { Decision::Inconclusive }));
+            for p in candidate.score.records.iter_mut().filter(|p| p.position < 6) { p.agree = false; }
+            assert_eq!(compare_candidate(&candidate).decision, Some(Decision::Fail));
+            let mut candidate = baseline.clone();
+            // Baseline KL is 0.01; this is safely above the allowed point difference.
+            for p in &mut candidate.score.records { p.kl = 0.016; }
+            assert_eq!(compare_candidate(&candidate).decision, Some(Decision::Fail));
+        }
     }
 
     fn calibrated_run() -> Run {

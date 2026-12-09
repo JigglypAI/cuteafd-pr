@@ -22,7 +22,7 @@ pub enum Action {
     },
     /// Score a pinned family reference on the served engine (cold, drafts off).
     Run(RunArgs),
-    /// Gate a full precision decision on both decode and prefill with fixed margins.
+    /// Gate Full on both paths: points <= margins, both upper95 strictly below margins.
     CompareFull {
         #[arg(long)]
         a_decode: PathBuf,
@@ -52,7 +52,7 @@ pub enum Action {
         #[arg(long)]
         layout_ab: bool,
     },
-    /// Compare candidate A to checkpoint-precision baseline B, paired by position.
+    /// Compare candidate A to baseline B by position. Standard-v2 gates KL upper95, not top-1 upper95.
     Compare {
         a: PathBuf,
         b: PathBuf,
@@ -625,6 +625,7 @@ fn emit_dual(comparison: &FullComparison, out: Option<PathBuf>) -> Result<bool> 
     if let Some(path) = out { std::fs::write(path, &text)?; }
     println!("{text}");
     if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
+    if let Some(policy) = comparison.decode.paired_policy { eprintln!("Paired policy: {}", policy.description()); }
     eprintln!("Both {} statistical paths checked; separate agentic replay remains required.", comparison.tier.as_deref().unwrap_or("unknown tier"));
     Ok(comparison.pass)
 }
@@ -689,7 +690,8 @@ pub fn execute(args: Args) -> Result<bool> {
             if let Some(path) = out { std::fs::write(path, &text)?; }
             println!("{text}");
             if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
-            eprintln!("This is a {}-only gate. Precision defaults require both decode and prefill full-tier results.", a.path_shape);
+            if let Some(policy) = comparison.paired_policy { eprintln!("Paired policy: {}", policy.description()); }
+            eprintln!("This is a {}-only diagnostic. Precision defaults require both authenticated decode and prefill paths.", a.path_shape);
             Ok(comparison.pass)
         }
         Action::DeriveStandard { full_decode, full_prefill, out, verify_direct, dataset_cache } => {
@@ -2138,6 +2140,8 @@ mod tests {
         let panel = crate::fidelity_dataset::load_cached_panel_metadata(&cache_root, &sd).unwrap().unwrap();
         let standard = compare_dual_paired(&sd, &sd, &sp, &sp, &panel, Pairing::SameCheckpoint).unwrap();
         assert!(standard.pass && standard.tier.as_deref() == Some(crate::fidelity_dataset::STANDARD_TIER));
+        assert_eq!(standard.decode.paired_policy, Some(crate::fidelity::PairedPolicy::StandardV2PointKlUpper95));
+        assert_eq!(full.decode.paired_policy, Some(crate::fidelity::PairedPolicy::StrictBothUpper95));
         let both_path = dir.path().join("checked-standard.json");
         write_json(&both_path, &json!({"decode":sd,"prefill":sp}));
         let output = dir.path().join("checked-standard-result.json");
@@ -2148,6 +2152,7 @@ mod tests {
         assert_eq!(saved["pass"], true);
         assert_eq!(saved["tier"], crate::fidelity_dataset::STANDARD_TIER);
         assert_eq!(saved["decode"]["bootstrap"], PAIRED_BOOTSTRAP);
+        assert_eq!(saved["decode"]["paired_policy"], "standard_v2_point_kl_upper95");
         let cli = Cli::try_parse_from(["fidelity","compare",both_path.to_str().unwrap(),both_path.to_str().unwrap(),
             "--score-path","both","--dataset-cache",cache_root.to_str().unwrap(),"--top1-margin","0.01"]).unwrap();
         assert!(execute(cli.args).is_err());
@@ -2184,12 +2189,16 @@ mod tests {
             assert_eq!(latest["paired_joint"]["comparison"]["diagnostic_pass"], true);
             assert_eq!(latest["paired_joint"]["comparison"]["decode"]["decision_scope"], "precision_qualification");
             assert_eq!(latest["paired_prefill"]["comparison"]["decision_scope"], "path_diagnostic");
+            let policy = crate::fidelity::PairedPolicy::for_tier(&decode.tier);
+            assert_eq!(latest["paired_joint"]["comparison"]["decode"]["paired_policy"], json!(policy));
+            assert_eq!(latest["paired_prefill"]["comparison"]["paired_policy"], json!(policy));
             for width in [320.0,960.0] {
                 let svg = crate::render::report::panel_body_svg(&report,id,width);
                 assert!(svg.contains("Joint precision qualification: PASS"));
                 assert!(svg.contains("Paired prefill · qualification: PASS"));
                 assert!(svg.contains("KL delta: +0.000000 nat"));
                 assert!(svg.contains("Top-1 loss: +0.000 pp"));
+                assert!(svg.contains(policy.description()));
             }
             // No partial joint pass, even from complete-looking rows on a verified cache.
             report.panels[0].partial = Some(latest.clone());
