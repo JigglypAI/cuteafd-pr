@@ -707,6 +707,8 @@ mod weight_representation_tests {
                 "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
             ))?;
             let cfg = Qwen4Config::from_moe_hf(&hf)?;
+            let mapped = cuteafd_loader::formats::mapped_preload::MappedPlacement::resolve(1, 0, 0, 0, 0)
+                .admit_tables(1 << 30);
             let memory = HostMemory { total: 256 << 30, available: 220 << 30 };
             for (rtx, sparks, mtp, prefill_rows, prefill_waves) in [
                 (1usize, 0usize, false, 128usize, 1usize),
@@ -743,7 +745,7 @@ mod weight_representation_tests {
                     mount_mode: MountMode::PushGroup,
                     kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
                 };
-                let host: QwenHost = host_owners(&cfg, &shape, 1 << 30, 0, memory, 32_768, sparks > 0)?;
+                let host: QwenHost = host_owners(&cfg, &shape, &mapped, 0, memory, 32_768, sparks > 0)?;
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
                 let pages = pool_pages * engine::UNIT_PAGES;
                 let mut tables = Vec::new();
