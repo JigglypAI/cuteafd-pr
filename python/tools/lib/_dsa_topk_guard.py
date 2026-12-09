@@ -18,6 +18,7 @@ from collections.abc import Mapping
 import contextlib
 import contextvars
 import os
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -125,6 +126,67 @@ def require_deterministic_dsa_topk_env(
             f"{DETERMINISTIC_ENV} or set it to '1', or pass "
             f"{ALLOW_NONDETERMINISTIC_FLAG} for non-shipping diagnostic A/B exports only)"
         )
+
+
+def validate_dsa_topk_env(
+    stem: str,
+    *,
+    op: str | None = None,
+    family: str | None = None,
+    params: Mapping[str, Any] | None = None,
+    allow_nondeterministic: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Environment-only preflight guard for DSA ``index_topk`` / ``scored_index_topk`` exports.
+
+    Used by exporter parent and worker preflights that do not hold the selector
+    geometry; exact geometry-aware route validation runs inside the thunk's
+    ``guarded_dsa_topk_compile`` wrapper (plus pre-restore and pre-export
+    ``validate_dsa_topk_program`` checks).
+    """
+    if not is_dsa_index_topk_program(op=op, stem=stem, family=family, params=params):
+        return
+    require_deterministic_dsa_topk_env(
+        stem, allow_nondeterministic=allow_nondeterministic, environ=environ,
+    )
+
+
+def validate_nondeterministic_output_dir(
+    output_dir: Path | str,
+    *,
+    only: str | None,
+    shipping_files: tuple[str, ...],
+    diagnostic_manifest: str,
+) -> None:
+    """Enforce isolated non-shipping diagnostic output when ``--allow-nondeterministic-dsa-topk`` is set."""
+    if not only or not any(part.strip() for part in str(only).split(",")):
+        raise SystemExit(
+            f"{ALLOW_NONDETERMINISTIC_FLAG} is restricted to non-shipping "
+            "--only diagnostic A/B exports (#564)"
+        )
+    out = Path(output_dir)
+    if not out.is_dir():
+        return
+    existing_shipping = [name for name in shipping_files if os.path.lexists(out / name)]
+    if existing_shipping:
+        joined = ", ".join(existing_shipping)
+        raise SystemExit(
+            f"{ALLOW_NONDETERMINISTIC_FLAG} refuses to write into standard export directory "
+            f"{out} containing shipping artifact(s) ({joined}); use a separate diagnostic "
+            "--output-dir (#564)"
+        )
+    if not os.path.lexists(out / diagnostic_manifest):
+        existing_artifacts = sorted(
+            entry.name for entry in out.iterdir()
+            if entry.is_file() and entry.suffix in (".o", ".h")
+        )
+        if existing_artifacts:
+            sample = ", ".join(existing_artifacts[:3])
+            raise SystemExit(
+                f"{ALLOW_NONDETERMINISTIC_FLAG} refuses to overwrite existing exported "
+                f"artifact(s) ({sample}) in {out} without {diagnostic_manifest}; use a "
+                "separate diagnostic --output-dir (#564)"
+            )
 
 
 def validate_dsa_topk_route(

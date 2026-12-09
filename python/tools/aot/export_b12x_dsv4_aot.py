@@ -4181,8 +4181,8 @@ def compile_program_task(payload: tuple) -> dict:
     allow_nondet = _WORKER_STATE["allow_nondeterministic_dsa_topk"]
 
     with export_slot():
-        _dsa_topk_guard.validate_dsa_topk_request(
-            stem, op=op, family=family, params=params, max_rows=capacity,
+        _dsa_topk_guard.validate_dsa_topk_env(
+            stem, op=op, family=family, params=params,
             allow_nondeterministic=allow_nondet,
         )
         def construct():
@@ -4367,10 +4367,12 @@ def main() -> None:
                          "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
-    if args.allow_nondeterministic_dsa_topk and not args.only:
-        raise SystemExit(
-            f"{_dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG} is restricted to non-shipping "
-            "--only diagnostic A/B exports (#564)"
+    if args.allow_nondeterministic_dsa_topk:
+        _dsa_topk_guard.validate_nondeterministic_output_dir(
+            args.output_dir,
+            only=args.only,
+            shipping_files=("PROGRAMS.json", "dsv4_programs.json", "dsv4_programs.h"),
+            diagnostic_manifest="dsv4_programs.nondeterministic-diagnostic.json",
         )
     try:
         live_programs.parse_live_rows_namespaces(args.live_rows)
@@ -4434,8 +4436,8 @@ def main() -> None:
         # scratch layouts. Native load selects once, before graph capture.
         plan_sms = (170, 188) if props.minor == 0 and op == "sparse_mla" and params.get("route") == "decode" else (None,)
         capacity = int(params.get("max_rows", args.prefill_rows))
-        _dsa_topk_guard.validate_dsa_topk_request(
-            stem, op=op, family=family, params=params, max_rows=capacity,
+        _dsa_topk_guard.validate_dsa_topk_env(
+            stem, op=op, family=family, params=params,
             allow_nondeterministic=allow_nondet,
         )
         plan_specs = []
@@ -4453,9 +4455,26 @@ def main() -> None:
             identity = program_identity(family, suffix, op, params, label, sms, capacity, device, diagnostic, recipe)
             cacheable = (program_cache is not None and object_selection is None
                          and recipe is not None and not allow_nondet)
-            reused = program_cache.lookup(identity) if cacheable else None
-            if reused is not None and records is not None and records.active and "ir_record" not in reused:
-                reused = None  # stored without an IR record: a records worker compiles it
+
+            def _validate_cached_metadata(metadata: dict) -> bool:
+                cached_geometry = metadata.get("geometry")
+                if isinstance(cached_geometry, dict):
+                    validate_table_residency(stem, cached_geometry, diagnostic=diagnostic)
+                _dsa_topk_guard.validate_dsa_topk_program(
+                    stem,
+                    cached_geometry if isinstance(cached_geometry, dict) else None,
+                    op=op, family=family, params=params,
+                    allow_nondeterministic=allow_nondet,
+                )
+                if records is not None and records.active and "ir_record" not in metadata:
+                    return False  # stored without an IR record: a records worker compiles it
+                return True
+
+            reused = (
+                program_cache.lookup(identity, validate_metadata=_validate_cached_metadata)
+                if cacheable
+                else None
+            )
             plan_spec = {
                 "work_index": work_index, "stem": stem, "sms": sms, "label": label,
                 "capacity": capacity, "thunk": thunk, "identity": identity,
@@ -4590,14 +4609,26 @@ def main() -> None:
         program_cache.report()
     if not entries:
         raise SystemExit("no programs selected")
-    (output / "dsv4_programs.h").write_text("\n".join([
-        "#pragma once",
-        *includes,
-        f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
-        "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
-        "",
-    ]))
-    (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if allow_nondet:
+        diagnostic_manifest = {
+            **manifest,
+            "diagnostic_schema": manifest.get("schema", 1),
+            "non_shipping_diagnostic": True,
+            "allow_nondeterministic_dsa_topk": True,
+        }
+        diagnostic_manifest.pop("schema", None)
+        (output / "dsv4_programs.nondeterministic-diagnostic.json").write_text(
+            json.dumps(diagnostic_manifest, indent=2) + "\n"
+        )
+    else:
+        (output / "dsv4_programs.h").write_text("\n".join([
+            "#pragma once",
+            *includes,
+            f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
+            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
+            "",
+        ]))
+        (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")
 

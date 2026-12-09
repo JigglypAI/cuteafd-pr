@@ -680,7 +680,7 @@ def test_hy4_standalone_main_refuses_paged_fused_and_env_zero_before_export_to_c
         def scratch_bytes(self, rows):
             return 0
 
-    def _run_hy4_main(*, route="paged_tiled", extra_args=()):
+    def _run_hy4_main(out_dir, *, route="paged_tiled", extra_args=()):
         export_calls.clear()
         env = _install_mock_b12x(monkeypatch, route=route)
         aot_target = types.ModuleType("b12x._lib.aot_target")
@@ -693,7 +693,10 @@ def test_hy4_standalone_main_refuses_paged_fused_and_env_zero_before_export_to_c
         monkeypatch.setattr(
             env.hy4,
             "hy4_builders",
-            lambda tp, group, **kw: {"index_topk_decode": lambda: _FakeProgram(route)},
+            lambda tp, group, **kw: {
+                "index_post": lambda: _FakeProgram("other"),
+                "index_topk_decode": lambda: _FakeProgram(route),
+            },
         )
         monkeypatch.setattr(
             sys,
@@ -701,7 +704,7 @@ def test_hy4_standalone_main_refuses_paged_fused_and_env_zero_before_export_to_c
             [
                 "export_b12x_hy4_aot.py",
                 "--output-dir",
-                str(tmp_path),
+                str(out_dir),
                 "--family",
                 "hy4",
                 "--group",
@@ -711,25 +714,114 @@ def test_hy4_standalone_main_refuses_paged_fused_and_env_zero_before_export_to_c
         )
         env.hy4.main()
 
-    # Default shipping paged_tiled succeeds.
+    # Default shipping paged_tiled succeeds and writes standard schema-1 manifest.
     monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
-    _run_hy4_main(route="paged_tiled")
-    assert export_calls == ["hy4_index_topk_decode"]
+    normal_dir = tmp_path / "normal"
+    _run_hy4_main(normal_dir, route="paged_tiled")
+    assert export_calls == ["hy4_index_post", "hy4_index_topk_decode"]
+    assert (normal_dir / "hy4_indexer.json").is_file()
 
     # Compiled paged_fused fails closed BEFORE export_to_c.
+    fail_fused_dir = tmp_path / "fail_fused"
     with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
-        _run_hy4_main(route="paged_fused")
+        _run_hy4_main(fail_fused_dir, route="paged_fused", extra_args=("--only", "index_topk_decode"))
     assert export_calls == []
 
     # Falsy env fails closed BEFORE export_to_c.
     monkeypatch.setenv("B12X_DSA_TOPK_DETERMINISTIC", "0")
+    fail_env_dir = tmp_path / "fail_env"
     with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
-        _run_hy4_main(route="paged_tiled")
+        _run_hy4_main(fail_env_dir, route="paged_tiled", extra_args=("--only", "index_topk_decode"))
     assert export_calls == []
 
-    # Explicit non-shipping A/B flag allows diagnostic run.
-    _run_hy4_main(route="paged_fused", extra_args=("--allow-nondeterministic-dsa-topk",))
+    # Explicit non-shipping --only + --allow-nondeterministic-dsa-topk in a separate dir succeeds
+    # without writing any standard schema-1 manifest or PROGRAMS.json.
+    diag_dir = tmp_path / "diag"
+    _run_hy4_main(
+        diag_dir,
+        route="paged_fused",
+        extra_args=("--only", "index_topk_decode", "--allow-nondeterministic-dsa-topk"),
+    )
     assert export_calls == ["hy4_index_topk_decode"]
+    assert not (diag_dir / "hy4_indexer.json").exists()
+    assert not (diag_dir / "PROGRAMS.json").exists()
+    assert not (diag_dir / "dsv4_programs.json").exists()
+    diag_manifest = json.loads((diag_dir / "hy4_indexer.nondeterministic-diagnostic.json").read_text())
+    assert diag_manifest["non_shipping_diagnostic"] is True
+    assert diag_manifest["allow_nondeterministic_dsa_topk"] is True
+    assert "schema" not in diag_manifest
+
+
+def test_hy4_nondeterministic_bypass_requires_only_and_refuses_normal_export_dir(monkeypatch, tmp_path):
+    export_calls = []
+
+    class _FakeProgram:
+        geometry = {"route": "paged_fused", "topk": 2048, "max_rows": 64}
+        abi = {"pointers": [], "scalars": []}
+
+        def export_to_c(self, dest, label, sym):
+            export_calls.append(label)
+            (Path(dest) / f"{label}.o").write_bytes(b"nondet-obj")
+            (Path(dest) / f"{label}.h").write_text("/* nondet */\n")
+
+        def scratch_bytes(self, rows):
+            return 0
+
+    def _invoke(out_dir, *extra_args):
+        export_calls.clear()
+        env = _install_mock_b12x(monkeypatch, route="paged_fused")
+        aot_target = types.ModuleType("b12x._lib.aot_target")
+        aot_target.describe_target = lambda arch: None
+        monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+        monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+        env.pkg.exportable_compilation = contextlib.nullcontext
+        env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 1}
+        sys.modules["torch"].cuda = types.SimpleNamespace(is_initialized=lambda: False)
+        monkeypatch.setattr(
+            env.hy4,
+            "hy4_builders",
+            lambda tp, group, **kw: {"index_topk_decode": lambda: _FakeProgram()},
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "export_b12x_hy4_aot.py",
+                "--output-dir",
+                str(out_dir),
+                "--family",
+                "hy4",
+                "--group",
+                "indexer",
+                *extra_args,
+            ],
+        )
+        env.hy4.main()
+
+    # Refuses full group export without --only.
+    full_dir = tmp_path / "full"
+    with pytest.raises(SystemExit, match=r"restricted to non-shipping --only diagnostic"):
+        _invoke(full_dir, "--allow-nondeterministic-dsa-topk")
+    assert export_calls == []
+    assert not full_dir.exists()
+
+    # Refuses overwriting a normal export directory containing hy4_indexer.json, PROGRAMS.json,
+    # dsv4_programs.json, or pre-existing .o artifacts without the diagnostic manifest.
+    for marker_name, marker_text in (
+        ("hy4_indexer.json", '{"schema": 1, "programs": []}\n'),
+        ("PROGRAMS.json", '{"schema": 1, "programs": []}\n'),
+        ("dsv4_programs.json", '{"schema": 1, "programs": []}\n'),
+        ("hy4_index_topk_decode.o", "shipping-obj"),
+    ):
+        existing_dir = tmp_path / f"existing_{marker_name.replace('.', '_')}"
+        existing_dir.mkdir()
+        marker = existing_dir / marker_name
+        marker.write_text(marker_text)
+        with pytest.raises(SystemExit, match=r"refuses to (write into standard export|overwrite existing exported)"):
+            _invoke(existing_dir, "--only", "index_topk_decode", "--allow-nondeterministic-dsa-topk")
+        assert export_calls == []
+        assert marker.read_text() == marker_text
+        assert sorted(p.name for p in existing_dir.iterdir()) == [marker_name]
 
 
 def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncacheable(monkeypatch, tmp_path):
@@ -750,7 +842,8 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
             return {"scratch": 1024}
 
     class _FakeCache:
-        def __init__(self, reused_route=None):
+        def __init__(self, out_dir, reused_route=None):
+            self.out_dir = out_dir
             self.reused_route = reused_route
             self.recorder = None
             self.unidentified = []
@@ -763,17 +856,19 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
         def scope(self):
             return contextlib.nullcontext()
 
-        def lookup(self, identity):
+        def lookup(self, identity, *, validate_metadata=None):
             if self.reused_route is None:
                 return None
-            out = Path(tmp_path / "run")
-            (out / "dsv4f_index_topk_decode_m64.o").write_bytes(b"cached-obj")
-            return {
+            metadata = {
                 "geometry": {"route": self.reused_route, "topk": 512, "max_rows": 64, "minimum_sms": 0},
                 "scratch": {"scratch": 1024},
                 "abi": {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]},
                 "checked": {"symbol": "cuteafd_dsv4f_index_topk_decode_m64", "argument_count": 3},
             }
+            if validate_metadata is not None and validate_metadata(metadata) is False:
+                return None
+            (self.out_dir / "dsv4f_index_topk_decode_m64.o").write_bytes(b"cached-obj")
+            return metadata
 
         def store_program(self, identity, scope, files, metadata):
             store_calls.append(files)
@@ -781,11 +876,9 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
         def report(self):
             pass
 
-    def _run_dsv4_main(*, route="paged_tiled", reused_route=None, extra_args=()):
+    def _run_dsv4_main(run_dir, *, route="paged_tiled", reused_route=None, extra_args=()):
         export_calls.clear()
         store_calls.clear()
-        run_dir = tmp_path / "run"
-        run_dir.mkdir(parents=True, exist_ok=True)
         env = _install_mock_b12x(monkeypatch, route=route)
         aot_target = types.ModuleType("b12x._lib.aot_target")
         aot_target.describe_target = lambda cap: None
@@ -797,7 +890,7 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
             is_initialized=lambda: False,
             get_device_properties=lambda idx: types.SimpleNamespace(major=12, minor=0, multi_processor_count=188),
         )
-        fake_cache = _FakeCache(reused_route=reused_route)
+        fake_cache = _FakeCache(run_dir, reused_route=reused_route)
         monkeypatch.setattr(
             env.dsv4,
             "_export_cache",
@@ -835,35 +928,333 @@ def test_dsv4_exporter_main_guards_fresh_and_cached_programs_and_keeps_ab_uncach
         )
         env.dsv4.main()
 
-    # Default shipping paged_tiled compiles and stores to cache.
+    # Default shipping paged_tiled compiles, writes standard manifests, and stores to cache.
     monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
-    _run_dsv4_main(route="paged_tiled")
+    normal_dir = tmp_path / "normal"
+    _run_dsv4_main(normal_dir, route="paged_tiled")
     assert export_calls == ["dsv4f_index_topk_decode_m64"]
     assert len(store_calls) == 1
+    assert (normal_dir / "dsv4_programs.json").is_file()
+    assert (normal_dir / "dsv4_programs.h").is_file()
 
     # Fresh compile returning paged_fused fails closed BEFORE export_to_c (even with --only).
+    fresh_fail_dir = tmp_path / "fresh_fail"
     with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
-        _run_dsv4_main(route="paged_fused", extra_args=("--only", "index_topk_decode_m64"))
+        _run_dsv4_main(fresh_fail_dir, route="paged_fused", extra_args=("--only", "index_topk_decode_m64"))
     assert export_calls == []
+    assert list(fresh_fail_dir.iterdir()) == []
 
-    # Cached reused program with paged_fused also fails closed (even with --only).
+    # Cached reused program with paged_fused fails closed BEFORE restoring blobs -> zero files written.
+    cached_fail_dir = tmp_path / "cached_fail"
     with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
-        _run_dsv4_main(reused_route="paged_fused", extra_args=("--only", "index_topk_decode_m64"))
+        _run_dsv4_main(cached_fail_dir, reused_route="paged_fused", extra_args=("--only", "index_topk_decode_m64"))
     assert export_calls == []
+    assert list(cached_fail_dir.iterdir()) == []
 
-    # Falsy B12X_DSA_TOPK_DETERMINISTIC=0 fails closed even on cached paged_tiled hit.
+    # Falsy B12X_DSA_TOPK_DETERMINISTIC=0 fails closed even on cached paged_tiled hit -> zero files written.
     monkeypatch.setenv("B12X_DSA_TOPK_DETERMINISTIC", "0")
+    env_fail_dir = tmp_path / "env_fail"
     with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
-        _run_dsv4_main(reused_route="paged_tiled")
+        _run_dsv4_main(env_fail_dir, reused_route="paged_tiled")
     assert export_calls == []
+    assert list(env_fail_dir.iterdir()) == []
 
-    # Explicit non-shipping --only + --allow-nondeterministic-dsa-topk succeeds and skips shared cache store.
+    # Explicit non-shipping --only + --allow-nondeterministic-dsa-topk refuses overwriting normal_dir.
+    normal_manifest_before = (normal_dir / "dsv4_programs.json").read_text()
+    with pytest.raises(SystemExit, match=r"refuses to write into standard export directory"):
+        _run_dsv4_main(
+            normal_dir,
+            route="paged_fused",
+            extra_args=("--only", "index_topk_decode_m64", "--allow-nondeterministic-dsa-topk"),
+        )
+    assert export_calls == []
+    assert (normal_dir / "dsv4_programs.json").read_text() == normal_manifest_before
+
+    # Also refuses a directory containing PROGRAMS.json or pre-existing .o without diagnostic manifest.
+    for marker_name, marker_text in (
+        ("PROGRAMS.json", '{"schema": 1, "programs": []}\n'),
+        ("dsv4f_index_topk_decode_m64.o", "shipping-obj"),
+    ):
+        protected = tmp_path / f"protected_{marker_name.replace('.', '_')}"
+        protected.mkdir()
+        marker = protected / marker_name
+        marker.write_text(marker_text)
+        with pytest.raises(SystemExit, match=r"refuses to (write into standard export|overwrite existing exported)"):
+            _run_dsv4_main(
+                protected,
+                route="paged_fused",
+                extra_args=("--only", "index_topk_decode_m64", "--allow-nondeterministic-dsa-topk"),
+            )
+        assert export_calls == []
+        assert marker.read_text() == marker_text
+        assert sorted(p.name for p in protected.iterdir()) == [marker_name]
+
+    # Separate diagnostic dir with --only + --allow-nondeterministic-dsa-topk succeeds, skips shared
+    # cache store, and NEVER writes PROGRAMS.json, dsv4_programs.json, or dsv4_programs.h.
+    diag_dir = tmp_path / "diag"
     _run_dsv4_main(
+        diag_dir,
         route="paged_fused",
         extra_args=("--only", "index_topk_decode_m64", "--allow-nondeterministic-dsa-topk"),
     )
     assert export_calls == ["dsv4f_index_topk_decode_m64"]
     assert store_calls == []
+    assert not (diag_dir / "PROGRAMS.json").exists()
+    assert not (diag_dir / "dsv4_programs.json").exists()
+    assert not (diag_dir / "dsv4_programs.h").exists()
+    diag_manifest = json.loads((diag_dir / "dsv4_programs.nondeterministic-diagnostic.json").read_text())
+    assert diag_manifest["non_shipping_diagnostic"] is True
+    assert diag_manifest["allow_nondeterministic_dsa_topk"] is True
+    assert "schema" not in diag_manifest
+
+
+def test_dsv4_exporter_main_real_program_cache_rejects_paged_fused_with_zero_files_written(monkeypatch, tmp_path):
+    """End-to-end proof with real _export_cache.ProgramCache that rejecting a cached paged_fused hit writes 0 files."""
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    env = _install_mock_b12x(monkeypatch, route="paged_fused")
+    aot_target = types.ModuleType("b12x._lib.aot_target")
+    aot_target.describe_target = lambda cap: None
+    monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+    env.pkg.exportable_compilation = contextlib.nullcontext
+    env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+    props = types.SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    sys.modules["torch"].cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        get_device_properties=lambda idx: props,
+    )
+
+    build_dir = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_dir = build_dir / "seed"
+    out_dir = build_dir / "out"
+    seed_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = _export_cache.Recorder(_export_cache.Roots(ROOT, build_dir))
+    recorder.active = True
+    monkeypatch.setattr(_export_cache, "ACTIVE", recorder)
+
+    def _never_compile():
+        raise AssertionError("cached hit should fail closed before compiling")
+
+    params = {"mode": "decode", "max_rows": 64, "max_pages": 4096}
+    stem = "dsv4f_index_topk_decode_m64"
+    device = [12, 0, 188]
+    recipe = _export_cache.recipe_identity(_never_compile)
+
+    # Seed a cached paged_fused entry into the real Store for both diagnostic=True (--only) and False.
+    seed_cache = _export_cache.ProgramCache(seed_dir)
+    try:
+        seed_cache.start()
+        assert seed_cache.enabled
+        (seed_dir / f"{stem}.o").write_bytes(b"cached-paged-fused-obj")
+        (seed_dir / f"{stem}.h").write_text("/* cached-paged-fused-h */\n")
+        cached_meta = {
+            "geometry": {"route": "paged_fused", "topk": 512, "max_rows": 64, "minimum_sms": 0},
+            "scratch": {"scratch": 1024},
+            "abi": {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]},
+            "checked": {"symbol": f"cuteafd_{stem}", "argument_count": 3},
+        }
+        for diagnostic_flag in (True, False):
+            identity = env.dsv4.program_identity(
+                "dsv4f", "index_topk_decode_m64", "index_topk", params, stem, None, 64, device, diagnostic_flag, recipe,
+            )
+            seed_cache.store_program(identity, _export_cache.Scope(), [f"{stem}.o", f"{stem}.h"], cached_meta)
+
+        monkeypatch.setattr(
+            env.dsv4,
+            "build_worklist",
+            lambda args, _props: (
+                {"schema": 1, "programs": []},
+                [("dsv4f", "index_topk_decode_m64", "index_topk", params, _never_compile)],
+            ),
+        )
+
+        # Rejects cached paged_fused hit under --only with ZERO files written to out_dir.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["export_b12x_dsv4_aot.py", "--output-dir", str(out_dir), "--geometry", "flash", "--only", "index_topk_decode_m64"],
+        )
+        with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+            env.dsv4.main()
+        assert list(out_dir.iterdir()) == []
+
+        # Rejects cached paged_fused hit in full shipping mode too with ZERO files written to out_dir.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["export_b12x_dsv4_aot.py", "--output-dir", str(out_dir), "--geometry", "flash"],
+        )
+        with pytest.raises(ValueError, match=r"paged_fused"):
+            env.dsv4.main()
+        assert list(out_dir.iterdir()) == []
+    finally:
+        for tool in (4, 3):
+            if sys.monitoring.get_tool(tool) == _export_cache.Executed.TOOL_NAME:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)
+
+
+@pytest.mark.parametrize("pin_name,make_indexer", [
+    ("9572d1a8", _sim_9572d1a8_indexer),
+    ("56904f2f", _sim_56904f2f_indexer),
+])
+def test_dsv4_pro_8row_decode_passes_preflight_and_resolves_to_paged_tiled_on_both_pins(
+    monkeypatch, tmp_path, pin_name, make_indexer,
+):
+    """DSV4 Pro (64-head, top-k=1024) has a 6-row fused cap, so 8-row decode must resolve to paged_tiled."""
+    monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
+    indexer = make_indexer()
+    assert (
+        guard.validate_dsa_topk_request(
+            "dsv4p_index_topk_decode_m8",
+            geometry=PRO_G,
+            max_rows=8,
+            max_pages=4096,
+            mode="decode",
+            op="index_topk",
+            environ={},
+            dsv4_indexer=indexer,
+        )
+        == "paged_tiled"
+    )
+
+    env = _install_mock_b12x(monkeypatch, route="paged_tiled")
+    # Wire the simulated SparkInfer pin's exact route resolver into the mocked dsv4_indexer module.
+    env.pkg.dsv4_indexer._prepared_layout = indexer._prepared_layout
+    env.pkg.dsv4_indexer.index_topk_route = indexer.index_topk_route
+    if hasattr(indexer, "_resolve_topk_route"):
+        env.pkg.dsv4_indexer._resolve_topk_route = indexer._resolve_topk_route
+
+    class _CompiledProgram:
+        def __init__(self, route):
+            self.geometry = {"route": route, "topk": PRO_G.index_topk, "max_rows": 8, "minimum_sms": 0}
+            self.abi = {"pointers": [("q", "fp8", "[rows,64,128]", "in")], "scalars": [("rows", "int32")]}
+
+        def export_to_c(self, dest, label, sym):
+            (Path(dest) / f"{label}.o").write_bytes(b"pro-m8-obj")
+            (Path(dest) / f"{label}.h").write_text("/* pro-m8-h */\n")
+
+        def scratch_bytes(self, rows):
+            return {"scratch": 1024}
+
+    compiled_calls = []
+
+    def _compile_dsv4_index_topk_aot(geometry, *, max_rows, max_pages, mode):
+        route = indexer.index_topk_route(geometry, max_rows=max_rows, max_pages=max_pages, mode=mode)
+        compiled_calls.append((geometry.name, max_rows, mode, route))
+        return _CompiledProgram(route)
+
+    env.pkg.dsv4_indexer.compile_dsv4_index_topk_aot = _compile_dsv4_index_topk_aot
+    aot_target = types.ModuleType("b12x._lib.aot_target")
+    aot_target.describe_target = lambda cap: None
+    monkeypatch.setitem(sys.modules, "b12x._lib", types.ModuleType("b12x._lib"))
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", aot_target)
+    env.pkg.exportable_compilation = contextlib.nullcontext
+    env.pkg.validate_exported_header = lambda prog, header, sym: {"symbol": sym, "argument_count": 3}
+    sys.modules["torch"].cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        get_device_properties=lambda idx: types.SimpleNamespace(major=12, minor=0, multi_processor_count=188),
+    )
+    monkeypatch.setattr(env.dsv4, "_export_cache", None)
+
+    pro_m8_entries = [
+        ("dsv4p", suffix, op, params, thunk)
+        for suffix, op, params, thunk in env.dsv4.programs(PRO_G, 8, 4096, 1 << 20)
+        if suffix == "index_topk_decode_m8"
+    ]
+    assert len(pro_m8_entries) == 1
+    monkeypatch.setattr(
+        env.dsv4,
+        "build_worklist",
+        lambda args, props: ({"schema": 1, "programs": []}, pro_m8_entries),
+    )
+
+    # 1. Parent main() path succeeds for 8-row DSV4 Pro on both pins.
+    parent_out = tmp_path / f"parent_{pin_name}"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "export_b12x_dsv4_aot.py",
+            "--output-dir",
+            str(parent_out),
+            "--geometry",
+            "pro",
+            "--decode-rows",
+            "8",
+            "--only",
+            "index_topk_decode_m8",
+        ],
+    )
+    env.dsv4.main()
+    assert compiled_calls == [("pro", 8, "decode", "paged_tiled")]
+    manifest = json.loads((parent_out / "dsv4_programs.json").read_text())
+    assert manifest["programs"][0]["geometry"]["route"] == "paged_tiled"
+
+    # 2. Worker compile_program_task() path also passes preflight and resolves to paged_tiled.
+    compiled_calls.clear()
+    worker_out = tmp_path / f"worker_{pin_name}"
+    worker_out.mkdir()
+    export_jobs_mod = types.ModuleType("_export_jobs")
+    export_jobs_mod.export_slot = contextlib.nullcontext
+    monkeypatch.setitem(sys.modules, "_export_jobs", export_jobs_mod)
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "work", pro_m8_entries)
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "output", worker_out)
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "program_cache", None)
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "diagnostic", True)
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "allow_nondeterministic_dsa_topk", False)
+    result = env.dsv4.compile_program_task((0, "dsv4p_index_topk_decode_m8", None, "dsv4p_index_topk_decode_m8", 8, None, False))
+    assert compiled_calls == [("pro", 8, "decode", "paged_tiled")]
+    assert result["geometry"]["route"] == "paged_tiled"
+
+    # 3. Contrast on old pin 9572d1a8: 6-row DSV4 Pro and 8-row DSV4 Flash still fail closed before compiling.
+    if pin_name == "9572d1a8":
+        compiled_calls.clear()
+        for geom, rows, family in ((PRO_G, 6, "dsv4p"), (FLASH_G, 8, "dsv4f")):
+            entries = [
+                (family, suffix, op, params, thunk)
+                for suffix, op, params, thunk in env.dsv4.programs(geom, rows, 4096, 1 << 20)
+                if suffix == f"index_topk_decode_m{rows}"
+            ]
+            assert len(entries) == 1
+            monkeypatch.setitem(env.dsv4._WORKER_STATE, "work", entries)
+            with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+                env.dsv4.compile_program_task(
+                    (0, f"{family}_index_topk_decode_m{rows}", None, f"{family}_index_topk_decode_m{rows}", rows, None, False)
+                )
+            assert compiled_calls == []
+
+    # 4. Falsy B12X_DSA_TOPK_DETERMINISTIC=0 still fails closed in parent and worker preflight before compiling.
+    compiled_calls.clear()
+    monkeypatch.setenv("B12X_DSA_TOPK_DETERMINISTIC", "0")
+    monkeypatch.setitem(env.dsv4._WORKER_STATE, "work", pro_m8_entries)
+    with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+        env.dsv4.compile_program_task((0, "dsv4p_index_topk_decode_m8", None, "dsv4p_index_topk_decode_m8", 8, None, False))
+    assert compiled_calls == []
+    env_fail_out = tmp_path / f"env_fail_{pin_name}"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "export_b12x_dsv4_aot.py",
+            "--output-dir",
+            str(env_fail_out),
+            "--geometry",
+            "pro",
+            "--decode-rows",
+            "8",
+            "--only",
+            "index_topk_decode_m8",
+        ],
+    )
+    with pytest.raises(ValueError, match=r"#564.*paged_fused.*tie order"):
+        env.dsv4.main()
+    assert compiled_calls == []
 
 
 def test_all_table_exporters_call_dsa_topk_guard_before_export_to_c():

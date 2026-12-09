@@ -823,12 +823,40 @@ def main():
     parser.add_argument("--decode-rows", type=int, default=64)
     parser.add_argument("--max-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=262144)
+    parser.add_argument("--only", help="comma-separated program names within --group (diagnostics)")
     parser.add_argument(
         _dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG,
         action="store_true",
-        help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping diagnostic A/B runs (#564)",
+        help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
     )
     args = parser.parse_args()
+
+    destination = args.output_dir
+    tag = args.family if args.tp == 1 else f"{args.family}2"
+    allow_nondet = bool(args.allow_nondeterministic_dsa_topk)
+    diagnostic_manifest_name = f"{tag}_{args.group}.nondeterministic-diagnostic.json"
+    if allow_nondet:
+        shipping_files = (
+            "PROGRAMS.json",
+            "dsv4_programs.json",
+            "dsv4_programs.h",
+            *(
+                f"{family_tag}_{grp}.json"
+                for family_tag in ("hy4", "hy42", "hy4f", "hy4f2")
+                for grp in GROUPS
+            ),
+        )
+        _dsa_topk_guard.validate_nondeterministic_output_dir(
+            destination,
+            only=args.only,
+            shipping_files=shipping_files,
+            diagnostic_manifest=diagnostic_manifest_name,
+        )
+    selected = None
+    if args.only is not None:
+        selected = {item.strip() for item in args.only.split(",") if item.strip()}
+        if not selected:
+            raise SystemExit("no programs selected")
 
     from b12x._lib.aot_target import describe_target
     import torch
@@ -836,24 +864,22 @@ def main():
     describe_target("sm120")
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
-    destination = args.output_dir
     destination.mkdir(parents=True, exist_ok=True)
-    tag = args.family if args.tp == 1 else f"{args.family}2"
-    manifest = destination / f"{tag}_{args.group}.json"
+    manifest = destination / (diagnostic_manifest_name if allow_nondet else f"{tag}_{args.group}.json")
     manifest.unlink(missing_ok=True)
     records = []
     builder_fn = hy4_builders if args.family == "hy4" else builders
-    allow_nondet = bool(args.allow_nondeterministic_dsa_topk)
     with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet):
         for name, build in builder_fn(
             args.tp, args.group, decode_rows=args.decode_rows, max_rows=args.max_rows, max_context=args.max_context
         ).items():
             label = f"{tag}_{name}"
-            _dsa_topk_guard.validate_dsa_topk_request(
+            if selected is not None and name not in selected and label not in selected:
+                continue
+            _dsa_topk_guard.validate_dsa_topk_env(
                 label,
                 op=name,
                 family=tag,
-                max_rows=args.decode_rows if name in ("index_topk_decode", "scored_index_topk_decode") else args.max_rows,
                 allow_nondeterministic=allow_nondet,
             )
             with exportable_compilation():
@@ -881,9 +907,19 @@ def main():
                 )
             )
             print(f"exported {label}", flush=True)
-    manifest.write_text(
-        json.dumps(dict(schema=1, sparkinfer=_pinned_sparkinfer.LOCK_DATA, programs=records), indent=2) + "\n"
-    )
+    if not records:
+        raise SystemExit("no programs selected")
+    if allow_nondet:
+        manifest_payload = dict(
+            diagnostic_schema=1,
+            non_shipping_diagnostic=True,
+            allow_nondeterministic_dsa_topk=True,
+            sparkinfer=_pinned_sparkinfer.LOCK_DATA,
+            programs=records,
+        )
+    else:
+        manifest_payload = dict(schema=1, sparkinfer=_pinned_sparkinfer.LOCK_DATA, programs=records)
+    manifest.write_text(json.dumps(manifest_payload, indent=2) + "\n")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline Hy4 export initialized CUDA")
 
