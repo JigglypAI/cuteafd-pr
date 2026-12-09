@@ -30,6 +30,7 @@ pub(crate) struct WindowSnapshots<'a> {
     planes: Vec<usize>,
     stride: usize,
     marks: usize,
+    headers_reserved: bool,
 }
 
 impl<'a> WindowSnapshots<'a> {
@@ -56,7 +57,24 @@ impl<'a> WindowSnapshots<'a> {
         ensure!(arena.device.id==reader.device && arena.buffer.bytes==bytes,
             "window mark backing differs from admitted physical owner");
         let copies=crate::shared::prefix::PrefixCopies::new(arena.device.library,vec![vec![reader]])?;
-        Ok(Self { copies,arena,planes,stride,marks })
+        Ok(Self { copies,arena,planes,stride,marks,headers_reserved:false })
+    }
+
+    /// Pre-reserve each destination-keyed 16-byte mark header at startup.
+    /// Mini admits these exact owners; other families keep their current path.
+    pub(crate) fn reserve_headers(&mut self) -> Result<Vec<cuteafd_ffi::CuteafdHostBuffer>> {
+        ensure!(!self.headers_reserved, "window headers already reserved");
+        let receipts = self.copies.ordered(0, |stream| {
+            let library = self.arena.device.library;
+            (0..self.marks).map(|mark| {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..self.mark(mark)? };
+                // SAFETY: mark header belongs to the live arena on this copy stream.
+                unsafe { library.reserve_h2d_ordered(dst, stream)?; }
+                library.ordered_h2d_staging_buffer(dst, stream)?.context("draft mark header reservation absent")
+            }).collect::<Result<Vec<_>>>()
+        })?;
+        self.headers_reserved = true;
+        Ok(receipts)
     }
 
     pub fn backing(&self) -> Rc<device::Allocation<'a>> { Rc::clone(&self.arena) }
@@ -113,8 +131,14 @@ impl<'a> WindowSnapshots<'a> {
         self.copies.ordered(0, |stream| {
             // SAFETY: the ordered uploader retains its host staging until the
             // copy stream retires; mark storage survives every queued consumer.
-            unsafe { self.arena.device.library.copy_h2d_ordered(
-                CuteafdDeviceBuffer { bytes: 16, ..saved }, &metadata, stream) }
+            unsafe {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..saved };
+                if self.headers_reserved {
+                    self.arena.device.library.copy_h2d_reserved(dst, &metadata, stream)
+                } else {
+                    self.arena.device.library.copy_h2d_ordered(dst, &metadata, stream)
+                }
+            }
         })?;
         // SAFETY: the caller retains all live planes; parts validated extents.
         unsafe { self.copies.copy_d2d(&copies) }
@@ -2269,7 +2293,12 @@ mod tests {
         let sizes = [8 * row_bytes, 16 * row_bytes];
         let planes = [Allocation::new(device, sizes[0], TEST)?, Allocation::new(device, sizes[1], TEST)?];
         let live = planes.iter().map(|plane| plane.buffer).collect::<Vec<_>>();
-        let snapshots = WindowSnapshots::new(&stream, sizes.to_vec(), 2)?;
+        let mut snapshots = WindowSnapshots::new(&stream, sizes.to_vec(), 2)?;
+        let headers = snapshots.reserve_headers()?;
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|header| header.bytes == 16 && !header.ptr.is_null()));
+        assert_ne!(headers[0].ptr, headers[1].ptr);
+        assert!(snapshots.reserve_headers().is_err());
         let cold = |frontier: usize, bytes: usize| {
             let rows = bytes / row_bytes;
             let mut ring = vec![0u8; bytes];
@@ -2288,6 +2317,14 @@ mod tests {
         // SAFETY: owned disjoint fixture planes survive the ordered copy owner.
         unsafe { snapshots.capture(0, &live, 0, 23)?; }
         snapshots.drain()?;
+        snapshots.copies.ordered(0, |copy_stream| {
+            for (index, original) in headers.iter().enumerate() {
+                let dst = CuteafdDeviceBuffer { bytes: 16, ..snapshots.mark(index)? };
+                let actual = library.ordered_h2d_staging_buffer(dst, copy_stream)?.unwrap();
+                assert_eq!((actual.ptr, actual.bytes), (original.ptr, original.bytes));
+            }
+            Ok(())
+        })?;
         for plane in &live { device.run(|| library.copy_h2d(*plane, &vec![197; plane.bytes]))?; }
         // Another request/snapshot must not overwrite the original mark.
         unsafe { snapshots.capture(1, &live, 23, 31)?; }
