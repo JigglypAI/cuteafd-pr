@@ -2007,6 +2007,9 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
+        // Qwen4 MoE drafts with its native MTP when the checkpoint ships MTP layers (#551/#333).
+        "qwen4_moe" if args.native_mtp_layers > 0
+            && cuteafd_loader::families::qwen4::Qwen4Config::read(snapshot)?.mtp_layers > 0 => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
@@ -5649,6 +5652,34 @@ mod tests {
         let mut off = args(target.path(), 2, false);
         off.speculator = "off".into();
         assert_eq!(file_args(off, target.path()).unwrap().speculator, "off");
+    }
+
+    #[test]
+    fn qwen4_moe_auto_speculator_follows_checkpoint_mtp_layers() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))).unwrap();
+        for mtp_layers in [1, 0] {
+            let target = tempfile::tempdir().unwrap();
+            let mut config = fixture.clone();
+            config["text_config"]["mtp_num_hidden_layers"] = mtp_layers.into();
+            std::fs::write(target.path().join("config.json"), config.to_string()).unwrap();
+            for (selected, configured, expected_with_mtp) in [
+                ("auto", None, "mtp"),
+                ("auto", Some("auto"), "mtp"),
+                ("auto", Some("off"), "off"),
+                ("off", None, "off"),
+                ("mtp", None, "mtp"),
+            ] {
+                let mut request = args(target.path(), 0, false);
+                request.speculator = selected.into();
+                let cfg = configured.map(|value| std::collections::BTreeMap::from([("SPECULATOR".into(), value.into())]))
+                    .unwrap_or_default();
+                resolve_speculator(&mut request, target.path(), "qwen4_moe", &cfg).unwrap();
+                let expected = if mtp_layers == 0 && selected == "auto" { "off" } else { expected_with_mtp };
+                assert_eq!(request.speculator, expected, "mtp_layers={mtp_layers} selected={selected} config={configured:?}");
+                assert_eq!(request.native_mtp_layers, if expected == "mtp" { 3 } else { 0 });
+            }
+        }
     }
 
     #[test]
