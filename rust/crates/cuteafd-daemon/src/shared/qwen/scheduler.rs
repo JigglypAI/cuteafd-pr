@@ -144,8 +144,8 @@ pub(crate) trait Backend<'a> {
     /// plan), from admission on. The handle's commits move its window.
     fn read_ahead(&self, _placement: &Self::Placement, _tokens: &[u32], _resume: usize, _chunk_ends: &[usize])
         -> Option<cuteafd_loader::LookaheadHandle> { None }
-    /// Read the table rows `tokens` add after `history` as soon as they are known.
-    fn prefetch_decode(&self, _history: &[u32], _tokens: &[u32]) {}
+    /// Read one complete decode round's table rows, each member's tokens after its history.
+    fn prefetch_decode(&self, _members: &[(&[u32], &[u32])]) {}
     fn require_live(&self) -> Result<()>;
     fn log_table_stats(&self, phase: &str);
     // Family write validation uses the actual cache pool after admission/COW.
@@ -1334,6 +1334,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 placement, capacity, lease, seq, logits, first: None, prompt_row: None,
                 started: Instant::now(), ahead, busy: 0.0, phases: [0.0; 2], id: admissions, ticket });
         }
+        let mut admitted_any = false;
         if prefills.due(!active.is_empty()) {
             let caching = cache.enabled();
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
@@ -1505,13 +1506,11 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 match admitted {
                     Ok(mut request) => {
                         let token = request.next;
-                        // The first decode round's anchor: read its rows now.
-                        engine.prefetch_decode(&request.history, &[token]);
                         let emitted = request.emit(token);
                         request.ticket.first(token);
                         retain_prompt(&mut cache, &request.placement);
                         match &emitted {
-                            Ok(false) => active.push(request),
+                            Ok(false) => { active.push(request); admitted_any = true; }
                             // Finished at its first token: its turn is its prompt snapshot.
                             Ok(true) | Err(_) => {
                                 if let Err(error) = &emitted {
@@ -1535,6 +1534,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
         let holding: Vec<Holding<'_>> = prefills.iter().map(|p| Holding { lease: p.lease, pages: p.placement.units(), draft: family.draft_demand(&p.placement) }).collect();
         // Ended requests (early termination, the deadlock break, closed stalls) release their
         // pages inside the round, before anything is granted.
+        let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
         reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
@@ -1548,13 +1548,14 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             if !media.is_empty() || !stalled.is_empty() { std::thread::sleep(Duration::from_millis(1)); }
             continue;
         }
+        let resumed_from_stalled = active.iter().any(|a| stalled_ids.contains(&a.id));
         offer()?;
         let members = active.len() as u64;
         let prefill_waiting = !prefills.is_empty();
         let cycle = Instant::now();
         let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
             &mut lane, &mut active, &mut shared, &mut selector, &mut cache, &family, &mut free_slots, &mut trace,
-            cycle)))? else {
+            cycle, admitted_any || resumed_from_stalled)))? else {
             crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
             continue;
         };
@@ -1672,6 +1673,39 @@ fn draft_room(room: usize, per_sequence: Option<usize>) -> usize {
     room.min(history::drafts_per_sequence(per_sequence))
 }
 
+/// The emitted anchor already ends history; the hint must hash it exactly once.
+pub(crate) fn decode_hint<'t>(history: &'t [u32], rows: &'t [u32]) -> Option<(&'t [u32], &'t [u32])> {
+    let Some((&last, prefix)) = history.split_last() else {
+        tracing::warn!("decode table hint has no history");
+        return None;
+    };
+    let &anchor = rows.first()?;
+    debug_assert_eq!(last, anchor);
+    if last != anchor {
+        tracing::warn!("decode table hint disagrees with the emitted anchor");
+        return None;
+    }
+    Some((prefix, rows))
+}
+
+/// Bound an advisory batch by whole tokens, keeping every live anchor before
+/// admitting any drafts. Never alter the sequences passed to verify_device.
+pub(crate) fn bounded_hint_members<'t>(members: &[(&'t [u32], &'t [u32])], cap: usize)
+    -> Vec<(&'t [u32], &'t [u32])> {
+    let anchors = members.iter().filter(|(_, rows)| !rows.is_empty()).count().min(cap);
+    let mut spare = cap - anchors;
+    members.iter().copied().filter(|(_, rows)| !rows.is_empty()).take(anchors).map(|(history, rows)| {
+        let extra = spare.min(rows.len() - 1);
+        spare -= extra;
+        (history, &rows[..1 + extra])
+    }).collect()
+}
+
+fn prefetch_anchors<'a, 't, B: Backend<'a>>(engine: &B, members: impl Iterator<Item = (&'t [u32], &'t u32)>) {
+    let batch: Vec<_> = members.filter_map(|(history, anchor)| decode_hint(history, std::slice::from_ref(anchor))).collect();
+    if !batch.is_empty() { engine.prefetch_decode(&batch); }
+}
+
 /// One round of lane 0: draft, verify, select, emit and commit. `None` when
 /// the step failed and its requests were released.
 #[allow(clippy::too_many_arguments)]
@@ -1679,7 +1713,13 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     lane: &mut DecodeLane, active: &mut Vec<Active<'_, B::Placement, B::Draft>>,
     shared: &mut Option<Policy>, selector: &mut TokenSelector<'_>,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, family: &B::Prefix, free_slots: &mut Vec<i32>,
-    trace: &mut Option<Trace>, cycle: Instant) -> Result<Option<Vec<bool>>> {
+    trace: &mut Option<Trace>, cycle: Instant, prefetch_new_anchors: bool) -> Result<Option<Vec<bool>>> {
+    // Boundary 1: reserve.round already filtered the live cohort. Submit
+    // every surviving anchor before drafting, when a member joined/resumed.
+    if prefetch_new_anchors {
+        prefetch_anchors(engine, active.iter().filter(|a| !a.job.events.is_closed())
+            .map(|a| (a.history.as_slice(), &a.next)));
+    }
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut tally = console::Step::begin(lease.index());
     let engine_before = tally.live().then(|| *engine.profile().borrow());
@@ -1749,16 +1789,15 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         }
         Ok(rows)
     }).collect::<Result<_>>()?;
-    // The drafts' table rows, read as soon as they exist (the anchor's already were).
-    for (a, rows) in active.iter().zip(&sequences) {
-        if rows.len() > 1 {
-            let mut history = a.history.clone();
-            history.push(rows[0]);
-            engine.prefetch_decode(&history, &rows[1..]);
-        }
+    // Boundary 2: replace pending hints only with a complete verify batch.
+    // The full draft batch includes the anchors; the prior hint may not have started.
+    let spec = sequences.iter().any(|rows| rows.len() > 1);
+    if spec {
+        let batch: Vec<_> = active.iter().zip(&sequences).filter(|(a, _)| !a.job.events.is_closed())
+            .filter_map(|(a, rows)| decode_hint(&a.history, rows)).collect();
+        if !batch.is_empty() { engine.prefetch_decode(&batch); }
     }
     let mut poisoned: Vec<Option<String>> = vec![None; sequences.len()];
-    let spec = sequences.iter().any(|rows| rows.len() > 1);
     let draft_us = console::us(cycle);
     let starts: Vec<usize> = active.iter().map(|a| a.placement.len()).collect();
     let histories: Vec<_> = active.iter().map(|a| engine.history(&a.placement)).collect();
@@ -1822,13 +1861,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             probe::decode_row(engine.library(), &request.job.probe, &logits, offset + j, request.generated,
                 request.history.len());
             match take(request.constraint.as_mut(), &selected[offset + j]).and_then(|t| {
-                // The next round's anchor (a correction or the bonus token, not a
-                // draft this verify already read) overlaps emission, commit and drafting.
-                let next_anchor = rows.get(j + 1) != Some(&t);
-                let history_len = request.history.len();
-                let done = request.emit(t)?;
-                if next_anchor && !done { engine.prefetch_decode(&request.history[..history_len], &[t]); }
-                Ok((t, done))
+                request.emit(t).map(|done| (t, done))
             }) {
                 Ok((token, done)) => {
                     last = Some((j + 1, token));
@@ -1864,6 +1897,11 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         kept.push(if !finished || request.turn.is_some() { last } else { None });
         finished
     }).collect();
+    // Boundary 3: each surviving request ended emission at its next correction
+    // or bonus token. Read the next cohort while committing and drafting.
+    prefetch_anchors(engine, active.iter().zip(&finished)
+        .filter(|(a, done)| !**done && !a.job.events.is_closed())
+        .map(|(a, _)| (a.history.as_slice(), &a.next)));
     let (emit_us, commit_timer) = (console::us(emit_timer), Instant::now());
     // Commit exact accepted state and update the family draft continuation.
     let mut first_row = 0;
@@ -2535,10 +2573,18 @@ mod probed_decode_tests {
         fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum HintEvent {
+        Hint(Vec<(Vec<u32>, Vec<u32>)>),
+        Draft,
+        Verify(Vec<Vec<u32>>),
+    }
+
     /// Writes each step's logits (a function of the row's slot and position)
     /// into one head buffer, as a captured decode graph's head does, and counts
     /// which step entry point the scheduler used.
     struct Engine<'a> {
+        hint_events: RefCell<Vec<HintEvent>>,
         library: &'a NativeLibrary,
         head: CuteafdDeviceBuffer,
         stream: *mut std::ffi::c_void,
@@ -2594,6 +2640,10 @@ mod probed_decode_tests {
         fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed { Placed { len: 0, slot, pages } }
         fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
         fn history(&self, _: &Placed) {}
+        fn prefetch_decode(&self, members: &[(&[u32], &[u32])]) {
+            self.hint_events.borrow_mut().push(HintEvent::Hint(members.iter()
+                .map(|(history, rows)| (history.to_vec(), rows.to_vec())).collect()));
+        }
         fn require_live(&self) -> Result<()> { Ok(()) }
         fn log_table_stats(&self, _: &str) {}
         fn prefill_device(&self, _: &mut Placed, _: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool)
@@ -2609,6 +2659,7 @@ mod probed_decode_tests {
         }
         fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool,
             _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            self.hint_events.borrow_mut().push(HintEvent::Verify(sequences.iter().map(|(_, rows)| rows.to_vec()).collect()));
             self.served.set(self.served.get() + 1);
             let sealed = self.sealer.as_ref().map_or(0, |sealer| sealer.launches.borrow().iter().map(|(_, s)| s.len()).sum());
             self.rounds.borrow_mut().extend(sequences.iter().map(|(p, rows)| (p.len, rows.len(), sealed)));
@@ -2632,6 +2683,7 @@ mod probed_decode_tests {
         /// Drafts the target's own greedy continuation, so every draft is accepted.
         fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>)
             -> Result<Vec<Vec<u32>>> {
+            self.hint_events.borrow_mut().push(HintEvent::Draft);
             Ok(sequences.iter().map(|seq| (0..seq.depth).map(|k| if self.poison.get().is_some_and(|(slot, from)| slot == seq.placement.slot && k >= from) {
                 VOCAB as u32 + k as u32 } else { ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32 })
                 .collect()).collect())
@@ -2667,7 +2719,7 @@ mod probed_decode_tests {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
-        let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+        let engine = Engine { hint_events: RefCell::default(), library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
@@ -2728,6 +2780,82 @@ mod probed_decode_tests {
     }
 
     #[test]
+    fn qwen549_anchor_batch_precedes_draft_and_full_verify_hint() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
+        let geometry = engine.geometry();
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let (mut a, _rx_a) = request(&dir, 0, None);
+        let (mut b, _rx_b) = request(&dir, 1, None);
+        // The committed tokens and the already-emitted anchor are distinct.
+        a.history = vec![2, 3, 4, 5, a.next];
+        b.history = vec![3, 4, 5, 6, b.next];
+        let prefixes = [a.history[..4].to_vec(), b.history[..4].to_vec()];
+        let mut active = vec![a, b];
+        let mut policy = Some(Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3,
+            cuteafd_core::HeadScore::None));
+        let lanes = crate::shared::serve::lanes::LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            stats: VerifyStats::new(geometry.decode_rows) };
+        let (mut free, mut trace) = (Vec::new(), None);
+        // The live schedule passes true only after reserve.round admits/resumes a member.
+        let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+            Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
+            &mut cache, &family, &mut free, &mut trace, Instant::now(), true)))?
+            .context("fixture round failed")?;
+        assert_eq!(finished, [false, false]);
+        let events = engine.hint_events.take();
+        let [HintEvent::Hint(anchors), HintEvent::Draft, HintEvent::Hint(full), HintEvent::Verify(verify), HintEvent::Hint(next)] = events.as_slice()
+            else { panic!("expected admission -> draft -> verify hints -> verify -> next: {events:?}") };
+        assert_eq!(anchors, &prefixes.iter().map(|p| (p.clone(), vec![1])).collect::<Vec<_>>());
+        assert!(verify.iter().any(|rows| rows.len() > 1));
+        assert_eq!(full, &prefixes.iter().cloned().zip(verify.iter().cloned()).collect::<Vec<_>>());
+        assert_eq!(next, &active.iter().map(|a| (a.history[..a.history.len()-1].to_vec(), vec![a.next])).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic)]
+    fn qwen549_wrong_anchor_is_never_hashed() {
+        // Debug builds expose the violated internal invariant; release builds
+        // skip the advisory hint and leave the actual demand verify untouched.
+        assert!(decode_hint(&[1, 2], &[3, 4]).is_none());
+    }
+
+    #[test]
+    fn qwen549_trim_preserves_all_anchors_and_prefixes() {
+        let members: &[(&[u32], &[u32])] = &[(&[7], &[1, 2, 3]), (&[8], &[]), (&[9], &[4, 5, 6])];
+        for cap in 0..=6 {
+            let trimmed = bounded_hint_members(members, cap);
+            assert_eq!(trimmed.iter().map(|(_, rows)| rows.len()).sum::<usize>(), cap);
+            assert_eq!(trimmed.len(), cap.min(2));
+            if cap >= 2 {
+                assert_eq!(trimmed[0].0, &[7]);
+                assert_eq!(trimmed[1].0, &[9]);
+                assert_eq!((trimmed[0].1[0], trimmed[1].1[0]), (1, 4));
+            }
+            if cap == 3 { assert_eq!(trimmed[0].1, &[1, 2]); assert_eq!(trimmed[1].1, &[4]); }
+        }
+        // 128 anchors / 256 candidates: every anchor must survive a one-batch hint.
+        let members = vec![(&[7][..], &[1, 2][..]); 128];
+        assert!(bounded_hint_members(&members, 128).iter().all(|(_, rows)| *rows == [1]));
+        assert_eq!(bounded_hint_members(&members, 128).len(), 128);
+    }
+
+    #[test]
     fn probed_decode_selects_the_served_step_and_records_its_rows() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -2736,7 +2864,7 @@ mod probed_decode_tests {
         let device = Device { library: &library, id: 0 };
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
-        let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+        let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
         let dir = super::loop_abort_tests::byte_tokenizer();
@@ -2766,7 +2894,7 @@ mod probed_decode_tests {
             for _ in 0..steps {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::None, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
                     .context("decode round failed")?;
                 assert!(finished.iter().all(|&done| !done));
             }
@@ -2807,7 +2935,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut generated = Vec::new();
         for poison in [None, Some((0, 1))] {
-            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
@@ -2828,7 +2956,7 @@ mod probed_decode_tests {
             for _ in 0..100 {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
                     .context("an invalid proposal must not fail the round")?;
                 if finished[0] { break; }
             }
@@ -2862,7 +2990,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut outputs = Vec::new();
         for poison in [None, Some((0, 0))] {
-            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: None, rounds: RefCell::default(), poison: Cell::new(poison) };
             let geometry = engine.geometry();
@@ -2892,7 +3020,7 @@ mod probed_decode_tests {
                 let slots: Vec<i32> = active.iter().map(|a| a.placement.slot).collect();
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
                     .context("an invalid proposal must not fail the round")?;
                 let rounds = engine.rounds.take();
                 assert_eq!(rounds.len(), slots.len(), "one verify sequence per active request, in order");
@@ -2936,7 +3064,7 @@ mod probed_decode_tests {
         let dir = super::loop_abort_tests::byte_tokenizer();
         let mut generated = Vec::new();
         for bms in [false, true] {
-            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             let geometry = engine.geometry();
@@ -2960,7 +3088,7 @@ mod probed_decode_tests {
             for _ in 0..200 {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now())))?
+                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
                     .context("decode round failed")?;
                 if finished[0] { break; }
             }
@@ -3002,7 +3130,7 @@ mod probed_decode_tests {
         let cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
         for bms in [false, true] {
-            let engine = Engine { library: &library, head: head.buffer, stream: stream.raw,
+            let engine = Engine { hint_events: RefCell::default(), library: &library, head: head.buffer, stream: stream.raw,
                 profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
                 sealer: bms.then(RecordingSealer::default), rounds: RefCell::default(), poison: Cell::new(None) };
             for (start, rows, appends) in [(63, 2, vec![(63, 1, 0), (64, 1, 1)]), (120, 10, vec![(120, 8, 0), (128, 2, 1)]),
@@ -3038,7 +3166,7 @@ mod probed_decode_tests {
         use crate::shared::bms_seal::{BmsSeal, RecordingSealer, SealSite};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let engine = Engine { library: &library, head: Default::default(), stream: std::ptr::null_mut(),
+        let engine = Engine { hint_events: RefCell::default(), library: &library, head: Default::default(), stream: std::ptr::null_mut(),
             profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
             sealer: Some(RecordingSealer::default()), rounds: RefCell::default(), poison: Cell::new(None) };
         let rows = [1u32; 8];

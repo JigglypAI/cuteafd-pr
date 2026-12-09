@@ -46,6 +46,34 @@ fn live_reader_loads_only_atomics_without_interval_or_device_locks() {
 }
 
 #[test]
+fn qwen549_gate_wait_histogram_is_separate_and_lock_free() {
+    let stats = Arc::new(TableStats::default());
+    let reader = MappedTableStatsReader { tables: vec![("gate".into(), Arc::downgrade(&stats))] };
+    let initial = stats.snapshot();
+    for us in [1, 50, 51, 100, 250, 251, 1000, 1001, 5000] {
+        stats.record_destination_gate_wait(Duration::from_micros(us));
+    }
+    stats.record_stall(Duration::from_micros(900));
+    stats.record_decode_stall(Duration::from_micros(900));
+    stats.record_consumer_stall(true, Duration::from_micros(900));
+    stats.record_decode_hint(32, false);
+    stats.record_decode_hint(64, true);
+    let _previous = stats.previous.lock().unwrap();
+    let live = reader.snapshot();
+    let d = live[0].cumulative.since(&initial);
+    assert_eq!(d.destination_gate_histogram, [2, 2, 1, 1, 1, 1, 1]);
+    assert_eq!(d.destination_gate_steps, 9);
+    assert_eq!(d.destination_gate_max_ns, 5_000_000);
+    assert_eq!(d.stall_ns, 900_000);
+    assert_eq!((d.decode_stall_ns, d.stall_decode_ns, d.stall_prefill_ns), (900_000, 900_000, 0));
+    assert_eq!((d.decode_hint_rounds, d.decode_hint_rows, d.decode_hint_replaced_rounds), (2, 96, 1));
+    drop(_previous);
+    assert_eq!(stats.interval().destination_gate_max_ns, 5_000_000);
+    assert_eq!(stats.interval().destination_gate_max_ns, 0);
+    assert_eq!(stats.snapshot().destination_gate_max_ns, 5_000_000);
+}
+
+#[test]
 fn uring_setup_failure_falls_back_without_changing_bytes() -> TestResult {
     let (_dir, parts) = parted([3, 3, 2])?;
     // SAFETY: the test owns immutable shard files through the table's lifetime.
