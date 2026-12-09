@@ -133,35 +133,48 @@ mod tests {
     where
         F: Fn(&T, &std::sync::atomic::AtomicBool) -> Result<()> + Sync,
     {
-        struct StopOnUnwind<'a>(&'a std::sync::atomic::AtomicBool);
+        struct StopOnUnwind<'a>(
+            &'a std::sync::atomic::AtomicBool,
+            &'a std::sync::Mutex<(usize, bool)>,
+        );
         impl Drop for StopOnUnwind<'_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
                     self.0.store(true, std::sync::atomic::Ordering::Release);
+                    self.1.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
                 }
             }
         }
 
         let workers = workers.max(1).min(items.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let queue_state = std::sync::Mutex::new((0usize, false));
         let stop = std::sync::atomic::AtomicBool::new(false);
         let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
         let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
-                    let next = &next;
+                    let queue_state = &queue_state;
                     let stop = &stop;
                     let first_err = &first_err;
                     let f = &f;
                     scope.spawn(move || {
-                        let _stop_on_unwind = StopOnUnwind(stop);
+                        let _stop_on_unwind = StopOnUnwind(stop, queue_state);
                         loop {
+                            let idx = {
+                                let mut guard =
+                                    queue_state.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.1
+                                    || stop.load(std::sync::atomic::Ordering::Acquire)
+                                    || guard.0 >= items.len()
+                                {
+                                    break;
+                                }
+                                let idx = guard.0;
+                                guard.0 += 1;
+                                idx
+                            };
                             if stop.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= items.len() {
                                 break;
                             }
                             if let Err(err) = f(&items[idx], stop) {
@@ -171,6 +184,7 @@ mod tests {
                                 }
                                 drop(slot);
                                 stop.store(true, std::sync::atomic::Ordering::Release);
+                                queue_state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
                                 break;
                             }
                         }
