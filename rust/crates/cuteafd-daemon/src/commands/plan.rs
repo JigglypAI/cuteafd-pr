@@ -7060,9 +7060,17 @@ mod tests {
         let mut auto_req = args(dir.path(), 0, false);
         auto_req.speculator = "auto".into();
         resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg).unwrap();
-        assert_eq!(auto_req.speculator, "off");
-        let resolved_off = resolve_settings(&mut auto_req, "qwen4_moe", &cfg).unwrap();
-        assert_eq!(auto_req.native_mtp_layers, 0);
+        // The fixture checkpoint ships MTP layers, so auto drafts with native MTP (#551).
+        assert_eq!(auto_req.speculator, "mtp");
+        let resolved_auto = resolve_settings(&mut auto_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(auto_req.native_mtp_layers, 3);
+        assert_eq!(resolved_auto["native_mtp_layers"].value, serde_json::json!(3));
+
+        let mut off_req = args(dir.path(), 0, false);
+        off_req.speculator = "off".into();
+        resolve_speculator(&mut off_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        let resolved_off = resolve_settings(&mut off_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(off_req.native_mtp_layers, 0);
         assert_eq!(resolved_off["native_mtp_layers"].value, serde_json::json!(0));
 
         let mut mtp_req = args(dir.path(), 0, false);
@@ -7082,26 +7090,26 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_mtp_cli_and_config_coherence_preserves_shipping_off_default() {
+    fn qwen4_moe_mtp_cli_and_config_coherence_follows_checkpoint_mtp_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
         ).unwrap();
 
-        // 1. Shipping default stays off even if SPECULATOR_DEPTH is set in config.
+        // 1. The default (auto) drafts with the checkpoint's native MTP at the configured depth.
         let mut cfg_with_depth = std::collections::BTreeMap::new();
-        cfg_with_depth.insert("SPECULATOR_DEPTH".into(), "3".into());
+        cfg_with_depth.insert("SPECULATOR_DEPTH".into(), "2".into());
         let mut auto_req = args(dir.path(), 0, false);
         auto_req.speculator = "auto".into();
         resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg_with_depth).unwrap();
         let resolved = resolve_settings(&mut auto_req, "qwen4_moe", &cfg_with_depth).unwrap();
-        assert_eq!(auto_req.speculator, "off");
-        assert_eq!(auto_req.native_mtp_layers, 0);
-        assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(0));
+        assert_eq!(auto_req.speculator, "mtp");
+        assert_eq!(auto_req.native_mtp_layers, 2);
+        assert_eq!(resolved["native_mtp_layers"].value, serde_json::json!(2));
         assert_eq!(
             cuteafd_loader::plan::spec::DraftOwnership::selected("qwen4_moe", &auto_req.speculator),
-            cuteafd_loader::plan::spec::DraftOwnership::None
+            cuteafd_loader::plan::spec::DraftOwnership::NativeMtp
         );
 
         // 2. Explicit SPECULATOR=mtp + depth 0 (via config or CLI) turns MTP off coherently.
