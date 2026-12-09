@@ -7048,7 +7048,16 @@ mod tests {
         assert_eq!(mtp_req.native_mtp_layers, 3);
         assert_eq!(resolved_mtp["native_mtp_layers"].value, serde_json::json!(3));
 
-        for unsupported in ["dspark", "dflash2", "dfly2"] {
+        // The external DFlash2 drafter is an explicit choice that replaces native MTP.
+        let mut draft_req = args(dir.path(), 0, false);
+        draft_req.speculator = "dflash2".into();
+        draft_req.native_mtp_layers = 3;
+        resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        assert_eq!((draft_req.speculator.as_str(), draft_req.native_mtp_layers), ("dflash2", 0));
+        let resolved_draft = resolve_settings(&mut draft_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(resolved_draft["native_mtp_layers"].value, serde_json::json!(0));
+
+        for unsupported in ["dspark", "dfly2"] {
             let mut bad_req = args(dir.path(), 0, false);
             bad_req.speculator = unsupported.into();
             assert!(resolve_speculator(&mut bad_req, dir.path(), "qwen4_moe", &cfg).is_err(),
