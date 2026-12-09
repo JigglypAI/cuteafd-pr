@@ -94,7 +94,20 @@ def full_contract(config):
 def reference_definition(numerics):
     """Tile geometry and rounding-point arithmetic that define the reference logits."""
     rounding = {name: getattr(numerics, name) for name in ROUNDING_POINTS}
-    exact = set(rounding.values()) == {"f32"}
+    bf16 = [name for name in ROUNDING_POINTS if rounding[name] == "bf16"]
+    if not bf16:
+        statement = (
+            "Deliberately F32 at the four rounding points where the official BF16 runtime rounds to BF16 "
+            "(maintainer decision, ask #193 option B): quantizations are scored against exact F32 math, not "
+            "the official runtime's rounding. Without rounding points the logits do not depend on the tiling: "
+            "the untiled official geometry agrees with the fixed-M128 tiles to F32 noise.")
+    elif len(bf16) == len(ROUNDING_POINTS):
+        statement = ("All four official BF16 rounding points kept: F32 tiling noise crosses BF16 rounding "
+                     "boundaries, so these logits are defined by the fixed-M128 tile geometry.")
+    else:
+        statement = (f"Mixed rounding points: {', '.join(bf16)} round to BF16 as in the official runtime, the "
+                     "others stay F32; F32 tiling noise crosses those BF16 rounding boundaries, so these "
+                     "logits are defined by the fixed-M128 tile geometry.")
     return {
         "tile_geometry": {
             "linear_rows": model.ROWS,
@@ -103,14 +116,8 @@ def reference_definition(numerics):
             "kda": f"{model.KDA_CHUNK}-token chunked WY form",
         },
         "rounding_points": rounding,
-        "statement": (
-            "Deliberately F32 at the four rounding points where the official BF16 runtime rounds to BF16 "
-            "(maintainer decision, ask #193 option B): quantizations are scored against exact F32 math, not "
-            "the official runtime's rounding. Without rounding points the logits do not depend on the tiling: "
-            "the untiled official geometry agrees with the fixed-M128 tiles to F32 noise."
-            if exact else
-            "Official BF16 rounding points kept: F32 tiling noise crosses BF16 rounding boundaries, so these "
-            "logits are defined by the fixed-M128 tile geometry."),
+        "bf16_rounding_points": bf16,
+        "statement": statement,
         "harness_commit": os.environ.get("CUTEAFD_REFERENCE_HARNESS_COMMIT", ""),
         "image": os.environ.get("CUTEAFD_REFERENCE_IMAGE", ""),
         "image_sha256": os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", ""),

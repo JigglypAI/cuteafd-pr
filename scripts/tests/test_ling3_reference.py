@@ -660,8 +660,16 @@ def test_reference_defaults_to_f32_rounding_points_and_says_so(monkeypatch):
     assert definition["tile_geometry"]["linear_rows"] == 128 and definition["harness_commit"] == "a" * 40
     assert definition["statement"].startswith("Deliberately F32") and "option B" in definition["statement"]
     validate_public_metadata(definition)
-    family.numerics = sources.Numerics()
-    assert golden.reference_definition(family.numerics)["statement"].startswith("Official BF16 rounding points kept")
+    assert definition["bf16_rounding_points"] == []
+    kept = golden.reference_definition(sources.Numerics())
+    assert kept["bf16_rounding_points"] == list(golden.ROUNDING_POINTS)
+    assert kept["statement"].startswith("All four official BF16 rounding points kept")
+    mixed = golden.reference_definition(sources.Numerics.parse([*golden.REFERENCE_NUMERICS, "mla_gate_round=bf16"]))
+    assert mixed["bf16_rounding_points"] == ["mla_gate_round"]
+    assert mixed["statement"].startswith("Mixed rounding points: mla_gate_round round to BF16")
+    assert "Deliberately F32" not in mixed["statement"] and "All four" not in mixed["statement"]
+    for value in (kept, mixed):
+        validate_public_metadata(value)
 
 
 @container
