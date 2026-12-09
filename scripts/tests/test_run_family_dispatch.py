@@ -871,6 +871,24 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                 stream.write('if [[ "$*" == *"release_hub_mounts ()"* ]]; then while [[ "$1" == -* ]]; do shift 2; done; shift; command="$*"; '
                              'if [[ -n "${STUB_REMOTE_HF_HOME:-}" ]]; then command="${command//${HF_HOME}/${STUB_REMOTE_HF_HOME}}"; fi; '
                              'exec bash -c "$command"; fi\n')
+        if tool == "ssh" and wip:
+            with (bin_dir / tool).open("a") as stream:
+                stream.write(
+                    'if [[ "$*" != *"release_hub_mounts ()"* ]]; then\n'
+                    '  while [[ $# -gt 0 ]]; do\n'
+                    '    case "$1" in -o|-F) shift 2 ;; -T|-n) shift ;; *) break ;; esac\n'
+                    '  done\n'
+                    '  if [[ $# -ge 4 && "$2" == bash && "$3" == -s && "$4" == -- ]]; then\n'
+                    '    shift 4\n'
+                    '    if [[ $# -eq 14 && "$6" != __none__ && "${14}" == 0 ]]; then\n'
+                    '      printf \'WIP_STAGED_LAYOUT_SLOT=%s@0123456789abcdef\\n\' "$8"\n'
+                    '    elif [[ $# -eq 8 && "$5" != __none__ ]]; then\n'
+                    '      printf \'WIP_STAGED_LAYOUT_SLOT=%s@0123456789abcdef\\n\' "$5"\n'
+                    '    fi\n'
+                    '    exit 0\n'
+                    '  fi\n'
+                    'fi\n'
+                )
         if tool == "ssh" and native_v41:
             with (bin_dir / tool).open("a") as stream:
                 stream.write('case "$*" in *spark_tp_roles*|*"python3 -"*"tp"[1-8]*) echo "${STUB_SPARK_ROLES:-tp2}" ;; *"docker container inspect"*) exit 1 ;; esac\n')
