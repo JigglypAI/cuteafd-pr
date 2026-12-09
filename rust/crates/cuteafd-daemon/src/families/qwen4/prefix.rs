@@ -309,14 +309,13 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
             "Qwen4 warm mark copies require the single coordinator owner");
         self.copies.ordered(0, |stream| {
             for op in ops {
-                // SAFETY: ring planes and mark views belong to retained, disjoint
-                // allocations of this owner. PrefixCopies orders both the source
-                // producer and future reader streams; cache drains before reuse.
-                unsafe {
-                    match op {
-                        RingOp::Copy { dst, src } => self.engine.library.copy_d2d_async(dst, src, src.bytes, stream)?,
-                        RingOp::Zero(dst) => self.engine.library.cuda_zero_bytes_async(dst, dst.bytes, stream)?,
-                    }
+                // SAFETY: checked views belong to separate retained allocations
+                // of this device. PrefixCopies::ordered fences producer/readers;
+                // the PrefixFamily::drain and PrefixCopies::copy_d2d lifetime
+                // contracts keep these views live through queued copies.
+                match op {
+                    RingOp::Copy { dst, src } => unsafe { self.engine.library.copy_d2d_async(dst, src, src.bytes, stream)? },
+                    RingOp::Zero(dst) => unsafe { self.engine.library.cuda_zero_bytes_async(dst, dst.bytes, stream)? },
                 }
             }
             Ok(())
@@ -402,11 +401,12 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if len != placement.len || len != placement.state_len {
             return Err("Qwen snapshot target frontier mismatch".into());
         }
+        let state = usize::try_from(placement.slot)?;
         Ok(Frontier { target: len, predictors: self.engine.weights.mtp.as_ref()
             .map(|_| vec![placement.mtp_frontier.get()]).unwrap_or_default(),
             pending: self.engine.weights.mtp.is_some() && len > 0 && placement.mtp_snapshot_pending.get()
                 && placement.mtp_frontier.get() == len - 1,
-            warm: self.engine.dflash().and_then(|draft| draft.capture_warm(placement.slot as usize, len)) })
+            warm: self.engine.dflash().and_then(|draft| draft.capture_warm(state, len)) })
     }
 
     fn restore_with(&self, mark: Option<&Mark>, saved: Option<&Frontier>, placement: &mut Qwen4Placement,
@@ -428,8 +428,9 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             return Err(format!("capture at {len}: the placement holds {} rows, its state {}", placement.len,
                 placement.state_len).into());
         }
+        let state = usize::try_from(placement.slot)?;
         self.move_mark_at(slot, placement.slot, len, true)?;
-        let warm = self.engine.dflash().and_then(|draft| draft.capture_warm(placement.slot as usize, len));
+        let warm = self.engine.dflash().and_then(|draft| draft.capture_warm(state, len));
         Ok(self.move_warm_ring(slot, placement.slot, len, true, warm)?)
     }
 

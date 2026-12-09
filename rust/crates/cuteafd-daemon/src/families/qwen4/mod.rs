@@ -175,6 +175,9 @@ pub(crate) struct EngineArgs {
     /// Already validated in serve preflight (golden resolves it once at engine entry).
     #[arg(skip)]
     pub parsed_drafter: Option<cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter>,
+    /// Validated serving-only opt-in; fixed before whole-engine admission.
+    #[arg(skip)]
+    pub(super) warm_prefix: Option<cuteafd_loader::families::qwen4::draft_prefix::WarmAdmission>,
     /// The drafter's context-ring storage.
     #[arg(long, default_value = "fp8", requires = "draft",
         value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
@@ -573,7 +576,17 @@ fn validate_moe_startup_args_for(
         cfg, cfg.layers, mtp, args.kv_format, decode_rows,
     )?;
     let mark_bytes = geometry.ranks[0].retained_mark_bytes;
-    let retained_marks = u32::try_from(args.planned_mark_slots(mark_bytes)?)?;
+    let retained_marks = u32::try_from(match args.warm_prefix {
+        Some(warm) => {
+            ensure!(args.draft.is_some() && rtx == 1 && !mtp && args.kv_format.bms_layout().is_none(),
+                "warm DFlash2 requires the single RTX non-BMS external-draft route");
+            let combined = mark_bytes.checked_add(warm.layout().mark_bytes()).context("warm mark stride overflow")?;
+            ensure!(combined == warm.marks.mark_bytes && args.planned_mark_slots(combined)? == warm.marks.slots,
+                "warm DFlash2 launch mark witness disagrees with actual shape");
+            warm.marks.slots
+        }
+        None => args.planned_mark_slots(mark_bytes)?,
+    })?;
     let host_cache_bytes = match &args.planner_host_prefix {
         Some((prefix, _)) if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() => Some(0),
         Some((prefix, _)) => match prefix.host_cache_bytes {
@@ -1689,6 +1702,13 @@ impl Opened {
         use cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter;
         // One parsed drafter config serves its programs here and its admitted owners below.
         let draft_config = args.resolve_drafter()?;
+        if let Some(warm) = args.warm_prefix {
+            ensure!(graph_census_trial_cap.is_none() && args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                "warm DFlash2 requires original serving target, not a graph census trial");
+            let target = cuteafd_loader::families::qwen4::draft_prefix::WarmTargetIdentity::from_checkpoint(
+                &self.checkpoint, &cuteafd_loader::default_hf_home(), &self.cfg, args.kv_format)?;
+            ensure!(warm.identity.target() == target, "warm DFlash2 target changed after preflight");
+        }
         let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
@@ -1875,8 +1895,8 @@ impl Opened {
         let recipe = match &draft_config {
             Some(config) => {
                 let sequences = usize::try_from(plan.shape.sequences)?;
-                recipe.with_drafter(MoeDrafter::new(&self.cfg, config, sequences, sequences,
-                    u64::try_from(self.library.sm_count()?)?, args.draft_kv_cache)?)?
+                recipe.with_drafter(MoeDrafter::new_with_prefix(&self.cfg, config, sequences, sequences,
+                    u64::try_from(self.library.sm_count()?)?, args.draft_kv_cache, args.warm_prefix)?)?
             }
             None => recipe,
         };
@@ -1890,6 +1910,14 @@ impl Opened {
             recipe
         };
         let solved = recipe.admit()?;
+        if let Some(warm) = args.warm_prefix {
+            let owners: Vec<_> = solved.facts.allocations.iter().filter(|a|
+                a.id == "qwen4moe.rtx0.target.prefix-marks" && a.view.is_none()).collect();
+            ensure!(if warm.marks.owner_bytes == 0 { owners.iter().all(|a| a.bytes == 0) }
+                else { owners.len() == 1 && owners[0].bytes == warm.marks.owner_bytes
+                    && owners[0].location == Location::coordinator(0) },
+                "warm DFlash2 admitted prefix owner differs from launch witness");
+        }
         let exec = recipe.execution(&solved)?;
         #[cfg(test)]
         if matches!(mode, MoeStartupMode::GraphlessEmbeddingQualification) {
@@ -1993,9 +2021,18 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing)?;
         engine.admitted_host = Some(exec.host);
+        // Warm host geometry reads the actual existing ring planes. Install
+        // the admitted drafter before that validation, while preserving the
+        // historical cold startup order exactly.
+        if let Some(warm) = args.warm_prefix {
+            engine.install_dflash(dflash::Qwen4Dflash::load(&engine,
+                args.draft.as_deref().context("warm DFlash2 missing admitted snapshot")?, args.draft_kv_cache,
+                draft_config.as_deref().context("missing admitted Qwen4 DFlash2 descriptor")?,
+                usize::try_from(plan.shape.sequences)?, Some(warm))?)?;
+        }
         engine.admit_host_memory(args)?;
         engine.prepare_prefill_units()?;
-        if let Some(snapshot) = &args.draft {
+        if let Some(snapshot) = args.draft.as_ref().filter(|_| args.warm_prefix.is_none()) {
             engine.install_dflash(dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache,
                 draft_config.as_deref().context("missing admitted Qwen4 DFlash2 descriptor")?,
                 usize::try_from(plan.shape.sequences)?, None)?)?;

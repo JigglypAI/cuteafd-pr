@@ -686,7 +686,7 @@ pub fn host_owners(
 
 /// The same host recipe for admission, stream census and execution. A warm
 /// ring expands the positional mark class, not the separate draft slab.
-fn host_owners_with_warm(
+pub(crate) fn host_owners_with_warm(
     cfg: &Qwen4Config,
     s: &Shape,
     table: &crate::formats::mapped_preload::MappedPlacement,
@@ -900,9 +900,22 @@ impl MoeDrafter {
         Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, None)
     }
 
-    /// Planner-only warm admission input. The launcher must derive the combined
-    /// slot count from its typed MarkRule before constructing the Shape; no
-    /// serving caller opts in until ordered mark capture and restore are wired.
+    /// The explicit warm path consumes the validated launch witness; the
+    /// shape must already carry its combined retained mark count.
+    pub fn new_with_prefix(
+        cfg: &Qwen4Config,
+        config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
+        slots: usize, sequences: usize, sms: u64,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        warm: Option<crate::families::qwen4::draft_prefix::WarmAdmission>,
+    ) -> Result<Self> {
+        if let Some(warm) = warm {
+            ensure!(warm.layout() == WarmRingLayout::new(config.config(), kv_cache)?,
+                "warm DFlash2 admission identity differs from its physical ring");
+        }
+        Self::new_with_warm_marks(cfg, config, slots, sequences, sms, kv_cache, warm.map(|w| w.marks))
+    }
+
     fn new_with_warm_marks(
         cfg: &Qwen4Config,
         config: &crate::families::qwen4::draft_prefix::ParsedDrafter,

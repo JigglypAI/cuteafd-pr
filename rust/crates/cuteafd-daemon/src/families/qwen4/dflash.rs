@@ -19,8 +19,7 @@ use crate::shared::speculation::dflash::{self, ContextRow, DflashConfig, DflashD
     TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::families::qwen4::draft_prefix::{CombinedMarks, CommittedInterval, WarmDflashContext,
-    WarmRingIdentity, WarmRingLayout};
+use cuteafd_loader::families::qwen4::draft_prefix::{CommittedInterval, WarmAdmission, WarmDflashContext, WarmRingLayout};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
@@ -30,19 +29,8 @@ pub(crate) struct Qwen4Dflash<'a> {
     /// Per bound state slot: cold deduplication and the independent certificate
     /// of contiguous, successfully written ring rows.
     committed: RefCell<Vec<SlotCommit>>,
-    /// Immutable launch identity and exact combined owner witness. No serving
-    /// launcher supplies this until combined admission is wired.
-    warm: Option<WarmMarkRuntime>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct WarmMarkRuntime {
-    pub identity: WarmRingIdentity,
-    pub marks: CombinedMarks,
-}
-
-impl WarmMarkRuntime {
-    pub fn layout(self) -> WarmRingLayout { self.identity.layout() }
+    /// Immutable launch identity and exact combined owner witness.
+    warm: Option<WarmAdmission>,
 }
 
 /// Preserve the existing cold-path chunk deduplication end independently of
@@ -92,13 +80,15 @@ impl<'a> Qwen4Dflash<'a> {
     /// per state slot; a draft step takes up to `sequences` blocks.
     pub(super) fn load(engine: &Qwen4Engine<'a>, snapshot: &Path, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         parsed: &cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter, sequences: usize,
-        warm: Option<WarmMarkRuntime>) -> Result<Self> {
+        warm: Option<WarmAdmission>) -> Result<Self> {
         parsed.require_snapshot(snapshot)?;
         let config = parsed.config();
         check_config(config, engine.cfg.hidden, engine.cfg.vocab_size, engine.cfg.layers)?;
         if let Some(warm) = warm {
             ensure!(WarmRingLayout::new(config, kv_cache)? == warm.layout(),
                 "Qwen4 warm DFlash2 runtime layout differs from admitted identity");
+            ensure!(parsed.warm_identity(&cuteafd_loader::default_hf_home(), warm.layout(), warm.identity.target())? == warm.identity,
+                "Qwen4 warm DFlash2 checkpoint changed after admission");
         }
         ensure!(matches!(engine.weights.head, Qwen4Head::Bf16(_)), "Qwen4 DFlash2 drafts through the BF16 target head");
         let library = engine.library;
@@ -148,7 +138,7 @@ impl<'a> Qwen4Dflash<'a> {
         self.drafter.tap_streams_at(layer, mixed, 1, first, rows, to)
     }
 
-    pub(super) fn warm_mark(&self) -> Option<WarmMarkRuntime> { self.warm }
+    pub(super) fn warm_mark(&self) -> Option<WarmAdmission> { self.warm }
 
     /// Physical K/V planes in the immutable layout order. These are views of
     /// existing slot rings, never another retained allocation.

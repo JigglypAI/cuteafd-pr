@@ -742,6 +742,9 @@ pub(crate) struct PlanArgs {
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
     #[arg(long)]
     pub(crate) mimo_prefix_draft: bool,
+    /// Experimental Qwen4 MoE exact external DFlash2 retained ring marks (default off).
+    #[arg(long)]
+    pub(crate) qwen4_moe_prefix_draft: bool,
     /// MiMo target ring count for --layout (at least concurrency).
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,

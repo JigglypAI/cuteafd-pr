@@ -18,6 +18,8 @@ const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 128;
 const MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
 const REVISION: &str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
+const TARGET_MODEL: &str = "Qwen/Qwen4-35B-A3B-FP8";
+const TARGET_REVISION: &str = "7e689cc8aa1658cac9c3186dacd502852f312385";
 /// B10's next-layer mixed-input tap, checkpoint-native BF16 body, K then V raw planes,
 /// same modulo positions in the live ring and the saved mark. A semantic/layout change
 /// must bump this discriminant, even when the byte extents happen to match.
@@ -416,6 +418,108 @@ pub struct WarmTargetIdentity {
     pub records: PrefixIdentity,
 }
 
+impl WarmTargetIdentity {
+    /// Bind the actual published target's selected metadata and every indexed
+    /// weight blob, including its PLE and expert tensors. Under the trusted
+    /// HF/SparkNest immutable blob contract, no target body scan is needed.
+    /// Initial qualification is confined to the original official FP8 target.
+    pub fn from_checkpoint(
+        checkpoint: &crate::plan::checkpoint::Checkpoint,
+        trusted_hf_home: &Path,
+        cfg: &super::Qwen4Config,
+        kv: cuteafd_core::GqaRowServingLayout,
+    ) -> Result<Self> {
+        ensure!(cfg.architecture == super::config::Qwen4Architecture::Moe
+            && kv.bms_layout().is_none(), "warm DFlash2 requires non-BMS Qwen4 MoE");
+        let view = checkpoint.view.as_ref().context("warm DFlash2 requires a validated target view")?;
+        ensure!(view.mode() == CoreView::Original && !view.is_mc(),
+            "warm DFlash2 initially requires the original official target core");
+        let repo = crate::model_cache_dir(trusted_hf_home, TARGET_MODEL);
+        let expected = repo.join("snapshots").join(TARGET_REVISION);
+        ensure!(checkpoint.snapshot == expected && view.snapshot() == expected,
+            "warm DFlash2 requires {TARGET_MODEL}@{TARGET_REVISION} in the trusted cache");
+        let meta = fs::symlink_metadata(&expected)?;
+        ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
+            "warm DFlash2 target requires immutable revision directory");
+        ensure!(super::Qwen4Config::from_config(&checkpoint.config)? == *cfg,
+            "warm DFlash2 target descriptor differs from checkpoint config");
+        ensure!(!checkpoint.weight_map.is_empty(), "warm DFlash2 target weight index is absent");
+        let files: std::collections::BTreeSet<&str> = checkpoint.weight_map.values().map(String::as_str)
+            .chain([view.config_name(), view.index_name()])
+            .chain(view.quant_names().iter().map(String::as_str)).collect();
+        let mut hash = Sha256::new();
+        for field in [b"qwen4-warm-target-v1".as_slice(), TARGET_MODEL.as_bytes(), TARGET_REVISION.as_bytes(),
+            view.fingerprint().as_bytes(), view.mode().name().as_bytes()] {
+            frame(&mut hash, field);
+        }
+        for name in files {
+            ensure!(Path::new(name).components().count() == 1 && !name.starts_with('.'),
+                "unsupported warm DFlash2 target shard/metadata path {name}");
+            let file = expected.join(name);
+            let link = fs::read_link(&file).with_context(|| format!("target blob {name}"))?;
+            let id = link.file_name().and_then(|n| n.to_str()).context("target blob identity absent")?;
+            ensure!(matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "invalid target blob identity for {name}");
+            let blob = published_blob(&repo, &file, id)?;
+            frame(&mut hash, name.as_bytes());
+            frame(&mut hash, blob.as_bytes());
+            // Bind SparkNest's resolved immutable content key as well as the
+            // logical HF blob name when the two identities differ.
+            if fs::symlink_metadata(repo.join("blobs").join(id))?.file_type().is_symlink() {
+                frame(&mut hash, fs::read_link(repo.join("blobs").join(id))?.as_os_str().as_encoded_bytes());
+            }
+            frame(&mut hash, &fs::metadata(file)?.len().to_le_bytes());
+        }
+        Ok(Self {
+            checkpoint: hash.finalize().into(),
+            core_view: view.mode(),
+            records: PrefixIdentity::new("qwen4_moe_index_bf16_gdn_ple_v1",
+                KvRecords::gqa_serving_rows(kv, cfg.kv_heads, cfg.head_dim))
+                .with_split(cuteafd_core::KvSplit::layers(1)),
+        })
+    }
+}
+
+/// One typed warm launch witness shared by the actual planner and runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmAdmission {
+    pub identity: WarmRingIdentity,
+    pub marks: CombinedMarks,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WarmMarkRule {
+    pub lanes: u64,
+    pub entries: u64,
+    pub budget_bytes: u64,
+    pub host: bool,
+    pub explicit_slots: Option<u64>,
+}
+
+impl WarmAdmission {
+    pub fn layout(self) -> WarmRingLayout { self.identity.layout() }
+
+    pub fn resolve(
+        parsed: &ParsedDrafter,
+        checkpoint: &crate::plan::checkpoint::Checkpoint,
+        trusted_hf_home: &Path,
+        cfg: &super::Qwen4Config,
+        target_kv: cuteafd_core::GqaRowServingLayout,
+        draft_kv: GqaPlaneKvLayout,
+        rule: WarmMarkRule,
+    ) -> Result<Self> {
+        crate::placement::families::qwen4::moe_plan::MoeDrafter::check_target(
+            parsed.config(), cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let target = WarmTargetIdentity::from_checkpoint(checkpoint, trusted_hf_home, cfg, target_kv)?;
+        let layout = WarmRingLayout::new(parsed.config(), draft_kv)?;
+        let geometry = crate::placement::families::qwen4::host::prefix_geometry(cfg, cfg.layers, false, target_kv)?;
+        let marks = layout.combined_marks(geometry.mark_bytes, rule.lanes, rule.entries,
+            rule.budget_bytes, rule.host, rule.explicit_slots)?;
+        let identity = parsed.warm_identity(trusted_hf_home, layout, target)?;
+        Ok(Self { identity, marks })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmRingIdentity {
     checkpoint: [u8; 32],
@@ -426,6 +530,7 @@ pub struct WarmRingIdentity {
 impl WarmRingIdentity {
     pub fn layout(self) -> WarmRingLayout { self.layout }
     pub fn target_records(self) -> PrefixIdentity { self.target.records }
+    pub fn target(self) -> WarmTargetIdentity { self.target }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +803,43 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit real pinned target and drafter identity; header-only, no weights loaded"]
+    fn published_qwen560_warm_launch_witness_binds_actual_target_and_draft() -> Result<()> {
+        let home = PathBuf::from(std::env::var("CUTEAFD_QWEN560_HF_HOME")?);
+        let target_snapshot = crate::model_cache_dir(&home, TARGET_MODEL).join("snapshots").join(TARGET_REVISION);
+        let draft_snapshot = crate::model_cache_dir(&home, MODEL_ID).join("snapshots").join(REVISION);
+        let target = crate::plan::checkpoint::Checkpoint::inventory(&target_snapshot)?;
+        let cfg = Qwen4Config::from_config(&target.config)?;
+        let parsed = ParsedDrafter::read(&draft_snapshot)?;
+        let mut previous = None;
+        for kv in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8, GqaPlaneKvLayout::Bf16] {
+            let rule = WarmMarkRule { lanes: 4, entries: 32, budget_bytes: 2048 << 20,
+                host: false, explicit_slots: None };
+            let warm = WarmAdmission::resolve(&parsed, &target, &home, &cfg,
+                cuteafd_core::GqaRowServingLayout::Fp8, kv, rule)?;
+            let host = WarmAdmission::resolve(&parsed, &target, &home, &cfg,
+                cuteafd_core::GqaRowServingLayout::Fp8, kv, WarmMarkRule { host: true, ..rule })?;
+            assert_eq!(warm.identity, host.identity);
+            assert_eq!(warm.marks.slots, if kv == GqaPlaneKvLayout::Bf16 { 28 } else { 30 });
+            assert_eq!(host.marks.slots, 2);
+            assert_eq!(warm.marks.mark_bytes, host.marks.mark_bytes);
+            assert_eq!(warm.identity.target(), host.identity.target());
+            assert_eq!(warm.identity.target().core_view, CoreView::Original);
+            if let Some(id) = previous { assert_ne!(warm.identity, id); }
+            previous = Some(warm.identity);
+            let absent = WarmAdmission::resolve(&parsed, &target, &home, &cfg,
+                cuteafd_core::GqaRowServingLayout::Fp8, kv, WarmMarkRule { entries: 0, ..rule })?;
+            assert_eq!(absent.marks.slots, 0);
+            assert_eq!(absent.marks.owner_bytes, 0);
+            println!("target identity {:02x?}; {kv:?} stride {} device slots {} host slots {}",
+                warm.identity.target().checkpoint, warm.marks.mark_bytes, warm.marks.slots, host.marks.slots);
+        }
+        assert!(WarmTargetIdentity::from_checkpoint(&target, &home.join("wrong"),
+            &cfg, cuteafd_core::GqaRowServingLayout::Fp8).is_err());
         Ok(())
     }
 
