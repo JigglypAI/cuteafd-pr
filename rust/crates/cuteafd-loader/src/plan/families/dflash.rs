@@ -107,6 +107,8 @@ mod tests {
     fn checkpoint(config: Value) -> Checkpoint {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        crate::plan::testing::write_safetensors(&dir.path().join("model.safetensors"),
+            &[crate::plan::testing::t("norm.weight", "BF16", &[2048])]);
         Checkpoint::open(dir.path()).unwrap()
     }
 
