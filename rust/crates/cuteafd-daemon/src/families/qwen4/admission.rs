@@ -1,6 +1,6 @@
 //! Qwen automatic KV admission after weights/PLE and exact expert ownership are established.
 use super::EngineArgs;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::qwen4::Qwen4Config;
 use cuteafd_loader::serving_capacity::qwen_cache_geometry;
