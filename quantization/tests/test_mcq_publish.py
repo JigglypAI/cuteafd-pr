@@ -76,7 +76,10 @@ def package(tmp_path):
     baseline = tmp_path / "output.sha256"
     baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
                                 for p in sorted(output.iterdir())))
-    return SimpleNamespace(output=output, baseline=baseline, root=tmp_path / "run")
+    root = tmp_path / "run"
+    root.mkdir()
+    (root / "verification.json").write_text(json.dumps(dict(status="passed", output=str(output))))
+    return SimpleNamespace(output=output, baseline=baseline, root=root)
 
 
 def run(package, hub, **kwargs):
@@ -161,7 +164,7 @@ def test_dry_run_prints_plan_and_touches_nothing(package, capsys, monkeypatch):
     small = publish.plan(package.output, package.baseline, hub_lfs.UploadOptions(batch_files=4))[0]
     assert [b["files"] for b in small["batches"]] == [4, 3]
     assert plan["total_bytes"] == sum(f["bytes"] for f in plan["files"])
-    assert not package.root.exists()
+    assert not (package.root / "publish").exists()
 
 
 def test_cli_defaults_pin_http_lfs_16_workers_and_batch_range(package, monkeypatch, capsys):
@@ -181,3 +184,22 @@ def test_publish_sets_xet_off(package, monkeypatch):
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
     run(package, FakeHub())
     assert os.environ["HF_HUB_DISABLE_XET"] == "1"
+
+
+@pytest.mark.parametrize("status", ["pilot-passed", "loader-pending", None])
+def test_unverified_package_is_refused_before_the_hub(package, status):
+    path = package.root / "verification.json"
+    if status is None:
+        path.unlink()
+    else:
+        path.write_text(json.dumps(dict(status=status, output=str(package.output))))
+    hub = FakeHub()
+    with pytest.raises(ValueError, match="passed verification"):
+        run(package, hub)
+    assert hub.created == [] and hub.batches == []
+
+
+def test_baseline_names_are_normalized_before_duplicate_check(package):
+    package.baseline.write_text(f"{'a' * 64}  shard.safetensors\n{'b' * 64}  ./shard.safetensors\n")
+    with pytest.raises(ValueError, match="repeated baseline name"):
+        publish.read_baseline(package.baseline)

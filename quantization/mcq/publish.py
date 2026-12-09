@@ -19,7 +19,7 @@ with the gate venv, which has the pinned hub::
         <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
     # then the same without --dry-run (add --private for a private repository)
 
-Run it detached (``peerswarm job run --host maxq``), and repeat the same command
+--root is the MCQ run root: it must hold the passed verification.json for this package (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
 from __future__ import annotations
@@ -47,9 +47,12 @@ def read_baseline(path):
         if not line.strip():
             continue
         match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
-        if match is None or match[2] in digests:
-            raise ValueError(f"malformed or repeated baseline line: {line[:80]!r}")
-        digests[match[2].removeprefix("./")] = match[1]
+        if match is None:
+            raise ValueError(f"malformed baseline line: {line[:80]!r}")
+        name = os.path.normpath(match[2])
+        if name in digests:
+            raise ValueError(f"repeated baseline name: {name}")
+        digests[name] = match[1]
     return digests
 
 
@@ -100,6 +103,15 @@ def verify_remote(api, repo, revision, paths, digests, small):
     return files
 
 
+def require_verified(root, output):
+    """The run root holds a passed verification (loader included) of exactly this package."""
+    path = Path(root) / "verification.json"
+    report = json.loads(path.read_text()) if path.is_file() else {}
+    if report.get("status") != "passed" or Path(report.get("output", "")).resolve() != Path(output).resolve():
+        raise ValueError("publish needs a passed verification of this package in the run root "
+                         f"({path}: status {report.get('status')!r})")
+
+
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
     """Create the repository if needed, upload every batch, verify on the Hub, write the receipt."""
     from hub_requirements import use_http_lfs
@@ -108,6 +120,7 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     output, root = Path(output).resolve(strict=True), Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
+    require_verified(root, output)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
@@ -141,6 +154,7 @@ def main(args):
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
     if args.dry_run:
+        require_verified(args.root, args.output)
         summary = plan(args.output, args.baseline, options)[0]
         return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, **summary)
     receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)
