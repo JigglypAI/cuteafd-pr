@@ -1,5 +1,7 @@
 """``python -m quantization.mcq {audit,corpus,preflight,run,verify} --recipe RECIPE --root RUN_ROOT``
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT [--private] [--dry-run]``
+and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT`` (the packet and the token-free Hub audit
+that ``mc_postpublish.py stage`` takes; see ``postpublish_inputs.py``)
 
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, one codebook, the expert width, the core widths, the
@@ -26,7 +28,7 @@ import sys
 import _thread
 import tomllib
 
-from . import publish as publishing
+from . import postpublish_inputs, publish as publishing
 import hub_lfs
 
 RECIPE_KEYS = ("adapter", "source", "codebook", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
@@ -310,8 +312,9 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "preflight", "publish", "run", "verify"))
-    parser.add_argument("--recipe", type=Path, help="every command but publish")
+    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "preflight", "publish", "run",
+                                            "verify"))
+    parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only "
@@ -337,6 +340,9 @@ def main(argv=None):
         if not (args.output and args.repo and args.baseline):
             parser.error("publish needs OUTPUT, --repo and --baseline")
         print(json.dumps(publishing.main(args), sort_keys=True), flush=True)
+        return
+    if args.command == "postpublish-inputs":
+        print(json.dumps(postpublish_inputs.main(args), sort_keys=True), flush=True)
         return
     if args.recipe is None:
         parser.error(f"{args.command} needs --recipe")
