@@ -198,6 +198,11 @@ class FamilyKvSpec:
     # Extra accepted G8 `refuse_decode_rows_gt_64` messages (a family's own placement or engine
     # refusal of DECODE_ROWS=128 on a BMS slot).
     decode_rows_refusal_patterns: tuple[str, ...] = ()
+    # The G8 `refuse_decode_rows_gt_64` probe keeps the family's default speculator instead of
+    # forcing SPECULATOR=off. A family that serves DECODE_ROWS=128 needs the speculator's verify
+    # demand for 128 rows to be legal; without it the plan refuses on boot demand before the
+    # BMS check runs (#421 Hy4 / Hy4-flash).
+    decode_rows_refusal_keeps_speculator: bool = False
     # G9: why this family publishes no `host_cache` stats in /v1/stats yet (cite the item). Only
     # when the stats are absent are the host_cache-derived checks recorded as not measured; every
     # other G9 check (exactness, prefix-hit tokens, prefix page/mark conservation, memory) stays.
@@ -549,6 +554,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         reuse_rule="exact",
         golden_family="hy4",
         supports_exact_prefill_packing=False,
+        decode_rows_refusal_keeps_speculator=True,
     ),
     "hy4_flash": FamilyKvSpec(
         family="hy4_flash",
@@ -568,6 +574,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         reuse_rule="exact",
         golden_family="hy4f",
         supports_exact_prefill_packing=False,
+        decode_rows_refusal_keeps_speculator=True,
     ),
     "ernie55_flash": FamilyKvSpec(
         family="ernie55_flash",
@@ -1737,15 +1744,10 @@ def _build_g8_refusal_checks(
         )
 
     # 5. RFC C5 / BmsError::DecodeRows: `DECODE_ROWS > 64` refused with BMS.
-    decode_rows_cmd = [
-        *base_runtime,
-        "--set",
-        f"{spec.kv_key}={primary_bms}",
-        "--set",
-        "SPECULATOR=off",
-        "--set",
-        "DECODE_ROWS=128",
-    ]
+    decode_rows_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
+    if not spec.decode_rows_refusal_keeps_speculator:
+        decode_rows_cmd += ["--set", "SPECULATOR=off"]
+    decode_rows_cmd += ["--set", "DECODE_ROWS=128"]
     checks.append(
         FailClosedCheckSpec(
             case_id="refuse_decode_rows_gt_64",

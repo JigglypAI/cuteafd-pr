@@ -3310,6 +3310,36 @@ def test_glm5_and_ml4_decode_rows_refusals_accept_their_placement_messages(tmp_p
         assert mod.evaluate_fail_closed_output(0, message, patterns[family])["passed"] is False
 
 
+def test_hy4_decode_rows_probe_keeps_default_speculator(tmp_path: Path):
+    """#421: Hy4 and Hy4-flash serve DECODE_ROWS=128 with their speculator. With SPECULATOR=off
+    the plan refuses 128 rows on boot verify demand before the BMS check, so their probe keeps
+    the family's default speculator and must see the BMS refusal; other families still force
+    SPECULATOR=off."""
+    mod = load_module(launch_report=None)
+    keeps = [name for name, spec in mod.FAMILY_REGISTRY.items() if spec.decode_rows_refusal_keeps_speculator]
+    assert sorted(keeps) == ["hy4", "hy4_flash"]
+    bms = "Error: Hy4-flash component contract: BMS KV pages need DECODE_ROWS of at most 64 (got 128)"
+    boot = ("Error: invalid --decode-rows: 128 exceeds boot verify demand 64 (concurrency 16 x "
+            "(max draft 0 + 1)); raise CONCURRENCY or lower DECODE_ROWS")
+    for family in ("hy4", "hy4_flash", "glm5"):
+        spec = mod.resolve_family_spec(family)
+        checks = mod._build_g8_refusal_checks(
+            repo_root=ROOT, config_path=str(tmp_path / "cfg"), wip_slot="slot", spec=spec,
+            primary_bms=spec.supported_bms[0], nonce_seed="s", live_fail_closed=False)
+        check = next(c for c in checks if c.case_id == "refuse_decode_rows_gt_64")
+        cmd = check.command
+        assert cmd[-2:] == ["--set", "DECODE_ROWS=128"], family
+        assert f"{spec.kv_key}={spec.supported_bms[0]}" in cmd, family
+        assert ("SPECULATOR=off" in cmd) is (family == "glm5"), family
+        assert not any(tok.startswith("SPECULATOR=") and tok != "SPECULATOR=off" for tok in cmd), family
+        if family != "glm5":
+            patterns = check.expected_error_patterns
+            assert mod.evaluate_fail_closed_output(2, bms, patterns)["passed"] is True, family
+            # The boot-demand refusal never reaches the BMS check, so it is not a pass.
+            assert mod.evaluate_fail_closed_output(2, boot, patterns)["passed"] is False, family
+            assert mod.evaluate_fail_closed_output(0, bms, patterns)["passed"] is False, family
+
+
 def test_g9_host_cache_stats_exemption_applies_only_when_none_are_published():
     """#419/#494: GLM Flash publishes no host_cache stats yet. With none in any snapshot, its
     host_cache-derived checks are recorded as not measured (with the reason); page/mark
