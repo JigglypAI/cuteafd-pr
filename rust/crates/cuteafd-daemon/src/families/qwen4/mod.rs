@@ -749,14 +749,24 @@ mod weight_representation_tests {
                 let pool_pages = 32_768usize / engine::UNIT_ROWS;
                 let pages = pool_pages * engine::UNIT_PAGES;
                 let mut tables = Vec::new();
+                // The flags and formula WorkspaceFactory::create allocates every arena from, so
+                // validate_admitted_host below proves actual capacity == census == admission.
+                let flags = engine::HostUploadFlags::new(cfg.architecture, rtx, sparks > 0, mtp, false);
                 for owner in 0..rtx {
                     for decode in [false, true] {
                         let rows = if decode { engine::DECODE_ROWS } else { prefill_rows };
                         let logits = if decode { engine::DECODE_ROWS } else { 1 };
-                        let ws = admission::HostWorkspaceBytes::new(
-                            &cfg, rows, decode, pages, pool_pages,
-                            if decode { 0 } else { prefill_waves }, sparks > 0, mtp, false, logits, rtx == 1,
-                        )?;
+                        let ws = flags.workspace(&cfg, rows, decode, pages, pool_pages,
+                            if decode { 0 } else { prefill_waves }, logits)?;
+                        if decode && rtx == 2 && sparks == 0 && !mtp {
+                            // A two-owner pack refills each owner's decode page/pool tables (#340 D).
+                            let packed = admission::HostWorkspaceBytes::new(&cfg, rows, true, pages, pool_pages,
+                                0, false, false, false, logits, true)?;
+                            let unpacked = admission::HostWorkspaceBytes::new(&cfg, rows, true, pages, pool_pages,
+                                0, false, false, false, logits, false)?;
+                            assert_eq!(ws.uploads, packed.uploads, "two-owner decode arena must hold one packed table refill");
+                            assert!(ws.staging > unpacked.staging);
+                        }
                         let kind = if decode { "decode" } else { "prefill" };
                         tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
                         tables.push((format!("qwen4/owner-{owner}/{kind}/pinned-logits"), ws.logits));
@@ -2191,7 +2201,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
                 let placements = selected.iter().map(|w| allocator.admit(w.tokens.len())).collect::<Result<Vec<_>>>()?;
                 let controls = selected.iter().map(|w| allocator.admit(w.tokens.len())).collect::<Result<Vec<_>>>()?;
                 crate::shared::qwen::packed_check::reference::<_, speculate::MtpSeq>(engine.library, &selected, placements, controls,
-                    engine.packed_limits().context("packed Qwen requires one attention owner")?, engine.weights.mtp.is_some(), &precision,
+                    engine.packed_limits().context("packed Qwen requires an admitted packing topology")?, engine.weights.mtp.is_some(), &precision,
                     |s| {
                         let head = engine.prefill_device(s.placement, s.tokens, None, None, 1)?.context("reference check needs head")?;
                         let logits = head.row_host(engine.library, 0)?;
@@ -2228,7 +2238,7 @@ fn packed_check(engine: &engine::Qwen4Engine<'_>, tokens: &[u32], members: usize
     let mut admit = || prompts.iter().map(|p| allocator.admit(p.len() + 1)).collect::<Result<Vec<_>>>();
     let packed = admit()?;
     let alone = admit()?;
-    let limits = engine.packed_limits().context("packed Qwen requires one attention owner")?;
+    let limits = engine.packed_limits().context("packed Qwen requires an admitted packing topology")?;
     crate::shared::qwen::packed_check::check::<_, speculate::MtpSeq>(engine.library, &prompts, packed, alone,
         limits, engine.weights.mtp.is_some(), mode == crate::shared::prefill_packing::PackingMode::Exact, |s| {
             let head = engine.prefill_device(s.placement, s.tokens, None, None, 1)?.context("packed check needs full model head")?;
