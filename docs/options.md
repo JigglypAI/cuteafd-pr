@@ -106,6 +106,13 @@ running. This does not change the baseline or goldens.
 For matched decode-level card qualification, the card runner supports
 `--adaptive-bar` and `--adaptive-margin` (one clean pair with margin, otherwise
 three paired ratios); see [wip-cards](wip-cards.md) for the evidence contract.
+ The driver estimates the
+whole post-build serving lease from matching current card timing where the
+workload is modelled; otherwise it retains the hard-timeout sum. For private or
+complex workloads, `--expected-job CARD=SECONDS` supplies a per-launch elapsed
+estimate (all passes/retries/hooks included), with headroom. `--max-run SECONDS`
+explicitly sets the whole lease's hard limit, not an individual
+`--run-timeout`. See [serving-turn budget](wip-cards.md#serving-turn-budget).
 
 `concurrency={"sustained":true,"multiplier":4}` adds continuous-refill rows after
 the existing closed-batch concurrency rows (which retain their schema and workload).

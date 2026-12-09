@@ -1161,7 +1161,7 @@ def pass_snapshots(sweep, context_records):
 
 
 def job_max_run(job):
-    """Seconds one job may hold the serving turn: smoke's launch and run budget
+    """Old worst-case hold bound: smoke's launch and run budget
     (timeout_s + run_timeout_s + 120 s, the observer's bound), every hook's own
     timeout, smoke's teardown and the driver's checks around it."""
     entry = job['entry']
@@ -1181,20 +1181,162 @@ def job_max_run(job):
     return bound + SMOKE_STOP_GRACE_S + JOB_DRIVER_SLACK_S
 
 
+# A lease is a hard STOP deadline, not a prediction that extends itself. Only
+# estimate known workloads, retain generous headroom, and never change the
+# individual launch/hook/run timeouts. Unmodelled work uses the old bound.
+ESTIMATE_HEADROOM = 2
+ESTIMATE_MIN_JOB_S = 180
+MAX_TURN_S = int(threading.TIMEOUT_MAX)
+
+
+def positive_seconds(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 < value <= MAX_TURN_S)
+
+
+def current_card_reports(repo=REPO, models=None):
+    """Read only the locally committed current matrix, never live telemetry."""
+    try:
+        matrix = json.loads((repo / 'benchmarks/current-matrix.json').read_text())
+        for cell in matrix['cells']:
+            if models is not None and cell.get('checkpoint') not in models:
+                continue
+            for column in ('1rtx', '2rtx'):
+                selected = cell.get(column) or {}
+                if selected.get('status') != 'current':
+                    continue
+                path = repo / selected['report'] / 'report.json'
+                try:
+                    yield str(path.relative_to(repo)), json.loads(path.read_text())
+                except (OSError, ValueError, TypeError):
+                    continue
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
+def sweep_job_estimate(job, report):
+    """Estimate a plain closed-batch decode sweep from a matching published card.
+
+    No extrapolation to a different checkpoint, layout, special workload or
+    wider-than-measured throughput. Six serial prelude requests, one untimed
+    wave per level/pass, all allowed timed windows/retries. The fixed small
+    overheads cover ordinary launcher/precheck/collection/teardown work; the
+    enclosing estimate has 2x headroom. This is not a performance verdict.
+    """
+    entry = job['entry']
+    precheck = entry.get('precheck') or {}
+    # A composed custom precheck may run an arbitrary workload. The generated
+    # standard precheck has just the interpreter, driver, switch and job file.
+    standard_check = (not precheck or precheck.get('argv', [])[2:3] == ['--precheck']
+                      and len(precheck['argv']) == 4)
+    if (not standard_check or job.get('simulated') or job.get('client') or job.get('trace') or job.get('arm_env')
+            or set(job.get('probes', ())) - {'fabric'}
+            or entry.get('profile') != 'panels:' or not entry.get('levels')
+            or any(entry.get(k) for k in ('window', 'observer', 'prefill_lengths', 'prefill_purge',
+                                          'sweep_c1', 'sweep_verify', 'panel_config'))
+            or entry.get('set', {}).get('PROFILE') not in (None, '', 'off')
+            or entry.get('set', {}).get('PROFILE_SPARK') not in (None, '', 'off')):
+        return None
+    tokens = entry.get('sweep_tokens', 192)
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+        return None  # omitted max_tokens: the requested workload is unknown
+    try:
+        server = report['server']
+        values = entry['set']
+        hardware = server['hardware']
+        if (report['status'] != 'done' or not values.get('MODEL_ID') or not values.get('MODEL_REVISION')
+                or server['model'] != values.get('MODEL_ID')
+                or server['revision'] != values.get('MODEL_REVISION')
+                or sum(gpu.get('used') is True for gpu in hardware['gpus']) != len(entry['gpus'])
+                or len(hardware.get('sparks') or []) != len(entry.get('sparks') or [])):
+            return None
+        settings = {item['name']: item.get('value') for item in server.get('configuration', {}).get('settings', [])}
+        if values.get('CORE_VIEW', 'original') != settings.get('core-view', 'original'):
+            return None
+        startup = server['readiness_s']
+        card = report['baseline']['card']
+        c1 = next(point['tok_s'] for point in card['decode'] if point['content'] == 'code')
+        if not positive_seconds(startup) or not positive_seconds(c1):
+            return None
+        rates = {1: c1}
+        for point in card.get('concurrency') or []:
+            width, rate = point['width'], point['aggregate_tok_s']
+            if isinstance(width, int) and width > 1 and positive_seconds(rate):
+                rates[width] = rate
+        levels = [*entry['levels'], *([1] if entry.get('post_load_c1') else [])]
+        # Never assume more throughput than a measured narrower batch. Allow
+        # fixed per-wave control overhead even when the actual decode is short.
+        wave_s = sum(2 + tokens * width / rates[max(c for c in rates if c <= width)] for width in levels)
+        run_s = 6 * (2 + tokens / c1) + entry_passes(entry) * (15 + wave_s * (1 + entry_window_scale(entry)))
+        # For panels: smoke's baseline is skipped when a sweep is set.
+        return startup + run_s + 45
+    except (KeyError, TypeError, ValueError, StopIteration, AttributeError, OverflowError):
+        return None
+
+
+def turn_budget(jobs, override=None, expected=None, reports=()):
+    """One fixed budget and auditable source per pending job, including all adaptive pairs.
+
+    Explicit expected seconds describe a whole launch with planned passes,
+    retries and hooks already included. An override sets the whole turn limit;
+    automatic/expected estimates are individually capped by the old bound.
+    """
+    if override is not None and (not isinstance(override, int) or isinstance(override, bool) or not 1 <= override <= MAX_TURN_S):
+        raise ValueError(f'--max-run must be an integer in 1..{MAX_TURN_S} seconds')
+    expected = expected or {}
+    reports = list(reports)
+    rows = []
+    for job in jobs:
+        worst = math.ceil(job_max_run(job))
+        seconds = expected.get(job['card'])
+        if positive_seconds(seconds):
+            source = 'explicit per-launch estimate'
+        else:
+            candidates = [(duration, path) for path, report in reports
+                          if (duration := sweep_job_estimate(job, report)) is not None
+                          and positive_seconds(duration)]
+            if candidates:
+                seconds, source = max(candidates)
+            else:
+                seconds, source = None, 'worst-case fallback'
+        budget = min(worst, max(ESTIMATE_MIN_JOB_S, math.ceil(ESTIMATE_HEADROOM * seconds)
+                                + int(SMOKE_STOP_GRACE_S))) if seconds is not None else worst
+        rows.append(dict(card=job['card'], arm=job['arm'], repeat=job['repeat'], source=source,
+                         expected_s=seconds, max_run_s=budget, worst_case_s=worst))
+    worst = sum(row['worst_case_s'] for row in rows)
+    estimate = sum(row['max_run_s'] for row in rows)
+    limit = (override if override is not None else estimate) if rows else 0
+    if limit > MAX_TURN_S:
+        raise ValueError('serving turn budget exceeds the supported timer range; split the turn')
+    return dict(max_run_s=limit,
+                worst_case_s=worst, jobs=rows, override=override)
+
+
+def expected_job_seconds(items, cards):
+    out = {}
+    for text in items:
+        card, sep, seconds = text.partition('=')
+        if (not sep or card not in cards or card in out or not seconds.isascii() or not seconds.isdecimal()
+                or not 1 <= int(seconds) <= MAX_TURN_S):
+            raise ValueError('--expected-job needs unique selected CARD=SECONDS with a positive finite integer')
+        out[card] = int(seconds)
+    return out
+
+
 def held_by_ancestor(env=None):
     """Locks an enclosing hwlock hold already has for this process (`CUTEAFD_HW_LOCKS_HELD`)."""
     return hwlock.canonical(filter(None, (os.environ if env is None else env).get('CUTEAFD_HW_LOCKS_HELD', '').split(',')))
 
 
 @contextlib.contextmanager
-def serving_turn(jobs, env, wait):
+def serving_turn(jobs, env, wait, budget):
     """Hold one post-build turn until every smoke has exited and torn down.
 
     The caller drains detached smokes before leaving, even on a stop signal:
     60 s smoke teardown, 75 s here, 80 s outer hwlock if used, 90 s systemd.
     Never put a build or export inside this scope. The turn is bounded by the
-    sum of its jobs' budgets (`job_max_run`, so --run-timeout raises it), which
-    hwlock records and enforces, and which lets it backfill ahead of an older
+    fixed planned lease budget (or explicit --max-run), which hwlock records
+    and enforces, and which lets it backfill ahead of an older
     ticket it cannot delay.
 
     Under an enclosing hwlock hold (`CUTEAFD_HW_LOCKS_HELD`), the turn's set
@@ -1216,7 +1358,9 @@ def serving_turn(jobs, env, wait):
         if wanted:
             stack.enter_context(hwlock.hold(wanted, wait, 'wip-cards arms/repeats',
                                             cancelled=lambda: STOP['signal'] is not None,
-                                            max_run=sum(job_max_run(job) for job in jobs)))
+                                            max_run=budget['max_run_s']))
+        elif locks and budget['override'] is not None:
+            raise ValueError('--max-run cannot change an enclosing lease; set it on the outer resource hold')
         env['CUTEAFD_HW_LOCKS_HELD'] = ','.join(hwlock.canonical([*parent, *locks]))
         yield
 
@@ -5145,6 +5289,11 @@ def main():
     parser.add_argument('--expect-pool', action='append', default=[], metavar='CARD=N')
     parser.add_argument('--run-timeout', action='append', default=[], metavar='CARD=SECONDS',
                         help="override a card's kit run_timeout_s (the timed sweep's limit), e.g. for a long-context panel")
+    parser.add_argument('--max-run', type=int, metavar='SECONDS',
+                        help='hard maximum seconds for the whole own serving turn (default: estimated budget or worst-case fallback)')
+    parser.add_argument('--expected-job', action='append', default=[], metavar='CARD=SECONDS',
+                        help='estimated elapsed seconds per launch including all passes, retry allowance and hooks; '
+                             'the driver adds headroom, capped at the old worst case')
     parser.add_argument('--build', action='append', default=[], metavar='ARM=REV')
     parser.add_argument('--build-only', action='store_true', help='build and seal selected arms without generating or launching smoke jobs')
     parser.add_argument('--seed', '--seed-host', dest='seed_host', default=DEFAULT_SEED, choices=SEEDS,
@@ -5161,6 +5310,8 @@ def main():
     parser.add_argument('--census-final-sample', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--spark-memory-boundary', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.max_run is not None and not 1 <= args.max_run <= MAX_TURN_S:
+        parser.error(f'--max-run must be an integer in 1..{MAX_TURN_S} seconds')
     if args.spark_memory_boundary:
         spark_memory_boundary(json.loads(args.spark_memory_boundary.read_text()), 'post-sweep')
         return 0
@@ -5244,6 +5395,7 @@ def main():
         parser.error('--cards and --matrix or --interleave required')
     kit = REPO / 'scripts/bench/kits' / args.kit if NAME.fullmatch(args.kit) and (REPO / 'scripts/bench/kits' / args.kit).is_dir() else Path(args.kit)
     cards = load_cards(kit.expanduser().resolve(), args.cards)
+    expected_duration = expected_job_seconds(args.expected_job, args.cards)
     overrides = overrides_from(args.set)
     arm_overrides = {}
     arm_config = {}
@@ -5545,15 +5697,19 @@ def main():
     qualification = (dict(cards=args.cards, levels=levels, baseline=adaptive_baseline, candidate=adaptive_candidate,
                           bar=args.adaptive_bar, margin=adaptive_margin, psi_max=window_cpu_psi_max)
                      if args.adaptive_bar is not None else None)
-    save(state / 'plan.json', {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs],
-                               **({'qualification': qualification, 'max_pairs': 3} if qualification else {})})
+    timing_reports = list(current_card_reports(models={job['entry']['set'].get('MODEL_ID')
+                                                       for job in jobs}))
+    budget = turn_budget(jobs, args.max_run, expected_duration, timing_reports)
+    plan = {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs],
+            'serving_budget': budget, **({'qualification': qualification, 'max_pairs': 3} if qualification else {})}
+    save(state / 'plan.json', plan)
     if args.dry_run:
         if qualification:
             print('# adaptive qualification: run pair 1 first; all listed later pairs are conditional')
         dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
-              ' --max-run ' + str(round(sum(job_max_run(job) for job in jobs))) +
+              ' --max-run ' + str(budget['max_run_s']) +
               '; held through all arms/repeats and final teardown')
         if groups and len(groups[0]) > 1:
             cmd = smoke_command(jobs[0]['binary'], arms[jobs[0]['arm']]['repo'], dict(state=str(state / 'parallel-smoke')))
@@ -5602,6 +5758,10 @@ def main():
                         save(Path(job['entry']['set']['PROFILE_DIR']) / 'observer-context.json', {'pending': True})
         if kept:
             print(f'wip-cards: resume keeps {len(kept)} passed job(s), reruns {len(jobs) - len(kept)}', file=sys.stderr)
+    pending = [job for job in jobs if job['state'] not in kept]
+    budget = turn_budget(pending, args.max_run, expected_duration, timing_reports)
+    plan['serving_budget'] = budget
+    save(state / 'plan.json', plan)
     fields = ['fabric', 'warm_prelude'] + (['levels', 'post_load_c1'] + (['post_load_repeat'] if args.post_load_repeat else []) if args.levels else []) + (['prefill_lengths'] if prefill_lengths else []) + \
         (['prefill_repeat'] if args.prefill_repeat else []) + \
         (['prefill_idle_seconds'] if args.prefill_idle_seconds is not None else []) + \
@@ -5707,7 +5867,9 @@ def main():
     try:
         # build_arms (including legacy/export turns) completed before job creation;
         # sealed-slot preflight rejects missing artifacts instead of building lazily.
-        with serving_turn([job for job in jobs if job['state'] not in kept], env, args.wait):
+        print(f"wip-cards: serving turn --max-run {budget['max_run_s']} s "
+              f"(old worst case {budget['worst_case_s']} s; plan.json has per-job sources)", file=sys.stderr)
+        with serving_turn(pending, env, args.wait, budget):
             if STOP['signal'] is not None:
                 return stopped_code()
             if groups and len(groups[0]) > 1:
