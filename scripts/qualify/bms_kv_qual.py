@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import datetime
 import hashlib
 import http.client
@@ -5150,6 +5150,35 @@ def _run_concurrent_width(
 # ---------------------------------------------------------------------------
 
 
+def pin_pair_placement(
+    first: ArmSpec,
+    second: ArmSpec,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[ArmSpec, ArmSpec, dict[str, Any]]:
+    """Gives two compared arms the same expert placement. A drafter's VRAM can cost the spec arm an
+    onboarded expert layer (#483 Hy4 2 RTX: decode 18, spec 17), and a layer whose experts run on
+    the Sparks in one arm and on the RTX in the other is a different computation. When the plans
+    differ, both arms pin RTX_EXPERT_LAYERS to the smaller count; `matched` is False when the pinned
+    plans still disagree."""
+    before = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
+              read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    info: dict[str, Any] = {"onboard_layers_before": list(before), "pinned_rtx_expert_layers": None,
+                            "onboard_layers": list(before), "matched": before[0] == before[1]}
+    if info["matched"] or None in before:
+        return first, second, info
+    pin = min(before)
+
+    def pinned(arm: ArmSpec) -> ArmSpec:
+        return replace(arm, launch_command=[*arm.launch_command, "--set", f"RTX_EXPERT_LAYERS={pin}"])
+
+    first, second = pinned(first), pinned(second)
+    after = (read_launch_report(first, run_subprocess=run_subprocess).onboard_layers,
+             read_launch_report(second, run_subprocess=run_subprocess).onboard_layers)
+    info.update(pinned_rtx_expert_layers=pin, onboard_layers=list(after), matched=after[0] == after[1] == pin)
+    return first, second, info
+
+
 def run_g8_invariance_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -5171,8 +5200,20 @@ def run_g8_invariance_stage(
     stop_cmd = [str(repo_root / "stop.sh"), "--config", effective_cfg]
 
     try:
+        # 0. Each format's decode and spec arms compare like for like: same expert placement.
+        g8_arms = list(plan.g8_arms)
+        placements: dict[str, dict[str, Any]] = {}
+        for bms_fmt in plan.bms_formats:
+            safe_fmt = bms_fmt.replace(":", "_")
+            ids = (f"g8-{safe_fmt}-decode", f"g8-{safe_fmt}-spec")
+            idx = [next((i for i, a in enumerate(g8_arms) if a.arm_id == arm_id), None) for arm_id in ids]
+            if None in idx:
+                continue
+            g8_arms[idx[0]], g8_arms[idx[1]], placements[bms_fmt] = pin_pair_placement(
+                g8_arms[idx[0]], g8_arms[idx[1]], run_subprocess=run_subprocess)
+
         # 1. Execute decode reference + batch widths and optional spec arm per BMS format.
-        for arm in plan.g8_arms:
+        for arm in g8_arms:
             try:
                 admitted: int | None = None
                 widths = list(plan.batch_widths)
@@ -5267,7 +5308,17 @@ def run_g8_invariance_stage(
                     "drafted_tokens": 0,
                 }
                 spec_active = bool(spec_activity.get("active", False))
-                cmp_res = compare_greedy_outputs(dec_records, sp_records)
+                placement = placements.get(bms_fmt)
+                if placement is not None and not placement["matched"]:
+                    # A different expert placement is a different computation: never compare the text.
+                    cmp_res = {
+                        "text_exact": False, "confounded": True, "like_for_like": False,
+                        "confound_reason": (f"placement differs: onboard_layers decode={placement['onboard_layers'][0]!r} "
+                                            f"spec={placement['onboard_layers'][1]!r}"),
+                        "output_mismatches": [], "prompt_mismatches": [], "prompts_checked": 0, "prompts_matched": False,
+                    }
+                else:
+                    cmp_res = compare_greedy_outputs(dec_records, sp_records)
                 text_exact = bool(cmp_res["text_exact"])
                 if not text_exact:
                     check_status = "FAIL"
@@ -5283,6 +5334,7 @@ def run_g8_invariance_stage(
                         "comparison": cmp_res,
                         "speculation_active": spec_active,
                         "speculation_activity": spec_activity,
+                        "placement": placement,
                         "status": check_status,
                         "passed": check_status == "PASS",
                     }

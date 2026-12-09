@@ -4343,3 +4343,46 @@ def test_kv_pool_capacity_fails_closed_without_a_reported_page_size():
         cap = mod.extract_kv_pool_capacity(stats)
         assert cap["pool_tokens"] is None and cap["page_rows"] is None, cap
         assert cap["pool_error"] == mod.KV_POOL_CAPACITY_UNREPORTED
+
+
+@pytest.mark.parametrize("pinned_spec, matched", [(17, True), (16, False)])
+def test_g8_pins_the_spec_and_decode_arms_to_one_expert_placement(pinned_spec, matched):
+    """#483 Hy4 2 RTX: the drafter cost the spec arm one onboarded layer (decode 18, spec 17). Both
+    arms pin RTX_EXPERT_LAYERS to the smaller count; pinned plans that still differ are refused."""
+    mod = load_module(launch_report=None)
+
+    def fake_launch_report(arm, *, run_subprocess=None):
+        pins = [t.split("=", 1)[1] for t in arm.launch_command if t.startswith("RTX_EXPERT_LAYERS=")]
+        spec = "SPECULATOR=auto" in arm.launch_command
+        onboard = (pinned_spec if spec else int(pins[-1])) if pins else (17 if spec else 18)
+        return mod.LaunchReport(concurrency=16, pool_tokens=300, onboard_layers=onboard)
+
+    mod.read_launch_report = fake_launch_report
+
+    def arm(arm_id, speculator):
+        return mod.ArmSpec(
+            stage="g8-invariance", pair_index=0, arm_id=arm_id, role="decode_ref", label=arm_id,
+            kv_key="MLA_KV_CACHE", kv_format="i4m", is_bms=True, speculator=speculator, decode_rows=64,
+            host_cache_bytes="0", nonce_seed="n", config_path="c",
+            launch_command=["run.sh", "--restart", "--set", f"SPECULATOR={speculator}"],
+            stop_command=["stop.sh"], launch_env={})
+
+    decode, spec, info = mod.pin_pair_placement(arm("g8-i4m-decode", "off"), arm("g8-i4m-spec", "auto"))
+    assert info["onboard_layers_before"] == [18, 17]
+    assert info["pinned_rtx_expert_layers"] == 17
+    assert decode.launch_command[-2:] == spec.launch_command[-2:] == ["--set", "RTX_EXPERT_LAYERS=17"]
+    assert info["onboard_layers"] == [17, pinned_spec]
+    assert info["matched"] is matched
+
+
+def test_g8_leaves_arms_with_the_same_placement_unpinned():
+    mod = load_module(launch_report=None)
+    mod.read_launch_report = lambda arm, *, run_subprocess=None: mod.LaunchReport(16, 300, onboard_layers=0)
+    a = mod.ArmSpec(
+        stage="g8-invariance", pair_index=0, arm_id="a", role="decode_ref", label="a", kv_key="MLA_KV_CACHE",
+        kv_format="i4m", is_bms=True, speculator="off", decode_rows=64, host_cache_bytes="0", nonce_seed="n",
+        config_path="c", launch_command=["run.sh"], stop_command=["stop.sh"], launch_env={})
+    first, second, info = mod.pin_pair_placement(a, a)
+    assert (first, second) == (a, a)
+    assert info == {"onboard_layers_before": [0, 0], "pinned_rtx_expert_layers": None,
+                    "onboard_layers": [0, 0], "matched": True}
