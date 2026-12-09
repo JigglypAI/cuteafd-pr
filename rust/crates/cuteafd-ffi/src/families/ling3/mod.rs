@@ -1317,7 +1317,10 @@ impl<'a> LingMlaBmsOpenWrite<'a> {
     }
 
     fn validate_batch(&self, b: BmsOpenWriteBatch) -> Result<[(Buffer, usize); 6]> {
-        if b.rows > i32::MAX as usize || b.num_pages > i32::MAX as usize {
+        if b.rows > self.layout.capacity
+            || b.rows > i32::MAX as usize
+            || b.num_pages > i32::MAX as usize
+        {
             return Err(LingMlaError::Invalid("bms_open_write rows or num_pages overflow"));
         }
         validate_bms_writer_strides(b.staging_slot_stride, 0)?;
@@ -1401,7 +1404,10 @@ impl<'a> LingMlaBmsSeal<'a> {
     }
 
     fn validate_batch(&self, b: BmsSealBatch) -> Result<[(Buffer, usize); 4]> {
-        if b.count > i32::MAX as usize || b.num_pages > i32::MAX as usize {
+        if b.count > self.layout.capacity
+            || b.count > i32::MAX as usize
+            || b.num_pages > i32::MAX as usize
+        {
             return Err(LingMlaError::Invalid("bms_seal count or num_pages overflow"));
         }
         let stride_ok = (b.count == 0 && b.staging_slot_stride == 0)
@@ -1485,8 +1491,14 @@ impl<'a> LingMlaBmsSealFromLaunchRows<'a> {
     }
 
     fn validate_batch(&self, b: BmsSealFromBatch) -> Result<[(Buffer, usize); 4]> {
-        if b.count > i32::MAX as usize || b.num_pages > i32::MAX as usize {
-            return Err(LingMlaError::Invalid("bms_seal_from count or num_pages overflow"));
+        if b.count > self.layout.capacity
+            || b.launch_rows_count > self.layout.capacity
+            || b.count > i32::MAX as usize
+            || b.num_pages > i32::MAX as usize
+        {
+            return Err(LingMlaError::Invalid(
+                "bms_seal_from count, launch_rows_count, or num_pages overflow",
+            ));
         }
         if b.count > 0 && b.launch_rows_count < PAGE_ROWS {
             return Err(LingMlaError::Invalid("bms_seal_from requires >= 64 launch_rows"));

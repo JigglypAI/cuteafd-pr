@@ -955,6 +955,152 @@ fn programs_attach_validates_ling3_kda_and_mla_and_rejects_corrupt_entries() {
     assert!(try_attach(bad_commit).is_err());
 }
 
+#[test]
+fn bms_helper_validate_batch_rejects_rows_and_counts_above_capacity() {
+    let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+    let library = fixture.load().unwrap();
+    let kv = MlaKvLayout::I4m;
+    let page_stride = kv_page_stride_bytes(kv);
+    let base_geom = |mode: &str| {
+        json!({
+            "family": "ling3",
+            "kv_cache": kv_cache_manifest_str(kv),
+            "kv_format": kv_cache_manifest_str(kv),
+            "kv_cache_tag": kv.program_tag(),
+            "bms_version": BMS_PAGE_VERSION,
+            "kv_bms_page_version": BMS_PAGE_VERSION,
+            "page_rows": 64,
+            "block_rows": BMS_BLOCK_ROWS,
+            "record_bytes": kv_record_bytes(kv),
+            "header_bytes": BMS_HEADER_BYTES,
+            "page_stride_bytes": page_stride,
+            "rope_fmt": kv_rope_fmt(kv),
+            "staging_channels": BMS_STAGING_CHANNELS,
+            "staging_row_bytes": BMS_STAGING_CHANNELS * 2,
+            "mode": mode,
+        })
+    };
+    let page_shape = format!("[pages,{page_stride}]");
+    let entries = vec![
+        json!({
+            "name": LingMlaBmsOpenWrite::program_name(kv),
+            "op": "mla_bms_open_write",
+            "capacity_rows": 4096,
+            "scratch_bytes_at_capacity": {},
+            "geometry": base_geom("open_write"),
+            "pointers": [
+                {"name": "latent", "dtype": "bfloat16", "shape": "[rows,512]", "role": "in"},
+                {"name": "rope", "dtype": "bfloat16", "shape": "[rows,64]", "role": "in"},
+                {"name": "cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                {"name": "staging", "dtype": "bfloat16", "shape": "[staging_slots,64,512]", "role": "inout"},
+                {"name": "physical_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                {"name": "staging_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+            ],
+            "scalars": [
+                {"name": "staging_slot_stride", "type": "int64"},
+                {"name": "num_pages", "type": "int64"},
+                {"name": "rows", "type": "int32"},
+            ],
+        }),
+        json!({
+            "name": LingMlaBmsSeal::program_name(kv),
+            "op": "mla_bms_seal",
+            "capacity_rows": 64,
+            "scratch_bytes_at_capacity": {},
+            "geometry": base_geom("staging"),
+            "pointers": [
+                {"name": "staging", "dtype": "bfloat16", "shape": "[staging_slots,64,512]", "role": "in"},
+                {"name": "cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                {"name": "source_slots", "dtype": "int32", "shape": "[count]", "role": "in"},
+                {"name": "page_ids", "dtype": "int32", "shape": "[count]", "role": "in"},
+            ],
+            "scalars": [
+                {"name": "staging_slot_stride", "type": "int64"},
+                {"name": "num_pages", "type": "int64"},
+                {"name": "count", "type": "int32"},
+            ],
+        }),
+        json!({
+            "name": LingMlaBmsSealFromLaunchRows::program_name(kv),
+            "op": "mla_bms_seal_from",
+            "capacity_rows": 4096,
+            "scratch_bytes_at_capacity": {},
+            "geometry": base_geom("launch_rows"),
+            "pointers": [
+                {"name": "launch_rows", "dtype": "bfloat16", "shape": "[rows,512]", "role": "in"},
+                {"name": "cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
+                {"name": "token_starts", "dtype": "int32", "shape": "[count]", "role": "in"},
+                {"name": "page_ids", "dtype": "int32", "shape": "[count]", "role": "in"},
+            ],
+            "scalars": [
+                {"name": "num_pages", "type": "int64"},
+                {"name": "count", "type": "int32"},
+            ],
+        }),
+    ];
+    fixture.register_programs(&library, &entries).unwrap();
+    let programs = library
+        .programs()
+        .unwrap()
+        .with_manifest_value(json!({"programs": entries}))
+        .unwrap();
+
+    let open = LingMlaBmsOpenWrite::bind(&programs, &LingMlaBmsOpenWrite::program_name(kv)).unwrap();
+    let seal = LingMlaBmsSeal::bind(&programs, &LingMlaBmsSeal::program_name(kv)).unwrap();
+    let seal_from = LingMlaBmsSealFromLaunchRows::bind(
+        &programs,
+        &LingMlaBmsSealFromLaunchRows::program_name(kv),
+    )
+    .unwrap();
+
+    let buf = |addr: usize, bytes: usize| Buffer {
+        ptr: addr as *mut std::ffi::c_void,
+        bytes,
+        device_id: 0,
+        flags: 0,
+    };
+    let open_batch = |rows: usize| BmsOpenWriteBatch {
+        rows,
+        num_pages: 4,
+        staging_slots_count: 2,
+        staging_slot_stride: BMS_STAGING_SLOT_ELEMS,
+        latent: buf(0x1000_0000, rows * KV_LORA_RANK * 2),
+        rope: buf(0x2000_0000, rows * QK_ROPE_DIM * 2),
+        cache: buf(0x3000_0000, 4 * page_stride),
+        staging: buf(0x4000_0000, 2 * (BMS_STAGING_SLOT_ELEMS as usize) * 2),
+        physical_slots: buf(0x5000_0000, rows * 8),
+        staging_slots: buf(0x6000_0000, rows * 4),
+    };
+    assert!(open.validate_batch(open_batch(4096)).is_ok());
+    assert!(open.validate_batch(open_batch(4097)).is_err());
+
+    let seal_batch = |count: usize| BmsSealBatch {
+        count,
+        num_pages: 64,
+        staging_slots_count: 2,
+        staging_slot_stride: BMS_STAGING_SLOT_ELEMS,
+        staging: buf(0x1000_0000, 2 * (BMS_STAGING_SLOT_ELEMS as usize) * 2),
+        cache: buf(0x2000_0000, 64 * page_stride),
+        source_slots: buf(0x3000_0000, count * 4),
+        page_ids: buf(0x4000_0000, count * 4),
+    };
+    assert!(seal.validate_batch(seal_batch(64)).is_ok());
+    assert!(seal.validate_batch(seal_batch(65)).is_err());
+
+    let seal_from_batch = |count: usize, launch_rows_count: usize| BmsSealFromBatch {
+        count,
+        num_pages: 64,
+        launch_rows_count,
+        launch_rows: buf(0x1000_0000, launch_rows_count * BMS_STAGING_CHANNELS * 2),
+        cache: buf(0x2000_0000, 64 * page_stride),
+        token_starts: buf(0x3000_0000, count * 4),
+        page_ids: buf(0x4000_0000, count * 4),
+    };
+    assert!(seal_from.validate_batch(seal_from_batch(64, 4096)).is_ok());
+    assert!(seal_from.validate_batch(seal_from_batch(4097, 4096)).is_err());
+    assert!(seal_from.validate_batch(seal_from_batch(64, 4097)).is_err());
+}
+
 /// Validate a real CPU-exported `dsv4_programs.json` or `ling3_programs.json` end-to-end
 /// against EVERY Rust FFI validator (`projected_kda`, `ling3`, `native_attention`, and `validate_live_twin`).
 #[test]
