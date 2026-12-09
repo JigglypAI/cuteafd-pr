@@ -322,7 +322,14 @@ pub(super) fn layout(
     };
     let mut pool_facts =
         crate::placement::PoolFacts::new(ctx, opts.pool_tokens, shared::PAGE_ROWS);
-    pool_facts.memory = shared::draft::pool_unit_bytes(&cache, draft.as_ref())
+    let unit_bytes = match shared::draft::pool_unit_bytes(&cache, draft.as_ref()) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return refused(report, format!("Ergo KV pool unit refused: {error:#}"),
+                "The target and drafter page records overflow; check the checkpoint dimensions.");
+        }
+    };
+    pool_facts.memory = unit_bytes
         .into_iter()
         .zip(&card_bytes)
         .map(|(bytes_per_unit, &available_bytes)| crate::placement::PoolMemory {

@@ -776,7 +776,7 @@ pub(super) fn with_runtime<T>(
         })
         .transpose()?;
     let mut facts = PoolFacts::new(ctx, req.pool_tokens, fit::PAGE_ROWS);
-    facts.memory = fit::draft::pool_unit_bytes(&cache, draft_owners.as_ref())
+    facts.memory = fit::draft::pool_unit_bytes(&cache, draft_owners.as_ref())?
         .into_iter()
         .zip(&card_bytes)
         .map(|(bytes_per_unit, &available_bytes)| PoolMemory {

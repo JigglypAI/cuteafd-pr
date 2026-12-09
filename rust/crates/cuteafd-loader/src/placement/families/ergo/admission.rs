@@ -822,7 +822,7 @@ impl<'a> ProductionInput<'a> {
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, &cache, slots)
             .map_err(state_geometry_refusal)?;
         let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache,
-            draft.as_ref().map_or(0, super::draft::DraftOwners::page_bytes))?;
+            draft.as_ref().map(super::draft::DraftOwners::page_bytes).transpose().map_err(anyhow_refusal)?.unwrap_or(0))?;
         budgets.push(host.budget());
 
         let pair = gpus == 2;
@@ -2427,10 +2427,10 @@ mod tests {
         };
         let prepare = |gpus: usize, slots: usize, decode_rows: usize, draft: &DraftOwners, card: u64| {
             let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, gpus).unwrap();
-            let unit_bytes = pool_unit_bytes(&cache, Some(draft));
+            let unit_bytes = pool_unit_bytes(&cache, Some(draft)).unwrap();
             for (rank, bytes) in unit_bytes.iter().enumerate() {
                 let target = cache.geometry.ranks[rank].persistent_unit_bytes;
-                assert_eq!(*bytes, target + if rank == usize::from(draft.home) { draft.page_bytes() } else { 0 },
+                assert_eq!(*bytes, target + if rank == usize::from(draft.home) { draft.page_bytes().unwrap() } else { 0 },
                     "draft K/V joins only the head rank's page stride");
             }
             let mut pool_facts = crate::placement::PoolFacts::new(

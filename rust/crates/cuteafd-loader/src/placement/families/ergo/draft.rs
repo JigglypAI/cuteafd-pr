@@ -148,9 +148,11 @@ pub struct DraftOwners {
 }
 
 impl DraftOwners {
-    /// Bytes of one drafter page (`DraftPagePool` page of 64 rows) over every plane.
-    pub fn page_bytes(&self) -> u64 {
-        self.kv_planes.iter().sum()
+    /// Bytes of one drafter page (`DraftPagePool` page of 64 rows) over every plane;
+    /// refuses a sum that overflows `u64` instead of wrapping.
+    pub fn page_bytes(&self) -> Result<u64> {
+        self.kv_planes.iter().try_fold(0u64, |sum, &plane| sum.checked_add(plane))
+            .context("Ergo draft page bytes overflow u64")
     }
 
     /// Owners of `snapshot` under `request`, from the shared runtime layout.
@@ -224,14 +226,38 @@ impl DraftOwners {
 
 /// Per-rank bytes of one 64-row pool page: the target's records, plus the
 /// drafter's K/V planes on its home rank (the draft pool shares the token budget).
-pub fn pool_unit_bytes(cache: &crate::families::ergo::cache::ErgoCacheLayout, draft: Option<&DraftOwners>) -> Vec<u64> {
-    cache.geometry.ranks.iter().enumerate().map(|(rank, geometry)| geometry.persistent_unit_bytes
-        + draft.filter(|draft| usize::from(draft.home) == rank).map_or(0, DraftOwners::page_bytes)).collect()
+pub fn pool_unit_bytes(cache: &crate::families::ergo::cache::ErgoCacheLayout, draft: Option<&DraftOwners>)
+    -> Result<Vec<u64>> {
+    cache.geometry.ranks.iter().enumerate().map(|(rank, geometry)| {
+        let draft = match draft.filter(|draft| usize::from(draft.home) == rank) {
+            Some(draft) => draft.page_bytes()?,
+            None => 0,
+        };
+        geometry.persistent_unit_bytes.checked_add(draft)
+            .with_context(|| format!("Ergo rank {rank} pool unit bytes overflow u64"))
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review #1594 (3): page and pool-unit sums refuse u64 overflow instead of wrapping.
+    #[test]
+    fn page_and_pool_unit_bytes_refuse_u64_overflow() {
+        let owners = |kv_planes: Vec<u64>, home: u8| DraftOwners { home, weights: 0, kv_planes, page_tables: 0,
+            workspace: Vec::new(), landing: 0, staging: Vec::new(), taps_prefill: Vec::new(), taps_decode: 0,
+            input: Vec::new(), input_upload: 0, load: DraftLoad::Mount { prefetch: 0, sources: Vec::new(), upload: 0 } };
+        assert_eq!(owners(vec![3, 4], 0).page_bytes().unwrap(), 7);
+        assert!(owners(vec![u64::MAX, 1], 0).page_bytes().is_err());
+        let cfg = crate::families::ergo::config::ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 1).unwrap();
+        let target = cache.geometry.ranks[0].persistent_unit_bytes;
+        assert_eq!(pool_unit_bytes(&cache, Some(&owners(vec![5], 0))).unwrap(), vec![target + 5]);
+        assert!(pool_unit_bytes(&cache, Some(&owners(vec![u64::MAX - target + 1], 0))).is_err());
+        assert!(pool_unit_bytes(&cache, Some(&owners(vec![u64::MAX, 1], 0))).is_err());
+        assert_eq!(pool_unit_bytes(&cache, None).unwrap(), vec![target]);
+    }
 
     #[test]
     fn draft_batch_chunks_at_sixteen_and_home_is_the_head_rank() {
