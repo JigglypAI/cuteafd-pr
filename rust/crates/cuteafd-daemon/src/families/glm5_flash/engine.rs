@@ -41,8 +41,6 @@
 //! homes. The LM head stays on rank 0; the drafter follows its admitted movable placement.
 //! Explicit per-layer placement keeps KDA/FFNs split and assigns each MLA layer
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
-#[cfg(test)]
-use crate::shared::decode_graph::resolve_decode_graph_buckets;
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, GraphBank, GraphOwner, LiveDecodeRequirements,
     ProjectionThreshold, check_bucket_thresholds, padded_to,
@@ -6480,6 +6478,7 @@ mod packed_step_tests {
 #[cfg(test)]
 mod decode_extent_tests {
     use super::*;
+    use crate::shared::decode_graph::resolve_decode_graph_buckets;
 
     #[test]
     fn step_tables_padded_to_appends_masked_sentinels_without_mutating_live_rows() -> Result<()> {
