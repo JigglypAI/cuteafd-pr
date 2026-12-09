@@ -200,6 +200,11 @@ class FamilyKvSpec:
     # Extra accepted G8 `refuse_decode_rows_gt_64` messages (a family's own placement or engine
     # refusal of DECODE_ROWS=128 on a BMS slot).
     decode_rows_refusal_patterns: tuple[str, ...] = ()
+    # The G8 `refuse_decode_rows_gt_64` probe keeps the family's default speculator instead of
+    # forcing SPECULATOR=off. A family that serves DECODE_ROWS=128 needs the speculator's verify
+    # demand for 128 rows to be legal; without it the plan refuses on boot demand before the
+    # BMS check runs (#421 Hy4 / Hy4-flash).
+    decode_rows_refusal_keeps_speculator: bool = False
     # G9: why this family publishes no `host_cache` stats in /v1/stats yet (cite the item). Only
     # when the stats are absent are the host_cache-derived checks recorded as not measured; every
     # other G9 check (exactness, prefix-hit tokens, prefix page/mark conservation, memory) stays.
@@ -254,8 +259,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_baseline="i8",
         allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
         default_bms="i4m",
-        supported_bms=("i4m", "i8:i4m"),
-        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        supported_bms=("i4m", "i8:i4m", "i4mr"),
+        rotated_refusal_formats=("i8:i4mr",),
         draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
@@ -551,6 +556,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         reuse_rule="exact",
         golden_family="hy4",
         supports_exact_prefill_packing=False,
+        decode_rows_refusal_keeps_speculator=True,
     ),
     "hy4_flash": FamilyKvSpec(
         family="hy4_flash",
@@ -570,6 +576,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         reuse_rule="exact",
         golden_family="hy4f",
         supports_exact_prefill_packing=False,
+        decode_rows_refusal_keeps_speculator=True,
     ),
     "ernie55_flash": FamilyKvSpec(
         family="ernie55_flash",
@@ -1147,6 +1154,28 @@ def _format_config_value(value: str) -> str:
         escaped = value.replace('"', '\\"')
         return f'"{escaped}"'
     return value
+
+
+def g9_context_tokens(config: Mapping[str, str], pool_tokens: int) -> int:
+    """`MAX_CONTEXT_TOKENS` for a G9 arm whose pool is capped at `pool_tokens`.
+
+    A serving launch refuses a selected context larger than its pool (GLM 5.3's default context is
+    1M), so the cap must also cap the context: the config's explicit `MAX_CONTEXT_TOKENS` when it
+    already fits, else the pool. A non-numeric explicit value is refused here, by name, rather
+    than at launch.
+    """
+    if pool_tokens < 1:
+        raise ValueError(f"--g9-pool-tokens must be >= 1, got {pool_tokens}")
+    raw = config.get("MAX_CONTEXT_TOKENS", "").strip()
+    if not raw or raw == "auto":
+        return pool_tokens
+    try:
+        explicit = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"--g9-pool-tokens {pool_tokens}: the config's MAX_CONTEXT_TOKENS={raw!r} is not a token count"
+        ) from None
+    return min(explicit, pool_tokens)
 
 
 def synthesize_effective_config(
@@ -1769,15 +1798,10 @@ def _build_g8_refusal_checks(
         )
 
     # 5. RFC C5 / BmsError::DecodeRows: `DECODE_ROWS > 64` refused with BMS.
-    decode_rows_cmd = [
-        *base_runtime,
-        "--set",
-        f"{spec.kv_key}={primary_bms}",
-        "--set",
-        "SPECULATOR=off",
-        "--set",
-        "DECODE_ROWS=128",
-    ]
+    decode_rows_cmd = [*base_runtime, "--set", f"{spec.kv_key}={primary_bms}"]
+    if not spec.decode_rows_refusal_keeps_speculator:
+        decode_rows_cmd += ["--set", "SPECULATOR=off"]
+    decode_rows_cmd += ["--set", "DECODE_ROWS=128"]
     checks.append(
         FailClosedCheckSpec(
             case_id="refuse_decode_rows_gt_64",
@@ -2009,18 +2033,18 @@ def build_bms_qual_plan(
         api_key_file_override=args.api_key_file,
     )
     if (
-        spec.family == "qwen3_8"
+        spec.family in ("qwen3_8", "qwen3_5")
         and "i4mr" in bms_formats
         and not allow_rotated_bms
         and (
-            (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) != 1)
+            not (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) == 1)
             or len(topology.coordinator_gpus) >= 2
             or topology.spark_count > 0
             or bool(topology.spark_hosts)
         )
     ):
         raise ValueError(
-            "BMS format 'i4mr' on qwen3_8 is publicly supported on no-Spark 1x RTX only; "
+            f"BMS format 'i4mr' on {spec.family} is publicly supported on no-Spark 1x RTX only; "
             "pass --allow-rotated-bms for private multi-GPU/Spark qualification"
         )
     if "g10-fidelity-memory" in stages:
@@ -2222,6 +2246,7 @@ def build_bms_qual_plan(
             ]
             if args.g9_pool_tokens is not None:
                 hc_pairs.append(("POOL_TOKENS", str(args.g9_pool_tokens)))
+                hc_pairs.append(("MAX_CONTEXT_TOKENS", str(g9_context_tokens(config, args.g9_pool_tokens))))
             if args.g9_prefix_entries is not None:
                 hc_pairs.append(("PREFIX_CACHE_ENTRIES", str(args.g9_prefix_entries)))
             hc_cmd, hc_stop, hc_env, hc_fb = _make_launch_and_stop(
@@ -4617,8 +4642,23 @@ def _decode_proc_stream(data: str | bytes | None) -> str:
     return data
 
 
-def _format_timeout_output(exc: subprocess.TimeoutExpired) -> str:
-    return (_decode_proc_stream(exc.stderr) + "\n" + _decode_proc_stream(exc.stdout)).strip()
+def output_tails(stderr: str | bytes | None, stdout: str | bytes | None, limit: int) -> str:
+    """The last `limit` characters of each stream, labeled, stderr first.
+
+    A failing launcher writes its error to stderr. Its stdout can still end with many
+    `verified SparkInfer` provenance lines, so taking one tail of the joined streams kept
+    only those lines (#419, ML4 G9 rc=1). Each stream therefore keeps its own tail.
+    """
+    tails = []
+    for name, stream in (("stderr", stderr), ("stdout", stdout)):
+        text = _decode_proc_stream(stream).strip()
+        if text:
+            tails.append(f"[{name}] {text[-limit:]}")
+    return "\n".join(tails)
+
+
+def _format_timeout_output(exc: subprocess.TimeoutExpired, limit: int) -> str:
+    return output_tails(exc.stderr, exc.stdout, limit)
 
 
 def _format_stage_exception(stage: str, exc: BaseException, *, interrupted: bool = False) -> dict[str, Any]:
@@ -4918,7 +4958,7 @@ def read_launch_report(
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"arm {arm.arm_id} launch report timed out after {exc.timeout}s") from exc
     if proc.returncode != 0:
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"arm {arm.arm_id} launch report failed (rc={proc.returncode}): {tail}")
     try:
         return parse_launch_report(proc.stdout or "")
@@ -4953,7 +4993,7 @@ def _launch_arm(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        tail = _format_timeout_output(exc)[-1000:]
+        tail = _format_timeout_output(exc, 1000)
         raise RuntimeError(
             f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
             + (f": {tail}" if tail else "")
@@ -4974,13 +5014,13 @@ def _launch_arm(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        tail = _format_timeout_output(exc)[-1000:]
+        tail = _format_timeout_output(exc, 1000)
         raise RuntimeError(
             f"arm {arm.arm_id} launch timed out after {exc.timeout}s"
             + (f": {tail}" if tail else "")
         ) from exc
     if proc.returncode != 0:
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1000:]
+        tail = output_tails(proc.stderr, proc.stdout, 1000)
         raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={proc.returncode}): {tail}")
     client.wait_ready(timeout_s=ready_timeout_s)
     return round(time.monotonic() - started, 3)
@@ -5233,7 +5273,7 @@ def run_g8_invariance_stage(
                         check=False,
                     )
                 except (subprocess.TimeoutExpired, OSError) as exc:
-                    excerpt = _format_timeout_output(exc) if isinstance(exc, subprocess.TimeoutExpired) else ""
+                    excerpt = _format_timeout_output(exc, 400) if isinstance(exc, subprocess.TimeoutExpired) else ""
                     refusal_results.append(
                         {
                             "case_id": spec.case_id,
@@ -5675,7 +5715,7 @@ def _invoke_fidelity_for_arm(
         check=False,
     )
     if proc.returncode != 0 and not fid_out.is_file():
-        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-600:]
+        tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"fidelity command failed for {arm.arm_id} (rc={proc.returncode}): {tail}")
     if not fid_out.is_file():
         raise FileNotFoundError(f"fidelity command did not write expected output file {fid_out}")
@@ -6813,7 +6853,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=65536,
         help="Characters per G9 eviction filler prompt (default 65536)",
     )
-    parser.add_argument("--g9-pool-tokens", type=int, default=None, help="Optional POOL_TOKENS cap for G9")
+    parser.add_argument(
+        "--g9-pool-tokens", type=int, default=None,
+        help="Optional POOL_TOKENS cap for the G9 host-cache arm; also caps its MAX_CONTEXT_TOKENS to fit",
+    )
     parser.add_argument("--g9-prefix-entries", type=int, default=None, help="Optional PREFIX_CACHE_ENTRIES for G9")
     parser.add_argument(
         "--g9-skip-chunk1-ref",

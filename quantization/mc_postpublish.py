@@ -18,6 +18,7 @@ import stat
 import subprocess
 import socket
 import time
+import tomllib
 
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
 
@@ -321,26 +322,10 @@ def dependency_check(roots, inventory, receipt_path=None):
     return result
 
 
-def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt):
-    """Delete only explicit owned build roots, after verification and FD checks.
+SPARKNEST_HUB = Path('/mnt/sparknest/hf-home/hub')
 
-    Caller must supply every running job's source/dependency roots as protected.
-    Logs and JSON evidence are preserved outside the removed trees before unlink.
-    """
-    verified = load(verify_receipt)
-    if verified['status'] != 'imported-hashes-and-readiness-verified':
-        raise ValueError('verified imported snapshot required before cleanup')
-    build_root = (Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds').resolve()
-    roots = [Path(p).absolute() for p in roots]
-    receipt_path = Path(receipt_path).absolute()
-    protected = [Path(p).resolve() for p in protected] + [Path(verified['snapshot']).resolve()]
-    for root in roots:
-        if (root.is_symlink() or root.resolve() != root or root == build_root or not contained(root, build_root)
-                or contained(receipt_path, root) or contained(Path(verify_receipt).resolve(), root)
-                or any(contained(p, root) or contained(root, p) for p in protected)):
-            raise ValueError('cleanup root is unsafe or protected: ' + str(root))
-    if any(a != b and contained(a, b) for a in roots for b in roots):
-        raise ValueError('overlapping cleanup roots')
+
+def check_dependency_receipt(roots, dependency_receipt):
     dependencies = load(dependency_receipt)
     if (dependencies.get('schema') != 'cuteafd-postpublish-dependencies-v1'
             or dependencies.get('status') != 'no-cleanup-root-references'
@@ -352,20 +337,329 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt):
     current = dependency_check(roots, dependencies['inventory'])
     if current['checks'] != dependencies['checks']:
         raise ValueError('dependency input changed since preflight')
+
+
+def check_processes(roots, package_inodes=()):
+    # Preserve the existing visible-proc guard; inspect each visible source
+    # independently so inaccessible maps cannot hide readable FDs. Ptrace
+    # restrictions may hide unrelated processes even with the same UID.
+    inaccessible = set()
+    # Shell/systemd wrappers may contain the exact invocation in their argv.
+    # Exempt ancestor command lines only, never their cwd, mappings or FDs.
+    wrappers = {str(os.getpid())}
+    if package_inodes:
+        pid = os.getppid()
+        while pid > 0 and str(pid) not in wrappers:
+            wrappers.add(str(pid))
+            try:
+                status = Path(f'/proc/{pid}/status').read_text().splitlines()
+                pid = int(next(line.split()[1] for line in status if line.startswith('PPid:')))
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                break
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit():
             continue
+        if package_inodes:
+            try:
+                cmdline = (proc / 'cmdline').read_bytes()
+            except PermissionError:
+                inaccessible.add(proc.name)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            else:
+                if proc.name not in wrappers and any(os.fsencode(root) in cmdline for root in roots):
+                    raise ValueError('process ' + proc.name + ' command references cleanup root')
         try:
-            entries = [proc / 'cwd', proc / 'exe'] + list((proc / 'fd').iterdir())
-            targets = [p.resolve() for p in entries]
-            targets += [Path(line.split(None, 5)[5].strip()) for line in (proc / 'maps').read_text().splitlines()
-                        if len(line.split(None, 5)) == 6 and line.split(None, 5)[5].startswith('/')]
-        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            fds = list((proc / 'fd').iterdir())
+        except PermissionError:
+            inaccessible.add(proc.name)
+            fds = []
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        if any(contained(p, root) for p in targets for root in roots):
-            raise ValueError('process ' + proc.name + ' still references cleanup root')
+        for entry in [proc / 'cwd', proc / 'exe'] + fds:
+            try:
+                target = entry.resolve()
+                if any(contained(target, root) for root in roots):
+                    raise ValueError('process ' + proc.name + ' still references cleanup root')
+            except PermissionError:
+                inaccessible.add(proc.name)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            if package_inodes:
+                try:
+                    md = entry.stat()
+                except PermissionError:
+                    inaccessible.add(proc.name)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                else:
+                    if (md.st_dev, md.st_ino) in package_inodes:
+                        raise ValueError('process ' + proc.name + ' still holds package inode')
+        try:
+            maps = (proc / 'maps').read_text().splitlines()
+        except PermissionError:
+            inaccessible.add(proc.name)
+            continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for line in maps:
+            fields = line.split(None, 5)
+            if len(fields) == 6 and fields[5].startswith('/') and any(contained(Path(fields[5]), root) for root in roots):
+                raise ValueError('process ' + proc.name + ' still references cleanup root')
+            if package_inodes and len(fields) >= 5 and fields[4] != '0':
+                major, minor = fields[3].split(':')
+                if (os.makedev(int(major, 16), int(minor, 16)), int(fields[4])) in package_inodes:
+                    raise ValueError('process ' + proc.name + ' still maps package inode')
+    return len(inaccessible)
+
+
+def current_jobs():
+    # The remote worker (e.g. maxq) does not own the coordinator's SQLite DB.
+    # Obtain a current inventory from the configured coordinator via its normal
+    # CLI, never from a stale local DB copy. Keep command details out of receipts.
+    repo = Path.home() / 'Developer/cuteafd'
+    coordinator = tomllib.loads((Path(__file__).resolve().parents[1] / 'peerswarm.toml').read_text())['project']['coordinator_host']
+    command = [str(repo / 'peerswarm/target/release/peerswarm'), '--root', str(repo), 'job', 'list', '--json']
+    if coordinator != socket.gethostname():
+        command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', coordinator, shlex.join(command)]
+    raw = subprocess.run(command, capture_output=True, check=True, timeout=120).stdout
+    jobs = json.loads(raw)
+    # Current CLI caps the result at 100. Refuse a possibly truncated inventory.
+    if not isinstance(jobs, list) or len(jobs) >= 100:
+        raise ValueError('complete active job inventory required')
+    return jobs
+
+
+def check_jobs(root, scratch):
+    prefixes = [str(p) for p in (root, *root.parents) if p != scratch and contained(p, scratch)]
+    for row in current_jobs():
+        if row['status'] not in ('running', 'staging', 'dispatching'):
+            raise ValueError('unexpected status in active job inventory')
+        if (str(row['id']) == os.environ.get('PEERSWARM_JOB_ID')
+                and row['unit_name'] == os.environ.get('PEERSWARM_JOB_UNIT')):
+            continue  # This cleanup's own durable job necessarily names its root.
+        if any(prefix in (row.get(field) or '') for prefix in prefixes
+               for field in ('command', 'workdir', 'brief_path', 'log_path', 'exit_file')):
+            raise ValueError(f"active job {row['id']} references cleanup package or run root")
+
+
+def canonical_proof(path, root):
+    path = Path(path).absolute()
+    if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode) or contained(path, root):
+        raise ValueError('cleanup proof must be a canonical file outside the package: ' + str(path))
+    raw = path.read_bytes()
+    return path, json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def regular_inventory(root, *, snapshot=False):
+    if not root.is_dir() or root.resolve(strict=True) != root or root.is_mount():
+        raise ValueError('cleanup directory is missing, mounted or not canonical: ' + str(root))
+    files, directories = {}, set()
+    root_device = root.stat().st_dev
+
+    def raise_walk_error(error):
+        raise error
+
+    for base, dirs, names in os.walk(root, followlinks=False, onerror=raise_walk_error):
+        for name in dirs + names:
+            path = Path(base) / name
+            md = path.lstat()
+            if stat.S_ISDIR(md.st_mode):
+                if path.is_mount() or md.st_dev != root_device:
+                    raise ValueError('unexpected mount in cleanup inventory: ' + str(path))
+                directories.add(path)
+                continue
+            if md.st_dev != root_device or (not stat.S_ISREG(md.st_mode)
+                    and not (snapshot and path.is_symlink() and path.is_file())):
+                raise ValueError('unexpected symlink or special file in cleanup inventory: ' + str(path))
+            files[path.relative_to(root).as_posix()] = path
+    required_dirs = {parent for path in files.values() for parent in path.parents
+                     if parent != root and contained(parent, root)}
+    if directories != required_dirs:
+        raise ValueError('unexpected empty directory in cleanup inventory')
+    return files
+
+
+def file_state(path):
+    md = path.stat()
+    if not stat.S_ISREG(md.st_mode):
+        raise ValueError('package proof must name a regular file: ' + str(path))
+    return md.st_dev, md.st_ino, md.st_size, md.st_mtime_ns, md.st_ctime_ns, md.st_nlink
+
+
+def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protected, dependency_receipt,
+                            stage_receipt, import_receipt, packet, audit, *, dry_run):
+    """Only unlink the precise published MCQ package, never a whole scratch run.
+
+    Proof receipts must remain outside it. Exact inventory and surviving
+    SparkNest inode identity are checked afresh; duplicate-content blobs backed
+    by a different inode are not sufficient. Caller must also fence producers
+    and supply all their dependency roots/scripts, as for build-root cleanup.
+    """
+    proofs = {}
+    records = {}
+    for name, path in (('verification', verify_receipt), ('stage', stage_receipt),
+                       ('import', import_receipt), ('packet', packet), ('audit', audit),
+                       ('dependency', dependency_receipt)):
+        if path is None:
+            raise ValueError('scratch cleanup requires stage, import, MCQ packet and audit receipts')
+        path, row, sha = canonical_proof(path, root)
+        proofs[name] = dict(path=str(path), sha256=sha)
+        records[name] = row
+    if receipt_path.exists() or receipt_path.is_symlink() or receipt_path.resolve() != receipt_path:
+        raise ValueError('scratch cleanup requires a new canonical receipt outside the package')
+    verified, staged, imported, pkt, audited = (records[n] for n in ('verification', 'stage', 'import', 'packet', 'audit'))
+    if (verified.get('schema') != 'cuteafd-postpublish-verify-v1' or verified.get('status') != 'imported-hashes-and-readiness-verified'
+            or staged.get('schema') != 'cuteafd-postpublish-stage-v1' or staged.get('status') != 'hardlinks-staged'
+            or imported.get('schema') != 'cuteafd-postpublish-import-v1' or imported.get('status') != 'offline-no-copy-imported'
+            or pkt.get('schema') != 'cuteafd-mcq-postpublish-packet-v1'
+            or audited.get('schema') != 'cuteafd-mcq-postpublish-audit-v1'
+            or audited.get('token') is not False or pkt.get('copies') or pkt.get('copy_files')
+            or any(row.get('copied_bytes') != 0 or row.get('fetched_bytes') != 0 for row in (verified, staged, imported))
+            or verified.get('stage_sha256') != proofs['stage']['sha256']
+            or imported.get('stage_sha256') != proofs['stage']['sha256']
+            or verified.get('import_sha256') != proofs['import']['sha256']
+            or staged.get('packet_sha256') != proofs['packet']['sha256']
+            or staged.get('audit_sha256') != proofs['audit']['sha256']
+            or staged.get('package') != str(root)):
+        raise ValueError('scratch cleanup requires exact matching verified MCQ stage/import/package receipts')
+    terminal, progress = imported['result']['job'], imported['result']['import']
+    if (terminal.get('finished') is not True or terminal.get('error') or terminal.get('cancelled')
+            or progress.get('errors') or progress.get('cancelled') or progress.get('copied_bytes') != 0):
+        raise ValueError('scratch cleanup requires a completed zero-copy import')
+    # Existing publication identity rules, then the stricter scratch ownership proof.
+    verified_inputs(packet, audit)
+    if (staged['repo_id'] != verified['repo_id'] or staged['repo_id'] != pkt['repo_id']
+            or staged['commit'] != verified['commit'] or staged['commit'] != audited['commit']
+            or staged['commit'] != pkt.get('revision')
+            or audited.get('receipt_sha256') != pkt.get('receipt_sha256')
+            or set(staged['files']) != set(audited['files'])
+            or verified['verified_files'] != len(staged['files'])):
+        raise ValueError('scratch cleanup publication identity or inventory differs')
+    snapshot = SPARKNEST_HUB / ('models--' + staged['repo_id'].replace('/', '--')) / 'snapshots' / staged['commit']
+    if verified['snapshot'] != str(snapshot) or snapshot.resolve(strict=True) != snapshot:
+        raise ValueError('scratch cleanup requires the verified SparkNest snapshot')
+    files, published = regular_inventory(root), regular_inventory(snapshot, snapshot=True)
+    expected = set(staged['files'])
+    # The Hub's generated attributes are staged from outside the MCQ package.
+    if '.gitattributes' not in expected or set(files) != expected - {'.gitattributes'} or set(published) != expected or not files:
+        raise ValueError('scratch package or published snapshot inventory differs')
+    witnessed = {}
+    inodes = {}
+    for name, row in staged['files'].items():
+        if (relative(name).as_posix() != name or row.get('inherited')
+                or (row['bytes'], row['sha256']) != (audited['files'][name]['bytes'], audited['files'][name]['sha256'])):
+            raise ValueError('scratch staged file proof differs: ' + name)
+        oid = row['oid']
+        if len(oid) not in (40, 64) or any(c not in '0123456789abcdef' for c in oid):
+            raise ValueError('invalid staged blob identity: ' + name)
+        remote = audited['files'][name]
+        if oid != (remote['sha256'] if remote['storage'] == 'lfs' else remote['git_blob']):
+            raise ValueError('staged blob differs from publication: ' + name)
+        blob = snapshot.parent.parent / 'blobs' / oid
+        if blob.resolve(strict=True) != blob or not stat.S_ISREG(blob.lstat().st_mode):
+            raise ValueError('SparkNest blob is not a canonical regular file: ' + name)
+        state = file_state(blob)
+        if file_state(published[name])[:3] != state[:3] or not contained(published[name].resolve(), snapshot.parent.parent):
+            raise ValueError('SparkNest snapshot does not retain verified blob: ' + name)
+        source = files.get(name, blob)  # attributes: hash the published blob only
+        before = file_state(source)
+        if (before[:4] != (row['device'], row['inode'], row['bytes'], row['mtime_ns'])
+                or before != state or (name in files and (row.get('validated_source') != str(source) or before[-1] < 2))):
+            raise ValueError('package file lacks its verified surviving SparkNest hard link: ' + name)
+        if sha256_file(source) != row['sha256'] or file_state(source) != before or file_state(blob) != state:
+            raise ValueError('package or published payload changed: ' + name)
+        if name in files:
+            inodes.setdefault(before[:2], []).append(name)
+        witnessed[name] = dict(source=source, blob=blob, state=before)
+    for names in inodes.values():
+        if witnessed[names[0]]['state'][-1] <= len(names):
+            raise ValueError('cleanup would remove the last package inode link')
+
+    def recheck():
+        if regular_inventory(root) != files or regular_inventory(snapshot, snapshot=True) != published:
+            raise ValueError('scratch inventory changed during cleanup preflight')
+        for name, witness in witnessed.items():
+            if any(file_state(path) != witness['state'] for path in (witness['source'], witness['blob'], published[name])):
+                raise ValueError('scratch inode changed during cleanup preflight: ' + name)
+        for proof in proofs.values():
+            if sha256_file(proof['path']) != proof['sha256']:
+                raise ValueError('cleanup proof changed during preflight')
+        check_dependency_receipt([root], dependency_receipt)
+        check_jobs(root, scratch)
+        return check_processes([root], inodes.keys())
+
+    inaccessible = recheck()
+    # Evidence files live in the run's postpublish directory and are preserved.
+    # No last-link intermediates are eligible under this stricter scratch mode.
+    before = shutil.disk_usage(root).free
+    intent = dict(schema='cuteafd-postpublish-cleanup-v1', status='cleanup-preflight-verified' if dry_run else 'cleanup-started',
+        scope='verified-mcq-package-only', roots=[str(root)], snapshot=str(snapshot), proofs=proofs,
+        verification_sha256=proofs['verification']['sha256'], dependency_check_sha256=proofs['dependency']['sha256'],
+        protected=list(map(str, protected)), verified_package_files=len(files),
+        processes_with_inaccessible_proc_entries=inaccessible,
+        process_check_note='Visible /proc checks only; caller must fence all producers and protect dependencies.',
+        logical_unlinked_bytes=sum(witnessed[n]['state'][2] for n in files),
+        retained_hardlink_payload_bytes=sum(witnessed[names[0]]['state'][2] for names in inodes.values()),
+        removed_last_link_intermediate_bytes=0,
+        byte_accounting_note='Hard-linked package bytes remain in SparkNest; this is not disk reclamation.', free_before=before)
+    atomic_json(receipt_path, intent)
+    if dry_run:
+        return intent
+    # Recheck after the durable intent. No readiness-to-delete assertion is
+    # carried forward from an earlier dry run. Producers must stay fenced.
+    intent['processes_with_inaccessible_proc_entries'] = recheck()
+    shutil.rmtree(root)
+    intent.update(status='owned-intermediates-removed', free_after=shutil.disk_usage(scratch).free)
+    intent['observed_free_delta_bytes'] = intent['free_after'] - before
+    intent['free_delta_note'] = 'Host-wide free-space delta, affected by concurrent work; hardlinks are not reclaimed payload.'
+    atomic_json(receipt_path, intent)
+    return intent
+
+
+def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt, *,
+            stage_receipt=None, import_receipt=None, packet=None, audit=None, dry_run=False, apply=False):
+    """Delete explicit build roots, or a receipt-bound MCQ scratch package.
+
+    The scratch mode requires all matching proof receipts and an explicit mode.
+    Caller must keep producers fenced and supply every running job's
+    source/dependency roots as protected. Build-root logs and JSON evidence are
+    preserved outside the removed trees; scratch package bytes survive intact in
+    SparkNest. A dry-run receipt is not an authorization for a later unlink.
+    """
+    verified = load(verify_receipt)
+    if verified['status'] != 'imported-hashes-and-readiness-verified':
+        raise ValueError('verified imported snapshot required before cleanup')
+    state = Path.home() / 'Developer/cuteafd/peerswarm.state'
+    build_root = (state / 'caches/builds').resolve()
+    scratch = state / 'work/scratch'
+    roots = [Path(p).absolute() for p in roots]
+    receipt_path = Path(receipt_path).absolute()
+    protected = [Path(p).resolve() for p in protected] + [Path(verified['snapshot']).resolve()]
+    scratch_mode = any(contained(root, scratch) for root in roots)
+    for root in roots:
+        allowed = (contained(root, scratch) and root != scratch and scratch.resolve() == scratch) if scratch_mode else (
+            root != build_root and contained(root, build_root))
+        if (root.is_symlink() or root.resolve() != root or not allowed
+                or contained(receipt_path.resolve(), root) or contained(Path(verify_receipt).resolve(), root)
+                or any(contained(p, root) or contained(root, p) for p in protected)):
+            raise ValueError('cleanup root is unsafe or protected: ' + str(root))
+    if not roots or len(set(roots)) != len(roots) or any(a != b and contained(a, b) for a in roots for b in roots):
+        raise ValueError('empty, duplicate or overlapping cleanup roots')
+    if apply and dry_run:
+        raise ValueError('choose --apply or --dry-run')
+    if scratch_mode:
+        if len(roots) != 1 or not (dry_run or apply):
+            raise ValueError('scratch cleanup needs one registered package root and --dry-run or explicit --apply')
+        return scratch_package_cleanup(roots[0], scratch, verify_receipt, receipt_path, protected, dependency_receipt,
+                                       stage_receipt, import_receipt, packet, audit, dry_run=dry_run)
+    if any(p is not None for p in (stage_receipt, import_receipt, packet, audit)):
+        raise ValueError('scratch package receipts are not applicable to build-root cleanup')
+    check_dependency_receipt(roots, dependency_receipt)
+    check_processes(roots)
     evidence = receipt_path.parent / (receipt_path.stem + '-retained')
-    evidence.mkdir(parents=True, exist_ok=False)
+    if not dry_run:
+        evidence.mkdir(parents=True, exist_ok=False)
     before = shutil.disk_usage(build_root).free
     logical = 0
     inodes = {}
@@ -378,19 +672,21 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt):
             key = (md.st_dev, md.st_ino)
             entry = inodes.setdefault(key, dict(bytes=md.st_size, nlink=md.st_nlink, removed_links=0))
             entry['removed_links'] += 1
-            if path.suffix in ('.json', '.jsonl', '.log', '.stderr', '.txt', '.py', '.sh'):
+            if not dry_run and path.suffix in ('.json', '.jsonl', '.log', '.stderr', '.txt', '.py', '.sh'):
                 dest = evidence / str(i) / path.relative_to(root)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, dest)
-    intent = dict(schema='cuteafd-postpublish-cleanup-v1', status='cleanup-started',
+    intent = dict(schema='cuteafd-postpublish-cleanup-v1', status='cleanup-preflight-verified' if dry_run else 'cleanup-started',
         verification_sha256=sha256_file(verify_receipt), dependency_check_sha256=sha256_file(dependency_receipt),
         roots=list(map(str, roots)),
-        protected=list(map(str, protected)), retained=str(evidence), logical_unlinked_bytes=logical,
+        protected=list(map(str, protected)), retained=None if dry_run else str(evidence), logical_unlinked_bytes=logical,
         retained_hardlink_payload_bytes=sum(r['bytes'] for r in inodes.values() if r['nlink'] > r['removed_links']),
         removed_last_link_intermediate_bytes=sum(r['bytes'] for r in inodes.values() if r['nlink'] == r['removed_links']),
         byte_accounting_note='Unique inode sizes; external hardlinks retain payload, last-link bytes are not a physical reclaim measurement.',
         free_before=before)
     atomic_json(receipt_path, intent)
+    if dry_run:
+        return intent
     for root in roots:
         shutil.rmtree(root)
     intent.update(status='owned-intermediates-removed', free_after=shutil.disk_usage(build_root).free)
@@ -433,6 +729,11 @@ def main():
         c.add_argument('--' + key, type=Path, required=True)
     c.add_argument('--root', type=Path, action='append', required=True)
     c.add_argument('--protected', type=Path, action='append', required=True)
+    for key in ('stage-receipt', 'import-receipt', 'packet', 'audit'):
+        c.add_argument('--' + key, type=Path, help='Exact bound MCQ proof input, required for work/scratch package cleanup')
+    mode = c.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='Validate and write a receipt without unlinking')
+    mode.add_argument('--apply', action='store_true', help='Explicit authorization mode required for scratch package unlink')
     args = vars(parser.parse_args())
     action = args.pop('action')
     args['receipt_path'] = args.pop('receipt')

@@ -370,7 +370,12 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
             crate::shared::peer_split::RankDevice { device: devices[rank].id, stream: streams[rank].raw }),
             sizes, super::peer::decode_peer_bytes_for_rows(cfg.hidden, cfg.expert_hidden, cfg.topk, decode_rows as usize, !onboarded.is_empty())?)
     }).transpose()?;
-    let (embedding, ranks, local, draft) = crate::shared::placement::load_while_admitting(Some(admission), || {
+    // Drop order is part of the prepared bank lifetime: `sealer` is bound
+    // after `ranks`, and before return from load no seal has issued. Once
+    // moved into the later-declared backend it drops before MuseEngine, whose
+    // terminal teardown drains the streams before the earlier rank backings
+    // retire their ordered pinned mirrors. Keep ranks/engine alive in this order.
+    let (embedding, ranks, local, draft, sealer) = crate::shared::placement::load_while_admitting(Some(admission), || {
         let load = || -> Result<_> {
             let arenas = devices.iter().enumerate().map(|(rank, &device)| {
                 let layers = built.layouts.iter().map(|per_rank| &per_rank[rank]).collect::<Vec<_>>();
@@ -383,7 +388,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
                     devices.iter().zip(&programs).enumerate().map(|(rank, (&device, programs))|
                         super::engine::RankResources::load(device, programs, super::engine::RankLoad { cfg: &cfg,
                             checkpoint: &checkpoint, built: &built, placement, rank, stream: streams[rank].raw, slots: sequences as u64, decode_rows: decode_rows as usize, arena: &arenas[rank],
-                            unit_rows: usize::try_from(prefill.unit_rows)?, waves: usize::try_from(prefill.waves)?, context }))
+                            unit_rows: usize::try_from(prefill.unit_rows)?, waves: usize::try_from(prefill.waves)?, span_rows: usize::try_from(prefill.span_rows)?, context }))
                         .collect::<Result<Vec<_>>>()
                 }, |name, bytes| crate::shared::memory::weight_arena::weight_allocation(
                     devices[0], Some(&arenas[0]), name, bytes, ArenaTag::weights("muse/target"))))?;
@@ -404,7 +409,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
             };
             Ok((embedding, ranks, draft))
         };
-        let ((embedding, ranks, draft), mut records) = if push.is_some() { dense::recording(load)? }
+        let ((embedding, mut ranks, draft), mut records) = if push.is_some() { dense::recording(load)? }
             else { (load()?, dense::Records::default()) };
         records.extend(media.push.records());
         let pushed = match push {
@@ -430,7 +435,9 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
                 &program_refs, &cfg, &catalog, package, placement,
                 onboarded.clone(), usize::try_from(prefill.unit_rows)?, expert_modules, pushed)?,
         };
-        Ok((embedding, ranks, local, draft))
+        let seal_streams = streams.iter().map(|stream| stream.raw).collect::<Vec<_>>();
+        let sealer = super::engine::bind_prepared(&mut ranks, &seal_streams)?;
+        Ok((embedding, ranks, local, draft, sealer))
     })?;
     tracing::info!(layers = ?onboarded, gpus = local.len(), "Muse onboarded expert layers loaded");
     let (intake_row_bytes, _) = cuteafd_loader::placement::families::muse_spark::intake(&cfg, prefill, cutoff,
@@ -453,7 +460,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     } else { Vec::new() };
     let mut backend = super::backend::MuseBackend::new(&cfg, &ranks, streams, &embedding, &mut engine.link,
         engine.peer.as_ref(), usize::try_from(prefill.unit_rows)?, usize::try_from(prefill.waves)?, sequences,
-        served_context, pages, local, draft, super::media::Binding::from_view(&view, cfg.vocab_size)?, args.prefill_packing, built.host.prefix_bytes)?;
+        served_context, pages, local, draft, super::media::Binding::from_view(&view, cfg.vocab_size)?, args.prefill_packing, built.host.prefix_bytes, sealer)?;
     backend.configure_graphs(args.decode_graphs, placement.onboard_layers)?;
     let weight_census = if crate::shared::inventory::startup_probe_enabled() {
         use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder};
@@ -477,6 +484,16 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
                 cuteafd_core::memory_layout::Category::Kv, "Muse target KV backing");
             resources.kv.inventory(&mut kv, &cfg, ranks.len())?;
             census.owners(kv.receipts);
+            if let Some(bms) = &resources.kv.bms {
+                let mut pinned = Inventory::new(devices, &format!("muse.kv_bms.{rank}.seal_upload"), Lifetime::RESIDENT,
+                    cuteafd_core::memory_layout::Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER);
+                for (name, dest) in ["prefill", "commit"].into_iter().zip(bms.seal_views()?) {
+                    let mirror = resources.device.run(|| library.ordered_h2d_staging_buffer(dest, backend.streams[rank]))?
+                        .context("Muse BMS ordered mirror missing in census")?;
+                    pinned.pinned(name, mirror)?;
+                }
+                census.owners(pinned.receipts);
+            }
         }
         census.owners(embedding.allocation_receipts(devices, "muse.target.embedding")?);
         census.owners(draft_receipts);

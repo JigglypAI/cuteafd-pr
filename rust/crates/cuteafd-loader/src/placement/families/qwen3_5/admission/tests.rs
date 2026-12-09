@@ -605,8 +605,11 @@ fn bms_admission_charges_named_owners_uses_header_stride_and_refuses_native_mtp_
             assert!(bms.missing.contains(&expected), "missing {} lacks {expected}", bms.missing);
         }
     }
-    // Rotated BMS is refused at NativeBuffers admission.
-    assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+    // Mixed rotated i8:i4mr and uncertified dense widths are refused at public NativeBuffers admission.
+    let mut uncertified = cfg.clone();
+    uncertified.hidden = 2560;
+    uncertified.intermediate = 9216;
+    assert!(NativeBuffers::new_for_kv(&uncertified, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
     assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
 }
 
@@ -674,14 +677,23 @@ fn rht128_i4mr_global_plan_2rtx_seed_immunity_public_fail_closed_and_candidate_a
         ]
     );
     let (cfg, weights, _, arena) = fixture();
-    assert!(validate_program_inventory(&cfg, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
+    let mut uncertified = cfg.clone();
+    uncertified.hidden = 2560;
+    uncertified.intermediate = 9216;
+    // Public validator reaches manifest check (BmsKernelsNotExported) on promoted 9B qwen35,
+    // while keeping uncertified geometries, mismatched prefixes, and i8:i4mr fail-closed.
+    let pub_missing = validate_program_inventory(&cfg, &[], "qwen35", GqaRowServingLayout::I4mr, false).unwrap_err();
+    assert!(pub_missing.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(), "{pub_missing}");
+    let uncert_err = validate_program_inventory(&uncertified, &[], "qwen35", GqaRowServingLayout::I4mr, false).unwrap_err();
+    assert!(uncert_err.to_string().contains("not supported yet"), "{uncert_err}");
     assert!(validate_program_inventory(&cfg, &[], "qwen35", GqaRowServingLayout::I8I4mr, false).is_err());
     assert!(validate_program_inventory_bms_candidate(&cfg, &[], "qwen35", GqaRowServingLayout::I8I4mr, false).is_err());
     let missing_err = validate_program_inventory_bms_candidate(&cfg, &[], "qwen35", GqaRowServingLayout::I4mr, false).unwrap_err();
     let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().unwrap();
     assert_eq!((missing.family, missing.key, missing.choice), ("qwen3_5", "GQA_KV_CACHE", "i4mr"));
 
-    // 4. Public admit / admit_dual refuse i4mr even with candidate NativeBuffers; private candidate admits and charges rht128-sign-tables with other_bytes == 0.
+    // 4. Public admit refuses uncertified widths and 2xRTX admit_dual even with candidate NativeBuffers;
+    //    public 1xRTX 9B admit and private candidate admit both charge rht128-sign-tables with other_bytes == 0.
     assert!(NativeBuffers::new_bms_candidate(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
     let cand_buffers = NativeBuffers::new_bms_candidate(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
     let expected_rht = (cfg.full_layer_count() * 512) as u64;
@@ -689,22 +701,29 @@ fn rht128_i4mr_global_plan_2rtx_seed_immunity_public_fail_closed_and_candidate_a
     let mut input = facts(&cfg, &weights, &cand_buffers, &arena);
     input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
 
-    let pub_err = admit(request(), budgets(), input.clone()).unwrap_err();
+    let uncert_buffers = NativeBuffers::new_bms_candidate(&uncertified, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+    let mut uncert_input = facts(&uncertified, &weights, &uncert_buffers, &arena);
+    uncert_input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(uncertified.kv_heads, uncertified.head_dim) as u64;
+    let pub_err = admit(request(), budgets(), uncert_input).unwrap_err();
     assert!(pub_err.to_string().contains("BMS page format"), "{pub_err}");
 
-    let plan = admit_bms_candidate(request(), budgets(), input.clone()).unwrap();
-    let ready = plan.items(Location::coordinator(0)).unwrap();
-    let signs = ready.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
-        .expect("dense candidate i4mr must charge rht128-sign-tables");
-    assert_eq!(signs.bytes, expected_rht);
-    let bd = crate::placement::reserve::breakdown(
-        "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
-    );
-    assert_eq!(bd.other_bytes, 0);
-    let upload = plan.facts.allocations.iter().find(|a| a.group == "shared/rht128-upload")
-        .expect("dense candidate i4mr must charge load-only rht128 upload");
-    assert_eq!((upload.location, upload.bytes, upload.lifetime),
-        (Location::PINNED, expected_rht, Lifetime { first: Phase::Load, last: Phase::Load }));
+    for plan in [
+        admit(request(), budgets(), input.clone()).unwrap(),
+        admit_bms_candidate(request(), budgets(), input.clone()).unwrap(),
+    ] {
+        let ready = plan.items(Location::coordinator(0)).unwrap();
+        let signs = ready.iter().find(|i| i.group == cuteafd_core::RHT128_SIGN_TABLES_OWNER)
+            .expect("dense i4mr must charge rht128-sign-tables");
+        assert_eq!(signs.bytes, expected_rht);
+        let bd = crate::placement::reserve::breakdown(
+            "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
+        );
+        assert_eq!(bd.other_bytes, 0);
+        let upload = plan.facts.allocations.iter().find(|a| a.group == "shared/rht128-upload")
+            .expect("dense i4mr must charge load-only rht128 upload");
+        assert_eq!((upload.location, upload.bytes, upload.lifetime),
+            (Location::PINNED, expected_rht, Lifetime { first: Phase::Load, last: Phase::Load }));
+    }
 
     // Dual-GPU public admit_dual refuses i4mr; private admit_dual_bms_candidate admits cleanly.
     let mut dual_budgets = budgets();
@@ -731,11 +750,12 @@ fn rht128_i4mr_global_plan_2rtx_seed_immunity_public_fail_closed_and_candidate_a
 }
 
 #[test]
-fn wave1_public_qwen38_1rtx_i4mr_admits_while_2rtx_9b_i8i4mr_and_mtp_stay_refused() {
+fn wave1_public_dense_qwen_1rtx_i4mr_admits_27b_and_9b_while_2rtx_uncertified_i8i4mr_and_mtp_stay_refused() {
     use cuteafd_core::{GqaRowServingLayout, RHT128_SIGN_TABLES_OWNER};
     use crate::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
     use crate::placement::families::qwen3_5::{
-        admit, is_public_rht128_i4mr, is_qwen38_geometry, validate_program_inventory,
+        admit, is_public_rht128_i4mr, is_qwen35_9b_geometry, is_qwen38_geometry,
+        public_rht128_i4mr_prefix, validate_program_inventory,
     };
 
     let q35 = Qwen35Config {
@@ -754,127 +774,159 @@ fn wave1_public_qwen38_1rtx_i4mr_admits_while_2rtx_9b_i8i4mr_and_mtp_stay_refuse
             conv_kernel: 4, output_gate: GdnOutputGate::Silu },
         rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
     };
+    let q4b = Qwen35Config { hidden: 2560, intermediate: 9216, ..q35.clone() };
 
-    // 1. Predicate matrix: ONLY (qwen3_8, I4mr, ranks == 1) is publicly unlocked.
-    assert!(!is_qwen38_geometry(&q35));
-    assert!(is_qwen38_geometry(&q38));
+    // 1. Predicate matrix: ONLY (qwen3_8 27B | qwen3_5 9B, I4mr, ranks == 1) are publicly unlocked.
+    assert!(is_qwen35_9b_geometry(&q35) && !is_qwen38_geometry(&q35));
+    assert!(is_qwen38_geometry(&q38) && !is_qwen35_9b_geometry(&q38));
+    assert!(!is_qwen35_9b_geometry(&q4b) && !is_qwen38_geometry(&q4b));
+    assert_eq!(public_rht128_i4mr_prefix(&q38, GqaRowServingLayout::I4mr, 1), Some("qwen38"));
+    assert_eq!(public_rht128_i4mr_prefix(&q35, GqaRowServingLayout::I4mr, 1), Some("qwen35"));
+    assert_eq!(public_rht128_i4mr_prefix(&q4b, GqaRowServingLayout::I4mr, 1), None);
     assert!(is_public_rht128_i4mr(&q38, GqaRowServingLayout::I4mr, 1));
-    assert!(!is_public_rht128_i4mr(&q38, GqaRowServingLayout::I4mr, 2));
-    assert!(!is_public_rht128_i4mr(&q38, GqaRowServingLayout::I8I4mr, 1));
-    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I4mr, 1));
-    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I4mr, 2));
-    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I8I4mr, 1));
+    assert!(is_public_rht128_i4mr(&q35, GqaRowServingLayout::I4mr, 1));
+    for cfg in [&q38, &q35] {
+        assert!(!is_public_rht128_i4mr(cfg, GqaRowServingLayout::I4mr, 0));
+        assert!(!is_public_rht128_i4mr(cfg, GqaRowServingLayout::I4mr, 2));
+        assert!(!is_public_rht128_i4mr(cfg, GqaRowServingLayout::I8I4mr, 1));
+        assert!(!is_public_rht128_i4mr(cfg, GqaRowServingLayout::I4m, 1));
+    }
+    // Every single per-layer dim perturbation of qwen3_5 9B fails closed.
+    let perturbations = [
+        Qwen35Config { hidden: 3072, ..q35.clone() },
+        Qwen35Config { intermediate: 14336, ..q35.clone() },
+        Qwen35Config { heads: 20, ..q35.clone() },
+        Qwen35Config { gdn: GdnGeometry { value_heads: 40, ..q35.gdn }, ..q35.clone() },
+        Qwen35Config { kv_heads: 8, ..q35.clone() },
+        Qwen35Config { head_dim: 128, ..q35.clone() },
+    ];
+    for bad in &perturbations {
+        assert!(!is_qwen35_9b_geometry(bad));
+        assert!(!is_public_rht128_i4mr(bad, GqaRowServingLayout::I4mr, 1));
+        assert!(NativeBuffers::new_for_kv(bad, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+    }
 
-    // 2. Public NativeBuffers::new_for_kv & new_for_owners accept 1xRTX qwen3_8 i4mr,
-    //    and strictly refuse 9B, 2xRTX owners, and i8:i4mr.
-    let q38_buffers = NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
-    let expected_rht = (q38.full_layer_count() * 512) as u64;
-    assert_eq!(q38_buffers.bms.unwrap().rht128_bytes, expected_rht);
-    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 0, 0], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_ok());
-    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 1, 1], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
-    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 1, 1], 1, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
-    assert!(NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
-    assert!(NativeBuffers::new_for_kv(&q35, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
-
-    // 3. Public validate_program_inventory advances qwen38 i4mr to manifest lookup
-    //    (failing closed with BmsKernelsNotExported if absent), while refusing qwen35 and i8:i4mr.
-    let missing_err = validate_program_inventory(&q38, &[], "qwen38", GqaRowServingLayout::I4mr, false).unwrap_err();
-    let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
-        .expect("qwen38 i4mr must reach manifest check and fail with BmsKernelsNotExported");
-    assert_eq!((missing.family, missing.key, missing.choice), ("qwen3_5", "GQA_KV_CACHE", "i4mr"));
-    assert!(validate_program_inventory(&q38, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
-    assert!(validate_program_inventory(&q38, &[], "qwen38", GqaRowServingLayout::I8I4mr, false).is_err());
-    assert!(validate_program_inventory(&q35, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
-
-    // 4. Public admit accepts 1xRTX qwen3_8 i4mr with exact rht128-sign-tables + other_bytes == 0,
-    //    while refusing 2xRTX budgets, public admit_dual, and native MTP.
+    // 2. Public NativeBuffers, validate_program_inventory, and admit accept BOTH 1xRTX 27B and 9B,
+    //    while refusing mismatched prefixes, 2xRTX, uncertified geometries, i8:i4mr, and native MTP.
     let (_, weights, _, arena) = fixture();
-    let mut input = facts(&q38, &weights, &q38_buffers, &arena);
-    input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(q38.kv_heads, q38.head_dim) as u64;
+    for (label, cfg, own_prefix, wrong_prefix) in [
+        ("qwen3_8 27B", &q38, "qwen38", "qwen35"),
+        ("qwen3_5 9B", &q35, "qwen35", "qwen38"),
+    ] {
+        let buffers = NativeBuffers::new_for_kv(cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+        let expected_rht = (cfg.full_layer_count() * 512) as u64;
+        assert_eq!(buffers.bms.unwrap().rht128_bytes, expected_rht, "{label}");
+        assert!(NativeBuffers::new_for_owners(cfg, &[0, 0, 0, 0], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_ok(), "{label}");
+        assert!(NativeBuffers::new_for_owners(cfg, &[0, 0, 1, 1], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err(), "{label}");
+        assert!(NativeBuffers::new_for_owners(cfg, &[0, 0, 1, 1], 1, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err(), "{label}");
+        assert!(NativeBuffers::new_for_kv(cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err(), "{label}");
 
-    let plan = admit(request(), budgets(), input.clone()).unwrap();
-    let ready = plan.items(Location::coordinator(0)).unwrap();
-    let signs = ready.iter().find(|i| i.group == RHT128_SIGN_TABLES_OWNER)
-        .expect("public 1xRTX qwen3_8 i4mr must charge rht128-sign-tables");
-    assert_eq!(signs.bytes, expected_rht);
-    let bd = crate::placement::reserve::breakdown(
-        "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
-    );
-    assert_eq!(bd.other_bytes, 0);
+        let missing_err = validate_program_inventory(cfg, &[], own_prefix, GqaRowServingLayout::I4mr, false).unwrap_err();
+        let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+            .unwrap_or_else(|| panic!("{label}: expected BmsKernelsNotExported, got {missing_err}"));
+        assert_eq!((missing.family, missing.key, missing.choice), ("qwen3_5", "GQA_KV_CACHE", "i4mr"), "{label}");
+        let cross_err = validate_program_inventory(cfg, &[], wrong_prefix, GqaRowServingLayout::I4mr, false).unwrap_err();
+        assert!(cross_err.to_string().contains("not supported yet"), "{label} cross-prefix: {cross_err}");
+        let mixed_err = validate_program_inventory(cfg, &[], own_prefix, GqaRowServingLayout::I8I4mr, false).unwrap_err();
+        assert!(mixed_err.to_string().contains("not supported yet"), "{label} i8:i4mr: {mixed_err}");
 
-    // Native MTP with i4mr stays strictly refused.
-    let mut mtp_input = input.clone();
-    mtp_input.drafter = Some(DrafterBytes {
-        owned: 4096, weights: ResidentWeights(1024), weight_arena: Some(("qwen3_5/mtp/gpu0", 1280)),
-        pools: vec![4096], gemm_head: false, ..Default::default()
-    });
-    let mtp_err = admit(request(), budgets(), mtp_input).unwrap_err();
-    assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err}");
+        let mut input = facts(cfg, &weights, &buffers, &arena);
+        input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
 
-    // 2xRTX budgets passed to public admit or public admit_dual stay strictly fail-closed (NeedsBmsRollout).
-    let mut dual_budgets = budgets();
-    let mut rtx1 = dual_budgets[0].clone();
-    rtx1.id = "rtx1".into();
-    rtx1.locations = vec![Location::coordinator(1)];
-    dual_budgets.insert(1, rtx1);
-    let dual_admit_err = admit(request(), dual_budgets.clone(), input.clone()).unwrap_err();
-    assert!(dual_admit_err.to_string().contains("BMS page format"), "{dual_admit_err}");
-    let dual_err = super::super::dual::admit_dual(request(), dual_budgets, input).err()
-        .expect("public admit_dual must refuse 2xRTX qwen3_8 i4mr");
-    assert!(dual_err.to_string().contains("BMS page format"), "{dual_err}");
+        let plan = admit(request(), budgets(), input.clone()).unwrap();
+        let ready = plan.items(Location::coordinator(0)).unwrap();
+        let signs = ready.iter().find(|i| i.group == RHT128_SIGN_TABLES_OWNER)
+            .unwrap_or_else(|| panic!("{label}: public 1xRTX i4mr must charge rht128-sign-tables"));
+        assert_eq!(signs.bytes, expected_rht, "{label}");
+        let bd = crate::placement::reserve::breakdown(
+            "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
+        );
+        assert_eq!(bd.other_bytes, 0, "{label}");
+
+        // Native MTP with i4mr stays strictly refused.
+        let mut mtp_input = input.clone();
+        mtp_input.drafter = Some(DrafterBytes {
+            owned: 4096, weights: ResidentWeights(1024), weight_arena: Some(("qwen3_5/mtp/gpu0", 1280)),
+            pools: vec![4096], gemm_head: false, ..Default::default()
+        });
+        let mtp_err = admit(request(), budgets(), mtp_input).unwrap_err();
+        assert!(mtp_err.to_string().contains("refuses native MTP"), "{label}: {mtp_err}");
+
+        // 2xRTX budgets passed to public admit or public admit_dual stay strictly fail-closed (NeedsBmsRollout).
+        let mut dual_budgets = budgets();
+        let mut rtx1 = dual_budgets[0].clone();
+        rtx1.id = "rtx1".into();
+        rtx1.locations = vec![Location::coordinator(1)];
+        dual_budgets.insert(1, rtx1);
+        let dual_admit_err = admit(request(), dual_budgets.clone(), input.clone()).unwrap_err();
+        assert!(dual_admit_err.to_string().contains("BMS page format"), "{label}: {dual_admit_err}");
+        let dual_err = super::super::dual::admit_dual(request(), dual_budgets, input).err()
+            .unwrap_or_else(|| panic!("{label}: public admit_dual must refuse 2xRTX i4mr"));
+        assert!(dual_err.to_string().contains("BMS page format"), "{label}: {dual_err}");
+    }
+    assert!(validate_program_inventory(&q4b, &[], "qwen35", GqaRowServingLayout::I4mr, false)
+        .unwrap_err().to_string().contains("not supported yet"));
 }
 
 #[test]
-fn wave1_public_qwen38_i4mr_rejects_multirank_and_invalid_coordinator_budgets() {
+fn wave1_public_dense_qwen_i4mr_rejects_multirank_and_invalid_coordinator_budgets() {
     use cuteafd_core::GqaRowServingLayout;
     use crate::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
     use crate::placement::families::qwen3_5::admit;
 
-    let q38 = Qwen35Config {
-        hidden: 5120, intermediate: 17408, vocab: 64,
+    let q35 = Qwen35Config {
+        hidden: 4096, intermediate: 12288, vocab: 64,
         attention: (0..4).map(|l| if l == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),
-        heads: 24, kv_heads: 4, head_dim: 256,
-        gdn: GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+        heads: 16, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128,
             conv_kernel: 4, output_gate: GdnOutputGate::Silu },
         rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
     };
-    let q38_buffers = NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+    let q38 = Qwen35Config {
+        hidden: 5120, intermediate: 17408, heads: 24,
+        gdn: GdnGeometry { value_heads: 48, ..q35.gdn },
+        ..q35.clone()
+    };
     let (_, weights, _, arena) = fixture();
-    let mut input = facts(&q38, &weights, &q38_buffers, &arena);
-    input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(q38.kv_heads, q38.head_dim) as u64;
 
-    // Review #1485 (3): a single budget listing both Coordinator(0) and Coordinator(1)
-    // has 2 distinct coordinator ranks and MUST fail closed (NeedsBmsRollout).
-    let mut combined_two_rank = budgets();
-    combined_two_rank[0].locations = vec![Location::coordinator(0), Location::coordinator(1)];
-    let combined_err = admit(request(), combined_two_rank, input.clone()).unwrap_err();
-    assert!(combined_err.to_string().contains("BMS page format"), "combined 2-rank budget: {combined_err}");
+    for (label, cfg) in [("qwen3_8 27B", &q38), ("qwen3_5 9B", &q35)] {
+        let buffers = NativeBuffers::new_for_kv(cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+        let mut input = facts(cfg, &weights, &buffers, &arena);
+        input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
 
-    // Single budget with non-zero coordinator rank only (missing rank 0) MUST fail closed.
-    let mut rank1_only = budgets();
-    rank1_only[0].locations = vec![Location::coordinator(1)];
-    let rank1_err = admit(request(), rank1_only, input.clone()).unwrap_err();
-    assert!(rank1_err.to_string().contains("BMS page format"), "rank1-only budget: {rank1_err}");
+        // Review #1485 (3): a single budget listing both Coordinator(0) and Coordinator(1)
+        // has 2 distinct coordinator ranks and MUST fail closed (NeedsBmsRollout).
+        let mut combined_two_rank = budgets();
+        combined_two_rank[0].locations = vec![Location::coordinator(0), Location::coordinator(1)];
+        let combined_err = admit(request(), combined_two_rank, input.clone()).unwrap_err();
+        assert!(combined_err.to_string().contains("BMS page format"), "{label} combined 2-rank budget: {combined_err}");
 
-    // Missing coordinator budget (host-only) MUST fail closed.
-    let host_only = vec![budgets().remove(1)];
-    let host_only_err = admit(request(), host_only, input.clone()).unwrap_err();
-    assert!(host_only_err.to_string().contains("BMS page format"), "host-only budget: {host_only_err}");
+        // Single budget with non-zero coordinator rank only (missing rank 0) MUST fail closed.
+        let mut rank1_only = budgets();
+        rank1_only[0].locations = vec![Location::coordinator(1)];
+        let rank1_err = admit(request(), rank1_only, input.clone()).unwrap_err();
+        assert!(rank1_err.to_string().contains("BMS page format"), "{label} rank1-only budget: {rank1_err}");
 
-    // Duplicate Coordinator(0) across two budgets MUST fail closed.
-    let mut dup_rank0 = budgets();
-    let mut extra_rtx0 = dup_rank0[0].clone();
-    extra_rtx0.id = "rtx0_dup".into();
-    dup_rank0.insert(1, extra_rtx0);
-    let dup_err = admit(request(), dup_rank0, input.clone()).unwrap_err();
-    assert!(dup_err.to_string().contains("BMS page format"), "duplicate rank0 budgets: {dup_err}");
+        // Missing coordinator budget (host-only) MUST fail closed.
+        let host_only = vec![budgets().remove(1)];
+        let host_only_err = admit(request(), host_only, input.clone()).unwrap_err();
+        assert!(host_only_err.to_string().contains("BMS page format"), "{label} host-only budget: {host_only_err}");
 
-    // Review #1490 (2): presence of any Device::Spark(_) budget MUST fail closed (no-Spark 1xRTX only).
-    let mut with_spark = budgets();
-    let mut spark_budget = with_spark[0].clone();
-    spark_budget.id = "spark0".into();
-    spark_budget.locations = vec![Location { device: Device::Spark(0), domain: crate::placement::planner::Domain::Device }];
-    with_spark.push(spark_budget);
-    let spark_err = admit(request(), with_spark, input).unwrap_err();
-    assert!(spark_err.to_string().contains("BMS page format"), "spark mixed budget: {spark_err}");
+        // Duplicate Coordinator(0) across two budgets MUST fail closed.
+        let mut dup_rank0 = budgets();
+        let mut extra_rtx0 = dup_rank0[0].clone();
+        extra_rtx0.id = "rtx0_dup".into();
+        dup_rank0.insert(1, extra_rtx0);
+        let dup_err = admit(request(), dup_rank0, input.clone()).unwrap_err();
+        assert!(dup_err.to_string().contains("BMS page format"), "{label} duplicate rank0 budgets: {dup_err}");
+
+        // Review #1490 (2): presence of any Device::Spark(_) budget MUST fail closed (no-Spark 1xRTX only).
+        let mut with_spark = budgets();
+        let mut spark_budget = with_spark[0].clone();
+        spark_budget.id = "spark0".into();
+        spark_budget.locations = vec![Location { device: Device::Spark(0), domain: crate::placement::planner::Domain::Device }];
+        with_spark.push(spark_budget);
+        let spark_err = admit(request(), with_spark, input).unwrap_err();
+        assert!(spark_err.to_string().contains("BMS page format"), "{label} spark mixed budget: {spark_err}");
+    }
 }

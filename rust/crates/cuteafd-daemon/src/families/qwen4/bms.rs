@@ -6,9 +6,9 @@
 //!   (`_m64`, `_m4096` only — no `_m128`), `bms_seal` (`mode="staging"`), and `bms_seal_from`
 //!   (`mode="launch_rows"`), checked early before weight load via [`require_programs`];
 //! - per-rank named device owners (`kv bms open pages`, `kv bms launch rows`, `kv bms seal list`,
-//!   `kv bms staging slots`), shared [`ProgramSealer`] (`SealOwner::Rows`), and prefix open-page marks.
+//!   `kv bms staging slots`), shared [`PreparedProgramSealer`] (`SealOwner::Rows`), and prefix open-page marks.
 use crate::shared::bms_kernels::{
-    bind_seals, launch_rows_stride, staging_slot_stride, ProgramSealer, RankSealer, SealLayer, SealOwner, PreparedProgramSealer, PreparedRankSealer, PreparedScope,
+    bind_seals, launch_rows_stride, staging_slot_stride, PreparedProgramSealer, PreparedRankSealer, PreparedScope, SealLayer, SealOwner,
 };
 use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device, Stream};
@@ -23,9 +23,8 @@ use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader::families::qwen4::{
     config::Qwen4Architecture, rht128_table_plan, Qwen4Attention, Qwen4BmsRank, Qwen4Config,
-    Qwen4SealStorage,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
@@ -146,25 +145,6 @@ pub(super) struct ActivePrefill {
     pub sealer: PrefillSealer,
 }
 
-/// RAII guard that installs an [`ActivePrefill`] on `slot` and unconditionally clears it on drop
-/// (normal return, `?` error exit, or unwind).
-pub(super) struct ActivePrefillGuard<'g> {
-    slot: &'g RefCell<Option<ActivePrefill>>,
-}
-
-impl<'g> ActivePrefillGuard<'g> {
-    pub(super) fn enter(slot: &'g RefCell<Option<ActivePrefill>>, active: ActivePrefill) -> Self {
-        *slot.borrow_mut() = Some(active);
-        Self { slot }
-    }
-}
-
-impl Drop for ActivePrefillGuard<'_> {
-    fn drop(&mut self) {
-        *self.slot.borrow_mut() = None;
-    }
-}
-
 /// One coordinator rank's admitted Option (a) BMS allocations.
 pub(super) struct Qwen4BmsRankStorage<'a> {
     pub plan: Qwen4BmsRank,
@@ -282,14 +262,13 @@ fn prepared_owner_map(cfg: &Qwen4Config, owners: &[usize], full: &[bool], ranks:
 }
 
 pub(super) enum SealStorage<'a> {
-    Legacy(ProgramSealer<'a>),
     Prepared { sealer: PreparedProgramSealer<'a>, owner_to_rank: Vec<Option<usize>> },
     /// A real partial-model diagnostic whose resident layers are all GDN.
     /// Keep page-clamping and validation; no fake rank or allocation.
     PreparedNoConsumers,
 }
 
-/// Synchronous borrowed member capability; never stored in ActivePrefill's RefCell.
+/// Synchronous borrowed member capability; only available inside a prepared call.
 pub(super) struct PreparedVisit<'p, 's, 'a> {
     pub active: &'p ActivePrefill,
     pub member: usize,
@@ -303,10 +282,9 @@ impl Drop for ProducerGuard<'_> {
 
 /// Complete Option (a) BMS runtime state owned by [`super::engine::Qwen4Engine`].
 pub(super) struct Qwen4Bms<'a> {
-    // Drop sealer before the rank allocations whose pointers it references (`RankSealer::new`).
+    // Drop sealer before the rank allocations whose pointers it references (`PreparedRankSealer::new`).
     pub sealer: SealStorage<'a>,
     pub ranks: Vec<Option<Qwen4BmsRankStorage<'a>>>,
-    pub active_prefill: RefCell<Option<ActivePrefill>>,
     /// Canonical cross-rank RHT-128 prefix identity digest (`None` when unrotated).
     pub rht128_digest: Option<[u8; 32]>,
     producer_active: Cell<bool>,
@@ -336,14 +314,10 @@ impl<'a> Qwen4Bms<'a> {
             .checked_mul(owner.geometry().page.stride())
             .context("Qwen4 BMS pool bytes overflow")?;
         let mut rank_storages = Vec::with_capacity(ranks.len());
-        let mut rank_sealers = Vec::with_capacity(ranks.len());
         let mut arena_identities = Vec::with_capacity(ranks.len());
         let mut prepared = Vec::with_capacity(ranks.len());
-        let moe = cfg.architecture == Qwen4Architecture::Moe;
-        let owner_to_rank = if moe {
-            ensure!(unit_rows == 256, "Qwen prepared BMS needs Whole256");
-            prepared_owner_map(cfg, owners, &kv.iter().map(Option::is_some).collect::<Vec<_>>(), ranks.len())?
-        } else { vec![None; ranks.len()] };
+        ensure!(unit_rows == 256, "Qwen prepared BMS needs Whole256");
+        let owner_to_rank = prepared_owner_map(cfg, owners, &kv.iter().map(Option::is_some).collect::<Vec<_>>(), ranks.len())?;
 
         for (rank_idx, &(device, programs, ref stream)) in ranks.iter().enumerate() {
             let mut layer_ordinals = vec![None; kv.len()];
@@ -411,13 +385,7 @@ impl<'a> Qwen4Bms<'a> {
                 rht128.plan(),
             )?);
             // SAFETY: `staging_slots` and `stream.raw` belong to `device` and live inside `Qwen4Bms`.
-            if moe {
-                // SAFETY: same startup-retained table/stream contract as legacy;
-                // shared helper names its independent pinned host owner.
-                unsafe { crate::shared::bms_kernels::reserve_staging_slot_upload(device, staging_slots.buffer, stream.raw)? };
-            } else {
-                unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream.raw)? };
-            }
+            unsafe { crate::shared::bms_kernels::reserve_staging_slot_upload(device, staging_slots.buffer, stream.raw)? };
 
             let seal_programs = bind_seals(device, programs, prefix, suffix, owner)?;
             let mut seal_layers = vec![None; kv.len()];
@@ -441,22 +409,12 @@ impl<'a> Qwen4Bms<'a> {
             let launch_stride = launch_rows_stride(plan.staging, true)?;
             // SAFETY: retained rank allocations, program bindings, KV buffers and
             // stream outlive all uses; engine retirement drains before release.
-            match plan.seal_list {
-                Qwen4SealStorage::Legacy(_) => {
-                    let rank = unsafe { RankSealer::new(device, stream.raw, seal_programs,
-                        seal_list.buffer, slot_stride, seal_layers)? }
-                        .with_pool_rows(unit_rows)?.with_launch_rows(plan.launch_rows.rows)?;
-                    rank_sealers.push(rank);
-                }
-                Qwen4SealStorage::Prepared(banks) => {
-                    let [prefill, commit] = seal_views(seal_list.buffer, banks)?;
-                    let rank = unsafe { PreparedRankSealer::new(device, stream.raw, seal_programs,
-                        prefill, commit, slot_stride, seal_layers, plan.launch_rows.rows)? }
-                        .with_pool_rows(unit_rows)?;
-                    ensure!(owner_to_rank[rank_idx] == Some(prepared.len()), "Qwen prepared BMS rank mapping changed");
-                    prepared.push(rank);
-                }
-            }
+            let [prefill, commit] = seal_views(seal_list.buffer, plan.seal_list)?;
+            let rank = unsafe { PreparedRankSealer::new(device, stream.raw, seal_programs,
+                prefill, commit, slot_stride, seal_layers, plan.launch_rows.rows)? }
+                .with_pool_rows(unit_rows)?;
+            ensure!(owner_to_rank[rank_idx] == Some(prepared.len()), "Qwen prepared BMS rank mapping changed");
+            prepared.push(rank);
             rank_storages.push(Some(Qwen4BmsRankStorage {
                 plan,
                 device,
@@ -483,54 +441,42 @@ impl<'a> Qwen4Bms<'a> {
             rht128_digest.is_some(),
             bms.label()
         );
-        let sealer = if moe {
-            ensure!(rank_sealers.is_empty(), "Qwen MoE must not bind a legacy sealer");
-            if prepared.is_empty() {
-                ensure!(kv.iter().all(Option::is_none), "Qwen no-consumer path has a full layer");
-                SealStorage::PreparedNoConsumers
-            } else {
-                let sealer = PreparedProgramSealer::new(prepared)?;
-                let live = cuteafd_ffi::memory_ledger::allocations();
-                let mut mirrors = std::collections::BTreeSet::new();
-                for rank in rank_storages.iter().flatten() {
-                    use cuteafd_ffi::memory_ledger::Space;
-                    let Qwen4SealStorage::Prepared(banks) = rank.plan.seal_list else { anyhow::bail!("Qwen prepared rank layout"); };
-                    for (allocation, owner, admitted) in [(&rank.staging, BmsOwner::OpenPages, rank.plan.staging_bytes()?),
-                        (&rank.launch_rows, BmsOwner::LaunchRows, rank.plan.launch_rows_bytes()?),
-                        (&rank._seal_list, BmsOwner::SealList, rank.plan.seal_list_bytes()?),
-                        (&rank.staging_slots, BmsOwner::StagingSlots, rank.plan.staging_slots_bytes())] {
-                        ensure!(u64::try_from(allocation.buffer.bytes)? == admitted, "Qwen BMS device backing bytes differ from plan");
-                        check_backing(&live, allocation.buffer.ptr as usize, usize::try_from(admitted)?,
-                            Space::Device, rank.device.id, owner.name())?;
-                    }
-                    let [prefill, commit] = seal_views(rank._seal_list.buffer, banks)?;
-                    for (dest, owner) in [(prefill, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER),
-                        (commit, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER), (rank.staging_slots.buffer, "staging/bms-uploads")] {
-                        let mirror = rank.device.library.ordered_h2d_staging_buffer(dest, rank.stream)?
-                            .context("Qwen BMS ordered mirror missing")?;
-                        ensure!(mirror.bytes == dest.bytes && mirrors.insert(mirror.ptr as usize), "Qwen BMS mirror extent/alias");
-                        check_backing(&live, mirror.ptr as usize, mirror.bytes, Space::Pinned, -1, owner)?;
-                    }
-                }
-                SealStorage::Prepared { sealer, owner_to_rank }
-            }
+        let sealer = if prepared.is_empty() {
+            ensure!(kv.iter().all(Option::is_none), "Qwen no-consumer path has a full layer");
+            SealStorage::PreparedNoConsumers
         } else {
-            SealStorage::Legacy(ProgramSealer::new(rank_sealers))
+            let sealer = PreparedProgramSealer::new(prepared)?;
+            let live = cuteafd_ffi::memory_ledger::allocations();
+            let mut mirrors = std::collections::BTreeSet::new();
+            for rank in rank_storages.iter().flatten() {
+                use cuteafd_ffi::memory_ledger::Space;
+                let banks = rank.plan.seal_list;
+                for (allocation, owner, admitted) in [(&rank.staging, BmsOwner::OpenPages, rank.plan.staging_bytes()?),
+                    (&rank.launch_rows, BmsOwner::LaunchRows, rank.plan.launch_rows_bytes()?),
+                    (&rank._seal_list, BmsOwner::SealList, rank.plan.seal_list_bytes()?),
+                    (&rank.staging_slots, BmsOwner::StagingSlots, rank.plan.staging_slots_bytes())] {
+                    ensure!(u64::try_from(allocation.buffer.bytes)? == admitted, "Qwen BMS device backing bytes differ from plan");
+                    check_backing(&live, allocation.buffer.ptr as usize, usize::try_from(admitted)?,
+                        Space::Device, rank.device.id, owner.name())?;
+                }
+                let [prefill, commit] = seal_views(rank._seal_list.buffer, banks)?;
+                for (dest, owner) in [(prefill, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER),
+                    (commit, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER), (rank.staging_slots.buffer, "staging/bms-uploads")] {
+                    let mirror = rank.device.library.ordered_h2d_staging_buffer(dest, rank.stream)?
+                        .context("Qwen BMS ordered mirror missing")?;
+                    ensure!(mirror.bytes == dest.bytes && mirrors.insert(mirror.ptr as usize), "Qwen BMS mirror extent/alias");
+                    check_backing(&live, mirror.ptr as usize, mirror.bytes, Space::Pinned, -1, owner)?;
+                }
+            }
+            SealStorage::Prepared { sealer, owner_to_rank }
         };
         Ok(Self {
             sealer,
             ranks: rank_storages,
-            active_prefill: RefCell::new(None),
             rht128_digest,
             producer_active: Cell::new(false),
         })
     }
-
-    pub(super) fn legacy_sealer(&self) -> Option<&dyn BmsPageSealer> {
-        match &self.sealer { SealStorage::Legacy(sealer) => Some(sealer), _ => None }
-    }
-
-    pub(super) fn prepared(&self) -> bool { !matches!(&self.sealer, SealStorage::Legacy(_)) }
 
     pub(super) fn prepared_sealer(&self) -> Option<&PreparedProgramSealer<'a>> {
         match &self.sealer { SealStorage::Prepared { sealer, .. } => Some(sealer), _ => None }
@@ -566,10 +512,6 @@ impl<'a> Qwen4Bms<'a> {
         Ok(())
     }
 
-    pub(super) fn enter_prefill(&self, active: ActivePrefill) -> ActivePrefillGuard<'_> {
-        ActivePrefillGuard::enter(&self.active_prefill, active)
-    }
-
     pub(super) fn attention_seals(&self, global_layer: usize, owner: usize,
         visit: Option<&PreparedVisit<'_, '_, 'a>>, before: bool) -> Result<()> {
         let run = |active: &ActivePrefill, sealer: &dyn BmsPageSealer| {
@@ -577,11 +519,6 @@ impl<'a> Qwen4Bms<'a> {
             else { active.sealer.after_attention(sealer, global_layer) }
         };
         match &self.sealer {
-            SealStorage::Legacy(sealer) => {
-                ensure!(visit.is_none(), "legacy Qwen BMS received prepared context");
-                if let Some(active) = self.active_prefill.borrow().as_ref() { run(active, sealer)?; }
-                Ok(())
-            }
             SealStorage::Prepared { owner_to_rank, .. } => {
                 let visit = visit.context("Qwen prepared BMS prefill missing member")?;
                 let rank = owner_to_rank.get(owner).copied().flatten().context("Qwen prepared BMS full owner missing")?;
@@ -648,6 +585,29 @@ mod tests {
                 ("staging-slot-upload", "staging/bms-uploads", 11008),
             ]);
             assert!(Qwen4BmsRank::new(&cfg, 1, 8, 2752, 2048, 64, format).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flashnext_prepared_owner_map_and_whole_call_accounting() -> Result<()> {
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let full = cfg.attention.iter().map(|&a| a == Qwen4Attention::Full).collect::<Vec<_>>();
+        let first_full = full.iter().position(|&is_full| is_full).context("first full layer")?;
+        let owners = (0..full.len()).map(|layer| usize::from(layer >= first_full)).collect::<Vec<_>>();
+        assert_eq!(prepared_owner_map(&cfg, &owners, &full, 2)?, [None, Some(0)]);
+        assert_eq!(prepared_owner_map(&cfg, &owners[..first_full], &full[..first_full], 2)?, [None, None]);
+        let owners = (0..full.len()).map(|layer| usize::from(layer >= full.len() / 2)).collect::<Vec<_>>();
+        assert_eq!(prepared_owner_map(&cfg, &owners, &full, 2)?, [Some(0), Some(1)]);
+        for format in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let direct = Qwen4BmsRank::for_owners(&cfg, &owners, 0, 8, 4096, 4096, 64, format)?.unwrap();
+            let wave = Qwen4BmsRank::for_owners(&cfg, &owners, 0, 8, 2048, 4096, 64, format)?.unwrap();
+            assert_eq!(direct.seal_list, wave.seal_list);
+            assert_eq!(wave.seal_list_bytes()?, (8 + 4096 / 64 + 8) * 8);
+            assert_eq!(wave.launch_rows.rows, 2048);
+            assert_eq!(wave.staging_slots_bytes(), 2048 * 4);
+            assert!(Qwen4BmsRank::new(&cfg, 1, 8, 2048, 1024, 64, format).is_err());
+            assert!(Qwen4BmsRank::new(&cfg, 1, 8, 2048, 4097, 64, format).is_err());
         }
         Ok(())
     }
@@ -785,31 +745,6 @@ mod tests {
             // DECODE_ROWS > 64 is refused fail-closed.
             assert!(Qwen4BmsRank::new(&cfg, full_layers, 8, 4096, 4096, 128, layout).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn qwen4_bms_active_prefill_guard_clears_on_return_and_error() -> Result<()> {
-        let slot = RefCell::new(None);
-        let sealer = unit_sealer(0, &[0], 256, 0..64, 64)?;
-        let err = (|| -> Result<()> {
-            let _guard = ActivePrefillGuard::enter(
-                &slot,
-                ActivePrefill { unit: 0..64, call_end: 64, sealer: sealer.clone() },
-            );
-            assert!(slot.borrow().is_some());
-            anyhow::bail!("simulated prefill failure");
-        })();
-        assert!(err.is_err());
-        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on early error exit");
-        {
-            let _guard = ActivePrefillGuard::enter(
-                &slot,
-                ActivePrefill { unit: 0..64, call_end: 64, sealer },
-            );
-            assert!(slot.borrow().is_some());
-        }
-        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on normal drop");
         Ok(())
     }
 

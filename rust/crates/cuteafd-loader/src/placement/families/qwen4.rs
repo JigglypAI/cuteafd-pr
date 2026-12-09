@@ -2788,7 +2788,7 @@ mod tests {
 
             // Admitted 2-RTX placement charges all 4 named BMS device owners on the full-layer owner rank
             // and never puts BMS bytes in an unnamed/other group.
-            let placed = dual_placement(&make_inputs(layout, false, 64)).unwrap();
+            let (placed, solved) = dual_admitted(&make_inputs(layout, false, 64)).unwrap();
             let owners = dual_owners(4);
             for gpu in 0..2 {
                 let rank_full = cfg.attention.iter().enumerate()
@@ -2798,7 +2798,7 @@ mod tests {
                 if rank_full > 0 {
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((8 * rank_full * 64 * channels * 2) as u64));
                     assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((4096 * channels * 2) as u64));
-                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + 4096 / 64 + 8) * cuteafd_core::KV_BMS_PREPARED_SEAL_ENTRY_BYTES) as u64));
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((4096 * 4) as u64));
                 } else {
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), None);
@@ -2806,9 +2806,31 @@ mod tests {
                 assert!(placed.items[gpu].iter().all(|i| i.group != "other"));
             }
 
+            // The solved host phase carries two exact immutable bank mirrors
+            // plus the existing launch-slot table, not the old aggregate.
+            let banks = cuteafd_core::BmsPreparedSealBanks::new(8, 4096).unwrap();
+            for gpu in 0..2 {
+                let prefix = format!("qwen.owner{gpu}.bms.");
+                let has_full = cfg.attention.iter().enumerate()
+                    .any(|(i, &kind)| owners[i] == gpu && kind == crate::families::qwen4::Qwen4Attention::Full);
+                for (suffix, group, bytes) in [
+                    ("prefill-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, banks.prefill_bytes),
+                    ("commit-seal-upload", cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, banks.commit_bytes),
+                    ("staging-slot-upload", "staging/bms-uploads", 4096 * 4),
+                ] {
+                    let found = solved.facts.allocations.iter().filter(|a| a.id == format!("{prefix}{suffix}")).collect::<Vec<_>>();
+                    assert_eq!(found.len(), usize::from(has_full), "{prefix}{suffix}");
+                    if has_full {
+                        assert_eq!((found[0].location, found[0].bytes, found[0].lifetime), (Location::PINNED, bytes, PlanLifetime::RESIDENT));
+                        assert_eq!(found[0].group, group);
+                    }
+                }
+                assert!(!solved.facts.allocations.iter().any(|a| a.id == format!("{prefix}pinned-uploads")));
+            }
+
             // Explicit `prefill_shape` with `unit_rows < prefill_rows` sizes launch_rows,
-            // staging_slots, and seal_list via the shared `bms_launch_rows` helper (unit_rows,
-            // never the wider span `prefill_rows`).
+            // staging_slots via the shared `bms_launch_rows` helper; the
+            // prepared seal list stays sized for the whole admitted span.
             let shape = crate::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 };
             let mut shaped_inputs = make_inputs(layout, false, 64);
             shaped_inputs.admission.prefill_shape = Some(shape);
@@ -2824,7 +2846,7 @@ mod tests {
                 if rank_full > 0 {
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((8 * rank_full * 64 * channels * 2) as u64));
                     assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((expected_rows * channels * 2) as u64));
-                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + expected_rows / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(banks.bytes().unwrap()));
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((expected_rows * 4) as u64));
                 } else {
                     assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), None);

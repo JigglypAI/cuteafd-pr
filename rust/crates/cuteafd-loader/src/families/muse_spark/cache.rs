@@ -13,7 +13,7 @@
 //! ([`Rht128Heads`]).
 use super::{MuseAttention, MuseSparkConfig};
 use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
-use cuteafd_core::{BmsError, BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsSealList, BmsStaging, GqaBmsKvLayout,
+use cuteafd_core::{BmsError, BmsLaunchRows, BmsMarkSegment, BmsPageLayout, BmsPreparedSealBanks, BmsStaging, GqaBmsKvLayout,
     GqaRowKvLayout, GqaRowServingLayout};
 
 /// Every Muse Spark head's width (`MuseSparkConfig::release_geometry`; the programs bind 64).
@@ -224,22 +224,26 @@ pub struct MuseBmsPlan {
     /// BF16 channels one token stages per full layer on this rank (`C`).
     pub channels: usize,
     pub staging: BmsStaging,
-    pub seal_list: BmsSealList,
+    pub seal_list: BmsPreparedSealBanks,
+    pub span_rows: usize,
     pub launch_rows: BmsLaunchRows,
 }
 
 impl MuseBmsPlan {
     /// `slots` request slots verifying at most `decode_rows` rows a step (at most 64: the
     /// verify clamp), and prefill launches of at most `unit_rows` rows.
-    pub fn new(cfg: &MuseSparkConfig, cache: &MuseCacheLayout, slots: usize, decode_rows: usize, unit_rows: usize)
+    pub fn new(cfg: &MuseSparkConfig, cache: &MuseCacheLayout, slots: usize, decode_rows: usize, unit_rows: usize, span_rows: usize)
         -> Result<Option<Self>, BmsError> {
         let Some(layout) = cache.full_format.bms_layout() else { return Ok(None) };
+        if unit_rows == 0 || span_rows < unit_rows || span_rows % PAGE_ROWS as usize != 0 || unit_rows % PAGE_ROWS as usize != 0 {
+            return Err(BmsError::PreparedExtent { slots, rows: span_rows });
+        }
         let heads = cfg.kv_heads / cache.ranks;
         let channels = layout.channels(heads, cfg.head_dim, cfg.head_dim);
         let launch = unit_rows.max(decode_rows);
         Ok(Some(Self { layout, page: BmsPageLayout::gqa_rows(layout, heads, cfg.head_dim, cfg.head_dim, PAGE_ROWS as usize),
             channels, staging: BmsStaging::new(slots, cfg.full_layers(), channels, decode_rows)?,
-            seal_list: BmsSealList::new(slots, launch)?, launch_rows: BmsLaunchRows { rows: launch, channels } }))
+            seal_list: BmsPreparedSealBanks::new(slots, span_rows)?, span_rows, launch_rows: BmsLaunchRows { rows: launch, channels } }))
     }
 
     /// The three named owners one rank charges: open pages, seal list, launch rows.
@@ -421,7 +425,7 @@ mod tests {
             let heads = cfg.kv_heads / ranks;
             let k1 = MuseCacheLayout::with_formats(&cfg, ranks, GqaRowServingLayout::I4, DEFAULT_KV).unwrap();
             assert_eq!((k1.page_bytes, k1.open_page), (PAGE_ROWS * k1.record_bytes, None));
-            assert_eq!(MuseBmsPlan::new(&cfg, &k1, 4, 64, 2048).unwrap(), None);
+            assert_eq!(MuseBmsPlan::new(&cfg, &k1, 4, 64, 2048, 2048).unwrap(), None);
             let k1_state = MuseStateLayout::new(&cfg, &k1, 4).unwrap();
             assert_eq!((k1_state.mark_bytes(), k1_state.open_page_offset(0)), (k1_state.window_bytes(), None));
             for (full, bms) in [(GqaRowServingLayout::I4m, GqaBmsKvLayout::I4m), (GqaRowServingLayout::I8I4m, GqaBmsKvLayout::I8I4m)] {
@@ -444,13 +448,20 @@ mod tests {
                     let StateAt::Mark(at) = copy.destination else { panic!("capture lands in the mark") };
                     assert!(at >= 2 * state.mark_bytes() && at + copy.bytes <= state.open_page_offset(2).unwrap());
                 }
-                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048).unwrap().unwrap();
+                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 2048).unwrap().unwrap();
                 assert_eq!((plan.layout, plan.page, plan.channels), (bms, page, channels));
                 assert_eq!(plan.owners().unwrap().map(|owner| owner.bytes),
-                    [(4 * 16 * 64 * channels * 2) as u64, ((4 + 2048 / 64) * 16) as u64, (2048 * channels * 2) as u64]);
+                    [(4 * 16 * 64 * channels * 2) as u64, ((2 * 4 + 2048 / 64) * 8) as u64, (2048 * channels * 2) as u64]);
                 assert_eq!(plan.staging.mark_segment(), cache.open_page.unwrap());
+                let span = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 8192).unwrap().unwrap();
+                assert_eq!(span.staging, plan.staging);
+                assert_eq!(span.launch_rows, plan.launch_rows);
+                assert_eq!(span.seal_list.commit_bytes, plan.seal_list.commit_bytes);
+                assert_eq!(span.seal_list.prefill_bytes - plan.seal_list.prefill_bytes, (8192 - 2048) / 64 * 8);
+                assert!(MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 0).is_err());
+                assert!(MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 2049).is_err());
                 // The verify clamp bounds BMS decode rows to one page.
-                assert!(MuseBmsPlan::new(&cfg, &cache, 4, 128, 2048).is_err());
+                assert!(MuseBmsPlan::new(&cfg, &cache, 4, 128, 2048, 2048).is_err());
             }
         }
         // Concrete: one RTX, 16 KV heads x 64: i4m pages 64 x 1,120 + 4 x (2 x 544) = 76,032 B.

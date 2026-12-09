@@ -53,7 +53,7 @@ struct RowJob { batch: Arc<RowBatch>, unit: usize }
 struct RowSlot { bytes: PinnedBytes }
 type Pipeline = TablePipeline<RowSlot, RowJob>;
 type Ticket = GatherTicket<RowSlot, RowJob, anyhow::Error>;
-pub(crate) struct PendingRows { ticket: Option<Ticket>, job: RowJob, pipeline: Arc<Pipeline>, bytes: usize }
+pub(crate) struct PendingRows { ticket: Option<Ticket>, job: RowJob, pipeline: Arc<Pipeline>, bytes: usize, decode: bool }
 
 struct Destination { pointer: usize, consumed: *mut c_void, recorded: bool }
 pub(crate) struct MappedTableDevice<'a> {
@@ -147,6 +147,7 @@ impl<'a> MappedTableDevice<'a> {
     pub fn start_lookahead(&self, tag: u64, start: u64, source: Box<dyn AheadSource>, units: UnitPlan) -> LookaheadHandle {
         self.lookahead.start(tag, start, source, units)
     }
+    pub fn decode_hint_tokens(&self) -> usize { self.lookahead.decode_hint_tokens() }
     /// Read a decode step's rows into the row cache now. Never blocks.
     pub fn prefetch_decode(&self, ids: &[i64]) -> Result<()> {
         let rows = ids.iter().map(|&id| u64::try_from(id).context("negative table row")).collect::<Result<Vec<_>>>()?;
@@ -169,7 +170,7 @@ impl<'a> MappedTableDevice<'a> {
         let job = RowJob { batch: Arc::clone(batch), unit };
         let ticket = pipeline.try_submit(job.clone(), true)?;
         *entry = true;
-        Ok(PendingRows { ticket, job, pipeline, bytes: ids.len() * table.row_bytes() })
+        Ok(PendingRows { ticket, job, pipeline, bytes: ids.len() * table.row_bytes(), decode })
     }
     pub fn begin(&self, source: Arc<dyn RowSource>, decode: bool) -> Result<PendingRows> {
         self.begin_unit(&self.batch(source), 0, decode)
@@ -199,7 +200,11 @@ impl<'a> MappedTableDevice<'a> {
             return Err(gather_timeout(self.name, anyhow::anyhow!("gather wait timed out after {GATHER_WAIT:?} (injected)")));
         }
         let mut lease = wait_rows(self.name, &mut ticket, GATHER_WAIT)?;
-        self.lookahead.table().table().stats().record_stall(started.elapsed());
+        let stats = self.lookahead.table().table().stats();
+        let elapsed = started.elapsed();
+        stats.record_stall(elapsed);
+        if pending.decode { stats.record_decode_stall(elapsed); }
+        if elapsed >= Duration::from_micros(100) { stats.record_consumer_stall(pending.decode, elapsed); }
         let slot = lease.slot_mut().context("empty table lease")?;
         let mut destinations = self.destinations.borrow_mut();
         let index = match destinations.iter().position(|entry| entry.pointer == dst.ptr as usize) {
@@ -209,13 +214,19 @@ impl<'a> MappedTableDevice<'a> {
         };
         let destination = &destinations[index];
         if destination.recorded {
-            let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            // Only the previous PLE reader, never unrelated execution-stream work.
-            // SAFETY: destination owns this event on the current device.
-            while !unsafe { self.library.cuda_event_query(destination.consumed)? } {
-                ensure!(std::time::Instant::now() < deadline, "token-table consumer gate timed out");
-                std::thread::sleep(Duration::from_micros(50));
-            }
+            let gate_started = std::time::Instant::now();
+            let deadline = gate_started + Duration::from_secs(120);
+            let wait = (|| -> Result<()> {
+                // Only the previous PLE reader, never unrelated execution-stream work.
+                // SAFETY: destination owns this event on the current device.
+                while !unsafe { self.library.cuda_event_query(destination.consumed)? } {
+                    ensure!(std::time::Instant::now() < deadline, "token-table consumer gate timed out");
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                Ok(())
+            })();
+            stats.record_destination_gate_wait(gate_started.elapsed());
+            wait?;
         }
         self.active_destination.set(index);
         // SAFETY: the lease owns the pinned source, and remains retained through
@@ -273,7 +284,7 @@ impl<'a> MappedTableDevice<'a> {
         let now = self.lookahead.table().table().stats().snapshot();
         let d = now.since(&self.logged.replace(now));
         if d.cache_hit_rows + d.distinct_rows + d.cache_wait_rows + d.lookahead_rows + d.stall_prefill_fallback_rows
-            + d.stall_decode_fallback_rows == 0 { return; }
+            + d.stall_decode_fallback_rows + d.destination_gate_steps + d.decode_hint_rounds == 0 { return; }
         // Gather side: rows the gathers read themselves (fallback) or waited for
         // another reader to fill (pending); cache_wait_rows also counts the
         // look-ahead finding a gather ahead of it. Device side: rows read from
@@ -283,7 +294,14 @@ impl<'a> MappedTableDevice<'a> {
             lookahead_rows = d.lookahead_rows, prefill_fallback_rows = d.stall_prefill_fallback_rows,
             prefill_pending_rows = d.stall_prefill_pending_rows, decode_fallback_rows = d.stall_decode_fallback_rows,
             decode_pending_rows = d.stall_decode_pending_rows, device_rows = d.page_misses,
-            device_ms = d.miss_ns as f64 / 1e6, stall_ms = d.stall_ns as f64 / 1e6, "mapped table");
+            device_ms = d.miss_ns as f64 / 1e6, stall_ms = d.stall_ns as f64 / 1e6,
+            decode_steps = d.decode_steps, decode_stall_ms = d.decode_stall_ns as f64 / 1e6,
+            stall_decode_events = d.stall_decode_events, stall_prefill_events = d.stall_prefill_events,
+            stall_decode_ms = d.stall_decode_ns as f64 / 1e6, stall_prefill_ms = d.stall_prefill_ns as f64 / 1e6,
+            destination_gate_steps = d.destination_gate_steps, destination_gate_ms = d.destination_gate_ns as f64 / 1e6,
+            destination_gate_histogram = ?d.destination_gate_histogram,
+            decode_hint_rounds = d.decode_hint_rounds, decode_hint_rows = d.decode_hint_rows,
+            decode_hint_replaced_rounds = d.decode_hint_replaced_rounds, "mapped table");
     }
 }
 

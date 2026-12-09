@@ -75,10 +75,61 @@ pub(crate) fn unit_seals(sequences: &[StepSequence<'_>], ends: &[usize]) -> Resu
     Ok(seals)
 }
 
+/// Entire host input for one logical unit, validated before the guarded
+/// submission. A packed unit has one combined seal list with row origins
+/// relative to the actual packed writer, never one list per sequence.
+pub(crate) struct UnitInput {
+    meta: StepMetadata,
+    pub seals: Option<crate::shared::bms_seal::PrefillSealer>,
+    wave: WaveStep,
+    media: cuteafd_engine::media::MediaChunk,
+}
+
+pub(crate) fn prepare_inputs(call: &PrefillCall<'_>, units: &[Unit], capacity: usize, span: usize, bms: bool)
+    -> Result<Vec<UnitInput>> {
+    let total = call.tokens.len();
+    ensure!(total > 0 && (!bms || total <= span), "Muse BMS prefill exceeds admitted span");
+    let mut first = 0;
+    let mut inputs = Vec::with_capacity(units.len());
+    for (index, unit) in units.iter().enumerate() {
+        ensure!(unit.sequence == 0 && unit.index == index && unit.rows.start == first
+            && unit.rows.end <= total && unit.rows.len() <= capacity && unit.segments.is_empty() && unit.layers.start == 0,
+            "Muse prefill unit differs from its bounded call");
+        let rows = unit.rows.len();
+        let end = call.start.checked_add(total).context("Muse call end")?;
+        let sequence = StepSequence { slot: call.slot, start: call.start.checked_add(unit.rows.start).context("Muse unit start")?, rows,
+            pages: call.pages };
+        let sequences = if call.packed.is_empty() { vec![sequence] }
+            else { call.packed.iter().map(|(sequence, _)| sequence.clone()).collect() };
+        ensure!(call.packed.is_empty() || (units.len() == 1 && rows == total), "Muse packed call is one unit");
+        let mut meta = StepMetadata::build(&sequences, call.ring_rows, call.slots, capacity, true)?;
+        ensure!(meta.positions.len() == rows, "Muse prefill input row extent");
+        let seals = if bms {
+            let ends = if call.packed.is_empty() { vec![end] }
+                else { sequences.iter().map(|sequence| sequence.start.checked_add(sequence.rows).context("Muse packed member end"))
+                    .collect::<Result<Vec<_>>>()? };
+            meta = meta.with_bms_staging(&sequences, Some(&ends))?;
+            Some(unit_seals(&sequences, &ends)?)
+        } else { None };
+        let segments = if call.packed.is_empty() { vec![WaveSegment { request: call.request, rows }] }
+            else { sequences.iter().map(|s| WaveSegment { request: s.slot as u64 + 1, rows: s.rows }).collect() };
+        let wave = WaveStep { segments, kind: cuteafd_transport::ExpertV2SourceKind::Prefill };
+        let mut media = cuteafd_engine::media::MediaChunk::default();
+        if let Some(request) = call.media {
+            let start = call.start.checked_add(unit.rows.start).context("Muse media start")?;
+            request.write_chunk(start, start + rows, &mut media)?;
+        }
+        inputs.push(UnitInput { meta, seals, wave, media });
+        first = unit.rows.end;
+    }
+    ensure!(first == total, "Muse prefill units do not cover call");
+    Ok(inputs)
+}
+
 /// A unit's per-rank state between hooks.
 struct UnitState { lanes: Vec<LaneViews>, planes: Vec<StepPlanes>, wave: Option<Wave> }
 
-pub(crate) struct MusePrefill<'h, 'r, 'a> {
+pub(crate) struct MusePrefill<'h, 'r, 's, 'a> {
     pub cfg: &'h MuseSparkConfig,
     pub ranks: &'r [RankResources<'a>],
     pub streams: Vec<*mut c_void>,
@@ -91,20 +142,23 @@ pub(crate) struct MusePrefill<'h, 'r, 'a> {
     /// The drafter: units in the call's final `TAP_ROWS` rows tap their rows there.
     pub draft: Option<&'h super::draft::MuseDraft<'a>>,
     units: Vec<Option<UnitState>>,
+    inputs: Vec<UnitInput>,
+    prepared: Option<&'h crate::shared::bms_kernels::PreparedScope<'s, 'a>>,
     /// Contiguous requested logits, retained by the head rank (not a unit slot).
     pub logits: Option<Buffer>,
 }
 
-impl<'h, 'r, 'a> MusePrefill<'h, 'r, 'a> {
+impl<'h, 'r, 's, 'a> MusePrefill<'h, 'r, 's, 'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(cfg: &'h MuseSparkConfig, ranks: &'r [RankResources<'a>], streams: Vec<*mut c_void>,
         table: &'h crate::shared::token_io::TokenEmbedding<'a>, experts: &'h mut dyn SparkExperts,
         peers: Vec<&'h mut dyn PeerExchange>, call: PrefillCall<'h>, local: &'h mut [super::onboard::OnboardedExperts<'a>],
-        draft: Option<&'h super::draft::MuseDraft<'a>>, units: usize) -> Result<Self> {
+        draft: Option<&'h super::draft::MuseDraft<'a>>, inputs: Vec<UnitInput>,
+        prepared: Option<&'h crate::shared::bms_kernels::PreparedScope<'s, 'a>>) -> Result<Self> {
         ensure!(ranks.len() == streams.len() && (ranks.len() == 1 || peers.len() == 2)
             && (local.is_empty() || local.len() == ranks.len()), "Muse prefill geometry");
-        Ok(Self { cfg, ranks, streams, table, experts, peers, call, local, draft, units: (0..units).map(|_| None).collect(),
-            logits: None })
+        Ok(Self { cfg, ranks, streams, table, experts, peers, call, local, draft, units: (0..inputs.len()).map(|_| None).collect(),
+            inputs, prepared, logits: None })
     }
 
     fn state(&mut self, unit: &Unit) -> Result<&mut UnitState> {
@@ -121,7 +175,9 @@ impl<'h, 'r, 'a> MusePrefill<'h, 'r, 'a> {
         let experts: &mut (dyn SparkExperts + '_) = &mut *self.experts;
         let mut experts = Some(experts);
         for (index, rank) in ranks.iter().enumerate() {
-            let device = rank.device_with(cfg, self.streams[index], &state.lanes[index]);
+            let member = self.prepared.map(|scope| scope.rank_member(index, unit.index)).transpose()?;
+            let mut device = rank.device_with(cfg, self.streams[index], &state.lanes[index]);
+            device.sealer = member.as_ref().map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer);
             let peer: Option<&mut (dyn PeerExchange + '_)> = match self.peers.get_mut(index) {
                 Some(end) => Some(&mut **end),
                 None => None,
@@ -133,7 +189,7 @@ impl<'h, 'r, 'a> MusePrefill<'h, 'r, 'a> {
     }
 }
 
-impl MusePrefill<'_, '_, '_> {
+impl MusePrefill<'_, '_, '_, '_> {
     /// The call's tapped window: its last `TAP_ROWS` rows.
     pub(crate) fn tap_window(&self) -> std::ops::Range<usize> {
         let rows = self.call.tokens.len();
@@ -161,7 +217,7 @@ impl MusePrefill<'_, '_, '_> {
     }
 }
 
-impl PrefillHooks for MusePrefill<'_, '_, '_> {
+impl PrefillHooks for MusePrefill<'_, '_, '_, '_> {
     type Ticket = ();
 
     fn route(&self, layer: usize) -> FfnRoute {
@@ -169,41 +225,19 @@ impl PrefillHooks for MusePrefill<'_, '_, '_> {
     }
 
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        ensure!(unit.sequence == 0 && unit.segments.is_empty() && unit.layers.start == 0,
-            "Muse prefill units run every layer of one sequence");
+        let input = self.inputs.get(unit.index).context("Muse prefill without prepared input")?;
         let rows = unit.rows.len();
         let tokens = &self.call.tokens[unit.rows.clone()];
-        let sequence = StepSequence { slot: self.call.slot, start: self.call.start + unit.rows.start, rows,
-            pages: self.call.pages };
-        let sequences = if self.call.packed.is_empty() { vec![sequence] }
-            else { self.call.packed.iter().map(|(sequence, _)| sequence.clone()).collect() };
-        let mut meta = StepMetadata::build(&sequences, self.call.ring_rows, self.call.slots, self.ranks[0].lane.views.rows, true)?;
-        // BMS pages: each member's call ends with its rows (a packed member is one whole call).
-        let seals = if self.ranks[0].kv.bms.is_some() {
-            let ends = if self.call.packed.is_empty() { vec![self.call.start + self.call.tokens.len()] }
-                else { sequences.iter().map(|sequence| sequence.start + sequence.rows).collect() };
-            meta = meta.with_bms_staging(&sequences, Some(&ends))?;
-            Some(unit_seals(&sequences, &ends)?)
-        } else { None };
-        let segments = if self.call.packed.is_empty() { vec![WaveSegment { request: self.call.request, rows }] }
-            else { sequences.iter().map(|s| WaveSegment { request: s.slot as u64 + 1, rows: s.rows }).collect() };
-        let wave = WaveStep { segments,
-            kind: cuteafd_transport::ExpertV2SourceKind::Prefill };
-        let mut media = cuteafd_engine::media::MediaChunk::default();
-        if let Some(request) = self.call.media {
-            let start = self.call.start + unit.rows.start;
-            request.write_chunk(start, start + rows, &mut media)?;
-        }
         let mut lanes = Vec::new();
         let mut planes = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
             let lane = rank.lane.views.slot(unit.slot)?;
             let stream = self.streams[index];
-            let mut uploaded = rank.device.run(|| rank.step.upload(rank.device.library, unit.slot, &meta, true, wave.clone(), stream))?;
-            uploaded.seals = seals.clone();
+            let mut uploaded = rank.device.run(|| rank.step.upload(rank.device.library, unit.slot, &input.meta, true, input.wave.clone(), stream))?;
+            uploaded.seals = input.seals.clone();
             planes.push(uploaded);
             super::forward::embed(self.cfg, rank, &lane, self.table, tokens, stream)?;
-            super::forward::inject_media(self.cfg, rank, &lane, &media, rows, stream)?;
+            super::forward::inject_media(self.cfg, rank, &lane, &input.media, rows, stream)?;
             lanes.push(lane);
         }
         self.units[unit.index] = Some(UnitState { lanes, planes, wave: None });
@@ -223,7 +257,9 @@ impl PrefillHooks for MusePrefill<'_, '_, '_> {
         let (cfg, ranks) = (self.cfg, self.ranks);
         let state = self.units.get_mut(unit.index).and_then(Option::as_mut).context("Muse prefill unit not begun")?;
         for (index, rank) in ranks.iter().enumerate() {
-            let device = rank.device_with(cfg, self.streams[index], &state.lanes[index]);
+            let member = self.prepared.map(|scope| scope.rank_member(index, unit.index)).transpose()?;
+            let mut device = rank.device_with(cfg, self.streams[index], &state.lanes[index]);
+            device.sealer = member.as_ref().map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer);
             let peer: Option<&mut (dyn PeerExchange + '_)> = match self.peers.get_mut(index) {
                 Some(end) => Some(&mut **end),
                 None => None,
@@ -291,6 +327,66 @@ mod tests {
         assert!(streamed.contains("scoring.record(rank.device.library, offset, &device_logits)"));
         assert!(!streamed.contains("prefill_logits"));
         assert!(end.find("super::forward::head").unwrap() < end.find("scoring.record").unwrap());
+    }
+
+    #[test]
+    fn bms_prepared_inputs_bound_actual_span_and_slot_reuse() -> anyhow::Result<()> {
+        use super::*;
+        // Actual six-Spark admission geometry (2752 rows × 3 live slots).
+        // A mid-page resume creates a fourth logical unit without increasing
+        // live slot capacity; seal bank groups follow unit identity, not slot.
+        let prefill = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(6, Default::default(), Default::default())?;
+        let (unit, waves, span) = (prefill.unit_rows as usize, prefill.waves as usize, prefill.span_rows as usize);
+        assert_eq!((unit, waves, span), (2752, 3, 8256));
+        let pages = (0..(63 + span).div_ceil(64) as u32).collect::<Vec<_>>();
+        let tokens = (0..span as u32).collect::<Vec<_>>();
+        let mut call = PrefillCall { packed: Vec::new(), request: 1, slot: 0, start: 63, tokens: &tokens,
+            pages: &pages, ring_rows: 2112, slots: 1, logit_rows: 1, media: None, scoring: None };
+        let units = call_units(call.start, span, unit, waves, true)?.into_iter().enumerate().map(|(index, rows)| Unit {
+            index, sequence: 0, rows, layers: 0..32, slot: index % waves, segments: Vec::new(), barrier: false,
+        }).collect::<Vec<_>>();
+        assert!(units.len() > waves);
+        let inputs = prepare_inputs(&call, &units, unit, span, true)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for input in &inputs {
+            for seal in input.seals.as_ref().unwrap().lists().into_iter().flatten() {
+                assert!(seen.insert(seal.unit));
+            }
+        }
+        let banks = cuteafd_core::BmsPreparedSealBanks::new(1, span)?;
+        assert!(seen.len() as u64 * 8 <= banks.prefill_bytes);
+        assert!(prepare_inputs(&call, &units, unit, span - 1, true).is_err());
+        call.slot = 1;
+        assert!(prepare_inputs(&call, &units, unit, span, true).is_err());
+        call.slot = 0;
+        call.pages = &pages[..pages.len() - 1];
+        assert!(prepare_inputs(&call, &units, unit, span, true).is_err());
+        call.pages = &pages;
+        assert!(prepare_inputs(&call, &units, unit, span, true).is_ok(), "host refusal did not consume the plan");
+        Ok(())
+    }
+
+    #[test]
+    fn bms_prepared_packed_input_uses_one_writer_origin() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::prefill_packing::{plan, Limits};
+        let chunks = [(0, 65), (64, 65)];
+        let segments = plan(&chunks, &Limits { rows: 256, chunk_rows: 256, max_context: 256, taps: None })?;
+        let pages0 = [11, 12]; let pages1 = [21, 22, 23];
+        let packed = [StepSequence { slot: 0, start: 0, rows: 65, pages: &pages0 },
+            StepSequence { slot: 1, start: 64, rows: 65, pages: &pages1 }].into_iter().zip(segments).collect();
+        let tokens = (0..130).collect::<Vec<u32>>();
+        let mut call = PrefillCall { packed, request: 0, slot: 0, start: 0, tokens: &tokens,
+            pages: &[], ring_rows: 2112, slots: 2, logit_rows: 0, media: None, scoring: None };
+        let units = [Unit { index: 0, sequence: 0, rows: 0..130, layers: 0..32, slot: 0, segments: Vec::new(), barrier: false }];
+        let inputs = prepare_inputs(&call, &units, 256, 256, true)?;
+        assert_eq!(inputs.len(), 1);
+        let [before, after] = inputs[0].seals.as_ref().unwrap().lists();
+        assert!(after.is_empty());
+        assert_eq!(before.iter().map(|s| s.start).collect::<Vec<_>>(), [0, 65]);
+        call.packed[1].0.slot = 0;
+        assert!(prepare_inputs(&call, &units, 256, 256, true).is_err());
+        Ok(())
     }
 
     /// BMS calls cut units the seal rule accepts: every unit but the last ends on a page
