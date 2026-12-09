@@ -28,7 +28,10 @@ impl GlmDflashPhysicalLayout {
         Self::read_tp_with_config(snapshot, &cfg, representation, capacity, sm_count, fp8_mode, kv_cache, rank, ranks)
     }
 
-    /// Reuse a validated launch config; still validate the actual checkpoint's headers.
+    /// Reuse a snapshot-bound validated launch config; still validate the checkpoint's headers.
+    /// Caller must pass the configuration read from this exact snapshot: header shapes
+    /// alone do not validate config-only fields (window, taps, block, causal semantics).
+    /// Qwen's ParsedDrafter::require_snapshot enforces this at the launch boundary.
     pub fn read_tp_with_config(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
         capacity: GlmDraftCapacity, sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>,
         rank: usize, ranks: usize) -> Result<Self> {
