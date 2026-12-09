@@ -106,12 +106,14 @@ KV_BMS_LAUNCH_ROWS_OWNER = "kv bms launch rows"
 KV_BMS_SEAL_LIST_OWNER = "kv bms seal list"
 KV_BMS_STAGING_SLOTS_OWNER = "kv bms staging slots"
 KV_BMS_MARK_SEGMENTS_OWNER = "kv bms mark segments"
+RHT128_SIGN_TABLES_OWNER = "rht128-sign-tables"
 KNOWN_BMS_OWNERS: tuple[str, ...] = (
     KV_BMS_STAGING_OWNER,
     KV_BMS_LAUNCH_ROWS_OWNER,
     KV_BMS_SEAL_LIST_OWNER,
     KV_BMS_STAGING_SLOTS_OWNER,
     KV_BMS_MARK_SEGMENTS_OWNER,
+    RHT128_SIGN_TABLES_OWNER,
 )
 
 BYTE_SIZE_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,6})?(?:B|MB|GB|MiB|GiB)?$")
@@ -272,8 +274,8 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_baseline="i8",
         allowed_baselines=("i8", "bf16", "fp8", "i8:i4", "i4"),
         default_bms="i4m",
-        supported_bms=("i4m", "i8:i4m"),
-        rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        supported_bms=("i4m", "i8:i4m", "i4mr"),
+        rotated_refusal_formats=("i8:i4mr",),
         draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
@@ -686,6 +688,7 @@ class ArmSpec:
     stop_command: list[str]
     launch_env: dict[str, str]
     expected_bms_owners: list[str] = field(default_factory=list)
+    forbidden_bms_owners: list[str] = field(default_factory=list)
     fallback_cleanup_commands: list[list[str]] = field(default_factory=list)
     # A G10 `--golden-control-format` arm: its verdict and errors are reported, never gated; its
     # cleanup gates like every arm's, and the run stops if its server outlives its stop.
@@ -773,6 +776,8 @@ class BmsQualPlan:
     # launch. `command`: an external golden command replaces the HTTP reference.
     golden_reference: str = "matched"
     golden_control_format: str | None = None
+    allow_rotated_bms: bool = False
+    boundary_reasoning_effort: str | None = None
 
 
 GOLDEN_REFERENCE_MODES: tuple[str, ...] = ("exact", "matched")
@@ -835,7 +840,21 @@ def resolve_host_role_provenance(host_role: str, *, exclusive: bool = False) -> 
     )
 
 
-def parse_bms_formats(raw_formats: str | None, spec: FamilyKvSpec) -> list[str]:
+def expected_bms_owners_for_format(kv_format: str, *, is_bms: bool) -> tuple[list[str], list[str]]:
+    """Returns `(required_owners, forbidden_owners)` for `/v1/memory` auditing of `kv_format`."""
+    if not is_bms:
+        return [], [RHT128_SIGN_TABLES_OWNER]
+    if kv_format == "i4mr":
+        return [KV_BMS_STAGING_OWNER, RHT128_SIGN_TABLES_OWNER], []
+    return [KV_BMS_STAGING_OWNER], [RHT128_SIGN_TABLES_OWNER]
+
+
+def parse_bms_formats(
+    raw_formats: str | None,
+    spec: FamilyKvSpec,
+    *,
+    allow_rotated_bms: bool = False,
+) -> list[str]:
     """Parses and validates one or more candidate BMS formats against the family's KV contract."""
     if raw_formats is None or not raw_formats.strip():
         return [spec.default_bms]
@@ -844,11 +863,19 @@ def parse_bms_formats(raw_formats: str | None, spec: FamilyKvSpec) -> list[str]:
         raise ValueError("--bms-format cannot be empty")
     if len(set(parts)) != len(parts):
         raise ValueError(f"duplicate BMS format(s) in --bms-format: {parts}")
+    allowed = list(spec.supported_bms)
+    if (
+        allow_rotated_bms
+        and spec.attention_kind == "gqa"
+        and "i4mr" in spec.rotated_refusal_formats
+        and "i4mr" not in allowed
+    ):
+        allowed.append("i4mr")
     for fmt in parts:
-        if fmt not in spec.supported_bms:
+        if fmt not in allowed:
             raise ValueError(
                 f"BMS format {fmt!r} is unsupported for {spec.family} ({spec.kv_key}); "
-                f"supported BMS formats: {list(spec.supported_bms)}"
+                f"supported BMS formats: {allowed}"
             )
     return parts
 
@@ -1630,6 +1657,7 @@ def _build_g8_refusal_checks(
     primary_bms: str,
     nonce_seed: str,
     live_fail_closed: bool,
+    bms_formats: Sequence[str] = (),
 ) -> list[FailClosedCheckSpec]:
     """Builds exact verbatim fail-closed refusal checks for G8."""
     run_sh = str(repo_root / "run.sh")
@@ -1643,7 +1671,11 @@ def _build_g8_refusal_checks(
     cache_label = "GQA" if spec.attention_kind == "gqa" else "MLA"
 
     # 1. Rotated BMS refusal (`i4mr`, `i8:i4mr` for GQA; `i4mr` for MLA per RFC C7).
+    # In private `--allow-rotated-bms` qualification, skip the actively qualified rotated format
+    # while keeping every other rotated format (such as `i8:i4mr`) fail-closed.
     for rot_fmt in spec.rotated_refusal_formats:
+        if rot_fmt in bms_formats:
+            continue
         safe_id = rot_fmt.replace(":", "_")
         patterns = [
             f"{spec.kv_key}={rot_fmt} is not a {spec.canonical_family} KV cache format",
@@ -1884,8 +1916,12 @@ def build_bms_qual_plan(
     """Validates all CLI inputs and constructs the complete deterministic BMS B5 qualification plan."""
     spec = resolve_family_spec(args.family)
     host_role_prov = resolve_host_role_provenance(args.host_role, exclusive=bool(args.exclusive))
+    allow_rotated_bms = bool(getattr(args, "allow_rotated_bms", False))
+    boundary_reasoning_effort = getattr(args, "boundary_reasoning_effort", None)
+    if boundary_reasoning_effort is not None:
+        boundary_reasoning_effort = str(boundary_reasoning_effort).strip() or None
     stages = parse_stages(args.stages)
-    bms_formats = parse_bms_formats(args.bms_format, spec)
+    bms_formats = parse_bms_formats(args.bms_format, spec, allow_rotated_bms=allow_rotated_bms)
     baseline_format = resolve_baseline_format(args.baseline_format, spec)
     batch_widths = parse_batch_widths(args.batch_widths)
     golden_prompt_lens = parse_golden_prompt_lens(args.golden_prompt_lens)
@@ -1972,6 +2008,21 @@ def build_bms_qual_plan(
         peer_ips_override=args.peer_ips,
         api_key_file_override=args.api_key_file,
     )
+    if (
+        spec.family == "qwen3_8"
+        and "i4mr" in bms_formats
+        and not allow_rotated_bms
+        and (
+            (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) != 1)
+            or len(topology.coordinator_gpus) >= 2
+            or topology.spark_count > 0
+            or bool(topology.spark_hosts)
+        )
+    ):
+        raise ValueError(
+            "BMS format 'i4mr' on qwen3_8 is publicly supported on no-Spark 1x RTX only; "
+            "pass --allow-rotated-bms for private multi-GPU/Spark qualification"
+        )
     if "g10-fidelity-memory" in stages:
         require_g10_api_key(
             baseline_format=baseline_format,
@@ -2040,6 +2091,7 @@ def build_bms_qual_plan(
                 extra_env={"CUTEAFD_BENCH_NONCE_SEED": g8_seed},
                 ready_timeout_s=args.ready_timeout_s,
             )
+            req_owners, forbid_owners = expected_bms_owners_for_format(bms_fmt, is_bms=True)
             g8_arms.append(
                 ArmSpec(
                     stage="g8-invariance",
@@ -2058,7 +2110,8 @@ def build_bms_qual_plan(
                     launch_command=dec_cmd,
                     stop_command=dec_stop,
                     launch_env=dec_env,
-                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    expected_bms_owners=list(req_owners),
+                    forbidden_bms_owners=list(forbid_owners),
                     fallback_cleanup_commands=dec_fb,
                 )
             )
@@ -2095,7 +2148,8 @@ def build_bms_qual_plan(
                         launch_command=sp_cmd,
                         stop_command=sp_stop,
                         launch_env=sp_env,
-                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        expected_bms_owners=list(req_owners),
+                        forbidden_bms_owners=list(forbid_owners),
                         fallback_cleanup_commands=sp_fb,
                     )
                 )
@@ -2107,6 +2161,7 @@ def build_bms_qual_plan(
             primary_bms=bms_formats[0],
             nonce_seed=nonce_seed,
             live_fail_closed=bool(getattr(args, "live_fail_closed", False)),
+            bms_formats=bms_formats,
         )
 
     g9_arms: list[ArmSpec] = []
@@ -2116,6 +2171,7 @@ def build_bms_qual_plan(
         pair_seeds["g9-prefix-host"] = [g9_seed]
         for bms_fmt in bms_formats:
             safe_fmt = bms_fmt.replace(":", "_")
+            g9_req_owners, g9_forbid_owners = expected_bms_owners_for_format(bms_fmt, is_bms=True)
             if use_chunk1_ref:
                 ref_pairs: list[tuple[str, str]] = [
                     *_kv_launch_pairs(spec, bms_fmt),
@@ -2153,7 +2209,8 @@ def build_bms_qual_plan(
                         launch_command=ref_cmd,
                         stop_command=ref_stop,
                         launch_env=ref_env,
-                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        expected_bms_owners=list(g9_req_owners),
+                        forbidden_bms_owners=list(g9_forbid_owners),
                         fallback_cleanup_commands=ref_fb,
                     )
                 )
@@ -2194,7 +2251,8 @@ def build_bms_qual_plan(
                     launch_command=hc_cmd,
                     stop_command=hc_stop,
                     launch_env=hc_env,
-                    expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                    expected_bms_owners=list(g9_req_owners),
+                    forbidden_bms_owners=list(g9_forbid_owners),
                     fallback_cleanup_commands=hc_fb,
                 )
             )
@@ -2236,6 +2294,7 @@ def build_bms_qual_plan(
                 stop_command=b_stop,
                 launch_env=b_env,
                 expected_bms_owners=[],
+                forbidden_bms_owners=[RHT128_SIGN_TABLES_OWNER],
                 fallback_cleanup_commands=b_fb,
             )
         )
@@ -2247,7 +2306,7 @@ def build_bms_qual_plan(
         for golden_fmt, control in golden_formats:
             safe_fmt = golden_fmt.replace(":", "_")
             arm_id = f"g10-control-{safe_fmt}" if control else f"g10-bms-{safe_fmt}"
-            owners = [] if control else [KV_BMS_STAGING_OWNER]
+            owners, forbid_owners = expected_bms_owners_for_format(golden_fmt, is_bms=not control)
             batch_pairs = [
                 *_kv_launch_pairs(spec, golden_fmt),
                 ("SPECULATOR", "off"),
@@ -2299,6 +2358,7 @@ def build_bms_qual_plan(
                         stop_command=n1_stop,
                         launch_env=n1_env,
                         expected_bms_owners=list(owners),
+                        forbidden_bms_owners=list(forbid_owners),
                         fallback_cleanup_commands=n1_fb,
                         golden_control=control,
                     )
@@ -2335,6 +2395,7 @@ def build_bms_qual_plan(
                     stop_command=c_stop,
                     launch_env=c_env,
                     expected_bms_owners=list(owners),
+                    forbidden_bms_owners=list(forbid_owners),
                     fallback_cleanup_commands=c_fb,
                     golden_control=control,
                 )
@@ -2408,6 +2469,7 @@ def build_bms_qual_plan(
                 stop_command=b_stop,
                 launch_env=b_env,
                 expected_bms_owners=[],
+                forbidden_bms_owners=[RHT128_SIGN_TABLES_OWNER],
                 fallback_cleanup_commands=b_fb,
             )
             cand_arms: list[ArmSpec] = []
@@ -2426,6 +2488,7 @@ def build_bms_qual_plan(
                     extra_env={"CUTEAFD_BENCH_NONCE_SEED": pseed},
                     ready_timeout_s=args.ready_timeout_s,
                 )
+                cand_req_owners, cand_forbid_owners = expected_bms_owners_for_format(bms_fmt, is_bms=True)
                 cand_arms.append(
                     ArmSpec(
                         stage="g11-matched-ab",
@@ -2444,7 +2507,8 @@ def build_bms_qual_plan(
                         launch_command=c_cmd,
                         stop_command=c_stop,
                         launch_env=c_env,
-                        expected_bms_owners=[KV_BMS_STAGING_OWNER],
+                        expected_bms_owners=list(cand_req_owners),
+                        forbidden_bms_owners=list(cand_forbid_owners),
                         fallback_cleanup_commands=c_fb,
                     )
                 )
@@ -2541,6 +2605,8 @@ def build_bms_qual_plan(
         memory_leak_tolerance_bytes=args.memory_leak_tolerance_bytes,
         golden_reference=golden_reference,
         golden_control_format=golden_control_format,
+        allow_rotated_bms=allow_rotated_bms,
+        boundary_reasoning_effort=boundary_reasoning_effort,
     )
 
 
@@ -2670,6 +2736,7 @@ def calibrate_boundary_prompt(
     prompt_len: int,
     *,
     max_calibration_steps: int = 16,
+    reasoning_effort: str | None = None,
 ) -> tuple[dict[str, Any], bool, int, int]:
     """Finds a deterministic prompt whose server-reported `usage.prompt_tokens` equals `prompt_len`.
 
@@ -2686,10 +2753,14 @@ def calibrate_boundary_prompt(
 
     for _ in range(max(1, max_calibration_steps)):
         bp = build_boundary_prompt(seed, prompt_len, filler_tokens=cur_filler)
+        chat_kwargs: dict[str, Any] = {}
+        if reasoning_effort is not None:
+            chat_kwargs["reasoning_effort"] = reasoning_effort
         reply = client.chat_completion_greedy(
             model=served_model,
             messages=[{"role": "user", "content": bp["prompt"]}],
             max_tokens=1,
+            **chat_kwargs,
         )
         attempts += 1
         actual_pt = int(reply["prompt_tokens"])
@@ -2744,12 +2815,25 @@ class GoldenBoundaryUnreachable(ValueError):
     """A requested golden length outside the short classes sits below the template's floor."""
 
 
-def measure_boundary_prompt_floor(client: ServeHttpClient, served_model: str, seed: str, prompt_len: int) -> int:
+def measure_boundary_prompt_floor(
+    client: ServeHttpClient,
+    served_model: str,
+    seed: str,
+    prompt_len: int,
+    *,
+    reasoning_effort: str | None = None,
+) -> int:
     """The fewest prompt tokens a boundary prompt renders to on the served chat template: the
     prompt with no filler, as `usage.prompt_tokens` reports it."""
     bp = build_boundary_prompt(seed, prompt_len, filler_tokens=0)
+    chat_kwargs: dict[str, Any] = {}
+    if reasoning_effort is not None:
+        chat_kwargs["reasoning_effort"] = reasoning_effort
     reply = client.chat_completion_greedy(
-        model=served_model, messages=[{"role": "user", "content": bp["prompt"]}], max_tokens=1
+        model=served_model,
+        messages=[{"role": "user", "content": bp["prompt"]}],
+        max_tokens=1,
+        **chat_kwargs,
     )
     return int(reply["prompt_tokens"])
 
@@ -3410,6 +3494,7 @@ def audit_bms_memory_ledger(
     payload: Mapping[str, Any],
     *,
     require_bms_owners: Sequence[str] = (),
+    forbid_bms_owners: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Validates `other_bytes == 0` across every device & stage and single-counted BMS owners."""
     stages, source = _extract_memory_stages(payload)
@@ -3417,6 +3502,7 @@ def audit_bms_memory_ledger(
     device_other_bytes: dict[str, int | None] = {}
     device_kv_bytes: dict[str, int] = {}
     bms_owners_by_device: dict[str, dict[str, list[int]]] = {}
+    bms_owners_by_stage: dict[str, list[tuple[str, dict[str, list[int]]]]] = {}
 
     if not stages:
         violations.append(f"memory ledger has no device rows (source={source})")
@@ -3438,6 +3524,7 @@ def audit_bms_memory_ledger(
     devices_checked = 0
     multi_stage = len(stages) > 1
     for stage_name, devices in stages:
+        stage_entries = bms_owners_by_stage.setdefault(stage_name, [])
         for idx, row in enumerate(devices):
             devices_checked += 1
             dev_name = str(row.get("device") or f"device_{idx}")
@@ -3473,7 +3560,11 @@ def audit_bms_memory_ledger(
                 if _is_bms_owner_name(scope):
                     bms_map.setdefault(scope, []).append(nbytes)
             if bms_map:
-                bms_owners_by_device[dev_name] = bms_map
+                stage_entries.append((dev_name, bms_map))
+                bms_owners_by_device[dev_name] = {
+                    owner_name: list(hits)
+                    for owner_name, hits in sorted(bms_map.items())
+                }
                 for owner_name, hits in sorted(bms_map.items()):
                     if len(hits) > 1:
                         violations.append(
@@ -3481,6 +3572,8 @@ def audit_bms_memory_ledger(
                         )
                     elif hits[0] <= 0:
                         violations.append(f"{dev_key}: BMS owner `{owner_name}` has non-positive bytes ({hits[0]})")
+            else:
+                bms_owners_by_device.pop(dev_name, None)
 
     pinned_tracked: int | None = None
     top_pinned = payload.get("pinned")
@@ -3489,9 +3582,24 @@ def audit_bms_memory_ledger(
 
     if require_bms_owners:
         for req in require_bms_owners:
-            matching_devs = [dev for dev, owners in bms_owners_by_device.items() if req in owners]
-            if not matching_devs:
-                violations.append(f"missing required BMS memory owner `{req}` across all devices")
+            for stage_name, stage_entries in bms_owners_by_stage.items():
+                matching_devs = [dev for dev, owners in stage_entries if req in owners]
+                if not matching_devs:
+                    stage_suffix = f" in stage `{stage_name}`" if multi_stage else ""
+                    violations.append(
+                        f"missing required BMS memory owner `{req}` across all devices{stage_suffix}"
+                    )
+
+    if forbid_bms_owners:
+        for forb in forbid_bms_owners:
+            matching_devs = [
+                (f"{stage_name}:{dev}" if multi_stage else dev, owners[forb])
+                for stage_name, stage_entries in bms_owners_by_stage.items()
+                for dev, owners in stage_entries
+                if forb in owners and any(v > 0 for v in owners[forb])
+            ]
+            if matching_devs:
+                violations.append(f"forbidden BMS memory owner `{forb}` present on devices: {matching_devs}")
 
     bms_staging_total = sum(
         sum(vals)
@@ -4345,9 +4453,10 @@ class ServeHttpClient:
         model: str,
         messages: Sequence[Mapping[str, Any]],
         max_tokens: int,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         """Executes one deterministic greedy completion (streaming SSE with plain-JSON fallback)."""
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
             "temperature": 0.0,
@@ -4358,6 +4467,8 @@ class ServeHttpClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -4882,8 +4993,12 @@ def _run_concurrent_width(
     *,
     width: int,
     max_tokens: int,
+    reasoning_effort: str | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatches prompts at concurrency `width` (replicated to fill width) and returns one record per unique prompt."""
+    chat_kwargs: dict[str, Any] = {}
+    if reasoning_effort is not None:
+        chat_kwargs["reasoning_effort"] = reasoning_effort
     if width <= 1:
         records: list[dict[str, Any]] = []
         for pspec in prompts:
@@ -4891,6 +5006,7 @@ def _run_concurrent_width(
                 model=served_model,
                 messages=[{"role": "user", "content": pspec["prompt"]}],
                 max_tokens=max_tokens,
+                **chat_kwargs,
             )
             records.append(
                 {
@@ -4909,6 +5025,7 @@ def _run_concurrent_width(
             model=served_model,
             messages=[{"role": "user", "content": pspec["prompt"]}],
             max_tokens=max_tokens,
+            **chat_kwargs,
         )
         return {
             "id": pspec["id"],
@@ -4999,7 +5116,7 @@ def run_g8_invariance_stage(
                 served_model = client.get_model_id()
                 mem_before = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
+                    require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 if arm.role == "decode_ref":
                     by_width: dict[str, list[dict[str, Any]]] = {}
@@ -5228,7 +5345,7 @@ def run_g9_prefix_host_stage(
                 served_model = client.get_model_id()
                 mem_before = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
+                    require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 if arm.role == "chunk1_ref":
                     ref_reply = client.chat_completion_greedy(
@@ -5244,7 +5361,7 @@ def run_g9_prefix_host_stage(
                     }
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
-                        require_bms_owners=arm.expected_bms_owners,
+                        require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                     )
                     leak_audit = check_bms_memory_leak(
                         mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
@@ -5360,7 +5477,7 @@ def run_g9_prefix_host_stage(
 
                 mem_after = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
+                    require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
@@ -5628,7 +5745,7 @@ def run_g10_fidelity_memory_stage(
                     served_model = client.get_model_id()
                     mem_before = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
-                        require_bms_owners=arm.expected_bms_owners,
+                        require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                     )
 
                     if arm.role == "golden_n1_ref":
@@ -5660,7 +5777,11 @@ def run_g10_fidelity_memory_stage(
                         ]
                         floor_tokens = (
                             measure_boundary_prompt_floor(
-                                client, served_model, g10_seed, max(chk.prompt_len for chk in n1_checks)
+                                client,
+                                served_model,
+                                g10_seed,
+                                max(chk.prompt_len for chk in n1_checks),
+                                reasoning_effort=plan.boundary_reasoning_effort,
                             )
                             if n1_checks
                             else 0
@@ -5668,7 +5789,11 @@ def run_g10_fidelity_memory_stage(
                         chosen = template_aware_boundaries([chk.prompt_len for chk in n1_checks], floor_tokens)
                         calibrated = {
                             chk.prompt_len: calibrate_boundary_prompt(
-                                client, served_model, g10_seed, chosen[chk.prompt_len]
+                                client,
+                                served_model,
+                                g10_seed,
+                                chosen[chk.prompt_len],
+                                reasoning_effort=plan.boundary_reasoning_effort,
                             )
                             for chk in n1_checks
                         }
@@ -5686,14 +5811,18 @@ def run_g10_fidelity_memory_stage(
                             served_model = client.get_model_id()
                             mem_before = audit_bms_memory_ledger(
                                 client.get_memory_snapshot(),
-                                require_bms_owners=arm.expected_bms_owners,
+                                require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                             )
                         for chk in n1_checks:
                             bp, cal_matched, cal_pt, cal_attempts = calibrated[chk.prompt_len]
+                            n1_chat_kwargs: dict[str, Any] = {}
+                            if plan.boundary_reasoning_effort is not None:
+                                n1_chat_kwargs["reasoning_effort"] = plan.boundary_reasoning_effort
                             r_n1 = client.chat_completion_greedy(
                                 model=served_model,
                                 messages=[{"role": "user", "content": bp["prompt"]}],
                                 max_tokens=min(32, plan.max_tokens),
+                                **n1_chat_kwargs,
                             )
                             rec_n1 = {
                                 "id": bp["id"],
@@ -5713,7 +5842,7 @@ def run_g10_fidelity_memory_stage(
                             }
                         mem_after = audit_bms_memory_ledger(
                             client.get_memory_snapshot(),
-                            require_bms_owners=arm.expected_bms_owners,
+                            require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                         )
                         leak_audit = check_bms_memory_leak(
                             mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
@@ -5790,6 +5919,7 @@ def run_g10_fidelity_memory_stage(
                                     [bp],
                                     width=chk.batch_n,
                                     max_tokens=min(32, plan.max_tokens),
+                                    reasoning_effort=plan.boundary_reasoning_effort,
                                 )
                                 batch_rec = batch_records[0]
                                 batch_mode_meta = {
@@ -5829,7 +5959,7 @@ def run_g10_fidelity_memory_stage(
 
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
-                        require_bms_owners=arm.expected_bms_owners,
+                        require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                     )
                     leak_audit = check_bms_memory_leak(
                         mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
@@ -5972,7 +6102,7 @@ def run_g11_matched_ab_stage(
                 served_model = client.get_model_id()
                 mem_before = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
+                    require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
 
                 # 1 untimed warm-up request (excluded from timed metrics per AGENTS.md).
@@ -6036,7 +6166,7 @@ def run_g11_matched_ab_stage(
 
                 mem_after = audit_bms_memory_ledger(
                     client.get_memory_snapshot(),
-                    require_bms_owners=arm.expected_bms_owners,
+                    require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
@@ -6610,6 +6740,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--bms-format",
         default=None,
         help="Candidate BMS format(s), comma-separated (default: family default, e.g. i4m or i8:i4m)",
+    )
+    parser.add_argument(
+        "--allow-rotated-bms",
+        action="store_true",
+        help="Private qualification opt-in for rotated i4mr on GQA families (keeps i8:i4mr refused and requires rht128-sign-tables owner)",
+    )
+    parser.add_argument(
+        "--boundary-reasoning-effort",
+        default=None,
+        help="Optional reasoning_effort sent on G10 HTTP boundary calibration/N=1/batch prompts (e.g. 'medium' for Qwen3.8 so 64/65 calibrate)",
     )
     parser.add_argument(
         "--baseline-format",

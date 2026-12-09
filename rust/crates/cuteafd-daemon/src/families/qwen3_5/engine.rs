@@ -184,15 +184,20 @@ impl<'a> DenseEngine<'a> {
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
         serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
+        let ranks = 1 + usize::from(peer_programs.is_some());
+        let allow_public_i4mr = cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+            &cfg, kv_format, ranks,
+        );
         Self::with_owners_inner(
             library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
-            kv_format, serving, verify_check, decode_graphs, peer_programs, false,
+            kv_format, serving, verify_check, decode_graphs, peer_programs, allow_public_i4mr,
         )
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
-    /// [`Self::with_prefix`] / [`Self::with_owners`] fail-closed (`NeedsBmsRollout`) and keeping
-    /// `i8:i4mr` and native MTP refused everywhere. Compiled only with `--features bms-rht128-candidate`.
+    /// Private BMS candidate constructor admitting rotated `i4mr` for still-private dense Qwen
+    /// geometries/topologies (`qwen3_5` 9B, `2×RTX`) while [`Self::with_owners`] publicly serves
+    /// only `1×RTX` `qwen3_8` `i4mr` and keeps `i8:i4mr` and native MTP refused everywhere.
+    /// Compiled only with `--features bms-rht128-candidate`.
     #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn with_bms_candidate_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,

@@ -223,6 +223,28 @@ pub fn host_prefix_geometry_for_kv(cfg: &Qwen35Config, kv: cuteafd_core::GqaRowS
         draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
+/// True iff `cfg` matches the dense `qwen3_8` 27B geometry (`H=5120, I=17408, heads=24, GDN=48`,
+/// `kv_heads=4, head_dim=256`) that passed Wave 1 physical `i4mr` qualification (#493).
+/// Keeps `qwen3_5` 9B (`H=4096, I=12288, heads=16, GDN=32`) strictly excluded.
+pub fn is_qwen38_geometry(cfg: &Qwen35Config) -> bool {
+    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads, cfg.kv_heads, cfg.head_dim)
+        == (5120, 17408, 24, 48, 4, 256)
+}
+
+/// True iff `(cfg, kv, ranks)` is in the Wave 1 publicly promoted rotated-BMS scope (#493):
+/// `1×RTX` dense `qwen3_8` (27B) with uniform `GQA_KV_CACHE=i4mr`.
+/// Every other tuple (`i8:i4mr`, `2×RTX`, `qwen3_5` 9B, etc.) returns `false` and stays
+/// fail-closed (`NeedsBmsRollout`) in default builds.
+pub fn is_public_rht128_i4mr(
+    cfg: &Qwen35Config,
+    kv: cuteafd_core::GqaRowServingLayout,
+    ranks: usize,
+) -> bool {
+    kv == cuteafd_core::GqaRowServingLayout::I4mr
+        && ranks == 1
+        && is_qwen38_geometry(cfg)
+}
+
 /// Every exported BMS program dense Qwen (`qwen35` / `qwen38`) requires for `kv`;
 /// rotated layouts reuse their unrotated base sealer cubins (`unrotated_sealer_base`).
 /// Empty for non-BMS layouts.
@@ -543,7 +565,8 @@ impl NativeBuffers {
 
     pub fn new_for_kv(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
         kv: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
-        Self::new_inner(cfg, None, scratch, slots, marks, kv, false)
+        let allow_rotated_i4mr = is_public_rht128_i4mr(cfg, kv, 1);
+        Self::new_inner(cfg, None, scratch, slots, marks, kv, allow_rotated_i4mr)
     }
 
     /// Private BMS candidate buffer layout admitting rotated `i4mr` while keeping public
@@ -556,8 +579,9 @@ impl NativeBuffers {
     }
 
     /// Buffer layout for one coordinator rank of a multi-GPU layer split, retaining uncompacted
-    /// global HF layer indices from `global_cfg` and `owners`. Public entry point: rotated BMS
-    /// layouts remain fail-closed.
+    /// global HF layer indices from `global_cfg` and `owners`. Public entry point: admits Wave 1
+    /// `1×RTX` `qwen3_8` `i4mr` (`rank == 0` and all layers owned by rank 0); `2×RTX`, `qwen3_5`
+    /// 9B, and `i8:i4mr` stay fail-closed.
     pub fn new_for_owners(
         global_cfg: &Qwen35Config,
         owners: &[usize],
@@ -567,7 +591,9 @@ impl NativeBuffers {
         marks: usize,
         kv: cuteafd_core::GqaRowServingLayout,
     ) -> Result<Self> {
-        Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, false)
+        let single_rank = rank == 0 && owners.iter().all(|&owner| owner == 0);
+        let allow_rotated_i4mr = single_rank && is_public_rht128_i4mr(global_cfg, kv, 1);
+        Self::new_inner(global_cfg, Some((owners, rank)), scratch, slots, marks, kv, allow_rotated_i4mr)
     }
 
     /// Private BMS candidate buffer layout for one coordinator rank of a multi-GPU layer split,
@@ -1044,7 +1070,9 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_cor
 pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     if let Some(bms) = kv.bms_layout() {
-        ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+        let allowed_rotated = prefix == "qwen38" && is_public_rht128_i4mr(cfg, kv, 1);
+        ensure!(!bms.rotated() || allowed_rotated,
+            "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
     }
     validate_program_inventory_inner(cfg, entries, prefix, kv, fp8)
 }

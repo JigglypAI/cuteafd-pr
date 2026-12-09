@@ -36,7 +36,9 @@ fn validate_abi(op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout
 impl DensePrograms {
     pub(crate) fn new(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaRowServingLayout, format: DenseFormat) -> Result<Self> {
         if let Some(bms) = kv_format.bms_layout() {
-            ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+            let allowed_rotated = cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, kv_format, 1);
+            ensure!(!bms.rotated() || allowed_rotated,
+                "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
         }
         Self::new_inner(cfg, programs, kv_format, format)
     }

@@ -102,7 +102,41 @@ impl DenseFacts<'_> {
 
 pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
-    admit_inner(request, budgets, facts, false)
+    let coordinator_ranks: std::collections::BTreeSet<u8> = budgets
+        .iter()
+        .flat_map(|budget| budget.locations.iter())
+        .filter_map(|location| match location.device {
+            Device::Coordinator(rank) => Some(rank),
+            _ => None,
+        })
+        .collect();
+    let coordinator_budgets = budgets
+        .iter()
+        .filter(|budget| {
+            budget
+                .locations
+                .iter()
+                .any(|location| matches!(location.device, Device::Coordinator(_)))
+        })
+        .count();
+    let has_spark_budget = budgets.iter().any(|budget| {
+        budget
+            .locations
+            .iter()
+            .any(|location| matches!(location.device, Device::Spark(_)))
+    });
+    let valid_single_rank0 = !has_spark_budget
+        && coordinator_ranks.len() == 1
+        && coordinator_ranks.contains(&0)
+        && coordinator_budgets == 1
+        && budgets
+            .iter()
+            .any(|budget| budget.locations.contains(&Location::coordinator(0)));
+    let allow_rotated_i4mr = valid_single_rank0
+        && facts.buffers.bms.is_some_and(|bms| {
+            super::is_public_rht128_i4mr(facts.cfg, bms.layout, coordinator_ranks.len())
+        });
+    admit_inner(request, budgets, facts, allow_rotated_i4mr)
 }
 
 /// Private BMS candidate single-GPU admission admitting rotated `i4mr` while keeping public

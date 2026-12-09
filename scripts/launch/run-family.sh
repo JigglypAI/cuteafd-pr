@@ -1690,15 +1690,32 @@ case "$family" in
 esac
 if [[ -n "$p3_check_phase" ]]; then
   p3_check_settings=()
+  p3_check_rtx_needed=0
   while read -r key default _; do
     [[ -z "$(get "$key")" ]] && continue
     release_kv_cache p3_check_value "$key"
     p3_check_settings+=("$key=$p3_check_value")
     [[ "$p3_check_value" == "$default" ]] || p3_candidate=1
+    if [[ "$family" == qwen3_5 && "$key" == GQA_KV_CACHE && "$p3_check_value" == i4mr ]]; then
+      p3_check_rtx_needed=1
+    fi
     if [[ "$family" == qwen3_5 && "$key" == DRAFT_KV_CACHE && "$(get SPECULATOR)" == mtp && "$p3_check_value" != bf16 ]]; then
       p3_candidate=1
     fi
   done < <(family_kv_caches "$family" "$checkpoint_family")
+  if ((p3_check_rtx_needed)); then
+    p3_qwen_rtx="$(get RTX_GPUS auto)"
+    p3_qwen_split="$(get COORDINATOR_SPLIT auto)"
+    p3_qwen_gpus="$(get COORDINATOR_GPUS)"
+    if [[ "$p3_qwen_split" != off && ( "$p3_qwen_rtx" == 2 || "$p3_qwen_split" == heads || "$p3_qwen_gpus" == *,* ) ]]; then
+      p3_check_settings+=("RTX_GPUS=2")
+    elif [[ "$p3_qwen_rtx" == 1 || "$p3_qwen_rtx" == 2 ]]; then
+      p3_check_settings+=("RTX_GPUS=$p3_qwen_rtx")
+    fi
+    if [[ -n "$(get DECODE_ROWS)" ]]; then
+      p3_check_settings+=("DECODE_ROWS=$(get DECODE_ROWS)")
+    fi
+  fi
 fi
 if ((p3_candidate)); then
   kv_check_dir="$(cuteafd_cache_root)/run-config"
@@ -2242,8 +2259,9 @@ if [[ "$family" == muse_spark ]]; then
   release_kv_cache muse_swa_kv SWA_KV_CACHE
   family_args+=(--gqa-kv-cache "$muse_kv_cache" --swa-kv-cache "$muse_swa_kv")
 fi
-# GQA_KV_CACHE: i8 (default), bf16, fp8, K1 integer records, or opt-in unrotated BMS pages
-# (i4m, i8:i4m; rotated i4mr/i8:i4mr stay refused). DRAFT_KV_CACHE stays independent.
+# GQA_KV_CACHE: i8 (default), bf16, fp8, K1 integer records, opt-in unrotated BMS pages
+# (i4m, i8:i4m), or opt-in rotated BMS i4mr (1x RTX Qwen3.8-27B only; 2x RTX, Qwen3.5-9B,
+# and i8:i4mr stay refused). DRAFT_KV_CACHE stays independent.
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
   if [[ "$speculator" == mtp && -z "$(get DRAFT_KV_CACHE)" ]]; then
