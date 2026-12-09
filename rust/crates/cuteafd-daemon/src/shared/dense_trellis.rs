@@ -276,12 +276,14 @@ impl ProjectionLayout {
     }
     pub(crate) fn new(program:&DenseTrellisDispatch<'_>,rows:usize)->Result<Self> {
         let p=program.policy();p.validate_rows(rows)?;
-        Self::with_workspace(p.input,p.output,rows,program.workspace())
+        Self::with_workspace(p.input,p.output,(&p.codebook,p.bits),rows,program.workspace())
     }
-    fn with_workspace(input:usize,output:usize,rows:usize,w:cuteafd_ffi::dense_trellis::DenseTrellisWorkspace)->Result<Self> {
+    /// `codebook` is the core's (native name, bits): it decides the split-K partial rows.
+    fn with_workspace(input:usize,output:usize,codebook:(&str,usize),rows:usize,
+        w:cuteafd_ffi::dense_trellis::DenseTrellisWorkspace)->Result<Self> {
         let layout=if w.partial == 0 && w.fused.is_none() {
             ProjectionScratchLayout::new_static(input,output,rows)?
-        } else { ProjectionScratchLayout::new_with_fused(input,output,rows,w.fused.is_some())? };
+        } else { ProjectionScratchLayout::for_exact_core(input,output,rows,w.fused.is_some(),codebook.0,codebook.1)? };
         ensure!([("rotated",w.rotated),("table",w.pointer_table),("scales",w.block_scales),
             ("partial",w.partial),(if w.partial == 0 {"static accumulator"} else {"accumulator"},w.accumulator)].iter()
             .all(|(name,bytes)|layout.extents.get(name).copied().unwrap_or(0)==*bytes)
@@ -515,10 +517,10 @@ mod retained_tests {
         for rows in [8,16,64] {
             ensure!(rows<=compiled_rows,"sealed package cannot serve draft head rows");
             let own=geometry(rows).workspace()?;
-            let layout=ProjectionLayout::with_workspace(input,output,rows,own)?;
+            let layout=ProjectionLayout::with_workspace(input,output,("mcg",6),rows,own)?;
             assert_eq!(layout.extents,ProjectionScratchLayout::new(input,output,rows)?.extents);
             if rows!=64 {
-                assert!(ProjectionLayout::with_workspace(input,output,rows,target).is_err());
+                assert!(ProjectionLayout::with_workspace(input,output,("mcg",6),rows,target).is_err());
                 assert!(layout.bytes()?<ProjectionScratchLayout::new(input,output,64)?.bytes()?);
             }
         }

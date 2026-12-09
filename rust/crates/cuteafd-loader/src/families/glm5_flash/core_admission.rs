@@ -182,12 +182,16 @@ impl CoreCharges {
         let projection = |body: &[CoreWeightLayout], rows, prefill: bool| -> Result<Option<ProjectionScratchLayout>> {
             let mut result: Option<ProjectionScratchLayout> = None;
             for w in body {
-                let mut layout = ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows, has_fused(w))?;
-                // The A8 scratch serves prefill only; decode slots never charge it.
-                if let Some(&bytes) = a8_bytes.get(&(w.shape[1], w.shape[0],
-                    if w.side == TrellisSide::Input { 2 } else { 1 }, w.bits, w.codebook.native_name(w.bits))).filter(|_| prefill) {
-                    layout = layout.with_a8(bytes)?;
-                }
+                let book = w.codebook.native_name(w.bits);
+                // The A8 scratch serves prefill only; decode slots never charge it. Where the A8
+                // program replaces the exact core, prefill never runs that core; elsewhere the
+                // exact core's split-K partial spans the rows it writes (every row for FITQ).
+                let layout = match a8_bytes.get(&(w.shape[1], w.shape[0],
+                    if w.side == TrellisSide::Input { 2 } else { 1 }, w.bits, book)).filter(|_| prefill) {
+                    Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows, has_fused(w))?
+                        .with_a8(bytes)?,
+                    None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows, has_fused(w), book, w.bits)?,
+                };
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
             }
             Ok(result)
