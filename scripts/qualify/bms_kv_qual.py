@@ -4105,6 +4105,47 @@ def read_api_key(
     return environ.get("CUTEAFD_API_KEY", "").strip()
 
 
+class UnsettledStatsError(RuntimeError):
+    """`/v1/stats` never showed an idle scheduler (`active == 0`, `prefilling == 0`) in time."""
+
+
+STATS_SETTLE_TIMEOUT_S = 30.0
+STATS_SETTLE_POLL_S = 0.05
+
+
+def wait_settled_stats(
+    fetch: Callable[[], Mapping[str, Any]],
+    *,
+    timeout_s: float = STATS_SETTLE_TIMEOUT_S,
+    poll_s: float = STATS_SETTLE_POLL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """The first `/v1/stats` snapshot of an idle scheduler: `active == 0` and `prefilling == 0`.
+
+    A finished stream reaches the client before the scheduler captures its turn snapshot,
+    releases its placement and republishes, so a snapshot read right after a reply can still
+    count that request's pages and marks. Every stats-based check reads through this. Raises
+    `UnsettledStatsError` when no idle snapshot arrives within `timeout_s`, or when the stats
+    publish no integer `active`/`prefilling` (settledness cannot be shown).
+    """
+    deadline = clock() + timeout_s
+    while True:
+        stats = dict(fetch())
+        active, prefilling = stats.get("active"), stats.get("prefilling")
+        if not (_is_nonneg_int(active) and _is_nonneg_int(prefilling)):
+            raise UnsettledStatsError(
+                f"unsettled: /v1/stats publishes no integer active/prefilling (active={active!r}, prefilling={prefilling!r})"
+            )
+        if active == 0 and prefilling == 0:
+            return stats
+        if clock() >= deadline:
+            raise UnsettledStatsError(
+                f"unsettled: /v1/stats still active={active} prefilling={prefilling} after {timeout_s:g}s"
+            )
+        sleep(poll_s)
+
+
 class ServeHttpClient:
     """Stdlib-only HTTP client for CuteAFD serving endpoints."""
 
@@ -4163,6 +4204,10 @@ class ServeHttpClient:
 
     def get_stats(self) -> dict[str, Any]:
         return self.get_json("/v1/stats", timeout=30.0)
+
+    def get_settled_stats(self) -> dict[str, Any]:
+        """`/v1/stats` once the scheduler is idle ([`wait_settled_stats`])."""
+        return wait_settled_stats(self.get_stats)
 
     def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
         path = "/v1/thermal"
@@ -4919,7 +4964,7 @@ def run_g8_invariance_stage(
                         "by_width": by_width,
                     }
                 else:
-                    spec_stats_before = client.get_stats()
+                    spec_stats_before = client.get_settled_stats()
                     spec_records = _run_concurrent_width(
                         client,
                         served_model,
@@ -4927,7 +4972,7 @@ def run_g8_invariance_stage(
                         width=1,
                         max_tokens=plan.max_tokens,
                     )
-                    spec_stats_after = client.get_stats()
+                    spec_stats_after = client.get_settled_stats()
                     spec_activity = extract_speculation_activity(
                         spec_stats_before,
                         spec_stats_after,
@@ -5140,7 +5185,7 @@ def run_g9_prefix_host_stage(
                     }
                     continue
 
-                stats_before = client.get_stats()
+                stats_before = client.get_settled_stats()
                 # Step A: Seed long target prefix.
                 seed_reply = client.chat_completion_greedy(
                     model=served_model,
@@ -5210,7 +5255,7 @@ def run_g9_prefix_host_stage(
                             int(hc_now.get(key) or 0) > int(base_hc.get(key) or 0)
                             for key in ("device_evictions", "stores_completed")
                         )
-                stats_post_evict = client.get_stats()
+                stats_post_evict = client.get_settled_stats()
                 # Step D: Re-submit exact target prefix to trigger host-tier restore.
                 restore_reply = client.chat_completion_greedy(
                     model=served_model,
@@ -5224,7 +5269,7 @@ def run_g9_prefix_host_stage(
                     **restore_reply,
                 }
 
-                stats_after = client.get_stats()
+                stats_after = client.get_settled_stats()
                 hc_metrics = compute_hostcache_metrics(
                     stats_before,
                     stats_after,
@@ -5904,7 +5949,7 @@ def run_g11_matched_ab_stage(
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                 )
-                stats_after = client.get_stats()
+                stats_after = client.get_settled_stats()
                 kv_cap = extract_kv_pool_capacity(stats_after)
                 vram_summary = {
                     "kv_bytes_total": mem_after["kv_bytes_total"],

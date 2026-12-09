@@ -1013,6 +1013,8 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                 pages = 8192 if is_bms else 4096
                 self._send_json(
                     {
+                        "active": 0,
+                        "prefilling": 0,
                         "totals": {
                             "drafted_tokens": drafted,
                             "verified_drafts": verified,
@@ -3642,3 +3644,53 @@ def test_g10_control_server_left_behind_stops_the_run(tmp_path: Path, monkeypatc
         assert results["teardown_ok"] is False
     report = (tmp_path / "out" / "REPORT.md").read_text(encoding="utf-8")
     assert "Endpoint Left Unclean (run stopped):** `True`" in report
+
+
+def test_settled_stats_wait_for_an_idle_scheduler():
+    """A reply reaches the client before its request's pages are released: the stats a check
+    reads are the first snapshot with `active == 0` and `prefilling == 0`."""
+    mod = load_module()
+    snapshots = iter([
+        {"active": 1, "prefilling": 0, "prefix_cache": {"pages": 10, "pages_free": 4, "pages_retained": 3}},
+        {"active": 0, "prefilling": 1, "prefix_cache": {"pages": 10, "pages_free": 4, "pages_retained": 3}},
+        {"active": 0, "prefilling": 0, "prefix_cache": {"pages": 10, "pages_free": 7, "pages_retained": 3}},
+        {"active": 0, "prefilling": 0, "prefix_cache": {"pages": 10, "pages_free": 0, "pages_retained": 0}},
+    ])
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    stats = mod.wait_settled_stats(lambda: next(snapshots), timeout_s=1.0, poll_s=0.05,
+                                   clock=lambda: now[0], sleep=sleep)
+    assert stats["prefix_cache"]["pages_free"] == 7
+    assert sleeps == [0.05, 0.05]
+
+
+def test_unsettled_stats_fail_instead_of_passing():
+    """A scheduler that never goes idle within the bound, or stats without the idle counters,
+    raise `UnsettledStatsError` (the stage fails) rather than yielding a snapshot to check."""
+    mod = load_module()
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    busy = {"active": 1, "prefilling": 0}
+    with pytest.raises(mod.UnsettledStatsError, match=r"unsettled: /v1/stats still active=1 prefilling=0 after 0.2s"):
+        mod.wait_settled_stats(lambda: busy, timeout_s=0.2, poll_s=0.05, clock=lambda: now[0], sleep=sleep)
+    assert now[0] == pytest.approx(0.2)
+    for missing in ({}, {"active": 0}, {"active": "0", "prefilling": 0}, {"active": 0, "prefilling": None}):
+        with pytest.raises(mod.UnsettledStatsError, match="publishes no integer active/prefilling"):
+            mod.wait_settled_stats(lambda: missing, timeout_s=0.2, clock=lambda: now[0], sleep=sleep)
+
+
+def test_every_stage_stats_check_reads_settled_stats():
+    """Stage checks read `/v1/stats` only through `get_settled_stats`; the one raw read left is
+    the eviction progress poll, which compares counters while fillers may still be running."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    raw = [line.strip() for line in source.splitlines() if "client.get_stats()" in line]
+    assert raw == ['hc_now = client.get_stats().get("host_cache")']
+    assert source.count("client.get_settled_stats()") == 6
