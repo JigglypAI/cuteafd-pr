@@ -651,7 +651,18 @@ impl ServeArgs {
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    let ranks = 1 + usize::from(args.split_device.is_some());
+    if args.kv_cache.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+        let allowed = ranks == 1 && args.kv_cache == cuteafd_core::GqaRowServingLayout::I4mr && {
+            let cfg = cuteafd_loader::families::qwen3_5::Qwen35Config::read(&args.snapshot)?;
+            cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(&cfg, args.kv_cache, ranks)
+        };
+        if !allowed {
+            cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+        }
+    } else {
+        cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    }
     if args.kv_cache.bms_layout().is_some() {
         ensure!(args.mtp == 0,
             "dense Qwen GQA_KV_CACHE={} does not support native MTP (RFC #402 C2)", args.kv_cache);
@@ -684,6 +695,12 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| -> Result<()> {
             let header = cuteafd_loader::families::qwen3_5::Qwen35Checkpoint::read(&engine_args.snapshot)?;
+            let worker_ranks = 1 + usize::from(engine_args.split_device.is_some());
+            if !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+                &header.config, engine_args.kv_cache, worker_ranks,
+            ) {
+                cuteafd_core::require_p3d_row_serving("qwen3_5", engine_args.kv_cache, None)?;
+            }
             cuteafd_bench::context::set_family(header.config.family_id());
             let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::open(&engine_args.snapshot)?;
             // SAFETY: library remains loaded until programs, executor and prefix-copy owners drop.

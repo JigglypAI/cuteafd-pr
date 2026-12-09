@@ -14,7 +14,11 @@ use std::path::PathBuf;
 use cuteafd_loader::families::qwen3_5::Qwen35Checkpoint;
 
 fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, String> {
-    use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
+    use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvFormatSet, KvPrecision, PhysicalKvLayout};
+    let parsed = value.parse::<GqaKvFormat>().map_err(|e| e.to_string())?;
+    if parsed == GqaKvFormat::uniform(KvPrecision::I4mr) {
+        return Ok(GqaRowServingLayout::I4mr);
+    }
     let layout = GqaRowServingLayout::parse_unrotated_bms(value).map_err(|e| e.to_string())?;
     let set = KvFormatSet { gqa: Some(layout.format()), ..Default::default() };
     cuteafd_core::require_p3d_kv_serving("qwen3_5", &set, None).map_err(|e| e.to_string())?;
@@ -107,7 +111,12 @@ impl GoldenArgs {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    let header = Qwen35Checkpoint::read(&args.snapshot)?;
+    let cfg = &header.config;
+    let ranks = 1 + usize::from(args.split_device.is_some());
+    if !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(cfg, args.kv_cache, ranks) {
+        cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    }
     if args.kv_cache.bms_layout().is_some() {
         ensure!(!args.packed_mtp && args.mtp_golden.is_none(),
             "dense Qwen GQA_KV_CACHE={} does not support native MTP (RFC #402 C2)", args.kv_cache);
@@ -117,8 +126,6 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let draft_kv_cache = args.resolved_draft_kv_cache();
     let mtp_kv = (args.packed_mtp || args.mtp_golden.is_some())
         .then(|| draft_kv_cache.qwen_mtp()).transpose()?;
-    let header = Qwen35Checkpoint::read(&args.snapshot)?;
-    let cfg = &header.config;
     tracing::info!(hidden = cfg.hidden, layers = cfg.attention.len(), intermediate = cfg.intermediate,
         tensor_contracts = header.tensors.len(), "dense Qwen checkpoint headers validated for qualification");
     if args.check_headers {
@@ -562,5 +569,40 @@ mod tests {
         let crate::cli::Commands::Qwen35Golden(args) = cli.command else { panic!("dense golden not registered") };
         assert_eq!(args.nll_tolerance, 0.01);
         assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
+    }
+
+    #[test]
+    fn wave1_qwen38_i4mr_cli_parses_uniform_only_and_keeps_i8_default_and_draft_refused() {
+        for value in ["i4mr", "i4mr:i4mr"] {
+            let serve = crate::cli::Cli::try_parse_from([
+                "cuteafd", "serve-qwen35", "--snapshot", "/m", "--native-lib", "/lib.so",
+                "--gqa-kv-cache", value,
+            ]).unwrap();
+            let crate::cli::Commands::ServeQwen35(args) = serve.command else { panic!("serve-qwen35") };
+            assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::I4mr, "{value}");
+
+            let golden = crate::cli::Cli::try_parse_from([
+                "cuteafd", "qwen35-golden", "--snapshot", "/m", "--gqa-kv-cache", value,
+            ]).unwrap();
+            let crate::cli::Commands::Qwen35Golden(gargs) = golden.command else { panic!("qwen35-golden") };
+            assert_eq!(gargs.kv_cache, cuteafd_core::GqaRowServingLayout::I4mr, "{value}");
+        }
+        // Mixed rotated i8:i4mr and BMS draft KV stay rejected at CLI parse time.
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-qwen35", "--snapshot", "/m", "--native-lib", "/lib.so",
+            "--gqa-kv-cache", "i8:i4mr",
+        ]).is_err());
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "qwen35-golden", "--snapshot", "/m", "--gqa-kv-cache", "i8:i4mr",
+        ]).is_err());
+        for draft in ["i4m", "i4mr"] {
+            assert!(crate::cli::Cli::try_parse_from([
+                "cuteafd", "serve-qwen35", "--snapshot", "/m", "--native-lib", "/lib.so",
+                "--draft-kv-cache", draft,
+            ]).is_err(), "{draft}");
+            assert!(crate::cli::Cli::try_parse_from([
+                "cuteafd", "qwen35-golden", "--snapshot", "/m", "--draft-kv-cache", draft,
+            ]).is_err(), "{draft}");
+        }
     }
 }

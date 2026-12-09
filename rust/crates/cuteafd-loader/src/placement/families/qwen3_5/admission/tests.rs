@@ -729,3 +729,97 @@ fn rht128_i4mr_global_plan_2rtx_seed_immunity_public_fail_closed_and_candidate_a
     }
     assert_eq!(dual_signs, expected_rht);
 }
+
+#[test]
+fn wave1_public_qwen38_1rtx_i4mr_admits_while_2rtx_9b_i8i4mr_and_mtp_stay_refused() {
+    use cuteafd_core::{GqaRowServingLayout, RHT128_SIGN_TABLES_OWNER};
+    use crate::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+    use crate::placement::families::qwen3_5::{
+        admit, is_public_rht128_i4mr, is_qwen38_geometry, validate_program_inventory,
+    };
+
+    let q35 = Qwen35Config {
+        hidden: 4096, intermediate: 12288, vocab: 64,
+        attention: vec![HybridAttention::Gdn, HybridAttention::Gdn, HybridAttention::Gdn, HybridAttention::Full],
+        heads: 16, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: GdnOutputGate::Silu },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+    };
+    let q38 = Qwen35Config {
+        hidden: 5120, intermediate: 17408, vocab: 64,
+        attention: (0..4).map(|l| if l == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),
+        heads: 24, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: GdnOutputGate::Silu },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+    };
+
+    // 1. Predicate matrix: ONLY (qwen3_8, I4mr, ranks == 1) is publicly unlocked.
+    assert!(!is_qwen38_geometry(&q35));
+    assert!(is_qwen38_geometry(&q38));
+    assert!(is_public_rht128_i4mr(&q38, GqaRowServingLayout::I4mr, 1));
+    assert!(!is_public_rht128_i4mr(&q38, GqaRowServingLayout::I4mr, 2));
+    assert!(!is_public_rht128_i4mr(&q38, GqaRowServingLayout::I8I4mr, 1));
+    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I4mr, 1));
+    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I4mr, 2));
+    assert!(!is_public_rht128_i4mr(&q35, GqaRowServingLayout::I8I4mr, 1));
+
+    // 2. Public NativeBuffers::new_for_kv & new_for_owners accept 1xRTX qwen3_8 i4mr,
+    //    and strictly refuse 9B, 2xRTX owners, and i8:i4mr.
+    let q38_buffers = NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+    let expected_rht = (q38.full_layer_count() * 512) as u64;
+    assert_eq!(q38_buffers.bms.unwrap().rht128_bytes, expected_rht);
+    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 0, 0], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_ok());
+    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 1, 1], 0, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+    assert!(NativeBuffers::new_for_owners(&q38, &[0, 0, 1, 1], 1, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+    assert!(NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
+    assert!(NativeBuffers::new_for_kv(&q35, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+
+    // 3. Public validate_program_inventory advances qwen38 i4mr to manifest lookup
+    //    (failing closed with BmsKernelsNotExported if absent), while refusing qwen35 and i8:i4mr.
+    let missing_err = validate_program_inventory(&q38, &[], "qwen38", GqaRowServingLayout::I4mr, false).unwrap_err();
+    let missing = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+        .expect("qwen38 i4mr must reach manifest check and fail with BmsKernelsNotExported");
+    assert_eq!((missing.family, missing.key, missing.choice), ("qwen3_5", "GQA_KV_CACHE", "i4mr"));
+    assert!(validate_program_inventory(&q38, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
+    assert!(validate_program_inventory(&q38, &[], "qwen38", GqaRowServingLayout::I8I4mr, false).is_err());
+    assert!(validate_program_inventory(&q35, &[], "qwen35", GqaRowServingLayout::I4mr, false).is_err());
+
+    // 4. Public admit accepts 1xRTX qwen3_8 i4mr with exact rht128-sign-tables + other_bytes == 0,
+    //    while refusing 2xRTX budgets, public admit_dual, and native MTP.
+    let (_, weights, _, arena) = fixture();
+    let mut input = facts(&q38, &weights, &q38_buffers, &arena);
+    input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(q38.kv_heads, q38.head_dim) as u64;
+
+    let plan = admit(request(), budgets(), input.clone()).unwrap();
+    let ready = plan.items(Location::coordinator(0)).unwrap();
+    let signs = ready.iter().find(|i| i.group == RHT128_SIGN_TABLES_OWNER)
+        .expect("public 1xRTX qwen3_8 i4mr must charge rht128-sign-tables");
+    assert_eq!(signs.bytes, expected_rht);
+    let bd = crate::placement::reserve::breakdown(
+        "rtx0", cuteafd_core::memory_policy::DeviceKind::Gpu, 96 << 30, 0, &ready,
+    );
+    assert_eq!(bd.other_bytes, 0);
+
+    // Native MTP with i4mr stays strictly refused.
+    let mut mtp_input = input.clone();
+    mtp_input.drafter = Some(DrafterBytes {
+        owned: 4096, weights: ResidentWeights(1024), weight_arena: Some(("qwen3_5/mtp/gpu0", 1280)),
+        pools: vec![4096], gemm_head: false, ..Default::default()
+    });
+    let mtp_err = admit(request(), budgets(), mtp_input).unwrap_err();
+    assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err}");
+
+    // 2xRTX budgets passed to public admit or public admit_dual stay strictly fail-closed (NeedsBmsRollout).
+    let mut dual_budgets = budgets();
+    let mut rtx1 = dual_budgets[0].clone();
+    rtx1.id = "rtx1".into();
+    rtx1.locations = vec![Location::coordinator(1)];
+    dual_budgets.insert(1, rtx1);
+    let dual_admit_err = admit(request(), dual_budgets.clone(), input.clone()).unwrap_err();
+    assert!(dual_admit_err.to_string().contains("BMS page format"), "{dual_admit_err}");
+    let dual_err = super::super::dual::admit_dual(request(), dual_budgets, input).err()
+        .expect("public admit_dual must refuse 2xRTX qwen3_8 i4mr");
+    assert!(dual_err.to_string().contains("BMS page format"), "{dual_err}");
+}

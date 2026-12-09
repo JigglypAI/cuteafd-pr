@@ -2700,6 +2700,8 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "config": ["--config", str(cfg)],
         "wip": ["--wip", "agy-lease-rt"],
         "bms_format": ["--bms-format", "i4m,i8:i4m"],
+        "allow_rotated_bms": ["--allow-rotated-bms"],
+        "boundary_reasoning_effort": ["--boundary-reasoning-effort", "medium"],
         "baseline_format": ["--baseline-format", "fp8"],
         "host_role": ["--host-role", "formal-sm121"],
         "exclusive": ["--exclusive"],
@@ -3854,3 +3856,119 @@ def test_g10_unreachable_long_golden_length_fails_closed(tmp_path: Path, monkeyp
     assert g10["error"]["type"] == "GoldenBoundaryUnreachable"
     assert "[155] unreachable under this template" in g10["error"]["message"]
     assert results["teardown_ok"] is True
+
+
+def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4mr_refused(tmp_path: Path):
+    mod = load_module(launch_report=None)
+    q38 = mod.resolve_family_spec("qwen3_8")
+    q35 = mod.resolve_family_spec("qwen3_5")
+    q4moe = mod.resolve_family_spec("qwen4_moe")
+    glm5 = mod.resolve_family_spec("glm5")
+
+    # Wave 1 public promotion: 1xRTX qwen3_8 accepts i4mr without --allow-rotated-bms while keeping
+    # i8:i4mr refused; still-private families (qwen3_5 9B, qwen4_moe) remain strictly fail-closed.
+    assert mod.parse_bms_formats("i4mr,i4m", q38) == ["i4mr", "i4m"]
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i8:i4mr", q38)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", q35)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", q4moe)
+
+    # Opt-in accepts i4mr on still-private GQA families while keeping i8:i4mr and MLA i4mr refused.
+    assert mod.parse_bms_formats("i4mr,i4m", q35, allow_rotated_bms=True) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i4mr,i4m", q4moe, allow_rotated_bms=True) == ["i4mr", "i4m"]
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i8:i4mr", q38, allow_rotated_bms=True)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i8:i4mr", q35, allow_rotated_bms=True)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", glm5, allow_rotated_bms=True)
+
+    # 1xRTX qwen3_8 builds a full i4mr plan without --allow-rotated-bms.
+    cfg = write_sample_config(tmp_path, model_id="Qwen/Qwen3.8-27B-FP8", port=8797, spark_count=0, rtx_gpus=1)
+    args = mod.build_parser().parse_args([
+        "--family", "qwen3_8", "--config", str(cfg), "--wip", "agy-rht493-qwen38",
+        "--bms-format", "i4mr,i4m", "--baseline-format", "fp8",
+        "--boundary-reasoning-effort", "medium",
+        "--golden-reference", "matched", "--golden-control-format", "fp8",
+        "--stages", "all", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out"),
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+    assert plan.allow_rotated_bms is False
+    assert plan.boundary_reasoning_effort == "medium"
+
+    # 2xRTX qwen3_8 i4mr stays refused unless --allow-rotated-bms is explicitly passed.
+    rtx2_dir = tmp_path / "rtx2"
+    rtx2_dir.mkdir()
+    cfg_2rtx = write_sample_config(rtx2_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8798, spark_count=0, rtx_gpus=2)
+    args_2rtx = mod.build_parser().parse_args([
+        "--family", "qwen3_8", "--config", str(cfg_2rtx), "--wip", "agy-rht493-qwen38",
+        "--bms-format", "i4mr", "--baseline-format", "fp8",
+        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out2"),
+    ])
+    with pytest.raises(ValueError, match="1x RTX only"):
+        mod.build_bms_qual_plan(args_2rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+
+    refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}
+    assert "refuse_rotated_i4mr" not in refusal_ids
+    assert {"refuse_rotated_i8_i4mr", "refuse_draft_i4m", "refuse_native_mtp_with_bms", "refuse_decode_rows_gt_64"} <= refusal_ids
+
+    all_arms = [*plan.g8_arms, *plan.g9_arms, *plan.g10_arms, *plan.g11_arms]
+    for arm in all_arms:
+        if arm.kv_format == "i4mr":
+            assert arm.expected_bms_owners == [mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER]
+            assert arm.forbidden_bms_owners == []
+        elif arm.is_bms:
+            assert arm.expected_bms_owners == [mod.KV_BMS_STAGING_OWNER]
+            assert arm.forbidden_bms_owners == [mod.RHT128_SIGN_TABLES_OWNER]
+        else:
+            assert arm.expected_bms_owners == []
+            assert arm.forbidden_bms_owners == [mod.RHT128_SIGN_TABLES_OWNER]
+
+    # Memory ledger audit requires rht128-sign-tables on i4mr and rejects it on i4m/fp8.
+    with_rht = {
+        "devices": [{
+            "device": "rtx0",
+            "owners": {"other_bytes": 0, "kv_bytes": 1024},
+            "allocations": [
+                {"owner": mod.KV_BMS_STAGING_OWNER, "bytes": 4096},
+                {"owner": mod.RHT128_SIGN_TABLES_OWNER, "bytes": 8192},
+            ],
+        }],
+    }
+    without_rht = {
+        "devices": [{
+            "device": "rtx0",
+            "owners": {"other_bytes": 0, "kv_bytes": 1024},
+            "allocations": [{"owner": mod.KV_BMS_STAGING_OWNER, "bytes": 4096}],
+        }],
+    }
+    assert mod.audit_bms_memory_ledger(with_rht, require_bms_owners=[mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER])["ok"] is True
+    assert mod.audit_bms_memory_ledger(without_rht, require_bms_owners=[mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER])["ok"] is False
+    assert mod.audit_bms_memory_ledger(without_rht, require_bms_owners=[mod.KV_BMS_STAGING_OWNER], forbid_bms_owners=[mod.RHT128_SIGN_TABLES_OWNER])["ok"] is True
+    assert mod.audit_bms_memory_ledger(with_rht, require_bms_owners=[mod.KV_BMS_STAGING_OWNER], forbid_bms_owners=[mod.RHT128_SIGN_TABLES_OWNER])["ok"] is False
+
+
+def test_boundary_reasoning_effort_propagates_to_calibration_and_concurrent_width():
+    mod = load_module(launch_report=None)
+    seen: list[str | None] = []
+
+    class FakeClient:
+        def chat_completion_greedy(self, *, model, messages, max_tokens, reasoning_effort=None):
+            seen.append(reasoning_effort)
+            return {
+                "prompt_tokens": 64,
+                "completion_tokens": 4,
+                "content": "ok",
+                "reasoning_content": "",
+                "finish_reason": "stop",
+                "token_ids": [1, 2, 3, 4],
+            }
+
+    assert mod.measure_boundary_prompt_floor(FakeClient(), "m", "seed", 64, reasoning_effort="medium") == 64
+    bp, matched, pt, _ = mod.calibrate_boundary_prompt(FakeClient(), "m", "seed", 64, reasoning_effort="medium")
+    assert matched is True and pt == 64
+    res = mod._run_concurrent_width(FakeClient(), "m", [bp], width=2, max_tokens=8, reasoning_effort="medium")
+    assert len(res) == 1
+    assert seen == ["medium", "medium", "medium", "medium"]

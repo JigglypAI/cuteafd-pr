@@ -107,7 +107,10 @@ impl FamilyModel for Model {
             return Err(CacheGeometryError::Unsupported { family: "qwen3_5", what: "native whole-layer execution needs one or two RTX ranks" });
         }
         let cfg = &self.header.config;
-        if options.dense_qwen_kv.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+        let allow_rotated_i4mr = crate::placement::families::qwen3_5::is_public_rht128_i4mr(
+            cfg, options.dense_qwen_kv, options.coordinator_ranks,
+        );
+        if options.dense_qwen_kv.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !allow_rotated_i4mr {
             return Err(CacheGeometryError::Unsupported {
                 family: "qwen3_5",
                 what: "rotated BMS KV layout is not supported yet",
@@ -142,11 +145,13 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
     let spark_vision = matches!(report.vision, crate::plan::MediaMode::Spark(Some(_)))
         || (matches!(report.vision, crate::plan::MediaMode::Spark(_)) && report.spark_ranks > 0);
-    cuteafd_core::require_p3d_row_serving("qwen3_5", options.dense_qwen_kv, None)?;
+    let ranks = options.rtx_bytes.len();
+    if !qwen3_5::is_public_rht128_i4mr(cfg, options.dense_qwen_kv, ranks) {
+        cuteafd_core::require_p3d_row_serving("qwen3_5", options.dense_qwen_kv, None)?;
+    }
     if options.dense_qwen_kv.bms_layout().is_some() && options.dense_qwen_mtp {
         anyhow::bail!("dense Qwen BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off or use external dSpark");
     }
-    let ranks = options.rtx_bytes.len();
     ensure!((1..=2).contains(&ranks) && (report.spark_ranks == 0 || spark_vision),
         "dense Qwen needs one or two coordinator GPUs and zero expert Sparks");
     if ranks == 1 && report.requested_attention == Some(crate::placement::AttentionPlacement::Context) {

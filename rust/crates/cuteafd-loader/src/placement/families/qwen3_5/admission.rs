@@ -102,7 +102,12 @@ impl DenseFacts<'_> {
 
 pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
-    admit_inner(request, budgets, facts, false)
+    let coordinator_ranks = budgets.iter().filter(|budget| budget.locations.iter()
+        .any(|location| matches!(location.device, Device::Coordinator(_)))).count();
+    let allow_rotated_i4mr = facts.buffers.bms.is_some_and(|bms| {
+        super::is_public_rht128_i4mr(facts.cfg, bms.layout, coordinator_ranks)
+    });
+    admit_inner(request, budgets, facts, allow_rotated_i4mr)
 }
 
 /// Private BMS candidate single-GPU admission admitting rotated `i4mr` while keeping public

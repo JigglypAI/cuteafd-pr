@@ -247,7 +247,14 @@ def test_family_table_names_every_launchable_family() -> None:
 
 DENSE_CONFIG = {"model_type": "qwen3_5", "text_config": {
     "model_type": "qwen3_5_text", "num_hidden_layers": 32,
+    "hidden_size": 4096, "intermediate_size": 12288, "num_attention_heads": 16, "linear_num_value_heads": 32,
     "layer_types": ["linear_attention"] * 3 + ["full_attention"] + ["linear_attention"] * 28,
+}}
+
+DENSE_27B_CONFIG = {"model_type": "qwen3_5", "text_config": {
+    "model_type": "qwen3_5_text", "num_hidden_layers": 64,
+    "hidden_size": 5120, "intermediate_size": 17408, "num_attention_heads": 24, "linear_num_value_heads": 48,
+    "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16,
 }}
 
 
@@ -923,6 +930,25 @@ if "--resolve-settings-only" in args:
         if draft == "i4" or (draft == "i8" and drafter == "mtp"):
             print("Error: unsupported DRAFT_KV_CACHE",file=sys.stderr)
             sys.exit(2)
+        if model_type == "qwen3_5" and named.get("GQA_KV_CACHE") == "i4mr":
+            text = checkpoint.get("text_config", checkpoint)
+            is_qwen38 = (
+                text.get("hidden_size") == 5120
+                and text.get("intermediate_size") == 17408
+                and text.get("num_attention_heads") == 24
+                and text.get("linear_num_value_heads") == 48
+            )
+            rtx_gpus = int(named.get("RTX_GPUS", "1"))
+            if not (is_qwen38 and rtx_gpus == 1):
+                print("Error: GQA KV cache i4mr is a BMS page format (Design B i4m) that no family serves in this build yet", file=sys.stderr)
+                sys.exit(2)
+            if drafter == "mtp":
+                print("Error: dense Qwen BMS KV cache refuses native MTP (RFC #402 C2)", file=sys.stderr)
+                sys.exit(2)
+            decode_rows = named.get("DECODE_ROWS", "")
+            if decode_rows.isdigit() and int(decode_rows) > 64:
+                print(f"Error: unsupported --decode-rows={decode_rows} for qwen3_5 (supported up to 64)", file=sys.stderr)
+                sys.exit(1)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
@@ -3219,12 +3245,61 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
 
 
-@pytest.mark.parametrize("family", ["qwen4_moe", "qwen3_5"])
-@pytest.mark.parametrize("setting", ["i4mr", "i8:i4mr"])
+@pytest.mark.parametrize("family,setting", [
+    ("qwen4_moe", "i4mr"),
+    ("qwen4_moe", "i8:i4mr"),
+    ("qwen3_5", "i8:i4mr"),
+])
 def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, family, setting):
     config = _qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG
     model = "Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B"
     result = _family_launch_result(tmp_path, config, model, f"SPARK_COUNT=0\nSPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2
     assert f"GQA_KV_CACHE={setting} is not a {family} KV cache format" in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("setting", ["i4mr", "i4mr:i4mr"])
+def test_qwen38_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
+    """#493 Wave 1: 1×RTX dense Qwen3.8-27B accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr),
+    validates via settings-only P3-D preflight, and forwards `--gqa-kv-cache i4mr` to plan and serve."""
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE={setting}\n"
+    result = _family_launch_result(
+        tmp_path,
+        DENSE_27B_CONFIG,
+        "Qwen/Qwen3.8-27B-FP8",
+        keys,
+        extra_args=("--wip", "dense-i4mr-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "cuteafd-p3d-kv-check.config" in result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == "i4mr"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i4mr"
+
+
+@pytest.mark.parametrize("label,config,model,extra_keys,expected_err", [
+    ("qwen35_9b_1rtx", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen38_2rtx", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "RTX_GPUS=2\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen38_coord_pair", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "COORDINATOR_GPUS=0,1\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen38_mtp", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "RTX_GPUS=1\nSPECULATOR=mtp\n", "refuses native MTP"),
+    ("qwen38_decode_rows_128", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "RTX_GPUS=1\nSPECULATOR=off\nDECODE_ROWS=128\n", "supported up to 64"),
+])
+def test_dense_qwen_i4mr_refuses_out_of_scope_tuples_at_p3d_preflight(
+    tmp_path, label, config, model, extra_keys, expected_err
+):
+    """#493 Wave 1: 9B, 2×RTX (RTX_GPUS=2 or COORDINATOR_GPUS=0,1), native MTP, and DECODE_ROWS>64
+    all fail closed during settings-only P3-D preflight before starting or stopping any service."""
+    result = _family_launch_result(
+        tmp_path,
+        config,
+        model,
+        f"SPARK_COUNT=0\nVISION=off\nGQA_KV_CACHE=i4mr\n{extra_keys}",
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0},
+    )
+    assert result.returncode == 2, (label, result.stderr)
+    assert expected_err in result.stderr, (label, result.stderr)
+    assert "P3-D KV cache selection refused by the plan above; nothing was stopped" in result.stderr
     assert "docker run -d" not in result.stderr

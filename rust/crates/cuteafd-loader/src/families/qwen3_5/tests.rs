@@ -911,3 +911,254 @@ fn split_decode_full_gqa_scratch_is_admitted_and_undersized_fails_closed() {
     let refused = plan::plan(dir.path(), &options).unwrap();
     assert!(!refused.executable() && !refused.native_serving_admitted, "{:?}", refused.hints);
 }
+
+#[test]
+fn wave1_qwen38_1rtx_i4mr_plans_publicly_while_2rtx_9b_i8i4mr_mtp_and_wide_decode_fail_closed() {
+    use cuteafd_core::{GqaRowServingLayout, RHT128_SIGN_TABLES_OWNER};
+    use crate::placement::families::qwen3_5::{self, NativeBuffers};
+    use crate::serving_capacity::CacheOptions;
+
+    let build_qwen38_tensors = || -> Vec<Tensor> {
+        let mut out = vec![
+            t("model.language_model.embed_tokens.weight", "BF16", &[64, 5120]),
+            t("lm_head.weight", "BF16", &[64, 5120]),
+            t("model.language_model.norm.weight", "BF16", &[5120]),
+        ];
+        for layer in 0..4 {
+            let p = format!("model.language_model.layers.{layer}");
+            for name in ["input_layernorm", "post_attention_layernorm"] {
+                out.push(t(format!("{p}.{name}.weight"), "BF16", &[5120]));
+            }
+            out.push(t(format!("{p}.mlp.gate_proj.weight"), "BF16", &[17408, 5120]));
+            out.push(t(format!("{p}.mlp.up_proj.weight"), "BF16", &[17408, 5120]));
+            out.push(t(format!("{p}.mlp.down_proj.weight"), "BF16", &[5120, 17408]));
+            if layer == 3 {
+                out.push(t(format!("{p}.self_attn.q_proj.weight"), "BF16", &[12288, 5120]));
+                out.push(t(format!("{p}.self_attn.k_proj.weight"), "BF16", &[1024, 5120]));
+                out.push(t(format!("{p}.self_attn.v_proj.weight"), "BF16", &[1024, 5120]));
+                out.push(t(format!("{p}.self_attn.o_proj.weight"), "BF16", &[5120, 6144]));
+                for name in ["q_norm", "k_norm"] {
+                    out.push(t(format!("{p}.self_attn.{name}.weight"), "BF16", &[256]));
+                }
+            } else {
+                out.push(t(format!("{p}.linear_attn.in_proj_qkv.weight"), "BF16", &[10240, 5120]));
+                out.push(t(format!("{p}.linear_attn.in_proj_z.weight"), "BF16", &[6144, 5120]));
+                out.push(t(format!("{p}.linear_attn.out_proj.weight"), "BF16", &[5120, 6144]));
+                for name in ["in_proj_a", "in_proj_b"] {
+                    out.push(t(format!("{p}.linear_attn.{name}.weight"), "BF16", &[48, 5120]));
+                }
+                out.push(t(format!("{p}.linear_attn.conv1d.weight"), "BF16", &[10240, 1, 4]));
+                out.push(t(format!("{p}.linear_attn.A_log"), "F32", &[48]));
+                out.push(t(format!("{p}.linear_attn.dt_bias"), "BF16", &[48]));
+                out.push(t(format!("{p}.linear_attn.norm.weight"), "F32", &[128]));
+            }
+        }
+        out
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw = config(5120, 17408, 24, 48, 4);
+    let cfg = Qwen35Config::from_hf(&raw).unwrap();
+    write_snapshot(dir.path(), &raw, &build_qwen38_tensors(), None);
+    let buffers = NativeBuffers::new_for_kv(&cfg, 1024, 4, 10, GqaRowServingLayout::I4mr).unwrap();
+
+    // Build a complete qwen38 BF16 + i4mr (with reused base i4m sealers) manifest.
+    let mut programs = Vec::new();
+    for (op, rows) in qwen3_5::native_program_inventory_for_kv(false, GqaRowServingLayout::I4mr) {
+        let name = qwen3_5::native_program_name("qwen38", op, rows, GqaRowServingLayout::I4mr, false);
+        match op {
+            "attn_post" => {
+                programs.push(json!({
+                    "name": name, "family": "qwen38", "op": "attn_post",
+                    "params": {"max_rows": rows, "kv_format": "i4mr"},
+                    "capacity_rows": rows,
+                    "geometry": {
+                        "hidden": 5120, "max_rows": rows, "heads": 24, "kv_heads": 4, "head_dim": 256,
+                        "in_width": 14336, "indexed": false, "rope_dim": 64, "rope_theta": 10000000.0,
+                        "eps": 1e-6, "zero_centered": true, "kv_format": "i4mr", "kv_cache": "i4mr",
+                        "record_bytes": 1104, "page_rows": 64, "bms_version": 1, "kv_bms_page_version": 1,
+                        "block_rows": 16, "header_bytes": 1056, "page_stride_bytes": 74880,
+                        "staging_channels": 2048, "staging_row_bytes": 4096,
+                        "rht_layout_version": 1, "base_layout": "i4m"
+                    },
+                    "pointers": [
+                        {"name": "proj", "dtype": "bfloat16", "shape": "[rows,14336]", "role": "in"},
+                        {"name": "q_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                        {"name": "k_norm", "dtype": "bfloat16", "shape": "[256]", "role": "in"},
+                        {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                        {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                        {"name": "kv_cache", "dtype": "uint8", "shape": "[pages,74880]", "role": "inout"},
+                        {"name": "query", "dtype": "bfloat16", "shape": "[rows,24,256]", "role": "out"},
+                        {"name": "gate", "dtype": "bfloat16", "shape": "[rows,6144]", "role": "out"},
+                        {"name": "staging", "dtype": "bfloat16", "shape": "[staging_slots,64,2048]", "role": "inout"},
+                        {"name": "staging_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                        {"name": "launch_rows", "dtype": "bfloat16", "shape": "[rows,2048]", "role": "out"},
+                        {"name": "k_signs", "dtype": "int32", "shape": "[8]", "role": "in"},
+                        {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"}
+                    ],
+                    "scalars": [
+                        {"name": "rows", "type": "int32"},
+                        {"name": "staging_slot_stride", "type": "int64"},
+                        {"name": "launch_rows_stride", "type": "int64"}
+                    ],
+                    "scratch_bytes_at_capacity": {}
+                }));
+            }
+            "full_gqa" => {
+                programs.push(json!({
+                    "name": name, "family": "qwen38", "op": "full_gqa",
+                    "params": {"max_rows": rows, "max_splits": 1, "kv_format": "i4mr"},
+                    "capacity_rows": rows,
+                    "geometry": {
+                        "max_rows": rows, "heads": 24, "kv_heads": 4, "head_dim": 256,
+                        "record_bytes": 1104, "kv_format": "i4mr", "indexed": false, "page_rows": 64,
+                        "max_splits": 1, "split_chunk": 0, "per_row_splits": false, "causal": true,
+                        "empty_rows_zero": true, "bms_version": 1, "kv_bms_page_version": 1,
+                        "block_rows": 16, "header_bytes": 1056, "page_stride_bytes": 74880,
+                        "rht_layout_version": 1, "base_layout": "i4m"
+                    },
+                    "pointers": [
+                        {"name": "query", "dtype": "bfloat16", "shape": "[rows,24,256]", "role": "in"},
+                        {"name": "kv_cache", "dtype": "uint8", "shape": "[pages,74880]", "role": "in"},
+                        {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                        {"name": "page_table", "dtype": "int32", "shape": "[rows|1,table_stride]", "role": "in"},
+                        {"name": "out", "dtype": "bfloat16", "shape": "[rows,24,256]", "role": "out"},
+                        {"name": "scratch", "dtype": "uint8", "shape": "[full_attention_scratch_bytes]", "role": "scratch"},
+                        {"name": "v_signs", "dtype": "int32", "shape": "[8]", "role": "in"}
+                    ],
+                    "scalars": [
+                        {"name": "rows", "type": "int32"},
+                        {"name": "table_stride", "type": "int32"},
+                        {"name": "splits", "type": "int32"}
+                    ],
+                    "scratch_bytes_at_capacity": {"scratch": 1024}
+                }));
+            }
+            "bms_seal" | "bms_seal_from" => {
+                let from_rows = op == "bms_seal_from";
+                let (ptrs, scs, mode) = cuteafd_core::bms_seal_abi(from_rows);
+                let cap = if from_rows { 4096usize } else { 64usize };
+                let src_shape = if from_rows { "[rows,2048]" } else { "[staging_slots,64,2048]" };
+                programs.push(json!({
+                    "name": name, "family": "qwen38", "op": op,
+                    "params": {"max_rows": cap, "kv_format": "i4m", "mode": mode},
+                    "capacity_rows": cap,
+                    "geometry": {
+                        "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": "i4m", "kv_cache": "i4m",
+                        "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
+                        "record_bytes": 1104, "header_bytes": 1056, "page_stride_bytes": 74880,
+                        "staging_channels": 2048, "staging_row_bytes": 4096, "mode": mode
+                    },
+                    "pointers": [
+                        {"name": ptrs[0], "dtype": "bfloat16", "shape": src_shape, "role": "in"},
+                        {"name": ptrs[1], "dtype": "uint8", "shape": "[pages,74880]", "role": "inout"},
+                        {"name": ptrs[2], "dtype": "int32", "shape": "[count]", "role": "in"},
+                        {"name": ptrs[3], "dtype": "int32", "shape": "[count]", "role": "in"}
+                    ],
+                    "scalars": scs.iter().map(|(n, ty)| json!({"name": n, "type": ty})).collect::<Vec<_>>(),
+                    "scratch_bytes_at_capacity": {}
+                }));
+            }
+            _ => {
+                let (pointers, scalars, geometry, scratch) = match op {
+                    "norm" => (vec!["x", "weight", "out"], vec!["int32"],
+                        json!({"hidden":5120,"eps":1e-6,"zero_centered":true}), json!({"scratch":1024})),
+                    "add" => (vec!["a", "b", "out"], vec!["int32"], json!({"hidden":5120,"width":5120}), json!({"scratch":1024})),
+                    "gdn_commit" => (vec!["state", "conv_state", "replay", "tables"], vec!["int32"; 3],
+                        json!({"key_heads":16,"value_heads":48,"channels":10240,"replay_rows":64,"replay_bytes":buffers.replay_per_layer}),
+                        json!({"scratch":1024})),
+                    "gdn" => {
+                        let mut ptrs = vec!["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out", "conv_state", "state", "slots", "seq_first", "out"];
+                        if rows == 64 { ptrs.push("replay"); }
+                        ptrs.push("scratch");
+                        (ptrs, vec!["int32"; if rows == 64 { 2 } else { 1 }],
+                            json!({"hidden":5120,"max_rows":rows,"key_heads":16,"value_heads":48,"head_dim":128,
+                                "in_width":16480,"eps":1e-6,"output_gate":"silu","fp8_weights":false,"norm_dtype":"torch.float32"}),
+                            json!({"scratch":1024}))
+                    }
+                    "attn_projection" => (vec!["x", "w_in", "scratch"], vec!["int32"],
+                        json!({"hidden":5120,"max_rows":rows,"in_width":14336,"fp8_weights":false}), json!({"scratch":1024})),
+                    "attn_o" => (vec!["attn", "gate", "w_o", "out", "scratch"], vec!["int32"],
+                        json!({"hidden":5120,"max_rows":rows,"width":6144,"heads":24,"head_dim":256,"fp8_weights":false}), json!({"scratch":1024})),
+                    "ffn" => (vec!["x", "w_gate_up", "w_down", "out", "scratch"], vec!["int32"],
+                        json!({"hidden":5120,"intermediate":17408,"max_rows":rows,"fp8_weights":false}), json!({"scratch":1024})),
+                    other => unreachable!("unexpected op {other}"),
+                };
+                programs.push(json!({
+                    "name": name, "capacity_rows": rows, "geometry": geometry,
+                    "pointers": pointers.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+                    "scalars": scalars.iter().map(|ty| json!({"type": ty})).collect::<Vec<_>>(),
+                    "scratch_bytes_at_capacity": scratch,
+                }));
+            }
+        }
+    }
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&json!({"programs": programs})).unwrap()).unwrap();
+
+    let make_opts = |kv: GqaRowServingLayout, rtx_ranks: usize| -> PlanOptions {
+        PlanOptions {
+            placement: ExpertPlacement::Local,
+            vision: plan::MediaMode::Off,
+            audio: plan::MediaMode::Off,
+            layout: Some(plan::layout::LayoutOptions {
+                rtx_bytes: vec![96 << 30; rtx_ranks],
+                concurrency: 4,
+                state_slots: Some(4),
+                prefix_slots: Some(10),
+                native_mtp_layers: 0,
+                workspace_manifest: Some(manifest_path.clone()),
+                dense_qwen_kv: kv,
+                host_memory: Some(plan::testing::SimulatedHost::raptor().host_ram),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+
+    // 1. Positive: 1xRTX qwen3_8 i4mr plans cleanly with rht128-sign-tables charged and other_bytes == 0.
+    let ok = plan::plan(dir.path(), &make_opts(GqaRowServingLayout::I4mr, 1)).unwrap();
+    assert!(ok.executable() && ok.native_serving_admitted, "{:?}", ok.hints);
+    let dev = &ok.memory_layout.as_ref().unwrap().devices[0];
+    assert!(dev.items.iter().any(|item| item.group == RHT128_SIGN_TABLES_OWNER && item.bytes == 512));
+
+    // Cache geometry also succeeds on 1xRTX qwen3_8 i4mr, and refuses 2xRTX and i8:i4mr.
+    use crate::plan::family::Family as _;
+    let ckpt = plan::Checkpoint::open(dir.path()).unwrap();
+    let model = plan::families::qwen35::QWEN35.open(&ckpt).unwrap();
+    assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 1, dense_qwen_kv: GqaRowServingLayout::I4mr, ..Default::default() }).is_ok());
+    assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 2, dense_qwen_kv: GqaRowServingLayout::I4mr, ..Default::default() }).is_err());
+    assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 1, dense_qwen_kv: GqaRowServingLayout::I8I4mr, ..Default::default() }).is_err());
+
+    // 2. Negative: 2xRTX qwen3_8 i4mr stays strictly fail-closed (NeedsBmsRollout).
+    let dual = plan::plan(dir.path(), &make_opts(GqaRowServingLayout::I4mr, 2)).unwrap();
+    assert!(!dual.executable() && !dual.native_serving_admitted, "{:?}", dual.hints);
+    assert!(dual.hints.iter().any(|h| h.what.contains("BMS page format") || h.how.contains("BMS page format")), "{:?}", dual.hints);
+
+    // 3. Negative: qwen3_8 i8:i4mr stays strictly fail-closed.
+    let mixed = plan::plan(dir.path(), &make_opts(GqaRowServingLayout::I8I4mr, 1)).unwrap();
+    assert!(!mixed.executable() && !mixed.native_serving_admitted, "{:?}", mixed.hints);
+
+    // 4. Negative: qwen3_8 i4mr + native MTP stays strictly fail-closed.
+    let mut mtp_opts = make_opts(GqaRowServingLayout::I4mr, 1);
+    mtp_opts.layout.as_mut().unwrap().dense_qwen_mtp = true;
+    let mtp = plan::plan(dir.path(), &mtp_opts).unwrap();
+    assert!(!mtp.executable() && !mtp.native_serving_admitted, "{:?}", mtp.hints);
+    assert!(mtp.hints.iter().any(|h| h.what.contains("refuses native MTP") || h.how.contains("refuses native MTP")), "{:?}", mtp.hints);
+
+    // 5. Negative: qwen3_8 i4mr + DECODE_ROWS > 64 stays strictly fail-closed.
+    let mut wide_opts = make_opts(GqaRowServingLayout::I4mr, 1);
+    wide_opts.decode_rows = Some(128);
+    let wide_err = plan::plan(dir.path(), &wide_opts).unwrap_err();
+    assert!(format!("{wide_err:#}").contains("decode-rows") && format!("{wide_err:#}").contains("64"), "{wide_err:#}");
+
+    // 6. Negative: qwen3_5 9B with i4mr stays strictly fail-closed on both 1xRTX and 2xRTX.
+    let (dir_9b, mut opts_9b, _, _) = native_planner_fixture();
+    for rtx_ranks in [1, 2] {
+        opts_9b.layout.as_mut().unwrap().rtx_bytes = vec![96 << 30; rtx_ranks];
+        opts_9b.layout.as_mut().unwrap().dense_qwen_kv = GqaRowServingLayout::I4mr;
+        let rep = plan::plan(dir_9b.path(), &opts_9b).unwrap();
+        assert!(!rep.executable() && !rep.native_serving_admitted, "9B {rtx_ranks}xRTX: {:?}", rep.hints);
+        assert!(rep.hints.iter().any(|h| h.what.contains("BMS page format") || h.how.contains("BMS page format")), "{:?}", rep.hints);
+    }
+}
