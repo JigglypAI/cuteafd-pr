@@ -4111,13 +4111,15 @@ class UnsettledStatsError(RuntimeError):
 
 STATS_SETTLE_TIMEOUT_S = 30.0
 STATS_SETTLE_POLL_S = 0.05
+STATS_SETTLE_MIN_FETCH_S = 0.5
 
 
 def wait_settled_stats(
-    fetch: Callable[[], Mapping[str, Any]],
+    fetch: Callable[[float], Mapping[str, Any]],
     *,
     timeout_s: float = STATS_SETTLE_TIMEOUT_S,
     poll_s: float = STATS_SETTLE_POLL_S,
+    min_fetch_s: float = STATS_SETTLE_MIN_FETCH_S,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -4125,13 +4127,18 @@ def wait_settled_stats(
 
     A finished stream reaches the client before the scheduler captures its turn snapshot,
     releases its placement and republishes, so a snapshot read right after a reply can still
-    count that request's pages and marks. Every stats-based check reads through this. Raises
-    `UnsettledStatsError` when no idle snapshot arrives within `timeout_s`, or when the stats
-    publish no integer `active`/`prefilling` (settledness cannot be shown).
+    count that request's pages and marks. Every stats-based check reads through this.
+
+    `timeout_s` bounds the whole wait: each `fetch(request_timeout_s)` gets the remaining budget
+    (at least `min_fetch_s`), and a snapshot that arrives after the deadline is rejected. Raises
+    `UnsettledStatsError` when no idle snapshot arrives in time, or when the stats publish no
+    integer `active`/`prefilling` (settledness cannot be shown).
     """
     deadline = clock() + timeout_s
     while True:
-        stats = dict(fetch())
+        stats = dict(fetch(max(deadline - clock(), min_fetch_s)))
+        if clock() > deadline:
+            raise UnsettledStatsError(f"unsettled: no idle /v1/stats snapshot within {timeout_s:g}s")
         active, prefilling = stats.get("active"), stats.get("prefilling")
         if not (_is_nonneg_int(active) and _is_nonneg_int(prefilling)):
             raise UnsettledStatsError(
@@ -4139,7 +4146,7 @@ def wait_settled_stats(
             )
         if active == 0 and prefilling == 0:
             return stats
-        if clock() >= deadline:
+        if clock() + poll_s > deadline:
             raise UnsettledStatsError(
                 f"unsettled: /v1/stats still active={active} prefilling={prefilling} after {timeout_s:g}s"
             )
@@ -4202,12 +4209,12 @@ class ServeHttpClient:
             raise RuntimeError(f"/v1/models returned no model ID: {data!r}")
         return str(models[0]["id"])
 
-    def get_stats(self) -> dict[str, Any]:
-        return self.get_json("/v1/stats", timeout=30.0)
+    def get_stats(self, timeout: float = 30.0) -> dict[str, Any]:
+        return self.get_json("/v1/stats", timeout=timeout)
 
     def get_settled_stats(self) -> dict[str, Any]:
         """`/v1/stats` once the scheduler is idle ([`wait_settled_stats`])."""
-        return wait_settled_stats(self.get_stats)
+        return wait_settled_stats(lambda timeout: self.get_stats(timeout=timeout))
 
     def get_thermal(self, *, from_s: float | None = None, to_s: float | None = None) -> dict[str, Any]:
         path = "/v1/thermal"

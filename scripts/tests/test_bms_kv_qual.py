@@ -3663,7 +3663,7 @@ def test_settled_stats_wait_for_an_idle_scheduler():
         sleeps.append(seconds)
         now[0] += seconds
 
-    stats = mod.wait_settled_stats(lambda: next(snapshots), timeout_s=1.0, poll_s=0.05,
+    stats = mod.wait_settled_stats(lambda timeout: next(snapshots), timeout_s=1.0, poll_s=0.05,
                                    clock=lambda: now[0], sleep=sleep)
     assert stats["prefix_cache"]["pages_free"] == 7
     assert sleeps == [0.05, 0.05]
@@ -3680,11 +3680,56 @@ def test_unsettled_stats_fail_instead_of_passing():
 
     busy = {"active": 1, "prefilling": 0}
     with pytest.raises(mod.UnsettledStatsError, match=r"unsettled: /v1/stats still active=1 prefilling=0 after 0.2s"):
-        mod.wait_settled_stats(lambda: busy, timeout_s=0.2, poll_s=0.05, clock=lambda: now[0], sleep=sleep)
-    assert now[0] == pytest.approx(0.2)
+        mod.wait_settled_stats(lambda timeout: busy, timeout_s=0.2, poll_s=0.05, clock=lambda: now[0], sleep=sleep)
+    assert now[0] <= 0.2 + 1e-9
     for missing in ({}, {"active": 0}, {"active": "0", "prefilling": 0}, {"active": 0, "prefilling": None}):
         with pytest.raises(mod.UnsettledStatsError, match="publishes no integer active/prefilling"):
-            mod.wait_settled_stats(lambda: missing, timeout_s=0.2, clock=lambda: now[0], sleep=sleep)
+            mod.wait_settled_stats(lambda timeout: missing, timeout_s=0.2, clock=lambda: now[0], sleep=sleep)
+
+
+def test_the_settle_deadline_bounds_each_stats_fetch():
+    """Each fetch gets only the remaining budget (with a floor), and a snapshot that arrives
+    after the deadline is rejected even when it shows an idle scheduler."""
+    mod = load_module()
+    now = [0.0]
+    timeouts: list[float] = []
+
+    def slow_busy(timeout: float) -> dict:
+        timeouts.append(timeout)
+        now[0] += 0.4
+        return {"active": 1, "prefilling": 0}
+
+    with pytest.raises(mod.UnsettledStatsError):
+        mod.wait_settled_stats(slow_busy, timeout_s=1.0, poll_s=0.05, min_fetch_s=0.1,
+                               clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    assert timeouts[0] == pytest.approx(1.0)
+    assert all(b < a for a, b in zip(timeouts, timeouts[1:]))
+    assert now[0] <= 1.0 + 0.4 + 1e-9
+
+    now[0] = 0.0
+    late: list[float] = []
+
+    def slow_idle(timeout: float) -> dict:
+        late.append(timeout)
+        now[0] += 2.0
+        return {"active": 0, "prefilling": 0}
+
+    with pytest.raises(mod.UnsettledStatsError, match="no idle /v1/stats snapshot within 1s"):
+        mod.wait_settled_stats(slow_idle, timeout_s=1.0, min_fetch_s=0.1, clock=lambda: now[0], sleep=lambda s: None)
+    assert late == [pytest.approx(1.0)]
+
+    now[0] = 0.0
+    floors: list[float] = []
+
+    def at_deadline(timeout: float) -> dict:
+        floors.append(timeout)
+        return {"active": 0, "prefilling": 0}
+
+    now[0] = 0.0
+    clock_values = iter([0.0, 0.99, 0.995])
+    assert mod.wait_settled_stats(at_deadline, timeout_s=1.0, min_fetch_s=0.25, clock=lambda: next(clock_values),
+                                  sleep=lambda s: None)["active"] == 0
+    assert floors == [pytest.approx(0.25)]
 
 
 def test_every_stage_stats_check_reads_settled_stats():
