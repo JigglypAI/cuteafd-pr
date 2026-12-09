@@ -1606,6 +1606,11 @@ impl Opened {
             }
         }
         let selected = |name: &str| selected_core.contains(name);
+        // An external drafter's projection programs load beside the target's verified core.
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter;
+        // One parsed drafter config serves its programs here and its admitted owners below.
+        let draft_config = args.draft.as_deref().map(MoeDrafter::read_config).transpose()?;
+        let draft_programs = draft_config.as_ref().map(MoeDrafter::program_names).transpose()?.unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1627,7 +1632,8 @@ impl Opened {
             crate::shared::inventory::InventoryPhase::PreWeight,
             |id| {
                 let rank = usize::from(peer_id == Some(id));
-                let (loaded, skipped) = programs[rank].load_matching(|name| selected(name))?;
+                let (loaded, skipped) = programs[rank].load_matching(|name| selected(name)
+                    || rank == 0 && draft_programs.iter().any(|draft| draft == name))?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE programs loaded");
                 if devices.len() == 2 {
                     self.library.peer_exchange_initialize()?;
@@ -1744,6 +1750,15 @@ impl Opened {
                 && programs[rank].names().filter(|name| selected(name))
                     .all(|name| selected_programs.names.iter().any(|active| active == name)),
                 "Qwen4 MoE rank {rank} selected core/routed code differs from its verified program set");
+            let selected_programs = if rank == 0 && !draft_programs.is_empty() {
+                for name in &draft_programs {
+                    ensure!(programs[rank].contains(name),
+                        "Qwen4 MoE DFlash2 needs coordinator program {name}; this program kit predates the drafter");
+                }
+                selected_programs.with_names(
+                    &[cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::PROGRAM_FAMILY],
+                    draft_programs.iter().map(String::as_str))
+            } else { selected_programs };
             let pending = crate::shared::inventory::pending_code(&self.library, device.id, rank,
                 devices.len() == 2, "qwen4moe", "fp8", &selected_programs)?;
             pending_code.push(pending);
@@ -1778,14 +1793,11 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
-        let recipe = match &args.draft {
-            Some(draft) => {
-                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))
-                    .with_context(|| format!("read DFlash2 drafter config in {}", draft.display()))?)?;
+        let recipe = match &draft_config {
+            Some(config) => {
                 let sequences = usize::try_from(plan.shape.sequences)?;
-                recipe.with_drafter(cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::new(
-                    &self.cfg, &config, sequences, sequences, u64::try_from(self.library.sm_count()?)?,
-                    args.draft_kv_cache)?)?
+                recipe.with_drafter(MoeDrafter::new(&self.cfg, config, sequences, sequences,
+                    u64::try_from(self.library.sm_count()?)?, args.draft_kv_cache)?)?
             }
             None => recipe,
         };

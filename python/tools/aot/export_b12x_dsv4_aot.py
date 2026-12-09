@@ -337,6 +337,7 @@ def draft_bf16_shapes():
         "dspark-qwen": (5120, 40, 8, 128, 10240, 5),
         "dspark-kimi": (7168, 64, 16, 64, 14336, 5),
         "dspark-kimi-k31": (7168, 96, 16, 64, 14336, 5),
+        "dspark-ergo": (8192, 64, 8, 128, 16384, 5),
         "dflash2-glm": (6144, 64, 8, 128, 12288, 6),
         "dflash2-glmf": (4096, 32, 8, 128, 12288, 5),
         "dflash-qwen27": (5120, 32, 8, 128, 17408, 5),
@@ -370,6 +371,34 @@ def draft_bf16_shapes():
     for shape in native_attention_bf16_shapes():
         result.setdefault(shape, []).append("native-core")
     return result
+
+
+def qwen4moe_draft_bf16_shapes():
+    """(K, N) of the external Qwen4 MoE DFlash2 drafter's BF16 projections
+    (RadixArk/Qwen4-35B-A3B-Dflash2: hidden 2048, 16 query and 2 KV heads of 128,
+    MLP 6144, five taps, conv width hidden/4, selector rank 256)."""
+    h, heads, kv, d, inter, taps = 2048, 16, 2, 128, 6144, 5
+    return {(h, 2 * inter), (inter, h), (h * taps, h), (h, h // 4), (h, 256),
+            (h, (heads + 2 * kv) * d), (h, 2 * kv * d), (heads * d, h)}
+
+
+def ergo_only_draft_bf16_shapes():
+    """Projection shapes only the Ergo dSpark drafter needs (#530)."""
+    return sorted(shape for shape, families in draft_bf16_shapes().items() if families == ["dspark-ergo"])
+
+
+def shared_draft_bf16_work(ergo=False):
+    """The shared drafter BF16 projections in table order. The shared list keeps its
+    pre-#530 shapes and order; `ergo` appends the Ergo-only shapes after them, so the
+    Ergo coordinator is the only export that gains objects and no index moves."""
+    shapes = draft_bf16_shapes()
+    own = ergo_only_draft_bf16_shapes()
+    order = sorted(shape for shape in shapes if shape not in own) + (own if ergo else [])
+    return [("draft_bf16", f"k{k}_n{n}", "bf16_projection",
+             {"max_rows": 4096 if (k, n) in flash_native_bf16_shapes()
+                 or "native-core" in shapes[(k, n)] else 2048},
+             lambda k=k, n=n: compile_draft_bf16_projection(k, n))
+            for k, n in order]
 
 
 def inkling_draft_programs():
@@ -3710,11 +3739,7 @@ def build_worklist(args, props):
             manifest["families"][family]["programs"] += [f"{family}_{item[0]}" for item in segments]
     # Append shared drafter exports after all existing objects: table indices stay stable.
     if any(name in geometries for name in ("glm", "glm2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
-        work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection",
-                  {"max_rows": 4096 if (k, n) in flash_native_bf16_shapes()
-                      or "native-core" in draft_bf16_shapes()[(k, n)] else 2048},
-                  lambda k=k, n=n: compile_draft_bf16_projection(k, n))
-                 for k, n in sorted(draft_bf16_shapes())]
+        work += shared_draft_bf16_work()
         work += [("draft_bf16", f"k{k}_n{n}_f32", "bf16_projection", {"max_rows": 4096},
                   lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32"))
                  for n, k in sorted(native_attention_bf16_f32_shapes())]
@@ -3987,6 +4012,13 @@ def build_worklist(args, props):
             raise SystemExit("Qwen4 MoE export exceeds the native 128/4096-row and 1M-context capacities")
         work.extend(qwen4moe_work(geometries, props.major * 10 + props.minor))
         manifest["families"]["qwen4moe"] = {"hidden": 2048, "routed_experts": 256, "top_k": 8}
+        if "qwen4moe" in geometries:
+            # The coordinator's external DFlash2 drafter body: shared DraftProjections, appended.
+            existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+            for k, n in sorted(qwen4moe_draft_bf16_shapes()):
+                if f"k{k}_n{n}" not in existing:
+                    work.append(("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 2048},
+                                 lambda k=k, n=n: compile_draft_bf16_projection(k, n)))
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
         work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]
@@ -4071,6 +4103,11 @@ def build_worklist(args, props):
             "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
         }
         work.extend(canonical_work())
+    if "ergo_attention" in geometries and props.minor == 0:
+        # The coordinator-resident Ergo dSpark drafter takes the shared drafter projections
+        # it lacks, then its own shapes, after every existing object: no index moves.
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work += [item for item in shared_draft_bf16_work(ergo=True) if item[:2] not in existing]
     return manifest, work
 
 

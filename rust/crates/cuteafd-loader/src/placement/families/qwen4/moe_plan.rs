@@ -789,12 +789,31 @@ pub struct MoeDrafter {
 
 impl MoeDrafter {
     pub const ARENA: &'static str = "qwen4/dflash2/gpu0";
-    /// FP8 body weights through the shared native FP8 linear (W8A16 rows): the Qwen4 MoE
-    /// program kit carries no drafter BF16 projection programs.
+    /// The checkpoint's own BF16 body, through the kit's `draft_bf16` projection programs.
     pub const REPRESENTATION: crate::families::glm5::draft_representation::GlmDraftRepresentation =
-        crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only;
-    /// `Fp8Rows::W8a16`'s native mode code.
+        crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only;
+    /// `Fp8Rows::W8a16`'s native mode code (the shared layout's unused FP8 row mode).
     pub const FP8_MODE: u8 = 0;
+    /// The program family of [`Self::program_names`].
+    pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
+
+    /// The drafter's `config.json`, read once per plan: its programs and its owners come from
+    /// the same parsed value.
+    pub fn read_config(snapshot: &Path) -> Result<serde_json::Value> {
+        let path = snapshot.join("config.json");
+        serde_json::from_slice(&fs::read(&path)
+            .with_context(|| format!("read Qwen4 DFlash2 drafter config {}", path.display()))?)
+            .with_context(|| format!("parse Qwen4 DFlash2 drafter config {}", path.display()))
+    }
+
+    /// The coordinator programs a drafter of `config` loads beside the target's own.
+    pub fn program_names(config: &serde_json::Value) -> Result<Vec<String>> {
+        let draft = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(config)?;
+        let mut names = draft.projection_shapes().iter().map(|(k, n)| format!("draft_bf16_k{k}_n{n}")).collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
@@ -5447,6 +5466,24 @@ pub(crate) mod tests {
         assert!(drafted.facts.allocation_granularity.iter().all(|g| !g.id.contains(".dflash2.") || g.lifetime == DRAFT));
         assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
         assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
+        // The BF16 body's projections are coordinator programs of their own family, added to the launch's set.
+        let names = MoeDrafter::program_names(&config)?;
+        assert_eq!(names, ["draft_bf16_k10240_n2048", "draft_bf16_k2048_n12288", "draft_bf16_k2048_n2048",
+            "draft_bf16_k2048_n256", "draft_bf16_k2048_n2560", "draft_bf16_k2048_n512", "draft_bf16_k6144_n2048"]);
+        let target = model.selected_programs(&off, &expert, &core, 0)?;
+        let with_draft = target.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str));
+        assert_eq!(with_draft.names.len(), target.names.len() + names.len());
+        assert!(names.iter().all(|name| with_draft.names.contains(name)) && with_draft.module_bytes() >= target.module_bytes());
+        assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
+        // One read serves the programs and the owners; a missing or malformed config names its path.
+        let snapshot = tempfile::tempdir()?;
+        let missing = MoeDrafter::read_config(snapshot.path()).unwrap_err();
+        assert!(format!("{missing:#}").contains(&snapshot.path().join("config.json").display().to_string()));
+        fs::write(snapshot.path().join("config.json"), b"{ not json")?;
+        let malformed = format!("{:#}", MoeDrafter::read_config(snapshot.path()).unwrap_err());
+        assert!(malformed.contains("parse") && malformed.contains(&snapshot.path().display().to_string()));
+        fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
+        assert_eq!(MoeDrafter::read_config(snapshot.path())?, config);
         // A wider ring costs the drafter, never the target.
         let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;

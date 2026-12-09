@@ -1155,7 +1155,8 @@ impl<'a> OwnerPair<'a> {
                 super::exl3::Exl3Tp2::allocation_sizes_for_selection(package,
                     geometry.hidden as usize, capacity as usize,
                     cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection,
-                    super::exl3::Exl3Tp2::input_format_for(geometry))?,
+                    super::exl3::Exl3Tp2::input_format_for(geometry),
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
         };
         Self::allocation_sizes(backend, capacity, geometry)?.into_iter()
             .try_fold(0usize, |sum, n| sum.checked_add(n).context("owner arena overflow"))
