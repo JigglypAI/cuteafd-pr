@@ -1371,7 +1371,7 @@ pub struct TableStats {
     nowait: AtomicBool,
     approximate: AtomicBool,
     previous: Mutex<TableStatsSnapshot>,
-    interval_max: [AtomicU64; 6],
+    interval_max: [AtomicU64; 7],
     devices: Mutex<Vec<String>>,
     previous_devices: Mutex<HashMap<String, u64>>,
     miss_histogram: [AtomicU64; 7],
@@ -1405,6 +1405,13 @@ pub struct TableStats {
     device_bytes_estimate: AtomicU64,
     prefetch_device_bytes_estimate: AtomicU64,
     consumer_steps: AtomicU64,
+    destination_gate_steps: AtomicU64,
+    destination_gate_ns: AtomicU64,
+    destination_gate_max_ns: AtomicU64,
+    destination_gate_histogram: [AtomicU64; 7],
+    decode_hint_rounds: AtomicU64,
+    decode_hint_rows: AtomicU64,
+    decode_hint_replaced_rounds: AtomicU64,
     prefetch_hits: AtomicU64,
     prefetch_misses: AtomicU64,
     prefetch_hit_bytes: AtomicU64,
@@ -1497,6 +1504,24 @@ pub struct TableStatsSnapshot {
     /// Miss-row page spans (may double-count shared pages), not measured physical I/O.
     pub prefetch_device_bytes_estimate: u64,
     pub consumer_steps: u64,
+    /// Previous destination reader fence, not I/O gather wait.
+    #[serde(default)]
+    pub destination_gate_steps: u64,
+    #[serde(default)]
+    pub destination_gate_ns: u64,
+    #[serde(default)]
+    pub destination_gate_max_ns: u64,
+    /// Gate waits <=50, <=100, <=250, <=500, <=1000, <=2000, >2000 us.
+    #[serde(default)]
+    pub destination_gate_histogram: [u64; 7],
+    /// Advisory batches/rows received by the look-ahead, including duplicates.
+    #[serde(default)]
+    pub decode_hint_rounds: u64,
+    #[serde(default)]
+    pub decode_hint_rows: u64,
+    /// A newer complete hint superseded an unstarted pending hint.
+    #[serde(default)]
+    pub decode_hint_replaced_rounds: u64,
     pub prefetch_hits: u64,
     pub prefetch_misses: u64,
     pub prefetch_hit_bytes: u64,
@@ -1609,6 +1634,21 @@ impl TableStats {
         self.decode_steps.fetch_add(1, Ordering::Relaxed);
         self.decode_stall_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     }
+    pub fn record_destination_gate_wait(&self, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as u64;
+        let bucket = [50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000]
+            .partition_point(|&limit| ns > limit);
+        self.destination_gate_steps.fetch_add(1, Ordering::Relaxed);
+        self.destination_gate_ns.fetch_add(ns, Ordering::Relaxed);
+        self.destination_gate_max_ns.fetch_max(ns, Ordering::Relaxed);
+        self.interval_max[6].fetch_max(ns, Ordering::Relaxed);
+        self.destination_gate_histogram[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn record_decode_hint(&self, rows: usize, replaced: bool) {
+        self.decode_hint_rounds.fetch_add(1, Ordering::Relaxed);
+        self.decode_hint_rows.fetch_add(rows as u64, Ordering::Relaxed);
+        if replaced { self.decode_hint_replaced_rounds.fetch_add(1, Ordering::Relaxed); }
+    }
     /// A consumer that needed a layer's rows before they were ready (an Engram
     /// stall), split by phase.
     pub fn record_consumer_stall(&self, decode: bool, elapsed: Duration) {
@@ -1688,6 +1728,7 @@ impl TableStats {
         delta.prefetch_nowait_max_ns = self.interval_max[3].swap(0, Ordering::Relaxed);
         delta.unclassified_batch_max_ns = self.interval_max[4].swap(0, Ordering::Relaxed);
         delta.prefetch_unclassified_batch_max_ns = self.interval_max[5].swap(0, Ordering::Relaxed);
+        delta.destination_gate_max_ns = self.interval_max[6].swap(0, Ordering::Relaxed);
         *before = now;
         delta
     }
@@ -1733,6 +1774,13 @@ impl TableStats {
             device_bytes_estimate: get(&self.device_bytes_estimate),
             prefetch_device_bytes_estimate: get(&self.prefetch_device_bytes_estimate),
             consumer_steps: get(&self.consumer_steps),
+            destination_gate_steps: get(&self.destination_gate_steps),
+            destination_gate_ns: get(&self.destination_gate_ns),
+            destination_gate_max_ns: get(&self.destination_gate_max_ns),
+            destination_gate_histogram: std::array::from_fn(|i| get(&self.destination_gate_histogram[i])),
+            decode_hint_rounds: get(&self.decode_hint_rounds),
+            decode_hint_rows: get(&self.decode_hint_rows),
+            decode_hint_replaced_rounds: get(&self.decode_hint_replaced_rounds),
             prefetch_hits: get(&self.prefetch_hits),
             prefetch_misses: get(&self.prefetch_misses),
             prefetch_hit_bytes: get(&self.prefetch_hit_bytes),
@@ -1810,6 +1858,13 @@ impl TableStatsSnapshot {
             device_bytes_estimate: d(self.device_bytes_estimate, earlier.device_bytes_estimate),
             prefetch_device_bytes_estimate: d(self.prefetch_device_bytes_estimate, earlier.prefetch_device_bytes_estimate),
             consumer_steps: d(self.consumer_steps, earlier.consumer_steps),
+            destination_gate_steps: d(self.destination_gate_steps, earlier.destination_gate_steps),
+            destination_gate_ns: d(self.destination_gate_ns, earlier.destination_gate_ns),
+            destination_gate_max_ns: self.destination_gate_max_ns, // cumulative maximum, not an interval maximum
+            destination_gate_histogram: std::array::from_fn(|i| d(self.destination_gate_histogram[i], earlier.destination_gate_histogram[i])),
+            decode_hint_rounds: d(self.decode_hint_rounds, earlier.decode_hint_rounds),
+            decode_hint_rows: d(self.decode_hint_rows, earlier.decode_hint_rows),
+            decode_hint_replaced_rounds: d(self.decode_hint_replaced_rounds, earlier.decode_hint_replaced_rounds),
             prefetch_hits: d(self.prefetch_hits, earlier.prefetch_hits),
             prefetch_misses: d(self.prefetch_misses, earlier.prefetch_misses),
             prefetch_hit_bytes: d(self.prefetch_hit_bytes, earlier.prefetch_hit_bytes),

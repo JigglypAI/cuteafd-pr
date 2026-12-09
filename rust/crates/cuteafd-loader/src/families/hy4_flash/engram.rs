@@ -601,6 +601,7 @@ impl Hy4EngramLookahead {
     }
 
     pub fn remote(&self) -> bool { self.planner.remote() }
+    pub fn decode_hint_tokens(&self) -> usize { self.planner.decode_hint_tokens() }
 
     /// Start reading all Engram layers' rows for `tokens` (starting at absolute position
     /// `start` after a forked `initial_tail`) into each layer's `RowCache` in N-layer deadline order.
@@ -866,6 +867,61 @@ mod tests {
         rows.sort_unstable();
         rows.dedup();
         Ok(rows)
+    }
+
+    #[test]
+    fn qwen549_hy4_complete_batch_covers_members_when_anchor_read_is_busy() -> Result<()> {
+        let hasher = toy_hasher(1);
+        let (_file, table) = toy_table(1, ENGRAM_HEADS as u64 * TOY_HEAD_ROWS)?;
+        let log = ReadLog::new(1);
+        let ahead = Hy4EngramLookahead::over(vec![Arc::new(GatedTable {
+            table: Arc::clone(&table), index: 0, log: Arc::clone(&log) })], vec![Arc::clone(&hasher)])?;
+        assert_eq!(ahead.decode_hint_tokens(), 16); // two windows of 16 tokens
+        let prefixes = [[3, 4], [9, 0]]; // pad history on second member
+        let rows = [[5, 6, 7], [11, 12, 13]];
+        let first = [(prefixes[0], &rows[0][..1]), (prefixes[1], &rows[1][..1])];
+        let full = [(prefixes[0], &rows[0][..]), (prefixes[1], &rows[1][..])];
+        ahead.decode(&first)?;
+        let initial = log.await_reads(1);
+        let mut expected_anchor = Vec::new();
+        for (tail, tokens) in first { hasher.hash(&mut Hy4EngramHistory(tail.to_vec()), tokens, &mut expected_anchor)?; }
+        expected_anchor.sort_unstable(); expected_anchor.dedup();
+        assert_eq!(initial[0].2, expected_anchor);
+        ahead.decode(&full)?; // pending complete round while anchor reads are still fenced
+        log.open(0);
+        let reads = log.await_reads(2);
+        let mut ordered = Vec::new();
+        for (tail, tokens) in full {
+            // Independent verify's rolling history, initialized by prefill.
+            let mut state = Hy4EngramHistory(vec![0, 0]);
+            hasher.hash(&mut state, &tail, &mut Vec::new())?;
+            hasher.hash(&mut state, tokens, &mut ordered)?;
+        }
+        let mut unique = ordered.clone(); unique.sort_unstable(); unique.dedup();
+        let mut actual: Vec<u64> = reads.iter().flat_map(|r| r.2.iter().copied()).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, unique, "both members' drafts follow their anchors, no duplicate I/O");
+        let (pins, lookups) = table.cache().acquire(&unique, RowClass::Decode);
+        for lookup in lookups {
+            match lookup {
+                Lookup::Ready(_) => {},
+                Lookup::Wait(slot) => assert!(pins.wait(slot)),
+                other => panic!("not prefetched: {other:?}"),
+            }
+        }
+        drop(pins);
+        let before = table.table().stats().snapshot();
+        let mut gathered = vec![0u8; ordered.len() * ENGRAM_FP8_ROW_BYTES];
+        table.gather_at_priority(&ordered, &mut gathered, ReadPriority::DecodeFirst)?;
+        let delta = table.table().stats().snapshot().since(&before);
+        assert_eq!((delta.stall_decode_fallback_rows, delta.stall_decode_pending_rows), (0, 0));
+        for (&row, bytes) in ordered.iter().zip(gathered.chunks_exact(ENGRAM_FP8_ROW_BYTES)) {
+            // Compare against the existing toy_table's actual bytes, including scale.
+            let mut exact = vec![0u8; ENGRAM_FP8_ROW_BYTES];
+            table.table().read_row_range(row, 1, &mut exact, false)?;
+            assert_eq!(bytes, exact);
+        }
+        Ok(())
     }
 
     /// Deterministic (#2723): every read lands only when the test opens its table,

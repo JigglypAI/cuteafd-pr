@@ -442,12 +442,11 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         ))
     }
 
-    fn prefetch_decode(&self, history: &[u32], tokens: &[u32]) {
-        if tokens.is_empty() {
-            return;
-        }
-        let tail = engram_tail_of(self.pad_id, history);
-        if let Err(error) = self.engine.borrow().engram.prefetch_decode(&[(tail, tokens)]) {
+    fn prefetch_decode(&self, members: &[(&[u32], &[u32])]) {
+        let engine = self.engine.borrow();
+        let members = crate::shared::qwen::scheduler::bounded_hint_members(members, engine.engram.decode_hint_tokens());
+        let hints: Vec<_> = members.iter().map(|(history, tokens)| (engram_tail_of(self.pad_id, history), *tokens)).collect();
+        if let Err(error) = engine.engram.prefetch_decode(&hints) {
             tracing::warn!("Hy4 Engram decode prefetch: {error:#}");
         }
     }

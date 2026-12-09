@@ -1067,6 +1067,44 @@ mod tests {
     }
 
     #[test]
+    fn qwen549_hint_hash_matches_verify_rolling_history() -> anyhow::Result<()> {
+        use crate::shared::qwen::scheduler::{decode_hint, bounded_hint_members};
+        const EOS: u32 = 248044;
+        let hasher = NgramHasher::from_config(248_320, 20_000_000, 3, 8, 0, 1234, EOS);
+        // The existing checkpoint hash fixture, including an EOS boundary.
+        let history_a = [248045, 8678, 198, 24342, 286, 4879];
+        let history_b = [248045, EOS, 369, 716];
+        let rows_a = [4879, EOS, 369];
+        let rows_b = [716, 310, 974];
+        let members = [decode_hint(&history_a, &rows_a).unwrap(), decode_hint(&history_b, &rows_b).unwrap()];
+        let mut complete = Vec::new();
+        for cap in [2, 4, 6] {
+            let mut hinted = Vec::new();
+            let mut verify = Vec::new();
+            for (prefix, rows) in bounded_hint_members(&members, cap) {
+                // Actual adapter history builder (the verify step instead has the
+                // rolling placement history from prior prefill/commit).
+                hasher.hash(&mut super::ngram_history(EOS, 3, prefix), rows, &mut hinted)?;
+                let mut placement = hasher.start();
+                hasher.hash(&mut placement, prefix, &mut Vec::new())?;
+                hasher.hash(&mut placement, rows, &mut verify)?;
+            }
+            assert_eq!(hinted, verify);
+            assert_eq!(hinted.len(), cap * 16);
+            if cap == 6 { complete = hinted; }
+        }
+        // Use a non-EOS first draft too: old trigram context duplicates the anchor.
+        let mut wrong_b = history_b.to_vec();
+        wrong_b.push(rows_b[0]);
+        let mut bad = Vec::new();
+        hasher.hash(&mut super::ngram_history(EOS, 3, &wrong_b), &rows_b[1..], &mut bad)?;
+        assert_ne!(&bad[..16], &complete[4*16..5*16]);
+        assert_eq!(&bad[..8], &complete[4*16..4*16+8], "bigram still has the right anchor");
+        assert_ne!(&bad[8..16], &complete[4*16+8..5*16], "duplicated anchor changes trigram rows");
+        Ok(())
+    }
+
+    #[test]
     fn history_after_tokens_is_what_the_hash_leaves() {
         for ngram in [2usize, 3, 5] {
             let hasher = NgramHasher::from_config(1000, 20_000_000, ngram, 2, 0, 1234, 7);
@@ -3035,15 +3073,15 @@ impl<'a> Qwen4Engine<'a> {
         Ok(cuteafd_loader::TableUnitPlan { ends, depth: waves.max(1), calls })
     }
 
-    /// Read the PLE rows `tokens` add after `history` into the row cache now.
-    pub fn prefetch_ple_decode(&self, history: &[u32], tokens: &[u32]) {
+    /// Read a complete verify round's PLE rows into the row cache now.
+    pub fn prefetch_ple_decode(&self, members: &[(&[u32], &[u32])]) {
         let Some((ple, mapped)) = self.ple.as_ref().map(|p| (p, p.mapped())) else { return };
-        if tokens.is_empty() { return; }
-        let mut ids = Vec::with_capacity(tokens.len() * self.cfg.ple_rows());
-        if let Err(error) = ple.hasher.hash(&mut history_of(&self.cfg, history), tokens, &mut ids)
-            .and_then(|()| mapped.prefetch_decode(&ids)) {
-            tracing::warn!("PLE decode prefetch: {error:#}");
-        }
+        let members = crate::shared::qwen::scheduler::bounded_hint_members(members, mapped.decode_hint_tokens());
+        let mut ids = Vec::with_capacity(members.iter().map(|(_, rows)| rows.len() * self.cfg.ple_rows()).sum());
+        let result = members.iter().try_for_each(|(history, tokens)|
+            ple.hasher.hash(&mut history_of(&self.cfg, history), tokens, &mut ids))
+            .and_then(|()| mapped.prefetch_decode(&ids));
+        if let Err(error) = result { tracing::warn!("PLE decode prefetch: {error:#}"); }
     }
 
     /// Logs the mapped PLE table's stats since the previous call.

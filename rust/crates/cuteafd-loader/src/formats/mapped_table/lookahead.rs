@@ -288,6 +288,7 @@ pub struct Lookahead {
     send: mpsc::Sender<Command>,
     ids: AtomicU64,
     decode_lanes: usize,
+    decode_hint_tokens: usize,
     /// Some table has every copy on other hosts: prompts are read ahead only
     /// from the call after the one running (the demand gathers own the current
     /// call's rows on the capped remote read path).
@@ -300,16 +301,23 @@ impl Lookahead {
     pub fn new(name: &str, tables: Vec<Arc<dyn LookaheadTable>>, decode_lanes: usize) -> Result<Self> {
         anyhow::ensure!(!tables.is_empty(), "a look-ahead needs at least one table");
         let prefill_inflight = prefill_limit(tables.len(), decode_lanes, prefill_target())?;
+        // One pending and one active round share the decode cache. Keep a
+        // single hint inside one reactor batch for each table.
+        let decode_hint_tokens = tables.iter().map(|table|
+            batch_rows(table.as_ref()).min(table.cache().share(RowClass::Decode) / 2)
+                / table.rows_per_token().max(1)).min().unwrap_or(0);
         let remote = tables.iter().any(|table| table.placement() == super::placement::Placement::Remote);
         tracing::info!(name, remote, decode_lanes, prefill_inflight, placements = ?tables.iter().map(|table| table.placement()).collect::<Vec<_>>(),
             "token-table look-ahead");
         let (send, receive) = mpsc::channel();
         let thread = std::thread::Builder::new().name(format!("{name}-lookahead"))
             .spawn(move || run(tables, receive, remote, decode_lanes, prefill_inflight)).context("starting a token-table look-ahead")?;
-        Ok(Self { send, ids: AtomicU64::new(1), decode_lanes, remote, thread: Some(thread) })
+        Ok(Self { send, ids: AtomicU64::new(1), decode_lanes, decode_hint_tokens, remote, thread: Some(thread) })
     }
     /// Whether prompts are read ahead only from the next call (a remote table).
     pub fn remote(&self) -> bool { self.remote }
+    /// Maximum tokens in one bounded complete round hint.
+    pub fn decode_hint_tokens(&self) -> usize { self.decode_hint_tokens }
 
     /// Read a decode round's rows (per table) into the decode shares as soon as
     /// they are known; the verify gather then finds them landed or in flight.
@@ -351,7 +359,7 @@ fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>, r
         loop {
             match receive.try_recv() {
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
-                Ok(command) => apply(&mut plans, &mut decode, command, tables.len(), remote),
+                Ok(command) => apply(&mut plans, &mut decode, command, &tables, remote),
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -424,13 +432,13 @@ fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>, r
         };
         match command {
             Some(Command::Stop) => return,
-            Some(command) => apply(&mut plans, &mut decode, command, tables.len(), remote),
+            Some(command) => apply(&mut plans, &mut decode, command, &tables, remote),
             None => {}
         }
     }
 }
 
-fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tables: usize, remote: bool) {
+fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tables: &[Arc<dyn LookaheadTable>], remote: bool) {
     match command {
         Command::Start { id, tag, start, source, mut units, committed, reserved, running } => {
             let end = start + source.tokens() as u64;
@@ -440,10 +448,16 @@ fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tab
             units.depth = units.depth.max(1);
             units.calls.retain(|&first| first < units.ends.len());
             plans.push(Plan { id, tag, admitted: std::time::Instant::now(), source, start, next: 0, units, remote, running,
-                committed, reserved, pieces: VecDeque::new(), needed: vec![0; tables], cached: vec![0; tables],
-                joined: vec![0; tables], read: vec![0; tables], read_waiting: vec![0; tables], skipped: 0, skipped_tokens: 0 });
+                committed, reserved, pieces: VecDeque::new(), needed: vec![0; tables.len()], cached: vec![0; tables.len()],
+                joined: vec![0; tables.len()], read: vec![0; tables.len()], read_waiting: vec![0; tables.len()], skipped: 0, skipped_tokens: 0 });
         }
-        Command::Decode { lane, rows } => decode[lane].pending = Some(rows),
+        Command::Decode { lane, rows } => {
+            let replaced = decode[lane].pending.is_some();
+            for (table, rows) in tables.iter().zip(&rows) {
+                table.stats().record_decode_hint(rows.len(), replaced);
+            }
+            decode[lane].pending = Some(rows);
+        }
         Command::Wake | Command::Stop => {}
         // Dropping the plan drains its reads, then fails unread rows and unpins.
         Command::Cancel(id) => plans.retain(|plan| plan.id != id),
@@ -692,6 +706,22 @@ mod tests {
     fn shape(width: usize, rows: usize, shares: [usize; 2]) -> Arc<dyn LookaheadTable> {
         let stats = Arc::new(TableStats::default());
         Arc::new(Shape { cache: RowCache::new(width, shares, Arc::clone(&stats)).unwrap(), rows, stats })
+    }
+
+    #[test]
+    fn qwen549_hint_capacity_is_one_decode_window_and_one_reactor_batch() -> Result<()> {
+        // Physical Qwen4 and Hy4 row widths; the 256-row Hy4 geometry still
+        // submits at most 128 tokens (2048 rows) of advisory look-ahead.
+        for width in [100, 128, 160, 320] {
+            for decode_rows in [16, 64, 128, 256] {
+                let shares = [16, 2 * decode_rows * 16];
+                let ahead = Lookahead::new("hint-cap", vec![shape(width, 16, shares)], 1)?;
+                assert_eq!(ahead.decode_hint_tokens(), decode_rows.min(128));
+            }
+        }
+        let ahead = Lookahead::new("hint-cap", vec![shape(128, 16, [16, 4096]), shape(100, 16, [16, 2048])], 1)?;
+        assert_eq!(ahead.decode_hint_tokens(), 64, "all table shares must fit");
+        Ok(())
     }
 
     /// A fake reactor whose reads land only when explicitly released. It uses
