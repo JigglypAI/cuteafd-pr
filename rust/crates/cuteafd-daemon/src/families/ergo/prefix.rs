@@ -1129,7 +1129,7 @@ mod tests {
             self.draft.drain()
         }
         fn layout(&self) -> FamilyLayout {
-            FamilyLayout {
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
                 page_rows: PAGE_ROWS as usize,
                 pages: self.pages,
                 page_bytes: 64,
