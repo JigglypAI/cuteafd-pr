@@ -324,7 +324,7 @@ fn inkling_bms_private_full_solver_mini() -> anyhow::Result<()> {
             owner.source.starts_with("inkling2_mini/driver-stream-slabs/gpu0")).collect::<Vec<_>>();
         assert_eq!(slabs.len(), 1);
         assert_eq!(slabs[0].bytes, 4 << 20);
-        assert!(slabs[0].source.contains("serve 6"));
+        assert!(slabs[0].source.contains("serve 8"));
         let prefix: Vec<_> = plan.facts.allocations.iter().filter(|a| a.id.starts_with("host.prefix.")).collect();
         assert_eq!(prefix.len(), 9);
         let maps: Vec<_> = plan.facts.driver_page_tables.iter().filter(|row|
@@ -487,5 +487,72 @@ fn inkling_bms_private_actual_mini_host_prefix_owners() -> anyhow::Result<()> {
             cache.pool_pages, page_bytes, geom.mark_bytes, staging, rank.shape.mark_slots, host.quota_bytes, host.chunk_bytes,
             geom.conversations(host.quota_bytes, admitted_context, host.chunk_bytes));
     }
+    Ok(())
+}
+
+/// CPU-only actual bundled checkpoint header/manifest, fixed injected budgets.
+/// No DSO, CUDA, payload fetch or private BMS activation.
+#[test]
+#[ignore = "requires CUTEAFD_MINI_G8_SNAPSHOT and CUTEAFD_MINI_G8_PROGRAMS"]
+fn mini_actual_bundled_draft_pinned_uploads_are_admitted_once() -> anyhow::Result<()> {
+    use crate::families::inkling2::draft::Selection;
+    use crate::families::inkling2_mini::admission::{gather, Coordinator, FactsRequest};
+    use crate::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Operation, PrefillShape, Location, Lifetime, Phase};
+    use cuteafd_core::{GqaRowServingLayout, GqaPlaneKvLayout};
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_MINI_G8_SNAPSHOT")?);
+    let manifest_path = std::path::PathBuf::from(std::env::var("CUTEAFD_MINI_G8_PROGRAMS")?);
+    let manifest = std::sync::Arc::new(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&manifest_path)?)?);
+    assert_eq!(manifest["sparkinfer_revision"], crate::families::inkling2::bms_plan::pinned_revision()?);
+    let input = PlanInput::open(&snapshot)?;
+    let checkpoint = input.checkpoint();
+    let cfg = crate::families::inkling2_mini::Inkling2MiniConfig::from_hf(&checkpoint.config)?;
+    let prefill = PrefillShape { rows: 64, waves: 1 };
+    let facts = gather(&FactsRequest {
+        checkpoint, catalog: input.expert_catalog()?, cfg: &cfg,
+        vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+        kv_format: GqaRowServingLayout::I8, swa_format: GqaRowServingLayout::I8,
+        drafter: Some(Selection { kv_cache: GqaPlaneKvLayout::Fp8, sms: 188 }), dflash: None,
+        manifest_path: Some(&manifest_path), manifest: Some(manifest),
+        coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96<<30,None) },
+        prefill, decode_graphs: false, decode_rows: 64, context_tokens: 2048, pool_tokens: Some(8192),
+        target_pool_tokens: None, sequences: 4, host:(512<<30,480<<30),
+        host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2<<30,
+        head: crate::plan::layout::LayoutOptions::default().bf16_target_head, expert_usage: false,
+        resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+    }).map_err(|r| anyhow::anyhow!("{}: {}", r.what,r.how))?;
+    let draft = &facts.drafter.as_ref().unwrap().layout;
+    assert_eq!(draft.config.transformer.block, 8);
+    let rank = &draft.runtime[0];
+    let mut expected = std::collections::BTreeMap::new();
+    for (name, bytes) in &rank.buffers {
+        if ORDERED_UPLOAD_PLANES.contains(&name.as_str()) || name == "rotary.frequencies" {
+            expected.insert(format!("rank.{name}"), *bytes as u64);
+        }
+    }
+    assert_eq!(expected.len(), 7);
+    expected.insert("rank.derived.fuse_alpha".into(), 32);
+    expected.insert("verify.table".into(), 64*12);
+    assert!(facts.prefix_mark_slots > 0);
+    for mark in 0..facts.prefix_mark_slots {
+        expected.insert(format!("mark.{mark}.header"), 16);
+    }
+    let req = shared::request(facts.context, Some(8192), facts.routed.len(), prefill, Operation::Serving, facts.resident_weight_limit);
+    let solved = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+        .scoped(|| facts.admit(req))?.solved;
+    assert_eq!(solved.pool_tokens, 8192);
+    let pins = solved.facts.allocations.iter().filter(|a| a.id.starts_with("inkling2_mini.draft.pinned.")).collect::<Vec<_>>();
+    assert_eq!(pins.len(), expected.len());
+    for pin in pins {
+        let key = pin.id.strip_prefix("inkling2_mini.draft.pinned.").unwrap();
+        assert_eq!(expected.remove(key), Some(pin.bytes));
+        assert_eq!(pin.location, Location::PINNED);
+        assert_eq!(pin.lifetime, Lifetime { first: Phase::DraftLoad, last: Phase::Growth });
+        let mapping = solved.facts.driver_page_tables.iter().filter(|m| m.backing == pin.id).collect::<Vec<_>>();
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(mapping[0].mapped_bytes, pin.bytes);
+    }
+    assert!(expected.is_empty());
     Ok(())
 }
