@@ -437,6 +437,17 @@ def test_family_golden_roots_map_to_their_precision(family, fragment):
     assert fragment in packager.reference_precision(dict(root_arithmetic=root), dict())
 
 
+def test_ling3_root_maps_to_official_fp8_f32():
+    from types import SimpleNamespace
+    from families.ling3 import golden, sources
+    root = packager.ling3_root()
+    family = SimpleNamespace(numerics=sources.Numerics())
+    assert root == sources.ROOT_ARITHMETIC == golden.Family.golden_meta(family)['root_arithmetic']
+    assert packager.reference_precision(dict(root_arithmetic=root), dict()) == packager.LING3_PRECISION
+    label = packager.root_description(dict(root_arithmetic=root), dict(family='ling3'))[0]
+    assert label.startswith('root (official FP8 block-128 release') and 'no vendor BF16 master' in label
+
+
 def test_hy4_full_root_maps_to_bf16_f32():
     root = packager.hy4_full_root()
     assert packager.reference_precision(dict(root_arithmetic=root), dict()) == 'BF16 checkpoint (F32 computation)'
