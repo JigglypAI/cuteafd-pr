@@ -171,26 +171,64 @@ fn allowance(
 
 /// Push copies and the model do not coexist. The device cache copy stream
 /// is always retained; the draft mark copy stream follows admitted marks.
-fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool) -> (u64, u64) {
+fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool, waves: u64) -> (u64, u64) {
     let vision = u64::from(vision);
     let load = if push { crate::push_load::COPY_STREAMS as u64 } else { 1 } + vision;
-    let serve = 1 + 1 + u64::from(draft_marks) + vision + if host { 4 } else { 0 };
+    // RetainedUploads owns one upload stream for decode and one per prefill
+    // wave; the main and device-cache copy streams are separate.
+    let serve = 1 + 1 + 1 + waves + u64::from(draft_marks) + vision + if host { 4 } else { 0 };
     (load, serve)
 }
 
 fn stream_slabs(push: bool, draft_marks: bool, vision: bool, host: bool,
-    activation: Activation, maximum: u64) -> Result<Option<Component>, Refusal> {
-    let (load, serve) = stream_counts(push, draft_marks, vision, host);
+    waves: u64, activation: Activation, maximum: u64) -> Result<Option<Component>, Refusal> {
+    let (load, serve) = stream_counts(push, draft_marks, vision, host, waves);
     let bytes = cuda_stream_slab_bytes(load.max(serve))?;
     Ok((bytes > 0).then(|| Component {
         activation,
         bytes: ByteCurve::fixed(bytes, maximum),
         kind: ComponentKind::PhysicalAllowance(Allowance {
             location: Location::coordinator(0), bytes, lifetime: Lifetime::RESIDENT,
-            source: format!("inkling2_mini/driver-stream-slabs/gpu0 (load {load}, serve {serve} peak live streams: push or mount, model, cache copy, draft marks, RTX vision, host raw/probe)"),
+            source: format!("inkling2_mini/driver-stream-slabs/gpu0 (load {load}, serve {serve} peak live streams: push or mount, model, cache copy, decode+wave uploads, draft marks, RTX vision, host raw/probe)"),
             assumed: false,
         }),
     }))
+}
+
+const DRAFT_PIN_PREFIX: &str = "inkling2_mini.draft.pinned";
+
+fn draft_pin(name: &str, bytes: usize, lifetime: Lifetime, maximum: u64) -> Option<Component> {
+    buffer(format!("{DRAFT_PIN_PREFIX}.{name}"), Location::PINNED, bytes as u64,
+        lifetime, Category::Staging, "retained draft ordered upload", maximum)
+}
+
+fn draft_shared_pins(target: &[(String, usize)], marks: usize, lifetime: Lifetime,
+    maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let table = target.iter().find(|(name, _)| name == "verify.table")
+        .ok_or_else(|| invalid("draft verification table missing"))?.1;
+    let mut owners = Vec::new();
+    owners.extend(draft_pin("verify.table", table, lifetime, maximum));
+    for mark in 0..marks {
+        owners.extend(draft_pin(&format!("mark.{mark}.header"), 16, lifetime, maximum));
+    }
+    Ok(owners)
+}
+
+fn recurrent_pins(layout: &crate::families::inkling2::draft::DraftLayout,
+    lifetime: Lifetime, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    use crate::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
+    let rank = layout.runtime.first().ok_or_else(|| invalid("missing Mini recurrent rank"))?;
+    let mut owners = Vec::new();
+    for (name, bytes) in &rank.buffers {
+        if ORDERED_UPLOAD_PLANES.contains(&name.as_str()) || name == "rotary.frequencies" {
+            owners.extend(draft_pin(&format!("rank.{name}"), *bytes, lifetime, maximum));
+        }
+    }
+    let cfg = &layout.config;
+    let alpha = (cfg.transformer.layers + 1).checked_mul(cfg.taps.len())
+        .and_then(|n| n.checked_mul(2)).ok_or(Refusal::Overflow("Mini draft fuse alpha"))?;
+    owners.extend(draft_pin("rank.derived.fuse_alpha", alpha, lifetime, maximum));
+    Ok(owners)
 }
 
 impl MiniInputs {
@@ -586,6 +624,8 @@ impl MiniInputs {
                 first: Phase::DraftLoad,
                 last: Phase::Growth,
             };
+            components.extend(recurrent_pins(&draft.layout, lifetime, maximum)?);
+            components.extend(draft_shared_pins(&draft.layout.target, self.prefix_mark_slots, lifetime, maximum)?);
             if draft.layout.weights.len() != 1 || draft.layout.runtime.len() != 1 {
                 return Err(invalid("Mini drafter must be single-rank TP1"));
             }
@@ -656,6 +696,7 @@ impl MiniInputs {
         if let Some(draft) = &self.dflash {
             contract_variables.push(Variable::DraftHome(vec![0]));
             let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+            components.extend(draft_shared_pins(&draft.target, self.prefix_mark_slots, lifetime, maximum)?);
             let location = Location::coordinator(0);
             components.extend(weight_arena_components(&draft.arena, location, lifetime, maximum,
                 MemoryKind::DrafterWeights)?);
@@ -683,11 +724,11 @@ impl MiniInputs {
             for (option, encoder) in vision.candidates.iter().enumerate() {
                 let local = matches!(encoder.kind, crate::plan::encoder::EncoderKind::Rtx { gpu: 0 });
                 components.extend(stream_slabs(self.push_required, draft_marks, local, host_streams,
-                    Activation::choice(variable, option), maximum)?);
+                    self.prefill.waves, Activation::choice(variable, option), maximum)?);
             }
         } else {
             components.extend(stream_slabs(self.push_required, draft_marks, false, host_streams,
-                Activation::always(), maximum)?);
+                self.prefill.waves, Activation::always(), maximum)?);
         }
 
         if self.head.bf16() {
@@ -776,14 +817,16 @@ mod stream_tests {
 
     #[test]
     fn mini_phase_stream_counts_and_physical_slabs() -> Result<(), Refusal> {
-        for (push, draft, vision, host, load, serve, bytes) in [
-            (true, false, false, false, 4, 2, 2 << 20),
-            (true, false, false, true, 4, 6, 4 << 20),
-            (true, true, true, true, 5, 8, 4 << 20),
-            (false, false, true, false, 2, 3, 2 << 20),
+        for (push, draft, vision, host, waves, load, serve, bytes) in [
+            (true, false, false, false, 1, 4, 4, 2 << 20),
+            (true, false, false, true, 1, 4, 8, 4 << 20),
+            (true, true, true, true, 1, 5, 10, 6 << 20),
+            (false, false, true, false, 1, 2, 5, 2 << 20),
+            (true, true, false, false, 1, 4, 5, 2 << 20),
+            (true, true, false, false, 2, 4, 6, 4 << 20),
         ] {
-            assert_eq!(stream_counts(push, draft, vision, host), (load, serve));
-            let slab = stream_slabs(push, draft, vision, host, Activation::always(), 10)?.unwrap();
+            assert_eq!(stream_counts(push, draft, vision, host, waves), (load, serve));
+            let slab = stream_slabs(push, draft, vision, host, waves, Activation::always(), 10)?.unwrap();
             let ComponentKind::PhysicalAllowance(owner) = slab.kind else { panic!("physical stream owner") };
             assert_eq!(owner.bytes, bytes);
             assert_eq!(owner.location, Location::coordinator(0));
