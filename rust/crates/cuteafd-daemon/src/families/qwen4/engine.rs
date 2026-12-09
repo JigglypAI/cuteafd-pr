@@ -600,12 +600,12 @@ mod tests {
         use cuteafd_loader::serving_capacity::PrefillShape;
         // A block drafter keeps each call's last TAP_ROWS rows, wherever the units cut them.
         let taps = crate::shared::speculation::dflash::TAP_ROWS;
-        assert_eq!(unit_tap_span(100, &(0..100)), Some((0, 100, 0)));
-        assert_eq!(unit_tap_span(taps + 1024, &(0..1024)), None);
-        assert_eq!(unit_tap_span(taps + 1024, &(512..4096)), Some((512, taps, 0)));
-        assert_eq!(unit_tap_span(8192, &(4096..8192)), Some((taps, taps, 0)));
-        assert_eq!(unit_tap_span(8192 + 100, &(4096..8192)), Some((taps + 100, taps - 100, 0)));
-        assert_eq!(unit_tap_span(8192 + 100, &(8192..8292)), Some((0, 100, taps - 100)));
+        assert_eq!(super::unit_tap_span(100, &(0..100)), Some((0, 100, 0)));
+        assert_eq!(super::unit_tap_span(taps + 1024, &(0..1024)), None);
+        assert_eq!(super::unit_tap_span(taps + 1024, &(512..taps + 1024)), Some((512, taps, 0)));
+        assert_eq!(super::unit_tap_span(8192, &(4096..8192)), Some((taps, taps, 0)));
+        assert_eq!(super::unit_tap_span(8192 + 100, &(4096..8192)), Some((taps + 100, taps - 100, 0)));
+        assert_eq!(super::unit_tap_span(8192 + 100, &(8192..8292)), Some((0, 100, taps - 100)));
         let wave1 = Some(PrefillShape { unit_rows: 4096, waves: 1 });
         // 1-RTX with waves == 1 unit prefill keeps full unit_rows chunking even with MTP
         // (separate mtp_prefill_workspace handles MTP prefill).
