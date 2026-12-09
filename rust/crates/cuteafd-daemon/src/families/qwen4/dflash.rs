@@ -37,15 +37,16 @@ impl<'a> Qwen4Dflash<'a> {
     /// Loads `snapshot` on the engine's device and stream with one context ring
     /// per state slot; a draft step takes up to `sequences` blocks.
     pub(super) fn load(engine: &Qwen4Engine<'a>, snapshot: &Path, kv_cache: cuteafd_core::GqaPlaneKvLayout,
-        sequences: usize) -> Result<Self> {
-        let config = DflashConfig::read(snapshot)?;
-        check_config(&config, engine.cfg.hidden, engine.cfg.vocab_size, engine.cfg.layers)?;
+        parsed: &cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter, sequences: usize) -> Result<Self> {
+        parsed.require_snapshot(snapshot)?;
+        let config = parsed.config();
+        check_config(config, engine.cfg.hidden, engine.cfg.vocab_size, engine.cfg.layers)?;
         ensure!(matches!(engine.weights.head, Qwen4Head::Bf16(_)), "Qwen4 DFlash2 drafts through the BF16 target head");
         let library = engine.library;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = || ArenaTag::drafter_weights("qwen4/dflash2");
-        let requests = DflashDrafter::arena_requests(snapshot, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, &[device.id], 0)?
-            .remove(&device.id).context("Qwen4 DFlash2 arena lacks the coordinator device")?;
+        let requests = cuteafd_loader::families::glm5::draft_physical::gqa_checkpoint_arena_requests_with_config(
+            snapshot, config, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION, 0, 1)?;
         let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
             cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
         let arena = DeviceWeightArena::new(device, layout, tag())?;
@@ -56,7 +57,7 @@ impl<'a> Qwen4Dflash<'a> {
             let file = if crate::shared::experts::rtx::dense::is_recording() { Vec::new() } else {
                 dflash::prefetch(snapshot).join().map_err(|_| anyhow::anyhow!("Qwen4 DFlash2 read panicked"))??
             };
-            DflashDrafter::load_with(library, engine.programs, TargetProjection::Bf16, snapshot, file, engine.stream,
+            DflashDrafter::load_with_config(library, engine.programs, TargetProjection::Bf16, snapshot, config, file, engine.stream,
                 engine.slots, sequences, mask, true, cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::REPRESENTATION,
                 crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16, kv_cache,
                 |id, name, bytes| {

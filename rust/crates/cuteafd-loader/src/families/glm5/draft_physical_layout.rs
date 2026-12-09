@@ -24,8 +24,15 @@ impl GlmDflashPhysicalLayout {
 
     pub fn read_tp(snapshot: &Path, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
         sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>, rank: usize, ranks: usize) -> Result<Self> {
-        ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let cfg = GlmDflashConfig::read(snapshot)?;
+        Self::read_tp_with_config(snapshot, &cfg, representation, capacity, sm_count, fp8_mode, kv_cache, rank, ranks)
+    }
+
+    /// Reuse a validated launch config; still validate the actual checkpoint's headers.
+    pub fn read_tp_with_config(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
+        capacity: GlmDraftCapacity, sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>,
+        rank: usize, ranks: usize) -> Result<Self> {
+        ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let mut layout = Self::new(&cfg.for_tp(ranks)?, representation, capacity, sm_count, fp8_mode, kv_cache)?;
         if ranks == 2 {
             layout.owners.push(Allocation::buffer("workspace.reduced", Location::coordinator(0),

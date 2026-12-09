@@ -93,14 +93,17 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
     let family = cfg.family_id();
-    let block_drafts = args.engine.draft.as_deref().map(|draft| -> Result<usize> {
+    let block_drafts = if let Some(snapshot) = &args.engine.draft {
         anyhow::ensure!(cfg.architecture == Qwen4Architecture::Moe && args.engine.mtp == 0
             && args.engine.split_device.is_none() && args.engine.kv_format.bms_layout().is_none(),
             "{family} --draft (DFlash2) needs Qwen4 MoE on one RTX coordinator, without --mtp or BMS KV");
-        let config = crate::shared::speculation::dflash::DflashConfig::read(draft)?;
-        super::dflash::check_config(&config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
-        Ok(config.block - 1)
-    }).transpose()?;
+        let parsed = cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
+        let config = parsed.config();
+        super::dflash::check_config(config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let drafts = config.block - 1;
+        args.engine.parsed_drafter = Some(parsed);
+        Some(drafts)
+    } else { None };
     if args.engine.kv_format.bms_layout().is_some() {
         anyhow::ensure!(args.engine.mtp == 0,
             "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
@@ -258,11 +261,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     // The MoE named mark arena is part of the shared solve even with a
     // pinned KV pool. Use the same runtime mark rule before either solve.
     if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
-        let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry(&opened.cfg,
-            opened.cfg.layers, args.mtp > 0, args.kv_format)?;
-        let mark = geometry.ranks[0].retained_mark_bytes as usize;
-        let slots = prefix.mark_rule(max_sequences).slots(mark);
-        args.planner_prefix_bytes = Some(slots as u64 * mark as u64);
+        args.planner_mark_rule = Some(prefix.mark_rule(max_sequences));
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
     let prepared = std::cell::RefCell::new(None);

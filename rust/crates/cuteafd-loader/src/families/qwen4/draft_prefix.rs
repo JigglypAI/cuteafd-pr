@@ -14,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const KV_HEADS: usize = 2;
+const HEAD_DIM: usize = 128;
 const MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
 const REVISION: &str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
 /// B10's next-layer mixed-input tap, checkpoint-native BF16 body, K then V raw planes,
@@ -69,6 +71,15 @@ impl ParsedDrafter {
 
     pub fn config(&self) -> &GlmDflashConfig {
         &self.config
+    }
+
+    /// An already parsed launch descriptor cannot be reused for another snapshot.
+    pub fn require_snapshot(&self, snapshot: &Path) -> Result<()> {
+        ensure!(
+            self.snapshot.as_deref() == Some(snapshot),
+            "Qwen4 DFlash2 descriptor belongs to another checkpoint"
+        );
+        Ok(())
     }
 
     /// The first opt-in accepts only the reviewed pinned HF publication in the launch's
@@ -223,6 +234,7 @@ pub struct WarmRingLayout {
     plane_rows: usize,
     plane_bytes: usize,
     planes: usize,
+    mark_bytes: u64,
 }
 
 impl WarmRingLayout {
@@ -232,21 +244,32 @@ impl WarmRingLayout {
         ensure!(
             cfg.layers == 5
                 && cfg.window == RING
-                && cfg.kv_heads == 2
-                && cfg.head_dim == 128
+                && cfg.kv_heads == KV_HEADS
+                && cfg.head_dim == HEAD_DIM
                 && cfg.taps == [19, 23, 27, 31, 35]
                 && cfg.causal
                 && !cfg.sample_from_anchor,
             "unsupported warm Qwen4 DFlash2 ring/tap geometry"
         );
         let record = kv.plane_record_bytes(cfg.kv_heads, cfg.head_dim);
+        let plane_bytes = record
+            .checked_mul(cfg.window)
+            .context("warm DFlash2 plane extent overflow")?;
+        let planes = cfg
+            .layers
+            .checked_mul(2)
+            .context("warm DFlash2 plane count overflow")?;
+        let mark_bytes = u64::try_from(
+            plane_bytes
+                .checked_mul(planes)
+                .context("warm DFlash2 mark extent overflow")?,
+        )?;
         Ok(Self {
             kv,
             plane_rows: cfg.window,
-            plane_bytes: record
-                .checked_mul(cfg.window)
-                .context("warm DFlash2 plane extent overflow")?,
-            planes: cfg.layers * 2,
+            plane_bytes,
+            planes,
+            mark_bytes,
         })
     }
     pub fn plane_bytes(self) -> usize {
@@ -256,10 +279,13 @@ impl WarmRingLayout {
         self.planes
     }
     pub fn mark_bytes(self) -> u64 {
-        (self.plane_bytes * self.planes) as u64
+        self.mark_bytes
     }
     pub fn records(self) -> DraftRecords {
-        DraftRecords::new(DraftSpecies::Dflash, KvRecords::gqa_planes(self.kv, 2, 128))
+        DraftRecords::new(
+            DraftSpecies::Dflash,
+            KvRecords::gqa_planes(self.kv, KV_HEADS, HEAD_DIM),
+        )
     }
 
     /// Warm layout is a distinct mark format; keep the target's existing typed
@@ -687,6 +713,42 @@ mod tests {
             core_view: CoreView::Original,
             records: PrefixIdentity::NATIVE,
         };
+        // Header validation and physical sizing both consume the same parsed
+        // checkpoint config used by the launch's admission/program selection.
+        use crate::families::glm5::draft_physical::{
+            GlmDflashPhysicalLayout, gqa_arena_requests, gqa_checkpoint_arena_requests_with_config,
+        };
+        use crate::families::glm5::draft_representation::{
+            GlmDraftCapacity, GlmDraftRepresentation,
+        };
+        let cfg = parsed.config();
+        let representation = GlmDraftRepresentation::Bf16Only;
+        let arena =
+            gqa_checkpoint_arena_requests_with_config(&snapshot, cfg, representation, 0, 1)?;
+        assert_eq!(arena, gqa_arena_requests(cfg, representation, 0, 1)?);
+        let capacity = GlmDraftCapacity::new(8, 8, cfg.block)?;
+        let physical = GlmDflashPhysicalLayout::read_tp_with_config(
+            &snapshot,
+            cfg,
+            representation,
+            capacity,
+            188,
+            0,
+            GqaPlaneKvLayout::Fp8,
+            0,
+            1,
+        )?;
+        assert_eq!(
+            physical,
+            GlmDflashPhysicalLayout::new(
+                cfg,
+                representation,
+                capacity,
+                188,
+                0,
+                GqaPlaneKvLayout::Fp8
+            )?
+        );
         let id = parsed.warm_identity(&home, fp8, target)?;
         assert_eq!(id, parsed.warm_identity(&home, fp8, target)?);
         let valid = CommittedInterval::append(None, 2040, 24)?;

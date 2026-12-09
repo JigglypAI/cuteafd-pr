@@ -75,9 +75,9 @@ pub(crate) struct EngineArgs {
     #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_core::GqaRowServingLayout::Fp8,
         value_parser = parse_qwen4_kv_layout)]
     pub kv_format: cuteafd_core::GqaRowServingLayout,
-    /// Concrete serving prefix arena reservation; filled before engine loading.
+    /// Prefix mark count rule, resolved from the same actual stride as the arena.
     #[arg(skip)]
-    pub planner_prefix_bytes: Option<u64>,
+    pub planner_mark_rule: Option<crate::shared::prefix::MarkRule>,
     /// Resolve the serving host quota once the final pool and context are known.
     #[arg(skip)]
     pub planner_host_prefix: Option<(crate::shared::prefix::PrefixArgs, usize)>,
@@ -169,6 +169,9 @@ pub(crate) struct EngineArgs {
     /// External DFlash2 drafter snapshot (Qwen4 MoE on one RTX coordinator); instead of native MTP.
     #[arg(long)]
     pub draft: Option<PathBuf>,
+    /// Already validated in serve preflight (golden resolves it once at engine entry).
+    #[arg(skip)]
+    pub parsed_drafter: Option<cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter>,
     /// The drafter's context-ring storage.
     #[arg(long, default_value = "fp8", requires = "draft",
         value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
@@ -306,6 +309,31 @@ pub(super) fn check_draft_target(architecture: Qwen4Architecture, args: &EngineA
 }
 
 impl EngineArgs {
+    fn planned_mark_slots(&self, mark_bytes: u64) -> Result<u64> {
+        ensure!(mark_bytes > 0, "Qwen prefix mark stride is empty");
+        Ok(match self.planner_mark_rule {
+            Some(rule) => cuteafd_core::prefix::mark_slots_with_host(rule.lanes as u64,
+                rule.entries as u64, mark_bytes, rule.budget_bytes, rule.host),
+            None => cuteafd_loader::placement::families::qwen4::DEFAULT_MARK_SLOTS,
+        })
+    }
+
+    /// The same object supplies the block size, owner sizing, programs and
+    /// actual native load. A stale preflight descriptor fails closed.
+    fn resolve_drafter(&self) -> Result<Option<std::borrow::Cow<'_, cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter>>> {
+        use cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter;
+        use std::borrow::Cow;
+        match (&self.draft, &self.parsed_drafter) {
+            (None, None) => Ok(None),
+            (Some(path), None) => Ok(Some(Cow::Owned(ParsedDrafter::read(path)?))),
+            (Some(path), Some(parsed)) => {
+                parsed.require_snapshot(path)?;
+                Ok(Some(Cow::Borrowed(parsed)))
+            }
+            (None, Some(_)) => anyhow::bail!("Qwen4 DFlash2 preflight descriptor without --draft"),
+        }
+    }
+
     fn flash_decode_shape(&self, checkpoint: &Checkpoint, experts: Option<&cuteafd_loader::OfficialV41Catalog>,
         prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, decode_rows: usize)
         -> cuteafd_loader::families::qwen4::FlashDecodeShape {
@@ -542,15 +570,7 @@ fn validate_moe_startup_args_for(
         cfg, cfg.layers, mtp, args.kv_format, decode_rows,
     )?;
     let mark_bytes = geometry.ranks[0].retained_mark_bytes;
-    let retained_marks = if let Some(prefix_bytes) = args.planner_prefix_bytes {
-        ensure!(
-            mark_bytes > 0 && prefix_bytes % mark_bytes == 0,
-            "Qwen4 MoE prefix reservation must name complete marks"
-        );
-        u32::try_from(prefix_bytes / mark_bytes).unwrap_or(u32::MAX)
-    } else {
-        u32::try_from(qwen4::DEFAULT_MARK_SLOTS).unwrap_or(u32::MAX)
-    };
+    let retained_marks = u32::try_from(args.planned_mark_slots(mark_bytes)?)?;
     let host_cache_bytes = match &args.planner_host_prefix {
         Some((prefix, _)) if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() => Some(0),
         Some((prefix, _)) => match prefix.host_cache_bytes {
@@ -672,6 +692,57 @@ mod weight_representation_tests {
             let refused = args(&[&["--draft", "/drafter"][..], extra].concat()).unwrap();
             assert!(check_draft_target(Moe, &refused).is_err(), "{extra:?}");
         }
+    }
+
+    #[test]
+    fn dflash2_preflight_descriptor_is_reused_and_snapshot_mismatch_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let config = root.path().join("config.json");
+        std::fs::write(&config, include_bytes!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?;
+        let mut launch = args(&["--draft", root.path().to_str().unwrap()])?;
+        let parsed = launch.resolve_drafter()?.context("golden descriptor missing")?.into_owned();
+        assert_eq!(parsed.config().block, 8);
+        let names = cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::program_names(&parsed);
+        launch.parsed_drafter = Some(parsed);
+        // The worker must not reread the preflight config: if it did, even
+        // program selection would now fail instead of keeping the validated value.
+        std::fs::remove_file(&config)?;
+        let worker = launch.clone();
+        let descriptor = worker.resolve_drafter()?.context("worker descriptor missing")?;
+        assert!(matches!(descriptor, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::program_names(&descriptor), names);
+        launch.draft = Some(root.path().join("another"));
+        assert!(launch.resolve_drafter().is_err());
+        launch.draft = None;
+        assert!(launch.resolve_drafter().is_err());
+        launch.parsed_drafter = None;
+        assert!(launch.resolve_drafter()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_mark_rule_prices_the_actual_stride_not_a_target_only_quotient() -> Result<()> {
+        use crate::shared::prefix::MarkRule;
+        use cuteafd_loader::families::qwen4::draft_prefix::{ParsedDrafter, WarmRingLayout};
+        let mut launch = args(&[])?;
+        let cfg = Qwen4Config::from_config(&serde_json::from_str(
+            include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let stride = cuteafd_loader::placement::families::qwen4::host::prefix_geometry(
+            &cfg, cfg.layers, false, cuteafd_core::GqaRowServingLayout::Fp8)?.mark_bytes;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let ring = WarmRingLayout::new(parsed.config(), cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        assert_eq!(launch.planned_mark_slots(stride)?, cuteafd_loader::placement::families::qwen4::DEFAULT_MARK_SLOTS);
+        launch.planner_mark_rule = Some(MarkRule { lanes: 4, entries: 32, budget_bytes: 2048 << 20, host: false });
+        assert_eq!(launch.planned_mark_slots(stride)?, 33);
+        assert_eq!(launch.planned_mark_slots(stride + ring.mark_bytes())?, 30);
+        launch.planner_mark_rule.as_mut().unwrap().host = true;
+        assert_eq!(launch.planned_mark_slots(stride)?, 2);
+        assert_eq!(launch.planned_mark_slots(stride + ring.mark_bytes())?, 2);
+        launch.planner_mark_rule.as_mut().unwrap().entries = 0;
+        assert_eq!(launch.planned_mark_slots(stride + ring.mark_bytes())?, 0);
+        assert!(launch.planned_mark_slots(0).is_err());
+        Ok(())
     }
 
     fn args(extra: &[&str]) -> std::result::Result<EngineArgs, clap::Error> {
@@ -1609,8 +1680,8 @@ impl Opened {
         // An external drafter's projection programs load beside the target's verified core.
         use cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter;
         // One parsed drafter config serves its programs here and its admitted owners below.
-        let draft_config = args.draft.as_deref().map(cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read).transpose()?;
-        let draft_programs = draft_config.as_ref().map(MoeDrafter::program_names).unwrap_or_default();
+        let draft_config = args.resolve_drafter()?;
+        let draft_programs = draft_config.as_deref().map(MoeDrafter::program_names).unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {
@@ -1918,6 +1989,7 @@ impl Opened {
         engine.prepare_prefill_units()?;
         if let Some(snapshot) = &args.draft {
             engine.install_dflash(dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache,
+                draft_config.as_deref().context("missing admitted Qwen4 DFlash2 descriptor")?,
                 usize::try_from(plan.shape.sequences)?)?)?;
         }
         crate::shared::memory_report::release_load_staging(&self.library)?;
