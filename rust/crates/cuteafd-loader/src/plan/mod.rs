@@ -1290,8 +1290,8 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
         if matches!(suffix, "scale" | "weight_scale" | "weight_scale_inv") { scale_bytes += meta.byte_length; }
         table_bytes += meta.byte_length;
     }
-    // Rows join the scales only where the runtime preloads every table.
-    let table_bytes = if model.mapped_table_preload() { table_bytes } else { 0 };
+    // Rows join scales for full-preload runtimes, or report the mapped-only MoE PLE extent.
+    let table_bytes = if model.mapped_table_preload() || family.id() == "qwen4_moe" { table_bytes } else { 0 };
     let mut components = BTreeMap::new();
     // Routed-expert operands by label, for the placement contract.
     let mut routed_operands: BTreeMap<String, QuantOperand> = BTreeMap::new();
@@ -1554,7 +1554,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     let census = input.census.get_or_init(|| report_census(checkpoint, family, model, modelopt));
     report.unclassified = census.unclassified.clone();
     let ReportCensus { mapped_names, scales, scale_bytes, table_bytes, .. } = *census;
-    let host_budget = if scales == 0 && table_bytes == 0 { 0 } else {
+    let host_budget = if family.id() == "qwen4_moe" || scales == 0 && table_bytes == 0 { 0 } else {
         options.mapped_scale_host_budget_bytes.unwrap_or_else(|| {
             let defaults = options.inventory_layout();
             layout::planner_host_memory(options.layout.as_ref().unwrap_or(&defaults).host_memory,
@@ -1562,9 +1562,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
                 .map_or(0, |(total, available)| available.saturating_sub(total / 10))
         })
     };
-    report.mapped_placement = crate::formats::mapped_preload::MappedPlacement::resolve(
-        mapped_names, scales, scale_bytes, options.mapped_scale_preload_bytes, host_budget)
-        .admit_tables(table_bytes);
+    report.mapped_placement = if family.id() == "qwen4_moe" {
+        crate::families::qwen4::moe_fp8::mapped_ple_placement(mapped_names, table_bytes)
+    } else {
+        crate::formats::mapped_preload::MappedPlacement::resolve(
+            mapped_names, scales, scale_bytes, options.mapped_scale_preload_bytes, host_budget)
+            .admit_tables(table_bytes)
+    };
     if report.mapped_placement.preloaded_bytes > 0 {
         report.bytes_by_owner.insert("host-preloaded".into(), report.mapped_placement.preloaded_bytes);
     }

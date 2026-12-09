@@ -48,9 +48,25 @@ pub struct Qwen4MoeFp8 {
     pub routed_numerics: ModuleNumerics,
     pub source_bytes: SourceBytes,
     pub ple_table_rows: usize,
+    /// Header-validated stored rows, excluding the layer-owned BF16 scale.
+    pub ple_table_bytes: u64,
+}
+
+/// The current MoE executor only maps PLE. Keep the file payload visible in
+/// reports without enabling anonymous preload or counting it as resident RAM.
+pub fn mapped_ple_placement(tables: usize, bytes: u64) -> crate::formats::mapped_preload::MappedPlacement {
+    let mut placement = crate::formats::mapped_preload::MappedPlacement::resolve(tables, 0, 0, 0, 0)
+        .admit_tables(bytes);
+    placement.reason = "Qwen4 MoE PLE is mapped".into();
+    placement
 }
 
 impl Qwen4MoeFp8 {
+    pub fn mapped_placement(&self) -> crate::formats::mapped_preload::MappedPlacement {
+        // This publication's checked inventory has exactly one logical table.
+        mapped_ple_placement(1, self.ple_table_bytes)
+    }
+
     pub fn inspect(snapshot: &std::path::Path) -> Result<Self, InventoryError> {
         Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
     }
@@ -233,6 +249,7 @@ impl Qwen4MoeFp8 {
                 &[ple_table_rows / 128, cfg.ple_dim / cfg.ple_rows()],
             )?;
         }
+        let ple_table_bytes = bytes.ple_table_and_scale;
         bytes.ple_table_and_scale += headers.check(&format!("{table}.weight_scale"), DType::Bf16, &[1])?;
         bytes.vision = headers.vision(h)?;
         let names = checkpoint.weight_map.keys().chain(checkpoint.tensors.iter().map(|t| &t.meta.name));
@@ -248,7 +265,7 @@ impl Qwen4MoeFp8 {
         if let Some(module) = headers.excluded.first() {
             return Err(Config(format!("modules_to_not_convert names an unexpected module {module}")));
         }
-        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows })
+        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows, ple_table_bytes })
     }
 }
 

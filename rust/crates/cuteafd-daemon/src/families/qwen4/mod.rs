@@ -1401,7 +1401,7 @@ impl Opened {
         let ple = match self.cfg.ple_layers.first() {
             Some(&layer) if layer < layers => Some(ple::PleTable::load(&self.library, &self.checkpoint, &self.cfg,
                 layer, args.prefill_wave_rows(), prefill_shape.map_or(1, |shape| shape.waves as usize),
-                decode_rows)?),
+                decode_rows, None)?),
             _ => None,
         };
         weights::arena::probe(&self.library, &[device.id], &model, &embedding)?;
@@ -1995,6 +1995,7 @@ impl Opened {
                     usize::try_from(plan.prefill.unit_rows)?,
                     plan.prefill.waves as usize,
                     plan.decode_rows,
+                    Some(&exec.mapped_placement),
                 )
             })?),
             None => None,

@@ -135,7 +135,7 @@ impl Family for Qwen4Moe {
             ),
             Component::MappedTable | Component::TableProjection => (
                 "PLE n-gram table outside unscaled E4M3 shards with one BF16 scale".to_string(),
-                "qwen4moe_ple_fp8 gathers 16 rows of 128 per token from the preloaded host table.".to_string(),
+                "qwen4moe_ple_fp8 gathers 16 rows of 128 per token from the mapped host table.".to_string(),
             ),
             _ => (
                 format!("{} tensors in a format other than BF16", component.label()),
