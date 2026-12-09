@@ -38,6 +38,7 @@ from pathlib import Path
 
 os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
 os.environ["B12X_COMPILE_MEMORY_CACHE"] = "0"
+import _dsa_topk_guard
 import _pinned_sparkinfer
 from export_b12x_ergo_aot import FAMILIES as ERGO_AOT_FAMILIES
 import live_programs
@@ -1182,8 +1183,9 @@ def programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     for mode, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
         out.append((f"index_topk_{mode}_m{rows}", "index_topk",
                     {"mode": mode, "max_rows": rows, "max_pages": index_pages},
-                    lambda mode=mode, rows=rows: idx.compile_dsv4_index_topk_aot(
-                        g, max_rows=rows, max_pages=index_pages, mode=mode)))
+                    lambda mode=mode, rows=rows: _dsa_topk_guard.guarded_dsa_topk_compile(
+                        idx.compile_dsv4_index_topk_aot, g, stem=f"index_topk_{mode}_m{rows}",
+                        max_rows=rows, max_pages=index_pages, mode=mode)))
     attention = (("win", 0, 64), ("c4", g.index_topk, 64), ("c128", c128_width, 2))
     for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
         for kind, width, page_rows in attention:
@@ -1245,7 +1247,9 @@ def dsv4_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
                             g, ratio=ratio, mode=mode)))
     out.append((f"index_topk_decode_m{r}", "index_topk",
                 {"mode": "decode", "max_rows": r, "max_pages": index_pages},
-                lambda: idx.compile_dsv4_index_topk_aot(g, max_rows=r, max_pages=index_pages, mode="decode")))
+                lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+                    idx.compile_dsv4_index_topk_aot, g, stem=f"index_topk_decode_m{r}",
+                    max_rows=r, max_pages=index_pages, mode="decode")))
     for kind, width, page_rows in (("win", 0, 64), ("c4", g.index_topk, 64), ("c128", c128_width, 2)):
         out.append((f"sparse_mla_decode_{kind}_m{r}", "sparse_mla",
                     {"route": "decode", "max_rows": r, "plan_capacity_rows": 64,
@@ -1478,8 +1482,9 @@ def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_ca
     for mode, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
         out.append((f"index_topk_{mode}_m{rows}", "index_topk",
                     {"mode": mode, "max_rows": rows, "max_pages": index_pages},
-                    lambda mode=mode, rows=rows: idx.compile_glm_index_topk_aot(
-                        g, max_rows=rows, max_pages=index_pages, mode=mode)))
+                    lambda mode=mode, rows=rows: _dsa_topk_guard.guarded_dsa_topk_compile(
+                        idx.compile_glm_index_topk_aot, g, stem=f"index_topk_{mode}_m{rows}",
+                        max_rows=rows, max_pages=index_pages, mode=mode)))
         out.append((f"sparse_mla_{mode}_m{rows}", "sparse_mla", {"route": mode, "max_rows": rows},
                     lambda mode=mode, rows=rows, sm_count=None: mla.compile_glm_sparse_mla_aot(
                         g, route=mode, max_rows=rows, sm_count=sm_count)))
@@ -1547,7 +1552,9 @@ def glm_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: i
          lambda: ffn.compile_glm_ffn_aot(g, inter=g.dense_inter, max_rows=r, fp8_only="prefill",
                                          tensor_scales=True)),
         (f"index_topk_decode_m{r}", "index_topk", {"mode": "decode", "max_rows": r, "max_pages": index_pages},
-         lambda: idx.compile_glm_index_topk_aot(g, max_rows=r, max_pages=index_pages, mode="decode")),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             idx.compile_glm_index_topk_aot, g, stem=f"index_topk_decode_m{r}",
+             max_rows=r, max_pages=index_pages, mode="decode")),
         (f"sparse_mla_decode_m{r}", "sparse_mla",
          {"route": "decode", "max_rows": r, "plan_capacity_rows": 64},
          lambda sm_count=None: mla.compile_glm_sparse_mla_aot(
@@ -1780,7 +1787,9 @@ def glmf_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_c
             (f"index_producer_c_m{rows}", "index_producer", {"max_rows": rows, "index_cache": "compact"},
              lambda r=rows: glmf.compile_glmf_index_producer_c_aot(g, max_rows=r)),
             (f"index_topk_{mode}_m{rows}", "index_topk", {"mode": mode, "max_rows": rows, "max_pages": pool_pages},
-             lambda m=mode, r=rows: glmf.compile_glmf_index_topk_aot(g, max_rows=r, max_pages=pool_pages, mode=m)),
+             lambda m=mode, r=rows: _dsa_topk_guard.guarded_dsa_topk_compile(
+                 glmf.compile_glmf_index_topk_aot, g, stem=f"index_topk_{m}_m{r}",
+                 max_rows=r, max_pages=pool_pages, mode=m)),
             (f"mhc_post_pre_m{rows}", "mhc_post_pre", {"max_rows": rows, "route": route, **mhc_groups},
              lambda r=rows, rt=route, groups=mhc_groups: mhc.compile_dsv4_mhc_post_pre_aot(
                  mg, max_rows=r, route=rt, **groups)),
@@ -1875,7 +1884,9 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
         (f"index_producer_c_m{r}", "index_producer", {"max_rows": r, "index_cache": "compact", "replay_rows": r},
          lambda: glmf.compile_glmf_index_producer_c_aot(g, max_rows=r, verify_rows=r)),
         (f"index_topk_decode_m{r}", "index_topk", {"mode": "decode", "max_rows": r, "max_pages": pool_pages},
-         lambda: glmf.compile_glmf_index_topk_aot(g, max_rows=r, max_pages=pool_pages, mode="decode")),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             glmf.compile_glmf_index_topk_aot, g, stem=f"index_topk_decode_m{r}",
+             max_rows=r, max_pages=pool_pages, mode="decode")),
         (f"mhc_post_pre_m{r}", "mhc_post_pre", {"max_rows": r, "route": "decode",
                                               "wide_partials_per_cta": 25, "wide_min_rows": 64},
          lambda: mhc.compile_dsv4_mhc_post_pre_aot(mg, max_rows=r, route="decode",
@@ -2062,8 +2073,9 @@ def ml4_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_ca
             (f"index_layer_norm_m{rows}", "layer_norm", {"width": g.hidden, "max_rows": rows},
              lambda r=rows: ml4.compile_layer_norm_aot(width=g.hidden, max_rows=r, eps=g.index_norm_eps)),
             (f"index_topk_{mode}_m{rows}", "index_topk", {"mode": mode, "max_rows": rows, "max_pages": index_pages},
-             lambda mode=mode, rows=rows: idx.compile_glm_index_topk_aot(rope_g, max_rows=rows, max_pages=index_pages,
-                                                                          mode=mode)),
+             lambda mode=mode, rows=rows: _dsa_topk_guard.guarded_dsa_topk_compile(
+                 idx.compile_glm_index_topk_aot, rope_g, stem=f"index_topk_{mode}_m{rows}",
+                 max_rows=rows, max_pages=index_pages, mode=mode)),
         ]
     # The bundled mtp_dspark drafter on the shared MLA block-draft path (64-row chunks),
     # whole (64 heads, ml4_draft_*) and two-GPU head-split (32 heads/rank, ml4_draft2_*).
@@ -2163,7 +2175,10 @@ def ml4_context_split_programs(g, decode_rows: int, max_context: int, kv_caches=
     out = [
         (f"scored_index_topk_decode_m{decode_rows}", "scored_index_topk",
          {"max_rows": decode_rows, "max_pages": pages, "mode": "decode"},
-         lambda: split.compile_scored_index_topk_aot(rope_g, max_rows=decode_rows, max_pages=pages)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot, rope_g,
+             stem=f"scored_index_topk_decode_m{decode_rows}", scored_logical=True,
+             max_rows=decode_rows, max_pages=pages)),
         ("dsa_candidate_merge", "dsa_candidate_merge", {"topk": g.index_topk},
          lambda: split.compile_dsa_candidate_merge_aot(topk=g.index_topk)),
         ("lse_combine2", "lse_combine2", {"heads": half, "has_sink": False},
@@ -2242,7 +2257,9 @@ def ml4_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: i
         (f"index_layer_norm_m{r}", "layer_norm", {"width": g.hidden, "max_rows": r},
          lambda: ml4.compile_layer_norm_aot(width=g.hidden, max_rows=r, eps=g.index_norm_eps)),
         (f"index_topk_decode_m{r}", "index_topk", {"mode": "decode", "max_rows": r, "max_pages": index_pages},
-         lambda: idx.compile_glm_index_topk_aot(rope_g, max_rows=r, max_pages=index_pages, mode="decode")),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             idx.compile_glm_index_topk_aot, rope_g, stem=f"index_topk_decode_m{r}",
+             max_rows=r, max_pages=index_pages, mode="decode")),
     ]
     # BMS pages verify at most 64 rows a step (one open page per request): no wide BMS programs.
     non_bms = [kv for kv in kv_caches if kv not in MLA_BMS_KV_CACHES]
@@ -2309,7 +2326,10 @@ def ml4_context_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, 
     out = [
         (f"scored_index_topk_decode_m{r}", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode"},
-         lambda: split.compile_scored_index_topk_aot(rope_g, max_rows=r, max_pages=pages)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot, rope_g,
+             stem=f"scored_index_topk_decode_m{r}", scored_logical=True,
+             max_rows=r, max_pages=pages)),
     ]
     for tag, attention in (("", rope_g), ("_nope", nope_g)):
         plans = _shared.context_split_partial_plans(attention, r, half)
@@ -2547,8 +2567,10 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int, 
     index = kimi_dsa.KimiDsaGeometry()
     pages = (max_context + PAGE_ROWS - 1) // PAGE_ROWS
 
-    def selector(compile_topk, params):
-        program = compile_topk(index, **params)
+    def selector(compile_topk, params, *, stem):
+        program = _dsa_topk_guard.guarded_dsa_topk_compile(
+            compile_topk, index, stem=stem,
+            scored_logical=stem.startswith("scored_index_topk"), **params)
         # The shared scored selector omits capacities from its geometry. Carry
         # them in the installed contract so FFI cannot accept a truncated table.
         return dataclasses.replace(program, geometry={**program.geometry, **params})
@@ -2570,7 +2592,7 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int, 
                                    ("scored_index_topk", kimi_dsa.compile_kimi_context_index_topk_aot)):
             params = {"max_rows": rows, "max_pages": pages, "mode": mode}
             out.append((f"{stem}_{mode}_m{rows}", stem, params,
-                        lambda fn=compile_topk, kw=params: selector(fn, kw)))
+                        lambda fn=compile_topk, kw=params, label=f"{stem}_{mode}_m{rows}": selector(fn, kw, stem=label)))
         for heads in (48, 96):
             suffix = "" if heads == 48 else "_h96"
             for cache in ("bf16", "fp8"):
@@ -2612,7 +2634,7 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int, 
                                    ("scored_index_topk", kimi_dsa.compile_kimi_context_index_topk_aot)):
             params = {"max_rows": wide, "max_pages": pages, "mode": "decode"}
             out.append((f"{stem}_decode_m{wide}", stem, params,
-                        lambda fn=compile_topk, kw=params: selector(fn, kw)))
+                        lambda fn=compile_topk, kw=params, label=f"{stem}_decode_m{wide}": selector(fn, kw, stem=label)))
         for heads in (48, 96):
             suffix = "" if heads == 48 else "_h96"
             for cache in ("bf16", "fp8"):
@@ -2998,7 +3020,10 @@ def context_split_programs(g, decode_rows: int, max_context: int):
     out = [
         (f"scored_index_topk_decode_m{decode_rows}", "scored_index_topk",
          {"max_rows": decode_rows, "max_pages": pages, "mode": "decode"},
-         lambda: split.compile_scored_index_topk_aot(g, max_rows=decode_rows, max_pages=pages)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot, g,
+             stem=f"scored_index_topk_decode_m{decode_rows}", scored_logical=True,
+             max_rows=decode_rows, max_pages=pages)),
         ("dsa_candidate_merge", "dsa_candidate_merge", {"topk": k},
          lambda: split.compile_dsa_candidate_merge_aot(topk=k)),
         ("lse_combine2", "lse_combine2", {"heads": g.heads // 2, "has_sink": v4},
@@ -3065,7 +3090,10 @@ def context_split_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_
     out = [
         (f"scored_index_topk_decode_m{r}", "scored_index_topk",
          {"max_rows": r, "max_pages": pages, "mode": "decode"},
-         lambda: split.compile_scored_index_topk_aot(g, max_rows=r, max_pages=pages)),
+         lambda: _dsa_topk_guard.guarded_dsa_topk_compile(
+             split.compile_scored_index_topk_aot, g,
+             stem=f"scored_index_topk_decode_m{r}", scored_logical=True,
+             max_rows=r, max_pages=pages)),
     ]
     plans = _shared.context_split_partial_plans(g, r, half)
     for begin in (0, half):
@@ -4135,6 +4163,7 @@ def init_program_worker(args, target_capability: int, output_dir: str, enable_pr
         output=output,
         program_cache=program_cache,
         diagnostic=args.only is not None,
+        allow_nondeterministic_dsa_topk=bool(getattr(args, "allow_nondeterministic_dsa_topk", False)),
     )
 
 
@@ -4145,27 +4174,40 @@ def compile_program_task(payload: tuple) -> dict:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     import torch
 
-    thunk = _WORKER_STATE["work"][work_index][4]
+    family, _suffix, op, params, thunk = _WORKER_STATE["work"][work_index]
     output = _WORKER_STATE["output"]
     program_cache = _WORKER_STATE["program_cache"]
     diagnostic = _WORKER_STATE["diagnostic"]
+    allow_nondet = _WORKER_STATE["allow_nondeterministic_dsa_topk"]
 
     with export_slot():
+        _dsa_topk_guard.validate_dsa_topk_request(
+            stem, op=op, family=family, params=params, max_rows=capacity,
+            allow_nondeterministic=allow_nondet,
+        )
         def construct():
-            with exportable_compilation():
+            with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
                 program = thunk() if sms is None else thunk(sm_count=sms)
             # Include scratch callbacks in the measured dependency set.
             return program, program.scratch_bytes(capacity)
         with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
             program, plan_scratch = construct()
-            # The serving-table gate precedes writing any object.
+            # The serving-table and deterministic top-k gates precede writing any object.
             validate_table_residency(stem, program.geometry, diagnostic=diagnostic)
+            _dsa_topk_guard.validate_dsa_topk_program(
+                stem, program.geometry, op=op, family=family, params=params,
+                allow_nondeterministic=allow_nondet,
+            )
             program.export_to_c(str(output), label, "cuteafd_" + label)
             checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
         geometry = json.loads(json.dumps(dict(program.geometry)))
         program_abi = json.loads(json.dumps(program.abi))
         abi_for_check = {**program_abi, "scalars": [tuple(item) for item in program_abi["scalars"]]}
         validate_table_residency(stem, geometry, diagnostic=diagnostic)
+        _dsa_topk_guard.validate_dsa_topk_program(
+            stem, geometry, op=op, family=family, params=params,
+            allow_nondeterministic=allow_nondet,
+        )
         kinds, _ = native_scalar_abi(stem, geometry, abi_for_check["scalars"])
         if checked["argument_count"] != len(abi_for_check["pointers"]) + len(kinds) + 1:
             raise ValueError(f"{label}: header argument count disagrees with the ABI")
@@ -4299,6 +4341,11 @@ def parse_args(argv=None):
                              "after every existing program; their MLA DFlash2 rings take i8 only")
     parser.add_argument("--capability", type=int, choices=(120, 121),
                         help="target CUDA compute capability (default: 121 for --exlr8-role spark, else 120)")
+    parser.add_argument(
+        _dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG,
+        action="store_true",
+        help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
+    )
     args = parser.parse_args(argv)
     if args.context_split_only:
         args.context_split = "only"
@@ -4320,6 +4367,11 @@ def main() -> None:
                          "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
+    if args.allow_nondeterministic_dsa_topk and not args.only:
+        raise SystemExit(
+            f"{_dsa_topk_guard.ALLOW_NONDETERMINISTIC_FLAG} is restricted to non-shipping "
+            "--only diagnostic A/B exports (#564)"
+        )
     try:
         live_programs.parse_live_rows_namespaces(args.live_rows)
     except ValueError as error:
@@ -4364,6 +4416,7 @@ def main() -> None:
     record_construction = globals().get("_record_construction")
     device = [props.major, props.minor, props.multi_processor_count]
     diagnostic = selected is not None
+    allow_nondet = bool(getattr(args, "allow_nondeterministic_dsa_topk", False))
 
     # Expand the ordered worklist and satisfy cache hits in the parent before
     # deciding whether to spawn parallel workers for misses.
@@ -4381,6 +4434,10 @@ def main() -> None:
         # scratch layouts. Native load selects once, before graph capture.
         plan_sms = (170, 188) if props.minor == 0 and op == "sparse_mla" and params.get("route") == "decode" else (None,)
         capacity = int(params.get("max_rows", args.prefill_rows))
+        _dsa_topk_guard.validate_dsa_topk_request(
+            stem, op=op, family=family, params=params, max_rows=capacity,
+            allow_nondeterministic=allow_nondet,
+        )
         plan_specs = []
         for sms in plan_sms:
             label = stem if sms is None else f"{stem}_sm{sms}"
@@ -4394,7 +4451,8 @@ def main() -> None:
                 recipe = None
                 program_cache.unidentified.append(f"{label}: {error}")
             identity = program_identity(family, suffix, op, params, label, sms, capacity, device, diagnostic, recipe)
-            cacheable = program_cache is not None and object_selection is None and recipe is not None
+            cacheable = (program_cache is not None and object_selection is None
+                         and recipe is not None and not allow_nondet)
             reused = program_cache.lookup(identity) if cacheable else None
             if reused is not None and records is not None and records.active and "ir_record" not in reused:
                 reused = None  # stored without an IR record: a records worker compiles it
@@ -4466,14 +4524,18 @@ def main() -> None:
             else:
                 thunk = spec["thunk"]
                 def construct():
-                    with exportable_compilation():
+                    with _dsa_topk_guard.allow_nondeterministic_dsa_topk(allow_nondet), exportable_compilation():
                         program = thunk() if sms is None else thunk(sm_count=sms)
                     # Include scratch callbacks in the measured dependency set.
                     return program, program.scratch_bytes(capacity)
                 with (program_cache.scope() if program_cache is not None else contextlib.nullcontext()) as scope:
                     program, plan_scratch = (record_construction or (lambda fn: fn()))(construct)
-                    # The serving-table gate precedes writing any object.
+                    # The serving-table and deterministic top-k gates precede writing any object.
                     validate_table_residency(stem, program.geometry, diagnostic=diagnostic)
+                    _dsa_topk_guard.validate_dsa_topk_program(
+                        stem, program.geometry, op=op, family=family, params=params,
+                        allow_nondeterministic=allow_nondet,
+                    )
                     program.export_to_c(str(output), label, "cuteafd_" + label)
                     checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
                 # The JSON form, as a reused program carries it, so plans compare alike.
@@ -4481,6 +4543,10 @@ def main() -> None:
                 object_sha256 = hashlib.sha256((output / f"{label}.o").read_bytes()).hexdigest()
             program_abi = {**program_abi, "scalars": [tuple(item) for item in program_abi["scalars"]]}
             validate_table_residency(stem, geometry, diagnostic=diagnostic)
+            _dsa_topk_guard.validate_dsa_topk_program(
+                stem, geometry, op=op, family=family, params=params,
+                allow_nondeterministic=allow_nondet,
+            )
             minimum_sms = max(minimum_sms, program_minimum_sms(stem, geometry))
             if abi is not None and program_abi != abi:
                 raise ValueError(f"{stem}: card plans disagree on their ABI")
