@@ -502,14 +502,16 @@ def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
     exporter, live, _ = ling3_env
 
     # Attention shapes keep their positions; FFN shapes are appended after them.
-    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[1][:5] == (
-        (2176, 4096, "bf16"), (4096, 8192, "bf16"), (12288, 1536, "bf16"),
-        (16384, 4096, "bf16"), (24576, 4096, "bf16"),
+    # KDA projects each member separately: the core reads q, k, v, f and g as [rows, width].
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[1][:4] == (
+        (2176, 4096, "bf16"), (4096, 8192, "bf16"), (12288, 1536, "bf16"), (8192, 4096, "bf16"),
     )
-    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[2][:6] == (
-        (2176, 4096, "bf16"), (4096, 4096, "bf16"), (4096, 4096, "f32"),
-        (6144, 1536, "bf16"), (8192, 4096, "bf16"), (12288, 4096, "bf16"),
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[2][:4] == (
+        (2176, 4096, "bf16"), (4096, 4096, "bf16"), (4096, 4096, "f32"), (6144, 1536, "bf16"),
     )
+    for tp in (1, 2):
+        shapes = exporter.FP8_ATTENTION_SHAPES_BY_TP[tp]
+        assert len(shapes) == len(set(shapes)), "no duplicate shape rows"
     for tp, shapes in FFN_FP8_SHAPES.items():
         assert exporter.FP8_ATTENTION_SHAPES_BY_TP[tp][-4:] == tuple(
             (n, k, "f32" if out else "bf16") for n, k, out in shapes

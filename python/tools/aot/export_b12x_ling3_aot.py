@@ -80,8 +80,7 @@ FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (1536 + pad64(576))
         (4096, 8192, "bf16"),   # KDA o_proj & MLA/MTP dense
         (12288, 1536, "bf16"),  # MLA + MTP q_b (64 * 192)
-        (16384, 4096, "bf16"),  # KDA fused f|g
-        (24576, 4096, "bf16"),  # KDA fused q|k|v
+        (8192, 4096, "bf16"),   # KDA q, k, v, f and g members (the KDA core reads each as [rows, 8192])
         (10240, 4096, "bf16"),  # dense FFN gate and up (layers 0-3)
         (4096, 10240, "bf16"),  # dense FFN down
         (1280, 4096, "bf16"),   # shared expert gate and up
@@ -89,11 +88,9 @@ FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
     ),
     2: (
         (2176, 4096, "bf16"),   # MLA + MTP fused qkv_a (whole owner or HeadSplit)
-        (4096, 4096, "bf16"),   # KDA o_proj / MLA dense (BF16)
+        (4096, 4096, "bf16"),   # KDA o_proj / MLA dense (BF16); KDA q, k, v, f and g members (32 heads)
         (4096, 4096, "f32"),    # KDA o_proj / MLA dense TP2 F32 partial
         (6144, 1536, "bf16"),   # MLA TP2 HeadSplit q_b (32 * 192)
-        (8192, 4096, "bf16"),   # KDA TP2 fused f|g
-        (12288, 4096, "bf16"),  # KDA TP2 fused q|k|v
         (5120, 4096, "bf16"),   # dense FFN TP2 gate and up halves
         (4096, 5120, "f32"),    # dense FFN TP2 down F32 partial
         (640, 4096, "bf16"),    # shared expert TP2 gate and up halves
