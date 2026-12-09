@@ -1,12 +1,12 @@
 //! Shared-prefix failures survive the real runner, JSON export and SQLite store.
 //!
-//! Its own binary: `ready()` seals the process-wide `context::loopback()`
+//! Its own binary: `mark_ready()` seals the process-wide `context::loopback()`
 //! (`src/context.rs`: `listen: OnceLock<SocketAddr>`, set once by `seal()`); this test
 //! publishes the context settings its report must show, which readiness seals too.
 use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Json, Router};
 use cuteafd_bench::{context, report::Setting, store::Store, Bench};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 async fn chat(Json(body): Json<Value>) -> axum::response::Response {
     if body["messages"].as_array().unwrap().iter().any(|m|
@@ -42,30 +42,52 @@ async fn retained_http_rejection_is_exported_with_point_and_body() {
         .route("/v1/stats", get(|| async { Json(json!({})) }))
         .route("/v1/console/snapshot", get(|| async { Json(json!({})) }));
     let dir = tempfile::tempdir().unwrap();
-    let bench = Bench::new(Store::open(dir.path()).unwrap());
+    let bench = Bench::with_hardware_snapshot(Store::open(dir.path()).unwrap(), Default::default());
     bench.set_api_key(cuteafd_api::openai::auth::ApiKey::new("integration-test-key").unwrap());
     let app = cuteafd_bench::http::mount(router, bench.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    cuteafd_bench::ready(&listener);
+    cuteafd_bench::context::mark_ready(listener.local_addr().unwrap());
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).tcp_nodelay(true).await.unwrap(); });
-    let (id, report) = tokio::task::spawn_blocking(move || {
-        let agent = ureq::agent();
-        let started: Value = agent.post(&format!("{base}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key")
+    // The runner's terminal event is emitted after the report is persisted
+    // and its exclusion slot is retired. Subscribe before starting the run,
+    // so a fast mock cannot finish before we establish the observer.
+    let mut events = bench.subscribe();
+    let start_base = base.clone();
+    let id = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        // A successful request establishes real HTTP readiness, not a sleep
+        // or the listener's nominal accept time.
+        let models: Value = agent.get(&format!("{start_base}/v1/models"))
+            .call().unwrap().into_json().unwrap();
+        assert_eq!(models["data"][0]["id"], "mock");
+        let started: Value = agent.post(&format!("{start_base}/v1/bench/runs")).set("Authorization", "Bearer integration-test-key")
             .send_json(json!({"panels": ["shared_prefix"], "baseline": false, "fabric": false}))
             .unwrap().into_json().unwrap();
-        let id = started["id"].as_str().unwrap().to_owned();
-        // Wait for the terminal report, not the unloaded fake server's
-        // nominal runtime. Still bound a genuinely stalled run.
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            let report: Value = agent.get(&format!("{base}/v1/bench/runs/{id}/report.json")).set("Authorization", "Bearer integration-test-key")
-                .call().unwrap().into_json().unwrap();
-            if report["status"] != "running" { return (id, report); }
-            assert!(Instant::now() < deadline, "benchmark did not finish");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        started["id"].as_str().unwrap().to_owned()
     }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let event: Value = serde_json::from_str(&events.recv().await.expect("benchmark event stream")).unwrap();
+            if event["type"] == "report" && event["run"] == id.as_str()
+                && matches!(event["report"]["status"].as_str(), Some("done" | "cancelled" | "failed")) {
+                break;
+            }
+        }
+    }).await.expect("benchmark did not emit its terminal report");
+    assert!(bench.active().is_none(), "the terminal event releases the runner");
+    let export_id = id.clone();
+    let report: Value = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        agent.get(&format!("{base}/v1/bench/runs/{export_id}/report.json")).set("Authorization", "Bearer integration-test-key")
+            .call().unwrap().into_json().unwrap()
+    }).await.unwrap();
+    assert_eq!(report["id"], id);
+    assert_eq!(report["status"], "done", "{report:#}");
+    assert_eq!(report["server"]["hardware"], serde_json::to_value(cuteafd_bench::report::Hardware::default()).unwrap());
+    let settings = report["server"]["configuration"]["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|s| s["name"] == "pool-tokens" && s["value"] == "2097152"));
+    assert!(settings.iter().any(|s| s["name"] == "concurrency" && s["value"] == "16"));
     let panel = report["panels"].as_array().unwrap().iter().find(|p| p["id"] == "shared_prefix").unwrap();
     assert_eq!(panel["status"], "failed", "{report:#}");
     let error = panel["error"].as_str().unwrap();

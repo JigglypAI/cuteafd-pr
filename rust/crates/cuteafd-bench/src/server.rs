@@ -265,7 +265,7 @@ pub fn server_info(model: &str) -> ServerInfo {
     server_info_from_context(model, &context, hardware(&context.settings))
 }
 
-fn server_info_from_context(model: &str, context: &ServerContext, hardware: Hardware) -> ServerInfo {
+pub(crate) fn server_info_from_context(model: &str, context: &ServerContext, hardware: Hardware) -> ServerInfo {
     let configuration = configuration(context, &hardware);
     ServerInfo {
         model: model.to_string(),
