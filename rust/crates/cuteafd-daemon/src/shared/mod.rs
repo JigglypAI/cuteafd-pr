@@ -21,6 +21,7 @@ pub(crate) mod fp8_load_quant;
 pub(crate) mod gpu_turn;
 pub(crate) mod golden_scores;
 pub(crate) mod golden_kv;
+pub(crate) mod host_cache_stats;
 pub(crate) mod host_heap;
 pub(crate) mod inventory;
 pub(crate) mod kv_reserve;

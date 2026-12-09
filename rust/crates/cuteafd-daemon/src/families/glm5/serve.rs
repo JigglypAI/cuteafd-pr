@@ -647,6 +647,7 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
         *stats = serde_json::json!({"requests": requests, "generated_tokens": generated, "active": active,
             "prefilling": prefilling, "prefix_cache": prefix_stats, "kv_reserve": reserve.snapshot(stalled),
             "draft_policy": history::snapshot()});
+        crate::shared::host_cache_stats::add_host_cache(&mut stats, &prefix_stats, cache.host_config());
     }
 }
 

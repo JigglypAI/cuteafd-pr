@@ -823,6 +823,7 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
             "kv_reserve": reserve.snapshot(stalled),
             "verify": verify.snapshot(), "draft_policy": history::snapshot(),
             "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
+        crate::shared::host_cache_stats::add_host_cache(&mut stats, &prefix_stats, cache.host_config());
         // Idle checkpoints only: never sample the process ledger on the decode hot path.
         if active == 0 && prefilling == 0 {
             use cuteafd_ffi::memory_ledger::{snapshot, Space};
