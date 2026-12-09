@@ -11,7 +11,8 @@
 //! device allocation. The command stays hidden until the engine serves.
 use super::{execution, options};
 use crate::shared::{
-    api::ApiArgs, loop_abort::LoopAbortArgs, prefill_share::DecodeShareArgs, token_io::SelectPlacement,
+    api::ApiArgs, loop_abort::LoopAbortArgs, prefill_share::DecodeShareArgs, prefix::PrefixArgs,
+    token_io::SelectPlacement,
 };
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::ling3::LingEncoding, ModelEncoding, ModelProfile};
@@ -68,12 +69,21 @@ pub(crate) fn model_profile(snapshot: &Path, model: String, api: &crate::shared:
     Ok((api.serve(ModelProfile::new(model, encoding), snapshot)?, eos))
 }
 
+/// Every launch-time decision and refusal, published to the run report; pure CPU.
+fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, PrefixArgs)> {
+    let resolved = options::resolve(&args.engine, cfg, args.peers.len())?;
+    execution::check_launch(&resolved)?;
+    resolved.publish();
+    let mut prefix = args.engine.prefix.clone();
+    prefix.resolve_entries(resolved.concurrency);
+    Ok((resolved, prefix))
+}
+
 /// Resolve and check the launch, then build the owners. Nothing allocates
 /// before every launch-time refusal has run.
 fn start(args: &ServeArgs, input: &PlanInput) -> Result<()> {
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
-    let resolved = options::resolve(&args.engine, &cfg, args.peers.len())?;
-    execution::check_launch(&resolved)?;
+    let _launch = launch(args, &cfg)?;
     Err(ServeError::RoutedOwners.into())
 }
 
@@ -126,13 +136,27 @@ mod tests {
     #[test]
     fn startup_refuses_at_the_routed_owner_seam_after_launch_checks() {
         let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        let launch = source.split_once("fn launch(").unwrap().1.split_once("\n}\n").unwrap().0;
         let start = source.split_once("fn start(").unwrap().1.split_once("\n}\n").unwrap().0;
-        let resolve = start.find("options::resolve(").unwrap();
-        let check = start.find("execution::check_launch(").unwrap();
-        let refuse = start.find("ServeError::RoutedOwners").unwrap();
-        assert!(resolve < check && check < refuse, "every launch refusal runs before the owner seam");
+        let resolve = launch.find("options::resolve(").unwrap();
+        let check = launch.find("execution::check_launch(").unwrap();
+        assert!(resolve < check, "the execution checks the resolved launch");
+        assert!(start.find("launch(args").unwrap() < start.find("ServeError::RoutedOwners").unwrap(),
+            "every launch refusal runs before the owner seam");
         assert!(!start.contains("Allocation::new") && !start.contains("NativeLibrary::load"),
             "nothing allocates before the routed owners exist");
         assert!(ServeError::RoutedOwners.to_string().contains("#505"));
+    }
+
+    #[test]
+    fn launch_publishes_every_cpu_resolved_setting() -> Result<()> {
+        let cmd = Cmd::try_parse_from(["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so"])?;
+        let cfg = options::tests::config();
+        // Placement publishes the pool and the RTX expert layers once the routed owners load.
+        let (resolved, prefix) = crate::commands::bench::assert_resolved_family_seam("serve-ling3",
+            &["pool-tokens", "rtx-expert-layers"], || launch(&cmd.args, &cfg))?;
+        assert_eq!((resolved.decode_rows, resolved.concurrency, resolved.context), (64, 16, 262_144));
+        assert_eq!(prefix.prefix_cache_entries, cuteafd_core::concurrency::prefix_entries(16) as usize);
+        Ok(())
     }
 }

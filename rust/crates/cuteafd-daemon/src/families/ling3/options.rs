@@ -131,6 +131,17 @@ pub(crate) struct Resolved {
 impl Resolved {
     pub(crate) fn ranks(&self) -> usize { self.devices.len() }
 
+    /// Publish the derived launch settings to the run report.
+    pub(crate) fn publish(&self) {
+        cuteafd_bench::context::ResolvedSettings::prefill(self.prefill)
+            .value("decode-rows", self.decode_rows)
+            .value("max-context-tokens", self.context)
+            .value("max-sequences", self.concurrency)
+            .value("mla-kv-cache", self.record.label())
+            .value("decode-graphs", self.decode_graphs)
+            .publish();
+    }
+
     /// Whether decode binds the `*_live` twins (bucketed graphs may run).
     pub(crate) fn live_twins(&self) -> bool {
         self.decode_graphs && self.buckets != DecodeGraphBuckets::Off
