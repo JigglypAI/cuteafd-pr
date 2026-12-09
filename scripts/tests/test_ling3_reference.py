@@ -662,3 +662,10 @@ def test_reference_defaults_to_f32_rounding_points_and_says_so(monkeypatch):
     validate_public_metadata(definition)
     family.numerics = sources.Numerics()
     assert golden.reference_definition(family.numerics)["statement"].startswith("Official BF16 rounding points kept")
+
+
+@container
+def test_golden_meta_records_the_packager_root_arithmetic():
+    family = golden.Family.__new__(golden.Family)
+    family.numerics = sources.Numerics()
+    assert family.golden_meta()["root_arithmetic"] == sources.ROOT_ARITHMETIC
