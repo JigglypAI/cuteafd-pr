@@ -2012,11 +2012,16 @@ def build_bms_qual_plan(
         spec.family == "qwen3_8"
         and "i4mr" in bms_formats
         and not allow_rotated_bms
-        and (topology.rtx_gpus == "2" or len(topology.coordinator_gpus) >= 2)
+        and (
+            (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) != 1)
+            or len(topology.coordinator_gpus) >= 2
+            or topology.spark_count > 0
+            or bool(topology.spark_hosts)
+        )
     ):
         raise ValueError(
-            "BMS format 'i4mr' on qwen3_8 is publicly supported on 1x RTX only; "
-            "pass --allow-rotated-bms for private 2x RTX qualification"
+            "BMS format 'i4mr' on qwen3_8 is publicly supported on no-Spark 1x RTX only; "
+            "pass --allow-rotated-bms for private multi-GPU/Spark qualification"
         )
     if "g10-fidelity-memory" in stages:
         require_g10_api_key(

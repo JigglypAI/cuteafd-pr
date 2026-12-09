@@ -119,7 +119,14 @@ pub fn admit(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
                 .any(|location| matches!(location.device, Device::Coordinator(_)))
         })
         .count();
-    let valid_single_rank0 = coordinator_ranks.len() == 1
+    let has_spark_budget = budgets.iter().any(|budget| {
+        budget
+            .locations
+            .iter()
+            .any(|location| matches!(location.device, Device::Spark(_)))
+    });
+    let valid_single_rank0 = !has_spark_budget
+        && coordinator_ranks.len() == 1
         && coordinator_ranks.contains(&0)
         && coordinator_budgets == 1
         && budgets

@@ -866,6 +866,15 @@ fn wave1_public_qwen38_i4mr_rejects_multirank_and_invalid_coordinator_budgets() 
     let mut extra_rtx0 = dup_rank0[0].clone();
     extra_rtx0.id = "rtx0_dup".into();
     dup_rank0.insert(1, extra_rtx0);
-    let dup_err = admit(request(), dup_rank0, input).unwrap_err();
+    let dup_err = admit(request(), dup_rank0, input.clone()).unwrap_err();
     assert!(dup_err.to_string().contains("BMS page format"), "duplicate rank0 budgets: {dup_err}");
+
+    // Review #1490 (2): presence of any Device::Spark(_) budget MUST fail closed (no-Spark 1xRTX only).
+    let mut with_spark = budgets();
+    let mut spark_budget = with_spark[0].clone();
+    spark_budget.id = "spark0".into();
+    spark_budget.locations = vec![Location { device: Device::Spark(0), domain: crate::placement::planner::Domain::Device }];
+    with_spark.push(spark_budget);
+    let spark_err = admit(request(), with_spark, input).unwrap_err();
+    assert!(spark_err.to_string().contains("BMS page format"), "spark mixed budget: {spark_err}");
 }

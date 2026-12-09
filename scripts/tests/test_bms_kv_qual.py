@@ -3910,6 +3910,30 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
     with pytest.raises(ValueError, match="1x RTX only"):
         mod.build_bms_qual_plan(args_2rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
 
+    # Review #1490 (1): RTX_GPUS=3 even with a single-entry COORDINATOR_GPUS=0, and Spark configs, must fail closed.
+    rtx3_dir = tmp_path / "rtx3"
+    rtx3_dir.mkdir()
+    cfg_3rtx = write_sample_config(rtx3_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8799, spark_count=0, rtx_gpus=3)
+    cfg_3rtx.write_text(cfg_3rtx.read_text() + "COORDINATOR_GPUS=0\n")
+    args_3rtx = mod.build_parser().parse_args([
+        "--family", "qwen3_8", "--config", str(cfg_3rtx), "--wip", "agy-rht493-qwen38",
+        "--bms-format", "i4mr", "--baseline-format", "fp8",
+        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out3"),
+    ])
+    with pytest.raises(ValueError, match="1x RTX only"):
+        mod.build_bms_qual_plan(args_3rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+
+    spark_dir = tmp_path / "spark1"
+    spark_dir.mkdir()
+    cfg_spark = write_sample_config(spark_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8800, spark_count=1, rtx_gpus=1)
+    args_spark = mod.build_parser().parse_args([
+        "--family", "qwen3_8", "--config", str(cfg_spark), "--wip", "agy-rht493-qwen38",
+        "--bms-format", "i4mr", "--baseline-format", "fp8",
+        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out4"),
+    ])
+    with pytest.raises(ValueError, match="1x RTX only"):
+        mod.build_bms_qual_plan(args_spark, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+
     refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}
     assert "refuse_rotated_i4mr" not in refusal_ids
     assert {"refuse_rotated_i8_i4mr", "refuse_draft_i4m", "refuse_native_mtp_with_bms", "refuse_decode_rows_gt_64"} <= refusal_ids
