@@ -99,6 +99,8 @@ outside a matching WIP slot.
 | Inkling 2 Small · official mixed NVFP4/MXFP8 (#1930) | [min](inkling2-nvfp4-min.config) | WIP qualification 1 RTX + 4 Sparks; automatic pool; media/speculation off |
 | Inkling 2 Small · EXL3 K4 MC original (#1930) | [min](inkling2-exl3-min.config) · [max](inkling2-exl3-max.config) | WIP qualification 1 RTX + 4 Sparks (min); 2 RTX + 4 Sparks (max, needs #2316); original BF16 core, automatic pool; media/speculation off |
 | [Inkling 2 Mini · official mixed NVFP4/MXFP8](../../docs/models/inkling2_mini.md) (#2701) | [1 RTX](inkling2-mini-1x-rtx.config) | WIP qualification 1 RTX + 0 Sparks (TP1 local); looped 24-layer (48-visit) backbone, bundled dSpark drafter, bundled PE-Lang vision (`VISION=auto`), automatic pool |
+
+Explicit opt-in qualification (matching WIP role required): [Inkling 2 Mini BMS](inkling2-mini-bms-qual.config).
 | MiniMax M3.1 Flash · native NVFP4 (#1856) | [min](minimax-m31-flash-nvfp4-min.config) · [max candidate](minimax-m31-flash-nvfp4-max.config) | WIP 1 RTX + 3 Sparks (speculation off); max candidate 2 RTX Heads + 6 Sparks (dSpark); native MXFP8 core, auto pool, media off |
 | GLM 5.3 · EXL3 K4 + native K6 core | [min](glm53-exl3-k6core-min.config) · [max](glm53-exl3-k6core-max.config) | 1 RTX + 4 Spark / 2 RTX + 6 Spark, DFlash2, pool-first |
 | Kimi K3.1 Pro · EXL3 K2 MC (#1777) | [min](kimi-k31-exl3-k2-mc-min.config) · [max](kimi-k31-exl3-k2-mc-max.config) | 1 RTX + 6 Sparks with the stored K6 compact core (min) / 2 RTX + 6 Sparks with the original BF16 core (max); speculation off, auto pool/onboarding |

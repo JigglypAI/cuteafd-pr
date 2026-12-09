@@ -113,6 +113,13 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     );
     args.prefix.resolve_entries(args.max_sequences);
     let prefill = args.prefill()?;
+    cuteafd_loader::families::inkling2_mini::admission::require_bms_options(
+        args.kv_format, args.swa_format, args.decode_graphs, args.vision.vision,
+        (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
+        args.draft.is_some(), match args.prefix.host_cache_bytes {
+            crate::shared::prefix::budget::HostBudget::Auto => None,
+            crate::shared::prefix::budget::HostBudget::Bytes(bytes) => Some(bytes),
+        }, decode_rows, PrefillShape { rows: prefill.unit_rows, waves: prefill.waves })?;
     cuteafd_bench::context::ResolvedSettings::prefill(prefill).publish();
     let encoding = ModelEncoding::Inkling(Arc::new(InklingEncoding::from_snapshot(&args.snapshot)?));
     let eos = encoding.eos_token_ids();
@@ -174,7 +181,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     prefix: &worker_args.prefix,
                     resident_weights: crate::shared::memory::budget::resident_weight_limit(),
                     expert_usage: false,
-                    prewarm_graphs: true,
+                    prewarm_graphs: worker_args.decode_graphs,
                     vision: &worker_args.vision,
                     decode_graphs: worker_args.decode_graphs,
                 },

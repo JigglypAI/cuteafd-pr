@@ -72,7 +72,10 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 #[derive(Debug, Clone)]
 pub struct MiniInputs {
     pub cfg: Inkling2MiniConfig,
+    /// K1 row geometry of the ordinary/base recipe; BMS substitutes its
+    /// typed page, staging and metadata components in the same solver.
     pub kv_format: GqaRowServingLayout,
+    pub(crate) bms_layout: Option<cuteafd_core::GqaBmsKvLayout>,
     pub swa_format: GqaRowServingLayout,
     pub context: Context,
     pub pool: crate::placement::PoolPolicy,
@@ -104,10 +107,17 @@ pub struct MiniInputs {
 
 #[derive(Debug, Clone)]
 pub struct AdmittedMini {
+    bms: Option<crate::families::inkling2::bms_admission::CandidateAdmission>,
     pub placement: Placement,
     pub solved: ResolvedPlan,
     pub draft_home: Option<u8>,
     pub encoder: Option<usize>,
+}
+
+impl AdmittedMini {
+    pub fn bms_candidate(&self) -> Option<&crate::families::inkling2::bms_admission::CandidateAdmission> {
+        self.bms.as_ref()
+    }
 }
 
 pub fn request(
@@ -252,12 +262,21 @@ impl MiniInputs {
         }
     }
 
+    fn bms_candidate(&self, pages: u64) -> Result<Option<crate::families::inkling2::bms_admission::CandidateAdmission>, Refusal> {
+        use crate::families::inkling2::{bms_admission::CandidateAdmission, bms_plan};
+        self.bms_layout.map(|layout| CandidateAdmission::mini(&self.cfg, layout, self.swa_format,
+            bms_plan::shape(self.sequences, self.context.maximum, self.decode_rows, self.prefill,
+                self.prefix_mark_slots, pages)?)).transpose().map_err(refusal)
+    }
+
     pub fn admit(&self, req: Request) -> Result<AdmittedMini, Refusal> {
         let solved = crate::placement::sampled_baseline::solve_prepared(req, self.budgets.clone(), self,
             &self.pool, "Inkling 2 Mini")?;
         let placement = self.execution(&solved)?;
+        let bms = self.bms_candidate(solved.pool_tokens.div_ceil(PAGE_ROWS))?;
+        if let Some(candidate) = &bms { candidate.validate_solved(&solved).map_err(refusal)?; }
         Ok(AdmittedMini {
-            placement,
+            bms, placement,
             draft_home: solved.decisions.draft_home,
             encoder: solved.decisions.encoder,
             solved,
@@ -524,7 +543,8 @@ impl MiniInputs {
 
 impl Recipe for MiniInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        self.prepare_target(request, None)
+        let candidate = self.bms_candidate(1)?;
+        self.prepare_target(request, candidate.as_ref())
     }
 }
 
