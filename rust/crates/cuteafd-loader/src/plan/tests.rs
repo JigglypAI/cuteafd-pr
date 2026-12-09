@@ -1065,8 +1065,7 @@ fn boot_concurrency_full_plan_matrix() {
                     seen.lock().unwrap().insert(family);
                     let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
                         || PlanInput::open(case.dir.path())).unwrap();
-                    // Ling's Spark expert catalog arrives with its expert kernels (L7c, #505).
-                    if !matches!(family, "qwen3_5" | "ling3") {
+                    if family != "qwen3_5" {
                         input.expert_catalog().unwrap();
                     }
                     for &(gpus, ranks) in case.topologies.iter().take(1) {

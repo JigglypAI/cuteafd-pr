@@ -207,6 +207,7 @@ impl Fp8MoeInfo {
                 (Fp8MoeActivation::SiluBf16Product, limit.unwrap_or(0.0), 1.0, 0.0),
             FfnActivation::SiluPostClampFp32Product { limit } =>
                 (Fp8MoeActivation::SiluPostClampFp32Product, limit, 1.0, 0.0),
+            FfnActivation::SiluFp32Once => anyhow::bail!("unclamped FP32-once FP8 expert package is not yet installed"),
             FfnActivation::SwigluOai { alpha, beta, limit } =>
                 (Fp8MoeActivation::SwigluOai, limit, alpha, beta),
             FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) } =>
@@ -791,6 +792,15 @@ mod metadata_tests {
             w[8] = limit.to_bits();
             assert!(Fp8MoeInfo::from_words(w).is_err());
         }
+    }
+
+    #[test]
+    fn logical_once_activation_does_not_alias_an_installed_fp8_package() {
+        let mut w = words();
+        w[8] = 0.0f32.to_bits();
+        let info = Fp8MoeInfo::from_words(w).unwrap();
+        assert!(info.validate_activation(cuteafd_core::FfnActivation::SiluFp32Once,
+            Fp8MoeProjection::Bf16).is_err());
     }
 
     #[test]

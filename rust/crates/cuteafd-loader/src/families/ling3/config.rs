@@ -229,10 +229,10 @@ impl Ling3Config {
         // Per-layer SwiGLU limits (D2, ARCH section 2): routed and shared lists.
         for (name, list) in [("expert_swiglu_limit_list", &raw.expert_swiglu_limit_list),
             ("share_expert_swiglu_limit_list", &raw.share_expert_swiglu_limit_list)] {
-            ensure!(list.iter().all(|limit| limit.is_finite() && *limit >= 0.0),
-                "Ling-3.2-flash {name} must hold finite non-negative limits");
-            ensure!(list[..raw.first_k_dense_replace].iter().all(|&limit| limit == 0.0) || name.starts_with("share"),
-                "Ling-3.2-flash {name} clamps a dense layer, which has no routed experts");
+            ensure!(list.iter().all(|&limit| limit.to_bits() == 0 || limit == 10.0),
+                "Ling-3.2-flash {name} requires explicit +0.0 (off) or 10.0 limits");
+            ensure!(list[..raw.first_k_dense_replace].iter().all(|&limit| limit == 0.0),
+                "Ling-3.2-flash {name} clamps a dense layer");
         }
 
         let vision = match config.get("vision_config").filter(|value| !value.is_null()) {
@@ -319,6 +319,21 @@ impl Ling3Config {
         list.get(layer).copied().filter(|&limit| limit > 0.0).map(|limit| limit as f32)
     }
 
+    /// Logical per-layer activation contract. Presence of the independent MTP
+    /// layer comes from validated checkpoint headers, not the config list length.
+    pub fn activation(&self, layer: usize, shared: bool, mtp: bool) -> Option<cuteafd_core::FfnActivation> {
+        use cuteafd_core::FfnActivation;
+        if layer > self.layers || (layer == self.layers && !mtp)
+            || (!shared && layer < self.first_dense) {
+            return None;
+        }
+        Some(match self.swiglu_limit(layer, shared) {
+            Some(limit) => FfnActivation::SiluPostClampFp32Product { limit },
+            None if shared => FfnActivation::SiluBf16Product { limit: None },
+            None => FfnActivation::SiluFp32Once,
+        })
+    }
+
     /// Distinct routed limits, in layer order of first use (for the expert-kernel hint).
     pub fn clamped_layers(&self) -> Vec<usize> {
         (0..self.layers).filter(|&layer| self.swiglu_limit(layer, false).is_some()
@@ -355,6 +370,39 @@ mod tests {
         assert_eq!(cfg.mtp_layer(), 72);
         let vision = cfg.vision.unwrap();
         assert_eq!((vision.depth, vision.hidden, vision.merged), (27, 1152, 4608));
+    }
+
+    #[test]
+    fn activation_class_lists_are_exact_and_dense_is_plain() {
+        use cuteafd_core::FfnActivation::*;
+        let cfg = Ling3Config::from_hf(&official()).unwrap();
+        assert_eq!(cfg.activation(3, false, true), None);
+        assert_eq!(cfg.activation(3, true, true), Some(SiluBf16Product { limit: None }));
+        for layer in [4, 63] {
+            assert_eq!(cfg.activation(layer, false, true), Some(SiluFp32Once));
+            assert_eq!(cfg.activation(layer, true, true), Some(SiluBf16Product { limit: None }));
+        }
+        for layer in [64, 71] {
+            assert_eq!(cfg.activation(layer, false, true), Some(SiluPostClampFp32Product { limit: 10.0 }));
+            assert_eq!(cfg.activation(layer, true, true), Some(SiluPostClampFp32Product { limit: 10.0 }));
+        }
+        assert_eq!(cfg.activation(72, false, false), None);
+        assert_eq!(cfg.activation(72, false, true), Some(SiluFp32Once));
+        assert_eq!(cfg.activation(72, true, true), Some(SiluBf16Product { limit: None }));
+        assert_eq!(cfg.activation(73, false, true), None);
+        for name in ["expert_swiglu_limit_list", "share_expert_swiglu_limit_list"] {
+            for (layer, invalid) in [(0, 10.0), (63, 7.0), (63, -0.0), (63, 10.000001)] {
+                let mut config = official();
+                config["text_config"][name][layer] = serde_json::json!(invalid);
+                assert!(format!("{:#}", Ling3Config::from_hf(&config).unwrap_err()).contains(name));
+            }
+        }
+        // Lists are independent even when the official checkpoint agrees.
+        let mut config = official();
+        config["text_config"]["share_expert_swiglu_limit_list"][64] = serde_json::json!(0);
+        let cfg = Ling3Config::from_hf(&config).unwrap();
+        assert_eq!(cfg.activation(64, false, false), Some(SiluPostClampFp32Product { limit: 10.0 }));
+        assert_eq!(cfg.activation(64, true, false), Some(SiluBf16Product { limit: None }));
     }
 
     #[test]
