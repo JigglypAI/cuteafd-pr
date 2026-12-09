@@ -1,0 +1,131 @@
+"""``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline SHA256FILE --root ROOT``
+
+Uploads a finished MCQ package through the shared verified, resumable HTTP LFS
+publisher (``hub_lfs.upload_folder``); nothing here moves bytes itself. Weight
+SHA256s come from the package's sha256sum baseline, never from rereading the
+weights; the small files are hashed once (and cached under the run root) and
+checked against the same baseline before anything is sent. The run ends with a
+Hub-side check of every file's size and LFS oid (or Git blob id) at the final
+revision and a receipt JSON in the run root.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hub_lfs
+
+IGNORE_PATTERNS = (".cache/**", "*.partial", ".*.partial", "*-receipt.json")
+COMMIT_MESSAGE = "Publish MCQ package"
+SCHEMA = "cuteafd-mcq-publish-v1"
+MIN_BATCH_FILES, MAX_BATCH_FILES = 32, 64
+
+
+def read_baseline(path):
+    """{name: sha256} from a ``sha256sum`` file."""
+    digests = {}
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+        if match is None or match[2] in digests:
+            raise ValueError(f"malformed or repeated baseline line: {line[:80]!r}")
+        digests[match[2].removeprefix("./")] = match[1]
+    return digests
+
+
+def package_files(output, ignore=IGNORE_PATTERNS):
+    return hub_lfs.folder_files(output, ignore)
+
+
+def plan(output, baseline, options, *, ignore=IGNORE_PATTERNS):
+    """The upload plan from local sizes and the baseline only: reads no file content."""
+    paths = package_files(output, ignore)
+    digests = read_baseline(baseline)
+    extra = sorted(set(digests) - set(paths))
+    weights = sorted(name for name in paths if name.endswith(".safetensors"))
+    missing = [name for name in weights if name not in digests]
+    if extra or missing:
+        raise ValueError(f"the baseline must name exactly the package files it covers; absent from the package: "
+                         f"{extra[:4]}; weights without a baseline sha256: {missing[:4]}")
+    rows = {name: dict(bytes=path.stat().st_size) for name, path in paths.items()}
+    order = hub_lfs.upload_order(rows)
+    batches = [order[i:i + options.batch_files] for i in range(0, len(order), options.batch_files)]
+    return dict(files=[dict(name=name, bytes=rows[name]["bytes"], sha256=digests.get(name)) for name in order],
+                total_bytes=sum(row["bytes"] for row in rows.values()), workers=options.workers,
+                batches=[dict(files=len(batch), bytes=sum(rows[name]["bytes"] for name in batch), first=batch[0])
+                         for batch in batches]), paths, digests
+
+
+def check_small_files(paths, digests, state, workers):
+    """Hash every file the baseline covers that is not a weight shard, once, and refuse a mismatch."""
+    small = {name: path for name, path in paths.items() if not name.endswith(".safetensors")}
+    rows = hub_lfs.hashed_rows(small, Path(state) / "upload-hashes.json", workers=workers)
+    for name, row in rows.items():
+        if name in digests and row["sha256"] != digests[name]:
+            raise ValueError(f"sha256 differs from the baseline: {name}")
+    return rows
+
+
+def verify_remote(api, repo, revision, paths, digests, small):
+    """Every published file's size and LFS oid (Git blob for regular files) equals the package's."""
+    tree = hub_lfs.remote_tree(api, repo, revision)
+    names = set(paths) - {".gitattributes"}  # The Hub rewrites its attributes file.
+    if set(tree) - {".gitattributes"} != names:
+        raise ValueError(f"the Hub tree differs from the package: {sorted(set(tree) ^ names)[:4]}")
+    files = {}
+    for name in sorted(names):
+        row = dict(bytes=paths[name].stat().st_size, sha256=digests.get(name) or small[name]["sha256"],
+                   git_blob=small[name].get("git_blob") if name in small else None)
+        files[name] = dict(hub_lfs.resolved(tree[name], row, name), sha256=row["sha256"])
+    return files
+
+
+def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
+    """Create the repository if needed, upload every batch, verify on the Hub, write the receipt."""
+    from hub_requirements import use_http_lfs
+    use_http_lfs()  # HF_HUB_DISABLE_XET=1 before the SDK is imported or used.
+    options = options or hub_lfs.UploadOptions()
+    output, root = Path(output).resolve(strict=True), Path(root).resolve()
+    if root == output or output in root.parents:
+        raise ValueError("the run root must lie outside the package")
+    summary, paths, digests = plan(output, baseline, options, ignore=ignore)
+    state = root / "publish"
+    state.mkdir(parents=True, exist_ok=True)
+    small = check_small_files(paths, digests, state, options.workers)
+    if api is None:
+        from huggingface_hub import HfApi
+        api = HfApi()
+    api.create_repo(repo, repo_type="model", exist_ok=True, private=private)
+    weights = {name: digest for name, digest in digests.items() if name.endswith(".safetensors")}
+    hub_lfs.upload_folder(api, repo, output, ignore_patterns=list(ignore), state=state, digests=weights,
+                          commit_message=COMMIT_MESSAGE, options=options, private=private)
+    info = api.repo_info(repo, repo_type="model")
+    if bool(info.private) != private:
+        raise ValueError("the repository's visibility differs from the request")
+    verified = verify_remote(api, repo, info.sha, paths, digests, small)
+    receipt = dict(schema=SCHEMA, status="passed", repo=repo, private=private, revision=info.sha,
+                   workers=options.workers, batch_files=options.batch_files, xet=False,
+                   files=len(verified), total_bytes=summary["total_bytes"],
+                   baseline=str(Path(baseline).resolve()), manifest=verified)
+    target = root / "publish-receipt.json"
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n")
+    os.replace(temporary, target)
+    return receipt
+
+
+def main(args):
+    options = hub_lfs.UploadOptions(args.upload_workers, args.upload_batch_files)
+    if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
+        raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
+    if args.dry_run:
+        summary = plan(args.output, args.baseline, options)[0]
+        return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, **summary)
+    receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)
+    return {key: value for key, value in receipt.items() if key != "manifest"}

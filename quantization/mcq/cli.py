@@ -1,4 +1,5 @@
 """``python -m quantization.mcq {audit,corpus,preflight,run,verify} --recipe RECIPE --root RUN_ROOT``
+and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT [--private] [--dry-run]``
 
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, one codebook, the expert width, the core widths, the
@@ -10,7 +11,7 @@ prepared corpus, preflight boundaries and receipts; it is orchestration.
 
 Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
 forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
-``verify``. Publishing is a separate step after a passed verification.
+``verify``. Publishing (``publish``, see ``publish.py``) is a separate step after a passed verification.
 """
 from __future__ import annotations
 
@@ -24,6 +25,9 @@ import shutil
 import sys
 import _thread
 import tomllib
+
+from . import publish as publishing
+import hub_lfs
 
 RECIPE_KEYS = ("adapter", "source", "codebook", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
 
@@ -304,8 +308,8 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "preflight", "run", "verify"))
-    parser.add_argument("--recipe", required=True, type=Path)
+    parser.add_argument("command", choices=("audit", "corpus", "preflight", "publish", "run", "verify"))
+    parser.add_argument("--recipe", type=Path, help="every command but publish")
     parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only "
@@ -319,7 +323,21 @@ def main(argv=None):
     parser.add_argument("--exhaustive", action="store_true",
                         help="verify: compare every native byte with the source, not its first and last "
                              "megabyte (always, for a plain package)")
+    publication = parser.add_argument_group("publish")
+    publication.add_argument("output", nargs="?", type=Path, help="publish: the finished package directory")
+    publication.add_argument("--repo", help="publish: target Hub repository, ORG/NAME")
+    publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file")
+    publication.add_argument("--private", action="store_true", help="publish: create or require a private repository")
+    publication.add_argument("--dry-run", action="store_true", help="publish: print files, sizes and batches only")
+    hub_lfs.add_arguments(publication)
     args = parser.parse_args(argv)
+    if args.command == "publish":
+        if not (args.output and args.repo and args.baseline):
+            parser.error("publish needs OUTPUT, --repo and --baseline")
+        print(json.dumps(publishing.main(args), sort_keys=True), flush=True)
+        return
+    if args.recipe is None:
+        parser.error(f"{args.command} needs --recipe")
     recipe = Recipe.load(args.recipe)
     args.root.mkdir(parents=True, exist_ok=True)
     if args.command == "corpus":

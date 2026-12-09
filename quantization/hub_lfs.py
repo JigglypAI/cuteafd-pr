@@ -237,7 +237,7 @@ def folder_files(folder, ignore_patterns):
     return files
 
 
-def upload_files(api, repo_id, rows, *, commit_message, options=None):
+def upload_files(api, repo_id, rows, *, commit_message, options=None, private=False):
     """Verified, resumable HTTP LFS upload of explicit rows; returns the head revision.
 
     ``rows`` maps names to dict(path, bytes, sha256[, git_blob, local]). The
@@ -250,8 +250,9 @@ def upload_files(api, repo_id, rows, *, commit_message, options=None):
             for name, row in rows.items()}
     check_fingerprints(rows, rows)
     info = api.repo_info(repo_id, repo_type='model')
-    if info.private:
-        raise ValueError('published model repository is not public')
+    if bool(info.private) != private:
+        raise ValueError('published model repository is not public' if info.private
+                         else 'published model repository is not private')
     tree = remote_tree(api, repo_id, info.sha)
     # The Hub rewrites attributes; ours ride the first batch with the largest shards.
     done = committed_names(tree, rows, ignore={'.gitattributes'})
@@ -280,7 +281,8 @@ def core_rows(files):
             for name, row in files.items()}
 
 
-def upload_folder(api, repo_id, folder, *, ignore_patterns, state, commit_message, digests=None, options=None):
+def upload_folder(api, repo_id, folder, *, ignore_patterns, state, commit_message, digests=None, options=None,
+                  private=False):
     """Verified, resumable HTTP LFS replacement for ``upload_large_folder``.
 
     ``digests`` maps names to writer SHA256s (weights, never reread); other
@@ -295,7 +297,7 @@ def upload_folder(api, repo_id, folder, *, ignore_patterns, state, commit_messag
         if name not in paths:
             raise ValueError('receipt names a file outside the publication: ' + name)
         rows[name] = dict(path=str(paths[name]), bytes=paths[name].stat().st_size, sha256=digest)
-    return upload_files(api, repo_id, rows, commit_message=commit_message, options=options)
+    return upload_files(api, repo_id, rows, commit_message=commit_message, options=options, private=private)
 
 
 def commit_batches(api, repo_id, files, names, *, revision, commit_message, check_sources, verify,

@@ -1,0 +1,183 @@
+"""``mcq publish`` against a fake Hub: resume, baseline mismatch, dry run, privacy, verification, receipt."""
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+import pytest
+from huggingface_hub.hf_api import RepoFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hub_lfs
+from mcq import cli, publish
+
+REPO = "org/model"
+
+
+def blob(data):
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+class FakeHub:
+    """Just the HfApi calls the shared uploader makes; commits are parent-guarded and in memory."""
+
+    def __init__(self):
+        self.private, self.created, self.tree, self.head = None, [], {}, "0" * 40
+        self.batches, self.workers, self.fail_at, self.tamper = [], [], None, None
+
+    def create_repo(self, repo, repo_type, exist_ok, private):
+        self.created.append((repo, private))
+        self.private = private if self.private is None else self.private
+
+    def repo_info(self, repo, **kwargs):
+        return SimpleNamespace(sha=self.head, private=self.private)
+
+    def list_repo_tree(self, repo, revision=None, **kwargs):
+        return [RepoFile(path=n, size=r["bytes"], oid=r["git"],
+                         lfs=dict(oid=r["lfs"], size=r["bytes"], pointerSize=130) if r["lfs"] else None)
+                for n, r in self.tree.items()]
+
+    def create_commit(self, repo, operations, *, parent_commit, num_threads, **kwargs):
+        assert parent_commit == self.head
+        if self.fail_at is not None and len(self.batches) == self.fail_at:
+            raise OSError("interrupted")
+        for op in operations:
+            assert op.upload_info.is_hashed and op.path_in_repo not in self.tree
+            data = Path(op.path_or_fileobj).read_bytes()
+            lfs = hashlib.sha256(data).hexdigest() if op.path_in_repo.endswith(".safetensors") else None
+            if self.tamper == op.path_in_repo:
+                lfs = "f" * 64
+            self.tree[op.path_in_repo] = dict(bytes=len(data), git=blob(data), lfs=lfs)
+        self.batches.append([op.path_in_repo for op in operations])
+        self.workers.append(num_threads)
+        self.head = f"{len(self.batches):040x}"
+        return SimpleNamespace(oid=self.head)
+
+
+@pytest.fixture(autouse=True)
+def qualified_sdk(monkeypatch):
+    """The MCQ dev image carries an older SDK; the pin itself is covered by test_hub_requirements."""
+    import importlib.metadata
+    import hub_requirements
+    real = importlib.metadata.version
+    monkeypatch.setattr(hub_requirements.importlib.metadata, "version",
+                        lambda name: hub_requirements.HUB_VERSION if name == "huggingface_hub" else real(name))
+
+
+@pytest.fixture
+def package(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "config.json").write_text('{"a": 1}\n')
+    (output / "cuteafd-mc.json").write_text('{"schema": "x"}\n')
+    for i in range(5):
+        (output / f"experts-{i:05d}.safetensors").write_bytes(bytes([i]) * (100 + i))
+    baseline = tmp_path / "output.sha256"
+    baseline.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                                for p in sorted(output.iterdir())))
+    return SimpleNamespace(output=output, baseline=baseline, root=tmp_path / "run")
+
+
+def run(package, hub, **kwargs):
+    options = kwargs.pop("options", hub_lfs.UploadOptions(workers=16, batch_files=2))
+    return publish.publish(package.output, REPO, package.baseline, package.root, api=hub, options=options, **kwargs)
+
+
+def test_failed_batch_resumes_without_resending_committed_files(package):
+    hub = FakeHub()
+    hub.fail_at = 1
+    with pytest.raises(OSError, match="interrupted"):
+        run(package, hub)
+    committed = [name for batch in hub.batches for name in batch]
+    assert len(committed) == 2
+    hub.fail_at = None
+    receipt = run(package, hub)
+    sent = [name for batch in hub.batches for name in batch]
+    assert len(sent) == len(set(sent)) == 7 and sent[:2] == committed
+    assert set(hub.workers) == {16} and all(len(batch) <= 2 for batch in hub.batches)
+    assert receipt["status"] == "passed" and receipt["files"] == 7 and not receipt["xet"]
+    saved = json.loads((package.root / "publish-receipt.json").read_text())
+    assert saved["revision"] == hub.head and saved["manifest"]["experts-00000.safetensors"]["blob"]
+    # A third run commits nothing and still verifies.
+    count = len(hub.batches)
+    assert run(package, hub)["status"] == "passed" and len(hub.batches) == count
+
+
+def test_weights_are_never_hashed_by_publish(package, monkeypatch):
+    hashed = []
+    real = hub_lfs.hashed_rows
+    monkeypatch.setattr(hub_lfs, "hashed_rows", lambda paths, *a, **k: hashed.extend(paths) or real(paths, *a, **k))
+    run(package, FakeHub())
+    assert sorted(set(hashed)) == ["config.json", "cuteafd-mc.json"]
+
+
+def test_baseline_mismatch_refuses_before_any_hub_call(package):
+    hub = FakeHub()
+    lines = package.baseline.read_text().replace("  config.json", "  config.json").splitlines()
+    lines = [("0" * 64 + "  config.json") if line.endswith("  config.json") else line for line in lines]
+    package.baseline.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match="differs from the baseline: config.json"):
+        run(package, hub)
+    assert hub.created == [] and hub.batches == []
+
+
+def test_weight_without_baseline_row_is_refused(package):
+    hub = FakeHub()
+    package.baseline.write_text("".join(l + "\n" for l in package.baseline.read_text().splitlines()
+                                        if "experts-00003" not in l))
+    with pytest.raises(ValueError, match="without a baseline sha256"):
+        run(package, hub)
+    assert hub.created == []
+
+
+def test_hub_side_oid_mismatch_fails_verification(package):
+    hub = FakeHub()
+    hub.tamper = "experts-00002.safetensors"
+    with pytest.raises(ValueError, match="identity differs|inventory differs"):
+        run(package, hub)
+    assert not (package.root / "publish-receipt.json").exists()
+
+
+def test_private_flag_reaches_repo_creation_and_is_enforced(package):
+    hub = FakeHub()
+    assert run(package, hub, private=True)["private"] is True
+    assert hub.created == [(REPO, True)] and hub.private is True
+    public = FakeHub()
+    public.private = True  # A pre-existing private repo cannot be filled as public.
+    with pytest.raises(ValueError, match="not public"):
+        run(package, public)
+    assert public.batches == []
+
+
+def test_dry_run_prints_plan_and_touches_nothing(package, capsys, monkeypatch):
+    monkeypatch.setattr(publish, "publish", lambda *a, **k: pytest.fail("dry run uploaded"))
+    cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
+              "--root", str(package.root), "--private", "--dry-run", "--upload-batch-files", "32"])
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["status"] == "dry-run" and plan["private"] is True and plan["workers"] == 16
+    assert [f["name"] for f in plan["files"]][:5] == [f"experts-{i:05d}.safetensors" for i in (4, 3, 2, 1, 0)]
+    assert [b["files"] for b in plan["batches"]] == [7]
+    small = publish.plan(package.output, package.baseline, hub_lfs.UploadOptions(batch_files=4))[0]
+    assert [b["files"] for b in small["batches"]] == [4, 3]
+    assert plan["total_bytes"] == sum(f["bytes"] for f in plan["files"])
+    assert not package.root.exists()
+
+
+def test_cli_defaults_pin_http_lfs_16_workers_and_batch_range(package, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+    monkeypatch.setattr(publish, "publish", lambda *a, **k: seen.update(k) or dict(status="passed"))
+    cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
+              "--root", str(package.root)])
+    assert (seen["options"].workers, seen["options"].batch_files, seen["private"]) == (16, 48, False)
+    with pytest.raises(ValueError, match="32 to 64"):
+        cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
+                  "--root", str(package.root), "--upload-batch-files", "8"])
+
+
+def test_publish_sets_xet_off(package, monkeypatch):
+    import os
+    monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+    run(package, FakeHub())
+    assert os.environ["HF_HUB_DISABLE_XET"] == "1"
