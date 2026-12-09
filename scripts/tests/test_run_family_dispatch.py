@@ -2987,6 +2987,26 @@ def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
+@pytest.mark.parametrize("prefill,decode", [(None, None), ("fp8", None), ("nvfp4", "fp8"), (None, "nvfp4")])
+def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_path, prefill, decode):
+    # An Ergo worker binds its partial kernels at start from this selection; a worker left on
+    # the BF16 default refuses the coordinator's first compressed reply plan.
+    keys = "RTX_GPUS=1\nSPARK_COUNT=6\n"
+    expected = []
+    for name, value in (("PREFILL", prefill), ("DECODE", decode)):
+        if value is not None:
+            keys += f"SPARK_{name}_REPLY_FORMAT={value}\n"
+            expected.append(f"CUTEAFD_SPARK_{name}_REPLY_FORMAT={value}")
+    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
+    assert len(workers) == 6
+    for launch in [serve, *workers]:
+        assert [word for word in launch.replace("\\", "").split() if "_REPLY_FORMAT=" in word] == expected, launch
+
+
 @pytest.mark.parametrize("rtx", [1, 2])
 def test_ergo_decode_rows_128_forwards_and_refuses_above_128(tmp_path, rtx):
     auto = _family_launch_result(
