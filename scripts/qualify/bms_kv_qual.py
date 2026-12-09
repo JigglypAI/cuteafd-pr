@@ -1149,6 +1149,28 @@ def _format_config_value(value: str) -> str:
     return value
 
 
+def g9_context_tokens(config: Mapping[str, str], pool_tokens: int) -> int:
+    """`MAX_CONTEXT_TOKENS` for a G9 arm whose pool is capped at `pool_tokens`.
+
+    A serving launch refuses a selected context larger than its pool (GLM 5.3's default context is
+    1M), so the cap must also cap the context: the config's explicit `MAX_CONTEXT_TOKENS` when it
+    already fits, else the pool. A non-numeric explicit value is refused here, by name, rather
+    than at launch.
+    """
+    if pool_tokens < 1:
+        raise ValueError(f"--g9-pool-tokens must be >= 1, got {pool_tokens}")
+    raw = config.get("MAX_CONTEXT_TOKENS", "").strip()
+    if not raw or raw == "auto":
+        return pool_tokens
+    try:
+        explicit = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"--g9-pool-tokens {pool_tokens}: the config's MAX_CONTEXT_TOKENS={raw!r} is not a token count"
+        ) from None
+    return min(explicit, pool_tokens)
+
+
 def synthesize_effective_config(
     config_path: Path,
     config: Mapping[str, str],
@@ -2222,6 +2244,7 @@ def build_bms_qual_plan(
             ]
             if args.g9_pool_tokens is not None:
                 hc_pairs.append(("POOL_TOKENS", str(args.g9_pool_tokens)))
+                hc_pairs.append(("MAX_CONTEXT_TOKENS", str(g9_context_tokens(config, args.g9_pool_tokens))))
             if args.g9_prefix_entries is not None:
                 hc_pairs.append(("PREFIX_CACHE_ENTRIES", str(args.g9_prefix_entries)))
             hc_cmd, hc_stop, hc_env, hc_fb = _make_launch_and_stop(
@@ -6813,7 +6836,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=65536,
         help="Characters per G9 eviction filler prompt (default 65536)",
     )
-    parser.add_argument("--g9-pool-tokens", type=int, default=None, help="Optional POOL_TOKENS cap for G9")
+    parser.add_argument(
+        "--g9-pool-tokens", type=int, default=None,
+        help="Optional POOL_TOKENS cap for the G9 host-cache arm; also caps its MAX_CONTEXT_TOKENS to fit",
+    )
     parser.add_argument("--g9-prefix-entries", type=int, default=None, help="Optional PREFIX_CACHE_ENTRIES for G9")
     parser.add_argument(
         "--g9-skip-chunk1-ref",

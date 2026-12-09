@@ -4095,3 +4095,39 @@ def test_memory_ledger_audit_catches_forbidden_and_missing_rht128_owners_across_
     assert after_audit["ok"] is True
     assert after_audit["bms_staging_bytes_total"] == 4096 + 8192
     assert mod.check_bms_memory_leak(before_audit, after_audit, tolerance_bytes=0)["ok"] is True
+
+
+def test_g9_pool_tokens_also_caps_the_context_the_launch_admits(tmp_path: Path, monkeypatch):
+    """#419: GLM 5.3 refused the G9 host-cache arm with POOL_TOKENS=262144 alone ("pool 262144
+    cannot hold selected context 1048576"). --g9-pool-tokens therefore also sets MAX_CONTEXT_TOKENS:
+    the pool, or the config's explicit context when it is already smaller. A non-numeric explicit
+    context is refused by name; other stages and the reference arm keep the config's context."""
+    mod = load_module()
+    monkeypatch.setattr(mod, "git_provenance", lambda _root=ROOT: ("0" * 40, False))
+    assert mod.g9_context_tokens({}, 262144) == 262144
+    assert mod.g9_context_tokens({"MAX_CONTEXT_TOKENS": "auto"}, 262144) == 262144
+    assert mod.g9_context_tokens({"MAX_CONTEXT_TOKENS": "1048576"}, 262144) == 262144
+    assert mod.g9_context_tokens({"MAX_CONTEXT_TOKENS": "131072"}, 262144) == 131072
+    with pytest.raises(ValueError, match="MAX_CONTEXT_TOKENS='lots' is not a token count"):
+        mod.g9_context_tokens({"MAX_CONTEXT_TOKENS": "lots"}, 262144)
+    with pytest.raises(ValueError, match="--g9-pool-tokens must be >= 1"):
+        mod.g9_context_tokens({}, 0)
+    cfg = write_sample_config(tmp_path, model_id="org/G9-Pool-Test", spark_count=1, rtx_gpus=1)
+
+    def plan(*extra: str):
+        args = mod.build_parser().parse_args([
+            "--family", "glm5", "--config", str(cfg), "--wip", "claude-g9pool", "--stages", "all",
+            "--nonce-seed", "g9-pool", "--output-dir", str(tmp_path / "out"), *extra])
+        return mod.build_bms_qual_plan(args, session_id="g9-pool", env={}, repo_root=ROOT)
+
+    def sets(arm):
+        cmd = arm.launch_command
+        return [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--set"]
+
+    capped = plan("--g9-pool-tokens", "262144")
+    host = [a for a in capped.g9_arms if a.arm_id.endswith("-hostcache")]
+    assert host and all({"POOL_TOKENS=262144", "MAX_CONTEXT_TOKENS=262144"} <= set(sets(a)) for a in host)
+    others = [a for a in (*capped.g8_arms, *capped.g9_arms, *capped.g10_arms) if a not in host]
+    assert others and not any(s.startswith(("POOL_TOKENS=", "MAX_CONTEXT_TOKENS=")) for a in others for s in sets(a))
+    uncapped = plan()
+    assert not any(s.startswith("MAX_CONTEXT_TOKENS=") for a in uncapped.g9_arms for s in sets(a))
