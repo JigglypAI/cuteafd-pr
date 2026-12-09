@@ -89,9 +89,10 @@ fn f16_magnitude(bits: u16) -> Option<f32> {
     }
 }
 
-/// Per-row, per-H128-block maxima of |x| over an F16 `[rows, hidden]` table.
-fn block_maxima(table: &[u16], hidden: usize, what: &str) -> Result<(usize, Vec<f32>)> {
-    ensure!(!table.is_empty() && table.len() % hidden == 0,
+/// Per-row, per-H128-block maxima of |x| over an F16 `[rows, hidden]` table. Only a tier's
+/// FC2 table may be empty: a layer whose experts all sit in the other tier (Python skips it).
+fn block_maxima(table: &[u16], hidden: usize, what: &str, empty: bool) -> Result<(usize, Vec<f32>)> {
+    ensure!((empty || !table.is_empty()) && table.len() % hidden == 0,
         "FITQ WS A8 {what} element count {} is not a positive multiple of {hidden}", table.len());
     let blocks = table.chunks_exact(128).map(|block| block.iter().try_fold(0f32, |max, &bits|
         f16_magnitude(bits).map(|value| max.max(value))))
@@ -122,9 +123,9 @@ pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
     let magnitudes = [code_max_magnitude(tables.bits[0])?, code_max_magnitude(tables.bits[1])?];
     let units = hidden / 128;
-    let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh")?;
-    let srows = [block_maxima(tables.w2_srow[0], hidden, "tier0 w2 row scale")?,
-        block_maxima(tables.w2_srow[1], hidden, "tier1 w2 row scale")?];
+    let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh", false)?;
+    let srows = [block_maxima(tables.w2_srow[0], hidden, "tier0 w2 row scale", true)?,
+        block_maxima(tables.w2_srow[1], hidden, "tier1 w2 row scale", true)?];
     let total = tables.total_experts;
     let row2 = (total > 0).then(|| tables.descriptor.get(2 * total..3 * total)).flatten()
         .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 descriptor map lacks row 2 of {total} experts"))?;
@@ -272,6 +273,10 @@ mod tests {
         let mut nan = srow0.clone();
         nan[0] = 0x7e00;
         assert!(bound(&nan, &descriptor).is_err());
+        // A layer with every FC2 expert in tier1 has an empty tier0 table: that tier is skipped.
+        descriptor[8..10].copy_from_slice(&[-1, -1]);
+        assert_eq!(bound(&[], &descriptor).unwrap(), c6 * 1.0);
+        assert!(bound(&srow0[..hidden - 1], &descriptor).is_err());
     }
 
     #[test]
