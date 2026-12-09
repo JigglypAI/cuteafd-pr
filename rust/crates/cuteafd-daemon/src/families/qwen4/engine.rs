@@ -3734,9 +3734,8 @@ impl<'a> Qwen4Engine<'a> {
                 *self.tap_spans.borrow_mut() = Some(segments.iter().filter(|s| s.tap_rows > 0)
                     .map(|s| (s.end_row() - s.tap_rows, s.tap_rows, s.tap_offset)).collect());
                 // One queued pack is one shared unit; cross-pack lookahead belongs to the scheduler.
-                let ran = run_prefill_units(&mut hooks, &[unit], 1);
-                *self.tap_spans.borrow_mut() = None;
-                ran?;
+                let _spans = ClearTapSpans(&self.tap_spans);
+                run_prefill_units(&mut hooks, &[unit], 1)?;
                 Ok(hooks.cur[0])
             };
             let cur = match self.spark_link(0) {
@@ -5388,6 +5387,13 @@ impl<'a> Qwen4Engine<'a> {
         Ok(crate::shared::experts::staging::RouteStaging::new(rows, self.cfg.topk,
             if self.spark_bf16 { h * 2 } else { h + h / 32 })?.bytes)
     }
+}
+
+/// Ends a packed unit's tap spans however the unit returns.
+struct ClearTapSpans<'s>(&'s RefCell<Option<Vec<(usize, usize, usize)>>>);
+
+impl Drop for ClearTapSpans<'_> {
+    fn drop(&mut self) { *self.0.borrow_mut() = None; }
 }
 
 /// A queued pack uses the shared executor; its immutable metadata is uploaded once.
