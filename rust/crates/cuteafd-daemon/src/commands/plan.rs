@@ -150,6 +150,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 glm5_draft_bf16: args.glm5_draft_bf16 || args.draft_fp8 == Some(false),
                 kimi_drafter_snapshot: None,
                 muse_drafter_snapshot: None,
+                qwen4_moe_drafter_snapshot: None,
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
@@ -1612,6 +1613,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
         }
+        if family == "qwen4_moe" && args.speculator == "dflash2" {
+            let resolved = file_args(args.clone(), &snapshot)?;
+            layout.qwen4_moe_drafter_snapshot = Some(resolved.drafter_snapshot
+                .context("Qwen4 MoE DFlash2 planning requires its checkpoint")?);
+        }
         if family == "kimi_k3" && args.speculator != "off" {
             anyhow::ensure!(matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_some(),
                 "Kimi speculation requires --speculator dflash2|dspark --drafter-snapshot SNAPSHOT");
@@ -2043,20 +2049,20 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.drafter_snapshot.is_none() && args.role.as_deref() != Some("drafter"), "--no-speculator conflicts with drafter inputs/role");
         args.speculator = "off".into();
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
-        args.speculator = if matches!(family, "kimi_k3" | "muse_spark") && args.drafter_snapshot.is_some() { "dflash2".into() }
+        args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "qwen4_moe") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
     if family == "qwen4_moe" {
-        if args.speculator == "off" {
+        if args.speculator == "off" || args.speculator == "dflash2" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);

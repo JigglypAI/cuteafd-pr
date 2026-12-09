@@ -1753,6 +1753,17 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
+        let recipe = match &args.draft {
+            Some(draft) => {
+                let config: serde_json::Value = serde_json::from_slice(&std::fs::read(draft.join("config.json"))
+                    .with_context(|| format!("read DFlash2 drafter config in {}", draft.display()))?)?;
+                let sequences = usize::try_from(plan.shape.sequences)?;
+                recipe.with_drafter(cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::new(
+                    &self.cfg, &config, sequences, sequences, u64::try_from(self.library.sm_count()?)?,
+                    args.draft_kv_cache)?)?
+            }
+            None => recipe,
+        };
         let recipe = if let Some(cap) = graph_census_trial_cap {
             ensure!(
                 args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,

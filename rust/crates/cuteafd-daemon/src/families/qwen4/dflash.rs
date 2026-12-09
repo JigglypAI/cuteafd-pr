@@ -240,7 +240,7 @@ mod tests {
 
     /// RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55 (config.json fields the shared reader takes).
     fn radixark() -> serde_json::Value {
-        serde_json::from_str(include_str!("fixtures/qwen4_dflash2_config.json")).unwrap()
+        serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json")).unwrap()
     }
 
     #[test]
