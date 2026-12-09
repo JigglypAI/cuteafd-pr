@@ -444,6 +444,9 @@ def reference_provenance(meta, panel):
         'native_fp32_parameters', 'checkpoint F32 tensors kept F32; all computation in F32')
     if meta.get('harness_commit'):
         provenance['harness_commit'] = meta['harness_commit']
+    # Geometry and rounding points that define the logits (a family whose tiling changes them).
+    if meta.get('reference_definition') is not None:
+        provenance['reference_definition'] = copy.deepcopy(meta['reference_definition'])
     if meta.get('root_arithmetic') is not None:
         provenance['root_arithmetic'] = meta['root_arithmetic']
         provenance['reference_precision'] = reference_precision(meta, panel)
@@ -454,7 +457,10 @@ def reference_provenance(meta, panel):
 
 def official_forward_note(meta):
     comparison = meta.get('official_forward', {}).get('comparison')
-    return f'Forward qualification: {comparison}.\n' if comparison else ''
+    note = f'Forward qualification: {comparison}.\n' if comparison else ''
+    if meta.get('reference_definition'):
+        note += f"Reference definition: {meta['reference_definition']['statement']}\n"
+    return note
 
 
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
