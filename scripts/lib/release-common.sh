@@ -2486,54 +2486,46 @@ release_publish_wip_layout() {
     echo "invalid expected WIP layout digest for $target: $expected_digest" >&2
     return 1
   }
-  local need_verify=0
-  if [[ -e "$target" || -L "$target" ]]; then
-    need_verify=1
-  else
-    local rc=0
-    python3 - "$tmp_dir" "$target" <<'PYREN' || rc=$?
+  local rc=0 need_verify=0
+  python3 - "$tmp_dir" "$target" <<'PYREN' || rc=$?
 import ctypes, errno, os, sys
 
 tmp_dir, target = sys.argv[1], sys.argv[2]
-# Prefer Linux renameat2(RENAME_NOREPLACE) so even a racing empty directory at
+# Require Linux renameat2(RENAME_NOREPLACE) so even a racing empty directory at
 # target returns EEXIST rather than being silently overwritten by POSIX rename.
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
-handled = False
 try:
     libc = ctypes.CDLL(None, use_errno=True)
     renameat2 = libc.renameat2
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    res = renameat2(AT_FDCWD, os.fsencode(tmp_dir), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE)
-    if res == 0:
-        sys.exit(0)
-    err = ctypes.get_errno()
-    if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-        handled = True
-        if err in (errno.EEXIST, errno.ENOTEMPTY):
-            sys.exit(17)
-        sys.stderr.write(f"failed to publish WIP layout {target}: {os.strerror(err)}\n")
-        sys.exit(1)
-except (AttributeError, OSError):
-    pass
-if not handled:
-    try:
-        os.rename(tmp_dir, target)
-        sys.exit(0)
-    except OSError as exc:
-        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-            sys.exit(17)
-        sys.stderr.write(f"failed to publish WIP layout {target}: {exc}\n")
-        sys.exit(1)
+except (AttributeError, OSError) as exc:
+    sys.stderr.write(
+        f"failed to publish WIP layout {target}: renameat2(RENAME_NOREPLACE) unavailable ({exc}); refusing unsafe rename\n"
+    )
+    sys.exit(1)
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+renameat2.restype = ctypes.c_int
+ctypes.set_errno(0)
+res = renameat2(AT_FDCWD, os.fsencode(tmp_dir), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE)
+if res == 0:
+    sys.exit(0)
+err = ctypes.get_errno()
+if err in (errno.EEXIST, errno.ENOTEMPTY):
+    sys.exit(17)
+if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+    sys.stderr.write(
+        f"failed to publish WIP layout {target}: renameat2(RENAME_NOREPLACE) unsupported ({os.strerror(err)}); refusing unsafe rename\n"
+    )
+    sys.exit(1)
+sys.stderr.write(f"failed to publish WIP layout {target}: {os.strerror(err)}\n")
+sys.exit(1)
 PYREN
-    if ((rc == 0)); then
-      return 0
-    elif ((rc == 17)); then
-      need_verify=1
-    else
-      return 1
-    fi
+  if ((rc == 0)); then
+    return 0
+  elif ((rc == 17)); then
+    need_verify=1
+  else
+    return 1
   fi
   if ((need_verify)); then
     python3 - "$target" <<'PYCHK' || return 1
@@ -2709,7 +2701,7 @@ release_stage_wip_layout() {
   parent="$(dirname "$layout_base")"
   base="$(basename "$layout_base")"
   mkdir -p "$parent"
-  tmp_dir="$(mktemp -d "$parent/.${base}.stage-XXXXXX.tmp")"
+  tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
   RELEASE_WIP_ACTIVE_TMP="$tmp_dir"
   chmod 0755 "$tmp_dir"
   if ! release_stage_wip_tree "$container" "$slot" "$role" "$tmp_dir"; then

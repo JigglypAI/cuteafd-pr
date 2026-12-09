@@ -1013,7 +1013,7 @@ if [[ "$wip_slot" != __none__ ]]; then
     parent="$(dirname "$layout_base")"
     base="$(basename "$layout_base")"
     mkdir -p "$parent"
-    tmp_dir="$(mktemp -d "$parent/.${base}.stage-XXXXXX.tmp")"
+    tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
   fi
   chmod 0755 "$tmp_dir"
   trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
@@ -3656,7 +3656,7 @@ layout_base="$cache_root/wip-run/$layout_slot"
 parent="$(dirname "$layout_base")"
 base="$(basename "$layout_base")"
 mkdir -p "$parent"
-tmp_dir="$(mktemp -d "$parent/.${base}.stage-XXXXXX.tmp")"
+tmp_dir="$(mktemp -d --suffix=.tmp "$parent/.${base}.stage-XXXXXX")"
 chmod 0755 "$tmp_dir"
 trap '[[ -z "${tmp_dir:-}" ]] || rm -rf "$tmp_dir"' EXIT
 raw="$tmp_dir/.raw"

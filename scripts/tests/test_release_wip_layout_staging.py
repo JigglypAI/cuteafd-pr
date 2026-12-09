@@ -22,6 +22,7 @@ Verifies that:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -834,7 +836,14 @@ def test_wip_tree_digest_includes_directory_permissions(tmp_path):
 
 @pytest.mark.parametrize(
     "corruption",
-    ["missing_sparkinfer", "modified_native_so", "subdir_chmod", "empty_dir", "concurrent_eexist_corrupt"],
+    [
+        "missing_sparkinfer",
+        "modified_native_so",
+        "subdir_chmod",
+        "empty_dir",
+        "concurrent_eexist_corrupt",
+        "concurrent_eexist_empty_dir",
+    ],
 )
 def test_publish_corrupted_existing_target_fails_closed_without_mutation(tmp_path, corruption):
     """Finding #2: corrupted existing target (initial or EEXIST fallback) fails closed without mutating target."""
@@ -853,6 +862,8 @@ def test_publish_corrupted_existing_target_fails_closed_without_mutation(tmp_pat
     expected_digest = kv1["DIGEST"]
 
     extra_bin = bin_dir
+    race_marker: Path | None = None
+    race_empty_ino_file: Path | None = None
     if corruption == "missing_sparkinfer":
         # Sentinels bin/lib/share/source + files all still exist, but source/third_party/sparkinfer is gone!
         shutil.rmtree(target / "source/third_party/sparkinfer")
@@ -867,26 +878,37 @@ def test_publish_corrupted_existing_target_fails_closed_without_mutation(tmp_pat
         shutil.rmtree(target)
         target.mkdir(mode=0o755)
         before = _snapshot_tree(target)
-    elif corruption == "concurrent_eexist_corrupt":
-        # Remove target so initial [[ -e "$target" ]] sees absence, then inject a corrupted
-        # non-empty target right before os.rename to exercise the EEXIST/ENOTEMPTY fallback.
+    elif corruption in ("concurrent_eexist_corrupt", "concurrent_eexist_empty_dir"):
+        # Remove target before calling release_stage_wip_layout, then inject a racing
+        # target right before renameat2(RENAME_NOREPLACE) executes.
         corrupt_src = tmp_path / "injected-corrupt"
-        shutil.copytree(target, corrupt_src)
-        shutil.rmtree(corrupt_src / "source/third_party/sparkinfer")
+        if corruption == "concurrent_eexist_corrupt":
+            shutil.copytree(target, corrupt_src)
+            shutil.rmtree(corrupt_src / "source/third_party/sparkinfer")
         shutil.rmtree(target)
         race_bin = tmp_path / "race-bin"
         race_bin.mkdir()
         shutil.copy2(bin_dir / "docker", race_bin / "docker")
+        race_marker = tmp_path / "race-injected.marker"
+        race_empty_ino_file = tmp_path / "race-empty-ino.txt"
         py_wrap = race_bin / "python3"
+        inject_code = (
+            "    shutil.copytree(corrupt_src, target)\n"
+            if corruption == "concurrent_eexist_corrupt"
+            else (
+                "    os.mkdir(target, 0o755)\n"
+                f"    open({str(race_empty_ino_file)!r}, 'w').write(str(os.lstat(target).st_ino))\n"
+            )
+        )
         py_wrap.write_text(
             f"#!{sys.executable}\n"
-            "import os, shutil, sys\n"
+            "import os, shutil, subprocess, sys\n"
             "code = sys.stdin.read()\n"
             f"target = {str(target)!r}\n"
             f"corrupt_src = {str(corrupt_src)!r}\n"
-            "if 'os.rename(tmp_dir, target)' in code and not os.path.exists(target):\n"
-            "    shutil.copytree(corrupt_src, target)\n"
-            "import subprocess\n"
+            "if 'RENAME_NOREPLACE' in code and not os.path.exists(target):\n"
+            + inject_code
+            + f"    open({str(race_marker)!r}, 'w').write('injected\\n')\n"
             f"res = subprocess.run([{sys.executable!r}, *sys.argv[1:]], input=code, text=True)\n"
             "sys.exit(res.returncode)\n"
         )
@@ -904,7 +926,9 @@ def test_publish_corrupted_existing_target_fails_closed_without_mutation(tmp_pat
 
     r2 = _stage_via_common(cache, wip_root, "slot-corr", layout_base, extra_bin=extra_bin)
     assert r2.returncode != 0, f"expected fail-closed on {corruption}, got rc=0 stdout={r2.stdout!r}"
-    if corruption == "empty_dir":
+    if race_marker is not None:
+        assert race_marker.exists(), f"race hook never triggered for {corruption}!"
+    if corruption in ("empty_dir", "concurrent_eexist_empty_dir"):
         assert "missing directory" in r2.stderr, r2.stderr
     else:
         assert "digest mismatch" in r2.stderr and expected_digest in r2.stderr, r2.stderr
@@ -912,10 +936,300 @@ def test_publish_corrupted_existing_target_fails_closed_without_mutation(tmp_pat
     assert target.exists(), f"corrupted target was deleted on {corruption}!"
     if before is not None:
         assert _snapshot_tree(target) == before, f"corrupted target was mutated on {corruption}!"
+    elif corruption == "concurrent_eexist_empty_dir":
+        assert race_empty_ino_file is not None
+        orig_empty_ino = int(race_empty_ino_file.read_text().strip())
+        assert list(target.iterdir()) == [], "racing empty target was overwritten!"
+        assert target.lstat().st_ino == orig_empty_ino, "racing empty target inode changed!"
     else:
         assert not (target / "source/third_party/sparkinfer").exists()
     # Temporary staging directory must be cleaned up on failure.
     assert not [p for p in layout_base.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "fake_errno"),
+    [
+        ("missing_symbol", None),
+        ("enosys", errno.ENOSYS),
+        ("einval", errno.EINVAL),
+        ("eopnotsupp", errno.EOPNOTSUPP),
+    ],
+)
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_publish_fails_closed_when_renameat2_unavailable_or_unsupported(
+    tmp_path, failure_mode, fake_errno, target_exists
+):
+    """OCR #1688 Finding #1: fail closed without overwriting an existing empty dir when renameat2 is unavailable."""
+    common_text = COMMON.read_text()
+    pub_start = common_text.index("release_publish_wip_layout()")
+    pub_end = common_text.index("release_stage_wip_tree()", pub_start)
+    assert "os.rename(" not in common_text[pub_start:pub_end], "unsafe os.rename fallback must be removed"
+
+    stage_dir = tmp_path / ".serve-inst.stage-abc123.tmp"
+    _seed_live_layout(stage_dir, "staged-v1\n")
+    digest_res = subprocess.run(
+        ["bash", "-c", 'set -euo pipefail; source "$1"; release_wip_tree_digest "$2"', "test", str(COMMON), str(stage_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert digest_res.returncode == 0, digest_res.stderr
+    expected_digest = digest_res.stdout.strip()
+
+    target = tmp_path / f"serve-inst@{expected_digest}"
+    before_target = None
+    if target_exists:
+        target.mkdir(mode=0o755)
+        old_ts = time.time() - 3600
+        os.utime(target, (old_ts, old_ts))
+        before_target = _snapshot_tree(target)
+
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    hook_marker = tmp_path / "renameat2-hook.marker"
+    if failure_mode == "missing_symbol":
+        shim_body = (
+            "import ctypes\n"
+            "_orig_cdll = ctypes.CDLL\n"
+            "class _NoRenameat2:\n"
+            "    def __init__(self, inner):\n"
+            "        self._inner = inner\n"
+            "    def __getattr__(self, name):\n"
+            "        if name == 'renameat2':\n"
+            f"            open({str(hook_marker)!r}, 'w').write('missing_symbol\\n')\n"
+            "            raise AttributeError('renameat2 unavailable in test libc')\n"
+            "        return getattr(self._inner, name)\n"
+            "def _patched_cdll(name, *args, **kwargs):\n"
+            "    inner = _orig_cdll(name, *args, **kwargs)\n"
+            "    return _NoRenameat2(inner) if name is None else inner\n"
+            "ctypes.CDLL = _patched_cdll\n"
+        )
+    else:
+        shim_body = (
+            "import ctypes\n"
+            "_orig_cdll = ctypes.CDLL\n"
+            "class _ErrRenameat2:\n"
+            "    def __init__(self, inner):\n"
+            "        self._inner = inner\n"
+            "    def __getattr__(self, name):\n"
+            "        if name == 'renameat2':\n"
+            "            def _fail(*_args):\n"
+            f"                open({str(hook_marker)!r}, 'w').write({failure_mode!r} + '\\n')\n"
+            f"                ctypes.set_errno({int(fake_errno)})\n"
+            "                return -1\n"
+            "            return _fail\n"
+            "        return getattr(self._inner, name)\n"
+            "def _patched_cdll(name, *args, **kwargs):\n"
+            "    inner = _orig_cdll(name, *args, **kwargs)\n"
+            "    return _ErrRenameat2(inner) if name is None else inner\n"
+            "ctypes.CDLL = _patched_cdll\n"
+        )
+    (site_dir / "sitecustomize.py").write_text(shim_body)
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{site_dir}:{os.environ.get('PYTHONPATH', '')}".rstrip(":"),
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1"; release_publish_wip_layout "$2" "$3" "$4"',
+            "test",
+            str(COMMON),
+            str(stage_dir),
+            str(target),
+            expected_digest,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0, f"expected fail-closed for {failure_mode} (target_exists={target_exists})"
+    assert hook_marker.exists(), f"renameat2 failure hook did not execute for {failure_mode}"
+    assert "renameat2(RENAME_NOREPLACE)" in res.stderr, res.stderr
+    assert "refusing unsafe rename" in res.stderr, res.stderr
+    assert stage_dir.exists(), "staged temp dir should not have been renamed away on failure"
+    if target_exists:
+        assert target.exists(), "existing empty target directory was removed!"
+        assert list(target.iterdir()) == [], "existing empty target directory was overwritten!"
+        assert _snapshot_tree(target) == before_target, "existing empty target directory was mutated!"
+    else:
+        assert not target.exists(), "target should not be created when renameat2 fails closed"
+
+
+def test_publish_renameat2_succeeds_on_real_filesystems(tmp_path):
+    """OCR #1688 Finding #1: verify real renameat2(RENAME_NOREPLACE) works on actual host filesystems."""
+    roots: list[Path] = [tmp_path]
+    seen_devs = {tmp_path.stat().st_dev}
+    candidates: list[Path] = []
+    if env_cache := os.environ.get("CUTEAFD_CACHE_ROOT"):
+        candidates.append(Path(env_cache))
+    candidates.append(ROOT / "peerswarm.state/caches")
+    candidates.extend(p / "caches" for p in ROOT.parents if p.name == "peerswarm.state")
+    candidates.append(Path("/dev/shm"))
+    for candidate in candidates:
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+            dev = candidate.stat().st_dev
+            if candidate not in roots and (dev not in seen_devs or candidate.name == "caches"):
+                roots.append(candidate)
+                seen_devs.add(dev)
+
+    for base_root in roots:
+        with tempfile.TemporaryDirectory(dir=base_root, prefix=".test-renameat2-569-") as d_str:
+            work = Path(d_str)
+            tmp_dir = work / ".serve-real.stage-111111.tmp"
+            _seed_live_layout(tmp_dir, f"real-fs-{base_root.name}\n")
+            orig_ep_ino = (tmp_dir / "share/release-entrypoint.sh").lstat().st_ino
+            digest_res = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail; source "$1"; release_wip_tree_digest "$2"', "test", str(COMMON), str(tmp_dir)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert digest_res.returncode == 0, digest_res.stderr
+            digest = digest_res.stdout.strip()
+            target = work / f"serve-real@{digest}"
+
+            pub1 = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'set -euo pipefail; source "$1"; release_publish_wip_layout "$2" "$3" "$4"',
+                    "test",
+                    str(COMMON),
+                    str(tmp_dir),
+                    str(target),
+                    digest,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert pub1.returncode == 0, f"{base_root}: {pub1.stderr}"
+            assert not tmp_dir.exists()
+            assert (target / "share/release-entrypoint.sh").lstat().st_ino == orig_ep_ino
+
+            # Second publish onto an existing EMPTY directory must return EEXIST and fail closed untouched.
+            tmp_dir_2 = work / ".serve-real.stage-222222.tmp"
+            _seed_live_layout(tmp_dir_2, f"real-fs-{base_root.name}\n")
+            empty_target = work / f"serve-empty@{digest}"
+            empty_target.mkdir(mode=0o755)
+            old_ts = time.time() - 3600
+            os.utime(empty_target, (old_ts, old_ts))
+            empty_snap = _snapshot_tree(empty_target)
+
+            pub2 = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'set -euo pipefail; source "$1"; release_publish_wip_layout "$2" "$3" "$4"',
+                    "test",
+                    str(COMMON),
+                    str(tmp_dir_2),
+                    str(empty_target),
+                    digest,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert pub2.returncode != 0, f"{base_root}: expected EEXIST fail-closed on empty dir"
+            assert "missing directory" in pub2.stderr, pub2.stderr
+            assert list(empty_target.iterdir()) == []
+            assert _snapshot_tree(empty_target) == empty_snap
+
+
+@pytest.mark.parametrize("family", ["qwen4", "deepseek_v41"])
+def test_mktemp_gnu_compatibility_in_common_and_both_remote_spark_scripts(tmp_path, family):
+    """OCR #1688 Finding #2: execute REAL GNU mktemp in release-common.sh and both V4.1 & non-V4.1 Spark scripts."""
+    common_text = COMMON.read_text()
+    run_family_text = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert ".stage-XXXXXX.tmp" not in common_text, "release-common.sh must use --suffix=.tmp with trailing XXXXXX"
+    assert ".stage-XXXXXX.tmp" not in run_family_text, "run-family.sh must use --suffix=.tmp with trailing XXXXXX"
+
+    real_mktemp = "/usr/bin/gnumktemp" if Path("/usr/bin/gnumktemp").is_file() else shutil.which("mktemp")
+    assert real_mktemp is not None
+
+    # 1. Execute the literal unwrapped real GNU mktemp binary (symlinked on PATH, never stubbed!)
+    #    inside both coordinator staging and remote Spark staging for this family.
+    sb_direct = _setup_launcher_sandbox(
+        tmp_path / "direct",
+        family=family,
+        spark_count=1,
+        execute_remote_stage=True,
+    )
+    (sb_direct["bin_dir"] / "mktemp").symlink_to(real_mktemp)
+    res_direct = _run_launcher(sb_direct)
+    assert res_direct.returncode == 0, res_direct.stderr
+    spark_parent = sb_direct["spark_cache"] / "wip-run" / "w569" / "slot-569"
+    staged_spark = [p for p in spark_parent.iterdir() if re.fullmatch(r"serve-inst569@[0-9a-f]{16}", p.name)]
+    assert len(staged_spark) == 1, list(spark_parent.iterdir())
+    assert not [p for p in spark_parent.iterdir() if p.name.endswith(".tmp")]
+
+    # 2. Execute the real GNU mktemp binary via a strict GNU-template auditing pass-through
+    #    that records argv and execs the real binary (confirming every staging call passes
+    #    --suffix=.tmp with a template ending in XXXXXX, never trailing .tmp without --suffix).
+    sb_audit = _setup_launcher_sandbox(
+        tmp_path / "audit",
+        family=family,
+        spark_count=1,
+        execute_remote_stage=True,
+    )
+    mktemp_log = tmp_path / f"mktemp-{family}.jsonl"
+    mktemp_audit = sb_audit["bin_dir"] / "mktemp"
+    mktemp_audit.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "positional = []\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    a = args[i]\n"
+        "    if a == '--':\n"
+        "        positional.extend(args[i + 1:])\n"
+        "        break\n"
+        "    if a in ('-p', '--tmpdir', '--suffix'):\n"
+        "        i += 2\n"
+        "        continue\n"
+        "    if a.startswith('-'):\n"
+        "        i += 1\n"
+        "        continue\n"
+        "    positional.append(a)\n"
+        "    i += 1\n"
+        "for tmpl in positional:\n"
+        "    if not tmpl.endswith('XXX'):\n"
+        "        sys.stderr.write(f'strict GNU mktemp rejected template without trailing Xs: {tmpl!r} (args={args!r})\\n')\n"
+        "        sys.exit(2)\n"
+        f"with open({str(mktemp_log)!r}, 'a') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        f"os.execv({real_mktemp!r}, [{real_mktemp!r}, *args])\n"
+    )
+    mktemp_audit.chmod(0o755)
+
+    res_launch = _run_launcher(sb_audit)
+    assert res_launch.returncode == 0, res_launch.stderr
+    res_dry = _run_launcher(sb_audit, "--dry-run")
+    assert res_dry.returncode == 0, res_dry.stderr
+
+    invocations = [json.loads(line) for line in mktemp_log.read_text().splitlines() if line.strip()]
+    stage_calls = [
+        argv for argv in invocations
+        if "-d" in argv and "--suffix=.tmp" in argv and any(a.endswith(".stage-XXXXXX") for a in argv)
+    ]
+    # Coordinator staging (release-common.sh) + Spark remote staging (run-family.sh) both executed.
+    assert any(str(sb_audit["cache_root"]) in " ".join(argv) for argv in stage_calls), invocations
+    assert any(str(sb_audit["spark_cache"]) in " ".join(argv) for argv in stage_calls), invocations
+    # Dry-run calls executed too (coordinator for both families, plus remote Spark for V4.1).
+    dryrun_calls = [
+        argv for argv in invocations
+        if "-d" in argv and any(a.endswith("cuteafd-wip-dryrun-XXXXXX") for a in argv)
+    ]
+    assert any(str(sb_audit["dryrun_tmp"]) in " ".join(argv) for argv in dryrun_calls), invocations
+    if family == "deepseek_v41":
+        assert any(str(sb_audit["spark_tmp"]) in " ".join(argv) for argv in dryrun_calls), invocations
 
 
 @pytest.mark.parametrize("family", ["qwen4", "deepseek_v41"])
