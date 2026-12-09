@@ -19,13 +19,44 @@ use crate::shared::speculation::dflash::{self, ContextRow, DflashConfig, DflashD
     TAP_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_loader::families::qwen4::draft_prefix::CommittedInterval;
 use std::{cell::RefCell, ffi::c_void, path::Path};
 
 
 pub(crate) struct Qwen4Dflash<'a> {
     drafter: DflashDrafter<'a>,
-    /// Per state slot: the end of the positions committed to its context ring.
-    committed: RefCell<Vec<usize>>,
+    /// Per bound state slot: cold deduplication and the independent certificate
+    /// of contiguous, successfully written ring rows.
+    committed: RefCell<Vec<SlotCommit>>,
+}
+
+/// Preserve the existing cold-path chunk deduplication end independently of
+/// the stronger warm certificate. An end alone is not proof of valid ring bytes.
+#[derive(Debug, Clone, Copy, Default)]
+struct SlotCommit {
+    cold_end: usize,
+    certified: Option<CommittedInterval>,
+}
+
+impl SlotCommit {
+    fn bind(&mut self) { self.certified = None; }
+
+    fn restore_cold(&mut self, frontier: usize) {
+        self.cold_end = frontier;
+        self.bind();
+    }
+
+    /// Withdraw the certificate before any potentially partial write. Publish
+    /// only after the stream-ordered context update has successfully queued.
+    fn update(&mut self, first: usize, rows: usize, write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let previous = self.certified.take();
+        let end = first.checked_add(rows).context("DFlash2 context frontier overflow")?;
+        let certified = CommittedInterval::append(previous, first, rows)?;
+        write()?;
+        self.cold_end = end;
+        self.certified = certified;
+        Ok(())
+    }
 }
 
 /// The drafter's own config against the target.
@@ -66,7 +97,7 @@ impl<'a> Qwen4Dflash<'a> {
                 })
         })?;
         drafter.prepare_workspace()?;
-        Ok(Self { drafter, committed: RefCell::new(vec![0; engine.slots]) })
+        Ok(Self { drafter, committed: RefCell::new(vec![SlotCommit::default(); engine.slots]) })
     }
 
     pub(super) fn taps(&self, layer: usize) -> bool { self.drafter.tap_index(layer).is_some() }
@@ -89,15 +120,28 @@ impl<'a> Qwen4Dflash<'a> {
         self.drafter.tap_streams_at(layer, mixed, 1, first, rows, to)
     }
 
+    /// A new placement owns no certified bytes, even if another sequence left
+    /// the same numeric frontier in the slot. This runs before prefix restore.
+    pub(super) fn invalidate_binding(&self, slot: i32) {
+        let mut committed = self.committed.borrow_mut();
+        if let Some(state) = usize::try_from(slot).ok().and_then(|slot| committed.get_mut(slot)) {
+            state.bind();
+        }
+    }
+
     /// Commits tap rows `tap_row..tap_row + rows` as positions `first..first + rows` of `slot`.
     fn commit(&self, slot: usize, tap_row: usize, first: usize, rows: usize) -> Result<()> {
-        ensure!(tap_row + rows <= TAP_ROWS, "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}");
-        if rows > 0 {
-            self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
-                .collect::<Vec<_>>())?;
-        }
-        *self.committed.borrow_mut().get_mut(slot).context("Qwen4 DFlash2 state slot")? = first + rows;
-        Ok(())
+        let mut committed = self.committed.borrow_mut();
+        let state = committed.get_mut(slot).context("Qwen4 DFlash2 state slot")?;
+        state.update(first, rows, || {
+            ensure!(tap_row.checked_add(rows).is_some_and(|end| end <= TAP_ROWS),
+                "Qwen4 DFlash2 tap rows beyond {TAP_ROWS}");
+            if rows > 0 {
+                self.drafter.update(&(0..rows).map(|r| ContextRow { tap_row: tap_row + r, slot, position: first + r })
+                    .collect::<Vec<_>>())?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -114,7 +158,8 @@ fn slot(placement: &Qwen4Placement) -> Result<usize> {
 pub(crate) fn restore(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement, frontier: usize, seq: &mut MtpSeq)
     -> Result<()> {
     use crate::shared::qwen::scheduler::DraftState;
-    *drafter(engine)?.committed.borrow_mut().get_mut(slot(placement)?).context("Qwen4 DFlash2 state slot")? = frontier;
+    drafter(engine)?.committed.borrow_mut().get_mut(slot(placement)?).context("Qwen4 DFlash2 state slot")?
+        .restore_cold(frontier);
     seq.restored(frontier);
     Ok(())
 }
@@ -135,7 +180,7 @@ pub(crate) fn prefill_chunk(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement
     let end = start + chunk.len();
     ensure!(!chunk.is_empty() && placement.len == end, "Qwen4 DFlash2 prefill differs from the committed target frontier");
     let slot = slot(placement)?;
-    if draft.committed.borrow().get(slot).copied() != Some(end) || start == 0 {
+    if draft.committed.borrow().get(slot).map(|state| state.cold_end) != Some(end) || start == 0 {
         let rows = chunk.len().min(TAP_ROWS);
         draft.commit(slot, 0, end - rows, rows)?;
     }
@@ -234,6 +279,42 @@ mod tests {
     /// RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55 (config.json fields the shared reader takes).
     fn radixark() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json")).unwrap()
+    }
+
+    #[test]
+    fn dflash2_runtime_slot_certificate_is_bound_to_successful_committed_rows() -> Result<()> {
+        let mut state = SlotCommit::default();
+        let range = |state: SlotCommit| state.certified.map(CommittedInterval::bounds);
+        state.restore_cold(20);
+        assert_eq!((state.cold_end, range(state)), (20, None));
+        state.update(20, 16, || Ok(()))?;
+        state.update(36, 7, || Ok(()))?;
+        assert_eq!((state.cold_end, range(state)), (43, Some(20..43)));
+        assert!(state.certified.unwrap().covers(36, 43));
+        // A partial write failure withdraws the whole prior certificate,
+        // including apparently unaffected rows; the legacy end is unchanged.
+        assert!(state.update(43, 8, || anyhow::bail!("failed update")).is_err());
+        assert_eq!((state.cold_end, range(state)), (43, None));
+        state.update(43, 3, || Ok(()))?;
+        assert_eq!(range(state), Some(43..46));
+        state.update(80, 2, || Ok(()))?;
+        assert_eq!(range(state), Some(80..82));
+        state.update(81, 2, || Ok(()))?;
+        assert_eq!(range(state), Some(81..83));
+        state.update(83, TAP_ROWS, || Ok(()))?;
+        assert_eq!(range(state), Some(83..83 + TAP_ROWS));
+        let end = state.cold_end;
+        // New bind (also for non-neural requests) cannot reuse the prior slot
+        // certificate, even if the new request has the same numeric end.
+        state.bind();
+        assert_eq!((state.cold_end, range(state)), (end, None));
+        state.update(end, 0, || Ok(()))?;
+        assert_eq!(range(state), None);
+        state.update(end, 1, || Ok(()))?;
+        state.restore_cold(end + 1);
+        assert_eq!(range(state), None);
+        assert!(state.update(usize::MAX, 1, || panic!("overflow must not call update")).is_err());
+        Ok(())
     }
 
     #[test]

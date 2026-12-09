@@ -407,6 +407,9 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         super::media::rope_positions(tokens, job, media, &self.opened.checkpoint.config)
     }
     fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement {
+        // The placement factory runs before either exact cache restore or a
+        // cold bind, including neural-off requests that skip restore_draft.
+        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(slot); }
         Self::Placement::new(units, slot, super::engine::history_of(&self.engine.cfg, &[]))
     }
     fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,

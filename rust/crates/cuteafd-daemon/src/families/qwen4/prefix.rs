@@ -318,6 +318,8 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if len == 0 || len.div_ceil(UNIT_ROWS) > placement.units.len() {
             return Err(format!("restore of {len} rows into {} units", placement.units.len()).into());
         }
+        // Low-level direct mark restore restores target state only.
+        if let Some(draft) = self.engine.dflash() { draft.invalidate_binding(placement.slot); }
         self.move_mark(slot, placement.slot, false)?;
         placement.len = len;
         placement.state_len = len;

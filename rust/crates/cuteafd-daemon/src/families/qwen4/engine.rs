@@ -2939,6 +2939,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn reset_slot_body(&self, slot: i32) -> Result<()> {
+        if let Some(draft) = self.dflash() { draft.invalidate_binding(slot); }
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
         for region in self.slot_regions(slot) {
