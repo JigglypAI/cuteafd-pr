@@ -267,7 +267,7 @@ PYMETA
 }
 
 # One staged run layout prefix per serving instance: each launch publishes an
-# immutable content-addressed directory (serve-<serving>-<digest>) so staging
+# immutable content-addressed directory (serve-<serving>@<digest>) so staging
 # never deletes or replaces files under a live container. Launchers call this
 # after release_wip_slot_instance.
 release_wip_serving_layout() {
@@ -2385,21 +2385,44 @@ release_wip_cp() {
   fi
 }
 
-# Deterministic 16-hex SHA-256 digest of a staged WIP layout tree (paths, modes,
-# symlink targets and file bytes; independent of mtimes and directory entry order).
+# Deterministic 16-hex SHA-256 digest of a staged WIP layout tree (directory and
+# file modes, paths, symlink targets and file bytes; independent of mtimes and
+# directory entry order).
 release_wip_tree_digest() {
   local root="$1"
   python3 - "$root" <<'PYDIGEST'
 import hashlib, os, stat, sys
 
 root = sys.argv[1]
+try:
+    st_root = os.lstat(root)
+except OSError as exc:
+    sys.stderr.write(f"cannot stat WIP layout root {root}: {exc}\n")
+    sys.exit(1)
+if not stat.S_ISDIR(st_root.st_mode):
+    sys.stderr.write(f"WIP layout root is not a directory: {root}\n")
+    sys.exit(1)
+
+def on_walk_error(exc: OSError) -> None:
+    raise exc
+
 outer = hashlib.sha256()
-for dirpath, dirnames, filenames in os.walk(root):
+for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
     dirnames.sort()
     filenames.sort()
     rel_dir = os.path.relpath(dirpath, root)
-    if rel_dir != ".":
-        outer.update(b"D\0" + rel_dir.encode("utf-8", "surrogateescape") + b"\0")
+    st_dir = os.lstat(dirpath)
+    dir_mode = f"{stat.S_IMODE(st_dir.st_mode):o}".encode("ascii")
+    if rel_dir == ".":
+        outer.update(b"R\0" + dir_mode + b"\0")
+    else:
+        outer.update(
+            b"D\0"
+            + rel_dir.encode("utf-8", "surrogateescape")
+            + b"\0"
+            + dir_mode
+            + b"\0"
+        )
     kept_dirs = []
     for name in dirnames:
         full = os.path.join(dirpath, name)
@@ -2443,190 +2466,130 @@ for dirpath, dirnames, filenames in os.walk(root):
                 + h.digest()
                 + b"\0"
             )
+        else:
+            sys.stderr.write(f"unsupported file type in WIP layout: {rel}\n")
+            sys.exit(1)
 print(outer.hexdigest()[:16])
 PYDIGEST
 }
 
-# Atomically publish a staged tree TMP_DIR to immutable content-addressed TARGET.
-# Never deletes or replaces an existing TARGET directory in place: if TARGET is
-# already a complete staged layout (e.g. from an earlier launch or a concurrent
-# sibling), touches its mtime to refresh idle-GC age, removes TMP_DIR, and reuses
-# TARGET with every existing inode untouched.
+# Atomically publish a staged tree TMP_DIR to immutable content-addressed TARGET
+# with expected 16-hex tree digest EXPECTED_DIGEST. Never deletes or replaces an
+# existing TARGET directory in place: if TARGET already exists (initially or via
+# concurrent-publish EEXIST/ENOTEMPTY), verifies sentinel paths AND recomputes
+# the full tree digest of TARGET against EXPECTED_DIGEST before refreshing its
+# mtime for cache-gc and reusing it with every existing inode untouched. Fails
+# closed without modifying or deleting TARGET on any sentinel or digest mismatch.
 release_publish_wip_layout() {
-  local tmp_dir="$1" target="$2"
-  python3 - "$tmp_dir" "$target" <<'PYPUB'
-import errno, os, shutil, stat, sys
+  local tmp_dir="$1" target="$2" expected_digest="$3"
+  [[ "$expected_digest" =~ ^[0-9a-f]{16}$ ]] || {
+    echo "invalid expected WIP layout digest for $target: $expected_digest" >&2
+    return 1
+  }
+  local need_verify=0
+  if [[ -e "$target" || -L "$target" ]]; then
+    need_verify=1
+  else
+    local rc=0
+    python3 - "$tmp_dir" "$target" <<'PYREN' || rc=$?
+import ctypes, errno, os, sys
 
 tmp_dir, target = sys.argv[1], sys.argv[2]
-
-def is_complete_layout(path: str) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(st.st_mode):
-        return False
-    for rel in ("bin", "lib", "share", "source"):
-        try:
-            if not stat.S_ISDIR(os.lstat(os.path.join(path, rel)).st_mode):
-                return False
-        except OSError:
-            return False
-    for rel in ("bin/cuteafd", "lib/libcuteafd_native.so", "share/release-entrypoint.sh"):
-        try:
-            if not stat.S_ISREG(os.lstat(os.path.join(path, rel)).st_mode):
-                return False
-        except OSError:
-            return False
-    return True
-
-def touch_if_dir(path: str) -> None:
-    try:
-        st = os.lstat(path)
-        if stat.S_ISDIR(st.st_mode):
-            os.utime(path, None)
-    except OSError:
-        pass
-
-touch_if_dir(target)
-if is_complete_layout(target):
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    sys.exit(0)
-
+# Prefer Linux renameat2(RENAME_NOREPLACE) so even a racing empty directory at
+# target returns EEXIST rather than being silently overwritten by POSIX rename.
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+handled = False
 try:
-    os.rename(tmp_dir, target)
-    sys.exit(0)
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = libc.renameat2
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    res = renameat2(AT_FDCWD, os.fsencode(tmp_dir), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE)
+    if res == 0:
+        sys.exit(0)
+    err = ctypes.get_errno()
+    if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        handled = True
+        if err in (errno.EEXIST, errno.ENOTEMPTY):
+            sys.exit(17)
+        sys.stderr.write(f"failed to publish WIP layout {target}: {os.strerror(err)}\n")
+        sys.exit(1)
+except (AttributeError, OSError):
+    pass
+if not handled:
+    try:
+        os.rename(tmp_dir, target)
+        sys.exit(0)
+    except OSError as exc:
+        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+            sys.exit(17)
+        sys.stderr.write(f"failed to publish WIP layout {target}: {exc}\n")
+        sys.exit(1)
+PYREN
+    if ((rc == 0)); then
+      return 0
+    elif ((rc == 17)); then
+      need_verify=1
+    else
+      return 1
+    fi
+  fi
+  if ((need_verify)); then
+    python3 - "$target" <<'PYCHK' || return 1
+import os, stat, sys
+
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
 except OSError as exc:
-    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-        touch_if_dir(target)
-        if is_complete_layout(target):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            sys.exit(0)
-    sys.stderr.write(f"failed to publish WIP layout {target}: {exc}\n")
+    sys.stderr.write(f"existing WIP layout {path} is not accessible: {exc}\n")
     sys.exit(1)
-PYPUB
-}
+if not stat.S_ISDIR(st.st_mode):
+    sys.stderr.write(f"existing WIP layout {path} is not a directory\n")
+    sys.exit(1)
+for rel in ("bin", "lib", "share", "source"):
+    try:
+        if not stat.S_ISDIR(os.lstat(os.path.join(path, rel)).st_mode):
+            sys.stderr.write(f"existing WIP layout {path} is missing directory {rel}\n")
+            sys.exit(1)
+    except OSError:
+        sys.stderr.write(f"existing WIP layout {path} is missing directory {rel}\n")
+        sys.exit(1)
+for rel in ("bin/cuteafd", "lib/libcuteafd_native.so", "share/release-entrypoint.sh"):
+    try:
+        if not stat.S_ISREG(os.lstat(os.path.join(path, rel)).st_mode):
+            sys.stderr.write(f"existing WIP layout {path} is missing file {rel}\n")
+            sys.exit(1)
+    except OSError:
+        sys.stderr.write(f"existing WIP layout {path} is missing file {rel}\n")
+        sys.exit(1)
+PYCHK
+    local actual_digest
+    actual_digest="$(release_wip_tree_digest "$target")" || {
+      echo "failed to hash existing WIP layout $target" >&2
+      return 1
+    }
+    if [[ "$actual_digest" != "$expected_digest" ]]; then
+      echo "existing WIP layout $target digest mismatch: expected $expected_digest, got $actual_digest" >&2
+      return 1
+    fi
+    # Refresh mtime for cache-gc only after full verification succeeds, without following symlinks.
+    python3 - "$target" <<'PYTOUCH'
+import os, sys
 
-# Best-effort pruning of stale content-addressed sibling layouts (BASE-<16hex>)
-# under PARENT, never touching KEEP, symlinks, legacy BASE, anything newer than
-# GRACE_SECONDS (default 3600s, protecting concurrent in-flight launches before
-# docker run), or any path mounted by a running or stopped Docker container.
-# Fails closed (deletes nothing) if Docker is unreachable or reports bad output.
-release_prune_stale_wip_layouts() {
-  local parent="$1" base="$2" keep="$3" grace_seconds="${4:-3600}"
-  python3 - "$parent" "$base" "$keep" "$grace_seconds" <<'PYPRUNE'
-import os, re, shutil, stat, subprocess, sys, time
-
-parent, base, keep, grace_raw = sys.argv[1:5]
+path = sys.argv[1]
 try:
-    grace = max(0.0, float(grace_raw))
-except ValueError:
-    sys.exit(0)
-if not os.path.isdir(parent) or os.path.islink(parent):
-    sys.exit(0)
-
-keep_name = os.path.basename(keep)
-pattern = re.compile(r"^" + re.escape(base) + r"-[0-9a-f]{16}$")
-now = time.time()
-
-def newest_mtime(path: str) -> float:
-    newest = os.lstat(path).st_mtime
-    for sub in ("bin", "lib", "share", "source"):
-        child = os.path.join(path, sub)
-        try:
-            newest = max(newest, os.lstat(child).st_mtime)
-        except OSError:
-            pass
-    return newest
-
-stale = []
-try:
-    entries = list(os.scandir(parent))
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.utime(fd, None)
+    finally:
+        os.close(fd)
 except OSError:
-    sys.exit(0)
-
-for entry in entries:
-    if entry.name == keep_name or not pattern.fullmatch(entry.name):
-        continue
-    try:
-        st = os.lstat(entry.path)
-    except OSError:
-        continue
-    if not stat.S_ISDIR(st.st_mode):
-        continue
-    try:
-        if now - newest_mtime(entry.path) >= grace:
-            stale.append(entry.path)
-    except OSError:
-        continue
-
-if not stale:
-    sys.exit(0)
-
-try:
-    ps = subprocess.run(
-        ["docker", "ps", "-aq"],
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-except (OSError, subprocess.SubprocessError):
-    sys.exit(0)
-if ps.returncode != 0:
-    sys.exit(0)
-
-ids = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
-id_re = re.compile(r"^[0-9a-fA-F]{12,64}$")
-if any(not id_re.fullmatch(cid) for cid in ids):
-    sys.exit(0)
-
-mounted = set()
-if ids:
-    try:
-        insp = subprocess.run(
-            ["docker", "inspect", "--format", "{{range .Mounts}}{{.Source}}{{\"\\n\"}}{{end}}", *ids],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        sys.exit(0)
-    if insp.returncode != 0:
-        sys.exit(0)
-    for line in insp.stdout.splitlines():
-        src = line.strip()
-        if not src:
-            continue
-        mounted.add(os.path.normpath(src))
-        try:
-            mounted.add(os.path.realpath(src))
-        except OSError:
-            pass
-
-def is_mounted(path: str) -> bool:
-    candidates = {os.path.normpath(path)}
-    try:
-        candidates.add(os.path.realpath(path))
-    except OSError:
-        pass
-    for c in candidates:
-        c_prefix = c.rstrip(os.sep) + os.sep
-        for m in mounted:
-            m_prefix = m.rstrip(os.sep) + os.sep
-            if m == c or m.startswith(c_prefix) or c.startswith(m_prefix):
-                return True
-    return False
-
-now_after = time.time()
-for path in stale:
-    try:
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        if is_mounted(path):
-            continue
-        if now_after - newest_mtime(path) < grace:
-            continue
-    except OSError:
-        continue
-    shutil.rmtree(path, ignore_errors=True)
-PYPRUNE
+    pass
+PYTOUCH
+    rm -rf "$tmp_dir"
+  fi
 }
 
 # Populate an already-created empty staging directory DEST with bin/, lib/,
@@ -2735,8 +2698,9 @@ release_stage_wip_ephemeral() {
 }
 
 # Stage a WIP slot into an immutable content-addressed directory
-# LAYOUT_BASE-<16hex>, setting RELEASE_WIP_LAYOUT and RELEASE_WIP_LAYOUT_DIGEST.
-# Never deletes or replaces an existing staged directory in place.
+# LAYOUT_BASE@<16hex>, setting RELEASE_WIP_LAYOUT and RELEASE_WIP_LAYOUT_DIGEST.
+# Never deletes or replaces existing or sibling staged directories in place;
+# idle layout cleanup is owned solely by scripts/dev/cache-gc.
 release_stage_wip_layout() {
   local container="$1" slot="$2" role="$3" layout_base="$4"
   local parent base tmp_dir digest target
@@ -2758,14 +2722,13 @@ release_stage_wip_layout() {
     RELEASE_WIP_ACTIVE_TMP=""
     release_die "failed to hash staged WIP layout for slot $slot ($role)"
   }
-  target="${layout_base}-${digest}"
-  if ! release_publish_wip_layout "$tmp_dir" "$target"; then
+  target="${layout_base}@${digest}"
+  if ! release_publish_wip_layout "$tmp_dir" "$target" "$digest"; then
     rm -rf "$tmp_dir"
     RELEASE_WIP_ACTIVE_TMP=""
     release_die "failed to publish staged WIP layout $target"
   fi
   RELEASE_WIP_ACTIVE_TMP=""
-  release_prune_stale_wip_layouts "$parent" "$base" "$target" || true
   RELEASE_WIP_LAYOUT="$target"
   RELEASE_WIP_LAYOUT_DIGEST="$digest"
 }

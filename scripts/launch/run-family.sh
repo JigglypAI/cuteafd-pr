@@ -961,7 +961,7 @@ expert_capacity="$(release_v41_expert_capacity "$PREFILL_BATCH_TOKENS")" ||
 mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
 declare -A v41_spark_wip_layout_slot=()
-v41_spark_preflight_script="$(declare -f release_wip_tree_digest release_publish_wip_layout release_prune_stale_wip_layouts; cat <<'REMOTE'
+v41_spark_preflight_script="$(declare -f release_wip_tree_digest release_publish_wip_layout; cat <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -1040,11 +1040,10 @@ if [[ "$wip_slot" != __none__ ]]; then
   rm -rf "$raw"
   if [[ "$dry_run_mode" != 1 ]]; then
     digest="$(release_wip_tree_digest "$tmp_dir")" || die "failed to hash staged WIP layout"
-    target="${layout_base}-${digest}"
-    release_publish_wip_layout "$tmp_dir" "$target" || die "failed to publish staged WIP layout $target"
+    target="${layout_base}@${digest}"
+    release_publish_wip_layout "$tmp_dir" "$target" "$digest" || die "failed to publish staged WIP layout $target"
     tmp_dir=""
-    release_prune_stale_wip_layouts "$parent" "$base" "$target" || true
-    printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${wip_layout_slot}-${digest}"
+    printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${wip_layout_slot}@${digest}"
   fi
 fi
 REMOTE
@@ -1053,13 +1052,14 @@ for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"
   spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" "$dry_run" <<<"$v41_spark_preflight_script")" || release_die "Spark host preflight failed on $host (see the messages above)"
   if [[ -n "$wip_slot" && "$dry_run" == 0 ]]; then
-    staged_slot="$(printf '%s\n' "$spark_manifest" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p' | tail -n 1)"
-    if [[ -n "$staged_slot" ]]; then
-      staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}-"}"
-      [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}-"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
-        release_die "unexpected Spark staged layout from $host: $staged_slot"
-      v41_spark_wip_layout_slot[$i]="$staged_slot"
-    fi
+    mapfile -t staged_receipts < <(printf '%s\n' "$spark_manifest" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p')
+    ((${#staged_receipts[@]} == 1)) ||
+      release_die "Spark host preflight on $host did not report a single WIP_STAGED_LAYOUT_SLOT receipt for slot $wip_slot (got ${#staged_receipts[@]})"
+    staged_slot="${staged_receipts[0]}"
+    staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}@"}"
+    [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}@"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+      release_die "unexpected Spark staged layout from $host: $staged_slot"
+    v41_spark_wip_layout_slot[$i]="$staged_slot"
   fi
 done
 
@@ -1336,7 +1336,9 @@ for i in "${spark_worker_ranks[@]}"; do
   worker_budget="$(release_spark_role_budget "$count_plan" "$i")" || exit 1
   v41_worker_layout_slot="__none__"
   if [[ -n "$wip_slot" ]]; then
-    v41_worker_layout_slot="${v41_spark_wip_layout_slot[$i]:-${WIP_LAYOUT_SLOT:-$wip_slot}}"
+    v41_worker_layout_slot="${v41_spark_wip_layout_slot[$i]:-}"
+    [[ -n "$v41_worker_layout_slot" ]] ||
+      release_die "missing staged WIP layout receipt for Spark rank $i ($host)"
   fi
   remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "$v41_worker_layout_slot")
   worker_encoder_rank=-1
@@ -1380,7 +1382,11 @@ wip_args=()
 if [[ "$wip_slot" != __none__ ]]; then
   # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
   layout="${CUTEAFD_REMOTE_CACHE_ROOT:?missing remote cache root}/wip-run/$wip_layout_slot"
-  wip_args=(-v "$layout/bin:/opt/cuteafd/bin:ro" -v "$layout/lib:/opt/cuteafd/lib:ro"
+  wip_leaf="${wip_layout_slot##*/}"
+  wip_serving_instance="${wip_leaf#serve-}"
+  wip_serving_instance="${wip_serving_instance%%@*}"
+  wip_args=(--label "io.cuteafd.serving.instance=$wip_serving_instance"
+    -v "$layout/bin:/opt/cuteafd/bin:ro" -v "$layout/lib:/opt/cuteafd/lib:ro"
     -v "$layout/share:/opt/cuteafd/share:ro"
     -v "$layout/source:/source:ro" -e PYTHONPATH=/source/third_party/sparkinfer
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -3628,7 +3634,7 @@ if [[ -n "$wip_slot" ]]; then
   # carry the SparkInfer revision this checkout pins.
   pinned_sparkinfer="$(python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" --source "$repo_root/third_party/sparkinfer" \
     --lock "$repo_root/third_party/sparkinfer.lock.json" --print-revision)"
-  spark_stage_script="$(declare -f release_wip_tree_digest release_publish_wip_layout release_prune_stale_wip_layouts; cat <<'STAGE'
+  spark_stage_script="$(declare -f release_wip_tree_digest release_publish_wip_layout; cat <<'STAGE'
 set -euo pipefail
 slot="$1" image="$2" pinned="$3"
 container="$4" layout_slot="$5"
@@ -3673,24 +3679,24 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$tmp_dir/source/scripts/build/verify-sparkinf
   --source "$tmp_dir/source/third_party/sparkinfer" --lock "$tmp_dir/source/third_party/sparkinfer.lock.json" >&2
 rm -rf "$raw"
 digest="$(release_wip_tree_digest "$tmp_dir")"
-target="${layout_base}-${digest}"
-release_publish_wip_layout "$tmp_dir" "$target"
+target="${layout_base}@${digest}"
+release_publish_wip_layout "$tmp_dir" "$target" "$digest"
 tmp_dir=""
-release_prune_stale_wip_layouts "$parent" "$base" "$target" || true
-printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${layout_slot}-${digest}"
+printf 'WIP_STAGED_LAYOUT_SLOT=%s\n' "${layout_slot}@${digest}"
 STAGE
 )"
   for rank in "${spark_worker_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
     stage_out="$(ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<<"$spark_stage_script")" ||
       { echo "$host: WIP slot $wip_slot is not staged (build it with ./wip.sh --slot $wip_slot)" >&2; exit 1; }
-    staged_slot="$(printf '%s\n' "$stage_out" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p' | tail -n 1)"
-    if [[ -n "$staged_slot" ]]; then
-      staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}-"}"
-      [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}-"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
-        { echo "$host: unexpected WIP staged layout: $staged_slot" >&2; exit 1; }
-      spark_wip_layout_slot[$rank]="$staged_slot"
-    fi
+    mapfile -t staged_receipts < <(printf '%s\n' "$stage_out" | sed -n 's/^WIP_STAGED_LAYOUT_SLOT=//p')
+    ((${#staged_receipts[@]} == 1)) ||
+      { echo "$host: WIP staging for slot $wip_slot did not report a single WIP_STAGED_LAYOUT_SLOT receipt (got ${#staged_receipts[@]})" >&2; exit 1; }
+    staged_slot="${staged_receipts[0]}"
+    staged_suffix="${staged_slot#"${WIP_LAYOUT_SLOT}@"}"
+    [[ "$staged_slot" == "${WIP_LAYOUT_SLOT}@"* && "$staged_suffix" =~ ^[0-9a-f]{16}$ ]] ||
+      { echo "$host: unexpected WIP staged layout: $staged_slot" >&2; exit 1; }
+    spark_wip_layout_slot[$rank]="$staged_slot"
   done
 fi
 worker_pids=()
@@ -3726,8 +3732,10 @@ for rank in "${spark_worker_ranks[@]}"; do
   [[ -z "$(get PROFILE_DIR)" ]] || worker_prep="mkdir -p $(printf '%q' "$(get PROFILE_DIR)") && release_require_writable_state $(printf '%q' "$(get PROFILE_DIR)") && "
   rank_wip_worker_args=""
   if [[ -n "$wip_slot" ]]; then
-    rank_layout_slot="${spark_wip_layout_slot[$rank]:-$WIP_LAYOUT_SLOT}"
-    rank_wip_worker_args="-v $(release_remote_cache_root)/wip-run/$rank_layout_slot/bin:/opt/cuteafd/bin:ro \
+    rank_layout_slot="${spark_wip_layout_slot[$rank]:-}"
+    [[ -n "$rank_layout_slot" ]] || release_die "missing staged WIP layout receipt for Spark rank $rank ($host)"
+    rank_wip_worker_args="--label io.cuteafd.serving.instance=${instance:-default} \
+      -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/bin:/opt/cuteafd/bin:ro \
       -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/lib:/opt/cuteafd/lib:ro \
       -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/share:/opt/cuteafd/share:ro \
       -v $(release_remote_cache_root)/wip-run/$rank_layout_slot/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
