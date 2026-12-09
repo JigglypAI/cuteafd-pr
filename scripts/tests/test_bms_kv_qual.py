@@ -3972,3 +3972,99 @@ def test_boundary_reasoning_effort_propagates_to_calibration_and_concurrent_widt
     res = mod._run_concurrent_width(FakeClient(), "m", [bp], width=2, max_tokens=8, reasoning_effort="medium")
     assert len(res) == 1
     assert seen == ["medium", "medium", "medium", "medium"]
+
+
+def test_memory_ledger_audit_catches_forbidden_and_missing_rht128_owners_across_stages():
+    """Review #1485 (2): a later `first_request` row omitting `rht128-sign-tables` must never
+    mask a forbidden RHT128 allocation present in `ready`, nor mask a missing required owner."""
+    mod = load_module(launch_report=None)
+
+    def stage_device(allocs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{
+            "device": "rtx0",
+            "owners": {"other_bytes": 0, "kv_bytes": 1024},
+            "provenance": {"owner_ledger": {"rank": 0, "runtime": {"detail": {"allocations": allocs}}}},
+        }]
+
+    rht_ready_only = {
+        "memory_reconciliation": {
+            "ready": {
+                "devices": stage_device([
+                    {"space": "device", "scope": mod.KV_BMS_STAGING_OWNER, "bytes": 4096},
+                    {"space": "device", "scope": mod.RHT128_SIGN_TABLES_OWNER, "bytes": 8192},
+                ]),
+            },
+            "first_request": {
+                "devices": stage_device([
+                    {"space": "device", "scope": mod.KV_BMS_STAGING_OWNER, "bytes": 4096},
+                ]),
+            },
+        },
+        "pinned": {"tracked": 64 << 20},
+    }
+
+    # Forbidden RHT128 owner present only in `ready` (omitted in `first_request`) MUST fail closed.
+    forbid_res = mod.audit_bms_memory_ledger(
+        rht_ready_only,
+        require_bms_owners=[mod.KV_BMS_STAGING_OWNER],
+        forbid_bms_owners=[mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    assert forbid_res["ok"] is False
+    assert any(
+        mod.RHT128_SIGN_TABLES_OWNER in v and "ready:rtx0" in v
+        for v in forbid_res["violations"]
+    ), forbid_res["violations"]
+    assert mod.RHT128_SIGN_TABLES_OWNER in forbid_res["bms_owners"]["rtx0"]
+
+    # Non-BMS arm where `ready` leaks RHT128 and `first_request` has zero BMS allocs MUST fail closed.
+    non_bms_ready_only = {
+        "memory_reconciliation": {
+            "ready": {
+                "devices": stage_device([
+                    {"space": "device", "scope": mod.RHT128_SIGN_TABLES_OWNER, "bytes": 8192},
+                ]),
+            },
+            "first_request": {"devices": stage_device([])},
+        },
+    }
+    non_bms_forbid = mod.audit_bms_memory_ledger(
+        non_bms_ready_only,
+        forbid_bms_owners=[mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    assert non_bms_forbid["ok"] is False
+    assert any("ready:rtx0" in v for v in non_bms_forbid["violations"]), non_bms_forbid["violations"]
+
+    # Required RHT128 owner dropped in `first_request` MUST fail closed.
+    req_dropped = mod.audit_bms_memory_ledger(
+        rht_ready_only,
+        require_bms_owners=[mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    assert req_dropped["ok"] is False
+    assert any(
+        mod.RHT128_SIGN_TABLES_OWNER in v and "first_request" in v
+        for v in req_dropped["violations"]
+    ), req_dropped["violations"]
+
+    # Consistent `ready`-only before and `ready`+`first_request` after pass audit and leak check cleanly.
+    full_allocs = [
+        {"space": "device", "scope": mod.KV_BMS_STAGING_OWNER, "bytes": 4096},
+        {"space": "device", "scope": mod.RHT128_SIGN_TABLES_OWNER, "bytes": 8192},
+    ]
+    before_audit = mod.audit_bms_memory_ledger(
+        {"memory_reconciliation": {"ready": {"devices": stage_device(full_allocs)}}, "pinned": {"tracked": 64 << 20}},
+        require_bms_owners=[mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    after_audit = mod.audit_bms_memory_ledger(
+        {
+            "memory_reconciliation": {
+                "ready": {"devices": stage_device(full_allocs)},
+                "first_request": {"devices": stage_device(full_allocs)},
+            },
+            "pinned": {"tracked": 64 << 20},
+        },
+        require_bms_owners=[mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    assert before_audit["ok"] is True
+    assert after_audit["ok"] is True
+    assert after_audit["bms_staging_bytes_total"] == 4096 + 8192
+    assert mod.check_bms_memory_leak(before_audit, after_audit, tolerance_bytes=0)["ok"] is True

@@ -3497,6 +3497,7 @@ def audit_bms_memory_ledger(
     device_other_bytes: dict[str, int | None] = {}
     device_kv_bytes: dict[str, int] = {}
     bms_owners_by_device: dict[str, dict[str, list[int]]] = {}
+    bms_owners_by_stage: dict[str, list[tuple[str, dict[str, list[int]]]]] = {}
 
     if not stages:
         violations.append(f"memory ledger has no device rows (source={source})")
@@ -3518,6 +3519,7 @@ def audit_bms_memory_ledger(
     devices_checked = 0
     multi_stage = len(stages) > 1
     for stage_name, devices in stages:
+        stage_entries = bms_owners_by_stage.setdefault(stage_name, [])
         for idx, row in enumerate(devices):
             devices_checked += 1
             dev_name = str(row.get("device") or f"device_{idx}")
@@ -3553,8 +3555,10 @@ def audit_bms_memory_ledger(
                 if _is_bms_owner_name(scope):
                     bms_map.setdefault(scope, []).append(nbytes)
             if bms_map:
-                bms_owners_by_device[dev_name] = bms_map
+                stage_entries.append((dev_name, bms_map))
+                merged_dev_owners = bms_owners_by_device.setdefault(dev_name, {})
                 for owner_name, hits in sorted(bms_map.items()):
+                    merged_dev_owners[owner_name] = list(hits)
                     if len(hits) > 1:
                         violations.append(
                             f"{dev_key}: duplicate BMS owner `{owner_name}` counted {len(hits)} times ({hits})"
@@ -3569,15 +3573,20 @@ def audit_bms_memory_ledger(
 
     if require_bms_owners:
         for req in require_bms_owners:
-            matching_devs = [dev for dev, owners in bms_owners_by_device.items() if req in owners]
-            if not matching_devs:
-                violations.append(f"missing required BMS memory owner `{req}` across all devices")
+            for stage_name, stage_entries in bms_owners_by_stage.items():
+                matching_devs = [dev for dev, owners in stage_entries if req in owners]
+                if not matching_devs:
+                    stage_suffix = f" in stage `{stage_name}`" if multi_stage else ""
+                    violations.append(
+                        f"missing required BMS memory owner `{req}` across all devices{stage_suffix}"
+                    )
 
     if forbid_bms_owners:
         for forb in forbid_bms_owners:
             matching_devs = [
-                (dev, owners[forb])
-                for dev, owners in bms_owners_by_device.items()
+                (f"{stage_name}:{dev}" if multi_stage else dev, owners[forb])
+                for stage_name, stage_entries in bms_owners_by_stage.items()
+                for dev, owners in stage_entries
                 if forb in owners and any(v > 0 for v in owners[forb])
             ]
             if matching_devs:

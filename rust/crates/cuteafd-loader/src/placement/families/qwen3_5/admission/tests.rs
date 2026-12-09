@@ -823,3 +823,49 @@ fn wave1_public_qwen38_1rtx_i4mr_admits_while_2rtx_9b_i8i4mr_and_mtp_stay_refuse
         .expect("public admit_dual must refuse 2xRTX qwen3_8 i4mr");
     assert!(dual_err.to_string().contains("BMS page format"), "{dual_err}");
 }
+
+#[test]
+fn wave1_public_qwen38_i4mr_rejects_multirank_and_invalid_coordinator_budgets() {
+    use cuteafd_core::GqaRowServingLayout;
+    use crate::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+    use crate::placement::families::qwen3_5::admit;
+
+    let q38 = Qwen35Config {
+        hidden: 5120, intermediate: 17408, vocab: 64,
+        attention: (0..4).map(|l| if l == 3 { HybridAttention::Full } else { HybridAttention::Gdn }).collect(),
+        heads: 24, kv_heads: 4, head_dim: 256,
+        gdn: GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: GdnOutputGate::Silu },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false,
+    };
+    let q38_buffers = NativeBuffers::new_for_kv(&q38, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).unwrap();
+    let (_, weights, _, arena) = fixture();
+    let mut input = facts(&q38, &weights, &q38_buffers, &arena);
+    input.record_bytes = GqaRowServingLayout::I4mr.record_bytes(q38.kv_heads, q38.head_dim) as u64;
+
+    // Review #1485 (3): a single budget listing both Coordinator(0) and Coordinator(1)
+    // has 2 distinct coordinator ranks and MUST fail closed (NeedsBmsRollout).
+    let mut combined_two_rank = budgets();
+    combined_two_rank[0].locations = vec![Location::coordinator(0), Location::coordinator(1)];
+    let combined_err = admit(request(), combined_two_rank, input.clone()).unwrap_err();
+    assert!(combined_err.to_string().contains("BMS page format"), "combined 2-rank budget: {combined_err}");
+
+    // Single budget with non-zero coordinator rank only (missing rank 0) MUST fail closed.
+    let mut rank1_only = budgets();
+    rank1_only[0].locations = vec![Location::coordinator(1)];
+    let rank1_err = admit(request(), rank1_only, input.clone()).unwrap_err();
+    assert!(rank1_err.to_string().contains("BMS page format"), "rank1-only budget: {rank1_err}");
+
+    // Missing coordinator budget (host-only) MUST fail closed.
+    let host_only = vec![budgets().remove(1)];
+    let host_only_err = admit(request(), host_only, input.clone()).unwrap_err();
+    assert!(host_only_err.to_string().contains("BMS page format"), "host-only budget: {host_only_err}");
+
+    // Duplicate Coordinator(0) across two budgets MUST fail closed.
+    let mut dup_rank0 = budgets();
+    let mut extra_rtx0 = dup_rank0[0].clone();
+    extra_rtx0.id = "rtx0_dup".into();
+    dup_rank0.insert(1, extra_rtx0);
+    let dup_err = admit(request(), dup_rank0, input).unwrap_err();
+    assert!(dup_err.to_string().contains("BMS page format"), "duplicate rank0 budgets: {dup_err}");
+}
