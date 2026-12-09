@@ -3682,30 +3682,66 @@ def check_bms_memory_leak(
     }
 
 
-def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, int | None]:
-    """Extracts KV pool token/page capacity from `/v1/stats` for G11 VRAM headroom deltas."""
-    if not isinstance(stats, Mapping):
-        return {"pool_tokens": None, "pages": None, "page_rows": None}
+KV_POOL_CAPACITY_UNREPORTED = (
+    "kv_pool_capacity_unreported: the server published no KV pool token count and no page size "
+    "(kv_geometry.tokens_per_page); pass --console-secret-file so /console/memory's kv_geometry is readable"
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    return int(value) if _is_nonneg_int(value) and int(value) > 0 else None
+
+
+def _kv_geometry(*payloads: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """The family's admitted `kv_geometry` (pages, `tokens_per_page`, `capacity_tokens`), from a
+    payload's top level or its `/console/memory` `inventory`; empty when none publishes it."""
+    for payload in payloads:
+        if not isinstance(payload, Mapping):
+            continue
+        inventory = payload.get("inventory")
+        for geometry in (payload.get("kv_geometry"), inventory.get("kv_geometry") if isinstance(inventory, Mapping) else None):
+            if isinstance(geometry, Mapping) and geometry:
+                return geometry
+    return {}
+
+
+def extract_kv_pool_capacity(
+    stats: Mapping[str, Any] | None, memory: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """KV pool token/page capacity for G11 VRAM headroom deltas, from `/v1/stats` and the memory
+    snapshot's `kv_geometry`.
+
+    Page sizes are family-specific (ERNIE pages hold 256 tokens, most families 64), so the token count
+    is either reported (`pool_tokens`/`capacity_tokens`) or `pages x` a page size the server reports
+    (`kv_geometry.tokens_per_page`, `page_rows`). Nothing is guessed: without either, `pool_tokens` is
+    None and `pool_error` names what is missing (G11 fails closed on it)."""
+    stats = stats if isinstance(stats, Mapping) else {}
     pc = stats.get("prefix_cache") if isinstance(stats.get("prefix_cache"), Mapping) else {}
     kv = stats.get("kv_pool") if isinstance(stats.get("kv_pool"), Mapping) else {}
     kv_cache = stats.get("kv_cache") if isinstance(stats.get("kv_cache"), Mapping) else {}
+    geometry = _kv_geometry(stats, memory)
 
-    pages = pc.get("pages") if _is_nonneg_int(pc.get("pages")) else kv.get("pages")
-    page_rows = pc.get("page_rows") or kv.get("page_rows") or KV_BMS_SEAL_ROWS
-    pool_tokens = (
-        kv.get("pool_tokens")
-        or kv.get("capacity_tokens")
-        or kv_cache.get("pool_tokens")
-        or kv_cache.get("capacity_tokens")
-        or pc.get("pool_tokens")
-        or stats.get("pool_tokens")
+    def first(*values: Any) -> int | None:
+        return next((v for v in map(_positive_int, values) if v is not None), None)
+
+    pages = first(pc.get("pages"), kv.get("pages"), geometry.get("pages"))
+    page_rows = first(geometry.get("tokens_per_page"), pc.get("page_rows"), kv.get("page_rows"))
+    pool_tokens = first(
+        kv.get("pool_tokens"),
+        kv.get("capacity_tokens"),
+        kv_cache.get("pool_tokens"),
+        kv_cache.get("capacity_tokens"),
+        pc.get("pool_tokens"),
+        stats.get("pool_tokens"),
+        geometry.get("capacity_tokens"),
     )
-    if not _is_nonneg_int(pool_tokens) and _is_nonneg_int(pages) and _is_nonneg_int(page_rows):
-        pool_tokens = int(pages) * int(page_rows)
+    if pool_tokens is None and pages is not None and page_rows is not None:
+        pool_tokens = pages * page_rows
     return {
-        "pool_tokens": int(pool_tokens) if _is_nonneg_int(pool_tokens) else None,
-        "pages": int(pages) if _is_nonneg_int(pages) else None,
-        "page_rows": int(page_rows) if _is_nonneg_int(page_rows) else None,
+        "pool_tokens": pool_tokens,
+        "pages": pages,
+        "page_rows": page_rows,
+        "pool_error": None if pool_tokens is not None else KV_POOL_CAPACITY_UNREPORTED,
     }
 
 
@@ -4448,6 +4484,19 @@ class ServeHttpClient:
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             return None
         return None
+
+    def get_kv_geometry_source(self, snapshot: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+        """`snapshot` when it carries `kv_geometry`, else the console-unlocked `/console/memory`
+        (whose `inventory.kv_geometry` is the family's admitted page geometry), else None."""
+        if _kv_geometry(snapshot):
+            return snapshot
+        cookie = self._unlock_console_cookie()
+        if not cookie:
+            return None
+        try:
+            return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+            return None
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory`, falling back cleanly to `/v1/stats` or `/console/memory`."""
@@ -6204,15 +6253,16 @@ def run_g11_matched_ab_stage(
                         fetch_error=thermal_end_err,
                     )
 
+                mem_snapshot = client.get_memory_snapshot()
                 mem_after = audit_bms_memory_ledger(
-                    client.get_memory_snapshot(),
+                    mem_snapshot,
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                 )
                 stats_after = client.get_settled_stats()
-                kv_cap = extract_kv_pool_capacity(stats_after)
+                kv_cap = extract_kv_pool_capacity(stats_after, client.get_kv_geometry_source(mem_snapshot))
                 vram_summary = {
                     "kv_bytes_total": mem_after["kv_bytes_total"],
                     "bms_staging_bytes_total": mem_after["bms_staging_bytes_total"],
@@ -6279,7 +6329,12 @@ def run_g11_matched_ab_stage(
             if plan.host_role_provenance.indicative_only:
                 notes.append("host_role=correctness-indicative (timings indicative only; not formal A/B perf claims)")
 
-            if not prompts_matched or not mem_ok or not throughput_ok:
+            capacity_errors = [
+                f"{role}:{rec['vram']['pool_error']}"
+                for role, rec in (("baseline", base_rec), ("candidate", cand_rec))
+                if rec["vram"].get("pool_error")
+            ]
+            if not prompts_matched or not mem_ok or not throughput_ok or capacity_errors:
                 verdict = "FAIL"
             elif thermal_confounded or (plan.strict_like_for_like and not like_for_like):
                 verdict = "CONFOUNDED"
@@ -6305,6 +6360,7 @@ def run_g11_matched_ab_stage(
                     "thermal_confounded": thermal_confounded,
                     "confounded": bool(confound_reasons),
                     "confound_reasons": confound_reasons,
+                    "capacity_errors": capacity_errors,
                     "notes": notes,
                     "baseline_timing": base_rec["timing"],
                     "candidate_timing": cand_rec["timing"],
@@ -6637,6 +6693,10 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 if comp.get("confound_reasons"):
                     lines.append(
                         f"  - Pair {comp['pair_index']} confound reasons: {', '.join(comp['confound_reasons'])}"
+                    )
+                if comp.get("capacity_errors"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} KV pool capacity: {'; '.join(comp['capacity_errors'])}"
                     )
 
     lines.append("")

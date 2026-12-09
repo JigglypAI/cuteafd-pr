@@ -945,6 +945,8 @@ class MockServeState:
         self.active_speculator = "off"
         self.spec_active_drafting = True
         self.g11_diverge_text = False
+        # The family's admitted page geometry (`/console/memory` inventory); off = unreported.
+        self.omit_kv_geometry = False
         self.thermal_fail_500 = False
         self.thermal_omit_now_s = False
         self.thermal_paths: list[str] = []
@@ -1001,7 +1003,11 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
             if self.path == "/v1/memory":
                 with state.lock:
                     is_bms = state.active_is_bms
-                self._send_json(make_bms_memory_payload(is_bms=is_bms, kv_bytes=32 << 30))
+                    omit_geometry = state.omit_kv_geometry
+                payload = make_bms_memory_payload(is_bms=is_bms, kv_bytes=32 << 30)
+                if not omit_geometry:
+                    payload["inventory"] = {"kv_geometry": {"pages": 8192 if is_bms else 4096, "tokens_per_page": 64}}
+                self._send_json(payload)
                 return
             if self.path == "/v1/stats":
                 with state.lock:
@@ -1027,7 +1033,6 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                             "pages": pages,
                             "pages_free": pages - 32,
                             "pages_retained": 32,
-                            "page_rows": 64,
                             "entries_prompt": 1,
                             "entries_turn": 0,
                             "mark_family": True,
@@ -1387,6 +1392,29 @@ def test_end_to_end_mocked_four_stage_run_with_sealed_artifacts_and_zero_api_key
         assert "NO (text differs)" in div_report
         assert "NOT like-for-like" in div_report
         verify_sha256sums(out_dir_div)
+
+        # A server that reports no page size fails G11 closed instead of guessing 64-token pages.
+        state.g11_diverge_text = False
+        state.thermal_fail_500 = False
+        state.omit_kv_geometry = True
+        out_dir_geo = tmp_path / "e2e-g11-no-geometry"
+        args_geo = mod.build_parser().parse_args(
+            [
+                "--family", "muse_spark", "--config", str(cfg), "--wip", "agy-bms-geo",
+                "--stages", "g11-matched-ab", "--g11-prompts", "2", "--max-tokens", "16",
+                "--nonce-seed", "geo-seed-558", "--output-dir", str(out_dir_geo),
+            ]
+        )
+        plan_geo = mod.build_bms_qual_plan(args_geo, session_id="geo-sess", env={}, repo_root=ROOT)
+        res_geo = mod.run_qualification(plan_geo, api_key=api_key, repo_root=ROOT, run_subprocess=fake_run)
+        assert res_geo["overall_verdict"] == "FAIL"
+        comp_geo = res_geo["stages"]["g11-matched-ab"]["comparisons"][0]
+        assert comp_geo["verdict"] == "FAIL"
+        assert comp_geo["baseline_vram"]["pool_tokens"] is None
+        assert comp_geo["ratios"]["kv_capacity_headroom_ratio"] is None
+        assert [e.split(":", 1)[0] for e in comp_geo["capacity_errors"]] == ["baseline", "candidate"]
+        assert "kv_pool_capacity_unreported" in (out_dir_geo / "REPORT.md").read_text(encoding="utf-8")
+        verify_sha256sums(out_dir_geo)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -4221,3 +4249,67 @@ def test_launch_errors_keep_stderr_tail_apart_from_stdout_provenance():
 
     with pytest.raises(RuntimeError, match="pre-launch stop timed out after 120s: \\[stderr\\] Error: ML4"):
         mod._launch_arm(arm, tracker, client=None, ready_timeout_s=1.0, run_subprocess=stop_hangs)
+
+
+# ---------------------------------------------------------------------------
+# G11 KV pool capacity: the family's reported page size, never a guessed 64
+# ---------------------------------------------------------------------------
+
+
+def test_kv_pool_capacity_uses_the_reported_page_size_of_a_256_token_family():
+    """ERNIE's pool pages hold 256 tokens: its /v1/stats `prefix_cache.pages` alone is not a token
+    count (the old 64-row guess reported a quarter of the pool, #418 G11)."""
+    mod = load_module()
+    stats = {"prefix_cache": {"pages": 10365, "pages_free": 10365}}
+    geometry = {"pages": 10365, "tokens_per_page": 256}
+    console = {"schema_version": 1, "stats": {}, "inventory": {"kv_geometry": geometry}}
+    assert mod.extract_kv_pool_capacity(stats, console) == {
+        "pool_tokens": 10365 * 256, "pages": 10365, "page_rows": 256, "pool_error": None,
+    }
+    # An admitted capacity is taken as reported.
+    with_capacity = {"inventory": {"kv_geometry": {**geometry, "capacity_tokens": 2_653_440}}}
+    assert mod.extract_kv_pool_capacity(stats, with_capacity)["pool_tokens"] == 2_653_440
+    # A top-level `kv_geometry` (stats or memory payload) is the same report.
+    assert mod.extract_kv_pool_capacity({**stats, "kv_geometry": geometry})["pool_tokens"] == 10365 * 256
+
+
+def test_kv_pool_capacity_uses_the_reported_page_size_of_a_64_token_family():
+    mod = load_module()
+    stats = {"prefix_cache": {"pages": 4096, "pages_free": 4000}}
+    memory = {"devices": [], "kv_geometry": {"pages": 4096, "tokens_per_page": 64}}
+    cap = mod.extract_kv_pool_capacity(stats, memory)
+    assert (cap["pool_tokens"], cap["page_rows"], cap["pool_error"]) == (4096 * 64, 64, None)
+
+
+def test_kv_pool_capacity_fails_closed_without_a_reported_page_size():
+    mod = load_module()
+    for stats, memory in [
+        ({"prefix_cache": {"pages": 10365}}, None),
+        ({"prefix_cache": {"pages": 10365}}, {"inventory": {"kv_geometry": None}}),
+        ({"prefix_cache": {"pages": 10365}}, {"kv_geometry": {"pages": 10365, "tokens_per_page": 0}}),
+        (None, None),
+    ]:
+        cap = mod.extract_kv_pool_capacity(stats, memory)
+        assert cap["pool_tokens"] is None and cap["page_rows"] is None, cap
+        assert cap["pool_error"] == mod.KV_POOL_CAPACITY_UNREPORTED
+
+
+def test_kv_geometry_source_reads_console_memory_only_when_the_snapshot_lacks_it():
+    mod = load_module()
+    console = {"inventory": {"kv_geometry": {"pages": 8, "tokens_per_page": 256}}}
+
+    calls: list[str] = []
+
+    def make(cookie: str | None):
+        client = mod.ServeHttpClient("http://127.0.0.1:9")
+        client._unlock_console_cookie = lambda: cookie
+        client.get_json = lambda path, **kw: calls.append(path) or console
+        return client
+
+    with_geometry = {"kv_geometry": {"pages": 8, "tokens_per_page": 64}}
+    assert make("c=1").get_kv_geometry_source(with_geometry) is with_geometry
+    assert calls == []
+    assert make("c=1").get_kv_geometry_source({"devices": []}) == console
+    assert calls == ["/console/memory"]
+    assert make(None).get_kv_geometry_source({"devices": []}) is None
+
