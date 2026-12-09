@@ -558,7 +558,7 @@ pub(crate) fn capture(stage: &str) {
 /// BMS `kv bms open pages` and `kv bms seal list` owners) on one physical device, from the live
 /// ledger: `[{"owner", "bytes", "allocations"}]`, sorted by owner. Diagnostic only, like every
 /// reconciliation sample.
-fn ledger_owner_rows(records: &[memory_ledger::AllocationRecord], device: i32) -> Vec<Value> {
+pub(crate) fn ledger_owner_rows(records: &[memory_ledger::AllocationRecord], device: i32) -> Vec<Value> {
     let mut owners = BTreeMap::<&str, (u64, u64)>::new();
     for record in records.iter().filter(|record| record.key.space == Space::Device && record.key.device == device) {
         if let Some(owner) = record.key.owner {

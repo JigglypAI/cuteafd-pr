@@ -39,6 +39,25 @@ pub(super) struct CacheRank<'a> {
     bms: Option<BmsStorage<'a>>,
 }
 
+/// The memory owners of the BMS storage, in [`Step5BmsRank::owners`] order: the shared names
+/// every BMS family reports in `/v1/memory` and the qualification ledger requires (#417).
+const BMS_OWNERS: [&str; 3] = [cuteafd_core::KV_BMS_STAGING_OWNER, cuteafd_core::KV_BMS_SEAL_LIST_OWNER,
+    cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER];
+
+/// Allocate `plan`'s open pages, seal list and launch rows, each with its admitted bytes, tagged
+/// and owned ([`cuteafd_ffi::memory_ledger::owner`]) by its shared BMS name, so the
+/// reconciliation's owner rows publish them in `/v1/memory`.
+fn allocate_bms<T>(plan: Step5BmsRank, mut allocate: impl FnMut(usize, Tag) -> Result<T>) -> Result<[T; 3]> {
+    let owners = plan.owners()?;
+    let mut out = Vec::with_capacity(3);
+    for (component, name) in owners.into_iter().zip(BMS_OWNERS) {
+        ensure!(component.name == name, "Step-5 BMS owner {} differs from {name}", component.name);
+        let _owner = cuteafd_ffi::memory_ledger::owner(name);
+        out.push(allocate(usize::try_from(component.bytes)?, Tag::kv(name))?);
+    }
+    out.try_into().map_err(|_| anyhow::anyhow!("Step-5 BMS storage has three owners"))
+}
+
 /// One rank's BMS open-page storage, each allocation its admitted named owner
 /// ([`Step5BmsRank::owners`]): the open-page staging `[sequence][CSA layer][64][C]`, the seal
 /// list and the launch rows.
@@ -145,15 +164,9 @@ impl<'a> CacheRank<'a> {
         ensure!(plan.staging.slots as u64 == self.sequences
             && plan.staging.layers == self.layout.ranks[self.rank].regions.len(),
             "Step-5 BMS staging differs from the admitted sequences or CSA layers");
-        let [staging, list, rows] = plan.owners()?;
         let device = self.stream.device;
-        let storage = BmsStorage { plan,
-            staging: Allocation::new(device, usize::try_from(staging.bytes)?, Tag::kv(cuteafd_core::KV_BMS_STAGING_OWNER))?,
-            seal_list: {
-                let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
-                Allocation::new(device, usize::try_from(list.bytes)?, Tag::kv(cuteafd_core::KV_BMS_SEAL_LIST_OWNER))?
-            },
-            launch_rows: Allocation::new(device, usize::try_from(rows.bytes)?, Tag::kv(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER))? };
+        let [staging, seal_list, launch_rows] = allocate_bms(plan, |bytes, tag| Allocation::new(device, bytes, tag))?;
+        let storage = BmsStorage { plan, staging, seal_list, launch_rows };
         let mut guard = self.stream.cancellation_guard("Step-5 BMS staging initialization");
         device.run(|| {
             // SAFETY: the staging allocation is live through completion on the owned stream.
@@ -667,6 +680,37 @@ pub(super) mod tests {
             moe: Vec::new(), theta: Vec::new(), rotary: Vec::new(),
             rope_scaling: None, scale_full: false, scale_sliding: false,
             activation: Vec::new(), shared_activation: Vec::new(),
+        }
+    }
+
+    /// `/v1/memory` publishes Step-5's open pages, seal list and launch rows as BMS owner rows
+    /// with their admitted bytes, for i4m and i8:i4m (#417): each allocation is owned by its
+    /// shared name, as the reconciliation's owner rows read the live ledger.
+    #[test]
+    fn bms_storage_appears_in_the_memory_owner_rows_with_its_bytes() {
+        use cuteafd_core::GqaPlaneServingLayout;
+        use cuteafd_ffi::memory_ledger::{record_released, record_tagged, Space};
+        assert_eq!(BMS_OWNERS, ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
+        for (device, full) in [(41_701, GqaPlaneServingLayout::I4m), (41_702, GqaPlaneServingLayout::I8I4m)] {
+            let layout = Step5CacheLayout::with_formats(&config(), 1, 4096, 0, 64, 64, full, GqaPlaneServingLayout::Fp8)
+                .unwrap();
+            let plan = layout.bms_rank(0, 4, 16, 64, 64).unwrap().unwrap();
+            let base = 0x4170_0000_0000usize + device as usize * 0x10;
+            let mut next = base;
+            let pointers = allocate_bms(plan, |bytes, tag| {
+                record_tagged(Space::Device, device, next, bytes, tag);
+                next += 1;
+                Ok(next - 1)
+            }).unwrap();
+            let rows = crate::shared::memory_report::reconcile::ledger_owner_rows(
+                &cuteafd_ffi::memory_ledger::allocations(), device);
+            pointers.iter().for_each(|&pointer| record_released(pointer));
+            let expected = plan.owners().unwrap().map(|owner| serde_json::json!({"owner": owner.name,
+                "bytes": owner.bytes, "allocations": 1}));
+            let mut expected = expected.to_vec();
+            expected.sort_by(|a, b| a["owner"].as_str().cmp(&b["owner"].as_str()));
+            assert!(expected.iter().all(|row| row["bytes"].as_u64() > Some(0)), "{full:?}");
+            assert_eq!(rows, expected, "{full:?}");
         }
     }
 
