@@ -1609,8 +1609,8 @@ impl Opened {
         // An external drafter's projection programs load beside the target's verified core.
         use cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter;
         // One parsed drafter config serves its programs here and its admitted owners below.
-        let draft_config = args.draft.as_deref().map(MoeDrafter::read_config).transpose()?;
-        let draft_programs = draft_config.as_ref().map(MoeDrafter::program_names).transpose()?.unwrap_or_default();
+        let draft_config = args.draft.as_deref().map(cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read).transpose()?;
+        let draft_programs = draft_config.as_ref().map(MoeDrafter::program_names).unwrap_or_default();
         let attn_plan = attention_plan(args, plan.mtp)?;
         let mut programs = Vec::with_capacity(devices.len());
         for &device in &devices {

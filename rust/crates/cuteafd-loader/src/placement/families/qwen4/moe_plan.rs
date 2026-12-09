@@ -797,39 +797,30 @@ impl MoeDrafter {
     /// The program family of [`Self::program_names`].
     pub const PROGRAM_FAMILY: &'static str = "draft_bf16";
 
-    /// The drafter's `config.json`, read once per plan: its programs and its owners come from
-    /// the same parsed value.
-    pub fn read_config(snapshot: &Path) -> Result<serde_json::Value> {
-        let path = snapshot.join("config.json");
-        serde_json::from_slice(&fs::read(&path)
-            .with_context(|| format!("read Qwen4 DFlash2 drafter config {}", path.display()))?)
-            .with_context(|| format!("parse Qwen4 DFlash2 drafter config {}", path.display()))
-    }
-
     /// The coordinator programs a drafter of `config` loads beside the target's own.
-    pub fn program_names(config: &serde_json::Value) -> Result<Vec<String>> {
-        let draft = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(config)?;
+    pub fn program_names(config: &crate::families::qwen4::draft_prefix::ParsedDrafter) -> Vec<String> {
+        let draft = config.config();
         let mut names = draft.projection_shapes().iter().map(|(k, n)| format!("draft_bf16_k{k}_n{n}")).collect::<Vec<_>>();
         names.sort();
         names.dedup();
-        Ok(names)
+        names
     }
 
     /// `config` is the drafter's `config.json`; `slots` its context rings (the target's state
     /// slots), `sequences` a draft step's widest batch, `sms` the coordinator's SM count.
-    pub fn new(cfg: &Qwen4Config, config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
+    pub fn new(cfg: &Qwen4Config, config: &crate::families::qwen4::draft_prefix::ParsedDrafter, slots: usize, sequences: usize, sms: u64,
         kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
-        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashConfig, GlmDflashPhysicalLayout},
+        use crate::families::glm5::{draft_physical::{gqa_arena_requests, GlmDflashPhysicalLayout},
             draft_representation::GlmDraftCapacity};
-        let draft = GlmDflashConfig::from_value(config)?;
-        Self::check_target(&draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
+        let draft = config.config();
+        Self::check_target(draft, cfg.hidden, cfg.vocab_size, cfg.layers)?;
         let representation = Self::REPRESENTATION;
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let layout = GlmDflashPhysicalLayout::new(&draft, representation, capacity, usize::try_from(sms)?,
+        let layout = GlmDflashPhysicalLayout::new(draft, representation, capacity, usize::try_from(sms)?,
             Self::FP8_MODE, kv_cache)?;
         let (resident, scratch) = layout.device_requests();
         let arena = crate::serving_capacity::WeightArenaLayout::new(Self::ARENA,
-            gqa_arena_requests(&draft, representation, 0, 1)?)?;
+            gqa_arena_requests(draft, representation, 0, 1)?)?;
         Ok(Self { arena, resident, scratch, context_slots: capacity.context_slots,
             sequences: capacity.max_batch_sequences, block: draft.block })
     }
@@ -5451,7 +5442,9 @@ pub(crate) mod tests {
         let mut off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         off.pool_pin = Some(32_768);
         let sequences = off.sequences as usize;
-        let drafter = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&config)?;
+        let drafter = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8)?;
         assert_eq!((drafter.block, drafter.context_slots), (8, sequences));
         assert!(drafter.resident.iter().chain(&drafter.scratch).all(|&bytes| bytes > 0));
@@ -5467,7 +5460,7 @@ pub(crate) mod tests {
         assert!(!plain.facts.allocations.iter().any(|a| a.id.contains(".dflash2.")));
         assert!(!plain.facts.allocation_granularity.iter().any(|g| g.id.contains(".dflash2.")));
         // The BF16 body's projections are coordinator programs of their own family, added to the launch's set.
-        let names = MoeDrafter::program_names(&config)?;
+        let names = MoeDrafter::program_names(&parsed);
         assert_eq!(names, ["draft_bf16_k10240_n2048", "draft_bf16_k2048_n12288", "draft_bf16_k2048_n2048",
             "draft_bf16_k2048_n256", "draft_bf16_k2048_n2560", "draft_bf16_k2048_n512", "draft_bf16_k6144_n2048"]);
         let target = model.selected_programs(&off, &expert, &core, 0)?;
@@ -5477,15 +5470,15 @@ pub(crate) mod tests {
         assert_eq!(with_draft.clone().with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str)), with_draft);
         // One read serves the programs and the owners; a missing or malformed config names its path.
         let snapshot = tempfile::tempdir()?;
-        let missing = MoeDrafter::read_config(snapshot.path()).unwrap_err();
+        let missing = ParsedDrafter::read(snapshot.path()).unwrap_err();
         assert!(format!("{missing:#}").contains(&snapshot.path().join("config.json").display().to_string()));
         fs::write(snapshot.path().join("config.json"), b"{ not json")?;
-        let malformed = format!("{:#}", MoeDrafter::read_config(snapshot.path()).unwrap_err());
+        let malformed = format!("{:#}", ParsedDrafter::read(snapshot.path()).unwrap_err());
         assert!(malformed.contains("parse") && malformed.contains(&snapshot.path().display().to_string()));
         fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
-        assert_eq!(MoeDrafter::read_config(snapshot.path())?, config);
+        assert_eq!(MoeDrafter::program_names(&ParsedDrafter::read(snapshot.path())?), names);
         // A wider ring costs the drafter, never the target.
-        let bf16 = MoeDrafter::new(model.geometry(), &config, sequences, sequences, 188,
+        let bf16 = MoeDrafter::new(model.geometry(), &parsed, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         assert!(bf16.bytes() > drafter.bytes() && bf16.arena == drafter.arena);
 
@@ -5496,7 +5489,7 @@ pub(crate) mod tests {
         assert!(recipe(&model, &dual, sampled_budgets(&dual), &expert, &core)?.with_drafter(drafter).is_err());
         let mut other = config.clone();
         other["hidden_size"] = serde_json::json!(4096);
-        assert!(MoeDrafter::new(model.geometry(), &other, sequences, sequences, 188,
+        assert!(MoeDrafter::new(model.geometry(), &ParsedDrafter::from_value(&other)?, sequences, sequences, 188,
             cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
         // Taps are bounded by the target without arithmetic on the checkpoint's own numbers.
         for taps in [serde_json::json!([]), serde_json::json!([19, 23, 27, 31, 39]),

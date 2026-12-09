@@ -245,6 +245,10 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let result = (|| -> anyhow::Result<_> {
         model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
             report.vision == crate::plan::MediaMode::Off, &expert, &core)?;
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+        // One validated descriptor serves program selection and owner geometry.
+        let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
         let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, shape.mtp,
             shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
         let entries = opts.prefix_entries(cfg.family_id());
@@ -260,14 +264,11 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
             ).ok();
         }
-        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
-        // One parsed drafter config serves the program forecast and the drafter's owners.
-        let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(MoeDrafter::read_config).transpose()?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = model.selected_programs(&shape, &expert, &core, rank)?;
             let selected = match &drafter_config {
                 Some(config) if rank == 0 => {
-                    let names = MoeDrafter::program_names(config)?;
+                    let names = MoeDrafter::program_names(config);
                     selected.with_names(&[MoeDrafter::PROGRAM_FAMILY], names.iter().map(String::as_str))
                 }
                 _ => selected,
