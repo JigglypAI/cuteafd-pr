@@ -2013,7 +2013,7 @@ def build_bms_qual_plan(
         and "i4mr" in bms_formats
         and not allow_rotated_bms
         and (
-            (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) != 1)
+            not (topology.rtx_gpus.isdigit() and int(topology.rtx_gpus) == 1)
             or len(topology.coordinator_gpus) >= 2
             or topology.spark_count > 0
             or bool(topology.spark_hosts)

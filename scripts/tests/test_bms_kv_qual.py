@@ -3944,6 +3944,19 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
         ])
         with pytest.raises(ValueError, match="1x RTX only"):
             mod.build_bms_qual_plan(args_spark, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+
+        # Review #1517 (2): ambiguous RTX_GPUS=auto (or unset) must fail closed on public 1x RTX i4mr.
+        auto_dir = fam_dir / "rtx_auto"
+        auto_dir.mkdir()
+        cfg_auto = write_sample_config(auto_dir, model_id=model_id, port=base_port + 4, spark_count=0, rtx_gpus=1)
+        cfg_auto.write_text(cfg_auto.read_text().replace("RTX_GPUS=1\n", "RTX_GPUS=auto\n"))
+        args_auto = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg_auto), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr", "--baseline-format", base_fmt,
+            "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out5"),
+        ])
+        with pytest.raises(ValueError, match="1x RTX only"):
+            mod.build_bms_qual_plan(args_auto, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
     assert plan is not None
 
     refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}

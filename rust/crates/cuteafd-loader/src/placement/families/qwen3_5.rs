@@ -223,18 +223,22 @@ pub fn host_prefix_geometry_for_kv(cfg: &Qwen35Config, kv: cuteafd_core::GqaRowS
         draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
-/// True iff `cfg` matches the dense `qwen3_5` 9B geometry (`H=4096, I=12288, heads=16, GDN=32`,
-/// `kv_heads=4, head_dim=256`) that passed Wave 1 physical `i4mr` qualification (#493).
+/// True iff `cfg` matches the dense `qwen3_5` 9B per-layer geometry (`H=4096, I=12288, heads=16`,
+/// `GDN key_heads=16, value_heads=32, kv_heads=4, head_dim=256`) that passed Wave 1 physical
+/// `i4mr` qualification (#493).
 pub fn is_qwen35_9b_geometry(cfg: &Qwen35Config) -> bool {
-    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads, cfg.kv_heads, cfg.head_dim)
-        == (4096, 12288, 16, 32, 4, 256)
+    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.key_heads, cfg.gdn.value_heads,
+        cfg.kv_heads, cfg.head_dim)
+        == (4096, 12288, 16, 16, 32, 4, 256)
 }
 
-/// True iff `cfg` matches the dense `qwen3_8` 27B geometry (`H=5120, I=17408, heads=24, GDN=48`,
-/// `kv_heads=4, head_dim=256`) that passed Wave 1 physical `i4mr` qualification (#493).
+/// True iff `cfg` matches the dense `qwen3_8` 27B per-layer geometry (`H=5120, I=17408, heads=24`,
+/// `GDN key_heads=16, value_heads=48, kv_heads=4, head_dim=256`) that passed Wave 1 physical
+/// `i4mr` qualification (#493).
 pub fn is_qwen38_geometry(cfg: &Qwen35Config) -> bool {
-    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads, cfg.kv_heads, cfg.head_dim)
-        == (5120, 17408, 24, 48, 4, 256)
+    (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.key_heads, cfg.gdn.value_heads,
+        cfg.kv_heads, cfg.head_dim)
+        == (5120, 17408, 24, 16, 48, 4, 256)
 }
 
 /// Canonical native program prefix (`"qwen38"` or `"qwen35"`) when `(cfg, kv, ranks)` is in the
