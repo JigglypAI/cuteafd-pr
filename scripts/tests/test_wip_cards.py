@@ -1,6 +1,7 @@
 """Lean pure-Python pairing math tests for scripts/bench/wip-cards.py (prompt-matched, symmetric, throttled)."""
 import importlib.util
 import json
+import math
 import statistics
 from pathlib import Path
 
@@ -672,3 +673,157 @@ def test_scoped_concurrency_matches_only_timed_versioned_wave(width, version):
     point['prompts'] = 'distinct-v1' if version == 'distinct-v2' else 'distinct-v2'
     with pytest.raises(ValueError, match='versioned distinct closed batch'):
         cards.measured_prompt_hashes(log, window, report)
+
+
+# #550: CPU-only budget contracts. These are synthetic scheduling receipts,
+# not numerical model fixtures or performance/qualification evidence.
+def _budget_job(**entry):
+    return dict(card='tiny', arm='a', repeat=1, simulated=False, probes={'fabric'},
+                entry={'profile': 'panels:', 'set': {'MODEL_ID': 'model', 'MODEL_REVISION': 'revision'},
+                       'gpus': [1], 'sparks': [], 'levels': [1, 8],
+                       'timeout_s': 1500, 'run_timeout_s': 2400,
+                       'sweep_tokens': 128, 'sweep_passes': 2,
+                       'sweep_window': {'dirty_retries': 2}, **entry})
+
+
+def _budget_report():
+    return {'status': 'done', 'server': {'model': 'model', 'revision': 'revision',
+                                        'hardware': {'gpus': [{'used': True}], 'sparks': []},
+                                        'readiness_s': 30},
+            'baseline': {'card': {'decode': [{'content': 'code', 'tok_s': 80}],
+                                   'concurrency': [{'width': 8, 'aggregate_tok_s': 400}]}}}
+
+
+def test_serving_budget_short_plain_sweep_uses_measured_startup_and_rates():
+    job = _budget_job()
+    report = _budget_report()
+    budget = cards.turn_budget([job] * 6, reports=[('receipt', report)])
+    # All six launches; two passes, one warm wave + three timed attempts.
+    run_s = 6 * (2 + 128 / 80) + 2 * (15 + 4 * (4 + 128 / 80 + 1024 / 400))
+    expected = 30 + run_s + 45
+    assert budget['jobs'][0]['expected_s'] == pytest.approx(expected)
+    assert budget['max_run_s'] == 6 * (math.ceil(2 * expected) + 75)
+    assert budget['max_run_s'] < budget['worst_case_s'] / 10
+    assert budget['jobs'][0]['source'] == 'receipt'
+
+
+def test_serving_budget_retries_and_passes_scale_measured_work_not_startup():
+    report = _budget_report()
+    clean = _budget_job(sweep_passes=1, sweep_window={'dirty_retries': 0})
+    repeated = _budget_job(sweep_window={'dirty_retries': 2, 'level_repeats': 2})
+    clean_s = cards.sweep_job_estimate(clean, report)
+    repeated_s = cards.sweep_job_estimate(repeated, report)
+    assert repeated_s > clean_s
+    assert repeated_s - clean_s == pytest.approx(15 + 12 * (4 + 128/80 + 1024/400))
+    # The hard timeout formula still reserves the full worst case.
+    assert cards.job_max_run(repeated) > cards.job_max_run(clean)
+
+
+@pytest.mark.parametrize('entry', [
+    {'sweep_tokens': 0}, {'prefill_lengths': [131072]}, {'sweep_verify': {'shapes': ['4x8']}},
+    {'profile': 'full'}, {'panel_config': {'concurrency': {'sustained': True}}},
+    {'window': {'open': {'timeout_s': 300}}}, {'observer': {'timeout_s': 7200}},
+    {'precheck': {'argv': ['custom'], 'timeout_s': 180}},
+    {'set': {'MODEL_ID': 'model', 'MODEL_REVISION': 'revision', 'PROFILE': 'nsys'}},
+    {'set': {'MODEL_ID': 'model', 'MODEL_REVISION': 'revision', 'CORE_VIEW': 'k8-compact'}},
+])
+def test_serving_budget_unknown_workloads_fall_back(entry):
+    job = _budget_job(**entry)
+    budget = cards.turn_budget([job], reports=[('receipt', _budget_report())])
+    assert budget['max_run_s'] == budget['worst_case_s']
+    assert budget['jobs'][0]['source'] == 'worst-case fallback'
+
+
+@pytest.mark.parametrize('mutation', ['revision', 'topology', 'incomplete', 'nan', 'missing', 'wrong-type'])
+def test_serving_budget_bad_receipts_fall_back(mutation):
+    report = _budget_report()
+    if mutation == 'revision':
+        report['server']['revision'] = 'wrong'
+    elif mutation == 'topology':
+        report['server']['hardware']['sparks'] = [{}]
+    elif mutation == 'incomplete':
+        report['status'] = 'failed'
+    elif mutation == 'nan':
+        report['server']['readiness_s'] = float('nan')
+    elif mutation == 'wrong-type':
+        report['server'] = None
+    else:
+        del report['baseline']
+    budget = cards.turn_budget([_budget_job()], reports=[('bad', report)])
+    assert budget['max_run_s'] == budget['worst_case_s']
+
+
+def test_serving_budget_prefers_explicit_expected_and_caps_estimates():
+    job = _budget_job(prefill_lengths=[131072], prefill_purge={'timeout_s': 300})
+    budget = cards.turn_budget([job] * 4, expected={'tiny': 180})
+    assert budget['max_run_s'] == 4 * (360 + 75)
+    assert budget['jobs'][0]['source'] == 'explicit per-launch estimate'
+    capped = cards.turn_budget([job], expected={'tiny': 99999})
+    assert capped['max_run_s'] == capped['worst_case_s']
+    # Manual whole-turn limits are literal, not multiplied by number of arms.
+    assert cards.turn_budget([job] * 4, override=600)['max_run_s'] == 600
+    assert cards.turn_budget([job], override=999999)['max_run_s'] == 999999
+    assert cards.turn_budget([], override=600)['max_run_s'] == 0
+
+
+def test_serving_budget_long_known_work_and_unknown_arm():
+    report = _budget_report()
+    long_job = _budget_job(sweep_tokens=8192, levels=[1, 8, 64], sweep_passes=20)
+    short_job = _budget_job()
+    unknown = _budget_job(gpus=[0, 1])
+    known = cards.turn_budget([long_job, short_job], reports=[('r', report)])
+    assert known['jobs'][0]['max_run_s'] > known['jobs'][1]['max_run_s']
+    mixed = cards.turn_budget([long_job, unknown], reports=[('r', report)])
+    assert mixed['jobs'][1]['max_run_s'] == cards.job_max_run(unknown)
+    assert mixed['max_run_s'] <= mixed['worst_case_s']
+
+
+@pytest.mark.parametrize('bad', [0, -1, 1.5, True, cards.MAX_TURN_S + 1])
+def test_serving_budget_rejects_invalid_override(bad):
+    with pytest.raises(ValueError, match='--max-run'):
+        cards.turn_budget([_budget_job()], override=bad)
+
+
+@pytest.mark.parametrize('bad', [['tiny=0'], ['missing=1'], ['tiny=1.5'], ['tiny'], ['tiny=2', 'tiny=3']])
+def test_expected_job_validation(bad):
+    with pytest.raises(ValueError, match='--expected-job'):
+        cards.expected_job_seconds(bad, ['tiny'])
+
+
+def test_serving_turn_passes_identical_fixed_budget_and_refuses_enclosing_override(monkeypatch):
+    from contextlib import contextmanager
+    seen = []
+    @contextmanager
+    def fake_hold(locks, wait, owner, **kwargs):
+        seen.append((locks, kwargs['max_run']))
+        yield
+
+    monkeypatch.setattr(cards.hwlock, 'hold', fake_hold)
+    job = _budget_job()
+    budget = cards.turn_budget([job], override=300)
+    env = {}
+    with cards.serving_turn([job], env, 30, budget):
+        assert env['CUTEAFD_HW_LOCKS_HELD'] == 'gpu1'
+    assert seen == [(['gpu1'], budget['max_run_s'])]
+    with pytest.raises(ValueError, match='enclosing lease'):
+        with cards.serving_turn([job], {'CUTEAFD_HW_LOCKS_HELD': 'gpu1'}, 30, budget):
+            pytest.fail('must refuse ineffective override')
+    assert len(seen) == 1
+
+
+def test_current_card_reports_skips_missing_files_and_noncurrent_cells(tmp_path):
+    benchmarks = tmp_path / 'benchmarks'
+    card_dir = benchmarks / 'card'
+    card_dir.mkdir(parents=True)
+    report = _budget_report()
+    (card_dir / 'report.json').write_text(json.dumps(report))
+    (benchmarks / 'current-matrix.json').write_text(json.dumps({'cells': [
+        {'1rtx': {'status': 'current', 'report': 'benchmarks/missing'},
+         '2rtx': {'status': 'retired', 'report': 'benchmarks/card'}},
+        {'checkpoint': 'model', '1rtx': {'status': 'current', 'report': 'benchmarks/card'}}
+    ]}))
+    assert list(cards.current_card_reports(tmp_path)) == [('benchmarks/card/report.json', report)]
+    assert list(cards.current_card_reports(tmp_path, models={'model'})) == [('benchmarks/card/report.json', report)]
+    assert list(cards.current_card_reports(tmp_path, models={'other'})) == []
+    (benchmarks / 'current-matrix.json').write_text('invalid')
+    assert list(cards.current_card_reports(tmp_path)) == []

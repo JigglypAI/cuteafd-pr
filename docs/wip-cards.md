@@ -17,6 +17,42 @@ and `hwlock.py` wait for it, so the locks are released on clean hardware (see
 the module help for the systemd-run flags). Use a
 current CLI containing the opt-in observer/precheck hooks for probes.
 
+## Serving-turn budget
+
+Builds and CPU preflight are outside the serving turn. The driver takes one
+fair lease for the entire arm/repeat sequence, including every potentially
+needed adaptive pair, and holds it through teardown. A lease's `--max-run` is a
+hard elapsed-time limit after grant, not a promise that the run will finish or
+a renewable estimate. Expiry stops the run, drains active smokes and reports
+failure (124); the individual startup, hook, panel and sweep deadlines are
+unchanged.
+
+For a plain closed-batch `--panels none --levels ...` sweep, the default lease
+uses the locally committed current card report when checkpoint, revision,
+RTX/Spark counts and core view match: measured readiness and decode rates
+size the prelude, all warm/timed waves, allowed dirty retries and same-server
+passes. The estimate includes ordinary launcher/collection overhead, receives
+2x headroom plus teardown allowance (at least 180 s per launch, capped by the
+old worst-case bound), and is summed across scheduled launches. It is a
+scheduling hint, not matched performance evidence; changed arms or cold
+startup can take longer. If there is no usable report or the workload is not
+modelled (e.g. long-context, prefill, custom observer, profiling, verify shapes,
+client or custom hooks), the previous sum-of-hard-timeouts bound is retained.
+
+For private cards or complex workloads, supply an evidence-informed
+`--expected-job CARD=SECONDS` (repeat for multiple cards). This is expected
+elapsed time **per launch**, including driver checks, startup, all planned
+passes/window repeats, retry allowance, hooks and teardown; size it for the
+slower arm. The same headroom and cap apply. For a known 30-minute whole turn,
+`--max-run 2400` sets the literal lease limit instead. It does not alter
+`--run-timeout CARD=SECONDS`. If an enclosing resource hold already owns the
+locks, set the limit there instead; the inner driver cannot change that lease.
+
+Dry-run prints the selected turn limit and `plan.json` records the source,
+estimate and old bound per launch, plus the resulting total and any
+override. A live `--resume` reserves only jobs that are not kept. No running
+lease's release-by timestamp is edited.
+
 Fabric attribution reads each serving host's SparkNest 0.4.1 schema-1 stream.
 The launcher mounts only its dedicated `/srv/sparknest/run` directory read-only,
 when that directory already exists, and connects to `run/rdma-counters.sock`
