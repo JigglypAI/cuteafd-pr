@@ -261,3 +261,205 @@ def test_verify_uses_qualified_budget_and_rejects_hints(staged_inputs, monkeypat
             assert '--coordinator-weight-budget-gib' not in command
         else:
             assert command[command.index('--coordinator-weight-budget-gib') + 1] == str(budget)
+
+
+@pytest.fixture
+def scratch_package(tmp_path, staged_inputs, monkeypatch):
+    """Create a tiny real stage/import/verify chain, not a fabricated success marker."""
+    import shutil
+
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(post, 'SPARKNEST_HUB', tmp_path / 'sparknest/hub')
+    monkeypatch.setattr(post, 'current_jobs', lambda: [])
+    run = tmp_path / 'Developer/cuteafd/peerswarm.state/work/scratch/mcq-run/full'
+    run.mkdir(parents=True)
+    root = run / 'output'
+    staged_inputs['package'].rename(root)
+    staged_inputs['package'] = root
+    packet = post.load(staged_inputs['packet_path'])
+    packet.update(schema='cuteafd-mcq-postpublish-packet-v1', revision='a' * 40, receipt_sha256='b' * 64)
+    dump(staged_inputs['packet_path'], packet)
+    audit = post.load(staged_inputs['audit_path'])
+    attrs = staged_inputs['attributes'].read_bytes()
+    audit['files']['.gitattributes']['git_blob'] = hashlib.sha1(f'blob {len(attrs)}\0'.encode() + attrs).hexdigest()
+    audit.update(schema='cuteafd-mcq-postpublish-audit-v1', token=False, receipt_sha256='b' * 64,
+                 packet_sha256=post.sha256_file(staged_inputs['packet_path']))
+    dump(staged_inputs['audit_path'], audit)
+    staged = post.stage(**staged_inputs)
+    repo = post.SPARKNEST_HUB / Path(staged['repo']).name
+    repo.parent.mkdir(parents=True)
+    shutil.copytree(staged['repo'], repo, symlinks=True, copy_function=os.link)
+    snapshot = repo / 'snapshots' / staged['commit']
+    stage_receipt = staged_inputs['receipt_path']
+    imported = tmp_path / 'import.json'
+    verification = tmp_path / 'verify.json'
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            result = dict(job=123)
+        elif len(calls) == 2:
+            result = dict(job=dict(finished=True, cancelled=False, error=None),
+                          **{'import': dict(copied_bytes=0, errors=[], cancelled=False)})
+        else:
+            result = dict(fits=True, config_error=None, missing_shards=[], numerics_deviations=[], hints=[])
+        return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(result))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(post.subprocess, 'run', fake_run)
+        post.import_staged(stage_receipt, imported)
+        post.verify(stage_receipt, imported, post.SPARKNEST_HUB, '/planner', '/PROGRAMS.json', '/v4', verification)
+    script = tmp_path / 'remaining-script.py'
+    script.write_text('independent producer')
+    dependencies = tmp_path / 'dependencies.json'
+    post.dependency_check([root], {post.socket.gethostname(): [str(script)]}, dependencies)
+    inputs = dict(verify_receipt=verification, roots=[root], receipt_path=tmp_path / 'cleanup.json',
+                  protected=[tmp_path / 'protected'], dependency_receipt=dependencies, stage_receipt=stage_receipt,
+                  import_receipt=imported, packet=staged_inputs['packet_path'], audit=staged_inputs['audit_path'])
+    return SimpleNamespace(inputs=inputs, root=root, run=run, snapshot=snapshot,
+                           source=root / 'weight.safetensors', target=snapshot / 'weight.safetensors',
+                           script=script, stage_destination=staged_inputs['destination'])
+
+
+def test_scratch_exact_mcq_package_dry_run_then_apply(scratch_package, tmp_path):
+    p = scratch_package
+    assert p.target.stat().st_ino == p.source.stat().st_ino
+    nlink = p.source.stat().st_nlink
+    dry = post.cleanup(**p.inputs, dry_run=True)
+    assert dry['status'] == 'cleanup-preflight-verified' and p.source.exists()
+    assert dry['verified_package_files'] == 1 and dry['removed_last_link_intermediate_bytes'] == 0
+    assert post.load(p.inputs['receipt_path']) == dry
+    # Apply requires revalidation and a separate receipt, not the dry receipt.
+    inputs = dict(p.inputs, receipt_path=tmp_path / 'applied.json')
+    result = post.cleanup(**inputs, apply=True)
+    assert result['status'] == 'owned-intermediates-removed' and not p.root.exists()
+    assert p.target.read_bytes() == b'checkpoint bytes' and p.target.stat().st_nlink == nlink - 1
+    assert p.run.exists() and p.stage_destination.exists()
+    assert result['removed_last_link_intermediate_bytes'] == 0
+
+
+@pytest.mark.parametrize('case', ['parent', 'mixed', 'wrong-root', 'no-mode', 'no-stage', 'symlink-root', 'extra',
+                                  'missing', 'extra-dir', 'symlink-file', 'symlink-dir', 'snapshot-copy', 'changed-bytes', 'stage-mismatch',
+                                  'packet-mismatch', 'import-mismatch', 'snapshot-outside', 'protected', 'active-job',
+                                  'stale-dependency', 'changed-dependency'])
+def test_scratch_cleanup_refuses_unproved_scope_or_payload(scratch_package, case, monkeypatch):
+    p, inputs = scratch_package, dict(scratch_package.inputs, dry_run=True)
+    if case == 'parent':
+        inputs['roots'] = [p.run]
+    elif case == 'mixed':
+        inputs['roots'].append(p.stage_destination)
+    elif case == 'wrong-root':
+        other = p.run / 'other-output'
+        other.mkdir()
+        inputs['roots'] = [other]
+    elif case == 'no-mode':
+        del inputs['dry_run']
+    elif case == 'no-stage':
+        del inputs['stage_receipt']
+    elif case == 'symlink-root':
+        link = p.run / 'alias'
+        link.symlink_to(p.root, target_is_directory=True)
+        inputs['roots'] = [link]
+    elif case == 'extra':
+        (p.root / 'unpublished.tmp').write_bytes(b'keep me')
+    elif case == 'missing':
+        p.source.unlink()
+    elif case == 'extra-dir':
+        (p.root / 'unknown').mkdir()
+    elif case == 'symlink-dir':
+        (p.root / 'unknown').symlink_to(p.snapshot, target_is_directory=True)
+    elif case == 'symlink-file':
+        p.source.unlink()
+        p.source.symlink_to(p.target)
+    elif case == 'snapshot-copy':
+        # Equal bytes and additional local links are not proof of *this* inode
+        # remaining in the published snapshot.
+        blob = p.target.resolve()
+        raw = blob.read_bytes()
+        blob.unlink()
+        blob.write_bytes(raw)
+    elif case == 'changed-bytes':
+        # Same length and same inode is still not enough.
+        p.source.write_bytes(b'x' * len(b'checkpoint bytes'))
+    elif case in ('stage-mismatch', 'packet-mismatch', 'import-mismatch'):
+        path = inputs[{'stage-mismatch': 'stage_receipt', 'packet-mismatch': 'packet', 'import-mismatch': 'import_receipt'}[case]]
+        path.write_text(path.read_text() + '\n')
+    elif case == 'snapshot-outside':
+        verification = post.load(inputs['verify_receipt'])
+        verification['snapshot'] = str(p.stage_destination)
+        dump(inputs['verify_receipt'], verification)
+    elif case == 'protected':
+        inputs['protected'] = [p.source]
+    elif case == 'active-job':
+        monkeypatch.setattr(post, 'current_jobs', lambda: [dict(id=99, status='running', unit_name='other.service',
+                                                               command=f'consume {p.run}')])
+    elif case == 'stale-dependency':
+        dep = post.load(inputs['dependency_receipt'])
+        dep['checked_at'] -= 3601
+        dump(inputs['dependency_receipt'], dep)
+    elif case == 'changed-dependency':
+        p.script.write_text('changed')
+    with pytest.raises(ValueError):
+        post.cleanup(**inputs)
+    assert p.root.exists() and not inputs['receipt_path'].exists()
+
+
+def test_scratch_cleanup_refuses_open_published_inode(scratch_package):
+    p = scratch_package
+    with p.target.open('rb'):
+        with pytest.raises(ValueError, match='still holds package inode'):
+            post.cleanup(**p.inputs, dry_run=True)
+    assert p.source.exists() and not p.inputs['receipt_path'].exists()
+
+
+def test_scratch_apply_rechecks_after_receipt(scratch_package, monkeypatch):
+    p = scratch_package
+    checks = 0
+
+    def jobs():
+        nonlocal checks
+        checks += 1
+        return [] if checks == 1 else [dict(id=99, status='running', unit_name='other.service', workdir=str(p.run))]
+
+    monkeypatch.setattr(post, 'current_jobs', jobs)
+    with pytest.raises(ValueError, match='active job'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
+
+
+def test_scratch_cleanup_refuses_parent_symlink(scratch_package):
+    p = scratch_package
+    alias = p.run.parent / 'alias'
+    alias.symlink_to(p.run, target_is_directory=True)
+    with pytest.raises(ValueError, match='unsafe'):
+        post.cleanup(**dict(p.inputs, roots=[alias / 'output']), dry_run=True)
+    assert p.root.exists() and not p.inputs['receipt_path'].exists()
+
+
+def test_scratch_cleanup_refuses_symlink_proof(scratch_package):
+    p = scratch_package
+    alias = p.run / 'stage-alias.json'
+    alias.symlink_to(p.inputs['stage_receipt'])
+    with pytest.raises(ValueError, match='canonical file'):
+        post.cleanup(**dict(p.inputs, stage_receipt=alias), dry_run=True)
+    assert p.root.exists() and not p.inputs['receipt_path'].exists()
+
+
+def test_scratch_cleanup_checks_exact_job_identity(scratch_package, monkeypatch):
+    p = scratch_package
+    monkeypatch.setenv('PEERSWARM_JOB_ID', '42')
+    monkeypatch.setenv('PEERSWARM_JOB_UNIT', 'own.service')
+    job = dict(id=42, status='running', unit_name='own.service', command=str(p.root))
+    monkeypatch.setattr(post, 'current_jobs', lambda: [job])
+    post.check_jobs(p.root, p.run.parent.parent)
+    job['unit_name'] = 'other.service'
+    with pytest.raises(ValueError, match='active job'):
+        post.check_jobs(p.root, p.run.parent.parent)
+
+
+def test_scratch_cleanup_refuses_truncated_job_inventory(monkeypatch):
+    monkeypatch.setattr(post.subprocess, 'run',
+                        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps([{}] * 100)))
+    with pytest.raises(ValueError, match='complete active job inventory'):
+        post.current_jobs()
