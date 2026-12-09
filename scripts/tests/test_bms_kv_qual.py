@@ -365,6 +365,29 @@ def test_family_registry_matches_repo_family_keys_sh():
     ]
 
 
+def test_inkling_mini_explicit_g8_config_uses_bundled_draft_and_both_unrotated_arms(tmp_path: Path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(mod, "git_provenance", lambda _root=ROOT: ("0" * 40, False))
+    cfg = ROOT / "examples/configs/inkling2-mini-bms-qual.config"
+    settings = mod.parse_config_file(cfg)
+    assert {key: settings[key] for key in ("CONCURRENCY", "DECODE_ROWS", "PREFILL_ROWS", "PREFILL_WAVES",
+        "HOST_CACHE_BYTES", "DECODE_GRAPHS", "VISION", "SWA_KV_CACHE", "DRAFT_KV_CACHE", "SPECULATOR")} == {
+        "CONCURRENCY": "64", "DECODE_ROWS": "64", "PREFILL_ROWS": "64", "PREFILL_WAVES": "1",
+        "HOST_CACHE_BYTES": "0", "DECODE_GRAPHS": "off", "VISION": "off", "SWA_KV_CACHE": "i8",
+        "DRAFT_KV_CACHE": "fp8", "SPECULATOR": "dspark",
+    }
+    args = mod.build_parser().parse_args(["--family", "inkling2_mini", "--config", str(cfg),
+        "--wip", "mini-qual", "--stages", "g8-invariance", "--bms-format", "i4m,i8:i4m",
+        "--nonce-seed", "mini-opt-in", "--output-dir", str(tmp_path)])
+    plan = mod.build_bms_qual_plan(args, session_id="mini-g8", env={}, repo_root=ROOT)
+    assert {(a.kv_format, a.speculator) for a in plan.g8_arms} == {
+        (kv, spec) for kv in ("i4m", "i8:i4m") for spec in ("off", "dspark")
+    }
+    assert len(plan.g8_arms) == 4
+    refusal = next(c for c in plan.g8_refusal_checks if c.case_id == "refuse_decode_rows_gt_64")
+    assert "DECODE_ROWS=128" in refusal.command
+
+
 def test_every_family_emitted_launch_keys_are_accepted_by_family_keys_sh(tmp_path: Path, monkeypatch):
     """Every --set KEY emitted across G8-G11 for every registered family must exist in _family_allowed_keys."""
     mod = load_module()

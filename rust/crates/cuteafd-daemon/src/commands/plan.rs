@@ -233,7 +233,7 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
     let rows=args.decode_rows.as_option().unwrap_or(64);
     let layout=require_bms_options(args.kv.inkling,args.kv.inkling_swa,args.decode_graphs!="off",
         args.vision,(args.speculator=="dspark").then_some(args.draft_kv_cache),
-        args.speculator!="off" && args.speculator!="dspark",
+        args.drafter_snapshot.is_some() || (args.speculator!="off" && args.speculator!="dspark"),
         match args.host_cache_bytes {
             crate::shared::prefix::HostBudget::Auto=>None,
             crate::shared::prefix::HostBudget::Bytes(bytes)=>Some(bytes),
@@ -3143,10 +3143,10 @@ mod tests {
         let mut req = args(std::path::Path::new("/not-read"), 1, false);
         req.kv.inkling = cuteafd_core::GqaRowServingLayout::I4m;
         req.speculator = "off".into();
-        req.decode_rows = "128".parse()?;
+        req.decode_rows = "128".parse().unwrap();
         let err = check_mini_bms_record(&req, &serde_json::Value::Null).unwrap_err();
         assert_eq!(err.downcast_ref::<cuteafd_core::BmsError>(),Some(&cuteafd_core::BmsError::DecodeRows(128)));
-        req.decode_rows = "64".parse()?;
+        req.decode_rows = "64".parse().unwrap();
         req.decode_graphs = "off".into();
         req.vision = MediaMode::Off;
         req.host_cache_bytes = crate::shared::prefix::HostBudget::Auto;
