@@ -1765,6 +1765,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             draft,
             scores: Vec::new(),
         };
+        // Every segment must lie in a registered allocation; otherwise every store of this family
+        // would fail inside the copy engine and only count as a failed store (#421).
+        let ranges: Vec<DeviceRange> = snapshot.pages.iter().flatten().flat_map(|page| page.segments.iter())
+            .chain(&snapshot.tail).chain(snapshot.draft.iter().flatten()).chain(&snapshot.scores).copied().collect();
+        self.host.as_ref().expect("checked").engine().check_registered(&ranges).map_err(|error|
+            PrefixError::Host(format!("snapshot segments outside the copy engine's registered buffers: {error:#}")))?;
         let payload = HostPayload { record_format: entry.identity, session: entry.session.clone(), after: entry.after.clone(), media: entry.media.clone(),
             family: entry.meta.clone(), approximate_from: entry.approximate_from, draft: entry.draft.clone() };
         let ticket = loop {
