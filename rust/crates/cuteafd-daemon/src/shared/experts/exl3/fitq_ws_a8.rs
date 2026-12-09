@@ -130,6 +130,15 @@ pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
     let row2 = (total > 0).then(|| tables.descriptor.get(2 * total..3 * total)).flatten()
         .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 descriptor map lacks row 2 of {total} experts"))?;
     let local_mask = (1i64 << tables.descriptor_bits) - 1;
+    // Stricter than Python, which drops out-of-range words: every routed FC2 descriptor must
+    // name a row of its tier's table, so an empty table is only accepted for an unused tier.
+    for &word in row2.iter().filter(|&&word| word >= 0) {
+        let (tier, local) = ((i64::from(word) >> tables.descriptor_bits) as usize, (i64::from(word) & local_mask) as usize);
+        let rows = srows.get(tier).map(|(rows, _)| *rows);
+        ensure!(rows.is_some_and(|rows| local < rows),
+            "FITQ WS A8 descriptor names tier {tier} FC2 expert {local}, but that tier's w2 row-scale table has {} rows",
+            rows.unwrap_or(0));
+    }
     let mut bounds = [0f32; 2];
     for (tier, (fc2_experts, srow)) in srows.iter().enumerate() {
         if *fc2_experts == 0 { continue; }
@@ -277,6 +286,15 @@ mod tests {
         descriptor[8..10].copy_from_slice(&[-1, -1]);
         assert_eq!(bound(&[], &descriptor).unwrap(), c6 * 1.0);
         assert!(bound(&srow0[..hidden - 1], &descriptor).is_err());
+        // An empty table whose tier the descriptor still routes to is refused, as is a local
+        // past the table's rows or a tier the layer does not have.
+        descriptor[8] = 0;
+        let err = bound(&[], &descriptor).unwrap_err().to_string();
+        assert!(err.contains("tier 0 FC2 expert 0") && err.contains("has 0 rows"), "{err}");
+        descriptor[8] = 2;
+        assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 0 FC2 expert 2"));
+        descriptor[8] = 2 << 9;
+        assert!(bound(&srow0, &descriptor).unwrap_err().to_string().contains("tier 2"));
     }
 
     #[test]
