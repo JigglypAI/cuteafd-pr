@@ -79,7 +79,8 @@ def package(tmp_path):
                                 for p in sorted(output.iterdir())))
     root = tmp_path / "run"
     root.mkdir()
-    (root / "verification.json").write_text(json.dumps(dict(status="passed", output=str(output))))
+    (root / "verification.json").write_text(json.dumps(
+        dict(status="passed", output=str(output), inventory=publish.inventory(output))))
     return SimpleNamespace(output=output, baseline=baseline, root=root)
 
 
@@ -201,7 +202,8 @@ def test_unverified_package_is_refused_before_the_hub(package, status):
     if status is None:
         path.unlink()
     else:
-        path.write_text(json.dumps(dict(status=status, output=str(package.output))))
+        path.write_text(json.dumps(dict(status=status, output=str(package.output),
+                                        inventory=publish.inventory(package.output))))
     hub = FakeHub()
     with pytest.raises(ValueError, match="passed verification"):
         run(package, hub)
@@ -214,11 +216,18 @@ def test_baseline_names_are_normalized_before_duplicate_check(package):
         publish.read_baseline(package.baseline)
 
 
-def test_package_rewritten_after_verification_is_refused(package):
-    import os
-    verified = (package.root / "verification.json").stat().st_mtime_ns
-    os.utime(package.output / "experts-00001.safetensors", ns=(verified + 10**9, verified + 10**9))
+@pytest.mark.parametrize("change", ["rewrite", "same-size", "add", "no-inventory"])
+def test_package_changed_after_verification_is_refused(package, change):
+    weight = package.output / "experts-00001.safetensors"
+    if change == "rewrite":
+        weight.write_bytes(b"new bytes")
+    elif change == "same-size":
+        weight.write_bytes(b"\x07" * weight.stat().st_size)
+    elif change == "add":
+        (package.output / "extra.json").write_text("{}")
+    else:
+        (package.root / "verification.json").write_text(json.dumps(dict(status="passed", output=str(package.output))))
     hub = FakeHub()
-    with pytest.raises(ValueError, match="changed after its verification"):
+    with pytest.raises(ValueError, match="differs from the one verified"):
         run(package, hub)
     assert hub.created == []

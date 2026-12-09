@@ -19,12 +19,12 @@ with the gate venv, which has the pinned hub::
         <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
     # then the same without --dry-run (add --private for a private repository)
 
---root is the MCQ run root: it must hold the passed verification.json for this package (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
+--root is the MCQ run root: it must hold the passed verification.json for this package (verify records a stat inventory of the package; publish recomputes it, so a package rewritten after verification is refused, and a report without one needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
 from __future__ import annotations
 
-import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,18 +103,24 @@ def verify_remote(api, repo, revision, paths, digests, small):
     return files
 
 
+def inventory(output, ignore=IGNORE_PATTERNS):
+    """Digest of every package file's name, size and mtime: stats only, no content is read.
+
+    ``verify`` records it in its report; a package re-exported or edited afterwards differs."""
+    rows = [[name, path.stat().st_size, path.stat().st_mtime_ns] for name, path in package_files(output, ignore).items()]
+    return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
+
+
 def require_verified(root, output, ignore=IGNORE_PATTERNS):
-    """The run root holds a passed verification (loader included) of exactly this package, and no
-    package file was written after it (a re-export in place needs a new verification)."""
+    """The run root holds a passed verification (loader included) of exactly this package's files."""
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
     if report.get("status") != "passed" or Path(report.get("output", "")).resolve() != Path(output).resolve():
         raise ValueError("publish needs a passed verification of this package in the run root "
                          f"({path}: status {report.get('status')!r})")
-    verified = path.stat().st_mtime_ns
-    newer = sorted(name for name, file in package_files(output, ignore).items() if file.stat().st_mtime_ns > verified)
-    if newer:
-        raise ValueError(f"the package changed after its verification (re-verify): {newer[:4]}")
+    if report.get("inventory") != inventory(output, ignore):
+        raise ValueError("the package differs from the one verified (no recorded inventory, or a file was "
+                         "added, removed or rewritten): re-run verify")
 
 
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
@@ -144,7 +150,8 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     receipt = dict(schema=SCHEMA, status="passed", repo=repo, private=private, revision=info.sha,
                    workers=options.workers, batch_files=options.batch_files, xet=False,
                    files=len(verified), total_bytes=summary["total_bytes"],
-                   baseline=str(Path(baseline).resolve()), manifest=verified)
+                   baseline=str(Path(baseline).resolve()),
+                   baseline_sha256=hashlib.sha256(Path(baseline).read_bytes()).hexdigest(), manifest=verified)
     target = root / "publish-receipt.json"
     temporary = target.with_name(target.name + ".tmp")
     temporary.write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n")

@@ -301,6 +301,8 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
             report["loader"] = (verifying.loader_plain(recipe.output, planner, plan_arguments) if plan.plain
                                 else verifying.loader_views(plan, recipe.output, planner, plan_arguments))
             report["status"] = "passed"
+    if subject.complete:
+        report["inventory"] = publishing.inventory(recipe.output)  # What ``publish`` checks before uploading.
     journaling.atomic_json(root / "verification.json", report)
     return report
 
