@@ -246,6 +246,37 @@ def official_state_equality(path, state, manifest, snapshot):
     return proof
 
 
+def exit_token_bytes(window):
+    """`window`'s tokens as the int32 little-endian bytes of an exit's `tokens.bin`."""
+    import array
+    import sys
+
+    values = array.array("i", window["tokens"])
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values.tobytes()
+
+
+def check_exit_tokens(path, window):
+    """Refuse an existing `tokens.bin` that holds other tokens than `window`'s: a reused
+    output folder must not pair new exits with an old window's anchors."""
+    if Path(path).read_bytes() != exit_token_bytes(window):
+        raise ValueError(f"{path} holds other tokens than window {window['id']}; use a fresh --out")
+
+
+def require_resumed_exits(root, windows, exits, completed):
+    """On resume, every requested exit layer at or below `completed` ran in an earlier run:
+    its capture must already exist for every window, beside matching tokens, or the run
+    refuses instead of finishing without it."""
+    for layer in sorted(layer for layer in exits if layer <= completed):
+        for window in windows:
+            folder = Path(root) / window["id"]
+            if not (folder / f"layer{layer:02d}.bin").is_file() or not (folder / "tokens.bin").is_file():
+                raise ValueError(f"exit layer {layer} of window {window['id']} completed in an earlier run "
+                                 f"without its capture; rerun with a fresh --out")
+            check_exit_tokens(folder / "tokens.bin", window)
+
+
 def write_exit(root, window, layer, hidden):
     """Residual exit of `layer` for `window` as `root/<id>/layerNN.bin` [T, hidden] BF16
     (round to nearest even) beside its `tokens.bin` (int32): the engine's tap layout.
@@ -255,7 +286,9 @@ def write_exit(root, window, layer, hidden):
     folder = Path(root) / window["id"]
     folder.mkdir(parents=True, exist_ok=True)
     tokens = folder / "tokens.bin"
-    if not tokens.exists():
+    if tokens.exists():
+        check_exit_tokens(tokens, window)
+    else:
         partial = tokens.with_suffix(".partial")
         torch.tensor(window["tokens"], dtype=torch.int32).numpy().tofile(partial)
         os.replace(partial, tokens)
@@ -403,6 +436,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
             family.release_outer()
             state.commit(pending)
         print(f"resume after layer {state.latest['layer']}; {len(windows)} windows", flush=True)
+        require_resumed_exits(a.out / "exits", windows, exits, state.latest["layer"])
         stop = family.layers if pilot_layers is None else pilot_layers
         for index in range(state.latest["layer"] + 1, stop):
             if pilot_layers is None and hasattr(family, "begin_layer_memory"):

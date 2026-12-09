@@ -212,3 +212,40 @@ def test_layer_major_writes_exits_in_the_engine_tap_layout(tmp_path):
     assert not list(tmp_path.glob("w0/*.partial"))
     with pytest.raises(ValueError, match="has 2 rows for 3 tokens"):
         layer_major.write_exit(tmp_path, window, 17, hidden[:, :2])
+
+
+@pytest.mark.container_torch
+def test_reused_exit_folder_refuses_another_windows_tokens(tmp_path):
+    """Review #1594 (1): a reused output folder never pairs new exits with an old window's
+    tokens.bin; the same tokens are accepted and keep their file."""
+    torch = pytest.importorskip("torch")
+    import layer_major
+
+    hidden = torch.zeros(1, 3, 4)
+    layer_major.write_exit(tmp_path, {"id": "w0", "tokens": [5, 6, 7]}, 16, hidden)
+    layer_major.write_exit(tmp_path, {"id": "w0", "tokens": [5, 6, 7]}, 17, hidden)
+    with pytest.raises(ValueError, match="holds other tokens than window w0"):
+        layer_major.write_exit(tmp_path, {"id": "w0", "tokens": [5, 6, 8]}, 31, hidden)
+    assert not (tmp_path / "w0" / "layer31.bin").exists()
+    assert (tmp_path / "w0" / "tokens.bin").read_bytes() == layer_major.exit_token_bytes({"tokens": [5, 6, 7]})
+
+
+def test_resume_refuses_requested_exits_an_earlier_run_did_not_capture(tmp_path):
+    """Review #1594 (2): exits requested for layers a previous run already completed must
+    exist (beside matching tokens), or the resumed run refuses."""
+    import layer_major
+
+    windows = [{"id": "w0", "tokens": [1, 2]}, {"id": "w1", "tokens": [3, 4]}]
+    for window in windows:
+        folder = tmp_path / window["id"]
+        folder.mkdir()
+        (folder / "tokens.bin").write_bytes(layer_major.exit_token_bytes(window))
+        (folder / "layer01.bin").write_bytes(b"\0" * 8)
+    # Exit 1 was captured; exit 16 lies beyond the resume point and is produced later.
+    layer_major.require_resumed_exits(tmp_path, windows, {1, 16}, completed=5)
+    layer_major.require_resumed_exits(tmp_path, windows, set(), completed=63)
+    with pytest.raises(ValueError, match="exit layer 2 of window w0 completed in an earlier run"):
+        layer_major.require_resumed_exits(tmp_path, windows, {1, 2}, completed=5)
+    (tmp_path / "w1" / "tokens.bin").write_bytes(layer_major.exit_token_bytes({"tokens": [3, 9]}))
+    with pytest.raises(ValueError, match="holds other tokens than window w1"):
+        layer_major.require_resumed_exits(tmp_path, windows, {1}, completed=5)
