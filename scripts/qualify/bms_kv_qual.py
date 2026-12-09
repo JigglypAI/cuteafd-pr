@@ -3683,8 +3683,8 @@ def check_bms_memory_leak(
 
 
 KV_POOL_CAPACITY_UNREPORTED = (
-    "kv_pool_capacity_unreported: the server published no KV pool token count and no page size "
-    "(kv_geometry.tokens_per_page); pass --console-secret-file so /console/memory's kv_geometry is readable"
+    "kv_pool_capacity_unreported: /v1/stats published no KV pool token count and no page size "
+    "(kv_geometry.tokens_per_page)"
 )
 
 
@@ -3692,24 +3692,9 @@ def _positive_int(value: Any) -> int | None:
     return int(value) if _is_nonneg_int(value) and int(value) > 0 else None
 
 
-def _kv_geometry(*payloads: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    """The family's admitted `kv_geometry` (pages, `tokens_per_page`, `capacity_tokens`), from a
-    payload's top level or its `/console/memory` `inventory`; empty when none publishes it."""
-    for payload in payloads:
-        if not isinstance(payload, Mapping):
-            continue
-        inventory = payload.get("inventory")
-        for geometry in (payload.get("kv_geometry"), inventory.get("kv_geometry") if isinstance(inventory, Mapping) else None):
-            if isinstance(geometry, Mapping) and geometry:
-                return geometry
-    return {}
-
-
-def extract_kv_pool_capacity(
-    stats: Mapping[str, Any] | None, memory: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
-    """KV pool token/page capacity for G11 VRAM headroom deltas, from `/v1/stats` and the memory
-    snapshot's `kv_geometry`.
+def extract_kv_pool_capacity(stats: Mapping[str, Any] | None) -> dict[str, Any]:
+    """KV pool token/page capacity for G11 VRAM headroom deltas, from `/v1/stats` (whose
+    `kv_geometry` is the family's admitted page geometry).
 
     Page sizes are family-specific (ERNIE pages hold 256 tokens, most families 64), so the token count
     is either reported (`pool_tokens`/`capacity_tokens`) or `pages x` a page size the server reports
@@ -3719,7 +3704,7 @@ def extract_kv_pool_capacity(
     pc = stats.get("prefix_cache") if isinstance(stats.get("prefix_cache"), Mapping) else {}
     kv = stats.get("kv_pool") if isinstance(stats.get("kv_pool"), Mapping) else {}
     kv_cache = stats.get("kv_cache") if isinstance(stats.get("kv_cache"), Mapping) else {}
-    geometry = _kv_geometry(stats, memory)
+    geometry = stats.get("kv_geometry") if isinstance(stats.get("kv_geometry"), Mapping) else {}
 
     def first(*values: Any) -> int | None:
         return next((v for v in map(_positive_int, values) if v is not None), None)
@@ -4484,19 +4469,6 @@ class ServeHttpClient:
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             return None
         return None
-
-    def get_kv_geometry_source(self, snapshot: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-        """`snapshot` when it carries `kv_geometry`, else the console-unlocked `/console/memory`
-        (whose `inventory.kv_geometry` is the family's admitted page geometry), else None."""
-        if _kv_geometry(snapshot):
-            return snapshot
-        cookie = self._unlock_console_cookie()
-        if not cookie:
-            return None
-        try:
-            return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
-            return None
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory`, falling back cleanly to `/v1/stats` or `/console/memory`."""
@@ -6253,16 +6225,15 @@ def run_g11_matched_ab_stage(
                         fetch_error=thermal_end_err,
                     )
 
-                mem_snapshot = client.get_memory_snapshot()
                 mem_after = audit_bms_memory_ledger(
-                    mem_snapshot,
+                    client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
                 leak_audit = check_bms_memory_leak(
                     mem_before, mem_after, tolerance_bytes=plan.memory_leak_tolerance_bytes
                 )
                 stats_after = client.get_settled_stats()
-                kv_cap = extract_kv_pool_capacity(stats_after, client.get_kv_geometry_source(mem_snapshot))
+                kv_cap = extract_kv_pool_capacity(stats_after)
                 vram_summary = {
                     "kv_bytes_total": mem_after["kv_bytes_total"],
                     "bms_staging_bytes_total": mem_after["bms_staging_bytes_total"],

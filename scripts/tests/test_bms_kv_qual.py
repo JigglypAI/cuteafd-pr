@@ -945,7 +945,7 @@ class MockServeState:
         self.active_speculator = "off"
         self.spec_active_drafting = True
         self.g11_diverge_text = False
-        # The family's admitted page geometry (`/console/memory` inventory); off = unreported.
+        # The family's admitted page geometry (`/v1/stats` kv_geometry); off = unreported.
         self.omit_kv_geometry = False
         self.thermal_fail_500 = False
         self.thermal_omit_now_s = False
@@ -1003,11 +1003,7 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
             if self.path == "/v1/memory":
                 with state.lock:
                     is_bms = state.active_is_bms
-                    omit_geometry = state.omit_kv_geometry
-                payload = make_bms_memory_payload(is_bms=is_bms, kv_bytes=32 << 30)
-                if not omit_geometry:
-                    payload["inventory"] = {"kv_geometry": {"pages": 8192 if is_bms else 4096, "tokens_per_page": 64}}
-                self._send_json(payload)
+                self._send_json(make_bms_memory_payload(is_bms=is_bms, kv_bytes=32 << 30))
                 return
             if self.path == "/v1/stats":
                 with state.lock:
@@ -1018,9 +1014,12 @@ def start_mock_server(state: MockServeState) -> tuple[socketserver.ThreadingTCPS
                     verified = state.verified_drafts
                     accepted = state.accepted_drafts
                     passes = state.draft_verify_passes
+                    omit_geometry = state.omit_kv_geometry
                 pages = 8192 if is_bms else 4096
+                geometry = {} if omit_geometry else {"kv_geometry": {"pages": pages, "tokens_per_page": 64}}
                 self._send_json(
                     {
+                        **geometry,
                         "active": 0,
                         "prefilling": 0,
                         "totals": {
@@ -4260,56 +4259,33 @@ def test_kv_pool_capacity_uses_the_reported_page_size_of_a_256_token_family():
     """ERNIE's pool pages hold 256 tokens: its /v1/stats `prefix_cache.pages` alone is not a token
     count (the old 64-row guess reported a quarter of the pool, #418 G11)."""
     mod = load_module()
-    stats = {"prefix_cache": {"pages": 10365, "pages_free": 10365}}
     geometry = {"pages": 10365, "tokens_per_page": 256}
-    console = {"schema_version": 1, "stats": {}, "inventory": {"kv_geometry": geometry}}
-    assert mod.extract_kv_pool_capacity(stats, console) == {
+    stats = {"prefix_cache": {"pages": 10365, "pages_free": 10365}, "kv_geometry": geometry}
+    assert mod.extract_kv_pool_capacity(stats) == {
         "pool_tokens": 10365 * 256, "pages": 10365, "page_rows": 256, "pool_error": None,
     }
     # An admitted capacity is taken as reported.
-    with_capacity = {"inventory": {"kv_geometry": {**geometry, "capacity_tokens": 2_653_440}}}
-    assert mod.extract_kv_pool_capacity(stats, with_capacity)["pool_tokens"] == 2_653_440
-    # A top-level `kv_geometry` (stats or memory payload) is the same report.
-    assert mod.extract_kv_pool_capacity({**stats, "kv_geometry": geometry})["pool_tokens"] == 10365 * 256
+    with_capacity = {**stats, "kv_geometry": {**geometry, "capacity_tokens": 2_653_440}}
+    assert mod.extract_kv_pool_capacity(with_capacity)["pool_tokens"] == 2_653_440
 
 
 def test_kv_pool_capacity_uses_the_reported_page_size_of_a_64_token_family():
     mod = load_module()
-    stats = {"prefix_cache": {"pages": 4096, "pages_free": 4000}}
-    memory = {"devices": [], "kv_geometry": {"pages": 4096, "tokens_per_page": 64}}
-    cap = mod.extract_kv_pool_capacity(stats, memory)
+    stats = {"prefix_cache": {"pages": 4096, "pages_free": 4000}, "kv_geometry": {"pages": 4096, "tokens_per_page": 64}}
+    cap = mod.extract_kv_pool_capacity(stats)
     assert (cap["pool_tokens"], cap["page_rows"], cap["pool_error"]) == (4096 * 64, 64, None)
 
 
 def test_kv_pool_capacity_fails_closed_without_a_reported_page_size():
     mod = load_module()
-    for stats, memory in [
-        ({"prefix_cache": {"pages": 10365}}, None),
-        ({"prefix_cache": {"pages": 10365}}, {"inventory": {"kv_geometry": None}}),
-        ({"prefix_cache": {"pages": 10365}}, {"kv_geometry": {"pages": 10365, "tokens_per_page": 0}}),
-        (None, None),
+    for stats in [
+        {"prefix_cache": {"pages": 10365}},
+        {"prefix_cache": {"pages": 10365}, "kv_geometry": None},
+        {"prefix_cache": {"pages": 10365}, "kv_geometry": {"pages": 10365, "tokens_per_page": 0}},
+        # Only /v1/stats is read: a console inventory is never consulted.
+        {"prefix_cache": {"pages": 10365}, "inventory": {"kv_geometry": {"tokens_per_page": 256}}},
+        None,
     ]:
-        cap = mod.extract_kv_pool_capacity(stats, memory)
+        cap = mod.extract_kv_pool_capacity(stats)
         assert cap["pool_tokens"] is None and cap["page_rows"] is None, cap
         assert cap["pool_error"] == mod.KV_POOL_CAPACITY_UNREPORTED
-
-
-def test_kv_geometry_source_reads_console_memory_only_when_the_snapshot_lacks_it():
-    mod = load_module()
-    console = {"inventory": {"kv_geometry": {"pages": 8, "tokens_per_page": 256}}}
-
-    calls: list[str] = []
-
-    def make(cookie: str | None):
-        client = mod.ServeHttpClient("http://127.0.0.1:9")
-        client._unlock_console_cookie = lambda: cookie
-        client.get_json = lambda path, **kw: calls.append(path) or console
-        return client
-
-    with_geometry = {"kv_geometry": {"pages": 8, "tokens_per_page": 64}}
-    assert make("c=1").get_kv_geometry_source(with_geometry) is with_geometry
-    assert calls == []
-    assert make("c=1").get_kv_geometry_source({"devices": []}) == console
-    assert calls == ["/console/memory"]
-    assert make(None).get_kv_geometry_source({"devices": []}) is None
-
