@@ -377,7 +377,7 @@ def test_inkling_mini_explicit_g8_config_uses_bundled_draft_and_both_unrotated_a
         "DRAFT_KV_CACHE": "fp8", "SPECULATOR": "dspark",
     }
     args = mod.build_parser().parse_args(["--family", "inkling2_mini", "--config", str(cfg),
-        "--wip", "mini-qual", "--stages", "g8-invariance", "--bms-format", "i4m,i8:i4m",
+        "--wip", "mini-qual", "--instance", "mini-g8-test", "--stages", "g8-invariance", "--bms-format", "i4m,i8:i4m",
         "--nonce-seed", "mini-opt-in", "--output-dir", str(tmp_path)])
     plan = mod.build_bms_qual_plan(args, session_id="mini-g8", env={}, repo_root=ROOT)
     assert {(a.kv_format, a.speculator) for a in plan.g8_arms} == {
