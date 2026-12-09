@@ -2929,7 +2929,7 @@ pub(crate) mod tests {
             "../../../../tests/fixtures/qwen4_moe_text_config.json"
         ))?)?;
         let memory = HostMemory { total: 128 << 30, available: 120 << 30 };
-        let table = crate::families::qwen4::moe_fp8::mapped_ple_placement(1, 20_480_458_752);
+        let table = Qwen4MoeFp8::mapped_ple_headers(&synthetic_qwen4_moe_checkpoint()?, &cfg)?;
         let owners = |s: &Shape, remote: bool| -> Result<Vec<Component>> {
             Ok(host_owners(&cfg, s, &table, 0, memory, 262_144, remote)?.components(4096)?)
         };
@@ -3589,6 +3589,54 @@ pub(crate) mod tests {
                 assert!(matches!(evaluate(&solved.facts, &tight),
                     Err(Refusal::Capacity { budget, .. }) if budget == "host"));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ple_header_contract_refuses_bad_count_or_extent() -> Result<()> {
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let scale = format!("{prefix}.weight_scale");
+        let shard = format!("{prefix}.shard_0.weight");
+        for case in ["scale-rows", "payload-extent", "missing-shard", "extra-shard", "duplicate-shard"] {
+            let mut checkpoint = synthetic_qwen4_moe_checkpoint()?;
+            let cfg = Qwen4MoeFp8::configuration(&checkpoint.config)?;
+            let lookup = |name: &str| checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name)).unwrap();
+            let scale_at = lookup(&scale);
+            let shard_at = lookup(&shard);
+            match case {
+                "scale-rows" => {
+                    checkpoint.tensors[scale_at].meta.shape = vec![2, 1];
+                    checkpoint.tensors[scale_at].meta.byte_length = 4;
+                }
+                "payload-extent" => checkpoint.tensors[shard_at].meta.byte_length -= 1,
+                "missing-shard" => { checkpoint.tensors.remove(shard_at); }
+                "extra-shard" => {
+                    let mut extra = checkpoint.tensors[shard_at].clone();
+                    extra.meta.name = format!("{prefix}.shard_128.weight");
+                    let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.cmp(&extra.meta.name)).unwrap_err();
+                    if !checkpoint.weight_map.is_empty() {
+                        checkpoint.weight_map.insert(extra.meta.name.clone(), extra.shard.clone());
+                    }
+                    checkpoint.tensors.insert(at, extra);
+                }
+                "duplicate-shard" => {
+                    let duplicate = checkpoint.tensors[shard_at].clone();
+                    checkpoint.tensors.insert(shard_at, duplicate);
+                }
+                _ => unreachable!(),
+            }
+            let error = Qwen4MoeFp8::mapped_ple_headers(&checkpoint, &cfg).unwrap_err();
+            assert!(Qwen4MoeFp8::from_checkpoint(&checkpoint).is_err(), "{case}: admission must reject");
+            let report = crate::plan::PlanInput::from_checkpoint(checkpoint).plan(&crate::plan::PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(0),
+                mapped_scale_preload_bytes: 64 << 30,
+                mapped_scale_host_budget_bytes: Some(64 << 30),
+                ..Default::default()
+            })?;
+            assert_eq!((report.mapped_placement.mapped, report.mapped_placement.preloaded,
+                report.mapped_placement.table_bytes, report.mapped_placement.preloaded_bytes), (0, 0, 0, 0), "{case}");
+            assert!(report.mapped_placement.reason.contains(&error.to_string()), "{case}: {}", report.mapped_placement.reason);
         }
         Ok(())
     }

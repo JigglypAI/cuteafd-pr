@@ -161,6 +161,16 @@ impl FamilyModel for Model {
         &self.spec
     }
 
+    fn mapped_only_table_placement(&self, checkpoint: &Checkpoint)
+        -> Option<crate::formats::mapped_preload::MappedPlacement> {
+        Some(Qwen4MoeFp8::mapped_ple_headers(checkpoint, &self.cfg).unwrap_or_else(|error| {
+            crate::formats::mapped_preload::MappedPlacement {
+                reason: format!("Qwen4 MoE PLE headers unverified: {error}"),
+                ..Default::default()
+            }
+        }))
+    }
+
     fn placement(&self, input: &crate::plan::PlanInput, report: &mut crate::plan::PlanReport,
         options: &mut crate::plan::layout::LayoutOptions, requested: crate::plan::ExpertPlacement)
         -> Option<anyhow::Result<cuteafd_core::memory_layout::MemoryLayout>> {
