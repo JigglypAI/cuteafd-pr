@@ -1047,6 +1047,44 @@ fn disabled_cache_is_a_plain_allocator() {
     assert_eq!((cache.pool().free(), cache.stats().captures_prompt), (8, 0));
 }
 
+/// A copy engine whose registrations cover none of the family's device memory.
+struct Unregistered(Shared);
+
+impl PinnedMemory for Unregistered {
+    fn allocate_chunk(&mut self, bytes: usize) -> anyhow::Result<HostChunk> { self.0.allocate_chunk(bytes) }
+    fn release_chunk(&mut self, chunk: HostChunk) -> anyhow::Result<()> { self.0.release_chunk(chunk) }
+}
+
+impl CopyEngine for Unregistered {
+    fn check_registered(&self, ranges: &[DeviceRange]) -> anyhow::Result<()> {
+        anyhow::ensure!(ranges.is_empty(), "snapshot copy address is not registered");
+        Ok(())
+    }
+    fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> anyhow::Result<()> { self.0.d2h(stream, src, dst) }
+    fn h2d(&mut self, stream: Stream, src: HostRange, dst: DeviceRange) -> anyhow::Result<()> { self.0.h2d(stream, src, dst) }
+    fn record(&mut self, stream: Stream) -> anyhow::Result<Event> { self.0.record(stream) }
+    fn completed(&mut self, event: Event) -> anyhow::Result<bool> { self.0.completed(event) }
+    fn wait(&mut self, event: Event, budget_ns: u64) -> anyhow::Result<bool> { self.0.wait(event, budget_ns) }
+    fn now_ns(&self) -> u64 { self.0.now_ns() }
+}
+
+/// #421: a family whose snapshot segments lie outside the copy engine's registered buffers
+/// fails the capture loudly, before any store is issued, instead of counting a failed store.
+#[test]
+fn host_store_refuses_snapshot_segments_outside_registered_buffers() {
+    let fake = Fake::new(24, 4, 8);
+    let host = HostConfig { bytes: 1 << 20, chunk_bytes: 1 << 16, min_tokens: 1, ..HostConfig::default() };
+    let mut cache = PrefixCache::new(fake.layout(), config(8, fake.slots),
+        Some((host, Unregistered(Shared(fake.mem.clone()))))).unwrap();
+    let tokens = seq(100, 16);
+    let mut p = cache.admit_cold(&fake, tokens.len(), tokens.len(), |pages| Placement {
+        pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
+    let logits = fake.forward(&mut p, &tokens).unwrap();
+    let error = cache.capture(&fake, SnapshotKind::Prompt, &tokens, &p, After::from_logits(&logits, true)).unwrap_err();
+    assert!(matches!(&error, PrefixError::Host(message) if message.contains("registered buffers")), "{error}");
+    assert_eq!(cache.stats().host.unwrap().stores_issued, 0);
+}
+
 #[test]
 fn host_tier_restores_evicted_snapshots_exactly_and_shares_identical_prefixes() {
     let fake = Fake::new(24, 4, 8);
