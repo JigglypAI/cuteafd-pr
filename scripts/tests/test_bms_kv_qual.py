@@ -4186,3 +4186,38 @@ def test_g9_pool_tokens_also_caps_the_context_the_launch_admits(tmp_path: Path, 
     assert others and not any(s.startswith(("POOL_TOKENS=", "MAX_CONTEXT_TOKENS=")) for a in others for s in sets(a))
     uncapped = plan()
     assert not any(s.startswith("MAX_CONTEXT_TOKENS=") for a in uncapped.g9_arms for s in sets(a))
+
+
+def test_launch_errors_keep_stderr_tail_apart_from_stdout_provenance():
+    """#419 (ML4 G9 rc=1): run.sh wrote its error to stderr while stdout ended with "verified
+    SparkInfer" provenance lines; one tail of the joined streams kept only those. Every failing
+    launch, launch report, stop timeout and fidelity command now reports each stream's own tail."""
+    mod = load_module(launch_report=None)
+    provenance = "\n".join(f"verified SparkInfer revision={'0' * 40} source_tree_sha256={'f' * 64}" for _ in range(12))
+    cause = "Error: ML4 placement: the real cause\ncuteafd release: invalid deployment specification"
+    tails = mod.output_tails(cause, provenance, 300)
+    assert tails.startswith("[stderr] Error: ML4 placement: the real cause") and "\n[stdout] " in tails
+    assert tails.split("\n[stdout] ")[1] == provenance[-300:]
+    assert mod.output_tails(b"bytes err", None, 10) == "[stderr] bytes err"
+    assert mod.output_tails("", "  ", 10) == ""
+    arm = mod.ArmSpec(
+        stage="g9-prefix-host", pair_index=0, arm_id="g9-i4m_i8-chunk1-ref", role="chunk1_ref", label="x",
+        kv_key="MLA_KV_CACHE", kv_format="i4m:i8", is_bms=True, speculator="off", decode_rows=64,
+        host_cache_bytes="0", nonce_seed="s", config_path="/c.config",
+        launch_command=["/r/run.sh", "--restart"], stop_command=["/r/stop.sh"], launch_env={},
+    )
+
+    def failing(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1 if "--restart" in cmd or "--dry-run" in cmd else 0, provenance, cause)
+
+    tracker = mod.TeardownTracker(run_subprocess=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    with pytest.raises(RuntimeError, match="launch failed \\(rc=1\\): \\[stderr\\] Error: ML4 placement: the real cause"):
+        mod._launch_arm(arm, tracker, client=None, ready_timeout_s=1.0, run_subprocess=failing)
+    with pytest.raises(RuntimeError, match="launch report failed \\(rc=1\\): \\[stderr\\] Error: ML4 placement"):
+        mod.read_launch_report(arm, run_subprocess=failing)
+
+    def stop_hangs(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 120, output=provenance.encode(), stderr=cause.encode())
+
+    with pytest.raises(RuntimeError, match="pre-launch stop timed out after 120s: \\[stderr\\] Error: ML4"):
+        mod._launch_arm(arm, tracker, client=None, ready_timeout_s=1.0, run_subprocess=stop_hangs)
