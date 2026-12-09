@@ -838,7 +838,7 @@ impl MoeDrafter {
     /// Planner-only warm admission input. The launcher must derive the combined
     /// slot count from its typed MarkRule before constructing the Shape; no
     /// serving caller opts in until ordered mark capture and restore are wired.
-    pub fn new_with_warm_marks(
+    fn new_with_warm_marks(
         cfg: &Qwen4Config,
         config: &crate::families::qwen4::draft_prefix::ParsedDrafter,
         slots: usize, sequences: usize, sms: u64,
@@ -885,6 +885,21 @@ impl MoeDrafter {
     pub fn bytes(&self) -> u64 {
         self.owners().iter().flat_map(|(_, _, requests)| requests).sum()
     }
+}
+
+/// Price a positional mark on the actual placed device owner. The warm witness
+/// was checked against the host target geometry; that is only authoritative
+/// for this physical owner when the two target strides agree exactly.
+fn target_mark_stride(
+    rank: usize,
+    ranks: usize,
+    device_bytes: u64,
+    warm: Option<(WarmRingLayout, u64)>,
+) -> Result<u64> {
+    let Some((layout, host_bytes)) = warm else { return Ok(device_bytes); };
+    ensure!(rank == 0 && ranks == 1, "warm DFlash2 requires the sole coordinator mark owner");
+    ensure!(device_bytes == host_bytes, "warm DFlash2 device and host target mark strides differ");
+    device_bytes.checked_add(layout.mark_bytes()).context("Qwen combined prefix mark stride overflow")
 }
 
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
@@ -2193,13 +2208,16 @@ impl Model {
             qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?
         };
         ensure!(target.logical_unit_rows == UNIT && total.ranks.len() == s.rtx, "unqualified QSA unit geometry");
+        let warm = warm.map(|layout| -> Result<_> {
+            let host = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
+            Ok((layout, host.mark_bytes))
+        }).transpose()?;
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
-            // Warm DFlash2 is an extension of this one per-rank target mark arena.
-            // Native MTP remains separate and is incompatible with warm DFlash2.
-            let target_mark = a.retained_mark_bytes.checked_add(
-                if rank == 0 { warm.map_or(0, WarmRingLayout::mark_bytes) } else { 0 }
-            ).context("Qwen combined prefix mark stride overflow")?;
+            // Warm DFlash2 extends the existing target arena only after proving
+            // its placed device stride is exactly the one the host witness uses.
+            // Cold and native MTP owners retain their prior independent strides.
+            let target_mark = target_mark_stride(rank, total.ranks.len(), a.retained_mark_bytes, warm)?;
             // The draft's QSA record, saved hidden rows and prefix marks are separate owners.
             for (scope, life, unit, active, mark, replay, fixed) in [
                 (
@@ -5485,6 +5503,36 @@ pub(crate) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dflash2_warm_mark_stride_refuses_device_host_divergence_or_extra_rank() -> Result<()> {
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
+        let parsed = ParsedDrafter::from_value(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_dflash2_config.json"))?)?;
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(
+            include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let host = prefix_geometry(&cfg, cfg.layers, false, GqaRowServingLayout::Fp8)?;
+        let layout = WarmRingLayout::new(parsed.config(), cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let placed = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false,
+            GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        let device = placed.ranks[0].retained_mark_bytes;
+        let warm = Some((layout, host.mark_bytes));
+        assert_eq!(target_mark_stride(0, 1, device, warm)?, host.mark_bytes + layout.mark_bytes());
+        assert!(target_mark_stride(0, 1, device + 1, warm).unwrap_err().to_string().contains("strides differ"));
+        assert!(target_mark_stride(0, 2, device, warm).is_err());
+        assert!(target_mark_stride(1, 2, device, warm).is_err());
+        assert!(target_mark_stride(0, 1, u64::MAX, Some((layout, u64::MAX))).is_err());
+        // The normal dual-rank route may have unequal per-rank strides; it
+        // must not acquire the single-rank warm geometry restriction.
+        let mut owners = vec![0; cfg.layers];
+        owners[cfg.layers / 2..].fill(1);
+        let dual = qwen_cache_geometry_placed_rows(&cfg, &owners, false, GqaRowServingLayout::Fp8, DECODE_ROWS)?;
+        for (rank, geometry) in dual.ranks.iter().enumerate() {
+            assert_eq!(target_mark_stride(rank, 2, geometry.retained_mark_bytes, None)?, geometry.retained_mark_bytes);
+        }
+        assert_eq!(target_mark_stride(0, 1, device, None)?, device);
         Ok(())
     }
 
