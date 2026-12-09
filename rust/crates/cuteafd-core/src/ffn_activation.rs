@@ -18,6 +18,9 @@ pub enum FfnActivation {
     Situ { beta: f32, linear_beta: Option<f32> },
     /// Ergo: ungated two-projection squared ReLU (`bf16(max(bf16(up), 0)^2)`).
     Relu2,
+    /// Unclamped FP32 SiLU/product, rounded once at the BF16 activation store.
+    /// This is a distinct arithmetic contract from the plain BF16 intermediate.
+    SiluFp32Once,
 }
 
 impl FfnActivation {
@@ -49,6 +52,7 @@ impl FfnActivation {
                     (gate.min(limit), up.clamp(-limit, limit)));
                 bf16(bf16(gate / (1.0 + (-gate).exp())) * up)
             }
+            Self::SiluFp32Once => bf16((gate / (1.0 + (-gate).exp())) * up),
             Self::SiluPostClampFp32Product { limit } => {
                 bf16((gate / (1.0 + (-gate).exp())).min(limit) * up.clamp(-limit, limit))
             }
@@ -107,6 +111,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unclamped_fp32_once_is_not_plain_bf16_product() {
+        let once = FfnActivation::SiluFp32Once;
+        let plain = FfnActivation::SiluBf16Product { limit: None };
+        assert_eq!(once.validate(), Ok(once));
+        assert!(once.is_gated());
+        let mut distinct = false;
+        for gate in (-64..=64).map(|g| g as f32 / 8.0) {
+            for up in [-17.0f32, -1.125, 0.0, 1.0, 3.0, 17.0] {
+                assert_eq!(once.evaluate(gate, up).to_bits(), bf16(gate / (1.0 + (-gate).exp()) * up).to_bits());
+                distinct |= once.evaluate(gate, up).to_bits() != plain.evaluate(gate, up).to_bits();
+            }
+        }
+        assert!(distinct);
     }
 
     #[test]

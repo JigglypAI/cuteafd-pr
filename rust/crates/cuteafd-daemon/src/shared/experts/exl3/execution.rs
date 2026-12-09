@@ -257,14 +257,15 @@ struct SegmentRegion {
 }
 
 /// The exporter's activation name for a family's expert arithmetic.
-fn exl3_activation(activation: cuteafd_core::FfnActivation) -> &'static str {
-    match activation {
+fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static str> {
+    Ok(match activation {
         cuteafd_core::FfnActivation::SiluBf16Product { .. } => "silu",
         cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
         cuteafd_core::FfnActivation::Situ { .. } => "situ",
         cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
         cuteafd_core::FfnActivation::Relu2 => "relu2",
-    }
+        cuteafd_core::FfnActivation::SiluFp32Once => anyhow::bail!("per-layer EXL3 activation bank is not yet installed"),
+    })
 }
 
 impl Manifest {
@@ -360,7 +361,7 @@ impl Manifest {
                 && self.experts == layout.experts && self.bits == layout.tiers
                 && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
-        ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation()),
+        ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation())?,
             "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
         if !self.is_gated() {
             ensure!(

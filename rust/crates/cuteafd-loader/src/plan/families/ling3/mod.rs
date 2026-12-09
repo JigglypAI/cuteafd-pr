@@ -143,6 +143,97 @@ impl Model {
     pub(super) fn has_mtp(&self) -> bool { self.mtp }
 }
 
+/// The catalog is a header/ownership fact, not an installed kernel receipt.
+/// EXL3's adjacent decoder tier is not a second stored weight format; NextN
+/// stays native FP8 even when every backbone expert is K4 MUL1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutedCatalogFormat { Fp8, Exl3K4 }
+
+pub(crate) fn routed_catalog_contract(checkpoint: &Checkpoint)
+    -> Result<(crate::RoutedExpertShape, RoutedCatalogFormat, bool)> {
+    use anyhow::Context;
+    use cuteafd_core::DType;
+    ensure!(checkpoint.missing_shards.is_empty(), "Ling expert catalog needs readable shards: {:?}", checkpoint.missing_shards);
+    let model = Model::open(checkpoint)?;
+    let cfg = &model.cfg;
+    // Refuse orphan NextN headers even if its discriminator was removed.
+    for name in checkpoint.tensor_names() {
+        if let Some(layer) = name.strip_prefix(weights::LAYERS).and_then(|tail| tail.split('.').next())
+            .and_then(|layer| layer.parse::<usize>().ok()) {
+            ensure!(layer < cfg.layers || (layer == cfg.layers && model.mtp),
+                "Ling unexpected or incomplete NextN layer tensor {name}");
+        }
+    }
+    let routed = |name: &str| name.contains(".mlp.experts.");
+    // Check every indexed routed member is present in its declared shard. An
+    // omitted member must not disappear behind a first-layer family guess.
+    let mut indexed = checkpoint.weight_map.iter().filter(|(name, _)| routed(name))
+        .map(|(name, shard)| (name.as_str(), shard.as_str())).collect::<BTreeMap<_, _>>();
+    ensure!(!indexed.is_empty(), "Ling expert catalog has no indexed routed tensors");
+    let tensors = checkpoint.tensors.iter().filter(|tensor| routed(&tensor.meta.name));
+    for tensor in tensors.clone() {
+        ensure!(indexed.remove(tensor.meta.name.as_str()) == Some(tensor.shard.as_str()),
+            "Ling expert header {} has duplicate or incorrect index ownership", tensor.meta.name);
+    }
+    ensure!(indexed.is_empty(), "Ling expert catalog is missing routed header {:?}", indexed.keys().next());
+    let mut groups = format::group_tensor_refs(tensors);
+    let mut backbone = None;
+    for layer in cfg.first_dense..cfg.layers + usize::from(model.mtp) {
+        let draft = layer == cfg.layers;
+        for expert in 0..cfg.experts {
+            for projection in ["gate_proj", "up_proj", "down_proj"] {
+                let stem = format!("{}{}.mlp.experts.{expert}.{projection}", weights::LAYERS, layer);
+                let members = groups.remove(&stem).with_context(|| format!("missing Ling expert {stem}"))?;
+                let mut operand = format::detect(&members)?;
+                let component = if draft { Component::SpeculatorExpert } else { Component::RoutedExpert };
+                model.accepts(&TensorRole::expert(component, layer, expert), &stem, &mut operand)
+                    .map_err(anyhow::Error::msg)?;
+                let kind = if super::fp8_f32_block128(&operand) {
+                    ensure!(members.len() == 2 && members.contains_key("weight") && members.contains_key("weight_scale_inv"),
+                        "Ling expert {stem} requires exactly weight and weight_scale_inv");
+                    RoutedCatalogFormat::Fp8
+                } else {
+                    ensure!(operand.exl3_routed() == Some((4, Exl3Codebook::Mul1))
+                        && members.len() == 4 && ["trellis", "suh", "svh", "mul1"].iter().all(|key| members.contains_key(*key)),
+                        "Ling expert {stem} requires exactly uniform K4 MUL1 trellis and rotations");
+                    RoutedCatalogFormat::Exl3K4
+                };
+                if draft {
+                    ensure!(kind == RoutedCatalogFormat::Fp8, "Ling NextN expert {stem} must stay native FP8");
+                } else {
+                    ensure!(*backbone.get_or_insert(kind) == kind, "Ling backbone mixes routed expert formats at {stem}");
+                }
+            }
+        }
+    }
+    ensure!(groups.is_empty(), "unexpected Ling routed expert header {:?}", groups.keys().next());
+    let backbone = backbone.context("Ling expert catalog has no backbone experts")?;
+    if let Some(quant) = checkpoint.quantization() {
+        let method = match backbone { RoutedCatalogFormat::Fp8 => "fp8", RoutedCatalogFormat::Exl3K4 => "exl3" };
+        ensure!(quant.get("quant_method").and_then(serde_json::Value::as_str) == Some(method),
+            "Ling routed headers require quant_method {method}");
+        if backbone == RoutedCatalogFormat::Fp8 {
+            ensure!(quant["weight_block_size"] == serde_json::json!([128, 128]),
+                "Ling FP8 routed experts require 128x128 block scales");
+        }
+    }
+    if model.mtp {
+        for (leaf, dims) in [("eh_proj.weight", [cfg.hidden, 2 * cfg.hidden]),
+            ("mlp.gate.weight", [cfg.experts, cfg.hidden])] {
+            let name = format!("{}{}.{leaf}", weights::LAYERS, cfg.layers);
+            let header = checkpoint.header(&name).with_context(|| format!("missing Ling NextN header {name}"))?;
+            ensure!(header.dtype == DType::Bf16 && header.shape == dims,
+                "Ling NextN {name} must retain its BF16 shape {dims:?}");
+        }
+    }
+    // This is the gated transport shape only. No family-wide activation bank
+    // is selected here, and the native NextN owner remains separate.
+    let shape = crate::RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
+        experts: cfg.experts, topk: cfg.topk, hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
+        draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
+    Ok((shape, backbone, model.mtp))
+}
+
 fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> ModelSpec {
     let layers = (0..cfg.layers).map(|layer| LayerSpec {
         attention: match cfg.attention[layer] {
@@ -287,10 +378,7 @@ impl FamilyModel for Model {
     fn contract_admission(&self) -> bool { true }
     fn admits_expert_packages(&self) -> bool { true }
     fn activation(&self, layer: usize, shared: bool) -> Option<FfnActivation> {
-        (layer <= self.cfg.layers).then(|| match self.cfg.swiglu_limit(layer, shared) {
-            Some(limit) => FfnActivation::SiluPostClampFp32Product { limit },
-            None => FfnActivation::SiluBf16Product { limit: None },
-        })
+        self.cfg.activation(layer, shared, self.mtp)
     }
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {
         if role.component == Component::Vision {

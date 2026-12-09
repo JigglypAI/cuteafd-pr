@@ -106,7 +106,7 @@ fn tiny_checkpoint_detects_opens_and_reports_every_missing_kernel() {
     assert_eq!(model.spec().layers.len(), 8);
     assert!(matches!(model.spec().speculator, Some(SpeculatorSpec::NativeMtp { layers: 1 })));
     assert_eq!(model.spec().moe.as_ref().unwrap().groups, Some((4, 2)));
-    assert_eq!(model.activation(5, false), Some(FfnActivation::SiluBf16Product { limit: None }));
+    assert_eq!(model.activation(5, false), Some(FfnActivation::SiluFp32Once));
     assert_eq!(model.activation(6, false), Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }));
     assert_eq!(model.activation(7, true), Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }));
     let report = input.plan(&PlanOptions { placement: crate::plan::ExpertPlacement::from_spark_ranks(2),
@@ -118,6 +118,72 @@ fn tiny_checkpoint_detects_opens_and_reports_every_missing_kernel() {
     let hints = report.hints.iter().map(|h| format!("{} {}", h.what, h.how)).collect::<Vec<_>>().join("\n");
     for ticket in ["#503", "#504", "#505", "#508"] { assert!(hints.contains(ticket), "{ticket} missing from\n{hints}"); }
     assert!(!report.executable() && !report.wip_launchable());
+}
+
+/// The actual shared catalog path, including header-only FP8 config and
+/// separate absolute NextN layer semantics. This is not kernel readiness.
+#[test]
+fn fp8_catalog_preserves_routed_layers_and_activation_classes() {
+    use crate::formats::fp8_experts::ExpertFormat;
+    for mtp in [false, true] {
+        let dir = tiny_snapshot(mtp);
+        let input = PlanInput::open(dir.path()).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let shape = catalog.routed_experts();
+        assert_eq!((shape.first_layer, shape.layers, shape.experts, shape.intermediate), (1, 8, 16, 512));
+        assert_eq!((shape.draft_stages, shape.draft_experts), (0, 0));
+        assert!(catalog.exl3().is_none());
+        let fp8 = catalog.fp8().unwrap();
+        assert_eq!(fp8.format(), ExpertFormat::Fp8Block128);
+        assert_eq!(fp8.activation(0), None);
+        assert_eq!(fp8.activation(1), Some(FfnActivation::SiluFp32Once));
+        assert_eq!(fp8.activation(5), Some(FfnActivation::SiluFp32Once));
+        assert_eq!(fp8.activation(6), Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }));
+        assert_eq!(fp8.activation(7), Some(FfnActivation::SiluPostClampFp32Product { limit: 10.0 }));
+        assert_eq!(fp8.activation(8), mtp.then_some(FfnActivation::SiluFp32Once));
+        assert_eq!(fp8.activation(9), None);
+        assert_eq!(fp8.has_layer(8), mtp);
+        let groups = fp8.homogeneous_layers(&(1..8).collect::<Vec<_>>()).unwrap();
+        assert_eq!(groups.into_iter().map(|(_, ids)| ids).collect::<Vec<_>>(), vec![(1..6).collect::<Vec<_>>(), vec![6, 7]]);
+        let report = input.plan(&cluster(1, 2)).unwrap();
+        assert!(!report.executable() && !report.wip_launchable());
+    }
+}
+
+#[test]
+fn catalog_refuses_incomplete_mixed_or_orphan_routed_headers() {
+    for bad in ["missing_scale", "later_bad_shape", "mixed_k4", "extra_expert", "orphan_mtp", "wrong_mtp_format", "declared_mismatch", "duplicate_format"] {
+        let mut config = tiny_config();
+        let mut tensors = tiny_tensors(true, false);
+        let late = "model.layers.7.mlp.experts.15.gate_proj";
+        let draft = "model.layers.8.mlp.experts.0.gate_proj";
+        match bad {
+            "missing_scale" => tensors.retain(|t| t.0 != format!("{late}.weight_scale_inv")),
+            "later_bad_shape" => {
+                tensors.retain(|t| !t.0.starts_with(&format!("{late}.")));
+                tensors.extend(testing::fp8(late, 256, 256, None));
+            }
+            "mixed_k4" | "duplicate_format" => {
+                if bad == "mixed_k4" { tensors.retain(|t| !t.0.starts_with(&format!("{late}."))); }
+                tensors.extend(testing::exl3_mul1(late, 512, 256, 4));
+            }
+            "extra_expert" => tensors.extend(testing::fp8("model.layers.7.mlp.experts.16.gate_proj", 512, 256, None)),
+            "orphan_mtp" => tensors.retain(|t| t.0 != "model.layers.8.eh_proj.weight"),
+            "wrong_mtp_format" => {
+                tensors.retain(|t| !t.0.starts_with(&format!("{draft}.")));
+                tensors.extend(testing::exl3_mul1(draft, 512, 256, 4));
+            }
+            "declared_mismatch" => config["quantization_config"] = json!({"quant_method": "exl3", "format":"exl3", "bits":4, "codebook":"mul1"}),
+            _ => unreachable!(),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_snapshot(dir.path(), &config, &tensors, None);
+        let rejected = match PlanInput::open(dir.path()) {
+            Ok(input) => input.expert_catalog().is_err(),
+            Err(_) => true,
+        };
+        assert!(rejected, "{bad} admitted");
+    }
 }
 
 #[test]
@@ -259,6 +325,18 @@ fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
     testing::write_snapshot(dir.path(), &config, &tiny_tensors(true, true), None);
     let input = PlanInput::open(dir.path()).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let manifest = catalog.exl3().unwrap();
+    assert_eq!(manifest.codebook(), Exl3Codebook::Mul1);
+    assert_eq!(manifest.decoder_tiers, vec![4, 5]);
+    assert_eq!(manifest.projections.len(), 7 * 16 * 3);
+    assert!(manifest.projections.values().all(|p| p.bits == 4));
+    assert_eq!(manifest.experts.first_layer, 1);
+    assert_eq!(manifest.experts.layers, 8);
+    assert_eq!(manifest.experts.draft_stages, 0);
+    assert!(catalog.fp8().is_none());
+    assert!(catalog.tensor("model.layers.8.mlp.experts.0.gate_proj.weight").is_ok());
+    assert_eq!(model.activation(8, false), Some(FfnActivation::SiluFp32Once));
     let inv = placement::inventory(&model, &input, 1, 2).unwrap();
     // Gate/up: trellis [16, 32, 64] and svh [512] slice; suh [256] and the marker
     // stay whole. Down: trellis [32, 16, 64] and suh [512] slice; svh [256] stays.

@@ -572,6 +572,12 @@ impl Fp8ExpertTensors {
             }
         }
         let activations = match crate::plan::family::detect(&checkpoint) {
+            Some(family) if family.id() == "ling3" => {
+                let cfg = crate::families::ling3::Ling3Config::from_hf(&checkpoint.config)?;
+                let mtp = checkpoint.contains_tensor(&format!("model.layers.{}.eh_proj.weight", cfg.layers));
+                (0..cfg.layers + usize::from(mtp)).map(|layer| cfg.activation(layer, layer < cfg.first_dense, mtp)
+                    .expect("Ling activation in range")).collect()
+            }
             Some(family) if family.id() == "step5" => {
                 crate::plan::families::step5::Config::parse(&checkpoint)?.activation
             }
@@ -672,6 +678,7 @@ impl Fp8ExpertTensors {
 
     /// Family-declared arithmetic, when it differs from the process geometry's legacy default.
     pub fn activation(&self, layer: usize) -> Option<cuteafd_core::FfnActivation> {
+        if self.package_family == Some("ling3") && layer < self.shape.first_layer { return None; }
         self.activations.get(layer).copied()
     }
 

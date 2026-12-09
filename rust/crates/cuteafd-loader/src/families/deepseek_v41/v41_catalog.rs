@@ -1019,7 +1019,8 @@ pub fn read_expert_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
 
 pub(crate) fn expert_catalog_from_checkpoint(checkpoint: &crate::plan::Checkpoint,
     validation: &Result<(), String>) -> Result<OfficialV41Catalog> {
-    if checkpoint.config["quantization_config"]["quant_method"] == "exl3" {
+    if checkpoint.config["quantization_config"]["quant_method"] == "exl3"
+        || crate::families::ling3::Ling3Config::detect(&checkpoint.config) {
         validation.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         ensure!(checkpoint.missing_shards.is_empty(), "expert catalog needs readable shards: {:?}", checkpoint.missing_shards);
     }
@@ -1164,6 +1165,9 @@ fn read_expert_catalog_with_checkpoint(snapshot: &Path, config: &serde_json::Val
         ensure!(is_exl3, "Hy4-flash expert catalog supports EXL3 MUL1 checkpoints; BF16 fused experts have no Spark/RTX package");
         return exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint);
     }
+    if crate::families::ling3::Ling3Config::detect(config) {
+        return read_ling3_expert_catalog(snapshot, checkpoint);
+    }
     if config.get("text_config").is_some() {
         return read_official_v41_catalog(snapshot);
     }
@@ -1176,6 +1180,42 @@ fn read_expert_catalog_with_checkpoint(snapshot: &Path, config: &serde_json::Val
              reader next to read_deepseek_v4_expert_catalog that maps its routed expert \
              tensors onto the six-region W1,W3,W2,S1,S3,S2 staging plan"
         ),
+    }
+}
+
+/// Ling's retained draft is validated with the backbone inventory but remains
+/// a distinct coordinator owner, including on K4-MUL1 checkpoints.
+fn read_ling3_expert_catalog(snapshot: &Path, checkpoint: Option<&crate::plan::Checkpoint>)
+    -> Result<OfficialV41Catalog> {
+    use crate::plan::families::ling3::RoutedCatalogFormat;
+    let owned;
+    let cp = match checkpoint {
+        Some(checkpoint) => checkpoint,
+        None => {
+            let (loaded, validation) = crate::plan::Checkpoint::open_with_header_validation(snapshot)?;
+            validation.map_err(anyhow::Error::msg)?;
+            owned = loaded;
+            &owned
+        }
+    };
+    let (shape, format, mtp) = crate::plan::families::ling3::routed_catalog_contract(cp)?;
+    match format {
+        RoutedCatalogFormat::Fp8 => {
+            let catalog = fp8_catalog_with_checkpoint(snapshot, shape, Some(cp))?;
+            let experts = catalog.fp8().context("missing Ling FP8 catalog")?;
+            for layer in shape.first_layer..shape.layers + usize::from(mtp) {
+                let view = experts.for_layer(layer)?;
+                ensure!(view.format() == crate::formats::fp8_experts::ExpertFormat::Fp8Block128
+                    && view.activation(layer).is_some(), "missing native Ling FP8 layer contract at {layer}");
+            }
+            Ok(catalog)
+        }
+        RoutedCatalogFormat::Exl3K4 => {
+            let catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], Some(cp))?;
+            ensure!(catalog.exl3().is_some_and(|m| m.codebook() == crate::Exl3Codebook::Mul1),
+                "Ling EXL3 routed experts require the MUL1 codebook");
+            Ok(catalog)
+        }
     }
 }
 
