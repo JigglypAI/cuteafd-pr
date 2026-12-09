@@ -55,14 +55,15 @@ class FakeHub:
         return SimpleNamespace(oid=self.head)
 
 
-@pytest.fixture(autouse=True)
-def qualified_sdk(monkeypatch):
-    """The MCQ dev image carries an older SDK; the pin itself is covered by test_hub_requirements."""
+def _sdk_is_qualified():
     import importlib.metadata
     import hub_requirements
-    real = importlib.metadata.version
-    monkeypatch.setattr(hub_requirements.importlib.metadata, "version",
-                        lambda name: hub_requirements.HUB_VERSION if name == "huggingface_hub" else real(name))
+    return importlib.metadata.version("huggingface_hub") == hub_requirements.HUB_VERSION
+
+
+# The MCQ dev image carries an older SDK without the pinned upload API; those tests run in the
+# pinned quantization environment (gate venv) with the rest of quantization/tests.
+needs_sdk = pytest.mark.skipif(not _sdk_is_qualified(), reason="needs the pinned huggingface_hub")
 
 
 @pytest.fixture
@@ -87,6 +88,7 @@ def run(package, hub, **kwargs):
     return publish.publish(package.output, REPO, package.baseline, package.root, api=hub, options=options, **kwargs)
 
 
+@needs_sdk
 def test_failed_batch_resumes_without_resending_committed_files(package):
     hub = FakeHub()
     hub.fail_at = 1
@@ -107,6 +109,7 @@ def test_failed_batch_resumes_without_resending_committed_files(package):
     assert run(package, hub)["status"] == "passed" and len(hub.batches) == count
 
 
+@needs_sdk
 def test_weights_are_never_hashed_by_publish(package, monkeypatch):
     hashed = []
     real = hub_lfs.hashed_rows
@@ -115,6 +118,7 @@ def test_weights_are_never_hashed_by_publish(package, monkeypatch):
     assert sorted(set(hashed)) == ["config.json", "cuteafd-mc.json"]
 
 
+@needs_sdk
 def test_baseline_mismatch_refuses_before_any_hub_call(package):
     hub = FakeHub()
     lines = package.baseline.read_text().replace("  config.json", "  config.json").splitlines()
@@ -125,6 +129,7 @@ def test_baseline_mismatch_refuses_before_any_hub_call(package):
     assert hub.created == [] and hub.batches == []
 
 
+@needs_sdk
 def test_weight_without_baseline_row_is_refused(package):
     hub = FakeHub()
     package.baseline.write_text("".join(l + "\n" for l in package.baseline.read_text().splitlines()
@@ -134,6 +139,7 @@ def test_weight_without_baseline_row_is_refused(package):
     assert hub.created == []
 
 
+@needs_sdk
 def test_hub_side_oid_mismatch_fails_verification(package):
     hub = FakeHub()
     hub.tamper = "experts-00002.safetensors"
@@ -142,6 +148,7 @@ def test_hub_side_oid_mismatch_fails_verification(package):
     assert not (package.root / "publish-receipt.json").exists()
 
 
+@needs_sdk
 def test_private_flag_reaches_repo_creation_and_is_enforced(package):
     hub = FakeHub()
     assert run(package, hub, private=True)["private"] is True
@@ -169,6 +176,7 @@ def test_dry_run_prints_plan_and_touches_nothing(package, capsys, monkeypatch):
 
 def test_cli_defaults_pin_http_lfs_16_workers_and_batch_range(package, monkeypatch, capsys):
     seen = {}
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
     monkeypatch.setattr(publish, "publish", lambda *a, **k: seen.update(k) or dict(status="passed"))
     cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
@@ -179,6 +187,7 @@ def test_cli_defaults_pin_http_lfs_16_workers_and_batch_range(package, monkeypat
                   "--root", str(package.root), "--upload-batch-files", "8"])
 
 
+@needs_sdk
 def test_publish_sets_xet_off(package, monkeypatch):
     import os
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
