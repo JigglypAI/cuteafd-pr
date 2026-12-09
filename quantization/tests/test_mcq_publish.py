@@ -212,3 +212,13 @@ def test_baseline_names_are_normalized_before_duplicate_check(package):
     package.baseline.write_text(f"{'a' * 64}  shard.safetensors\n{'b' * 64}  ./shard.safetensors\n")
     with pytest.raises(ValueError, match="repeated baseline name"):
         publish.read_baseline(package.baseline)
+
+
+def test_package_rewritten_after_verification_is_refused(package):
+    import os
+    verified = (package.root / "verification.json").stat().st_mtime_ns
+    os.utime(package.output / "experts-00001.safetensors", ns=(verified + 10**9, verified + 10**9))
+    hub = FakeHub()
+    with pytest.raises(ValueError, match="changed after its verification"):
+        run(package, hub)
+    assert hub.created == []

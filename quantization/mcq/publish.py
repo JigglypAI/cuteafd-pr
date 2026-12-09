@@ -103,13 +103,18 @@ def verify_remote(api, repo, revision, paths, digests, small):
     return files
 
 
-def require_verified(root, output):
-    """The run root holds a passed verification (loader included) of exactly this package."""
+def require_verified(root, output, ignore=IGNORE_PATTERNS):
+    """The run root holds a passed verification (loader included) of exactly this package, and no
+    package file was written after it (a re-export in place needs a new verification)."""
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
     if report.get("status") != "passed" or Path(report.get("output", "")).resolve() != Path(output).resolve():
         raise ValueError("publish needs a passed verification of this package in the run root "
                          f"({path}: status {report.get('status')!r})")
+    verified = path.stat().st_mtime_ns
+    newer = sorted(name for name, file in package_files(output, ignore).items() if file.stat().st_mtime_ns > verified)
+    if newer:
+        raise ValueError(f"the package changed after its verification (re-verify): {newer[:4]}")
 
 
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
@@ -120,7 +125,7 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     output, root = Path(output).resolve(strict=True), Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
-    require_verified(root, output)
+    require_verified(root, output, ignore)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
