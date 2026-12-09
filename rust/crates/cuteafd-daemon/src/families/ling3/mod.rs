@@ -4,20 +4,23 @@
 //!
 //! Shared pieces it drives, never copies: the request scheduler and lanes
 //! (`qwen::scheduler`), the multi-wave prefill pipeline (`prefill_pipeline`),
-//! the prefix cache (`PrefixFamily`), device memory owners, and the loader's
-//! config, cache geometry and placement owners (`cuteafd_loader::families::ling3`).
-//! This stage holds the CPU-testable core: launch options, RoPE operands,
-//! program naming, the scheduler seam, and KDA/MLA state and prefix owners.
-//! No serve registration until the execution (layers, graphs) binds them.
-#[allow(dead_code)]
+//! the prefix cache (`PrefixFamily`), device memory owners, the shared expert
+//! owners and Spark exchange, and the loader's config, cache geometry,
+//! placement owners, target arena and step planes (`cuteafd_loader::families::ling3`).
+//! Stages: launch options, RoPE operands, program naming, the scheduler seam
+//! and KDA/MLA state and prefix owners; then the device execution (weights,
+//! workspaces, layers, routed experts, head). Serve registration, decode
+//! graphs and the TP2 peer exchange are the next stage: until serve binds
+//! the execution, its items have no non-test caller.
+#![allow(dead_code)]
+pub(crate) mod execution;
+pub(crate) mod experts;
+pub(crate) mod layers;
 pub(crate) mod options;
-#[allow(dead_code)]
 pub(crate) mod prefix;
-#[allow(dead_code)]
 pub(crate) mod programs;
-#[allow(dead_code)]
 pub(crate) mod rope;
-#[allow(dead_code)]
 pub(crate) mod scheduler;
-#[allow(dead_code)]
 pub(crate) mod state;
+pub(crate) mod weights;
+pub(crate) mod workspace;

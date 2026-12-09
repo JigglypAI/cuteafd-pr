@@ -9,8 +9,14 @@
 //! On a pair, KDA splits heads (`ling32_*`, 32 heads per rank) while every MLA
 //! layer has one whole owner (`cache::mla_owner`) and binds the full 64-head
 //! `ling3_*` programs and projections. The coordinator dense FFN (layers
-//! `0..first_dense`) and shared expert are [`Program::PendingExport`]: the
-//! ling3 exporter does not list them yet.
+//! `0..first_dense`) and shared expert, the hidden RMSNorm and the router
+//! logits projection are [`Program::PendingExport`]: the ling3 exporter does
+//! not list them yet ([`require_exported`] names whichever a package lacks).
+//!
+//! KDA q, k, v, f and g run as five member projections over views of their
+//! adjacent rows (`native_attention_n{d}_k{hidden}`): the projected KDA core
+//! reads each of them as a dense `[rows, d]` operand, which the fused
+//! `n{3d}` / `n{2d}` outputs (`[rows, 3d]` row-interleaved) are not.
 use super::options::Resolved;
 use cuteafd_core::FfnActivation;
 use cuteafd_ffi::{
@@ -36,6 +42,11 @@ pub(crate) enum ProgramError {
     Ranks(usize),
     #[error("Ling layer {layer} {role} activation {activation:?} has no coordinator SwiGLU program")]
     Activation { layer: usize, role: &'static str, activation: Option<FfnActivation> },
+    /// Programs the engine binds that the package lacks: today the coordinator FFN,
+    /// RMSNorm and router programs (the ling3 exporter addition).
+    #[error("the program package lacks {} Ling program(s) pending the ling3 exporter addition: {}",
+        .0.len(), .0.join(", "))]
+    PendingExport(Vec<String>),
 }
 
 /// One bound program name and whether the ling3 exporter produces it.
@@ -64,10 +75,12 @@ pub(crate) struct Ffn {
 /// Every program of one phase at one row capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Phase {
+    /// Hidden RMSNorm (input, post-attention and final norms): `compile_affine_norm_aot`
+    /// with the normalized row rounded to BF16 before the weight (HF), eps 1e-6.
+    pub norm: Program,
     pub kda_core: Program,
-    /// Fused q|k|v, fused f|g and o projections.
-    pub kda_qkv: Program,
-    pub kda_fg: Program,
+    /// One KDA member projection (q, k, v, f and g each) and o.
+    pub kda_member: Program,
     pub kda_o: Program,
     /// BF16 `b_proj` (beta logits, one per local head).
     pub kda_beta: Program,
@@ -81,6 +94,8 @@ pub(crate) struct Phase {
     pub mla_o: Program,
     /// BF16 `g_proj` (one gate logit per MLA head).
     pub mla_gate: Program,
+    /// BF16 router weight -> F32 logits.
+    pub router: Program,
     /// BMS latent writer, present for `i4m` records.
     pub mla_bms_latent: Option<Program>,
     pub dense_ffn: Ffn,
@@ -113,9 +128,9 @@ pub(crate) struct LingPrograms {
 
 impl Phase {
     fn all(&self) -> impl Iterator<Item = &Program> {
-        [&self.kda_core, &self.kda_qkv, &self.kda_fg, &self.kda_o, &self.kda_beta, &self.mla_qkv_a, &self.mla_q_b,
+        [&self.norm, &self.kda_core, &self.kda_member, &self.kda_o, &self.kda_beta, &self.mla_qkv_a, &self.mla_q_b,
             &self.mla_rank_norm_pack, &self.mla_q_absorb, &self.mla_attention, &self.mla_gate_uv, &self.mla_o,
-            &self.mla_gate, &self.dense_ffn.gate_up, &self.dense_ffn.down, &self.shared_ffn.gate_up,
+            &self.mla_gate, &self.router, &self.dense_ffn.gate_up, &self.dense_ffn.down, &self.shared_ffn.gate_up,
             &self.shared_ffn.down].into_iter().chain(&self.mla_bms_latent).chain(&self.ffn_activation)
     }
 }
@@ -183,9 +198,9 @@ impl Names<'_> {
                 down: pending(fp8(width, hidden, capacity, partial, live)) }
         };
         Ok(Phase {
+            norm: pending(format!("{}_rmsnorm_h{hidden}{live_suffix}", self.family)),
             kda_core: exported(ProjectedKda::ling3_program_name(self.kda_heads, capacity, self.state, live)?),
-            kda_qkv: exported(fp8(hidden, 3 * kda_width, capacity, ProjectionOutput::Bf16, live)),
-            kda_fg: exported(fp8(hidden, 2 * kda_width, capacity, ProjectionOutput::Bf16, live)),
+            kda_member: exported(fp8(hidden, kda_width, capacity, ProjectionOutput::Bf16, live)),
             kda_o: exported(fp8(kda_width, hidden, capacity, partial, live)),
             kda_beta: exported(format!("{}_bf16_projection_k{hidden}_n{}{live_suffix}", self.family, self.kda_heads)),
             mla_qkv_a: exported(self.mla.qkv_a_fp8_program(decode, live)),
@@ -196,6 +211,8 @@ impl Names<'_> {
             mla_gate_uv: exported(self.mla.output_uv_program(batched, live)?),
             mla_o: exported(fp8(MLA_HEADS * cfg.v_head_dim, hidden, capacity, ProjectionOutput::Bf16, live)),
             mla_gate: exported(format!("{}_bf16_projection_k{hidden}_n{MLA_HEADS}{live_suffix}", FAMILIES[0])),
+            // Compensated FP32 logits: the plan records a layer-7 router near-tie.
+            router: pending(format!("{}_bf16_projection_k{hidden}_n{}_f32_comp{live_suffix}", self.family, cfg.experts)),
             mla_bms_latent: self.mla.bms_latent_program(live).map(exported),
             dense_ffn: ffn(cfg.dense_intermediate),
             shared_ffn: ffn(cfg.shared_intermediate),
@@ -224,6 +241,18 @@ pub(crate) fn programs(resolved: &Resolved, cfg: &Ling3Config) -> Result<LingPro
             names.state)?),
         bms,
     })
+}
+
+/// Refuse, naming each, the bound pending programs `package` lacks.
+pub(crate) fn require_exported(bound: &LingPrograms, package: &cuteafd_ffi::programs::Programs<'_>)
+    -> Result<(), ProgramError> {
+    let mut missing = Vec::new();
+    for program in bound.all() {
+        if program.pending() && package.spec_optional(program.name()).ok().flatten().is_none() {
+            missing.push(program.name().to_owned());
+        }
+    }
+    if missing.is_empty() { Ok(()) } else { Err(ProgramError::PendingExport(missing)) }
 }
 
 #[cfg(test)]
@@ -268,8 +297,9 @@ mod tests {
         let d = &p.decode;
         assert_eq!(d.kda_core.name(), "ling3_kda_core_m64");
         assert_eq!(p.kda_commit.name(), "ling3_kda_commit_m64");
-        assert_eq!(d.kda_qkv.name(), "native_attention_n24576_k4096_m64");
-        assert_eq!(d.kda_fg.name(), "native_attention_n16384_k4096_m64");
+        assert_eq!(d.kda_member.name(), "native_attention_n8192_k4096_m64");
+        assert_eq!(d.norm.name(), "ling3_rmsnorm_h4096");
+        assert_eq!(d.router.name(), "ling3_bf16_projection_k4096_n512_f32_comp");
         assert_eq!(d.kda_o.name(), "native_attention_n4096_k8192_m64");
         assert_eq!(d.kda_beta.name(), "ling3_bf16_projection_k4096_n64");
         assert_eq!(d.mla_qkv_a.name(), "native_attention_n2176_k4096_m64");
@@ -285,7 +315,8 @@ mod tests {
         assert_eq!(live.kda_core.name(), "ling3_kda_core_m64_live");
         assert_eq!(live.mla_attention.name(), "ling3_dense_mla_decode_h64_fp8_m64_live");
         assert_eq!(live.mla_rank_norm_pack.name(), "ling3_mla_rank_norm_pack_fp8_live");
-        assert_eq!(live.kda_qkv.name(), "native_attention_n24576_k4096_m64_live");
+        assert_eq!(live.kda_member.name(), "native_attention_n8192_k4096_m64_live");
+        assert_eq!(live.norm.name(), "ling3_rmsnorm_h4096_live");
         assert_eq!(live.kda_beta.name(), "ling3_bf16_projection_k4096_n64_live");
         let f = &p.prefill;
         assert_eq!(f.kda_core.name(), "ling3_kda_core_m4096");
@@ -312,8 +343,9 @@ mod tests {
         assert_eq!(d.kda_core.name(), "ling32_kda_core_m128_bf16");
         assert_eq!(p.kda_commit.name(), "ling32_kda_commit_m128_bf16");
         assert_eq!(p.prefill.kda_core.name(), "ling32_kda_core_m4096_bf16");
-        assert_eq!(d.kda_qkv.name(), "native_attention_n12288_k4096_m128");
-        assert_eq!(d.kda_fg.name(), "native_attention_n8192_k4096_m128");
+        assert_eq!(d.kda_member.name(), "native_attention_n4096_k4096_m128");
+        assert_eq!(d.router.name(), "ling32_bf16_projection_k4096_n512_f32_comp");
+        assert_eq!(d.norm.name(), "ling32_rmsnorm_h4096");
         assert_eq!(d.kda_o.name(), "native_attention_n4096_k4096_m128_f32");
         assert_eq!(d.kda_beta.name(), "ling32_bf16_projection_k4096_n32");
         // One whole owner per MLA layer: 64 heads, BF16 output, no partial.
@@ -348,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn every_exported_name_is_in_the_exporter_and_only_the_ffn_is_pending() -> anyhow::Result<()> {
+    fn every_exported_name_is_in_the_exporter_and_only_ffn_norm_and_router_are_pending() -> anyhow::Result<()> {
         let cfg = cfg();
         for ranks in [1, 2] {
             for rows in [64, 128] {
@@ -359,7 +391,8 @@ mod tests {
                         for program in p.all() {
                             let ffn = [&p.decode, &p.prefill].into_iter().chain(&p.live).any(|phase|
                                 [&phase.dense_ffn.gate_up, &phase.dense_ffn.down, &phase.shared_ffn.gate_up,
-                                    &phase.shared_ffn.down].contains(&program) || phase.ffn_activation.contains(program));
+                                    &phase.shared_ffn.down, &phase.norm, &phase.router].contains(&program)
+                                    || phase.ffn_activation.contains(program));
                             assert_eq!(program.pending(), ffn, "{program:?}");
                             if !program.pending() {
                                 assert!(exporter_knows(program.name()), "{program:?} ({ranks} ranks, m{rows}, {record})");
