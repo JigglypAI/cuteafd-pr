@@ -284,8 +284,8 @@ def kimik3_context_live_programs(decode_rows: int, max_context: int, kv_caches=(
     ]
     for rows in _decode_caps(decode_rows):
         routes = [kimi_mla.kimi_context_heads_per_tile(rows=r) for r in range(1, rows + 1)]
-        if any(tile not in tiles for tile in routes):
-            raise ValueError("Kimi context tile policy requires an unexported tile")
+        if not routes or any(tile != 8 for tile in routes):
+            raise ValueError("Kimi Context tile policy must be constant t8")
         for cache, cache_suffix in caches:
             for begin in (0, 48):
                 for tile in tiles:

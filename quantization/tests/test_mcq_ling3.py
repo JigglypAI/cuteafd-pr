@@ -259,16 +259,18 @@ def test_fp8_dequantization_peaks_at_one_fp32_matrix(rows, columns):
 
 
 def test_numerics_switches_carry_the_reference_names_and_defaults():
-    """The provisional L1b choices, named as the L1 reference names them (#497 ``sources.NUMERICS_DOC``)."""
+    """The choices frozen by L1b (#514), named as the L1 reference names them (``sources.NUMERICS_DOC``)."""
     assert ops.Numerics().as_dict() == dict(
-        swiglu_limit="vllm", kda_gate="lower_bound", kda_beta="f32", kda_conv_round="f32", kda_l2_eps=1e-6,
-        kda_onorm_eps="config", kda_onorm_gate="sigmoid", mla_norm_round="f32", rope_pairing="interleaved",
-        mla_softmax_scale="qk_head_dim", mla_gate_input="normed", mla_gate_round="f32")
+        swiglu_limit="vllm", kda_gate="lower_bound", kda_beta="f32", kda_conv_round="bf16", kda_l2_eps=1e-6,
+        kda_qk_round="bf16", kda_onorm_eps="config", kda_onorm_gate="sigmoid", mla_norm_round="f32",
+        rope_pairing="interleaved", rope_phase_round="bf16", mla_softmax_scale="qk_head_dim",
+        mla_gate_input="normed", mla_gate_round="bf16")
     choices = {name: row[1] for name, row in ops.NUMERICS_DOC.items()}
     assert choices == dict(
         swiglu_limit=("vllm", "none"), kda_gate=("lower_bound", "softplus"), kda_beta=("f32", "bf16"),
-        kda_conv_round=("f32", "bf16"), kda_l2_eps=None, kda_onorm_eps=None, kda_onorm_gate=("sigmoid", "silu"),
-        mla_norm_round=("f32", "bf16"), rope_pairing=("interleaved", "half"), mla_softmax_scale=None,
+        kda_conv_round=("f32", "bf16"), kda_l2_eps=None, kda_qk_round=("f32", "bf16"), kda_onorm_eps=None,
+        kda_onorm_gate=("sigmoid", "silu"), mla_norm_round=("f32", "bf16"), rope_pairing=("interleaved", "half"),
+        rope_phase_round=("f32", "bf16"), mla_softmax_scale=None,
         mla_gate_input=("normed", "residual"), mla_gate_round=("f32", "bf16"))
     for bad in (dict(swiglu_limit="hf"), dict(kda_l2_eps=0), dict(kda_beta="fp32"), dict(mla_softmax_scale=True)):
         with pytest.raises(ValueError, match="numerics"):
@@ -282,12 +284,20 @@ def test_numerics_switches_agree_with_the_l1_reference_once_it_is_importable():
     for name, row in ops.NUMERICS_DOC.items():
         assert reference.NUMERICS_DOC[name][:2] == row[:2], name
     assert reference.NUMERICS_DOC.keys() - ops.NUMERICS_DOC.keys() == {"mrope_layout", "mtp_main_hidden", "mtp_concat"}
+    assert reference.NUMERICS_FROZEN.startswith("L1b #514")
+    assert ops.Numerics().as_dict() == {name: value for name, value in reference.Numerics().as_dict().items()
+                                        if name in ops.NUMERICS_DOC}
 
 
-KDA_SWITCHES = [dict(kda_gate="softplus"), dict(kda_beta="bf16"), dict(kda_conv_round="bf16"), dict(kda_l2_eps=1e-2),
-                dict(kda_onorm_eps=1e-2), dict(kda_onorm_gate="silu")]
-MLA_SWITCHES = [dict(mla_norm_round="bf16"), dict(rope_pairing="half"), dict(mla_softmax_scale=0.5),
-                dict(mla_gate_input="residual"), dict(mla_gate_round="bf16")]
+# The formula oracles below are plain float64: they are compared with every rounding point left in F32.
+# (The frozen defaults round four values to BF16 as the upstream backend does.)
+UNROUNDED = dict(kda_conv_round="f32", kda_qk_round="f32", rope_phase_round="f32", mla_gate_round="f32")
+
+
+KDA_SWITCHES = [dict(kda_gate="softplus"), dict(kda_beta="bf16"), dict(kda_conv_round="f32"), dict(kda_l2_eps=1e-2),
+                dict(kda_qk_round="f32"), dict(kda_onorm_eps=1e-2), dict(kda_onorm_gate="silu")]
+MLA_SWITCHES = [dict(mla_norm_round="bf16"), dict(rope_pairing="half"), dict(rope_phase_round="f32"),
+                dict(mla_softmax_scale=0.5), dict(mla_gate_input="residual"), dict(mla_gate_round="f32")]
 
 
 def test_every_switch_changes_only_the_operator_it_names(blocks):
@@ -354,19 +364,19 @@ def test_kda_block_is_the_lower_bound_gated_delta_rule(blocks, tokens):
     o = o * torch.rsqrt(o.square().mean(-1, keepdim=True) + 1e-6) * w[a + "o_norm.weight"].double()
     o = o * (x @ w[a + "g_proj.weight"].T).reshape(tokens, heads, dim).sigmoid().double()
     expected = o.reshape(tokens, heads * dim) @ w[a + "o_proj.weight"].double().T
-    actual = ops.kda_attention(x, w, c, ops.Numerics())
+    actual = ops.kda_attention(x, w, c, ops.Numerics(**UNROUNDED))
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual.double(), expected, rtol=2e-3, atol=2e-4)
     # Causal: a prefix gives the prefix of the output.
     if tokens > 64:
-        torch.testing.assert_close(ops.kda_attention(x[:70], w, c, ops.Numerics()), actual[:70], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(ops.kda_attention(x[:70], w, c, ops.Numerics(**UNROUNDED)), actual[:70], rtol=1e-4, atol=1e-5)
 
 
 def test_mla_block_is_gated_causal_softmax_attention_with_rotary_on_the_rope_dims(blocks, monkeypatch):
     c, built = blocks
     w, raw = built[2].w, hidden(300)
     x = ops.rms_norm(raw, w["input_layernorm.weight"], 1e-6)
-    actual = ops.mla_attention(x, w, c, ops.Numerics(), raw)
+    actual = ops.mla_attention(x, w, c, ops.Numerics(**UNROUNDED), raw)
     a, tokens, heads = "attention.", 300, 2
     q = ops.rms_norm(x @ w[a + "q_a_proj.weight"].T, w[a + "q_a_layernorm.weight"], 1e-6) @ w[a + "q_b_proj.weight"].T
     q = q.reshape(tokens, heads, 32).double()
@@ -390,8 +400,8 @@ def test_mla_block_is_gated_causal_softmax_attention_with_rotary_on_the_rope_dim
     torch.testing.assert_close(actual.double(), expected, rtol=1e-3, atol=1e-5)
     # The row tile is orchestration of independent rows; causality holds across tiles.
     monkeypatch.setattr(ops, "ATTENTION_ROWS", 7)
-    torch.testing.assert_close(ops.mla_attention(x, w, c, ops.Numerics(), raw), actual, rtol=1e-4, atol=1e-6)
-    torch.testing.assert_close(ops.mla_attention(x[:40], w, c, ops.Numerics(), raw[:40]), actual[:40], rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(ops.mla_attention(x, w, c, ops.Numerics(**UNROUNDED), raw), actual, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(ops.mla_attention(x[:40], w, c, ops.Numerics(**UNROUNDED), raw[:40]), actual[:40], rtol=1e-4, atol=1e-6)
 
 
 def test_router_is_group_limited_and_the_candidates_stay_in_the_tokens_groups(blocks):

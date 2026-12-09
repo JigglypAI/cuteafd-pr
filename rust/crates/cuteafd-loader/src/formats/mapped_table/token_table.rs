@@ -161,6 +161,7 @@ impl TokenTableLookahead {
         Ok(Self { table, planner })
     }
     pub fn table(&self) -> &Arc<TokenTable> { &self.table }
+    pub fn decode_hint_tokens(&self) -> usize { self.planner.decode_hint_tokens() }
     /// Read ahead a prompt's rows (`source`, from absolute position `start`) in its units.
     pub fn start(&self, tag: u64, start: u64, source: Box<dyn RowSource>, units: UnitPlan) -> LookaheadHandle {
         self.planner.start(tag, start, source, units)

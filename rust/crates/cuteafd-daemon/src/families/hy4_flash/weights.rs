@@ -281,6 +281,8 @@ impl Hy4EngramHost {
         self.lookahead.start(tag, start, initial_tail, tokens, units)
     }
 
+    pub(crate) fn decode_hint_tokens(&self) -> usize { self.lookahead.decode_hint_tokens() }
+
     /// Non-blocking decode/verify prefetch across all 4 Engram layers as soon as candidate tokens exist.
     pub(crate) fn prefetch_decode(&self, members: &[([u32; 2], &[u32])]) -> Result<()> {
         self.lookahead.decode(members)

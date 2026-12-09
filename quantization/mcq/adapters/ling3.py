@@ -9,7 +9,7 @@ An MC recipe (any core width) is refused.
 No vendor module can be imported for this family (the upstream modeling file is remote code), so
 the inventory is audited against the exact tensor contract derived from ``config.json`` and the
 block arithmetic is ``ling3_ops``: FP32, formula for formula the L1 reference (#497), with its
-open numerical switches (``Adapter.numerics``) provisional until L1b (#514) freezes them.
+numerical switches (``Adapter.numerics``) frozen by L1b (#514).
 
 Units, in causal order: ``embed`` (embedding, vision tower, projector), ``layer-00`` ..
 ``layer-NN`` (decoder layers), ``head`` (final norm and vocabulary head) and ``layer-<N+1>``
@@ -234,7 +234,7 @@ class Adapter:
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
     numerics = ops.Numerics()
-    """The provisional L1b switches of the calibration forward; part of the numeric identity."""
+    """The L1b-frozen switches of the calibration forward; part of the numeric identity."""
     candidate_gamma_contract = grouped.CANDIDATE_GAMMA_CONTRACT
     """How low-row recovery picks candidates for this group-limited router; the writer records it
     with every expert's selection, and it is part of the numeric identity."""
