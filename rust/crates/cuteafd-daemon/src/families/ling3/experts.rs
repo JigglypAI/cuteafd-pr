@@ -7,9 +7,10 @@
 //! expert is added in the reduce (`delta = shared + sum of partials`), never
 //! scaled by `routed_scaling_factor` (applied inside the router weights).
 //!
-//! Ling's coordinator has no expert-input quantizer program, so both homes
-//! take BF16 rows: Spark ingress `Bf16` or `Native`, and RTX owners that read
-//! BF16 (FP8 MoE). An FP8-K32 owner or ingress is refused naming what it needs.
+//! Both homes take BF16 rows: Spark ingress `Bf16` or `Native`, and RTX owners
+//! that read BF16 (FP8 MoE). The FP8-K32 wire (`{ling3,ling32}_expert_input_quant`)
+//! needs a wire plane and a quantize step before the send; until that lands an
+//! FP8-K32 owner or ingress is refused naming it.
 use crate::shared::{
     experts::{rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer}, staging::RouteStaging},
     spark_intake::SparkLink,
@@ -24,11 +25,11 @@ use std::ffi::c_void;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExpertsError {
-    #[error("Ling Spark ingress {0:?} needs a ling3 expert-input quantizer the exporter does not provide; \
-        Ling sends BF16 rows (ingress bf16 or native)")]
+    #[error("Ling Spark ingress {0:?} needs the FP8-K32 wire plane and the expert_input_quant step, which \
+        the engine does not wire yet; Ling sends BF16 rows (ingress bf16 or native)")]
     Ingress(SparkIngress),
-    #[error("Ling RTX expert owner reads FP8 K32 wire rows, which need a ling3 expert-input quantizer; \
-        Ling onboards BF16-input (FP8 MoE) owners")]
+    #[error("Ling RTX expert owner reads FP8-K32 wire rows, which need the engine's expert_input_quant step \
+        (not wired yet); Ling onboards BF16-input (FP8 MoE) owners")]
     Wire,
     #[error("Ling routed layer {0} has neither an RTX-onboarded owner nor a Spark link")]
     Unowned(usize),
