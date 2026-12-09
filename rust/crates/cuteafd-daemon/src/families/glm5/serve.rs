@@ -700,6 +700,8 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     let gpu_turn = media.encoder().gpu_turn();
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
+    // The first sample exists before readiness, so the stats never lack host_cache.
+    publish(stats, requests, generated_total, 0, 0, &cache, &reserve, 0);
     ready();
     crate::shared::api::run_scheduler(|| {
     loop {
