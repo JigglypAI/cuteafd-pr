@@ -1060,7 +1060,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     kv.ergo, set.gqa, set.swa)?;
             }
             "inkling2" | "inkling2_mini" => {
-                kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
+                kv.inkling = set.gqa.map(|format| if family == "inkling2_mini" {
+                    cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms(format)
+                } else { cuteafd_core::GqaRowServingLayout::resolve(format) }).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
@@ -3089,6 +3091,18 @@ mod tests {
         args.gqa_kv_cache = Some(GqaKvFormat::uniform(KvPrecision::Bf16));
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
         assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Bf16);
+    }
+
+    #[test]
+    fn mini_bms_resolves_only_unrotated_opt_in_values() {
+        for value in ["i4m","i8:i4m"] {
+            let kv = resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).unwrap();
+            assert_eq!(kv.inkling.to_string(), value);
+            assert!(resolved_kv("inkling2", &[("GQA_KV_CACHE",value)]).is_err());
+        }
+        for value in ["i4mr","i8:i4mr"] {
+            assert!(resolved_kv("inkling2_mini", &[("GQA_KV_CACHE",value)]).is_err());
+        }
     }
 
     #[test]
