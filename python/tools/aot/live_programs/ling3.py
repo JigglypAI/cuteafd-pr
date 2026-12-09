@@ -60,6 +60,7 @@ EXACT_ONLY_OPS = frozenset({
     "mla_bms_open_write",
     "mla_bms_seal",
     "mla_bms_seal_from",
+    "expert_input_quant",
 })
 
 

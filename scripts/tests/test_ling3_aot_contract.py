@@ -472,10 +472,24 @@ def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
     # programs() carries the FFN glue by default; include_ffn=False restores the attention-only list.
     full = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False)}
     attention_only = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False, include_ffn=False)}
-    assert full - attention_only == set(COORDINATOR_FFN_EXPECTED[1])
+    assert full - attention_only == set(COORDINATOR_FFN_EXPECTED[1]) | {"ling3_expert_input_quant"}
     assert not set(exporter.MILESTONE1_CENSUS_PROGRAMS) & (full - attention_only), "census profile unchanged"
     with pytest.raises(ValueError, match="tp must be 1 or 2"):
         exporter.coordinator_ffn_programs(tp=4)
+
+
+def test_ling3_expert_wire_quantizer_is_exact_hidden_k32_without_twin(ling3_env):
+    exporter, live, _ = ling3_env
+    for tp, family in ((1, "ling3"), (2, "ling32")):
+        entries = exporter.expert_wire_programs(tp=tp)
+        assert [(f, s, op) for f, s, op, *_ in entries] == [(family, "expert_input_quant", "expert_input_quant")]
+        params = entries[0][3]
+        assert params == {"max_rows": 4096, "hidden": 4096, "row_bytes": 4096 + 128, "tp": tp}
+        assert live.ling3_live_twins(entries) == [], "the wire send runs outside graphs at the host row count"
+        names = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=tp, include_live=True)}
+        assert f"{family}_expert_input_quant" in names and f"{family}_expert_input_quant_live" not in names
+    with pytest.raises(ValueError, match="tp must be 1 or 2"):
+        exporter.expert_wire_programs(tp=3)
 
 
 FFN_FP8_SHAPES = {

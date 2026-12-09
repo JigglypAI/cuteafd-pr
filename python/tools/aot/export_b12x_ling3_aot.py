@@ -523,6 +523,32 @@ def _with_live_twin(
         ))
 
 
+def compile_expert_input_quant_aot():
+    """Hidden BF16 rows -> the shared FP8 K32 expert wire (E4M3 + UE8M0 K32, row 4224 bytes).
+
+    The same MXFP8 row producer Muse exports (``export_b12x_muse_aot.py``): Spark FP8-K32 ingress
+    and RTX owners reading K32 wire rows take it. It runs at the host live row count outside
+    decode graphs, so it has no ``*_live`` twin.
+    """
+    from b12x.integration.cuteafd._common import AotProgram, Operand, Scalar
+    from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
+    import torch
+
+    h = HIDDEN
+    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    return AotProgram(
+        name="expert_input_quant", compiled=compiled,
+        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+                  Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
+                  Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+        scalars=(Scalar("m"), Scalar("grid_x")),
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1},
+        doc=compile_expert_input_quant_aot.__doc__,
+    )
+
+
 def coordinator_ffn_programs(
     *,
     tp: int = 1,
@@ -627,6 +653,21 @@ def coordinator_ffn_programs(
     return entries
 
 
+def expert_wire_programs(*, tp: int = 1, prefill_rows: int = PREFILL_ROWS) -> list[tuple[str, str, str, dict[str, Any], partial]]:
+    """Return the hidden-row FP8 K32 expert-wire quantizer (exact, no ``*_live`` twin)."""
+    if tp not in (1, 2):
+        raise ValueError(f"Ling expert wire tp must be 1 or 2, got {tp!r}")
+    validate_export_capacities(prefill_rows=prefill_rows)
+    family = FAMILY if tp == 1 else TP2_FAMILY
+    return [(
+        family,
+        "expert_input_quant",
+        "expert_input_quant",
+        {"max_rows": prefill_rows, "hidden": HIDDEN, "row_bytes": HIDDEN + HIDDEN // 32, "tp": tp},
+        partial(compile_expert_input_quant_aot),
+    )]
+
+
 def fp8_projection_shapes(tps: Sequence[int] = (1,)) -> tuple[tuple[int, int, str], ...]:
     """Deduplicated native block-128 E4M3 ``(N, K, output)`` shapes for requested TP worlds."""
     seen: set[tuple[int, int, str]] = set()
@@ -723,6 +764,7 @@ def programs(
                 include_live=include_live,
             )
         )
+        entries.extend(expert_wire_programs(tp=tp, prefill_rows=prefill_rows))
     return entries
 
 
@@ -767,7 +809,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-bf16-state", action="store_true", help="omit optional BF16 KDA state programs")
     parser.add_argument("--no-live", action="store_true", help="omit zero-waste *_live decode twins")
     parser.add_argument("--no-bf16-projections", action="store_true", help="omit BF16 b_proj/g_proj programs")
-    parser.add_argument("--no-ffn", action="store_true", help="omit coordinator SwiGLU/RMSNorm/router programs")
+    parser.add_argument("--no-ffn", action="store_true", help="omit coordinator SwiGLU/RMSNorm/router and expert-wire programs")
     parser.add_argument("--seq-ctas", type=int, default=DEFAULT_SEQ_CTAS)
     parser.add_argument("--prefill-rows", type=int, default=PREFILL_ROWS)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
