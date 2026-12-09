@@ -1469,6 +1469,22 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_prefix_marks_are_explicit_and_default_off_in_both_commands() {
+        use clap::Parser;
+        for flag in [false, true] {
+            let extra = flag.then_some("--qwen4-moe-prefix-draft");
+            let super::Commands::Plan(plan) = super::Cli::try_parse_from(
+                ["cuteafd", "plan", "/model"].into_iter().chain(extra))
+                .unwrap().command else { panic!("expected plan"); };
+            assert_eq!(plan.qwen4_moe_prefix_draft, flag);
+            let super::Commands::ServeQwen4(serve) = super::Cli::try_parse_from(
+                ["cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(extra)).unwrap().command else { panic!("expected Qwen4 serve"); };
+            assert_eq!(serve.qwen4_moe_prefix_draft, flag);
+        }
+    }
+
+    #[test]
     fn plan_mimo_prefix_marks_stay_experimental_and_off() {
         use clap::{CommandFactory, Parser};
         let super::Commands::Plan(args) = super::Cli::try_parse_from(

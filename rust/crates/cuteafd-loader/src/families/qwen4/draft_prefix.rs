@@ -807,6 +807,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit real installed target/draft and sealed placement kit forecast; CPU only"]
+    fn published_qwen560_warm_forecast_charges_combined_device_and_host_marks() -> Result<()> {
+        use crate::plan::{self, PlanOptions, ExpertPlacement, MediaMode, layout::LayoutOptions, spec::DraftOwnership};
+        use cuteafd_core::memory_layout::Category;
+        let home = PathBuf::from(std::env::var("CUTEAFD_QWEN560_HF_HOME")?);
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN560_PROGRAMS")?);
+        let snapshot = crate::model_cache_dir(&home, TARGET_MODEL).join("snapshots").join(TARGET_REVISION);
+        let draft = crate::model_cache_dir(&home, MODEL_ID).join("snapshots").join(REVISION);
+        let layout = LayoutOptions {
+            rtx_bytes: vec![96 << 30], host_memory: Some((256 << 30, 220 << 30)),
+            context_tokens: 32_768, pool_tokens: Some(32_768), concurrency: 4, prefill_rows: 4096,
+            prefill_waves: 1, decode_graphs: false, native_mtp_layers: 0, mimo_prefix_entries: 32,
+            host_cache_bytes: None, workspace_manifest: Some(manifest), qwen4_moe_drafter_snapshot: Some(draft),
+            qwen4_moe_warm_hf_home: None, ..Default::default()
+        };
+        let options = |warm: bool| PlanOptions { placement: ExpertPlacement::Local, vision: MediaMode::Off,
+            audio: MediaMode::Off, draft_ownership: Some(DraftOwnership::None), layout: Some(LayoutOptions {
+                qwen4_moe_warm_hf_home: warm.then(|| home.clone()), ..layout.clone()
+            }), ..Default::default() };
+        let cold = plan::plan(&snapshot, &options(false))?;
+        let warm = plan::plan(&snapshot, &options(true))?;
+        for report in [&cold, &warm] {
+            ensure!(report.placement_supported && report.solver_placement.is_some(),
+                "installed Qwen4 forecast refused: {:?}", report.hints);
+        }
+        let cold_host = cold.host_ledger.as_ref().context("cold forecast host ledger")?.host_budget_bytes;
+        let warm_host = warm.host_ledger.as_ref().context("warm forecast host ledger")?.host_budget_bytes;
+        assert!(warm_host > cold_host);
+        let prefix = |report: &plan::PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+            .filter(|i| i.category == Category::Prefix).map(|i| i.bytes).sum::<u64>();
+        assert!(prefix(&warm) > prefix(&cold));
+        assert_eq!(cold.memory_layout.as_ref().unwrap().pool_tokens, warm.memory_layout.as_ref().unwrap().pool_tokens);
+        println!("forecast raw prefix owner {} -> {}; host quota {} -> {}", prefix(&cold), prefix(&warm), cold_host, warm_host);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "explicit real pinned target and drafter identity; header-only, no weights loaded"]
     fn published_qwen560_warm_launch_witness_binds_actual_target_and_draft() -> Result<()> {
         let home = PathBuf::from(std::env::var("CUTEAFD_QWEN560_HF_HOME")?);

@@ -7161,13 +7161,21 @@ mod tests {
             dir.path().join("config.json"),
             include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
         ).unwrap();
-        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE, DRAFT_KV_CACHE]);
+        assert_eq!(kv_cache_keys("qwen4"), &[GQA_KV_CACHE]);
         for choice in ["fp8", "bf16", "i8", "i8:i4", "i4"] {
             assert_eq!(resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", choice)]).unwrap().qwen.to_string(), choice);
         }
-        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE"] {
             assert!(resolved_kv("qwen4_moe", &[(foreign, "fp8")]).is_err(), "qwen4_moe must refuse {foreign}");
         }
+        for (choice, expected) in [("fp8", cuteafd_core::GqaPlaneKvLayout::Fp8),
+            ("i8", cuteafd_core::GqaPlaneKvLayout::I8), ("bf16", cuteafd_core::GqaPlaneKvLayout::Bf16)] {
+            assert_eq!(resolved_kv_with("qwen4_moe", &[("DRAFT_KV_CACHE", choice)], K2Serving::BUILD)
+                .unwrap().draft_kv_cache, expected);
+        }
+        assert!(resolved_kv("qwen4_moe", &[("DRAFT_KV_CACHE", "i4")]).is_err());
+        assert!(resolved_kv("qwen4", &[("DRAFT_KV_CACHE", "fp8")]).is_err());
         let cfg = std::collections::BTreeMap::new();
         let mut auto_req = args(dir.path(), 0, false);
         auto_req.rtx = 1;
@@ -7196,6 +7204,10 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
+        assert!(!draft_req.qwen4_moe_prefix_draft);
+        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &warm_cfg).unwrap();
+        assert!(draft_req.qwen4_moe_prefix_draft);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
