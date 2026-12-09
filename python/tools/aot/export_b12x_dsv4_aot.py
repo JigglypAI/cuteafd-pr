@@ -2346,6 +2346,8 @@ def kimi_context_kv_variants(decode_rows: int, max_context: int, kv_caches, *, g
     Geometries are built at compile time (the listing needs no K2 kernels)."""
     from b12x.integration.cuteafd import context_split, kimi_mla
     routes = [kimi_mla.kimi_context_heads_per_tile(rows=rows) for rows in range(1, decode_rows + 1)]
+    if not routes or any(tile != 8 for tile in routes):
+        raise ValueError("Kimi Context tile policy must be constant t8")
 
     def partial(kv_cache, begin, tile):
         program = kimi_mla.compile_kimi_mla_partial_aot(
@@ -2613,8 +2615,8 @@ def kimi_context_programs(decode_rows: int, max_context: int):
     from b12x.integration.cuteafd import context_split, kimi_mla
     tiles = (8, 16)
     routes = [kimi_mla.kimi_context_heads_per_tile(rows=rows) for rows in range(1, decode_rows + 1)]
-    if any(tile not in tiles for tile in routes):
-        raise ValueError("Kimi context tile policy requires an unexported tile")
+    if not routes or any(tile != 8 for tile in routes):
+        raise ValueError("Kimi Context tile policy must be constant t8")
 
     def partial(g, begin, tile):
         program = kimi_mla.compile_kimi_mla_partial_aot(

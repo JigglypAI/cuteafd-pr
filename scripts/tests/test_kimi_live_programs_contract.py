@@ -82,7 +82,7 @@ def kimi_env(monkeypatch):
         sparse_mla_row_chunk_size=64,
     )
     package.kimi_mla.KimiMlaGeometry = lambda **kw: KimiGeometry(**kw)
-    package.kimi_mla.kimi_context_heads_per_tile = lambda *, rows: 8 if rows < 4 else 16
+    package.kimi_mla.kimi_context_heads_per_tile = lambda *, rows: 8
     for fn in ("compile_kimi_index_topk_aot", "compile_kimi_context_index_topk_aot"):
         setattr(
             package.kimi_dsa,
@@ -177,7 +177,7 @@ def test_kimik3_full_catalog_stems_unique_decode_only_and_every_thunk_passes_liv
             assert kw.get("live_rows") is True, f"{stem} compiler missing live_rows=True"
             if op == "mla_partial":
                 assert kw.get("device_splits") is True
-                assert len(result.geometry["context_heads_per_tile"]) == kw["max_rows"]
+                assert result.geometry["context_heads_per_tile"] == [8] * kw["max_rows"]
             if op in ("index_topk", "scored_index_topk"):
                 assert result.geometry["max_rows"] == kw["max_rows"]
                 assert result.geometry["max_pages"] == kw["max_pages"]
@@ -402,6 +402,15 @@ def test_kimik3_context_split_only_emits_only_context_live(kimi_env):
     assert "kimik3_mla_partial_fp8_h0_t8_m64_live" in stems
     assert "kimik3_mla_partial_h48_t16_m128_live" in stems
     assert all(s == "kimik3_lse_combine2_live" or s.startswith("kimik3_mla_partial") for s in stems)
+
+
+@pytest.mark.parametrize("policy", [lambda *, rows: 8 if rows < 4 else 16, lambda *, rows: 16])
+def test_kimik3_context_live_rejects_nonconstant_t8(kimi_env, monkeypatch, policy):
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package.kimi_mla, "kimi_context_heads_per_tile", policy)
+    ctx = _ctx(("kimik3",), dense_families=(), context_split_only=True)
+    with pytest.raises(ValueError, match="constant t8"):
+        live_programs.append_live_programs([], ("kimik3",), ctx)
 
 
 def test_kimik3_integer_kv_variants_follow_k2_naming(kimi_env):

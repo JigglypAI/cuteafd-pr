@@ -126,6 +126,11 @@ impl<'a> Programs<'a> {
                 let geometry = &programs.spec(&name)?.geometry;
                 ensure!(geometry["heads_per_tile"] == tile, "Kimi context partial tile differs");
                 let policy = cuteafd_loader::families::kimi_k3::context::TilePolicy::from_geometry_rows(geometry, decode_cap)?;
+                if let Some(live) = programs.spec_optional(&format!("{name}_live"))? {
+                    ensure!(live.geometry["heads_per_tile"] == tile
+                        && cuteafd_loader::families::kimi_k3::context::TilePolicy::from_geometry_rows(&live.geometry, decode_cap)? == policy,
+                        "Kimi Context live partial tile policy differs");
+                }
                 ensure!(tiles.as_ref().is_none_or(|expected| *expected == policy),
                     "Kimi context partial tile policies differ");
                 tiles = Some(policy);
@@ -1034,7 +1039,7 @@ mod tests {
                 programs.push(serde_json::json!({
                     "name":format!("kimik3_mla_partial{tag}_h{head}_t{tile}_m64"),
                     "geometry":{"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
-                        "heads_per_tile":tile,"context_heads_per_tile":(1..=64).map(|rows| if rows < 4 {8} else {16}).collect::<Vec<_>>()},
+                        "heads_per_tile":tile,"context_heads_per_tile":vec![8; 64]},
                     "scratch_bytes_at_capacity":{"scratch":64*48*16*(512*2+4)}}));
             }}
             programs.extend([serde_json::json!({"name":"kimik3_lse_combine2"}),
@@ -1217,7 +1222,7 @@ mod tests {
             },
         });
         let partial_entries = |decode_cap: usize| -> Vec<serde_json::Value> {
-            let routes: Vec<usize> = (1..=decode_cap).map(|r| if r < 4 { 8 } else { 16 }).collect();
+            let routes: Vec<usize> = vec![8; decode_cap];
             let n = decode_cap * 48 * 16;
             let scratch = (n * 512 * 2).div_ceil(1024) * 1024 + n * 4;
             let mut out = Vec::new();
@@ -1285,6 +1290,31 @@ mod tests {
                 }
                 entries
             };
+
+            if !dsa {
+                // A valid base and live package must bind the exact same tile
+                // for every row width; reject a single mixed-table twin.
+                for cap in [64usize, 128] {
+                    let entries = build_manifest(cap, cap as u32, serde_json::json!({}));
+                    fixture.register_programs(&library, &entries)?;
+                    let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": entries}))?;
+                    let loaded = Programs::load_for_config_rows(&programs, format, cfg, cap, cap)?;
+                    for rank in 0..2 {
+                        for width in 1..=cap {
+                            assert!(std::ptr::eq(loaded.partial(1, rank)?, loaded.partial(width, rank)?));
+                        }
+                    }
+                    for live in [false, true] {
+                        let mut mixed = build_manifest(cap, cap as u32, serde_json::json!({}));
+                        let name = format!("kimik3_mla_partial{tag}_h0_t8_m{cap}{}", if live { "_live" } else { "" });
+                        let entry = mixed.iter_mut().find(|entry| entry["name"] == name).unwrap();
+                        entry["geometry"]["context_heads_per_tile"][cap - 1] = 16.into();
+                        fixture.register_programs(&library, &mixed)?;
+                        let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs": mixed}))?;
+                        assert!(Programs::load_for_config_rows(&programs, format, cfg, cap, cap).is_err());
+                    }
+                }
+            }
 
             // (a) Undersized (cap=64 < max_bucket=128) and scratch-declaring combine_live both
             // load cleanly without aborting startup, while missing_live() reports them and fails
