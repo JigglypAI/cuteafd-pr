@@ -447,9 +447,13 @@ impl<'a> ProductionInput<'a> {
         let rope = rope_tables(cfg, context).map_err(anyhow_refusal)?.allocation_bytes;
         let decode_rows_usize = usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Muse decode rows"))?;
         // BMS full pages: each rank's open-page staging, seal list and launch rows (RFC #402 C8).
-        let bms = crate::families::muse_spark::cache::MuseBmsPlan::new(cfg, &cache, slots_usize, decode_rows_usize, unit_rows)
-            .map_err(|error| invalid(&error.to_string()))?
-            .map(|plan| plan.owners()).transpose().map_err(|error| invalid(&error.to_string()))?;
+        let span_rows = usize::try_from(prefill.span_rows).map_err(|_| Refusal::Overflow("Muse prefill span"))?;
+        if cache.full_format.bms_layout().is_some() && unit_rows.checked_mul(waves) != Some(span_rows) {
+            return Err(invalid("Muse BMS prefill span differs from unit rows x waves"));
+        }
+        let bms_plan = crate::families::muse_spark::cache::MuseBmsPlan::new(cfg, &cache, slots_usize, decode_rows_usize, unit_rows, span_rows)
+            .map_err(|error| invalid(&error.to_string()))?;
+        let bms = bms_plan.map(|plan| plan.owners()).transpose().map_err(|error| invalid(&error.to_string()))?;
         let attention_scratch = crate::families::muse_spark::lane::attention_scratch_for_formats(
             cfg, gpus, decode_rows_usize, full_format, sliding_format)
             .map_err(anyhow_refusal)? as u64;
@@ -565,6 +569,12 @@ impl<'a> ProductionInput<'a> {
             for (kind, owner) in BMS_OWNERS.iter().zip(bms.iter().flatten()) {
                 components.extend(buffer(format!("muse.kv_bms.{gpu}.{kind}"), location, owner.bytes,
                     Lifetime::RESIDENT, BMS_OWNER_CATEGORY, &owner.name, maximum_pages));
+            }
+            if let Some(plan) = bms_plan {
+                for (kind, bytes) in [("prefill", plan.seal_list.prefill_bytes), ("commit", plan.seal_list.commit_bytes)] {
+                    components.extend(buffer(format!("muse.kv_bms.{gpu}.seal_upload.{kind}"), Location::PINNED, bytes,
+                        Lifetime::RESIDENT, Category::Staging, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER, maximum_pages));
+                }
             }
             // Full layers page complete payload+scale records (and a BMS page's block-mean
             // headers): the only pool slope, split across a head-split pair like every other
@@ -1390,11 +1400,17 @@ mod contract_tests {
                         .map(|owner| (owner.group.clone(), owner.bytes)).unwrap();
                     let launch = unit_rows as usize;
                     assert_eq!(owner("staging"), ("kv bms open pages".into(), (slots as usize * 16 * 64 * channels * 2) as u64));
-                    assert_eq!(owner("seal_list"), ("kv bms seal list".into(), ((slots as usize + launch / 64) * 16) as u64));
+                    assert_eq!(owner("seal_list"), ("kv bms seal list".into(), ((2 * slots as usize + launch / 64) * 8) as u64));
                     assert_eq!(owner("launch_rows"), ("kv bms launch rows".into(), (launch * channels * 2) as u64));
-                    let plan = MuseBmsPlan::new(&cfg, &cache, slots as usize, decode_rows, launch)?.unwrap();
+                    let plan = MuseBmsPlan::new(&cfg, &cache, slots as usize, decode_rows, launch, launch)?.unwrap();
                     assert_eq!(plan.owners()?.map(|owner| owner.bytes),
                         [owner("staging").1, owner("seal_list").1, owner("launch_rows").1]);
+                    for (kind, bytes) in [("prefill", plan.seal_list.prefill_bytes), ("commit", plan.seal_list.commit_bytes)] {
+                        let id = format!("muse.kv_bms.{rank}.seal_upload.{kind}");
+                        let mirror = one.allocations.iter().find(|owner| owner.id == id).unwrap();
+                        assert_eq!((mirror.location, mirror.bytes, mirror.group.as_str()),
+                            (Location::PINNED, bytes, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER));
+                    }
                     // Marks grow by exactly the open-page segment (charged with dma-buf alignment).
                     assert_eq!(read(&one, &format!("muse.marks.{rank}")), Some(mark_arena_bytes(state.mark_bytes(), 3)?));
                     assert_eq!(state.mark_bytes() - k1_state.mark_bytes(), (64 * channels * 2 * 16) as u64);
