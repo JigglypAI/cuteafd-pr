@@ -793,6 +793,14 @@ pub struct PlanInput {
     census: OnceLock<ReportCensus>,
 }
 
+type GlobalManifestSlots<T> =
+    OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Arc<Mutex<Option<Arc<T>>>>>>>;
+
+fn global_manifest_slot<T>(map: &GlobalManifestSlots<T>, path: &Path) -> Arc<Mutex<Option<Arc<T>>>> {
+    let mut guard = map.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(None))))
+}
+
 /// Immutable installed artifacts are shared across every candidate of one input.
 #[derive(Default)]
 struct ManifestCache {
@@ -815,27 +823,36 @@ impl ManifestCache {
     }
 
     fn programs(&self, path: &Path) -> anyhow::Result<Arc<crate::placement::inventory::ProgramsManifest>> {
+        self.programs_with_global(path, Self::immutable_installed_programs(path))
+    }
+
+    fn programs_with_global(&self, path: &Path, use_global: bool) -> anyhow::Result<Arc<crate::placement::inventory::ProgramsManifest>> {
         let mut programs = self.programs.lock().expect("plan typed manifest cache poisoned");
         match programs.entry(path.to_path_buf()).or_insert_with(|| {
-            #[cfg(test)]
-            { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
-            if Self::immutable_installed_programs(path) {
-                static GLOBAL_PROGRAMS: OnceLock<Mutex<BTreeMap<std::path::PathBuf, Arc<crate::placement::inventory::ProgramsManifest>>>> = OnceLock::new();
-                if let Some(cached) = GLOBAL_PROGRAMS.get_or_init(Default::default).lock().unwrap().get(path).cloned() {
-                    return Ok(cached);
+            if use_global {
+                static GLOBAL_PROGRAMS: GlobalManifestSlots<crate::placement::inventory::ProgramsManifest> = OnceLock::new();
+                let slot = global_manifest_slot(&GLOBAL_PROGRAMS, path);
+                let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = entry.as_ref() {
+                    return Ok(Arc::clone(cached));
                 }
-                let built = self.read(path)
+                #[cfg(test)]
+                { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
+                let built = self.read_with_global(path, true)
                     .and_then(|value| crate::placement::inventory::ProgramsManifest::from_manifest(&value))
                     .map(Arc::new)
                     .map_err(|error| format!("{}: {error:#}", path.display()));
                 if let Ok(ref parsed) = built {
-                    GLOBAL_PROGRAMS.get_or_init(Default::default).lock().unwrap()
-                        .insert(path.to_path_buf(), Arc::clone(parsed));
+                    *entry = Some(Arc::clone(parsed));
                 }
                 return built;
             }
-            self.read(path).and_then(|value| crate::placement::inventory::ProgramsManifest::from_manifest(&value))
-                .map(Arc::new).map_err(|error| format!("{}: {error:#}", path.display()))
+            #[cfg(test)]
+            { *self.program_parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
+            self.read_with_global(path, false)
+                .and_then(|value| crate::placement::inventory::ProgramsManifest::from_manifest(&value))
+                .map(Arc::new)
+                .map_err(|error| format!("{}: {error:#}", path.display()))
         }) {
             Ok(value) => Ok(Arc::clone(value)),
             Err(error) => Err(anyhow::anyhow!("{error}")),
@@ -843,27 +860,34 @@ impl ManifestCache {
     }
 
     fn read(&self, path: &Path) -> anyhow::Result<Arc<serde_json::Value>> {
+        self.read_with_global(path, Self::immutable_installed_programs(path))
+    }
+
+    fn read_with_global(&self, path: &Path, use_global: bool) -> anyhow::Result<Arc<serde_json::Value>> {
         use anyhow::Context;
         let mut values = self.values.lock().expect("plan manifest cache poisoned");
         match values.entry(path.to_path_buf()).or_insert_with(|| {
-            #[cfg(test)]
-            { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
-            if Self::immutable_installed_programs(path) {
-                static GLOBAL_VALUES: OnceLock<Mutex<BTreeMap<std::path::PathBuf, Arc<serde_json::Value>>>> = OnceLock::new();
-                if let Some(cached) = GLOBAL_VALUES.get_or_init(Default::default).lock().unwrap().get(path).cloned() {
-                    return Ok(cached);
+            if use_global {
+                static GLOBAL_VALUES: GlobalManifestSlots<serde_json::Value> = OnceLock::new();
+                let slot = global_manifest_slot(&GLOBAL_VALUES, path);
+                let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = entry.as_ref() {
+                    return Ok(Arc::clone(cached));
                 }
+                #[cfg(test)]
+                { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
                 let built = (|| -> anyhow::Result<_> {
                     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
                     Ok(Arc::new(serde_json::from_slice(&bytes)
                         .with_context(|| format!("parse {}", path.display()))?))
                 })().map_err(|error| format!("{error:#}"));
                 if let Ok(ref parsed) = built {
-                    GLOBAL_VALUES.get_or_init(Default::default).lock().unwrap()
-                        .insert(path.to_path_buf(), Arc::clone(parsed));
+                    *entry = Some(Arc::clone(parsed));
                 }
                 return built;
             }
+            #[cfg(test)]
+            { *self.parses.lock().unwrap().entry(path.to_path_buf()).or_default() += 1; }
             (|| -> anyhow::Result<_> {
                 let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
                 Ok(Arc::new(serde_json::from_slice(&bytes)

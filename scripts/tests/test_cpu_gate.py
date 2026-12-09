@@ -1476,12 +1476,137 @@ def test_default_budget_and_suite_split_respect_the_host_cap(monkeypatch):
     monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages[name])
     assert gate.default_test_jobs() == 12  # min(24 // 2, 2 * 8)
     # The #581 shape: cargo alone at --jobs 20 on maxq runs 8 test threads, not 20.
-    assert gate.suite_jobs(20, False, gate.host_test_capacity()) == (8, 8)
-    assert gate.suite_jobs(16, True, gate.host_test_capacity()) == (8, 8)
-    assert gate.suite_jobs(16, True, 21) == (8, 8)  # raptor's usual --jobs 16 is unchanged
-    assert gate.suite_jobs(5, True, 21) == (2, 3)
+    assert gate.suite_jobs(20, False, gate.host_test_capacity()) == (8, 8, 0, False)
+    assert gate.suite_jobs(16, True, gate.host_test_capacity()) == (8, 8, 0, False)
+    assert gate.suite_jobs(16, True, 21) == (8, 8, 0, False)  # raptor's usual --jobs 16 is unchanged
+    assert gate.suite_jobs(5, True, 21) == (2, 3, 0, False)
     monkeypatch.setenv('CUTEAFD_TEST_JOBS', '6')
     assert gate.default_test_jobs() == 6
+
+
+def test_suite_jobs_accounts_for_mcq_within_total_budget_and_serializes_when_tight(tmp_path, monkeypatch):
+    # Rust + scripts + MCQ (default full cpu-gate): cargo + pytest + mcq <= jobs when overlapping,
+    # and scripts + MCQ run sequentially whenever no spare Python worker exists (jobs <= 2).
+    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=True) == (8, 7, 1, True)
+    assert gate.suite_jobs(16, True, 8, run_mcq=True, run_scripts=True) == (8, 7, 1, True)
+    assert gate.suite_jobs(12, True, 8, run_mcq=True, run_scripts=True) == (6, 5, 1, True)
+    assert gate.suite_jobs(20, True, 8, run_mcq=True, run_scripts=True) == (8, 8, 1, True)
+    assert gate.suite_jobs(5, True, 21, run_mcq=True, run_scripts=True) == (2, 2, 1, True)
+    assert gate.suite_jobs(3, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, True)
+    assert gate.suite_jobs(2, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
+    assert gate.suite_jobs(1, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
+
+    # Scripts + MCQ only (no Rust): reserve 1 CPU for MCQ when jobs >= 2; serialize at jobs == 1.
+    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=True) == (16, 15, 1, True)
+    assert gate.suite_jobs(16, False, 8, run_mcq=True, run_scripts=True) == (8, 8, 1, True)
+    assert gate.suite_jobs(2, False, 21, run_mcq=True, run_scripts=True) == (2, 1, 1, True)
+    assert gate.suite_jobs(1, False, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
+
+    # Rust + MCQ only (no scripts): reserve 1 CPU for MCQ when jobs >= 2; serialize at jobs == 1.
+    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=False) == (15, 1, 1, True)
+    assert gate.suite_jobs(2, True, 21, run_mcq=True, run_scripts=False) == (1, 1, 1, True)
+    assert gate.suite_jobs(1, True, 21, run_mcq=True, run_scripts=False) == (1, 1, 1, False)
+
+    # MCQ alone.
+    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=False) == (16, 16, 1, False)
+
+    # Invariant across all budgets/caps/combinations: active concurrent CPUs never exceed --jobs or cap.
+    for cap in (1, 8, 21):
+        for jobs in (1, 2, 3, 4, 5, 12, 16, 20):
+            for has_rust in (False, True):
+                for has_scripts in (False, True):
+                    for has_mcq in (False, True):
+                        if not (has_rust or has_scripts or has_mcq):
+                            continue
+                        concurrent = has_rust and (has_scripts or has_mcq)
+                        cargo_j, pytest_j, mcq_j, mcq_conc = gate.suite_jobs(
+                            jobs, concurrent, cap, run_mcq=has_mcq, run_scripts=has_scripts,
+                        )
+                        if has_rust:
+                            assert 1 <= cargo_j <= cap
+                        if has_scripts:
+                            assert 1 <= pytest_j <= cap
+                        if has_mcq:
+                            assert mcq_j == 1
+                        else:
+                            assert mcq_j == 0 and not mcq_conc
+                        if jobs <= 1:
+                            peak = max(
+                                [cargo_j] * has_rust + [pytest_j] * has_scripts + [mcq_j] * has_mcq
+                            )
+                        elif has_scripts and has_mcq and not mcq_conc:
+                            peak = (cargo_j if has_rust else 0) + max(pytest_j, mcq_j)
+                        else:
+                            peak = (
+                                (cargo_j if has_rust else 0)
+                                + (pytest_j if has_scripts else 0)
+                                + (mcq_j if has_mcq else 0)
+                            )
+                        assert peak <= jobs, (
+                            f'oversubscribed: jobs={jobs} cap={cap} rust={has_rust} '
+                            f'scripts={has_scripts} mcq={has_mcq} -> {(cargo_j, pytest_j, mcq_j, mcq_conc)}'
+                        )
+
+    # Phase B execution check: jobs=2 with cargo+scripts+mcq runs scripts and mcq sequentially;
+    # jobs=2 with scripts+mcq only overlaps scripts and mcq concurrently.
+    import threading
+    monkeypatch.setattr(gate, '_finalize_side', lambda *a, **k: dict(suites=a[4]))
+
+    events = []
+    scripts_done = threading.Event()
+
+    def fake_cargo(*a, **k):
+        return {'suite': 'cargo', 'status': 'pass'}
+
+    def fake_scripts_seq(*a, **k):
+        events.append('scripts:start')
+        time.sleep(0.02)
+        events.append('scripts:end')
+        scripts_done.set()
+        return {'suite': 'scripts', 'status': 'pass'}
+
+    def fake_mcq_seq(*a, **k):
+        assert scripts_done.is_set(), 'mcq must not overlap scripts when mcq_concurrent is False'
+        events.append('mcq:start')
+        return {'suite': 'mcq', 'status': 'pass'}
+
+    monkeypatch.setattr(gate, 'run_cargo_tests', fake_cargo)
+    monkeypatch.setattr(gate, 'scripts', fake_scripts_seq)
+    monkeypatch.setattr(gate, 'mcq', fake_mcq_seq)
+    c_j, p_j, m_j, m_conc = gate.suite_jobs(2, True, 21, run_mcq=True, run_scripts=True)
+    assert not m_conc
+    side_seq = dict(
+        source=ROOT, root=tmp_path, head='a' * 40, run_tmp=tmp_path, owned=False,
+        script_env={}, scrubbed_env=[], held=set(), placement=None,
+        cargo_prepared={}, benches_prepared=None,
+        args=SimpleNamespace(
+            **vars(ARGS), cargo=True, benches=False, scripts=True, mcq=True,
+            jobs=2, mcq_jobs=m_j, mcq_concurrent=m_conc,
+        ),
+    )
+    res_seq = gate._run_side_phase_b(side_seq, lease=None)
+    assert [s['suite'] for s in res_seq['suites']] == ['cargo', 'scripts', 'mcq']
+    assert events == ['scripts:start', 'scripts:end', 'mcq:start']
+
+    # Now with spare budget (scripts+mcq, jobs=2 -> mcq_concurrent=True): both overlap at a barrier.
+    barrier = threading.Barrier(2, timeout=5)
+    monkeypatch.setattr(
+        gate, 'scripts', lambda *a, **k: (barrier.wait(), {'suite': 'scripts', 'status': 'pass'})[1]
+    )
+    monkeypatch.setattr(
+        gate, 'mcq', lambda *a, **k: (barrier.wait(), {'suite': 'mcq', 'status': 'pass'})[1]
+    )
+    _, p_j2, m_j2, m_conc2 = gate.suite_jobs(2, False, 21, run_mcq=True, run_scripts=True)
+    assert m_conc2
+    side_conc = dict(
+        side_seq,
+        args=SimpleNamespace(
+            **{**vars(ARGS), 'pytest_jobs': p_j2}, cargo=False, benches=False, scripts=True, mcq=True,
+            jobs=2, mcq_jobs=m_j2, mcq_concurrent=m_conc2,
+        ),
+    )
+    res_conc = gate._run_side_phase_b(side_conc, lease=None)
+    assert [s['suite'] for s in res_conc['suites']] == ['scripts', 'mcq']
 
 @pytest.mark.parametrize('second', [
     'test result: oktest b ... ok',
@@ -2552,6 +2677,7 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert kw['stdin'] == subprocess.DEVNULL
         assert '--gpus' not in cmd and '--device' not in cmd
         assert cmd[cmd.index('--runtime') + 1] == 'runc'
+        assert cmd[cmd.index('--cpus') + 1] == str(getattr(ARGS, 'mcq_jobs', 1))
         assert cmd[cmd.index('--network') + 1] == 'none'
         assert cmd[cmd.index('--pull') + 1] == 'never'
         assert '--read-only' in cmd and '--privileged' not in cmd

@@ -371,8 +371,44 @@ mod tests {
     fn cold_mc_views_charge_selected_core_backing_once() -> Result<()> {
         use cuteafd_loader::plan::{testing, checkpoint::{CheckpointView, CoreView},
             families::step5::{Config, exl3}};
+        let filter_target = |cfg: &Config| -> std::collections::BTreeMap<String, Vec<usize>> {
+            exl3::expected(cfg)
+                .into_iter()
+                .filter(|(name, _)| {
+                    name == "lm_head.weight"
+                        || name
+                            .strip_prefix("model.layers.")
+                            .and_then(|s| s.split('.').next())
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some_and(|layer| layer < cfg.layers)
+                })
+                .collect()
+        };
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"
+        ))?;
+        let config_only = Checkpoint {
+            view: None,
+            snapshot: std::path::PathBuf::new(),
+            config: fixture["config"].clone(),
+            quantize_config: None,
+            weight_map: std::collections::BTreeMap::new(),
+            tensors: Vec::new(),
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let target = filter_target(&Config::parse(&config_only)?);
+        let mut source_hash_input = Vec::new();
+        source_hash_input.extend_from_slice(include_bytes!("chain.rs"));
+        source_hash_input.extend_from_slice(include_bytes!(
+            "../../../../cuteafd-loader/src/plan/families/step5/exl3.rs"
+        ));
+        source_hash_input.extend_from_slice(include_bytes!(
+            "../../../../cuteafd-loader/src/plan/families/step5.rs"
+        ));
+        source_hash_input.extend_from_slice(&serde_json::to_vec(&target)?);
         let mc = tempfile::tempdir()?;
-        testing::snapshot_with_source(mc.path(), "step5-chain-mc-v1", include_bytes!("chain.rs"), |dest| {
+        testing::snapshot_with_source(mc.path(), "step5-chain-mc-v1", &source_hash_input, |dest| {
             let root = tempfile::tempdir().unwrap();
             testing::write_step5_exl3_snapshot(root.path());
             let source = Checkpoint::open(root.path()).unwrap();
@@ -384,11 +420,9 @@ mod tests {
                     cuteafd_core::DType::I32 => "I32", cuteafd_core::DType::U8 => "U8",
                     _ => panic!("fixture dtype"),
                 }, t.meta.shape.clone())).collect::<Vec<_>>();
-            let target = exl3::expected(&cfg).into_iter().filter(|(name, _)|
-                name == "lm_head.weight" || name.strip_prefix("model.layers.")
-                    .and_then(|s| s.split('.').next()).and_then(|s| s.parse::<usize>().ok())
-                    .is_some_and(|layer| layer < cfg.layers)).collect();
-            testing::write_mc_snapshot(dest, &source.config, &tensors, &target);
+            let built_target = filter_target(&cfg);
+            assert_eq!(built_target, target);
+            testing::write_mc_snapshot(dest, &source.config, &tensors, &built_target);
         });
         let mut charges = Vec::new();
         for view in [CoreView::Original, CoreView::K8Compact] {
