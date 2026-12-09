@@ -7,6 +7,20 @@ weights; the small files are hashed once (and cached under the run root) and
 checked against the same baseline before anything is sent. The run ends with a
 Hub-side check of every file's size and LFS oid (or Git blob id) at the final
 revision and a receipt JSON in the run root.
+
+Environment: no torch, numpy or xxhash; only ``huggingface-hub==1.33.0`` (pinned
+in ``scripts/dev/gate-requirements.txt``) and the standard library. Not the dev
+container (hub 1.14.0, offline, no token). Run on a host with network and the
+token at ``~/.cache/huggingface/token`` (never printed) from the checkout root,
+with the gate venv, which has the pinned hub::
+
+    PEERSWARM_STATE=<root>/peerswarm.state
+    $PEERSWARM_STATE/caches/gate-venv/bin/python -m quantization.mcq publish \
+        <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
+    # then the same without --dry-run (add --private for a private repository)
+
+Run it detached (``peerswarm job run --host maxq``), and repeat the same command
+to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
 from __future__ import annotations
 
@@ -121,6 +135,8 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
 
 
 def main(args):
+    if os.environ.get("HF_HUB_OFFLINE") and not args.dry_run:
+        raise ValueError("publish needs the network: unset HF_HUB_OFFLINE")
     options = hub_lfs.UploadOptions(args.upload_workers, args.upload_batch_files)
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")

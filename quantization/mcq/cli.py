@@ -11,7 +11,7 @@ prepared corpus, preflight boundaries and receipts; it is orchestration.
 
 Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
 forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
-``verify``. Publishing (``publish``, see ``publish.py``) is a separate step after a passed verification.
+``verify``. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a passed verification.
 """
 from __future__ import annotations
 
