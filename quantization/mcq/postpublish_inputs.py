@@ -103,12 +103,14 @@ def fetch_attributes(repo, revision):
 def build(root, *, api=None, fetch=None):
     """Check the publication without a token and write the packet, the audit and the attributes file."""
     root = Path(root).resolve()
-    receipt_path = root / "publish-receipt.json"
-    repo, revision, manifest = read_receipt(receipt_path)
-    target = root / "postpublish"
-    target.mkdir(parents=True, exist_ok=True)
+    receipt_path, target = root / "publish-receipt.json", root / "postpublish"
     packet_path, audit_path, attributes_path = target / "packet.json", target / "audit.json", target / "gitattributes"
-    audit_path.unlink(missing_ok=True)  # Never leave an older audit beside a check that did not pass.
+    # Before anything is read: an earlier packet and audit never outlive a run that does not pass,
+    # whether the receipt is missing, malformed or refused, or the Hub check fails.
+    for stale in (audit_path, packet_path):
+        stale.unlink(missing_ok=True)
+    repo, revision, manifest = read_receipt(receipt_path)
+    target.mkdir(parents=True, exist_ok=True)
     if api is None:
         from huggingface_hub import HfApi
         api = HfApi(token=False)

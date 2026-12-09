@@ -141,6 +141,28 @@ def test_a_failed_check_removes_an_earlier_audit(published):
     assert (published["root"] / "postpublish/audit.json").exists()
     published["tree"]["config.json"]["bytes"] += 1
     refused(published, "published size differs")
+    assert not (published["root"] / "postpublish/packet.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed", "not-passed", "private"])
+def test_a_rerun_with_a_broken_receipt_leaves_no_earlier_audit_or_packet(published, damage):
+    """``stage`` reads only the packet and the audit: a pair from an earlier passing run must not
+    survive a rerun whose receipt is gone, unreadable or refused."""
+    build(published)
+    target, receipt = published["root"] / "postpublish", published["root"] / "publish-receipt.json"
+    assert (target / "audit.json").exists() and (target / "packet.json").exists()
+    if damage == "missing":
+        receipt.unlink()
+    elif damage == "malformed":
+        receipt.write_text("{not json")
+    else:
+        rewrite(published, **(dict(status="failed") if damage == "not-passed" else dict(private=True)))
+    hub = FakeHub(published["tree"])
+    with pytest.raises((ValueError, OSError)):
+        inputs.build(published["root"], api=hub, fetch=lambda repo, revision: ATTRIBUTES)
+    assert hub.calls == [] and not (target / "audit.json").exists() and not (target / "packet.json").exists()
+    with pytest.raises(OSError):
+        mc_postpublish.verified_inputs(target / "packet.json", target / "audit.json")
 
 
 @pytest.mark.parametrize("changes,match", [
