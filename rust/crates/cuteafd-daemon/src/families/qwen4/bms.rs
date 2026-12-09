@@ -12,12 +12,11 @@ use crate::shared::bms_kernels::{
 };
 use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device, Stream};
-use crate::shared::memory::Tag;
+use crate::shared::memory::{BmsOwner, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     prefill_stages, BmsKernelsNotExported, BmsMarkSegment, GqaRowServingLayout,
-    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
-    KV_BMS_STAGING_SLOTS_OWNER,
+    KV_BMS_SEAL_ROWS,
 };
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -274,16 +273,15 @@ impl<'a> Qwen4Bms<'a> {
                 continue;
             };
             let _scope = device.enter()?;
-            let zeroed = |owner_name: &str, bytes: usize, tag: Tag| -> Result<Dev<'a>> {
-                let _owner = cuteafd_ffi::memory_ledger::owner(owner_name);
-                let alloc = Rc::new(Allocation::new(device, bytes, tag)?);
+            let zeroed = |owner: BmsOwner, bytes: usize, tag: Tag| -> Result<Dev<'a>> {
+                let alloc = Rc::new(Allocation::bms(device, owner, bytes, tag)?);
                 device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
                 Ok(alloc)
             };
-            let staging = zeroed(KV_BMS_STAGING_OWNER, usize::try_from(plan.staging_bytes()?)?, Tag::kv("qwen4/bms-open-pages"))?;
-            let launch_buf = zeroed(KV_BMS_LAUNCH_ROWS_OWNER, usize::try_from(plan.launch_rows_bytes()?)?, Tag::workspace("qwen4/bms-launch-rows"))?;
-            let seal_list = zeroed(KV_BMS_SEAL_LIST_OWNER, usize::try_from(plan.seal_list_bytes()?)?, Tag::workspace("qwen4/bms-seal-list"))?;
-            let staging_slots = zeroed(KV_BMS_STAGING_SLOTS_OWNER, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen4/bms-staging-slots"))?;
+            let staging = zeroed(BmsOwner::OpenPages, usize::try_from(plan.staging_bytes()?)?, Tag::kv("qwen4/bms-open-pages"))?;
+            let launch_buf = zeroed(BmsOwner::LaunchRows, usize::try_from(plan.launch_rows_bytes()?)?, Tag::workspace("qwen4/bms-launch-rows"))?;
+            let seal_list = zeroed(BmsOwner::SealList, usize::try_from(plan.seal_list_bytes()?)?, Tag::workspace("qwen4/bms-seal-list"))?;
+            let staging_slots = zeroed(BmsOwner::StagingSlots, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen4/bms-staging-slots"))?;
             // SAFETY: `staging_slots` and `stream.raw` belong to `device` and live inside `Qwen4Bms`.
             unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream.raw)? };
 

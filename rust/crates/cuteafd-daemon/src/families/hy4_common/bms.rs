@@ -27,7 +27,7 @@ use crate::shared::bms_kernels::{bind_mla, MlaOpenWrite, MlaPrograms, MlaSealLay
 use crate::shared::bms_seal::{BmsPageSealer, BmsSeal, PrefillSealer, SealSite, FROM_STAGING};
 use crate::shared::memory::device::{Allocation, Device, Event, Stream};
 use crate::shared::memory::receipts::Inventory;
-use crate::shared::memory::{HostAllocation, Tag};
+use crate::shared::memory::{BmsOwner, HostAllocation, Tag};
 use crate::shared::prefill_pipeline::Unit;
 
 /// What a family's cache rank lends BMS writers and seals: each BMS layer's `[pages, stride]`
@@ -112,10 +112,7 @@ impl<'a> BmsRank<'a> {
         let MlaPrograms { open_write, seals } = bind_mla(device, programs, &bms.shared, bms.owner, owners.rows)?;
         let operands = Allocation::new(device, owners.operands.bytes(), Tag::workspace("hy4/bms-operands"))?;
         let seal_bytes = usize::try_from(owners.seal_bytes()?)?;
-        let seal_list = {
-            let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
-            Allocation::new(device, seal_bytes, Tag::workspace("hy4/bms-seal-list"))?
-        };
+        let seal_list = Allocation::bms(device, BmsOwner::SealList, seal_bytes, Tag::workspace("hy4/bms-seal-list"))?;
         let uploads = HostAllocation::new(device.library, owners.uploads.bytes(), Tag::staging("hy4/bms-uploads"))?;
         let latent = owners.operands.view("latent").context("BMS operand view latent missing")?;
         let launch_rows = slice_buf(operands.buffer, latent.offset(), latent.bytes())?.ptr;
@@ -139,10 +136,8 @@ impl<'a> BmsRank<'a> {
                 ensure!(context.rank < 2 && context.staging.device_id == device.id,
                     "{family} BMS gathered staging of rank {} is not on GPU {}", context.rank, device.id);
                 let MlaPrograms { seals, .. } = bind_mla(device, programs, &bms.shared, bms.owner, owners.rows)?;
-                let list = {
-                    let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
-                    Allocation::new(device, seal_bytes, Tag::workspace("hy4/bms-gathered-seal-list"))?
-                };
+                let list = Allocation::bms(device, BmsOwner::SealList, seal_bytes,
+                    Tag::workspace("hy4/bms-gathered-seal-list"))?;
                 // SAFETY: as above; the gathered staging is the rank's admitted context staging,
                 // which the engine's rank outlives this sealer with (`RankRuntime` field order).
                 let rank = unsafe { RankSealer::mla(device, stream.raw, seals, list.buffer, stride,

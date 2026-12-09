@@ -5,12 +5,11 @@ use crate::shared::{
     bms_kernels::{bind_seals, copy_open_page, seal_names, staging_slot_stride, ProgramSealer,
         RankSealer, SealLayer, SealOwner},
     bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer},
-    memory::{device::{Allocation, Stream}, Tag},
+    memory::{device::{Allocation, Stream}, BmsOwner, Tag},
     prefix::{view, PrefixCopies},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{prefill_stages, prefill_unit_end, GqaBmsKvLayout, KV_BMS_LAUNCH_ROWS_OWNER,
-    KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
+use cuteafd_core::{prefill_stages, prefill_unit_end, GqaBmsKvLayout};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader::families::inkling2::{bms::BmsOwners,bms_admission::RankCandidate};
 pub(crate) use cuteafd_loader::families::inkling2::bms_admission::GLOBAL_VISITS;
@@ -77,12 +76,12 @@ impl<'a> RankBms<'a> {
         let suffix = format!("{}{}",layout.program_suffix(),if parts == 2 {"_tp2"} else {""});
         let bound = bind_seals(device,programs,prefix,&suffix,owner)?;
         let owner_ids = candidate.bms_owner_ids();
-        let alloc = |index:usize,name:&str,bytes:u64,tag:&'static str| -> Result<Allocation<'a>> {
+        let alloc = |index:usize,bms:BmsOwner,bytes:u64,tag:&'static str| -> Result<Allocation<'a>> {
             let owner = candidate.owner(&owner_ids[index])?;
             ensure!(owner.location == candidate.location() && owner.bytes == bytes,
                 "Inkling BMS owner {} differs from candidate payload",owner.id);
-            let _owner = cuteafd_ffi::memory_ledger::owner(name);
-            let allocation = Allocation::new(device,usize::try_from(bytes)?,Tag::kv(tag))?;
+            let name = bms.name();
+            let allocation = Allocation::bms(device,bms,usize::try_from(bytes)?,Tag::kv(tag))?;
             let observed = cuteafd_ffi::memory_ledger::snapshot()
                 .by_owner(cuteafd_ffi::memory_ledger::Space::Device,device.id)
                 .get(name).copied().unwrap_or(0) as u64;
@@ -91,9 +90,9 @@ impl<'a> RankBms<'a> {
                 owner.id,allocation.buffer.bytes);
             Ok(allocation)
         };
-        let staging = alloc(0,KV_BMS_STAGING_OWNER,plan.staging.bytes()?,"inkling/kv-bms-staging")?;
-        let rows = alloc(1,KV_BMS_LAUNCH_ROWS_OWNER,plan.launch_rows.bytes()?,"inkling/kv-bms-launch-rows")?;
-        let list = alloc(2,KV_BMS_SEAL_LIST_OWNER,plan.seal_list.bytes()?,"inkling/kv-bms-seal-list")?;
+        let staging = alloc(0,BmsOwner::OpenPages,plan.staging.bytes()?,"inkling/kv-bms-staging")?;
+        let rows = alloc(1,BmsOwner::LaunchRows,plan.launch_rows.bytes()?,"inkling/kv-bms-launch-rows")?;
+        let list = alloc(2,BmsOwner::SealList,plan.seal_list.bytes()?,"inkling/kv-bms-seal-list")?;
         let mut layers: Vec<Option<SealLayer>> = (0..48).map(|_| None).collect();
         for (index,&(visit,pool)) in pools.iter().enumerate() {
             let span = plan.layer_staging(index)?;

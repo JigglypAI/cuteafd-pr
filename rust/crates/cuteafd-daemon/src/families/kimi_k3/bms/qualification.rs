@@ -2,7 +2,7 @@
 //! native execution harness, not a serving admission: no scheduler, graph,
 //! prefix-cache, draft, or resumed-page path can enter it.
 use super::*;
-use crate::shared::memory::{Tag, device::{Allocation, Device, Event, Stream}};
+use crate::shared::memory::{BmsOwner, Tag, device::{Allocation, Device, Event, Stream}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::{BoundProgram, Programs, Scalar}};
 use cuteafd_core::PhysicalKvLayout;
 use cuteafd_loader::families::kimi_k3::records::KimiBmsCandidateRole;
@@ -82,10 +82,6 @@ impl UnitPlan {
         let mut out = vec![
             ("pool", Tag::kv("kimi-bms-qual/pool"), self.context.pool_pages_per_rank*stride),
             ("gathered", Tag::workspace("kimi-bms-qual/gathered"), self.gathered_pages*stride),
-            ("staging", Tag::kv("kimi-bms-qual/staging"), o.staging.bytes()? as usize),
-            ("launch_rows",Tag::workspace("kimi-bms-qual/launch_rows"),o.launch_rows.bytes()? as usize),
-            ("seal_list",Tag::kv("kimi-bms-qual/seal_list"),o.seals.bytes()? as usize),
-            ("stage_slots",Tag::workspace("kimi-bms-qual/staging_slots"),o.launch_rows.rows*4),
             ("before_logical",Tag::workspace("kimi-bms-qual/commit.before.logical"),n),
             ("before_physical",Tag::workspace("kimi-bms-qual/commit.before.physical"),n),
             ("after_logical",Tag::workspace("kimi-bms-qual/commit.after.logical"),n),
@@ -102,12 +98,25 @@ impl UnitPlan {
             ("attn",Tag::workspace("kimi-bms-qual/attn"),r*96*512*2),
             ("lse",Tag::workspace("kimi-bms-qual/lse"),r*96*4),
         ];
+        let [staging, launch_rows, seal_list, stage_slots] = BMS_EXTENTS;
+        out.extend([(staging.0, staging.2, o.staging.bytes()? as usize),
+            (launch_rows.0, launch_rows.2, o.launch_rows.bytes()? as usize),
+            (seal_list.0, seal_list.2, o.seals.bytes()? as usize),
+            (stage_slots.0, stage_slots.2, o.launch_rows.rows*4)]);
         // A dense extend has zero native scratch bytes but still takes the
         // ABI pointer. Alias to a live input for that unused pointer.
         if scratch > 0 {out.push(("scratch",Tag::workspace("kimi-bms-qual/attention_scratch"),scratch));}
         Ok(out)
     }
 }
+
+/// The qualification's BMS storage extents, owned by their shared BMS names like serving's.
+const BMS_EXTENTS: [(&str, BmsOwner, Tag); 4] = [
+    ("staging", BmsOwner::OpenPages, Tag::kv("kimi-bms-qual/staging")),
+    ("launch_rows", BmsOwner::LaunchRows, Tag::workspace("kimi-bms-qual/launch_rows")),
+    ("seal_list", BmsOwner::SealList, Tag::kv("kimi-bms-qual/seal_list")),
+    ("stage_slots", BmsOwner::StagingSlots, Tag::workspace("kimi-bms-qual/staging_slots")),
+];
 
 /// Owned layer-local physical allocations and a fixed stream for the entire
 /// one-shot unit. On failure both ranks retain storage until stream drain.
@@ -219,8 +228,11 @@ fn run(programs: &Programs<'_>, role: &KimiBmsCandidateRole, format: MlaKvLayout
         ensure!(required<=free,"Kimi BMS private rank {r} requires {required} bytes, {free} available");
     }
     let allocate = |r:usize,(device,parity,writer,reader),stream| -> Result<Rank<'_>> {
-        let buffers = extents[r].iter().map(|&(name,tag,bytes)|
-            Ok((name,Allocation::new(device,bytes,tag)?))).collect::<Result<_>>()?;
+        let buffers = extents[r].iter().map(|&(name,tag,bytes)| Ok((name,
+            match BMS_EXTENTS.iter().find(|extent| extent.0 == name) {
+                Some(&(_, owner, _)) => Allocation::bms(device,owner,bytes,tag)?,
+                None => Allocation::new(device,bytes,tag)?,
+            }))).collect::<Result<_>>()?;
         Ok(Rank{stream,buffers,parity,writer,reader})
     };
     let [b0,b1]=bound;

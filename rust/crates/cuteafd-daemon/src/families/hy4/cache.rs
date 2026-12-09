@@ -12,7 +12,7 @@
 pub(super) use crate::families::hy4_common::weights::slice_buf;
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use crate::shared::memory::receipts::Inventory;
-use crate::shared::memory::Tag;
+use crate::shared::memory::{BmsOwner, Tag};
 use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
@@ -97,10 +97,8 @@ impl<'a> Hy4CacheRank<'a> {
         let bms = bms.map(|(staging, mark_slots)| -> Result<BmsState<'a>> {
             ensure!(staging.slots >= sequences && staging.layers == kv_layers, "Hy4 BMS staging {staging:?} does not \
                 stage {sequences} request slots of {kv_layers} layers");
-            let buffer = {
-                let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_STAGING_OWNER);
-                Allocation::new(device, usize::try_from(staging.bytes()?)?, Tag::kv("hy4/bms-staging"))?
-            };
+            let buffer = Allocation::bms(device, BmsOwner::OpenPages, usize::try_from(staging.bytes()?)?,
+                Tag::kv("hy4/bms-staging"))?;
             let marks = (mark_slots > 0).then(|| {
                 let bytes = mark_slots.checked_mul(staging.mark_segment().bytes()).context("Hy4 BMS marks overflow")?;
                 Allocation::new(device, bytes, Tag::prefix("hy4/prefix-marks"))

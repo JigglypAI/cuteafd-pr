@@ -17,7 +17,7 @@ use crate::shared::bms_kernels::{bind_mla, writer_scalars, MlaOpenWrite, MlaProg
     SealPages, WRITER_POINTERS};
 use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device};
-use crate::shared::memory::Tag;
+use crate::shared::memory::{BmsOwner, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
     KV_BMS_STAGING_SLOTS_OWNER};
@@ -62,15 +62,14 @@ pub(crate) struct GlmBms<'a> {
 /// The memory tag of a BMS allocation: its shared owner name (`kv bms open pages`, `kv bms launch
 /// rows`, `kv bms seal list`, `kv bms staging slots`), the names `/v1/memory` reports for every BMS
 /// family, under admission's category for it (the staging-slot tables are workspace, the rest KV).
-pub(crate) fn owner_tag(owner: &'static str) -> Tag {
-    if owner == KV_BMS_STAGING_SLOTS_OWNER { Tag::workspace(owner) } else { Tag::kv(owner) }
+pub(crate) fn owner_tag(owner: BmsOwner) -> Tag {
+    if owner == BmsOwner::StagingSlots { Tag::workspace(owner.name()) } else { Tag::kv(owner.name()) }
 }
 
-/// Allocate `bytes` on `device` under the admission owner `owner`, zeroed (shared with GLM 5.3
+/// Allocate `bytes` on `device` under the BMS owner `owner`, zeroed (shared with GLM 5.3
 /// Flash's BMS pages).
-pub(crate) fn allocate<'a>(device: Device<'a>, owner: &'static str, bytes: u64) -> Result<Allocation<'a>> {
-    let _owner = cuteafd_ffi::memory_ledger::owner(owner);
-    let allocation = Allocation::new(device, usize::try_from(bytes)?, owner_tag(owner))?;
+pub(crate) fn allocate<'a>(device: Device<'a>, owner: BmsOwner, bytes: u64) -> Result<Allocation<'a>> {
+    let allocation = Allocation::bms(device, owner, usize::try_from(bytes)?, owner_tag(owner))?;
     device.run(|| device.library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes))?;
     Ok(allocation)
 }
@@ -99,10 +98,10 @@ impl<'a> GlmBms<'a> {
             [(_, staging), (_, list), (_, rows), (_, slots)] => [staging, list, rows, slots],
             _ => anyhow::bail!("GLM BMS charges name four owners"),
         };
-        let staging = allocate(device, KV_BMS_STAGING_OWNER, staging_bytes)?;
-        let rows = allocate(device, KV_BMS_LAUNCH_ROWS_OWNER, rows_bytes)?;
-        let list = allocate(device, KV_BMS_SEAL_LIST_OWNER, list_bytes)?;
-        let tables = charges.slot_rows.map(|rows| allocate(device, KV_BMS_STAGING_SLOTS_OWNER, rows as u64 * 4));
+        let staging = allocate(device, BmsOwner::OpenPages, staging_bytes)?;
+        let rows = allocate(device, BmsOwner::LaunchRows, rows_bytes)?;
+        let list = allocate(device, BmsOwner::SealList, list_bytes)?;
+        let tables = charges.slot_rows.map(|rows| allocate(device, BmsOwner::StagingSlots, rows as u64 * 4));
         let [decode, prefill] = tables;
         let tables = [decode?, prefill?];
         let ledger = cuteafd_ffi::memory_ledger::snapshot();
@@ -254,9 +253,9 @@ mod tests {
     #[test]
     fn bms_allocations_carry_the_shared_owner_names() {
         use crate::shared::memory::MemoryKind;
-        for (owner, kind) in [(KV_BMS_STAGING_OWNER, MemoryKind::Kv), (KV_BMS_LAUNCH_ROWS_OWNER, MemoryKind::Kv),
-            (KV_BMS_SEAL_LIST_OWNER, MemoryKind::Kv), (KV_BMS_STAGING_SLOTS_OWNER, MemoryKind::Workspace)] {
-            assert_eq!(owner_tag(owner), Tag { kind, owner }, "{owner}");
+        for (owner, kind) in [(BmsOwner::OpenPages, MemoryKind::Kv), (BmsOwner::LaunchRows, MemoryKind::Kv),
+            (BmsOwner::SealList, MemoryKind::Kv), (BmsOwner::StagingSlots, MemoryKind::Workspace)] {
+            assert_eq!(owner_tag(owner), Tag { kind, owner: owner.name() }, "{owner:?}");
         }
         assert_eq!([KV_BMS_STAGING_OWNER, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_SLOTS_OWNER],
             ["kv bms open pages", "kv bms launch rows", "kv bms seal list", "kv bms staging slots"]);
@@ -273,10 +272,10 @@ mod tests {
                 let name = &rest[open + 2..][..rest[open + 2..].find('"').unwrap()];
                 assert!(!name.contains("bms") || shared.contains(&name), "{path}: BMS tag {name:?}");
             }
-            // Every BMS allocation goes through `allocate` with a shared owner constant.
+            // Every BMS allocation goes through `allocate` with a `BmsOwner`.
             for (at, _) in production.match_indices("allocate(device, ") {
                 let owner = production[at + "allocate(device, ".len()..].split(',').next().unwrap();
-                assert!(owner.starts_with("KV_BMS_") && owner.ends_with("_OWNER"), "{path}: allocate({owner}, ..)");
+                assert!(owner.starts_with("BmsOwner::"), "{path}: allocate({owner}, ..)");
             }
         }
     }

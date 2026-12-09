@@ -756,7 +756,7 @@ mod tests {
     }
 }
 
-use crate::shared::memory::{device::{Allocation, Stream}, Tag};
+use crate::shared::memory::{device::{Allocation, Stream}, BmsOwner, Tag};
 use crate::shared::prefix::{PrefixCopies, Reader};
 use crate::families::hy4_common::weights::slice_buf;
 use cuteafd_engine::prefix::{BoxError, MarkSlot, PrefixFamily, TailCopy};
@@ -847,11 +847,12 @@ impl<'a> CacheRank<'a> {
         } else { None };
         let bms = match (geometry.bms_staging()?, geometry.bms_seal_list(stage_rows)?) {
             (Some(staging), Some(list)) => {
-                // Each owned by its BMS name, for the reconciliation owner rows.
-                let owned = |bytes, owner| { let _owner = cuteafd_ffi::memory_ledger::owner(owner); allocate(bytes, owner) };
+                let owned = |bytes: u64, owner: BmsOwner| -> Result<Allocation<'a>> {
+                    Allocation::bms(device, owner, usize::try_from(bytes)?, Tag::kv(owner.name()))
+                };
                 Some(BmsOwners { staging,
-                    buffer: owned(staging.bytes()?, cuteafd_core::KV_BMS_STAGING_OWNER)?,
-                    seal_list: owned(geometry.bms_seal_list_bytes(stage_rows)?, cuteafd_core::KV_BMS_SEAL_LIST_OWNER)?,
+                    buffer: owned(staging.bytes()?, BmsOwner::OpenPages)?,
+                    seal_list: owned(geometry.bms_seal_list_bytes(stage_rows)?, BmsOwner::SealList)?,
                     list_bytes: usize::try_from(list.bytes()?)? })
             }
             _ => None,

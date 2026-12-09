@@ -6,7 +6,7 @@
 //! same group before it is made.
 use super::device::{BmsLayer, LayerKv};
 use crate::shared::memory::device::{Allocation, Device};
-use crate::shared::memory::Tag;
+use crate::shared::memory::{BmsOwner, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::families::muse_spark::{cache::{MuseBmsPlan, MuseCacheLayout, PAGE_ROWS}, MuseAttention, MuseSparkConfig};
@@ -70,17 +70,20 @@ impl<'a> RankBms<'a> {
             ensure!(charged(&owner.name) == owner.bytes, "Muse {} differs from admission ({} charged, {} allocated)",
                 owner.name, charged(&owner.name), owner.bytes);
         }
-        let allocate = |bytes: u64, tag| -> Result<Allocation<'a>> { Allocation::new(device, usize::try_from(bytes)?, tag) };
+        let allocate = |bytes: u64, (owner, tag): (BmsOwner, Tag)| -> Result<Allocation<'a>> {
+            Allocation::bms(device, owner, usize::try_from(bytes)?, tag)
+        };
         let [staging_tag, seal_list_tag, launch_rows_tag] = Self::TAGS;
         Ok(Self { plan, staging: allocate(staging.bytes, staging_tag)?, seal_list: allocate(seal_list.bytes, seal_list_tag)?,
             launch_rows: allocate(launch_rows.bytes, launch_rows_tag)? })
     }
 
-    /// The runtime tags of the three owners, in [`MuseBmsPlan::owners`] order. Admission charges
-    /// each under [`cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY`], so each
-    /// tag's kind rolls up into that category.
-    pub(crate) const TAGS: [Tag; 3] = [Tag::kv("muse/kv-bms-open-pages"), Tag::kv("muse/kv-bms-seal-list"),
-        Tag::kv("muse/kv-bms-launch-rows")];
+    /// The BMS owners and runtime tags of the three allocations, in [`MuseBmsPlan::owners`]
+    /// order. Admission charges each under
+    /// [`cuteafd_loader::placement::families::muse_spark::BMS_OWNER_CATEGORY`], so each tag's kind
+    /// rolls up into that category.
+    pub(crate) const TAGS: [(BmsOwner, Tag); 3] = [(BmsOwner::OpenPages, Tag::kv("muse/kv-bms-open-pages")),
+        (BmsOwner::SealList, Tag::kv("muse/kv-bms-seal-list")), (BmsOwner::LaunchRows, Tag::kv("muse/kv-bms-launch-rows"))];
 
     /// The named device owners, as the startup census lists them.
     pub(crate) fn owners(&self) -> [(&'static str, &Allocation<'a>); 3] {
@@ -186,7 +189,8 @@ mod tests {
                 let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
                 let groups = plan.owners()?.map(|owner| owner.name);
                 assert_eq!(groups, ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
-                for (group, tag) in groups.iter().zip(RankBms::TAGS) {
+                for (group, (owner, tag)) in groups.iter().zip(RankBms::TAGS) {
+                    assert_eq!(owner.name(), *group);
                     assert_eq!(tag.kind.category(), charged, "{group}: runtime {tag} vs admitted {charged:?}");
                 }
             }

@@ -1,6 +1,6 @@
 //! Cold golden cache storage. Physical page IDs come from the shared page pool.
 use super::attention;
-use crate::shared::memory::{device::{Allocation, Stream}, receipts::Inventory};
+use crate::shared::memory::{device::{Allocation, Stream}, receipts::Inventory, BmsOwner};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_engine::prefix::RefPagePool;
@@ -511,11 +511,14 @@ impl<'a> PageBank<'a> {
         let cos_sin = Rc::new(Allocation::new(device, usize::try_from(rope.buffers()[0].1)?,
             Tag::workspace("minimax/rope"))?);
         let bms = bms.map(|plan| -> Result<_> {
-            let owners = plan.buffers()?.into_iter().map(|(name, bytes, owner)| {
-                let _owner = cuteafd_ffi::memory_ledger::owner(owner);
-                Ok((name, Rc::new(Allocation::new(device, usize::try_from(bytes)?, Tag::kv("minimax/bms"))?)))
-            })
-                .collect::<Result<BTreeMap<_, _>>>()?;
+            let owners = plan.buffers()?.into_iter().map(|(name, bytes, group)| {
+                let bytes = usize::try_from(bytes)?;
+                let allocation = match BmsOwner::named(group) {
+                    Some(owner) => Allocation::bms(device, owner, bytes, Tag::kv("minimax/bms"))?,
+                    None => Allocation::new(device, bytes, Tag::kv("minimax/bms-marks"))?,
+                };
+                Ok((name, Rc::new(allocation)))
+            }).collect::<Result<BTreeMap<_, _>>>()?;
             Ok(BankBms { plan, owners })
         }).transpose()?;
         let bank = Self { stream, readers, layout, rope, layers, model_layers: cfg.layers, planes, cos_sin, bms };

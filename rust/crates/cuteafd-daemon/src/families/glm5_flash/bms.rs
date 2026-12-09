@@ -29,6 +29,7 @@ use crate::shared::bms_kernels::{bind_mla, writer_scalars, MlaOpenWrite, MlaProg
     SealPages, WRITER_POINTERS};
 use crate::shared::bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer};
 use crate::shared::memory::device::{Allocation, Device};
+use crate::shared::memory::BmsOwner;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsMarkSegment, KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
     KV_BMS_STAGING_SLOTS_OWNER};
@@ -122,10 +123,10 @@ impl<'a> GlmfBms<'a> {
             [(_, staging), (_, list), (_, rows), (_, slots)] => [staging, list, rows, slots],
             _ => anyhow::bail!("GLM Flash BMS charges name four owners"),
         };
-        let staging = allocate(device, KV_BMS_STAGING_OWNER, staging_bytes)?;
-        let rows = allocate(device, KV_BMS_LAUNCH_ROWS_OWNER, rows_bytes)?;
-        let list = allocate(device, KV_BMS_SEAL_LIST_OWNER, list_bytes)?;
-        let [decode, prefill] = charges.slot_rows.map(|rows| allocate(device, KV_BMS_STAGING_SLOTS_OWNER, rows as u64 * 4));
+        let staging = allocate(device, BmsOwner::OpenPages, staging_bytes)?;
+        let rows = allocate(device, BmsOwner::LaunchRows, rows_bytes)?;
+        let list = allocate(device, BmsOwner::SealList, list_bytes)?;
+        let [decode, prefill] = charges.slot_rows.map(|rows| allocate(device, BmsOwner::StagingSlots, rows as u64 * 4));
         let tables = [decode?, prefill?];
         let ledger = cuteafd_ffi::memory_ledger::snapshot();
         let ledger = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id);

@@ -5,6 +5,7 @@ use crate::shared::{
     memory::{
         device::{Allocation, Device, Stream},
         receipts::Inventory,
+        BmsOwner,
     },
     prefix::view,
 };
@@ -358,21 +359,26 @@ impl<'a> Cache<'a> {
             .as_ref()
             .map(|plan| -> Result<_> {
                 Ok(BmsAllocations {
-                    staging: Allocation::new(
+                    staging: Allocation::bms(
                         device,
+                        BmsOwner::OpenPages,
                         usize::try_from(plan.staging().bytes()?)?,
                         Tag::kv("kv bms open pages"),
                     )?,
-                    launch_rows: Allocation::new(
+                    launch_rows: Allocation::bms(
                         device,
+                        BmsOwner::LaunchRows,
                         usize::try_from(plan.launch_rows.bytes()?)?,
                         Tag::workspace("kv bms launch rows"),
                     )?,
                     seal_list: {
-                        let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
-                        let allocation = Allocation::new(device, usize::try_from(plan.seal_list.bytes()?)?,
-                            Tag::workspace("kv bms seal list"))?;
                         let bytes = usize::try_from(plan.seal_list.bytes()?)?;
+                        let allocation = Allocation::bms(
+                            device,
+                            BmsOwner::SealList,
+                            bytes,
+                            Tag::workspace("kv bms seal list"),
+                        )?;
                         ensure!(allocation.buffer.bytes == bytes && allocation.buffer.device_id == device.id,
                             "LFM3 prepared seal list view differs from admission");
                         validate_seal_backings(&[SealBacking {

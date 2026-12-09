@@ -9,11 +9,11 @@ use super::engine::{MimoPlacement, PAGE_ROWS};
 use crate::shared::bms_kernels::{bind_seals, require_exported, seal_names, PreparedPlan, PreparedProgramSealer, PreparedRankSealer, PreparedScope, SealLayer, SealOwner};
 use crate::shared::bms_seal::{commit_seals, BmsSeal, PrefillSealer, FROM_STAGING};
 use crate::shared::memory::device::{Allocation, Device};
-use crate::shared::memory::Tag;
+use crate::shared::memory::{BmsOwner, Tag};
 use crate::shared::prefill_pipeline::{sequence_units, Unit};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{prefill_seals, prefill_stages, prefill_unit_end, BmsKernelsNotExported, BmsStaging, GqaBmsKvLayout,
-    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER, KV_BMS_STAGING_OWNER};
+    KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_UPLOAD_OWNER};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader::families::mimo_v2::bms::{prefill_span_rows, MimoBmsRank, MimoSealBanks};
 use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
@@ -137,19 +137,19 @@ impl<'a> MimoBms<'a> {
     pub fn allocate(&mut self, device: Device<'a>, pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer>) -> Result<()> {
         ensure!(pools.len() == self.rank.layers, "MiMo BMS rank needs one pool per BMS layer");
         let launch = cuteafd_core::BmsLaunchRows { rows: self.launch_rows, channels: self.rank.channels };
-        let alloc = |owner: &str, bytes: u64, tag: &'static str| -> Result<Rc<Allocation<'a>>> {
-            let _owner = cuteafd_ffi::memory_ledger::owner(owner);
-            let allocation = Allocation::new(device, usize::try_from(bytes)?, Tag::kv(tag))?;
+        let alloc = |bms: BmsOwner, bytes: u64, tag: &'static str| -> Result<Rc<Allocation<'a>>> {
+            let owner = bms.name();
+            let allocation = Allocation::bms(device, bms, usize::try_from(bytes)?, Tag::kv(tag))?;
             let allocated = cuteafd_ffi::memory_ledger::snapshot().by_owner(cuteafd_ffi::memory_ledger::Space::Device, device.id)
                 .get(owner).copied().unwrap_or(0) as u64;
             ensure!(allocated == bytes, "MiMo {owner} on GPU {}: allocated {allocated} B != admitted {bytes} B", device.id);
             Ok(Rc::new(allocation))
         };
-        let staging = alloc(KV_BMS_STAGING_OWNER, self.staging.bytes()?, "mimo/kv-bms-staging")?;
-        let rows = alloc(KV_BMS_LAUNCH_ROWS_OWNER, launch.bytes()?, "mimo/kv-bms-launch-rows")?;
+        let staging = alloc(BmsOwner::OpenPages, self.staging.bytes()?, "mimo/kv-bms-staging")?;
+        let rows = alloc(BmsOwner::LaunchRows, launch.bytes()?, "mimo/kv-bms-launch-rows")?;
         // Exactly one backing per rank; the two disjoint views become distinct
         // reserved ordered-upload destinations and retire with this backing.
-        let list = alloc(KV_BMS_SEAL_LIST_OWNER, self.banks.bytes()?, "mimo/kv-bms-seal-list")?;
+        let list = alloc(BmsOwner::SealList, self.banks.bytes()?, "mimo/kv-bms-seal-list")?;
         let allocations: usize = cuteafd_ffi::memory_ledger::snapshot().rows.iter().filter(|row|
             row.key.space == cuteafd_ffi::memory_ledger::Space::Device && row.key.device == device.id
                 && row.key.owner == Some(KV_BMS_SEAL_LIST_OWNER)).map(|row| row.allocations).sum();
@@ -215,7 +215,6 @@ impl<'a> MimoBms<'a> {
                 self.staging_slot_stride()?, layers, self.launch_rows)? };
             sealers.push(rank);
         }
-        let _owner = cuteafd_ffi::memory_ledger::owner(KV_BMS_SEAL_UPLOAD_OWNER);
         let sealer = PreparedProgramSealer::new(sealers)?;
         let snapshot = cuteafd_ffi::memory_ledger::snapshot();
         let admitted_pinned = self.banks.bytes()?.checked_mul(u64::try_from(self.storage.len())?)

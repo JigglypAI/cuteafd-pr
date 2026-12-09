@@ -21,6 +21,9 @@ mod download;
 pub(crate) use download::RowDownload;
 #[path = "memory/device.rs"]
 pub(crate) mod device;
+#[path = "memory/bms_owner.rs"]
+pub(crate) mod bms_owner;
+pub(crate) use bms_owner::BmsOwner;
 #[path = "memory/staging.rs"]
 pub(crate) mod staging;
 #[path = "memory/peer_publication.rs"]
