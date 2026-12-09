@@ -902,9 +902,6 @@ mod tests {
             score: Fidelity::from_records(records), floor_top1: 0.9, floor_kl: 0.06,
             precision: Some(crate::fidelity_precision::Precision::new(2.0, "exl3", false, "test").unwrap()), tripwire_expect: None }
     }
-    fn paired_absolute(run: &Run) -> bool {
-        compare(run, run, PAIRED_MARGIN, PAIRED_MARGIN, 100, 1).unwrap().absolute_pass
-    }
     fn tier_run(bpw: f64, root: bool, top1: f64, kl: f64) -> Run {
         let mut r = run(1, 10000);
         r.precision = Some(crate::fidelity_precision::Precision::new(bpw, "test", root, "test").unwrap());
@@ -937,7 +934,7 @@ mod tests {
             r.family = family.map(str::to_owned);
             let v = verdict(&r);
             assert_eq!(v.scoring_policy, ScoringPolicy::CalibratedGenerated);
-            assert!(!v.pass); assert!(!paired_absolute(&r));
+            assert!(!v.pass);
             assert_eq!((v.top1_min, v.kl_max), (0.95, 0.03));
             assert_eq!(v.active_tier.as_deref(), Some("strict"));
             assert_eq!(v.precision_bar_note, None);
@@ -946,7 +943,7 @@ mod tests {
         }
         r.family = Some("minimax_m3".into());
         let v = verdict(&r);
-        assert!(v.pass, "{:?}", v.reasons); assert!(paired_absolute(&r));
+        assert!(v.pass, "{:?}", v.reasons);
         assert_eq!((v.top1_min, v.kl_max), (0.93, 0.05));
         assert_eq!(v.active_tier.as_deref(), Some("3 to <6 bpw"));
         let note = v.precision_bar_note.as_deref().expect("MiniMax verdict must disambiguate active vs precision-block bars");
@@ -1078,13 +1075,22 @@ mod tests {
     fn every_tier_bar_is_inclusive_and_rejects_the_next_value() {
         for (bpw, top1, kl) in [(2.0, 0.90, 0.08), (3.0, 0.93, 0.05), (6.0, 0.95, 0.03)] {
             let at = tier_run(bpw, false, top1, kl);
-            assert!(verdict(&at).pass, "{:?}", verdict(&at).reasons);
-            assert!(paired_absolute(&at));
-            for past in [tier_run(bpw, false, top1 - 0.0001, kl), tier_run(bpw, false, top1, kl + 1e-8)] {
-                assert!(!verdict(&past).pass);
-                assert!(!paired_absolute(&past));
-                assert!(verdict(&past).reasons.iter().any(|s| s.contains("tier bar")));
-            }
+            // The expected bars and the adjacent inputs are independent of
+            // Precision::bars(), the paired comparator and its preconditions.
+            let v = verdict(&at);
+            assert_eq!((v.top1_min, v.kl_max), (top1, kl));
+            assert_eq!(v.generated.positions, 10000);
+            assert!((v.generated.top1 - top1).abs() < 1e-12);
+            assert!((v.generated.kl - kl).abs() < 1e-12);
+            assert!(v.pass, "{:?}", v.reasons);
+            let below = verdict(&tier_run(bpw, false, top1 - 0.0001, kl));
+            assert!(!below.pass);
+            assert_eq!(below.reasons.len(), 1);
+            assert!(below.reasons[0].contains("generated top-1 below"));
+            let above = verdict(&tier_run(bpw, false, top1, kl + 1e-8));
+            assert!(!above.pass);
+            assert_eq!(above.reasons.len(), 1);
+            assert!(above.reasons[0].contains("generated KL above"));
         }
     }
 
@@ -1099,7 +1105,6 @@ mod tests {
         ] {
             let r = tier_run(bpw, root, top1, kl);
             assert_eq!(verdict(&r).pass, pass, "{name}: {:?}", verdict(&r).reasons);
-            assert_eq!(paired_absolute(&r), pass, "{name}");
         }
         let mut r = tier_run(4.25, false, 0.94, 0.045);
         r.floor_top1 = 0.99; r.floor_kl = 0.04;
@@ -1115,10 +1120,67 @@ mod tests {
     fn missing_or_inconsistent_saved_precision_fails_closed() {
         let mut r = tier_run(4.0, false, 1.0, 0.0);
         r.precision.as_mut().unwrap().tier = crate::fidelity_precision::Tier::Low;
-        assert!(!verdict(&r).pass); assert!(!paired_absolute(&r));
+        let v = verdict(&r);
+        assert!(!v.pass);
+        assert_eq!(v.active_tier.as_deref(), Some("unresolved"));
+        assert_eq!(v.reasons.len(), 1);
+        // All rows are good; only missing or inconsistent precision can veto.
         r.precision = None;
-        assert!(verdict(&r).reasons.iter().any(|s| s.contains("missing routed-expert")));
-        assert!(!verdict(&r).pass); assert!(!paired_absolute(&r));
+        let v = verdict(&r);
+        assert!(!v.pass);
+        assert_eq!(v.reasons, ["missing routed-expert precision/tier"]);
+        assert!((v.generated.top1 - 1.0).abs() < 1e-12);
+        assert_eq!(v.generated.kl, 0.0);
+    }
+
+    #[test]
+    fn absolute_generated_window_floor_is_inclusive_and_isolated() {
+        // A single 80% window passes; a single 79% window fails while aggregate
+        // top-1, KL, confident top-1 and top-3 all remain above their bars.
+        for (correct, expected) in [(80, true), (79, false)] {
+            let mut r = run(10, 100);
+            for p in &mut r.score.records {
+                p.agree = p.window != "0" || p.position < correct;
+                p.confident = p.agree;
+            }
+            r.score = Fidelity::from_records(r.score.records);
+            let v = verdict(&r);
+            assert_eq!(v.generated.positions, 1000);
+            assert!((v.generated.top1 - (900.0 + correct as f64) / 1000.0).abs() < 1e-12);
+            assert!((v.generated.confident_top1.unwrap() - 1.0).abs() < 1e-12);
+            assert!((v.generated.top3_contained - 1.0).abs() < 1e-12);
+            assert!(v.generated.kl < 0.08);
+            assert_eq!(v.pass, expected, "{:?}", v.reasons);
+            if expected {
+                assert!(v.reasons.is_empty());
+            } else {
+                assert_eq!(v.reasons, ["generated window top-1 below 80% floor"]);
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_nonfinite_expectations_and_missing_rows_fail_closed() {
+        // Legacy manifest floors are provenance rather than active bars, but a
+        // malformed/non-finite floor must still fail an otherwise perfect run.
+        let good = tier_run(4.0, false, 1.0, 0.0);
+        assert!(verdict(&good).pass);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for top1 in [true, false] {
+                let mut r = good.clone();
+                if top1 { r.floor_top1 = value; } else { r.floor_kl = value; }
+                let v = verdict(&r);
+                assert!(!v.pass);
+                assert_eq!(v.reasons, ["nonfinite expectation"]);
+            }
+        }
+        for missing in [true, false] {
+            let mut r = good.clone();
+            if missing { r.score.missing = 1; } else { r.score.non_finite = 1; }
+            let v = verdict(&r);
+            assert!(!v.pass);
+            assert_eq!(v.reasons, ["missing or nonfinite rows"]);
+        }
     }
 
     #[test]
