@@ -441,7 +441,9 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers, routed_only)?;
     let compact = &config["quantization_config"];
     crate::formats::exl3_contract::check_native_quantization_config(compact)?;
-    if compact.get("native_quantization_config").is_some() {
+    if crate::families::ling3::Ling3Config::detect(&config) {
+        crate::plan::families::ling3::check_exl3_retained_native_headers(&config, &derived, &headers)?;
+    } else if compact.get("native_quantization_config").is_some() {
         crate::plan::families::mistral_large4::check_native_headers(snapshot, &config, &derived, &headers)?;
     }
     let ernie = crate::families::ernie55_flash::Ernie55FlashConfig::detect(&config);

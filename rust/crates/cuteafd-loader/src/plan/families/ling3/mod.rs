@@ -234,6 +234,49 @@ pub(crate) fn routed_catalog_contract(checkpoint: &Checkpoint)
     Ok((shape, backbone, model.mtp))
 }
 
+/// The shared EXL3 manifest reader also sees the retained native core. Ling
+/// is not Mistral: its core and NextN retain native FP8/BF16/F32, and only
+/// the numbered backbone experts may have a plain K4 MUL1 storage map.
+pub(crate) fn check_exl3_retained_native_headers(config: &serde_json::Value,
+    derived: &crate::formats::exl3_storage::Exl3StorageMap,
+    headers: &[&crate::SafetensorsTensorMetadata]) -> Result<()> {
+    use anyhow::Context;
+    use cuteafd_core::DType;
+    let cfg = Ling3Config::from_hf(config)?;
+    for (stem, module) in derived {
+        let layer_expert = stem.strip_prefix(weights::LAYERS).and_then(|tail| tail.split_once(".mlp.experts."))
+            .and_then(|(layer, tail)| tail.split_once('.').map(|(expert, projection)| (layer, expert, projection)))
+            .and_then(|(layer, expert, projection)| Some((layer.parse::<usize>().ok()?, expert.parse::<usize>().ok()?, projection)));
+        ensure!(layer_expert.is_some_and(|(layer, expert, projection)| (cfg.first_dense..cfg.layers).contains(&layer)
+            && expert < cfg.experts && matches!(projection, "gate_proj" | "up_proj" | "down_proj"))
+            && module.bits == 4 && module.codebook == Exl3Codebook::Mul1,
+            "Ling EXL3 storage map must contain only K4 MUL1 backbone expert projections: {stem}");
+    }
+    let by_name = headers.iter().map(|&header| (header.name.as_str(), header)).collect::<BTreeMap<_, _>>();
+    ensure!(by_name.len() == headers.len(), "duplicate Ling native header");
+    for &header in headers {
+        let (stem, _) = format::split_stem(&header.name);
+        if derived.contains_key(stem) { continue; }
+        if let Some(weight) = header.name.strip_suffix("_scale_inv") {
+            let weight = by_name.get(weight).with_context(|| format!("orphan Ling native scale {}", header.name))?;
+            ensure!(weight.dtype == DType::F8E4M3, "native scale {} requires an FP8 weight", header.name);
+        }
+        match header.dtype {
+            DType::F8E4M3 => {
+                ensure!(header.name.ends_with(".weight") && header.shape.len() == 2,
+                    "Ling native FP8 projection {} must be a matrix weight", header.name);
+                let scale = format!("{}_scale_inv", header.name);
+                let grid = by_name.get(scale.as_str()).with_context(|| format!("missing Ling native scale {scale}"))?;
+                ensure!(grid.dtype == DType::F32 && grid.shape == [header.shape[0].div_ceil(128), header.shape[1].div_ceil(128)],
+                    "invalid Ling native FP8 scale grid {scale}");
+            }
+            DType::Bf16 | DType::F32 => (),
+            ref dtype => anyhow::bail!("unsupported Ling retained native tensor {} dtype {dtype:?}", header.name),
+        }
+    }
+    Ok(())
+}
+
 fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> ModelSpec {
     let layers = (0..cfg.layers).map(|layer| LayerSpec {
         attention: match cfg.attention[layer] {
