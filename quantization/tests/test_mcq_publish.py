@@ -80,7 +80,7 @@ def package(tmp_path):
     root = tmp_path / "run"
     root.mkdir()
     (root / "verification.json").write_text(json.dumps(
-        dict(status="passed", output=str(output), inventory=publish.inventory(output))))
+        dict(status="passed", output=str(output), inventory=publish.inventory(output, baseline))))
     return SimpleNamespace(output=output, baseline=baseline, root=root)
 
 
@@ -203,7 +203,7 @@ def test_unverified_package_is_refused_before_the_hub(package, status):
         path.unlink()
     else:
         path.write_text(json.dumps(dict(status=status, output=str(package.output),
-                                        inventory=publish.inventory(package.output))))
+                                        inventory=publish.inventory(package.output, package.baseline))))
     hub = FakeHub()
     with pytest.raises(ValueError, match="passed verification"):
         run(package, hub)
@@ -216,15 +216,26 @@ def test_baseline_names_are_normalized_before_duplicate_check(package):
         publish.read_baseline(package.baseline)
 
 
-@pytest.mark.parametrize("change", ["rewrite", "same-size", "add", "no-inventory"])
+@pytest.mark.parametrize("change", ["add", "replace-small-cp-p", "weight-size", "missing", "no-inventory"])
 def test_package_changed_after_verification_is_refused(package, change):
-    weight = package.output / "experts-00001.safetensors"
-    if change == "rewrite":
-        weight.write_bytes(b"new bytes")
-    elif change == "same-size":
-        weight.write_bytes(b"\x07" * weight.stat().st_size)
-    elif change == "add":
+    import os
+    import shutil
+    weight, small = package.output / "experts-00001.safetensors", package.output / "config.json"
+    if change == "add":
         (package.output / "extra.json").write_text("{}")
+    elif change == "replace-small-cp-p":
+        stat = small.stat()
+        other = package.root / "other.json"
+        other.write_text('{"a": 2}\n')  # Same size, different bytes, original mtime restored.
+        os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        shutil.copy2(other, small)
+        assert small.stat().st_size == stat.st_size and small.stat().st_mtime_ns == stat.st_mtime_ns
+    elif change == "weight-size":
+        stat = weight.stat()
+        weight.write_bytes(weight.read_bytes() + b"x")
+        os.utime(weight, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    elif change == "missing":
+        small.unlink()
     else:
         (package.root / "verification.json").write_text(json.dumps(dict(status="passed", output=str(package.output))))
     hub = FakeHub()

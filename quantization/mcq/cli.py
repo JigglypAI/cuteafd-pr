@@ -271,7 +271,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
         journal.close()
 
 
-def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=(), exhaustive=False):
+def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=(), exhaustive=False, baseline=None):
     """Held-out bars from packed bytes; for a complete package also format, source bytes, the
     golden decode and, with ``planner``, the real loader: on all four MC views, or once on a
     plain package (whose native bytes are always compared exhaustively)."""
@@ -301,8 +301,8 @@ def verify(recipe, root, *, device, layers=None, planner=None, plan_arguments=()
             report["loader"] = (verifying.loader_plain(recipe.output, planner, plan_arguments) if plan.plain
                                 else verifying.loader_views(plan, recipe.output, planner, plan_arguments))
             report["status"] = "passed"
-    if subject.complete:
-        report["inventory"] = publishing.inventory(recipe.output)  # What ``publish`` checks before uploading.
+    if subject.complete and baseline is not None:
+        report["inventory"] = publishing.inventory(recipe.output, baseline)  # What ``publish`` checks.
     journaling.atomic_json(root / "verification.json", report)
     return report
 
@@ -328,7 +328,7 @@ def main(argv=None):
     publication = parser.add_argument_group("publish")
     publication.add_argument("output", nargs="?", type=Path, help="publish: the finished package directory")
     publication.add_argument("--repo", help="publish: target Hub repository, ORG/NAME")
-    publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file")
+    publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
     publication.add_argument("--private", action="store_true", help="publish: create or require a private repository")
     publication.add_argument("--dry-run", action="store_true", help="publish: print files, sizes and batches only")
     hub_lfs.add_arguments(publication)
@@ -355,5 +355,5 @@ def main(argv=None):
                      witness=args.witness)
     else:
         result = verify(recipe, args.root, device=args.device, layers=args.layers, planner=args.planner,
-                        plan_arguments=shlex.split(args.plan_args), exhaustive=args.exhaustive)
+                        plan_arguments=shlex.split(args.plan_args), exhaustive=args.exhaustive, baseline=args.baseline)
     print(json.dumps(result, sort_keys=True), flush=True)

@@ -19,7 +19,7 @@ with the gate venv, which has the pinned hub::
         <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
     # then the same without --dry-run (add --private for a private repository)
 
---root is the MCQ run root: it must hold the passed verification.json for this package (verify records a stat inventory of the package; publish recomputes it, so a package rewritten after verification is refused, and a report without one needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
+--root is the MCQ run root: it must hold the passed verification.json for this package (run verify with --baseline FILE: it records every file's size and sha256, weights from the baseline; publish recomputes them and refuses any added, missing or changed file; a report without an inventory needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
 """
 from __future__ import annotations
@@ -103,24 +103,38 @@ def verify_remote(api, repo, revision, paths, digests, small):
     return files
 
 
-def inventory(output, ignore=IGNORE_PATTERNS):
-    """Digest of every package file's name, size and mtime: stats only, no content is read.
+def inventory(output, baseline, ignore=IGNORE_PATTERNS):
+    """Every package file as {name: {bytes, sha256}}: non-weight files hashed now (they are small),
+    weights as their size plus the export's baseline sha256 (never reread). No timestamps."""
+    paths, digests = package_files(output, ignore), read_baseline(baseline)
+    missing = sorted(name for name in paths if name.endswith(".safetensors") and name not in digests)
+    if missing:
+        raise ValueError(f"weights without a baseline sha256: {missing[:4]}")
+    files = {}
+    for name, path in sorted(paths.items()):
+        if name.endswith(".safetensors"):
+            sha256 = digests[name]
+        else:
+            with path.open("rb") as stream:
+                sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        files[name] = dict(bytes=path.stat().st_size, sha256=sha256)
+    return files
 
-    ``verify`` records it in its report; a package re-exported or edited afterwards differs."""
-    rows = [[name, path.stat().st_size, path.stat().st_mtime_ns] for name, path in package_files(output, ignore).items()]
-    return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
 
-
-def require_verified(root, output, ignore=IGNORE_PATTERNS):
-    """The run root holds a passed verification (loader included) of exactly this package's files."""
+def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
+    """The run root holds a passed verification (loader included) of exactly this package: the same
+    files, sizes, non-weight sha256s and weight baseline sha256s."""
     path = Path(root) / "verification.json"
     report = json.loads(path.read_text()) if path.is_file() else {}
     if report.get("status") != "passed" or Path(report.get("output", "")).resolve() != Path(output).resolve():
         raise ValueError("publish needs a passed verification of this package in the run root "
                          f"({path}: status {report.get('status')!r})")
-    if report.get("inventory") != inventory(output, ignore):
-        raise ValueError("the package differs from the one verified (no recorded inventory, or a file was "
-                         "added, removed or rewritten): re-run verify")
+    recorded, current = report.get("inventory"), inventory(output, baseline, ignore)
+    if recorded != current:
+        names = set(recorded or {}) | set(current)
+        changed = sorted(name for name in names if (recorded or {}).get(name) != current.get(name))
+        raise ValueError("the package differs from the one verified (re-run verify with --baseline): "
+                         f"{changed[:4] or 'no recorded inventory'}")
 
 
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
@@ -131,7 +145,7 @@ def publish(output, repo, baseline, root, *, private=False, options=None, api=No
     output, root = Path(output).resolve(strict=True), Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
-    require_verified(root, output, ignore)
+    require_verified(root, output, baseline, ignore)
     summary, paths, digests = plan(output, baseline, options, ignore=ignore)
     state = root / "publish"
     state.mkdir(parents=True, exist_ok=True)
@@ -166,7 +180,7 @@ def main(args):
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
     if args.dry_run:
-        require_verified(args.root, args.output)
+        require_verified(args.root, args.output, args.baseline)
         summary = plan(args.output, args.baseline, options)[0]
         return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, **summary)
     receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)
