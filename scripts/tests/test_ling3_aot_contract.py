@@ -164,10 +164,22 @@ def ling3_env(monkeypatch):
     pw_mod = stub(
         "b12x.integration.cuteafd.pointwise",
         compile_bf16_projection_aot=lambda **kw: ("compile_bf16_projection_aot", kw),
+        compile_post_silu_split_aot=lambda **kw: ("compile_post_silu_split_aot", kw),
+        compile_affine_norm_aot=lambda **kw: ("compile_affine_norm_aot", kw),
+    )
+    dense_mod = stub(
+        "b12x.integration.cuteafd.native_dense",
+        compile_swiglu_split_aot=lambda **kw: ("compile_swiglu_split_aot", kw),
     )
     stub("b12x")
     stub("b12x.integration")
-    stub("b12x.integration.cuteafd", ling3_kda=kda_mod, ling3_mla=mla_mod, pointwise=pw_mod)
+    stub(
+        "b12x.integration.cuteafd",
+        ling3_kda=kda_mod,
+        ling3_mla=mla_mod,
+        pointwise=pw_mod,
+        native_dense=dense_mod,
+    )
     if "torch" not in sys.modules:
         stub("torch", bfloat16="torch.bfloat16", float32="torch.float32")
     monkeypatch.delitem(sys.modules, "export_b12x_ling3_aot", raising=False)
@@ -284,7 +296,7 @@ def test_ling3_inventory_covers_tp1_tp2_all_8_kv_modes_and_milestone1_census(lin
         assert op == base_op and params["live_rows"] is True
         if op == "mla_bms_latent" or (op == "mla_rank_norm_pack" and base_params["bms"]):
             assert params["max_rows"] == 64
-        elif op in ("mla_rank_norm_pack", "bf16_projection"):
+        elif op in ("mla_rank_norm_pack", "bf16_projection", "swiglu_split", "post_silu_split", "rmsnorm"):
             assert params["max_rows"] == 128
         else:
             assert params["max_rows"] == base_params["max_rows"]
@@ -370,6 +382,167 @@ def test_ling3_live_namespace_scoping_bms_guard_and_zero_regression(ling3_env):
     assert default_wip and "ling3" not in default_wip.group(1).split(",")
     cmake_defaults = (ROOT / "native/CMakeLists.txt").read_text().split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(";")
     assert "ling3" not in cmake_defaults
+
+
+COORDINATOR_FFN_EXPECTED = {
+    1: {
+        "ling3_swiglu_split_i10240": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 10240}),
+        "ling3_swiglu_split_i1280": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 1280}),
+        "ling3_post_silu_split_w1280_c10": (
+            "post_silu_split", "compile_post_silu_split_aot", {"width": 1280, "limit": 10.0},
+        ),
+        "ling3_rmsnorm_h4096": (
+            "rmsnorm",
+            "compile_affine_norm_aot",
+            {"width": 4096, "eps": 1e-6, "round_normalized_before_weight": True},
+        ),
+        "ling3_bf16_projection_k4096_n512_f32": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": False},
+        ),
+        "ling3_bf16_projection_k4096_n512_f32_comp": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": True},
+        ),
+    },
+    2: {
+        "ling32_swiglu_split_i5120": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 5120}),
+        "ling32_swiglu_split_i640": ("swiglu_split", "compile_swiglu_split_aot", {"inter": 640}),
+        "ling32_post_silu_split_w640_c10": (
+            "post_silu_split", "compile_post_silu_split_aot", {"width": 640, "limit": 10.0},
+        ),
+        "ling32_rmsnorm_h4096": (
+            "rmsnorm",
+            "compile_affine_norm_aot",
+            {"width": 4096, "eps": 1e-6, "round_normalized_before_weight": True},
+        ),
+        "ling32_bf16_projection_k4096_n512_f32": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": False},
+        ),
+        "ling32_bf16_projection_k4096_n512_f32_comp": (
+            "bf16_projection", "compile_bf16_projection_aot", {"width": 4096, "outputs": 512, "compensated": True},
+        ),
+    },
+}
+
+
+def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
+    exporter, live, _ = ling3_env
+    torch = sys.modules["torch"]
+    for tp, expected in COORDINATOR_FFN_EXPECTED.items():
+        exact = exporter.coordinator_ffn_programs(tp=tp, include_live=False)
+        by_name = {f"{f}_{s}": (op, params, fn) for f, s, op, params, fn in exact}
+        assert list(by_name) == list(expected), "coordinator FFN order and names are fixed"
+        for name, (op, symbol, keywords) in expected.items():
+            got_op, params, fn = by_name[name]
+            assert got_op == op
+            assert params["max_rows"] == 4096 and params["tp"] == tp
+            assert "live_rows" not in params
+            res_symbol, kw = fn()
+            assert res_symbol == symbol
+            assert kw["live_rows"] is False
+            for key, value in keywords.items():
+                assert kw[key] == value, (name, key)
+            if op == "rmsnorm":
+                assert kw["input_dtype"] is torch.bfloat16 and kw["parameter_dtype"] is torch.bfloat16
+                assert params["eps"] == 1e-6 and params["hidden"] == 4096
+            if op == "bf16_projection":
+                assert kw["output_dtype"] is torch.float32
+                assert params["output_dtype"] == "float32"
+            if op == "post_silu_split":
+                assert params["limit"] == 10.0
+
+        # Direct include_live twins: 128-row live_rows factories with otherwise identical keywords.
+        direct = exporter.coordinator_ffn_programs(tp=tp, include_live=True)
+        direct_names = [f"{f}_{s}" for f, s, *_ in direct]
+        assert direct_names == [n for name in expected for n in (name, f"{name}_live")]
+        for family, suffix, op, params, fn in direct:
+            if not suffix.endswith("_live"):
+                continue
+            assert params["live_rows"] is True and params["max_rows"] == 128
+            _, kw = fn()
+            _, base_kw = by_name[f"{family}_{suffix}".removesuffix("_live")][2]()
+            assert kw == {**base_kw, "live_rows": True}
+
+        # live_programs/ling3.py derives the same twins from the exact entries.
+        twins = live.ling3_live_twins(exact)
+        assert [f"{f}_{s}" for f, s, *_ in twins] == [f"{name}_live" for name in expected]
+        for _family, _suffix, _op, params, fn in twins:
+            assert params["max_rows"] == 128 and params["live_rows"] is True
+            assert fn()[1]["live_rows"] is True
+
+    # programs() carries the FFN glue by default; include_ffn=False restores the attention-only list.
+    full = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False)}
+    attention_only = {f"{f}_{s}" for f, s, *_ in exporter.programs(tp=1, include_live=False, include_ffn=False)}
+    assert full - attention_only == set(COORDINATOR_FFN_EXPECTED[1])
+    assert not set(exporter.MILESTONE1_CENSUS_PROGRAMS) & (full - attention_only), "census profile unchanged"
+    with pytest.raises(ValueError, match="tp must be 1 or 2"):
+        exporter.coordinator_ffn_programs(tp=4)
+
+
+FFN_FP8_SHAPES = {
+    1: ((10240, 4096, ""), (4096, 10240, ""), (1280, 4096, ""), (4096, 1280, "")),
+    2: ((5120, 4096, ""), (4096, 5120, "_f32"), (640, 4096, ""), (4096, 640, "_f32")),
+}
+
+
+def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
+    exporter, live, _ = ling3_env
+
+    # Attention shapes keep their positions; FFN shapes are appended after them.
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[1][:5] == (
+        (2176, 4096, "bf16"), (4096, 8192, "bf16"), (12288, 1536, "bf16"),
+        (16384, 4096, "bf16"), (24576, 4096, "bf16"),
+    )
+    assert exporter.FP8_ATTENTION_SHAPES_BY_TP[2][:6] == (
+        (2176, 4096, "bf16"), (4096, 4096, "bf16"), (4096, 4096, "f32"),
+        (6144, 1536, "bf16"), (8192, 4096, "bf16"), (12288, 4096, "bf16"),
+    )
+    for tp, shapes in FFN_FP8_SHAPES.items():
+        assert exporter.FP8_ATTENTION_SHAPES_BY_TP[tp][-4:] == tuple(
+            (n, k, "f32" if out else "bf16") for n, k, out in shapes
+        )
+
+    for tps in ((1,), (2,), (1, 2)):
+        work = []
+        calls = []
+
+        def compile_fp8(n, k, cap, out):
+            calls.append((n, k, cap, out))
+            return ("fp8", n, k, cap, out)
+
+        added = exporter.append_ling3_native_fp8_projections(work, tps=tps, compile_fp8=compile_fp8)
+        assert len(added) == len(set(added)) == len(work)
+        for tp in tps:
+            for n, k, out in FFN_FP8_SHAPES[tp]:
+                for cap in (64, 128, 4096):
+                    name = f"native_attention_n{n}_k{k}_m{cap}{out}"
+                    assert added.count(name) == 1, name
+        for tp in {1, 2} - set(tps):
+            for n, k, out in FFN_FP8_SHAPES[tp]:
+                assert f"native_attention_n{n}_k{k}_m64{out}" not in added
+        for family, suffix, op, params, fn in work:
+            assert family == "native_attention" and op == "attention_projection"
+            assert fn()[0] == "fp8"
+            if suffix.split("_m")[1].startswith("128"):
+                assert params == {"max_rows": 128, "decode_rows": 128}
+        # Re-running against a populated worklist adds nothing (dedup).
+        assert exporter.append_ling3_native_fp8_projections(work, tps=tps, compile_fp8=compile_fp8) == []
+
+    # Live twins: FFN m64/m128 twinned, m4096 not.
+    work = exporter.programs(tp=1, include_live=False) + exporter.programs(
+        tp=2, include_live=False, include_shared_mla=False
+    )
+    exporter.append_ling3_native_fp8_projections(
+        work, tps=(1, 2), compile_fp8=lambda n, k, cap, out: ("fp8", n, k, cap, out)
+    )
+    live.append_live_work(work, _context(("ling3", "ling32"), minor=0))
+    names = {f"{f}_{s}" for f, s, *_ in work}
+    for tp, shapes in FFN_FP8_SHAPES.items():
+        for n, k, out in shapes:
+            assert f"native_attention_n{n}_k{k}_m64{out}_live" in names
+            assert f"native_attention_n{n}_k{k}_m128{out}_live" in names
+            assert f"native_attention_n{n}_k{k}_m4096{out}_live" not in names
+        for name in COORDINATOR_FFN_EXPECTED[tp]:
+            assert f"{name}_live" in names
 
 
 def test_compare_sm_exports_registers_ling3_opt_in_without_altering_default_jobs():
