@@ -150,8 +150,9 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
         concurrency: u64::from(args.max_sequences),
         decode_lanes: 1,
         rtx_gpus: devices.len(),
-        // No drafter until native MTP (L10a); verify rows are one per sequence.
-        draft_length: Some(0),
+        // The family's native NextN draft block (L10a) bounds the verify demand, so
+        // DECODE_ROWS 128 admits from CONCURRENCY 32 on, as it will with MTP.
+        draft_length: None,
     })?;
     if !matches!(u64::from(requested), cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS) {
         return Err(OptionError::DecodeRows(requested));
@@ -235,10 +236,13 @@ pub(super) mod tests {
         assert_eq!(resolved(&["--decode-rows", "64"]).unwrap().decode_rows, 64);
         // Above the exported 128 rows: the shared resolver names the family capacity.
         assert!(matches!(resolved(&["--decode-rows", "256"]), Err(OptionError::Plan(_))));
+        // 128 rows exceed the boot verify demand of 16 sequences x (3 drafts + 1).
+        assert!(matches!(resolved(&["--decode-rows", "128"]), Err(OptionError::Plan(_))));
+        assert_eq!(resolved(&["--decode-rows", "128", "--max-sequences", "32"]).unwrap().decode_rows, 128);
         // Inside the capacity but not an exported program width.
-        assert!(matches!(resolved(&["--decode-rows", "96"]), Err(OptionError::DecodeRows(96))));
-        // Fewer rows than live sequences.
-        assert!(matches!(resolved(&["--decode-rows", "64", "--max-sequences", "64"]), Ok(_)));
+        assert!(matches!(resolved(&["--decode-rows", "96", "--max-sequences", "32"]), Err(OptionError::DecodeRows(96))));
+        // As many rows as live sequences.
+        assert_eq!(resolved(&["--decode-rows", "64", "--max-sequences", "64"]).unwrap().concurrency, 64);
         assert!(Cli::try_parse_from(["ling3", "--max-sequences", "65"]).is_err());
         assert!(Cli::try_parse_from(["ling3", "--max-sequences", "0"]).is_err());
     }
@@ -250,7 +254,7 @@ pub(super) mod tests {
             ("i4m", MlaKvLayout::I4m), ("i4m:i8", MlaKvLayout::I4mRopeI8)] {
             let r = resolved(&["--mla-kv-cache", raw]).unwrap();
             assert_eq!(r.record, record, "{raw}");
-            let wide = resolved(&["--mla-kv-cache", raw, "--decode-rows", "128"]);
+            let wide = resolved(&["--mla-kv-cache", raw, "--decode-rows", "128", "--max-sequences", "32"]);
             if record.is_bms() {
                 let error = wide.unwrap_err();
                 assert!(matches!(error, OptionError::Record(_)));
