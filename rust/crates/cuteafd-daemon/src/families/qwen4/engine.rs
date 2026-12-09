@@ -3738,9 +3738,9 @@ impl<'a> Qwen4Engine<'a> {
 
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
+        self.last_verify.clear();
         if let Some(bms) = &self.bms { bms.require_idle()?; }
         let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
-        self.last_verify.clear();
         // A packed head callback cannot re-enter decode before the pack's MTP
         // has submitted its last read of the borrowed planes.
         drop(self.decode_workspace.try_borrow()?);
