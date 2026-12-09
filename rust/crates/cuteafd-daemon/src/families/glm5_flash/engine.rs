@@ -43,7 +43,7 @@
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, GraphBank, GraphOwner, LiveDecodeRequirements,
-    ProjectionThreshold, check_bucket_thresholds, padded_to, resolve_decode_graph_buckets,
+    ProjectionThreshold, check_bucket_thresholds, padded_to,
     resolve_live_program, zero_waste_row_bucket, zero_waste_row_buckets,
 };
 use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
@@ -2068,11 +2068,12 @@ impl<'a> GlmfEngine<'a> {
             other => other,
         };
         let buckets = zero_waste_row_buckets(self.decode_rows);
-        let active = resolve_decode_graph_buckets(
+        let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
             "glm5_flash",
-            effective,
+            mode,
             crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied()),
             buckets,
+            (effective != mode).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
             || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = glmf_projection_thresholds(self.decode_rows);
@@ -6477,6 +6478,7 @@ mod packed_step_tests {
 #[cfg(test)]
 mod decode_extent_tests {
     use super::*;
+    use crate::shared::decode_graph::resolve_decode_graph_buckets;
 
     #[test]
     fn step_tables_padded_to_appends_masked_sentinels_without_mutating_live_rows() -> Result<()> {
