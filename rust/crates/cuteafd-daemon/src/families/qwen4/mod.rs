@@ -166,6 +166,13 @@ pub(crate) struct EngineArgs {
     /// `qwen4_head_fp8` in 16-row spans. Default false: both share the BF16 head.
     #[arg(long, alias = "fp8-head", default_value_t = false, action = clap::ArgAction::Set)]
     pub mtp_fp8_head: bool,
+    /// External DFlash2 drafter snapshot (Qwen4 MoE on one RTX coordinator); instead of native MTP.
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// The drafter's context-ring storage.
+    #[arg(long, default_value = "fp8", requires = "draft",
+        value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
 }
@@ -287,13 +294,6 @@ pub(crate) struct GoldenArgs {
     /// or settle only at completed cycle boundaries (`false`, refusing single-capture aggregate attribution).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "graph_census_trial_cap")]
     pub graph_census_isolate_captures: bool,
-    /// External DFlash2 drafter snapshot.
-    #[arg(long)]
-    pub draft: Option<PathBuf>,
-    /// Bring-up: greedy-decode this many tokens after `prompt.txt` and replay the drafter
-    /// against them for every candidate tap source.
-    #[arg(long, requires = "draft")]
-    pub draft_replay: Option<usize>,
 }
 
 impl EngineArgs {
@@ -1868,6 +1868,10 @@ impl Opened {
         engine.admitted_host = Some(exec.host);
         engine.admit_host_memory(args)?;
         engine.prepare_prefill_units()?;
+        if let Some(snapshot) = &args.draft {
+            engine.install_dflash(dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache,
+                usize::try_from(plan.shape.sequences)?)?)?;
+        }
         crate::shared::memory_report::release_load_staging(&self.library)?;
         let result = body(&engine);
         if devices.len() == 2 {
@@ -2225,9 +2229,6 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
         }
         if let Some(dir) = &args.mtp_oracle {
             return mtp_golden::mtp_oracle(&args, &opened, engine, dir);
-        }
-        if let Some(count) = args.draft_replay {
-            return dflash::tap_probe(&args, &opened, engine, count);
         }
         if let Some(count) = args.spec_decode {
             return mtp_golden::spec_decode(&args, &opened, engine, count, args.engine.mtp, moe_reference.as_ref());
