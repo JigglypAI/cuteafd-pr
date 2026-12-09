@@ -55,7 +55,7 @@ impl<'a> Qwen4Dflash<'a> {
         let requests = DflashDrafter::arena_requests(snapshot, GlmDraftRepresentation::Bf16Only, &[device.id], 0)?
             .remove(&device.id).context("Qwen4 DFlash2 arena lacks the coordinator device")?;
         let layout = cuteafd_loader::serving_capacity::WeightArenaLayout::new(
-            format!("qwen4/dflash2/gpu{}", device.id), requests)?;
+            cuteafd_loader::placement::families::qwen4::moe_plan::MoeDrafter::ARENA, requests)?;
         let arena = DeviceWeightArena::new(device, layout, tag())?;
         tracing::info!(arena = arena.layout().id(), bytes = arena.layout().bytes(), views = arena.layout().views().len(),
             "Qwen4 DFlash2 weight arena allocated");
