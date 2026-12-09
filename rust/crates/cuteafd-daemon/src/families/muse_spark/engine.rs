@@ -43,8 +43,8 @@ pub(crate) struct RankResources<'a> {
     pub programs: RankPrograms<'a>,
     pub core: CorePrograms<'a>,
     pub layers: Vec<LayerWeights<'a>>,
-    /// This rank's BMS page seals over the exported seal programs (BMS full pages only),
-    /// before the storage they seal so they drop first (`RankSealer::new`'s contract).
+    /// Startup-only rank binding; declared before KV so it drops first if not
+    /// yet transferred to the backend's all-rank prepared owner.
     pub bms_sealer: Option<PreparedRankSealer<'a>>,
     pub kv: RankKv<'a>,
     pub lane: Lane<'a>,
@@ -254,11 +254,15 @@ pub(crate) fn seal_layers(layers: &[super::device::LayerKv]) -> Vec<Option<SealL
 fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealPrograms<'a>,
     kv: &RankKv<'a>) -> Result<PreparedRankSealer<'a>> {
     let bms = kv.bms.as_ref().context("Muse BMS seal without its open-page storage")?;
-    // SAFETY: the stream, seal list, staging, launch rows and pools are this rank's admitted
-    // allocations on `device` (`RankKv::allocate` checked each against admission), owned by the
-    // rank resources whose `bms_sealer` field drops before `kv`; each plane spans every slot's
-    // staging, the widest launch's rows and its pool's whole pages; the programs were bound on
-    // `device` after their geometry check.
+    // SAFETY: the stream and these admitted allocations belong to `device`;
+    // each plane covers every slot's staging, the widest launch's rows and its
+    // pool's whole pages. Programs passed the geometry check. The binding is
+    // first retained by RankResources before KV, then moved into the startup
+    // prepared owner and finally MuseBackend, which borrows the retained ranks.
+    // with_backend declares the owner after `ranks` and the backend after the
+    // MuseEngine; the latter proves terminal drain before the ranks' allocations
+    // are released. The bank backing retires its ordered pinned mirrors, not
+    // the prepared binding's descriptor. See with_backend's drop-order note.
     let [prefill, commit] = bms.seal_views()?;
     unsafe { PreparedRankSealer::new(device, stream, programs, prefill, commit,
         crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_layers(&kv.layers), bms.plan.launch_rows.rows) }
@@ -267,29 +271,40 @@ fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealProgra
 /// All ranks are validated before any ordered mirror is reserved; the backend
 /// retains the owner and borrows these ranks until terminal drainage.
 pub(crate) fn bind_prepared<'a>(ranks: &mut [RankResources<'a>], streams: &[*mut c_void]) -> Result<Option<PreparedProgramSealer<'a>>> {
-    use cuteafd_ffi::memory_ledger::{allocations, Space};
+    use cuteafd_ffi::memory_ledger::{allocations, AllocationRecord, Space};
     ensure!(ranks.len() == streams.len(), "Muse BMS stream count");
+    ensure!(ranks.iter().all(|rank| rank.bms_sealer.is_some() == rank.kv.bms.is_some()), "Muse BMS binding/storage mismatch");
     if ranks.iter().all(|rank| rank.bms_sealer.is_none()) { return Ok(None); }
-    ensure!(ranks.iter().all(|rank| rank.bms_sealer.is_some() && rank.kv.bms.is_some()), "Muse mixed BMS ranks");
-    let sealer = PreparedProgramSealer::new(ranks.iter_mut().map(|rank| rank.bms_sealer.take().unwrap()).collect())?;
-    let live = allocations();
-    let check = |ptr: usize, bytes: usize, space: Space, device: i32, owner: &str| -> Result<()> {
+    ensure!(ranks.iter().all(|rank| rank.bms_sealer.is_some()), "Muse mixed BMS ranks");
+    let check = |live: &[AllocationRecord], ptr: usize, bytes: usize, space: Space, device: i32, owner: &str| -> Result<()> {
         ensure!(live.iter().filter(|row| row.address == ptr && row.bytes == bytes && row.key.space == space
             && row.key.device == device && row.key.owner == Some(owner)).count() == 1,
             "Muse BMS {owner} backing differs from admission");
         Ok(())
     };
-    let mut mirrors = std::collections::BTreeSet::new();
-    for (rank, &stream) in ranks.iter().zip(streams) {
+    // Validate every existing backing and both disjoint views before moving
+    // any rank binding. If the subsequent startup-only reservation/receipt
+    // fails, with_backend's load transaction aborts and retires all ranks;
+    // no half-initialized backend or retry on stripped ranks can escape.
+    let live = allocations();
+    let views = ranks.iter().map(|rank| {
         let bms = rank.kv.bms.as_ref().context("Muse BMS storage")?;
         let backing = bms.seal_list.buffer;
-        check(backing.ptr as usize, usize::try_from(bms.plan.seal_list.bytes()?)?, Space::Device, rank.device.id,
+        check(&live, backing.ptr as usize, usize::try_from(bms.plan.seal_list.bytes()?)?, Space::Device, rank.device.id,
             cuteafd_core::KV_BMS_SEAL_LIST_OWNER)?;
-        for dest in bms.seal_views()? {
+        bms.seal_views()
+    }).collect::<Result<Vec<_>>>()?;
+    let bindings = ranks.iter_mut().map(|rank| rank.bms_sealer.take().context("Muse BMS rank binding already taken"))
+        .collect::<Result<Vec<_>>>()?;
+    let sealer = PreparedProgramSealer::new(bindings)?;
+    let live = allocations();
+    let mut mirrors = std::collections::BTreeSet::new();
+    for ((rank, &stream), views) in ranks.iter().zip(streams).zip(views) {
+        for dest in views {
             let mirror = rank.device.run(|| rank.device.library.ordered_h2d_staging_buffer(dest, stream))?
                 .context("Muse BMS mirror absent")?;
             ensure!(mirror.bytes == dest.bytes && mirrors.insert(mirror.ptr as usize), "Muse BMS mirror extent/alias");
-            check(mirror.ptr as usize, mirror.bytes, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)?;
+            check(&live, mirror.ptr as usize, mirror.bytes, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)?;
         }
     }
     ensure!(mirrors.len() == 2 * ranks.len(), "Muse BMS mirror count");

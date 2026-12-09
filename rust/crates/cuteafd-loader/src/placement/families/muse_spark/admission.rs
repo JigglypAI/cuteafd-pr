@@ -448,7 +448,9 @@ impl<'a> ProductionInput<'a> {
         let decode_rows_usize = usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Muse decode rows"))?;
         // BMS full pages: each rank's open-page staging, seal list and launch rows (RFC #402 C8).
         let span_rows = usize::try_from(prefill.span_rows).map_err(|_| Refusal::Overflow("Muse prefill span"))?;
-        if unit_rows.checked_mul(waves) != Some(span_rows) { return Err(invalid("Muse prefill span differs from slots")); }
+        if cache.full_format.bms_layout().is_some() && unit_rows.checked_mul(waves) != Some(span_rows) {
+            return Err(invalid("Muse BMS prefill span differs from unit rows x waves"));
+        }
         let bms_plan = crate::families::muse_spark::cache::MuseBmsPlan::new(cfg, &cache, slots_usize, decode_rows_usize, unit_rows, span_rows)
             .map_err(|error| invalid(&error.to_string()))?;
         let bms = bms_plan.map(|plan| plan.owners()).transpose().map_err(|error| invalid(&error.to_string()))?;

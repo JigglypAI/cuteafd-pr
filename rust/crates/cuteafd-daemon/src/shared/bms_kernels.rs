@@ -1009,6 +1009,12 @@ pub(crate) struct PreparedScope<'s, 'a> {
     pending: Cell<usize>,
 }
 
+/// Commit visits follow production rank order (not allocation-bank order).
+/// A refused launch stops the visit; the enclosing scope then poisons.
+fn visit_commit_ranks(ranks: usize, mut visit: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    (0..ranks).try_for_each(&mut visit)
+}
+
 impl<'s, 'a> PreparedScope<'s, 'a> {
     pub(crate) fn rank_member(&self, rank: usize, member: usize) -> Result<PreparedMember<'_, 's, 'a>> {
         if self.kind != PreparedKind::Prefill || rank >= self.owner.ranks.len() || member >= self.groups.len() / 2 {
@@ -1023,8 +1029,7 @@ impl<'s, 'a> PreparedScope<'s, 'a> {
             self.owner.state.set(PreparedState::Poisoned);
             anyhow::bail!("prefill scope cannot seal commits");
         }
-        for rank in 0..self.owner.ranks.len() { self.launch(rank, 0, SealSite::Commit, &self.groups[0])?; }
-        Ok(())
+        visit_commit_ranks(self.owner.ranks.len(), |rank| self.launch(rank, 0, SealSite::Commit, &self.groups[0]))
     }
 
     fn launch(&self, rank: usize, group: usize, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
@@ -1549,6 +1554,45 @@ mod tests {
             plan_rank_shapes(PreparedKind::Commit, &[Vec::new()], 2, [shape(0, 3), shape(1, 3)]).unwrap();
         assert!(empty.iter().all(Option::is_none));
         assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn prepared_bms_muse_commit_visits_each_planned_rank_in_order() -> Result<()> {
+        use crate::shared::bms_seal::{commit_seals, RecordingSealer};
+        let pages = SealPages::Whole { pool_rows: 64 };
+        let shape = |bank| PreparedRankShape {
+            bank, capacity: 32, pages: &pages, slots: 4, max_pages: Some(44),
+            launch_rows: 2752, layers: vec![true; 16],
+        };
+        let mut seals = commit_seals(0, &[40, 41], 64, 63, 64)?;
+        seals.extend(commit_seals(3, &[42, 43], 64, 127, 128)?);
+        // Pure actual planner/compact list, with explicit bank mapping not in
+        // rank order. No native library, stream, or device memory required.
+        let (plans, uploads, pending) = plan_rank_shapes(PreparedKind::Commit,
+            &[seals.clone()], 2, [shape(1), shape(0)])?;
+        assert_eq!(pending, 2);
+        assert_eq!(uploads.iter().map(|bytes| bytes.as_ref().unwrap().len()).collect::<Vec<_>>(), [16, 16]);
+        let recorders = [RecordingSealer::default(), RecordingSealer::default()];
+        let mut order = Vec::new();
+        visit_commit_ranks(plans.len(), |rank| {
+            assert_eq!(plans[rank].bank, 1 - rank);
+            assert_eq!(plans[rank].groups[0].staged, 2);
+            assert_eq!(plans[rank].groups[0].launched, 0);
+            assert!(plans[rank].pending[0][0]);
+            order.push(rank);
+            recorders[rank].seal(SealSite::Commit, &seals)
+        })?;
+        assert_eq!(order, [0, 1]);
+        for recorder in recorders { assert_eq!(recorder.launches.into_inner(), [(SealSite::Commit, seals.clone())]); }
+        // The order iterator also stops cleanly on a CPU validation refusal.
+        let mut visited = Vec::new();
+        let denied = visit_commit_ranks(plans.len(), |rank| {
+            visited.push(rank);
+            anyhow::bail!("fixture refused commit visit")
+        });
+        assert!(denied.is_err());
+        assert_eq!(visited, [0]);
+        Ok(())
     }
 
     #[test]

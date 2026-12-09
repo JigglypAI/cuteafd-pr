@@ -121,13 +121,20 @@ pub(crate) struct MuseBackend<'r, 'a> {
     sealer: Option<crate::shared::bms_kernels::PreparedProgramSealer<'a>>,
 }
 
+/// Validate a scheduler commit without entering a device submission. The
+/// verify clamp permits at most one closed page per admitted staging slot.
+fn validate_prepared_commit(site: SealSite, seals: &[BmsSeal], admitted_slots: usize) -> Result<()> {
+    use crate::shared::bms_seal::FROM_STAGING;
+    ensure!(site == SealSite::Commit, "Muse prepared public sealer accepts only commit");
+    let mut slots = std::collections::BTreeSet::new();
+    ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING && usize::try_from(seal.slot).is_ok_and(|slot| slot < admitted_slots)
+        && slots.insert(seal.slot)), "Muse commit differs from admitted staging slots");
+    Ok(())
+}
+
 impl BmsPageSealer for MuseBackend<'_, '_> {
     fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
-        use crate::shared::bms_seal::FROM_STAGING;
-        ensure!(site == SealSite::Commit, "Muse prepared public sealer accepts only commit");
-        let mut slots = std::collections::BTreeSet::new();
-        ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING && usize::try_from(seal.slot).is_ok_and(|slot| slot < self.slots)
-            && slots.insert(seal.slot)), "Muse commit differs from admitted staging slots");
+        validate_prepared_commit(site, seals, self.slots)?;
         let sealer = self.sealer.as_ref().context("Muse commit without prepared sealer")?;
         let plan = sealer.plan_commit(seals)?;
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
@@ -704,21 +711,48 @@ mod tests {
 
     use super::*;
 
-    /// The shared scheduler's BMS hooks (commit seals, verify clamp) turn on only when every
-    /// rank seals: no rank (every K1/BF16/FP8 format) is `None`, so those formats keep their
-    /// commits and verify windows; a commit seal reaches every rank in rank order.
+    #[test]
+    fn bms_prepared_commit_validation_and_verify_clamp() -> Result<()> {
+        use crate::shared::{bms_seal::{commit_seals, FROM_STAGING}, draft::length::DraftLength};
+        let mut seals = commit_seals(0, &[40, 41], 64, 63, 64)?;
+        seals.extend(commit_seals(3, &[42, 43], 64, 127, 128)?);
+        assert_eq!(seals, [BmsSeal { slot: 0, unit: 40, row: 0, start: FROM_STAGING },
+            BmsSeal { slot: 3, unit: 43, row: 0, start: FROM_STAGING }]);
+        validate_prepared_commit(SealSite::Commit, &seals, 4)?;
+        let empty = commit_seals(0, &[40, 41], 64, 64, 70)?;
+        assert!(empty.is_empty());
+        validate_prepared_commit(SealSite::Commit, &empty, 4)?;
+        assert!(validate_prepared_commit(SealSite::PrefillBefore { layer: 0 }, &seals, 4).is_err());
+        assert!(validate_prepared_commit(SealSite::PrefillAfter { layer: 0 }, &empty, 4).is_err());
+        for bad in [BmsSeal { slot: 0, ..seals[1] }, BmsSeal { slot: 4, ..seals[1] },
+            BmsSeal { slot: -1, ..seals[1] }, BmsSeal { start: 0, ..seals[1] }] {
+            assert!(validate_prepared_commit(SealSite::Commit, &[seals[0], bad], 4).is_err());
+        }
+        // Non-BMS formats retain the unclamped verify policy.
+        assert_eq!(DraftLength::page_clamp(true, 130), 61);
+        assert_eq!(DraftLength::page_clamp(false, 130), usize::MAX);
+        Ok(())
+    }
+
+    /// CPU behavior tests above and shared prepared-commit fixture exercise
+    /// validation and rank order. The structural check ties them to the real
+    /// GPU entrypoints (which CPU tests cannot execute): all-rank plan precedes
+    /// submission, issue precedes producer, finish follows producer. Ignore
+    /// whitespace/indentation and bound each check by adjacent named methods.
     #[test]
     fn bms_prepared_guarded_call_and_commit_boundaries() {
-        let src = include_str!("backend.rs");
-        let ordinary = src.split_once("    fn prefill_with(").unwrap().1.split_once("\n    }").unwrap().0;
-        let packed = src.split_once("Muse packed BMS members").unwrap().1.split_once("\n    }").unwrap().0;
+        let src: String = include_str!("backend.rs").split_whitespace().collect();
+        let section = |start: &str, end: &str| src.split_once(start).unwrap().1.split_once(end).unwrap().0;
+        let ordinary = section("fnprefill_with(", "fnplan_prefill(");
+        let packed = section("fnprefill_packed(", "fnprefill_device(");
         for route in [ordinary, packed] {
             assert!(route.find("self.plan_prefill(&inputs)").unwrap() < route.find("pair::submit(").unwrap());
             assert!(route.find("pair::submit(").unwrap() < route.find("sealer.issue(plan)").unwrap());
             assert!(route.find("sealer.issue(plan)").unwrap() < route.find("run_prefill_units(").unwrap());
             assert!(route.find("run_prefill_units(").unwrap() < route.find("prepared.finish()").unwrap());
         }
-        let commit = src.split_once("impl BmsPageSealer for MuseBackend").unwrap().1.split_once("\n}").unwrap().0;
+        let commit = section("implBmsPageSealerforMuseBackend", "impl<'r,'a>MuseBackend");
+        assert!(commit.find("validate_prepared_commit(").unwrap() < commit.find("sealer.plan_commit(").unwrap());
         assert!(commit.find("sealer.plan_commit(").unwrap() < commit.find("pair::submit(").unwrap());
         assert!(commit.find("scope.seal_commit()").unwrap() < commit.find("scope.finish()").unwrap());
     }

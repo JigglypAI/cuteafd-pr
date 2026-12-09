@@ -370,6 +370,11 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
             crate::shared::peer_split::RankDevice { device: devices[rank].id, stream: streams[rank].raw }),
             sizes, super::peer::decode_peer_bytes_for_rows(cfg.hidden, cfg.expert_hidden, cfg.topk, decode_rows as usize, !onboarded.is_empty())?)
     }).transpose()?;
+    // Drop order is part of the prepared bank lifetime: `sealer` is bound
+    // after `ranks`, and before return from load no seal has issued. Once
+    // moved into the later-declared backend it drops before MuseEngine, whose
+    // terminal teardown drains the streams before the earlier rank backings
+    // retire their ordered pinned mirrors. Keep ranks/engine alive in this order.
     let (embedding, ranks, local, draft, sealer) = crate::shared::placement::load_while_admitting(Some(admission), || {
         let load = || -> Result<_> {
             let arenas = devices.iter().enumerate().map(|(rank, &device)| {
