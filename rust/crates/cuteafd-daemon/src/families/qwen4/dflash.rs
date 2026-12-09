@@ -272,12 +272,12 @@ mod tests {
         chunk_ready(&mut seq, 0, Some(7));
         chunk_ready(&mut seq, 4096, None);
         assert_eq!((seq.block.valid_from, seq.block.anchor, seq.pending_rows()), (0, None, 0));
-        seq.close(11);
+        DraftState::close(&mut seq, 11);
         assert_eq!((seq.block.anchor, seq.pending_rows()), (Some(11), 1));
         // A restored prefix is cold until its suffix (or a plain decode step) commits context.
         let mut seq = MtpSeq::default();
         seq.restored(900);
-        seq.close(3);
+        DraftState::close(&mut seq, 3);
         assert_eq!((seq.block.ready, seq.block.valid_from, seq.pending_rows()), (false, 900, 0));
         chunk_ready(&mut seq, 900, None);
         assert_eq!((seq.block.ready, seq.block.valid_from), (true, 900));
