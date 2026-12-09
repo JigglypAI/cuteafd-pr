@@ -37,11 +37,12 @@ impl BmsOwner {
     /// The owner a BMS storage tag label names: its open pages (or staging), seal list, launch
     /// rows or staging slots, by the label's words; `None` for a label that names none.
     pub(crate) fn of_label(label: &str) -> Option<Self> {
-        let label = label.to_ascii_lowercase().replace(['-', '_', '.', '/'], " ");
-        if !label.contains("bms") { return None; }
-        [("staging slots", Self::StagingSlots), ("seal list", Self::SealList), ("launch rows", Self::LaunchRows),
-            ("open pages", Self::OpenPages), ("staging", Self::OpenPages)]
-            .into_iter().find(|(words, _)| label.contains(words)).map(|(_, owner)| owner)
+        let words = label_words(label);
+        if !words.iter().any(|word| word == "bms") { return None; }
+        let phrases: [(&[&str], Self); 5] = [(&["staging", "slots"], Self::StagingSlots), (&["seal", "list"], Self::SealList),
+            (&["launch", "rows"], Self::LaunchRows), (&["open", "pages"], Self::OpenPages), (&["staging"], Self::OpenPages)];
+        phrases.into_iter().find(|(phrase, _)| words.windows(phrase.len()).any(|window| window == *phrase))
+            .map(|(_, owner)| owner)
     }
 
     /// This owner's ledger guard for an allocation tagged `tag`: refused unless the tag's label
@@ -51,6 +52,11 @@ impl BmsOwner {
             "BMS allocation tag {} does not name its owner {}", tag.owner, self.name());
         Ok(cuteafd_ffi::memory_ledger::owner(self.name()))
     }
+}
+
+/// A tag label's whole words, lower case: split at `-`, `_`, `.`, `/` and spaces.
+pub(crate) fn label_words(label: &str) -> Vec<String> {
+    label.to_ascii_lowercase().split(['-', '_', '.', '/', ' ']).filter(|word| !word.is_empty()).map(String::from).collect()
 }
 
 impl<'a> Allocation<'a> {
@@ -114,6 +120,10 @@ mod tests {
         assert_eq!(BmsOwner::of_label("kimi-bms-qual/staging_slots"), Some(BmsOwner::StagingSlots));
         assert_eq!(BmsOwner::of_label("glm/kv-bms-staging"), Some(BmsOwner::OpenPages));
         assert_eq!(BmsOwner::of_label("minimax/bms-marks"), None);
+        assert_eq!(BmsOwner::of_label("step5/kv-bms-seal-listener"), None);
+        assert_eq!(BmsOwner::of_label("step5/kv-bms-open-page"), None);
+        assert_eq!(BmsOwner::of_label("step5/kv-bmsx-seal-list"), None);
+        assert!(BmsOwner::SealList.guard(Tag::kv("step5/kv-bms-seal-listener")).is_err());
     }
 
     /// The families with BMS pages, by the source directories that allocate their storage.
@@ -173,6 +183,17 @@ mod tests {
         out
     }
 
+    /// BMS-marked tag labels that are not BMS storage, exactly: the MiniMax mark segments, Hy4's
+    /// kernel operands and host uploads, and the Kimi qualification harness's non-storage
+    /// scratch. Any other label with a `bms` word must name its owner.
+    const NON_STORAGE_BMS_LABELS: &[&str] = &["minimax/bms-marks", "hy4/bms-operands", "hy4/bms-uploads",
+        "kimi-bms-qual/pool", "kimi-bms-qual/gathered", "kimi-bms-qual/slots", "kimi-bms-qual/table",
+        "kimi-bms-qual/lengths", "kimi-bms-qual/offsets", "kimi-bms-qual/attn", "kimi-bms-qual/lse",
+        "kimi-bms-qual/q_resid", "kimi-bms-qual/attention_scratch", "kimi-bms-qual/captured_qkv",
+        "kimi-bms-qual/captured_q_norm", "kimi-bms-qual/captured_kv_norm", "kimi-bms-qual/captured_query",
+        "kimi-bms-qual/commit.before.logical", "kimi-bms-qual/commit.before.physical",
+        "kimi-bms-qual/commit.after.logical", "kimi-bms-qual/commit.after.physical"];
+
     /// The BMS owner a tag's argument names: a BMS storage label, or a shared owner constant.
     fn tagged_owner(argument: &str) -> Option<BmsOwner> {
         [("KV_BMS_STAGING_SLOTS_OWNER", BmsOwner::StagingSlots), ("KV_BMS_STAGING_OWNER", BmsOwner::OpenPages),
@@ -201,7 +222,14 @@ mod tests {
             let Some(open) = call.find('(') else { continue };
             let close = call[open..].find(')').map_or(call.len(), |close| open + close);
             let argument = &call[open + 1..close];
-            let Some(owner) = tagged_owner(argument) else { continue };
+            let Some(owner) = tagged_owner(argument) else {
+                for label in argument.split('"').skip(1).step_by(2) {
+                    if label_words(label).iter().any(|word| word == "bms") && !NON_STORAGE_BMS_LABELS.contains(&label) {
+                        problems.push(format!("{rel}: BMS-marked tag {label} names no BMS owner and is not exempt"));
+                    }
+                }
+                continue;
+            };
             let named = owner_before(text, at);
             if named != Some(format!("{owner:?}").as_str()) {
                 problems.push(format!("{rel}: BMS storage tag {argument} ({owner:?}) allocated under {named:?}"));
@@ -235,6 +263,13 @@ mod tests {
         assert_eq!(audit("step5/cache.rs", unowned, &mut guards).len(), 1);
         let guarded = r#"let _owner = cuteafd_ffi::memory_ledger::owner(cuteafd_core::KV_BMS_STAGING_OWNER);"#;
         assert_eq!(audit("hy4/cache.rs", guarded, &mut guards).len(), 1);
+        for typo in [r#"let pages = Allocation::new(device, bytes, Tag::kv("step5/kv-bms-open-page"))?;"#,
+            r#"let pages = Allocation::bms(device, BmsOwner::OpenPages, bytes, Tag::kv("step5/kv-bms-open-page"))?;"#,
+            r#"let list = Allocation::new(device, bytes, Tag::kv("step5/kv-bms-seal-listener"))?;"#] {
+            assert_eq!(audit("step5/cache.rs", typo, &mut guards).len(), 1, "{typo}");
+        }
+        let marks = r#"let marks = Allocation::new(device, bytes, Tag::kv("minimax/bms-marks"))?;"#;
+        assert!(audit("minimax_m3/cache.rs", marks, &mut guards).is_empty());
     }
 
     /// No family can allocate BMS storage the `/v1/memory` owner rows miss or file under the
