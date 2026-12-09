@@ -1551,6 +1551,10 @@ def test_in_loop_teardown_failure_propagates_to_teardown_ok_false(tmp_path: Path
                     return subprocess.CompletedProcess(
                         cmd_list, 1, "", "GQA_KV_CACHE=i8:i4mr is not a qwen4_moe KV cache format\n"
                     )
+                if "DRAFT_KV_CACHE=i4m" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "DRAFT_KV_CACHE=i4m is not a qwen4_moe KV cache format\n"
+                    )
                 if "SPECULATOR=mtp" in joined:
                     return subprocess.CompletedProcess(
                         cmd_list, 1, "", "qwen4_moe BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off\n"
@@ -2015,6 +2019,10 @@ def test_i4_instance_override_uses_effective_config_for_stop_launch_and_refusals
                 if "GQA_KV_CACHE=i8:i4mr" in joined:
                     return subprocess.CompletedProcess(
                         cmd_list, 1, "", "GQA_KV_CACHE=i8:i4mr is not a qwen4_moe KV cache format\n"
+                    )
+                if "DRAFT_KV_CACHE=i4m" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd_list, 1, "", "DRAFT_KV_CACHE=i4m is not a qwen4_moe KV cache format\n"
                     )
                 if "SPECULATOR=mtp" in joined:
                     return subprocess.CompletedProcess(
