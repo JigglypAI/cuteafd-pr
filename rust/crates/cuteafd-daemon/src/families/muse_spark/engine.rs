@@ -9,7 +9,7 @@ use super::{core::CorePrograms, device::{RankDevice, RankPrograms, StepPlanes, T
 use crate::shared::memory::{device::{Allocation, DeviceOwner}, Tag};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::families::muse_spark::lane::{StepTables, BMS_STAGING_PLANE};
-use crate::shared::bms_kernels::{bind_seals, ProgramSealer, RankSealer, SealLayer, SealOwner, SealPrograms};
+use crate::shared::bms_kernels::{bind_seals, PreparedProgramSealer, PreparedRankSealer, SealLayer, SealOwner, SealPrograms};
 use crate::shared::{memory::device::Device, rope::{RotaryTables, Table}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
@@ -33,6 +33,7 @@ pub(crate) struct RankLoad<'c, 'a> {
     /// Prefill unit rows and waves in flight (the lane's span).
     pub unit_rows: usize,
     pub waves: usize,
+    pub span_rows: usize,
     /// The context the rotary table was admitted at (the request's `context`).
     pub context: u64,
 }
@@ -44,7 +45,7 @@ pub(crate) struct RankResources<'a> {
     pub layers: Vec<LayerWeights<'a>>,
     /// This rank's BMS page seals over the exported seal programs (BMS full pages only),
     /// before the storage they seal so they drop first (`RankSealer::new`'s contract).
-    pub bms_sealer: Option<ProgramSealer<'a>>,
+    pub bms_sealer: Option<PreparedRankSealer<'a>>,
     pub kv: RankKv<'a>,
     pub lane: Lane<'a>,
     /// Dedicated per-rank attention split-K scratch sized by `decode_rows`.
@@ -130,7 +131,7 @@ impl<'a> StepStorage<'a> {
 
 impl<'a> RankResources<'a> {
     pub(crate) fn load(device: Device<'a>, programs: &'a Programs<'a>, load: RankLoad<'_, 'a>) -> Result<Self> {
-        let RankLoad { cfg, checkpoint, built, placement, rank, slots, decode_rows, unit_rows, waves, context, arena, stream } = load;
+        let RankLoad { cfg, checkpoint, built, placement, rank, slots, decode_rows, unit_rows, waves, span_rows, context, arena, stream } = load;
         let tables = shared::step_tables(unit_rows, usize::try_from(slots)?, context, waves, built.cache.full_format)?;
         let ranks = built.layouts.first().map_or(0, Vec::len);
         ensure!(rank < ranks && placement.items.len() == ranks, "Muse rank {rank} of {ranks} placement ranks");
@@ -150,12 +151,12 @@ impl<'a> RankResources<'a> {
         // Programs before any allocation: a missing export refuses here.
         let bound = device.run(|| RankPrograms::bind_with_formats(programs, ranks, built.cache.full_format, built.cache.sliding_format))?;
         let bms = cuteafd_loader::families::muse_spark::cache::MuseBmsPlan::new(cfg, &built.cache, usize::try_from(slots)?,
-            decode_rows, unit_rows)?;
+            decode_rows, unit_rows, span_rows)?;
         let seal = bms.map(|plan| bind_bms_seal(device, programs, &built.cache, seal_owner(cfg, &built.cache, plan)?))
             .transpose()?;
         let core = CorePrograms::load(programs, device, built.projections.get(rank).context("Muse rank projections")?)?;
         let layers = load_rank(device, cfg, checkpoint, &built.layouts, rank, arena)?;
-        let kv = RankKv::allocate(device, cfg, &built.cache, placement, rank, slots, decode_rows, unit_rows)?;
+        let kv = RankKv::allocate(device, cfg, &built.cache, placement, rank, slots, decode_rows, unit_rows, span_rows)?;
         let bms_sealer = seal.map(|program| rank_sealer(device, stream, program, &kv)).transpose()?;
         let plan = shared::rope_tables(cfg, context)?;
         let recipe = *plan.recipes.first().context("Muse rotary plan has no recipe")?;
@@ -215,7 +216,7 @@ impl<'a> RankResources<'a> {
         RankDevice { library: self.device.library, cfg, programs: &self.programs, core: &self.core,
             layers: &self.layers, lane, attention_scratch: self.attention_scratch.buffer, rope: self.rope.buffers(), kv: &self.kv.layers,
             ranks: self.ranks, rank: self.rank, tp2: self.tp2.as_ref(), wire_grid: self.wire_grid, stream, graphs: None,
-            sealer: self.bms_sealer.as_ref().map(|sealer| sealer as &dyn crate::shared::bms_seal::BmsPageSealer) }
+            sealer: None }
     }
 }
 
@@ -249,18 +250,50 @@ pub(crate) fn seal_layers(layers: &[super::device::LayerKv]) -> Vec<Option<SealL
     }).collect()
 }
 
-/// This rank's [`ProgramSealer`] over its bound seal programs and admitted BMS storage.
+/// The rank's prepared binding, collected into the all-rank owner before serving.
 fn rank_sealer<'a>(device: Device<'a>, stream: *mut c_void, programs: SealPrograms<'a>,
-    kv: &RankKv<'a>) -> Result<ProgramSealer<'a>> {
+    kv: &RankKv<'a>) -> Result<PreparedRankSealer<'a>> {
     let bms = kv.bms.as_ref().context("Muse BMS seal without its open-page storage")?;
     // SAFETY: the stream, seal list, staging, launch rows and pools are this rank's admitted
     // allocations on `device` (`RankKv::allocate` checked each against admission), owned by the
     // rank resources whose `bms_sealer` field drops before `kv`; each plane spans every slot's
     // staging, the widest launch's rows and its pool's whole pages; the programs were bound on
     // `device` after their geometry check.
-    let rank = unsafe { RankSealer::new(device, stream, programs, bms.seal_list.buffer,
-        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_layers(&kv.layers))? };
-    Ok(ProgramSealer::new(vec![rank]))
+    let [prefill, commit] = bms.seal_views()?;
+    unsafe { PreparedRankSealer::new(device, stream, programs, prefill, commit,
+        crate::shared::bms_kernels::staging_slot_stride(bms.plan.staging)?, seal_layers(&kv.layers), bms.plan.launch_rows.rows) }
+}
+
+/// All ranks are validated before any ordered mirror is reserved; the backend
+/// retains the owner and borrows these ranks until terminal drainage.
+pub(crate) fn bind_prepared<'a>(ranks: &mut [RankResources<'a>], streams: &[*mut c_void]) -> Result<Option<PreparedProgramSealer<'a>>> {
+    use cuteafd_ffi::memory_ledger::{allocations, Space};
+    ensure!(ranks.len() == streams.len(), "Muse BMS stream count");
+    if ranks.iter().all(|rank| rank.bms_sealer.is_none()) { return Ok(None); }
+    ensure!(ranks.iter().all(|rank| rank.bms_sealer.is_some() && rank.kv.bms.is_some()), "Muse mixed BMS ranks");
+    let sealer = PreparedProgramSealer::new(ranks.iter_mut().map(|rank| rank.bms_sealer.take().unwrap()).collect())?;
+    let live = allocations();
+    let check = |ptr: usize, bytes: usize, space: Space, device: i32, owner: &str| -> Result<()> {
+        ensure!(live.iter().filter(|row| row.address == ptr && row.bytes == bytes && row.key.space == space
+            && row.key.device == device && row.key.owner == Some(owner)).count() == 1,
+            "Muse BMS {owner} backing differs from admission");
+        Ok(())
+    };
+    let mut mirrors = std::collections::BTreeSet::new();
+    for (rank, &stream) in ranks.iter().zip(streams) {
+        let bms = rank.kv.bms.as_ref().context("Muse BMS storage")?;
+        let backing = bms.seal_list.buffer;
+        check(backing.ptr as usize, usize::try_from(bms.plan.seal_list.bytes()?)?, Space::Device, rank.device.id,
+            cuteafd_core::KV_BMS_SEAL_LIST_OWNER)?;
+        for dest in bms.seal_views()? {
+            let mirror = rank.device.run(|| rank.device.library.ordered_h2d_staging_buffer(dest, stream))?
+                .context("Muse BMS mirror absent")?;
+            ensure!(mirror.bytes == dest.bytes && mirrors.insert(mirror.ptr as usize), "Muse BMS mirror extent/alias");
+            check(mirror.ptr as usize, mirror.bytes, Space::Pinned, -1, cuteafd_core::KV_BMS_SEAL_UPLOAD_OWNER)?;
+        }
+    }
+    ensure!(mirrors.len() == 2 * ranks.len(), "Muse BMS mirror count");
+    Ok(Some(sealer))
 }
 
 /// Target and drafter borrow one native handle/workspace, serialized on the rank stream.
@@ -426,7 +459,7 @@ mod bms_tests {
         use cuteafd_core::GqaRowServingLayout::{I4m, I8};
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         let cache = MuseCacheLayout::with_formats(&cfg, 2, I4m, I8)?;
-        let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
+        let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 2048)?.context("BMS plan")?;
         let owner = seal_owner(&cfg, &cache, plan)?;
         let geometry = owner.geometry();
         assert_eq!((geometry.kv_format, geometry.page, geometry.channels), ("i4m", plan.page, 8 * 128));

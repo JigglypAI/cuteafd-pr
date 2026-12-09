@@ -56,7 +56,7 @@ pub(crate) struct RankBms<'a> {
     pub plan: MuseBmsPlan,
     /// `[request slot][full layer][64][channels]` BF16.
     pub staging: Allocation<'a>,
-    /// The `i32 [entries][4]` list a seal launch reads.
+    /// One exact combined prepared prefill + commit bank backing.
     pub seal_list: Allocation<'a>,
     /// The BF16 BMS channels of a launch's rows, for its prefill seals.
     pub launch_rows: Allocation<'a>,
@@ -88,6 +88,14 @@ impl<'a> RankBms<'a> {
     /// The named device owners, as the startup census lists them.
     pub(crate) fn owners(&self) -> [(&'static str, &Allocation<'a>); 3] {
         [("bms.open_pages", &self.staging), ("bms.seal_list", &self.seal_list), ("bms.launch_rows", &self.launch_rows)]
+    }
+
+    /// Two nonoverlapping ordered destinations in the one admitted backing.
+    pub(crate) fn seal_views(&self) -> Result<[Buffer; 2]> {
+        let prefill = usize::try_from(self.plan.seal_list.prefill_bytes)?;
+        let commit = usize::try_from(self.plan.seal_list.commit_bytes)?;
+        ensure!(prefill.checked_add(commit) == Some(self.seal_list.buffer.bytes), "Muse BMS banks differ from backing");
+        Ok([view(self.seal_list.buffer, 0, prefill), view(self.seal_list.buffer, prefill, commit)])
     }
 
     /// The writer's and the seals' view of BMS layer `index`: its staging from slot 0 on (slots
@@ -134,7 +142,7 @@ impl<'a> RankKv<'a> {
     /// `unit_rows` size a BMS format's staging and launch rows ([`MuseBmsPlan`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate(device: Device<'a>, cfg: &MuseSparkConfig, cache: &MuseCacheLayout, placement: &Placement,
-        rank: usize, slots: u64, decode_rows: usize, unit_rows: usize) -> Result<Self> {
+        rank: usize, slots: u64, decode_rows: usize, unit_rows: usize, span_rows: usize) -> Result<Self> {
         let extents = KvExtents::new(cfg, cache, placement.pool_tokens, slots)?;
         let items = placement.items.get(rank).context("Muse placement has no items for this rank")?;
         let charged = |prefix: &str| items.iter().filter(|item| item.group.starts_with(prefix)).map(|item| item.bytes)
@@ -142,7 +150,7 @@ impl<'a> RankKv<'a> {
         ensure!(charged("sliding rings") == extents.ring_bytes() as u64,
             "Muse sliding rings differ from admission ({} charged, {} allocated)", charged("sliding rings"),
             extents.ring_bytes());
-        let bms = MuseBmsPlan::new(cfg, cache, usize::try_from(slots)?, decode_rows, unit_rows)?
+        let bms = MuseBmsPlan::new(cfg, cache, usize::try_from(slots)?, decode_rows, unit_rows, span_rows)?
             .map(|plan| RankBms::allocate(device, plan, charged)).transpose()?;
         let pool = {
             std::rc::Rc::new(Allocation::new(device, extents.pool_bytes().max(256), Tag::kv("muse/kv-records"))?)
@@ -186,7 +194,7 @@ mod tests {
         for full in [I4m, I8I4m] {
             for ranks in [1, 2] {
                 let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, I8)?;
-                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048)?.context("BMS plan")?;
+                let plan = MuseBmsPlan::new(&cfg, &cache, 4, 64, 2048, 2048)?.context("BMS plan")?;
                 let groups = plan.owners()?.map(|owner| owner.name);
                 assert_eq!(groups, ["kv bms open pages", "kv bms seal list", "kv bms launch rows"]);
                 for (group, (owner, tag)) in groups.iter().zip(RankBms::TAGS) {

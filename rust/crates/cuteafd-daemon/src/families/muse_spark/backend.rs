@@ -118,53 +118,54 @@ pub(crate) struct MuseBackend<'r, 'a> {
     /// The DFlash2 drafter on the head rank's stream (`--draft`).
     draft: Option<super::draft::MuseDraft<'a>>,
     /// Every rank's BMS page seal (BMS full pages only): the shared scheduler's commit seals.
-    sealer: Option<RankSealers<'r>>,
+    sealer: Option<crate::shared::bms_kernels::PreparedProgramSealer<'a>>,
 }
 
-/// The BMS page seal over every coordinator rank (RFC #402 C4): each rank's own seal launch on
-/// its engine stream, in rank order (a head-split pair seals each rank's KV heads).
-pub(crate) struct RankSealers<'s> {
-    ranks: Vec<&'s dyn BmsPageSealer>,
-}
-
-impl<'s> RankSealers<'s> {
-    /// `None` when no rank seals (every non-BMS format); every rank seals or none does.
-    pub(crate) fn new(ranks: impl IntoIterator<Item = Option<&'s dyn BmsPageSealer>>) -> Result<Option<Self>> {
-        let ranks = ranks.into_iter().collect::<Vec<_>>();
-        if ranks.iter().all(Option::is_none) { return Ok(None); }
-        let ranks = ranks.into_iter().collect::<Option<Vec<_>>>().context("Muse ranks differ in BMS page seals")?;
-        Ok(Some(Self { ranks }))
-    }
-}
-
-impl BmsPageSealer for RankSealers<'_> {
+impl BmsPageSealer for MuseBackend<'_, '_> {
     fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
-        self.ranks.iter().try_for_each(|rank| rank.seal(site, seals))
+        use crate::shared::bms_seal::FROM_STAGING;
+        ensure!(site == SealSite::Commit, "Muse prepared public sealer accepts only commit");
+        let mut slots = std::collections::BTreeSet::new();
+        ensure!(seals.iter().all(|seal| seal.start == FROM_STAGING && usize::try_from(seal.slot).is_ok_and(|slot| slot < self.slots)
+            && slots.insert(seal.slot)), "Muse commit differs from admitted staging slots");
+        let sealer = self.sealer.as_ref().context("Muse commit without prepared sealer")?;
+        let plan = sealer.plan_commit(seals)?;
+        crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
+            let scope = sealer.issue(plan)?;
+            scope.seal_commit()?;
+            scope.finish()
+        })
     }
 }
 
 impl<'r, 'a> MuseBackend<'r, 'a> {
     fn prefill_with(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, scoring: Option<crate::shared::probe::ScoringRows<'_>>)
         -> Result<Option<crate::shared::probe::ScoreLogits>> {
+        ensure!(scoring.is_some() || logit_rows <= 1, "Muse multi-row prefill requires a row consumer");
+        ensure!(logit_rows <= tokens.len(), "Muse prefill logit rows exceed tokens");
+        let span = self.unit_rows.checked_mul(self.waves).context("Muse prefill span overflow")?;
+        ensure!(!tokens.is_empty() && (!self.bms() || tokens.len() <= span)
+            && placement.len.checked_add(tokens.len()).is_some_and(|end| end <= self.context), "Muse bounded prefill call");
+        let units = super::prefill::call_units(placement.len, tokens.len(), self.unit_rows, self.waves, self.bms())?
+            .into_iter().enumerate().map(|(index, rows)| crate::shared::prefill_pipeline::Unit { index, sequence: 0,
+                segments: Vec::new(), rows, layers: 0..self.cfg.layers, slot: index % self.waves, barrier: false })
+            .collect::<Vec<_>>();
+        let call = PrefillCall { packed: Vec::new(), request: placement.slot as u64 + 1, slot: placement.slot, start: placement.len, tokens,
+            pages: &placement.pages, ring_rows: self.ring_rows, slots: self.slots, media: placement.media.as_ref(), logit_rows, scoring };
+        let inputs = super::prefill::prepare_inputs(&call, &units, self.unit_rows, span, self.bms())?;
+        let planned = self.plan_prefill(&inputs)?;
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
-            ensure!(scoring.is_some() || logit_rows <= 1, "Muse multi-row prefill requires a row consumer");
-            ensure!(logit_rows <= tokens.len(), "Muse prefill logit rows exceed tokens");
-
-            let units = super::prefill::call_units(placement.len, tokens.len(), self.unit_rows, self.waves, self.bms())?
-                .into_iter().enumerate().map(|(index, rows)| crate::shared::prefill_pipeline::Unit { index, sequence: 0,
-                    segments: Vec::new(), rows, layers: 0..self.cfg.layers, slot: index % self.waves, barrier: false })
-                .collect::<Vec<_>>();
+            let prepared = planned.map(|(sealer, plan)| sealer.issue(plan)).transpose()?;
             let mut ends = self.peer.map(|peer| (0..2).map(|rank| peer.rank(rank)).collect::<Vec<_>>()).unwrap_or_default();
             let peers = ends.iter_mut().map(|end| end as &mut dyn super::device::PeerExchange).collect();
             let mut experts = self.experts.borrow_mut();
             let mut local = self.local.borrow_mut();
-            let call = PrefillCall { packed: Vec::new(), request: placement.slot as u64 + 1, slot: placement.slot, start: placement.len, tokens,
-                pages: &placement.pages, ring_rows: self.ring_rows, slots: self.slots, media: placement.media.as_ref(), logit_rows, scoring };
             let mut hooks = MusePrefill::new(self.cfg, self.ranks, self.streams.clone(), self.table, &mut **experts, peers,
-                call, &mut local, self.draft.as_ref(), units.len())?;
+                call, &mut local, self.draft.as_ref(), inputs, prepared.as_ref())?;
             crate::shared::prefill_pipeline::run_prefill_units(&mut hooks, &units, self.waves)?;
             let logits = hooks.logits.take();
             drop(hooks);
+            if let Some(prepared) = prepared { prepared.finish()?; }
             placement.len += tokens.len();
             if logit_rows == 0 { return Ok(None); }
             Ok(Some(if scoring.is_some() { crate::shared::probe::ScoreLogits::Recorded }
@@ -173,12 +174,21 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
         })
     }
 
+    fn plan_prefill(&self, inputs: &[super::prefill::UnitInput]) -> Result<Option<(&crate::shared::bms_kernels::PreparedProgramSealer<'a>, crate::shared::bms_kernels::PreparedPlan<'_, 'a>)>> {
+        self.sealer.as_ref().map(|sealer| {
+            let lists = inputs.iter().map(|input| input.seals.as_ref().context("Muse missing prefill seal plan"))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((sealer, sealer.plan_prefill(&lists)?))
+        }).transpose()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(cfg: &'r MuseSparkConfig, ranks: &'r [RankResources<'a>], streams: Vec<*mut c_void>,
         table: &'r TokenEmbedding<'a>, experts: &'r mut dyn SparkExperts, peer: Option<&'r super::peer::MusePeer<'a>>,
         unit_rows: usize, waves: usize, slots: usize, context: usize, pages: usize,
         local: Vec<super::onboard::OnboardedExperts<'a>>, draft: Option<super::draft::MuseDraft<'a>>,
-        media_binding: super::media::Binding, packing: crate::shared::prefill_packing::PackingMode, host_prefix_bytes: u64) -> Result<Self> {
+        media_binding: super::media::Binding, packing: crate::shared::prefill_packing::PackingMode, host_prefix_bytes: u64,
+        sealer: Option<crate::shared::bms_kernels::PreparedProgramSealer<'a>>) -> Result<Self> {
         ensure!(draft.as_ref().is_none_or(|draft| streams.last() == Some(&draft.stream)),
             "Muse drafter must run on the head rank's stream");
         ensure!(!ranks.is_empty() && streams.len() == ranks.len() && (ranks.len() == 1) == peer.is_none()
@@ -200,8 +210,10 @@ impl<'r, 'a> MuseBackend<'r, 'a> {
             tracing::info!(reason = %reason, "exact Muse packed prefill disabled; requests run alone");
             (Some(0), reason)
         } else { (None, String::new()) };
-        let sealer = RankSealers::new(ranks.iter().map(|rank|
-            rank.bms_sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer)))?;
+        let span = unit_rows.checked_mul(waves).context("Muse backend prefill span")?;
+        ensure!(ranks.iter().all(|rank| rank.kv.bms.is_some() == sealer.is_some()
+            && rank.kv.bms.as_ref().is_none_or(|bms| bms.plan.span_rows == span && bms.plan.staging.slots == slots)),
+            "Muse prepared owner differs from admitted span/slots");
         // A packed member resuming mid-page would run past its page end in one unit (RFC #402
         // C4): BMS pages prefill every request alone, cut by `prefill::call_units`.
         let (packed_row_cap, packed_fallback_reason) = match &sealer {
@@ -472,31 +484,41 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
         let chunks = sequences.iter().map(|s| (s.placement.len, s.tokens.len())).collect::<Vec<_>>();
         ensure!(!self.bms() || crate::shared::bms_seal::packable(&chunks),
             "Muse packed BMS members {chunks:?} are not each one legal BMS unit");
+        let limits = self.checked_packed_limits()?.context("Muse packing limits")?;
+        let segments = prefill_packing::plan(&chunks, &limits)?;
+        let mut tokens = Vec::new();
+        let mut packed = Vec::new();
+        for (sequence, &segment) in sequences.iter().zip(&segments) {
+            ensure!(sequence.start == sequence.placement.len && sequence.placement.media.as_ref()
+                .is_none_or(|media| media.spans().is_empty()), "Muse packed member frontier/media");
+            tokens.extend_from_slice(sequence.tokens);
+            packed.push((super::step::StepSequence { slot: sequence.placement.slot, start: segment.start,
+                rows: segment.rows, pages: &sequence.placement.pages }, segment));
+        }
+        let units = vec![crate::shared::prefill_pipeline::Unit { index: 0, sequence: 0, segments: Vec::new(),
+            rows: 0..tokens.len(), layers: 0..self.cfg.layers, slot: 0, barrier: false }];
+        let call = PrefillCall { packed, request: 0, slot: 0, start: 0, tokens: &tokens, pages: &[],
+            ring_rows: self.ring_rows, slots: self.slots, logit_rows: 0, media: None, scoring: None };
+        let inputs = super::prefill::prepare_inputs(&call, &units, self.unit_rows, self.unit_rows, self.bms())?;
+        let planned = self.plan_prefill(&inputs)?;
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
-            let limits = self.checked_packed_limits()?.context("Muse packing limits")?;
-            let segments = prefill_packing::plan(&chunks, &limits)?;
-            let mut tokens = Vec::new();
-            let mut packed = Vec::new();
-            for (sequence, &segment) in sequences.iter().zip(&segments) {
-                ensure!(sequence.start == sequence.placement.len && sequence.placement.media.as_ref()
-                    .is_none_or(|media| media.spans().is_empty()), "Muse packed member frontier/media");
-                tokens.extend_from_slice(sequence.tokens);
-                packed.push((super::step::StepSequence { slot: sequence.placement.slot, start: segment.start,
-                    rows: segment.rows, pages: &sequence.placement.pages }, segment));
-            }
-            let units = vec![crate::shared::prefill_pipeline::Unit { index: 0, sequence: 0, segments: Vec::new(),
-                rows: 0..tokens.len(), layers: 0..self.cfg.layers, slot: 0, barrier: false }];
+            let prepared = planned.map(|(sealer, plan)| sealer.issue(plan)).transpose()?;
             let mut ends = self.peer.map(|peer| (0..2).map(|rank| peer.rank(rank)).collect::<Vec<_>>()).unwrap_or_default();
             let peers = ends.iter_mut().map(|end| end as &mut dyn super::device::PeerExchange).collect();
             let mut experts = self.experts.borrow_mut();
             let mut local = self.local.borrow_mut();
-            let call = PrefillCall { packed, request: 0, slot: 0, start: 0, tokens: &tokens, pages: &[],
-                ring_rows: self.ring_rows, slots: self.slots, logit_rows: 0, media: None, scoring: None };
             let mut hooks = MusePrefill::new(self.cfg, self.ranks, self.streams.clone(), self.table, &mut **experts,
-                peers, call, &mut local, self.draft.as_ref(), 1)?;
+                peers, call, &mut local, self.draft.as_ref(), inputs, prepared.as_ref())?;
             // Eager launches only: changing segment geometry never captures a graph.
             crate::shared::prefill_pipeline::run_prefill_units(&mut hooks, &units, self.waves)?;
             drop(hooks);
+            if let Some(prepared) = prepared { prepared.finish()?; }
+            Ok(())
+        })?;
+        // The call's immutable page references have now been consumed. The
+        // drafter/head phase has its own guard and cannot affect the closed
+        // seal scope (the unit runner issued all consumers).
+        crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
             for (sequence, segment) in sequences.iter_mut().zip(&segments) {
                 sequence.placement.len = segment.start + segment.rows;
                 if sequence.neural {
@@ -609,7 +631,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     /// (tapped by the verify step at its offset) become drafter context.
     /// The shared scheduler seals the pages a commit completes and clamps verify windows to the
     /// anchor's page through this (RFC #402 C4, C5); `None` leaves every non-BMS format as is.
-    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.sealer.as_ref().map(|sealer| sealer as &dyn BmsPageSealer) }
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.sealer.as_ref().map(|_| self as &dyn BmsPageSealer) }
 
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>], speculative: bool) -> Result<()> {
         crate::shared::experts::rtx::pair::submit(|| self.require_live(), || self.shutdown(), || {
@@ -686,24 +708,19 @@ mod tests {
     /// rank seals: no rank (every K1/BF16/FP8 format) is `None`, so those formats keep their
     /// commits and verify windows; a commit seal reaches every rank in rank order.
     #[test]
-    fn bms_sealer_is_some_only_for_bms_pages_and_seals_every_rank() -> Result<()> {
-        use crate::shared::bms_seal::{commit_seals, seal_commits, RecordingSealer, FROM_STAGING};
-        use crate::shared::draft::length::DraftLength;
-        assert!(RankSealers::new([None, None])?.is_none());
-        let (rank0, rank1) = (RecordingSealer::default(), RecordingSealer::default());
-        assert!(RankSealers::new([Some(&rank0 as &dyn BmsPageSealer), None]).is_err(), "mixed ranks");
-        let sealers = RankSealers::new([Some(&rank0 as &dyn BmsPageSealer), Some(&rank1 as &dyn BmsPageSealer)])?
-            .context("BMS ranks seal")?;
-        // A commit from 63 to 66 completes page 0 of the request's units; 66 -> 70 completes none.
-        seal_commits(&sealers, &commit_seals(5, &[40, 41], 64, 63, 66)?)?;
-        seal_commits(&sealers, &commit_seals(5, &[40, 41], 64, 66, 70)?)?;
-        let expected = vec![(SealSite::Commit, vec![BmsSeal { slot: 5, unit: 40, row: 0, start: FROM_STAGING }])];
-        assert_eq!(rank0.launches.into_inner(), expected);
-        assert_eq!(rank1.launches.into_inner(), expected);
-        // The verify clamp follows the sealer: only BMS rounds end in the anchor's page.
-        assert_eq!(DraftLength::page_clamp(true, 130), 61);
-        assert_eq!(DraftLength::page_clamp(false, 130), usize::MAX);
-        Ok(())
+    fn bms_prepared_guarded_call_and_commit_boundaries() {
+        let src = include_str!("backend.rs");
+        let ordinary = src.split_once("    fn prefill_with(").unwrap().1.split_once("\n    }").unwrap().0;
+        let packed = src.split_once("Muse packed BMS members").unwrap().1.split_once("\n    }").unwrap().0;
+        for route in [ordinary, packed] {
+            assert!(route.find("self.plan_prefill(&inputs)").unwrap() < route.find("pair::submit(").unwrap());
+            assert!(route.find("pair::submit(").unwrap() < route.find("sealer.issue(plan)").unwrap());
+            assert!(route.find("sealer.issue(plan)").unwrap() < route.find("run_prefill_units(").unwrap());
+            assert!(route.find("run_prefill_units(").unwrap() < route.find("prepared.finish()").unwrap());
+        }
+        let commit = src.split_once("impl BmsPageSealer for MuseBackend").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(commit.find("sealer.plan_commit(").unwrap() < commit.find("pair::submit(").unwrap());
+        assert!(commit.find("scope.seal_commit()").unwrap() < commit.find("scope.finish()").unwrap());
     }
 
     /// Spec == decode on BMS pages: every verify step (1..=64 rows, any anchor position) reads

@@ -340,6 +340,11 @@ impl RankDevice<'_, '_> {
         if let Some(bms) = bms { scalars.extend(crate::shared::bms_kernels::writer_scalars(bms.layout, step.prefill)?); }
         // SAFETY: as `project`; record writes precede the attention on this stream.
         unsafe { self.programs.launch(qk, &writer, &scalars, self.stream)?; }
+        // Decode has no seal-list consumer; every BMS prefill must use the
+        // prepared scope, never silently fall back to a missing/legacy owner.
+        if bms.is_some() && step.prefill {
+            ensure!(step.seals.is_some() && self.sealer.is_some(), "Muse BMS prefill lacks prepared seals");
+        }
         let seals = match (bms, &step.seals) {
             (Some(bms), Some(seals)) => Some((seals, self.sealer.context("Muse BMS prefill without its rank's sealer")?,
                 bms.index)),
