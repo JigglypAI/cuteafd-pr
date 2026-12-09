@@ -1990,7 +1990,7 @@ impl Opened {
         if let Some(snapshot) = &args.draft {
             engine.install_dflash(dflash::Qwen4Dflash::load(&engine, snapshot, args.draft_kv_cache,
                 draft_config.as_deref().context("missing admitted Qwen4 DFlash2 descriptor")?,
-                usize::try_from(plan.shape.sequences)?)?)?;
+                usize::try_from(plan.shape.sequences)?, None)?)?;
         }
         crate::shared::memory_report::release_load_staging(&self.library)?;
         let result = body(&engine);

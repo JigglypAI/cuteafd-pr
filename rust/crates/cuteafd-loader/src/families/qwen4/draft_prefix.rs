@@ -423,6 +423,11 @@ pub struct WarmRingIdentity {
     target: WarmTargetIdentity,
 }
 
+impl WarmRingIdentity {
+    pub fn layout(self) -> WarmRingLayout { self.layout }
+    pub fn target_records(self) -> PrefixIdentity { self.target.records }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmDflashContext {
     identity: WarmRingIdentity,
