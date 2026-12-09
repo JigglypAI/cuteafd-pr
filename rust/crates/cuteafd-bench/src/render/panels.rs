@@ -193,20 +193,20 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
     }
     let joint = &v["paired_joint"];
     if let Some(error) = joint["unavailable"].as_str() {
-        paired_line(doc, t, &mut y, w, &format!("Joint precision qualification unavailable: {error}"), t.warn);
+        paired_line(doc, &mut y, w, &format!("Joint precision qualification unavailable: {error}"), t.warn);
     }
     let joint_comparison = &joint["comparison"];
     if let Some(joint) = checked_joint_for_render(joint_comparison) {
         let status = paired_status(joint_comparison, false);
         if let Some(id) = v["paired_joint"]["earlier_run"].as_str() {
-            paired_line(doc, t, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
+            paired_line(doc, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
         }
-        paired_line(doc, t, &mut y, w, &format!("Joint precision qualification: {status}"), t.ink);
-        paired_line(doc, t, &mut y, w, &format!("{} · {}",
+        paired_line(doc, &mut y, w, &format!("Joint precision qualification: {status}"), t.ink);
+        paired_line(doc, &mut y, w, &format!("{} · {}",
             joint.tier.as_deref().unwrap_or("tier not recorded"),
             joint_comparison["pairing"].as_str().unwrap_or("pairing not recorded")), t.ink2);
         if let Some(pass) = joint.diagnostic_pass {
-            paired_line(doc, t, &mut y, w, &format!("Joint diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
+            paired_line(doc, &mut y, w, &format!("Joint diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
         }
         paired_identities(doc, t, &mut y, w, joint_comparison, true);
         for path in ["decode", "prefill"] {
@@ -214,14 +214,14 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
         }
     } else {
         if !joint_comparison.is_null() {
-            paired_line(doc, t, &mut y, w, "Joint precision qualification unavailable: invalid or incomplete decision", t.warn);
+            paired_line(doc, &mut y, w, "Joint precision qualification unavailable: invalid or incomplete decision", t.warn);
         }
         for (path, pair) in [("decode", &v["paired"]), ("prefill", &v["paired_prefill"])] {
             if let Some(error) = pair["unavailable"].as_str() {
-                paired_line(doc, t, &mut y, w, &format!("Paired {path} unavailable: {error}"), t.warn);
+                paired_line(doc, &mut y, w, &format!("Paired {path} unavailable: {error}"), t.warn);
             } else if pair["comparison"].is_object() {
                 if let Some(id) = pair["earlier_run"].as_str() {
-                    paired_line(doc, t, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
+                    paired_line(doc, &mut y, w, &format!("Compared to saved run: {id}"), t.ink2);
                 }
                 paired_path(doc, t, &mut y, w, path, &pair["comparison"], true);
             }
@@ -230,7 +230,7 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
     y
 }
 
-fn paired_line(doc: &mut Doc, _t: &Theme, y: &mut f64, w: f64, text: &str, color: &str) {
+fn paired_line(doc: &mut Doc, y: &mut f64, w: f64, text: &str, color: &str) {
     doc.titled(text);
     doc.text(0.0, *y + 12.0, Font::new(11.0, color), &super::svg::fit(text, 11.0, w));
     doc.end();
@@ -281,14 +281,14 @@ fn checked_joint_for_render(value: &Value) -> Option<crate::fidelity::FullCompar
 /// are not represented as zeros.
 fn paired_path(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, path: &str, pair: &Value, diagnostic: bool) {
     let scope = if diagnostic { "path diagnostic" } else { "qualification" };
-    paired_line(doc, t, y, w, &format!("Paired {path} · {scope}: {}", paired_status(pair, diagnostic)), t.ink);
+    paired_line(doc, y, w, &format!("Paired {path} · {scope}: {}", paired_status(pair, diagnostic)), t.ink);
     if !diagnostic {
         if let Some(pass) = pair["diagnostic_pass"].as_bool() {
-            paired_line(doc, t, y, w, &format!("Path diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
+            paired_line(doc, y, w, &format!("Path diagnostic result: {}", if pass { "PASS" } else { "FAIL" }), t.ink2);
         }
     }
     let count = |field: &str| pair[field].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "not recorded".into());
-    paired_line(doc, t, y, w, &format!("{} generated rows · {} windows", count("positions"), count("windows")), t.ink2);
+    paired_line(doc, y, w, &format!("{} generated rows · {} windows", count("positions"), count("windows")), t.ink2);
     let delta = |field: &str, scale: f64, unit: &str, digits: usize| {
         pair[field].as_f64().filter(|v| v.is_finite()).map(|n| format!("{:+.*} {unit}", digits, n * scale))
             .unwrap_or_else(|| "not recorded".into())
@@ -297,21 +297,21 @@ fn paired_path(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, path: &str, pair: 
         ("KL delta", "kl_delta", "kl_upper95", 1.0, "nat", 6),
         ("Top-1 loss", "top1_loss", "top1_upper95", 100.0, "pp", 3),
     ] {
-        paired_line(doc, t, y, w, &format!("{label}: {}", delta(field, scale, unit, digits)), t.ink2);
-        paired_line(doc, t, y, w, &format!("upper95: {}", delta(upper, scale, unit, digits)), t.ink2);
+        paired_line(doc, y, w, &format!("{label}: {}", delta(field, scale, unit, digits)), t.ink2);
+        paired_line(doc, y, w, &format!("upper95: {}", delta(upper, scale, unit, digits)), t.ink2);
     }
-    paired_line(doc, t, y, w, "Negative delta = improvement", t.muted);
+    paired_line(doc, y, w, "Negative delta = improvement", t.muted);
     let margin = |field: &str, scale: f64, unit: &str| {
         pair[field].as_f64().map(|n| format!("{:.3} {unit}", n * scale)).unwrap_or_else(|| "not recorded".into())
     };
-    paired_line(doc, t, y, w, &format!("Margins: KL {}; top-1 {}", margin("kl_margin", 1.0, "nat"), margin("top1_margin", 100.0, "pp")), t.ink2);
-    paired_line(doc, t, y, w, &format!("Bootstrap {} · seed {}", count("bootstrap"), count("seed")), t.ink2);
+    paired_line(doc, y, w, &format!("Margins: KL {}; top-1 {}", margin("kl_margin", 1.0, "nat"), margin("top1_margin", 100.0, "pp")), t.ink2);
+    paired_line(doc, y, w, &format!("Bootstrap {} · seed {}", count("bootstrap"), count("seed")), t.ink2);
     for (label, arm, key) in [("Candidate", "candidate_arm", "candidate_verdict"), ("Baseline", "baseline_arm", "baseline_verdict")] {
         let verdict = &pair[key];
         let result = match verdict["pass"].as_bool() { Some(true) => "PASS", Some(false) => "FAIL", None => "not recorded" };
-        paired_line(doc, t, y, w, &format!("{label} absolute: {result} · {}", pair[arm].as_str().unwrap_or("arm not recorded")), t.ink2);
+        paired_line(doc, y, w, &format!("{label} absolute: {result} · {}", pair[arm].as_str().unwrap_or("arm not recorded")), t.ink2);
         if let (Some(top1), Some(kl)) = (num(&verdict["generated"], "top1"), num(&verdict["generated"], "kl")) {
-            paired_line(doc, t, y, w, &format!("Generated top-1 {:.3}% · KL {:.6} nat", top1 * 100.0, kl), t.ink2);
+            paired_line(doc, y, w, &format!("Generated top-1 {:.3}% · KL {:.6} nat", top1 * 100.0, kl), t.ink2);
         }
     }
     if diagnostic { paired_identities(doc, t, y, w, pair, false); }
@@ -321,13 +321,13 @@ fn paired_path(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, path: &str, pair: 
 fn paired_identities(doc: &mut Doc, t: &Theme, y: &mut f64, w: f64, value: &Value, joint: bool) {
     let source = if joint { value } else { &value["checkpoints"] };
     if let Some(root) = source["reference_root"].as_str() {
-        paired_line(doc, t, y, w, &format!("Reference root: {root}"), t.ink2);
+        paired_line(doc, y, w, &format!("Reference root: {root}"), t.ink2);
     }
     let keys = if joint { ["candidate_identity", "baseline_identity"] } else { ["candidate", "baseline"] };
     for (label, key) in ["Candidate", "Baseline"].into_iter().zip(keys) {
         if let Some(id) = source[key]["checkpoint"].as_str() {
-            paired_line(doc, t, y, w, &format!("{label}: {id}"), t.ink2);
-            paired_line(doc, t, y, w, &format!("Revision: {}", source[key]["revision"].as_str().unwrap_or("not recorded")), t.ink2);
+            paired_line(doc, y, w, &format!("{label}: {id}"), t.ink2);
+            paired_line(doc, y, w, &format!("Revision: {}", source[key]["revision"].as_str().unwrap_or("not recorded")), t.ink2);
         }
     }
 }

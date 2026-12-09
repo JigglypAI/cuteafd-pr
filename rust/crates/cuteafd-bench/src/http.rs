@@ -359,10 +359,21 @@ pub(crate) fn attach_fidelity_comparison(report: &mut Report, earlier: impl Fn(&
     earlier_id: &str, pairing: crate::fidelity::Pairing<'_>, cache: &std::path::Path) {
     use crate::fidelity::Run;
     use serde::Deserialize;
-    let path = |value: Option<&serde_json::Value>, shape: &str| -> Option<Run> {
-        let run = Run::deserialize(value?.get(shape)?).ok()?;
-        (run.path_shape == format!("{shape}-shaped")).then_some(run)
+    let path = |value: Option<&serde_json::Value>, shape: &str, current: bool| -> Result<Run> {
+        let arm = if current { "current" } else { "selected saved run" };
+        let raw = value.and_then(|v| v.get(shape)).filter(|v| !v.is_null())
+            .with_context(|| if current { format!("current {shape} result is not complete") }
+                else { format!("selected saved run has no matching completed fidelity {shape} result") })?;
+        let run = Run::deserialize(raw)
+            .with_context(|| format!("{arm} completed fidelity {shape} record is malformed"))?;
+        anyhow::ensure!(run.path_shape == format!("{shape}-shaped"),
+            "{arm} completed fidelity {shape} record has unexpected scoring shape {}", run.path_shape);
+        Ok(run)
     };
+    // Include the underlying serde/schema error, rather than conflating a
+    // malformed completed result with absent rows or an unfinished pass.
+    let reasons = |errors: &[Option<&anyhow::Error>]| errors.iter().flatten()
+        .map(|error| format!("{error:#}")).collect::<Vec<_>>().join("; ");
     let with_id = |mut value: serde_json::Value| { value["earlier_run"] = json!(earlier_id); value };
     for panel in report.panels.iter_mut().filter(|p| matches!(p.id.as_str(), "fidelity" | "fidelity_full")) {
         let expected_tier = if panel.id == "fidelity_full" { "full" } else { crate::fidelity_dataset::STANDARD_TIER };
@@ -376,24 +387,24 @@ pub(crate) fn attach_fidelity_comparison(report: &mut Report, earlier: impl Fn(&
 
         let dual_tier = matches!(latest["tier"].as_str(), Some("full" | crate::fidelity_dataset::STANDARD_TIER));
         let has_prefill = dual_tier && !latest["prefill"].is_null();
-        let current_decode = if partial { None } else { path(Some(latest), "decode") };
-        let current_prefill = if partial || !has_prefill { None } else { path(Some(latest), "prefill") };
-        let previous_decode = path(previous, "decode");
-        let previous_prefill = if has_prefill { path(previous, "prefill") } else { None };
-        let diagnostic = |current: Option<&Run>, prior: Option<&Run>, shape: &str| {
+        let current = (!partial).then_some(&*latest);
+        let current_decode = path(current, "decode", true);
+        let current_prefill = path(current, "prefill", true);
+        let previous_decode = path(previous, "decode", false);
+        let previous_prefill = path(previous, "prefill", false);
+        let diagnostic = |current: &Result<Run>, prior: &Result<Run>| {
             with_id(match (current, prior) {
-                (Some(current), Some(prior)) => crate::panels::fidelity::pair_path(current, prior, pairing),
-                (_, None) => json!({"unavailable": format!("selected saved run has no matching completed fidelity {shape} result")}),
-                (None, _) => json!({"unavailable": format!("current {shape} result is not complete")}),
+                (Ok(current), Ok(prior)) => crate::panels::fidelity::pair_path(current, prior, pairing),
+                _ => json!({"unavailable": reasons(&[current.as_ref().err(), prior.as_ref().err()])}),
             })
         };
-        latest["paired"] = diagnostic(current_decode.as_ref(), previous_decode.as_ref(), "decode");
+        latest["paired"] = diagnostic(&current_decode, &previous_decode);
         if has_prefill {
-            latest["paired_prefill"] = diagnostic(current_prefill.as_ref(), previous_prefill.as_ref(), "prefill");
+            latest["paired_prefill"] = diagnostic(&current_prefill, &previous_prefill);
         }
         if dual_tier {
-            let joint = match (current_decode.as_ref(), previous_decode.as_ref(), current_prefill.as_ref(), previous_prefill.as_ref()) {
-                (Some(ad), Some(bd), Some(ap), Some(bp)) => (|| -> Result<crate::fidelity::FullComparison> {
+            let joint = match (&current_decode, &previous_decode, &current_prefill, &previous_prefill) {
+                (Ok(ad), Ok(bd), Ok(ap), Ok(bp)) => (|| -> Result<crate::fidelity::FullComparison> {
                     anyhow::ensure!(ad.tier == expected_tier && bd.tier == expected_tier
                         && latest["tier"] == expected_tier && previous.is_some_and(|v| v["tier"] == expected_tier),
                         "completed panel tier differs from scoring run");
@@ -402,7 +413,9 @@ pub(crate) fn attach_fidelity_comparison(report: &mut Report, earlier: impl Fn(&
                     crate::fidelity::compare_dual_paired(ad, bd, ap, bp, &panel, pairing)
                 })().map(|comparison| json!({"comparison": comparison}))
                     .unwrap_or_else(|error| json!({"unavailable": error.to_string()})),
-                _ => json!({"unavailable": "both arms must have completed decode and prefill results"}),
+                _ => json!({"unavailable": format!("both arms must have completed decode and prefill results: {}",
+                    reasons(&[current_decode.as_ref().err(), previous_decode.as_ref().err(),
+                        current_prefill.as_ref().err(), previous_prefill.as_ref().err()]))}),
             };
             latest["paired_joint"] = with_id(joint);
         }
@@ -873,6 +886,40 @@ mod tests {
         assert!(latest.get("paired_prefill").is_none());
         assert_eq!(latest["paired_joint"]["earlier_run"], "new");
         assert!(latest["paired_joint"]["unavailable"].is_string());
+    }
+
+    #[test]
+    fn malformed_completed_fidelity_path_reports_serde_error_on_path_and_joint() {
+        let mut complete = crate::sample::full_report();
+        complete.panels.retain(|p| p.id == "fidelity");
+        let cache = tempfile::tempdir().unwrap();
+        let pairing = crate::fidelity::Pairing::SameCheckpoint;
+        for (shape, pair_key) in [("decode", "paired"), ("prefill", "paired_prefill")] {
+            for current_is_malformed in [true, false] {
+                let mut current = complete.clone();
+                let mut earlier = complete.clone();
+                let malformed = if current_is_malformed { &mut current } else { &mut earlier };
+                malformed.panels[0].passes.last_mut().unwrap()[shape].as_object_mut().unwrap().remove("score");
+                attach_fidelity_comparison(&mut current, |id| earlier.panel(id).cloned(), "earlier", pairing, cache.path());
+                let latest = current.panels[0].latest().unwrap();
+                let arm = if current_is_malformed { "current" } else { "selected saved run" };
+                for key in [pair_key, "paired_joint"] {
+                    let message = latest[key]["unavailable"].as_str().unwrap();
+                    assert!(message.contains(&format!("{arm} completed fidelity {shape} record is malformed")), "{message}");
+                    assert!(message.contains("missing field `score`"), "{message}");
+                    assert!(latest[key].get("comparison").is_none());
+                }
+                // The other completed path remains a real diagnostic.
+                let other = if shape == "decode" { "paired_prefill" } else { "paired" };
+                assert_eq!(latest[other]["comparison"]["pass"], true);
+            }
+        }
+        let mut current = complete.clone();
+        current.panels[0].passes.last_mut().unwrap()["prefill"]["path_shape"] = json!("wrong-shape");
+        attach_fidelity_comparison(&mut current, |id| complete.panel(id).cloned(), "earlier", pairing, cache.path());
+        let latest = current.panels[0].latest().unwrap();
+        assert!(latest["paired_prefill"]["unavailable"].as_str().unwrap().contains("unexpected scoring shape wrong-shape"));
+        assert!(latest["paired_joint"]["unavailable"].as_str().unwrap().contains("unexpected scoring shape wrong-shape"));
     }
 
     #[tokio::test]
