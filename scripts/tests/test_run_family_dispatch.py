@@ -813,6 +813,11 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                   json.loads((ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
+    if model == "Qwen/Qwen4-35B-A3B-FP8" and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists():
+        _snapshot(hf, "RadixArk/Qwen4-35B-A3B-Dflash2",
+                  json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures"
+                              "/qwen4_dflash2_config.json").read_text()),
+                  "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
     if family_config.get("model_type") == "glm5_next" and (extra_env or {}).get("STUB_REAL_PLANNER"):
         # Split DFlash admission reads the draft config and tensor headers.
         cache = "models--incoai--GLM-5.3-Flash-DFlash2"
@@ -3124,6 +3129,24 @@ def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
                                    keys, root_launcher=True)
     assert result.returncode != 0
     assert "Qwen4 MoE requires device token embedding" in result.stderr
+
+def test_qwen_moe_dflash2_is_an_explicit_pinned_drafter(tmp_path):
+    keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\n"
+    result = _family_launch_result(tmp_path / "dflash2", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys + "SPECULATOR=dflash2\n", root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    pinned = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+    assert _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
+    assert _kv_flag(serve, "--draft").endswith(pinned)
+    assert _kv_flag(serve, "--mtp") in (None, "0")
+    # The automatic choice stays off, and never loads the drafter.
+    auto = _family_launch_result(tmp_path / "auto", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+                                 keys, root_launcher=True)
+    assert auto.returncode == 0, auto.stderr
+    assert not any("--draft " in line for line in auto.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+
 
 def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
     config = _qwen4_moe_config()
