@@ -322,8 +322,8 @@ fn mini_bms_opt_in_full_solver() -> anyhow::Result<()> {
         let slabs = plan.facts.allowances.iter().filter(|owner|
             owner.source.starts_with("inkling2_mini/driver-stream-slabs/gpu0")).collect::<Vec<_>>();
         assert_eq!(slabs.len(), 1);
-        assert_eq!(slabs[0].bytes, 4 << 20);
-        assert!(slabs[0].source.contains("serve 8"));
+        assert_eq!(slabs[0].bytes, 2 << 20);
+        assert!(slabs[0].source.contains("serve 4"));
         assert!(!plan.facts.allocations.iter().any(|a| a.id.starts_with("host.prefix.")));
         assert!(!plan.facts.driver_page_tables.iter().any(|m| m.backing.starts_with("host.prefix.")));
         cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }

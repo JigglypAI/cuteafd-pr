@@ -1,5 +1,5 @@
-//! Candidate-only cache/admission payloads for Inkling BMS. This never
-//! resolves a public launch or allocates a CUDA buffer. The private recipe
+//! Cache/admission payloads for Inkling BMS. This never
+//! allocates a CUDA buffer. The exact recipe
 //! substitutes exact named owner curves before the shared solver. Existing K1 layout constructors supply the unchanged state and
 //! unit geometry; each BMS owner is either a replacement of one named
 //! backing or a new backing, never a second charge for an existing arena.
@@ -95,6 +95,7 @@ pub struct RankCandidate {
     pub owners: Vec<OwnerChange>,
 }
 
+#[derive(Clone, Debug)]
 pub struct CandidateAdmission {
     pub ranks: Vec<RankCandidate>,
     /// Target-only physical host snapshot sizes, not host-cache allocations.

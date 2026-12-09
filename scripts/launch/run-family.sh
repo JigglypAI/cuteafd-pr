@@ -1710,6 +1710,16 @@ if [[ -n "$p3_check_phase" ]]; then
       p3_candidate=1
     fi
   done < <(family_kv_caches "$family" "$checkpoint_family")
+  # Mini's explicit BMS opt-in needs the real launch tuple before any
+  # restart. Plain P3-D record checks remain unchanged.
+  if [[ "$family" == inkling2_mini ]]; then
+    release_kv_cache mini_p3_kv GQA_KV_CACHE
+    if [[ "$mini_p3_kv" == i4m || "$mini_p3_kv" == i8:i4m ]]; then
+      for key in DECODE_ROWS DECODE_GRAPHS PREFILL_ROWS PREFILL_WAVES VISION HOST_CACHE_BYTES; do
+        [[ -z "$(get "$key")" ]] || p3_check_settings+=("$key=$(get "$key")")
+      done
+    fi
+  fi
   if ((p3_check_rtx_needed)); then
     p3_qwen_rtx="$(get RTX_GPUS auto)"
     p3_qwen_split="$(get COORDINATOR_SPLIT auto)"
@@ -1730,6 +1740,9 @@ if ((p3_candidate)); then
   kv_check_config="$(mktemp "$kv_check_dir/${p3_check_phase}-kv-check-XXXXXX.config")"
   printf '%s\n' "${p3_check_settings[@]}" >"$kv_check_config"
   p3_check_speculator=off
+  if [[ "$family" == inkling2_mini && ( "$mini_p3_kv" == i4m || "$mini_p3_kv" == i8:i4m ) ]]; then
+    p3_check_speculator="$(get SPECULATOR auto)"
+  fi
   if [[ "$family" == qwen3_5 && "$(get SPECULATOR)" == mtp ]]; then p3_check_speculator=mtp; fi
   kv_check_rc=0
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \

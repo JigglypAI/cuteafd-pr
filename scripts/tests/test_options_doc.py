@@ -831,7 +831,7 @@ def test_mimo_and_minimax_bms_pages_are_opt_in_with_defaults_unchanged():
     for column in ("MiMo", "MiniMax"):
         assert KV_CACHES["GQA_KV_CACHE"][column].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
     prose = " ".join(DOC.read_text().split())
-    assert "except MiMo, Muse, MiniMax and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; below)" in prose
+    assert "except MiMo, Muse, MiniMax, Inkling Mini and Step-5 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints)" in prose
     assert "The MiMo and MiniMax launchers accept `GQA_KV_CACHE=i4m` and `i8:i4m`" in prose
     assert "so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row" in prose
 
