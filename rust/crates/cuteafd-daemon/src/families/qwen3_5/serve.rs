@@ -1233,4 +1233,86 @@ mod tests {
         assert!(Cli::try_parse_from(["dense", "--snapshot", "checkpoint", "--native-lib", "native.so",
             "--full-prefill-logits"]).is_err());
     }
+
+    #[test]
+    fn wave1_dense_serve_i4mr_gate_admits_1rtx_9b_and_27b_while_refusing_2rtx_mtp_and_uncertified_widths() {
+        let make_snapshot = |hidden: usize, intermediate: usize, heads: usize, values: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = serde_json::json!({
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "hidden_size": hidden,
+                    "intermediate_size": intermediate,
+                    "num_hidden_layers": 4,
+                    "vocab_size": 64,
+                    "num_attention_heads": heads,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": values,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "full_attention_interval": 4,
+                    "hidden_act": "silu",
+                    "attention_bias": false,
+                    "attn_output_gate": true,
+                    "output_gate_type": "swish",
+                    "mamba_ssm_dtype": "float32",
+                    "rms_norm_eps": 1e-6,
+                    "max_position_embeddings": 262144,
+                    "mtp_num_hidden_layers": 1,
+                    "tie_word_embeddings": false,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000000,
+                        "partial_rotary_factor": 0.25,
+                        "mrope_section": [11, 11, 10],
+                        "mrope_interleaved": true
+                    }
+                }
+            });
+            std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let q35 = make_snapshot(4096, 12288, 16, 32);
+        let q38 = make_snapshot(5120, 17408, 24, 48);
+        let q4b = make_snapshot(2560, 9216, 16, 32);
+
+        for (label, dir) in [("qwen3_5 9B", &q35), ("qwen3_8 27B", &q38)] {
+            let snap = dir.path().to_str().unwrap();
+            // 1xRTX i4mr clears the P3-D gate and proceeds past it (failing later on missing tokenizer/API config, NOT BMS rollout).
+            let ok_args = Cli::try_parse_from([
+                "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr",
+            ]).unwrap().serve;
+            let err = rt.block_on(run_serve(ok_args)).unwrap_err();
+            assert!(!format!("{err:#}").contains("BMS page format"), "{label} 1xRTX i4mr unexpectedly blocked by P3-D: {err:#}");
+
+            // 2xRTX (--split-device 1) fails closed at the P3-D gate before tokenizer/API load.
+            let split_args = Cli::try_parse_from([
+                "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr", "--split-device", "1",
+            ]).unwrap().serve;
+            let split_err = rt.block_on(run_serve(split_args)).unwrap_err();
+            assert!(format!("{split_err:#}").contains("BMS page format"), "{label} 2xRTX: {split_err:#}");
+
+            // Native MTP with i4mr fails closed before tokenizer/API load.
+            let mtp_args = Cli::try_parse_from([
+                "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr", "--mtp", "1",
+            ]).unwrap().serve;
+            let mtp_err = rt.block_on(run_serve(mtp_args)).unwrap_err();
+            assert!(format!("{mtp_err:#}").contains("does not support native MTP"), "{label} MTP: {mtp_err:#}");
+        }
+
+        // Uncertified 4B width fails closed at the P3-D gate on 1xRTX.
+        let uncert_args = Cli::try_parse_from([
+            "dense", "--snapshot", q4b.path().to_str().unwrap(), "--native-lib", "native.so", "--gqa-kv-cache", "i4mr",
+        ]).unwrap().serve;
+        let uncert_err = rt.block_on(run_serve(uncert_args)).unwrap_err();
+        assert!(format!("{uncert_err:#}").contains("BMS page format"), "4B 1xRTX: {uncert_err:#}");
+    }
 }

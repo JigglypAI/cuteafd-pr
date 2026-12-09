@@ -195,9 +195,9 @@ impl<'a> DenseEngine<'a> {
     }
 
     /// Private BMS candidate constructor admitting rotated `i4mr` for still-private dense Qwen
-    /// geometries/topologies (`qwen3_5` 9B, `2×RTX`) while [`Self::with_owners`] publicly serves
-    /// only `1×RTX` `qwen3_8` `i4mr` and keeps `i8:i4mr` and native MTP refused everywhere.
-    /// Compiled only with `--features bms-rht128-candidate`.
+    /// geometries/topologies (`2×RTX`, uncertified widths) while [`Self::with_owners`] publicly
+    /// serves `1×RTX` `qwen3_8` (27B) and `qwen3_5` (9B) `i4mr` and keeps `i8:i4mr` and native MTP
+    /// refused everywhere. Compiled only with `--features bms-rht128-candidate`.
     #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn with_bms_candidate_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
@@ -1150,12 +1150,12 @@ fn dense_bms_split_prefill_never_short_circuits_on_zero_logit_rows() {
 
 #[cfg(test)]
 #[test]
-fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_stays_fail_closed() -> Result<()> {
+fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_enforces_geometry_and_prefix() -> Result<()> {
     use crate::shared::prefill_packing::ProgramRows;
     use cuteafd_core::GqaRowServingLayout;
     use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate};
 
-    let cfg = Qwen35Config {
+    let q35 = Qwen35Config {
         hidden: 4096, intermediate: 12288, vocab: 248320,
         attention: vec![HybridAttention::Gdn, HybridAttention::Full],
         heads: 16, kv_heads: 4, head_dim: 256,
@@ -1166,8 +1166,14 @@ fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_stays
         rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6,
         max_context: 262144, mtp_layers: 0, tied_embeddings: false,
     };
+    let q38 = Qwen35Config {
+        hidden: 5120, intermediate: 17408, heads: 24,
+        gdn: GdnGeometry { value_heads: 48, ..q35.gdn },
+        ..q35.clone()
+    };
+    let uncertified = Qwen35Config { hidden: 2560, intermediate: 9216, ..q35.clone() };
 
-    for prefix in ["qwen35", "qwen38"] {
+    for (prefix, matching_cfg, wrong_cfg) in [("qwen35", &q35, &q38), ("qwen38", &q38, &q35)] {
         for fp8 in [false, true] {
             let required = qwen3_5::native_program_names(prefix, GqaRowServingLayout::I4mr, fp8);
             let classified = DenseEngine::packed_inventory_for(prefix, fp8, GqaRowServingLayout::I4mr, &required)?;
@@ -1185,10 +1191,17 @@ fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_stays
                 );
             }
             assert!(classified.iter().any(|(name, role)| name == &format!("{prefix}_norm") && *role == ProgramRows::PackedRows));
-            // Public offline loader inventory validator remains strictly fail-closed for i4mr.
-            let err = qwen3_5::validate_program_inventory(&cfg, &[], prefix, GqaRowServingLayout::I4mr, fp8)
+            // Matching Wave 1 geometry+prefix advances to manifest check (BmsKernelsNotExported on empty manifest).
+            let missing_err = qwen3_5::validate_program_inventory(matching_cfg, &[], prefix, GqaRowServingLayout::I4mr, fp8)
                 .unwrap_err();
-            assert!(err.to_string().contains("not supported yet"), "{err}");
+            assert!(missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(), "{prefix}: {missing_err}");
+            // Mismatched prefix and uncertified dense geometry fail closed before manifest lookup.
+            let wrong_err = qwen3_5::validate_program_inventory(wrong_cfg, &[], prefix, GqaRowServingLayout::I4mr, fp8)
+                .unwrap_err();
+            assert!(wrong_err.to_string().contains("not supported yet"), "{prefix} wrong cfg: {wrong_err}");
+            let uncert_err = qwen3_5::validate_program_inventory(&uncertified, &[], prefix, GqaRowServingLayout::I4mr, fp8)
+                .unwrap_err();
+            assert!(uncert_err.to_string().contains("not supported yet"), "{prefix} uncertified: {uncert_err}");
         }
     }
     Ok(())

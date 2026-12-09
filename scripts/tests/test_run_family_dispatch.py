@@ -932,14 +932,20 @@ if "--resolve-settings-only" in args:
             sys.exit(2)
         if model_type == "qwen3_5" and named.get("GQA_KV_CACHE") == "i4mr":
             text = checkpoint.get("text_config", checkpoint)
-            is_qwen38 = (
-                text.get("hidden_size") == 5120
-                and text.get("intermediate_size") == 17408
-                and text.get("num_attention_heads") == 24
-                and text.get("linear_num_value_heads") == 48
+            dims = (
+                text.get("hidden_size"),
+                text.get("intermediate_size"),
+                text.get("num_attention_heads"),
+                text.get("linear_num_value_heads"),
+                text.get("num_key_value_heads", 4),
+                text.get("head_dim", 256),
+            )
+            is_wave1_dense = dims in (
+                (5120, 17408, 24, 48, 4, 256),
+                (4096, 12288, 16, 32, 4, 256),
             )
             rtx_gpus = int(named.get("RTX_GPUS", "1"))
-            if not (is_qwen38 and rtx_gpus == 1):
+            if not (is_wave1_dense and rtx_gpus == 1):
                 print("Error: GQA KV cache i4mr is a BMS page format (Design B i4m) that no family serves in this build yet", file=sys.stderr)
                 sys.exit(2)
             if drafter == "mtp":
@@ -3259,15 +3265,19 @@ def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, fam
     assert "docker run -d" not in result.stderr
 
 
+@pytest.mark.parametrize("config,model", [
+    (DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8"),
+    (DENSE_CONFIG, "Qwen/Qwen3.5-9B"),
+])
 @pytest.mark.parametrize("setting", ["i4mr", "i4mr:i4mr"])
-def test_qwen38_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
-    """#493 Wave 1: 1×RTX dense Qwen3.8-27B accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr),
-    validates via settings-only P3-D preflight, and forwards `--gqa-kv-cache i4mr` to plan and serve."""
+def test_dense_qwen_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, config, model, setting):
+    """#493 Wave 1: 1×RTX dense Qwen3.8-27B and Qwen3.5-9B accept GQA_KV_CACHE=i4mr (and i4mr:i4mr),
+    validate via settings-only P3-D preflight, and forward `--gqa-kv-cache i4mr` to plan and serve."""
     keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE={setting}\n"
     result = _family_launch_result(
         tmp_path,
-        DENSE_27B_CONFIG,
-        "Qwen/Qwen3.8-27B-FP8",
+        config,
+        model,
         keys,
         extra_args=("--wip", "dense-i4mr-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0},
@@ -3280,8 +3290,22 @@ def test_qwen38_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
     assert _kv_flag(serve, "--gqa-kv-cache") == "i4mr"
 
 
+DENSE_4B_UNCERTIFIED_CONFIG = {
+    **DENSE_CONFIG,
+    "text_config": {
+        **DENSE_CONFIG["text_config"],
+        "hidden_size": 2560,
+        "intermediate_size": 9216,
+    },
+}
+
+
 @pytest.mark.parametrize("label,config,model,extra_keys,expected_err", [
-    ("qwen35_9b_1rtx", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen35_4b_uncertified_1rtx", DENSE_4B_UNCERTIFIED_CONFIG, "Qwen/Qwen3.5-4B", "RTX_GPUS=1\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen35_9b_2rtx", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=2\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen35_9b_coord_pair", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "COORDINATOR_GPUS=0,1\nSPECULATOR=off\n", "BMS page format"),
+    ("qwen35_9b_mtp", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPECULATOR=mtp\n", "refuses native MTP"),
+    ("qwen35_9b_decode_rows_128", DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPECULATOR=off\nDECODE_ROWS=128\n", "supported up to 64"),
     ("qwen38_2rtx", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "RTX_GPUS=2\nSPECULATOR=off\n", "BMS page format"),
     ("qwen38_coord_pair", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "COORDINATOR_GPUS=0,1\nSPECULATOR=off\n", "BMS page format"),
     ("qwen38_mtp", DENSE_27B_CONFIG, "Qwen/Qwen3.8-27B-FP8", "RTX_GPUS=1\nSPECULATOR=mtp\n", "refuses native MTP"),
@@ -3290,8 +3314,9 @@ def test_qwen38_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
 def test_dense_qwen_i4mr_refuses_out_of_scope_tuples_at_p3d_preflight(
     tmp_path, label, config, model, extra_keys, expected_err
 ):
-    """#493 Wave 1: 9B, 2×RTX (RTX_GPUS=2 or COORDINATOR_GPUS=0,1), native MTP, and DECODE_ROWS>64
-    all fail closed during settings-only P3-D preflight before starting or stopping any service."""
+    """#493 Wave 1: uncertified dense widths (4B), 2×RTX (RTX_GPUS=2 or COORDINATOR_GPUS=0,1),
+    native MTP, and DECODE_ROWS>64 all fail closed during settings-only P3-D preflight before
+    starting or stopping any service."""
     result = _family_launch_result(
         tmp_path,
         config,

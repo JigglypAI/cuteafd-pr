@@ -3865,18 +3865,20 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
     q4moe = mod.resolve_family_spec("qwen4_moe")
     glm5 = mod.resolve_family_spec("glm5")
 
-    # Wave 1 public promotion: 1xRTX qwen3_8 accepts i4mr without --allow-rotated-bms while keeping
-    # i8:i4mr refused; still-private families (qwen3_5 9B, qwen4_moe) remain strictly fail-closed.
+    # Wave 1 public promotion: 1xRTX qwen3_8 and qwen3_5 accept i4mr without --allow-rotated-bms
+    # while keeping i8:i4mr refused; still-private families (qwen4_moe) remain strictly fail-closed.
     assert mod.parse_bms_formats("i4mr,i4m", q38) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i4mr,i4m", q35) == ["i4mr", "i4m"]
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q38)
     with pytest.raises(ValueError, match="unsupported"):
-        mod.parse_bms_formats("i4mr", q35)
+        mod.parse_bms_formats("i8:i4mr", q35)
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i4mr", q4moe)
+    with pytest.raises(ValueError, match="unsupported"):
+        mod.parse_bms_formats("i4mr", mod.resolve_family_spec("minimax_m3"))
 
     # Opt-in accepts i4mr on still-private GQA families while keeping i8:i4mr and MLA i4mr refused.
-    assert mod.parse_bms_formats("i4mr,i4m", q35, allow_rotated_bms=True) == ["i4mr", "i4m"]
     assert mod.parse_bms_formats("i4mr,i4m", q4moe, allow_rotated_bms=True) == ["i4mr", "i4m"]
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i8:i4mr", q38, allow_rotated_bms=True)
@@ -3885,54 +3887,77 @@ def test_allow_rotated_bms_opt_in_admits_i4mr_with_rht128_owner_and_keeps_i8_i4m
     with pytest.raises(ValueError, match="unsupported"):
         mod.parse_bms_formats("i4mr", glm5, allow_rotated_bms=True)
 
-    # 1xRTX qwen3_8 builds a full i4mr plan without --allow-rotated-bms.
-    cfg = write_sample_config(tmp_path, model_id="Qwen/Qwen3.8-27B-FP8", port=8797, spark_count=0, rtx_gpus=1)
-    args = mod.build_parser().parse_args([
-        "--family", "qwen3_8", "--config", str(cfg), "--wip", "agy-rht493-qwen38",
-        "--bms-format", "i4mr,i4m", "--baseline-format", "fp8",
-        "--boundary-reasoning-effort", "medium",
-        "--golden-reference", "matched", "--golden-control-format", "fp8",
-        "--stages", "all", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out"),
-    ])
-    plan = mod.build_bms_qual_plan(args, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
-    assert plan.allow_rotated_bms is False
-    assert plan.boundary_reasoning_effort == "medium"
+    # 1xRTX qwen3_8 and qwen3_5 both build full i4mr plans without --allow-rotated-bms,
+    # while 2xRTX, 3xRTX, and Spark configs stay refused unless --allow-rotated-bms is passed.
+    plan = None
+    for fam, model_id, base_fmt, base_port in [
+        ("qwen3_8", "Qwen/Qwen3.8-27B-FP8", "fp8", 8797),
+        ("qwen3_5", "Qwen/Qwen3.5-9B", "i8", 8810),
+    ]:
+        fam_dir = tmp_path / fam
+        fam_dir.mkdir()
+        cfg = write_sample_config(fam_dir, model_id=model_id, port=base_port, spark_count=0, rtx_gpus=1)
+        args = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr,i4m", "--baseline-format", base_fmt,
+            "--boundary-reasoning-effort", "medium",
+            "--golden-reference", "matched", "--golden-control-format", base_fmt,
+            "--stages", "all", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out"),
+        ])
+        fam_plan = mod.build_bms_qual_plan(args, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+        assert fam_plan.allow_rotated_bms is False
+        assert fam_plan.boundary_reasoning_effort == "medium"
+        if fam == "qwen3_8":
+            plan = fam_plan
 
-    # 2xRTX qwen3_8 i4mr stays refused unless --allow-rotated-bms is explicitly passed.
-    rtx2_dir = tmp_path / "rtx2"
-    rtx2_dir.mkdir()
-    cfg_2rtx = write_sample_config(rtx2_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8798, spark_count=0, rtx_gpus=2)
-    args_2rtx = mod.build_parser().parse_args([
-        "--family", "qwen3_8", "--config", str(cfg_2rtx), "--wip", "agy-rht493-qwen38",
-        "--bms-format", "i4mr", "--baseline-format", "fp8",
-        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out2"),
-    ])
-    with pytest.raises(ValueError, match="1x RTX only"):
-        mod.build_bms_qual_plan(args_2rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+        rtx2_dir = fam_dir / "rtx2"
+        rtx2_dir.mkdir()
+        cfg_2rtx = write_sample_config(rtx2_dir, model_id=model_id, port=base_port + 1, spark_count=0, rtx_gpus=2)
+        args_2rtx = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg_2rtx), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr", "--baseline-format", base_fmt,
+            "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out2"),
+        ])
+        with pytest.raises(ValueError, match="1x RTX only"):
+            mod.build_bms_qual_plan(args_2rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
 
-    # Review #1490 (1): RTX_GPUS=3 even with a single-entry COORDINATOR_GPUS=0, and Spark configs, must fail closed.
-    rtx3_dir = tmp_path / "rtx3"
-    rtx3_dir.mkdir()
-    cfg_3rtx = write_sample_config(rtx3_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8799, spark_count=0, rtx_gpus=3)
-    cfg_3rtx.write_text(cfg_3rtx.read_text() + "COORDINATOR_GPUS=0\n")
-    args_3rtx = mod.build_parser().parse_args([
-        "--family", "qwen3_8", "--config", str(cfg_3rtx), "--wip", "agy-rht493-qwen38",
-        "--bms-format", "i4mr", "--baseline-format", "fp8",
-        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out3"),
-    ])
-    with pytest.raises(ValueError, match="1x RTX only"):
-        mod.build_bms_qual_plan(args_3rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+        # Review #1490 (1): RTX_GPUS=3 even with a single-entry COORDINATOR_GPUS=0, and Spark configs, must fail closed.
+        rtx3_dir = fam_dir / "rtx3"
+        rtx3_dir.mkdir()
+        cfg_3rtx = write_sample_config(rtx3_dir, model_id=model_id, port=base_port + 2, spark_count=0, rtx_gpus=3)
+        cfg_3rtx.write_text(cfg_3rtx.read_text() + "COORDINATOR_GPUS=0\n")
+        args_3rtx = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg_3rtx), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr", "--baseline-format", base_fmt,
+            "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out3"),
+        ])
+        with pytest.raises(ValueError, match="1x RTX only"):
+            mod.build_bms_qual_plan(args_3rtx, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
 
-    spark_dir = tmp_path / "spark1"
-    spark_dir.mkdir()
-    cfg_spark = write_sample_config(spark_dir, model_id="Qwen/Qwen3.8-27B-FP8", port=8800, spark_count=1, rtx_gpus=1)
-    args_spark = mod.build_parser().parse_args([
-        "--family", "qwen3_8", "--config", str(cfg_spark), "--wip", "agy-rht493-qwen38",
-        "--bms-format", "i4mr", "--baseline-format", "fp8",
-        "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(tmp_path / "out4"),
-    ])
-    with pytest.raises(ValueError, match="1x RTX only"):
-        mod.build_bms_qual_plan(args_spark, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+        spark_dir = fam_dir / "spark1"
+        spark_dir.mkdir()
+        cfg_spark = write_sample_config(spark_dir, model_id=model_id, port=base_port + 3, spark_count=1, rtx_gpus=1)
+        args_spark = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg_spark), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr", "--baseline-format", base_fmt,
+            "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out4"),
+        ])
+        with pytest.raises(ValueError, match="1x RTX only"):
+            mod.build_bms_qual_plan(args_spark, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+
+        # Review #1517 (2): ambiguous RTX_GPUS=auto (or unset) must fail closed on public 1x RTX i4mr.
+        auto_dir = fam_dir / "rtx_auto"
+        auto_dir.mkdir()
+        cfg_auto = write_sample_config(auto_dir, model_id=model_id, port=base_port + 4, spark_count=0, rtx_gpus=1)
+        cfg_auto.write_text(cfg_auto.read_text().replace("RTX_GPUS=1\n", "RTX_GPUS=auto\n"))
+        args_auto = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg_auto), "--wip", f"agy-rht493-{fam}",
+            "--bms-format", "i4mr", "--baseline-format", base_fmt,
+            "--stages", "g8-invariance", "--nonce-seed", "rht493-test", "--output-dir", str(fam_dir / "out5"),
+        ])
+        with pytest.raises(ValueError, match="1x RTX only"):
+            mod.build_bms_qual_plan(args_auto, session_id="rht493-test", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+    assert plan is not None
 
     refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}
     assert "refuse_rotated_i4mr" not in refusal_ids

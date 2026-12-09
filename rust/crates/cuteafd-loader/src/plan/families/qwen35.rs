@@ -146,7 +146,10 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let spark_vision = matches!(report.vision, crate::plan::MediaMode::Spark(Some(_)))
         || (matches!(report.vision, crate::plan::MediaMode::Spark(_)) && report.spark_ranks > 0);
     let ranks = options.rtx_bytes.len();
-    if !qwen3_5::is_public_rht128_i4mr(cfg, options.dense_qwen_kv, ranks) {
+    let allow_public_i4mr = !spark_vision
+        && report.spark_ranks == 0
+        && qwen3_5::is_public_rht128_i4mr(cfg, options.dense_qwen_kv, ranks);
+    if !allow_public_i4mr {
         cuteafd_core::require_p3d_row_serving("qwen3_5", options.dense_qwen_kv, None)?;
     }
     if options.dense_qwen_kv.bms_layout().is_some() && options.dense_qwen_mtp {
