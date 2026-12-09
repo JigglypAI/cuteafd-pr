@@ -210,7 +210,8 @@ pub fn require_bms_programs(
 }
 
 /// Widest single-launch row count for Qwen4 / Qwen4-MoE Option (a) BMS `launch_rows`,
-/// `staging_slots`, and `seal_list` sizing — shared by offline admission and runtime allocation.
+/// `staging_slots` and legacy seal-list sizing — shared by offline admission and runtime allocation.
+/// Prepared MoE seal banks separately use the resolved whole intake span.
 pub fn bms_launch_rows(
     prefill_rows: usize,
     prefill_shape: Option<crate::serving_capacity::PrefillShape>,
@@ -223,7 +224,7 @@ pub fn bms_launch_rows(
 
 /// One coordinator rank's Option (a) BMS runtime buffers for Qwen4 / Qwen4-MoE: open-page staging
 /// over the rank's own full-attention layers, shared BF16 launch rows for one prefill unit, the
-/// shared seal list (`16 B/entry`), the per-launch `staging_slots` (`i32 [rows]`) table, and the
+/// legacy or prepared seal storage, the per-launch `staging_slots` (`i32 [rows]`) table, and the
 /// exact static RHT-128 sign-table arena bytes (`0` when unrotated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen4SealStorage {
