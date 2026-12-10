@@ -1101,13 +1101,19 @@ When unset, `./wip.sh` defaults to `min(96 GiB, floor(host_total * 0.55))`
 (leaving >= 85 GiB on a 183 GiB host for serving, `sparknestd`, `peerswarm`, and
 the OS; Spark containers are untouched). Existing containers keep their creation
 settings on incremental reuse; rerun `./wip.sh --refresh-containers` to apply a
-new memory cap. For coordinator AOT exports (`--role coordinator|both`),
-`./wip.sh` bounds `CUTEAFD_EXPORT_JOBS` using live
-`allocatable_memory.host_allocatable_memory()` (`30 GiB/worker` plus a `32 GiB`
-host headroom reserve, failing closed below `36 GiB` allocatable RAM, capped at
-`2` workers by default, and clamping even explicit `CUTEAFD_EXPORT_JOBS` to the
-safe host-available and container-limit bounds); `./wip.sh --dry-run` prints the
-resolved container memory flags, coordinator worker cap, and native export locks.
+new memory cap. At startup, `./wip.sh` validates the container cap and computes
+an advisory `CUTEAFD_EXPORT_JOBS` preview (`--no-export-admission`) without
+aborting `--dry-run`, cache-hit/slot-reuse/`--from-slot` runs, or a second
+`./wip.sh` queueing on `build,export-mem` while host RAM is momentarily low.
+Real fail-closed coordinator export admission runs at lease grant inside
+`exec-with-budget` only on a native export miss (`--role coordinator|both`),
+using live `allocatable_memory.host_allocatable_memory()` (`30 GiB/worker` plus
+a `32 GiB` host headroom reserve, failing closed below `36 GiB` allocatable RAM
+or below `34 GiB` effective container memory limit (`30 GiB/worker + 4 GiB`
+container overhead), capped at `2` workers by default, and clamping even
+explicit `CUTEAFD_EXPORT_JOBS` to the safe host-available and container-limit
+bounds); `./wip.sh --dry-run` prints the resolved container memory flags,
+advisory coordinator worker preview, and native export locks.
 
 `./wip.sh --from-slot NAME` reuses that slot's seed within the selected
 `WIP_INSTANCE`/`WIP_ROOT`, rather than choosing the least-loaded seed. New

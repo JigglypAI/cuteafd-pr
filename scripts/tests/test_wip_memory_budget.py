@@ -301,6 +301,101 @@ def test_expert_only_skips_export_admission_even_at_25gib(tmp_path: Path):
     assert plan.container_limit_bytes == 96 * GIB
     assert plan.effective_export_jobs is None
     assert plan.max_safe_workers is None
+    assert "36 GiB minimum floor" in plan.admission_blocked_reason
+
+
+@pytest.mark.parametrize(
+    ("memory_limit", "existing_container_bytes", "expected_limit_bytes"),
+    [
+        ("10.5g", None, 10752 * MIB),
+        ("32g", None, 32 * GIB),
+        ("33.9g", None, int(339 * GIB // 10)),
+        ("", 32 * GIB, 96 * GIB),  # default 96g cap, but reused container has 32g limit
+        ("", 34 * GIB - 1, 96 * GIB),  # 1 byte below 34 GiB minimum
+    ],
+)
+def test_small_container_cap_fails_closed_under_admission_and_resolves_without_admission(
+    tmp_path: Path,
+    memory_limit: str,
+    existing_container_bytes: int | None,
+    expected_limit_bytes: int,
+):
+    meminfo, membership, cg_root = _write_host_mem_fixtures(
+        tmp_path, total_gib=183.0, avail_gib=120.0
+    )
+    # 1. require_export_admission=True MUST fail closed (no max(1, ...) floor).
+    with pytest.raises(ValueError, match="too small for even 1 AOT export worker.*34 GiB minimum"):
+        MOD.plan_wip_memory(
+            explicit_memory_limit=memory_limit,
+            existing_container_memory_bytes=existing_container_bytes,
+            require_export_admission=True,
+            meminfo=meminfo,
+            membership=membership,
+            cgroup_root=cg_root,
+        )
+
+    cli_base = [
+        sys.executable,
+        str(HELPER_PY),
+        "plan",
+        f"--memory-limit={memory_limit}",
+        f"--container-memory-bytes={'' if existing_container_bytes is None else existing_container_bytes}",
+        "--meminfo",
+        str(meminfo),
+        "--cgroup-membership",
+        str(membership),
+        "--cgroup-root",
+        str(cg_root),
+    ]
+    res_strict = subprocess.run(cli_base, capture_output=True, text=True, timeout=30)
+    assert res_strict.returncode == 2
+    assert "too small for even 1 AOT export worker" in res_strict.stderr
+    assert "34 GiB minimum" in res_strict.stderr
+
+    # 2. require_export_admission=False (--no-export-admission) resolves cap cleanly and keeps max(1, ...) floor.
+    plan_relaxed = MOD.plan_wip_memory(
+        explicit_memory_limit=memory_limit,
+        existing_container_memory_bytes=existing_container_bytes,
+        require_export_admission=False,
+        meminfo=meminfo,
+        membership=membership,
+        cgroup_root=cg_root,
+    )
+    assert plan_relaxed.container_limit_bytes == expected_limit_bytes
+    assert plan_relaxed.container_worker_cap == 1
+    assert plan_relaxed.effective_export_jobs is None
+    assert plan_relaxed.max_safe_workers is None
+    assert "too small for even 1 AOT export worker" in plan_relaxed.admission_blocked_reason
+
+    res_relaxed = subprocess.run(
+        [*cli_base, "--no-export-admission"], capture_output=True, text=True, timeout=30
+    )
+    assert res_relaxed.returncode == 0, res_relaxed.stderr
+    fields = res_relaxed.stdout.rstrip("\n").split("|")
+    assert len(fields) == 10
+    assert int(fields[0]) == expected_limit_bytes
+    assert fields[5] == ""
+    assert fields[6] == ""
+    assert "34 GiB minimum" in fields[9]
+
+
+def test_exact_34gib_container_cap_admits_one_worker(tmp_path: Path):
+    meminfo, membership, cg_root = _write_host_mem_fixtures(
+        tmp_path, total_gib=183.0, avail_gib=36.0
+    )
+    plan = MOD.plan_wip_memory(
+        explicit_memory_limit="34g",
+        require_export_admission=True,
+        meminfo=meminfo,
+        membership=membership,
+        cgroup_root=cg_root,
+    )
+    assert plan.effective_container_bytes == 34 * GIB
+    assert plan.container_worker_cap == 1
+    assert plan.avail_worker_cap == 1
+    assert plan.max_safe_workers == 1
+    assert plan.effective_export_jobs == 1
+    assert plan.admission_blocked_reason == ""
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +565,7 @@ esac
     assert "--refresh-containers" in res_reuse.stderr
 
 
-def test_exec_with_budget_patches_export_jobs_and_refuses_under_25gib(tmp_path: Path):
+def test_exec_with_budget_patches_export_jobs_and_refuses_under_25gib_or_small_container(tmp_path: Path):
     # 95 GiB free -> explicit 4 clamped to 2 and patched into -e CUTEAFD_EXPORT_JOBS=2
     mem95, cg_m95, cg_r95 = _write_host_mem_fixtures(tmp_path / "m95", total_gib=183.0, avail_gib=95.0)
     res_ok = subprocess.run(
@@ -505,7 +600,7 @@ def test_exec_with_budget_patches_export_jobs_and_refuses_under_25gib(tmp_path: 
     assert res_ok.stdout.strip() == "docker|exec|-e|CUTEAFD_EXPORT_JOBS=2|wip-box|native"
     assert "clamping CUTEAFD_EXPORT_JOBS=4 -> 2" in res_ok.stderr
 
-    # 25 GiB free -> refuses before exec
+    # 25 GiB free -> refuses before exec with exit 2
     mem25, cg_m25, cg_r25 = _write_host_mem_fixtures(tmp_path / "m25", total_gib=183.0, avail_gib=25.0)
     marker = tmp_path / "should-not-run"
     res_fail = subprocess.run(
@@ -532,6 +627,69 @@ def test_exec_with_budget_patches_export_jobs_and_refuses_under_25gib(tmp_path: 
     )
     assert res_fail.returncode == 2
     assert "36 GiB minimum floor" in res_fail.stderr
+    assert not marker.exists()
+
+    # Container cap < 34 GiB (explicit 10.5g / 32g, or reused 32g container) -> refuses before exec with exit 2
+    for extra_args in (
+        ["--memory-limit=10.5g"],
+        ["--memory-limit=32g"],
+        [f"--container-memory-bytes={32 * GIB}"],
+    ):
+        res_small = subprocess.run(
+            [
+                sys.executable,
+                str(HELPER_PY),
+                "exec-with-budget",
+                *extra_args,
+                "--meminfo",
+                str(mem95),
+                "--cgroup-membership",
+                str(cg_m95),
+                "--cgroup-root",
+                str(cg_r95),
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+                "-e",
+                "CUTEAFD_EXPORT_JOBS=1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res_small.returncode == 2, (extra_args, res_small.stderr)
+        assert "too small for even 1 AOT export worker" in res_small.stderr
+        assert "34 GiB minimum" in res_small.stderr
+        assert not marker.exists()
+
+    # --no-export-admission MUST be refused on exec-with-budget
+    res_bypass = subprocess.run(
+        [
+            sys.executable,
+            str(HELPER_PY),
+            "exec-with-budget",
+            "--no-export-admission",
+            "--export-jobs=2",
+            "--meminfo",
+            str(mem95),
+            "--cgroup-membership",
+            str(cg_m95),
+            "--cgroup-root",
+            str(cg_r95),
+            "--",
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+            "-e",
+            "CUTEAFD_EXPORT_JOBS=2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_bypass.returncode == 2
+    assert "exec-with-budget requires export admission" in res_bypass.stderr
     assert not marker.exists()
 
 
@@ -567,7 +725,7 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     base_env["TEST_WIP_CGROUP_MEMBERSHIP"] = str(cgm120)
     base_env["TEST_WIP_CGROUP_ROOT"] = str(cgr120)
 
-    # 1. Explicit 64g cap + explicit CUTEAFD_EXPORT_JOBS=4 (clamped to 2 at 120 GiB free) + build,export-mem
+    # 1. Explicit 64g cap + explicit CUTEAFD_EXPORT_JOBS=4 (advisory preview clamped to 2 at 120 GiB free) + build,export-mem
     res = subprocess.run(
         ["bash", str(WIP_SH), "--slot", "mem-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
         cwd=REPO,
@@ -584,9 +742,12 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     assert res.returncode == 0, res.stderr
     assert "--memory 68719476736 --memory-swap 68719476736" in res.stdout
     assert "coordinator memory limit: 64 GiB" in res.stdout
-    assert "coordinator export jobs: 2 (max safe 2, host allocatable 120 GiB; clamped from 4:" in res.stdout
+    assert (
+        "coordinator export jobs (advisory preview; enforced at native export lease grant): "
+        "2 (max safe 2, host allocatable 120 GiB; clamped from 4:"
+    ) in res.stdout
     assert "coordinator native export locks: build,export-mem" in res.stdout
-    assert "clamping CUTEAFD_EXPORT_JOBS=4 -> 2" in res.stderr
+    assert "clamping CUTEAFD_EXPORT_JOBS=" not in res.stderr
     assert not marker.exists(), f"--dry-run must not invoke external tools: {marker.read_text()}"
 
     # 2. With peerswarm.toml lacking export-mem, falls back cleanly to `build`
@@ -633,9 +794,13 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     )
     assert res_default.returncode == 0, res_default.stderr
     assert f"--memory {96 * GIB} --memory-swap {96 * GIB}" in res_default.stdout
-    assert "coordinator export jobs: 2 (max safe 2, host allocatable 120 GiB)" in res_default.stdout
+    assert (
+        "coordinator export jobs (advisory preview; enforced at native export lease grant): "
+        "2 (max safe 2, host allocatable 120 GiB)"
+    ) in res_default.stdout
 
-    # 5. Low MemAvailable (25 GiB) fails closed in --dry-run for coordinator role
+    # 5. Low MemAvailable (25 GiB) MUST succeed in --dry-run (startup uses --no-export-admission so
+    # queued/reused/--dry-run builds never abort pre-lock), while reporting the advisory block note.
     low_env = {
         **base_env,
         "TEST_WIP_MEMINFO": str(mem25),
@@ -645,13 +810,32 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     res_low = subprocess.run(
         ["bash", str(WIP_SH), "--slot", "mem-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
         cwd=REPO,
-        env=low_env,
+        env={**low_env, "CUTEAFD_WIP_BUILD_SLOT": "on"},
         capture_output=True,
         text=True,
         timeout=60,
     )
-    assert res_low.returncode == 2
-    assert "36 GiB minimum floor" in res_low.stderr
+    assert res_low.returncode == 0, res_low.stderr
+    assert f"--memory {96 * GIB} --memory-swap {96 * GIB}" in res_low.stdout
+    assert "blocked at current budget (host allocatable 25 GiB; native export miss would fail closed:" in res_low.stdout
+    assert "36 GiB minimum floor" in res_low.stdout
+    assert "coordinator native export locks: build,export-mem" in res_low.stdout
+    assert not marker.exists()
+
+    # 5b. Small valid container cap (10.5g for Rust-only/cache-hit) also succeeds in --dry-run
+    # and clearly warns that a native export miss would fail closed below 34 GiB.
+    res_small_cap = subprocess.run(
+        ["bash", str(WIP_SH), "--slot", "mem-dry", "--role", "coordinator", "--config", str(cfg), "--dry-run"],
+        cwd=REPO,
+        env={**base_env, "CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT": "10.5g"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_small_cap.returncode == 0, res_small_cap.stderr
+    assert f"--memory {10752 * MIB} --memory-swap {10752 * MIB}" in res_small_cap.stdout
+    assert "blocked at current budget (host allocatable 120 GiB; native export miss would fail closed:" in res_small_cap.stdout
+    assert "34 GiB minimum" in res_small_cap.stdout
     assert not marker.exists()
 
     # 6. Expert-only --dry-run succeeds even at 25 GiB raptor MemAvailable
@@ -670,7 +854,7 @@ def test_wip_dry_run_prints_resolved_memory_flags_jobs_and_locks(tmp_path: Path)
     )
     assert res_expert.returncode == 0, res_expert.stderr
     assert f"--memory {96 * GIB} --memory-swap {96 * GIB}" in res_expert.stdout
-    assert "coordinator export jobs:" not in res_expert.stdout
+    assert "coordinator export jobs" not in res_expert.stdout
 
     # 7. Invalid (including leading-dash) CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT and CUTEAFD_EXPORT_JOBS fail closed before --dry-run
     for bad_lim in ("8g", "-64g"):
@@ -805,6 +989,134 @@ exec "{sys.executable}" "$@"
     )
     assert res77.returncode == 2
     assert "refused nested locks (build,export-mem)" in res77.stderr
+
+
+def test_startup_succeeds_at_25gib_while_at_grant_fails_closed_and_cache_hit_proceeds(tmp_path: Path):
+    """Prove startup resolution succeeds at 25 GiB, cache hit bypasses export admission,
+    and native export miss queues on build,export-mem then fails closed at grant on < 36 GiB or < 34 GiB cap."""
+    wip_text = WIP_SH.read_text(encoding="utf-8")
+    budget_block = wip_text.split("# wip-coordinator-memory-budget:start", 1)[1].split(
+        "# wip-coordinator-memory-budget:end", 1
+    )[0]
+    build_coord_func = subprocess.run(
+        ["awk", "/^build_coordinator\\(\\) \\{/,/^}/", str(WIP_SH)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+    stub_bin = tmp_path / "stub"
+    stub_bin.mkdir()
+    mem25, cgm25, cgr25 = _write_host_mem_fixtures(tmp_path / "m25", total_gib=183.0, avail_gib=25.0)
+    mem120, cgm120, cgr120 = _write_host_mem_fixtures(tmp_path / "m120", total_gib=183.0, avail_gib=120.0)
+    ws_with_lock, _ = _isolated_peerswarm_workspace(tmp_path, "startup-vs-grant", include_export_mem=True)
+
+    (stub_bin / "peerswarm").write_text(
+        r'''#!/usr/bin/env bash
+printf '%s\n' "$@" >"$PS_LOG"
+while [[ $# -gt 0 && "$1" != "--" ]]; do shift; done
+shift
+exec "$@"
+''',
+        encoding="utf-8",
+    )
+    (stub_bin / "peerswarm").chmod(0o755)
+    (stub_bin / "docker").write_text(
+        r'''#!/usr/bin/env bash
+case "$1" in
+  image) echo sha256:0000 ;;
+  inspect) echo "${STUB_CONTAINER_MEM:-103079215104}" ;;
+  exec) printf '%s\n' "$@" >>"$DOCKER_LOG"; exit 0 ;;
+esac
+''',
+        encoding="utf-8",
+    )
+    (stub_bin / "docker").chmod(0o755)
+    (stub_bin / "python3").write_text(
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == *"/scripts/lib/wip_export_memory.py" && ( "${{2:-}}" == "plan" || "${{2:-}}" == "exec-with-budget" ) ]]; then
+  script="$1"; subcmd="$2"; shift 2
+  exec "{sys.executable}" "$script" "$subcmd" \\
+    --meminfo "$TEST_MEMINFO" --cgroup-membership "$TEST_CGM" --cgroup-root "$TEST_CGR" "$@"
+fi
+if [[ "${{1:-}}" == *"/scripts/build/build-process.py" ]]; then
+  while [[ $# -gt 0 && "$1" != "--" ]]; do shift; done
+  shift
+  exec "$@"
+fi
+exec "{sys.executable}" "$@"
+""",
+        encoding="utf-8",
+    )
+    (stub_bin / "python3").chmod(0o755)
+
+    def _run_case(name: str, *, cache_hit: bool, mem_tuple: tuple[Path, Path, Path], container_mem: int, memory_limit: str = ""):
+        ps_log = tmp_path / f"ps-{name}.argv"
+        docker_log = tmp_path / f"docker-{name}.argv"
+        harness = (
+            f'set -euo pipefail\nrepo_root="{REPO}"\n'
+            f'source "{REPO}/scripts/lib/peerswarm.sh"\n'
+            "release_die() { echo \"$*\" >&2; exit 2; }\n"
+            "native_store_sync() { :; }\n"
+            f"native_store_has() {{ return {'0' if cache_hit else '1'}; }}\n"
+            "wip_exec() { shift 2; docker exec -i \"$@\"; }\n"
+            "role=coordinator; slot=s1; state_dir=/tmp/none; coordinator_container=wip-box\n"
+            "COORDINATOR_DOCKER_DEV=img; bf16_families=; audio_aot=OFF; wip_program_family=deepseek_v41\n"
+            f"{budget_block}\n{build_coord_func}\n"
+            "wip_resolve_coordinator_memory_budget\n"
+            "echo \"STARTUP_OK:${wip_coordinator_memory_args[*]}\"\n"
+            "build_coordinator native /tmp/src\n"
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "PEERSWARM_BIN": str(stub_bin / "peerswarm"),
+            "PEERSWARM_ROOT": str(ws_with_lock),
+            "CUTEAFD_WIP_BUILD_SLOT": "on",
+            "PS_LOG": str(ps_log),
+            "DOCKER_LOG": str(docker_log),
+            "TEST_MEMINFO": str(mem_tuple[0]),
+            "TEST_CGM": str(mem_tuple[1]),
+            "TEST_CGR": str(mem_tuple[2]),
+            "STUB_CONTAINER_MEM": str(container_mem),
+        }
+        env.pop("CUTEAFD_EXPORT_JOBS", None)
+        if memory_limit:
+            env["CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT"] = memory_limit
+        else:
+            env.pop("CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT", None)
+        res = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, timeout=60)
+        return res, ps_log, docker_log
+
+    # Case 1: Native cache hit at 25 GiB MemAvailable + 10.5g cap -> startup AND restore succeed cleanly!
+    res_hit, ps_hit, docker_hit = _run_case(
+        "hit-low-mem", cache_hit=True, mem_tuple=(mem25, cgm25, cgr25), container_mem=10752 * MIB, memory_limit="10.5g"
+    )
+    assert res_hit.returncode == 0, res_hit.stderr
+    assert f"STARTUP_OK:--memory {10752 * MIB} --memory-swap {10752 * MIB}" in res_hit.stdout
+    assert not ps_hit.exists(), "cache hit should not acquire build,export-mem"
+    assert "CUTEAFD_WIP_NATIVE_REQUIRE_HIT=1" in docker_hit.read_text(encoding="utf-8")
+
+    # Case 2: Native miss at 25 GiB -> startup succeeds, reaches peerswarm build,export-mem lock, then fails closed at grant!
+    res_miss_low, ps_miss_low, docker_miss_low = _run_case(
+        "miss-low-mem", cache_hit=False, mem_tuple=(mem25, cgm25, cgr25), container_mem=96 * GIB
+    )
+    assert res_miss_low.returncode == 2
+    assert f"STARTUP_OK:--memory {96 * GIB} --memory-swap {96 * GIB}" in res_miss_low.stdout
+    assert "build,export-mem" in ps_miss_low.read_text(encoding="utf-8").splitlines()
+    assert "36 GiB minimum floor" in res_miss_low.stderr
+    assert not docker_miss_low.exists(), "exec-with-budget must abort before docker exec"
+
+    # Case 3: Native miss with reused 32 GiB container at 120 GiB free -> startup succeeds, fails closed at grant!
+    res_miss_small, ps_miss_small, docker_miss_small = _run_case(
+        "miss-small-container", cache_hit=False, mem_tuple=(mem120, cgm120, cgr120), container_mem=32 * GIB
+    )
+    assert res_miss_small.returncode == 2
+    assert "STARTUP_OK:" in res_miss_small.stdout
+    assert "build,export-mem" in ps_miss_small.read_text(encoding="utf-8").splitlines()
+    assert "too small for even 1 AOT export worker" in res_miss_small.stderr
+    assert "34 GiB minimum" in res_miss_small.stderr
+    assert not docker_miss_small.exists(), "exec-with-budget must abort before docker exec"
 
 
 # ---------------------------------------------------------------------------
@@ -977,6 +1289,8 @@ def test_docs_and_zero_placement_sources_overlap():
     assert "`CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT`" in doc
     assert "`export-mem`" in doc
     assert "allocatable_memory.host_allocatable_memory()" in doc
+    assert "advisory `CUTEAFD_EXPORT_JOBS` preview" in doc
+    assert "`34 GiB` effective container memory limit" in doc
 
     placement = json.loads((REPO / "scripts" / "build" / "placement-sources.json").read_text(encoding="utf-8"))
     tracked = (
@@ -985,6 +1299,14 @@ def test_docs_and_zero_placement_sources_overlap():
         | set(placement["selection"]["all"]["files"])
         | set(placement["selection"]["v4"]["files"])
     )
+    nkf_spec = importlib.util.spec_from_file_location(
+        "native_key_files", REPO / "scripts" / "build" / "native-key-files.py"
+    )
+    assert nkf_spec is not None and nkf_spec.loader is not None
+    nkf_mod = importlib.util.module_from_spec(nkf_spec)
+    nkf_spec.loader.exec_module(nkf_mod)
+    native_keyed = set(nkf_mod.keyed_files(REPO))
+
     for rel in (
         "wip.sh",
         "peerswarm.toml",
@@ -996,3 +1318,4 @@ def test_docs_and_zero_placement_sources_overlap():
         "scripts/tests/test_wip_memory_budget.py",
     ):
         assert rel not in tracked, f"{rel} unexpectedly overlaps placement-sources.json"
+        assert rel not in native_keyed, f"{rel} unexpectedly overlaps native-key-files.py"

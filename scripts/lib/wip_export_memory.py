@@ -11,11 +11,16 @@ This helper computes two coordinated bounds for `wip.sh` coordinator builds:
 1. Container `--memory` / `--memory-swap` cap (`CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT`,
    or default `min(96 GiB, floor(host_total * 0.55))` aligned to GiB, leaving
    >= 85 GiB on `raptor` for serving, `sparknestd`, `peerswarm`, and host OS).
-2. Coordinator `CUTEAFD_EXPORT_JOBS` worker budget derived from live
-   `allocatable_memory.host_allocatable_memory()` (`30 GiB / worker`, `32 GiB` host
-   headroom reserve, `36 GiB` fail-closed minimum floor, capped at `2` by default
-   and clamping explicit `CUTEAFD_EXPORT_JOBS` against both host-available memory
-   and the container memory cap).
+   At `wip.sh` startup (`--no-export-admission`), this cap is validated and an
+   advisory `CUTEAFD_EXPORT_JOBS` preview is computed without aborting
+   `--dry-run`, cache-hit/slot-reuse/`--from-slot` runs, or lock-queued builds.
+2. Fail-closed coordinator `CUTEAFD_EXPORT_JOBS` admission enforced at lease
+   grant inside `exec-with-budget` (only on native export miss), derived from
+   live `allocatable_memory.host_allocatable_memory()` (`30 GiB / worker`,
+   `32 GiB` host headroom reserve, `36 GiB` host-allocatable floor, `34 GiB`
+   effective container floor = `30 GiB/worker + 4 GiB` container overhead,
+   capped at `2` by default and clamping explicit `CUTEAFD_EXPORT_JOBS` against
+   both host-available memory and the container memory cap).
 """
 from __future__ import annotations
 
@@ -47,6 +52,8 @@ MIN_AVAILABLE_BYTES = MIN_AVAILABLE_GIB * GIB
 DEFAULT_MAX_WORKERS = 2
 CONTAINER_OVERHEAD_GIB = 4
 CONTAINER_OVERHEAD_BYTES = CONTAINER_OVERHEAD_GIB * GIB
+MIN_EXPORT_CONTAINER_GIB = WORKER_RAM_GIB + CONTAINER_OVERHEAD_GIB
+MIN_EXPORT_CONTAINER_BYTES = WORKER_RAM_BYTES + CONTAINER_OVERHEAD_BYTES
 
 # Container --memory / --memory-swap bounds.
 # 10.5 GiB matches scripts/build/release-export-memory.py (largest Rust crate).
@@ -85,6 +92,7 @@ class WipMemoryPlan:
     effective_export_jobs: int | None
     export_jobs_clamped: bool
     clamp_reason: str
+    admission_blocked_reason: str = ""
 
 
 def parse_memory_limit(raw: str, *, var_name: str = "CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT") -> int:
@@ -267,38 +275,65 @@ def plan_wip_memory(
         container_limit = default_container_limit_bytes(host_total)
         limit_source = "default"
 
+    if existing_container_memory_bytes is not None and existing_container_memory_bytes < 0:
+        raise ValueError(
+            f"existing_container_memory_bytes must be non-negative: {existing_container_memory_bytes}"
+        )
+
     effective_container = min(container_limit, host_total)
     if existing_container_memory_bytes is not None and existing_container_memory_bytes > 0:
         effective_container = min(effective_container, existing_container_memory_bytes)
 
-    container_worker_cap = max(
-        1,
-        (effective_container - CONTAINER_OVERHEAD_BYTES) // WORKER_RAM_BYTES,
-    )
-
-    if not require_export_admission:
-        return WipMemoryPlan(
-            host_total_bytes=host_total,
-            host_allocatable_bytes=host_avail,
-            container_limit_bytes=container_limit,
-            container_limit_source=limit_source,
-            effective_container_bytes=effective_container,
-            container_worker_cap=container_worker_cap,
-            avail_worker_cap=None,
-            max_safe_workers=None,
-            requested_export_jobs=requested_jobs,
-            effective_export_jobs=requested_jobs,
-            export_jobs_clamped=False,
-            clamp_reason="",
+    container_shortfall = (effective_container - CONTAINER_OVERHEAD_BYTES) < WORKER_RAM_BYTES
+    host_shortfall = host_avail < MIN_AVAILABLE_BYTES
+    block_reasons: list[str] = []
+    if container_shortfall:
+        block_reasons.append(
+            "coordinator container memory limit is too small for even 1 AOT export worker: "
+            f"{_format_gib_floor1(effective_container)} GiB ({effective_container} bytes) < "
+            f"{MIN_EXPORT_CONTAINER_GIB} GiB minimum ({MIN_EXPORT_CONTAINER_BYTES} bytes; "
+            f"{WORKER_RAM_GIB} GiB/worker + {CONTAINER_OVERHEAD_GIB} GiB container overhead). "
+            "Raise CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT (and rerun ./wip.sh --refresh-containers "
+            "if reusing a smaller container)."
         )
-
-    if host_avail < MIN_AVAILABLE_BYTES:
-        raise ValueError(
+    if host_shortfall:
+        block_reasons.append(
             "insufficient host memory for coordinator WIP AOT export: "
-            f"{host_avail / GIB:.1f} GiB allocatable (< {MIN_AVAILABLE_GIB} GiB minimum floor; "
+            f"{_format_gib_floor1(host_avail)} GiB allocatable (< {MIN_AVAILABLE_GIB} GiB minimum floor; "
             f"each CuTe-DSL worker requires ~{WORKER_RAM_GIB} GiB RSS). "
             "Wait for concurrent exports or serving to release host RAM before retrying."
         )
+
+    if require_export_admission:
+        if block_reasons:
+            raise ValueError("; ".join(block_reasons))
+        container_worker_cap = (effective_container - CONTAINER_OVERHEAD_BYTES) // WORKER_RAM_BYTES
+    else:
+        container_worker_cap = max(
+            1,
+            (effective_container - CONTAINER_OVERHEAD_BYTES) // WORKER_RAM_BYTES,
+        )
+        if block_reasons:
+            avail_cap = (
+                None
+                if host_shortfall
+                else max(1, (host_avail - HEADROOM_RESERVE_BYTES) // WORKER_RAM_BYTES)
+            )
+            return WipMemoryPlan(
+                host_total_bytes=host_total,
+                host_allocatable_bytes=host_avail,
+                container_limit_bytes=container_limit,
+                container_limit_source=limit_source,
+                effective_container_bytes=effective_container,
+                container_worker_cap=container_worker_cap,
+                avail_worker_cap=avail_cap,
+                max_safe_workers=None,
+                requested_export_jobs=requested_jobs,
+                effective_export_jobs=None,
+                export_jobs_clamped=False,
+                clamp_reason="",
+                admission_blocked_reason="; ".join(block_reasons),
+            )
 
     avail_worker_cap = max(1, (host_avail - HEADROOM_RESERVE_BYTES) // WORKER_RAM_BYTES)
     max_safe_workers = min(avail_worker_cap, container_worker_cap)
@@ -340,6 +375,7 @@ def plan_wip_memory(
         effective_export_jobs=effective_jobs,
         export_jobs_clamped=clamped,
         clamp_reason=clamp_reason,
+        admission_blocked_reason="",
     )
 
 
@@ -367,6 +403,15 @@ def format_gib(byte_count: int) -> str:
     if abs(value - round(value)) < 0.05:
         return f"{int(round(value))}"
     return f"{value:.1f}"
+
+
+def _format_gib_floor1(byte_count: int) -> str:
+    tenths = (byte_count * 10) // GIB
+    return f"{tenths // 10}.{tenths % 10}"
+
+
+def _sanitize_field(text: str) -> str:
+    return text.replace("|", "/").replace("\t", " ").replace("\n", " ")
 
 
 def rewrite_env_arg(cmd: list[str], key: str, value: str) -> list[str]:
@@ -428,20 +473,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "has-resource":
             return 0 if peerswarm_has_resource(args.peerswarm_root, args.resource_name) else 1
 
+        if args.command == "exec-with-budget" and args.no_export_admission:
+            raise ValueError("exec-with-budget requires export admission")
+
         existing_mem = _parse_optional_nonneg_int(
             "container_memory_bytes", args.container_memory_bytes
         )
+        require_admission = not args.no_export_admission
         plan = plan_wip_memory(
             explicit_memory_limit=args.memory_limit,
             explicit_export_jobs=args.export_jobs,
             existing_container_memory_bytes=existing_mem,
-            require_export_admission=not args.no_export_admission,
+            require_export_admission=require_admission,
             meminfo=args.meminfo,
             membership=args.cgroup_membership,
             cgroup_root=args.cgroup_root,
         )
 
-        if plan.export_jobs_clamped:
+        if require_admission and plan.export_jobs_clamped:
             print(
                 f"WIP coordinator export: clamping CUTEAFD_EXPORT_JOBS="
                 f"{plan.requested_export_jobs} -> {plan.effective_export_jobs} "
@@ -459,7 +508,8 @@ def main(argv: list[str] | None = None) -> int:
                 "" if plan.effective_export_jobs is None else str(plan.effective_export_jobs),
                 "" if plan.max_safe_workers is None else str(plan.max_safe_workers),
                 "1" if plan.export_jobs_clamped else "0",
-                plan.clamp_reason.replace("|", "/").replace("\t", " ").replace("\n", " "),
+                _sanitize_field(plan.clamp_reason),
+                _sanitize_field(plan.admission_blocked_reason),
             )
             print("|".join(fields))
             return 0

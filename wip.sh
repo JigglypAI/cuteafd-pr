@@ -51,11 +51,13 @@ CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT sets the coordinator WIP container's Docker
 --memory and --memory-swap cap (canonical integer bytes, no extra swap, min 10.5g;
 default: min(96g, floor(host_total * 0.55)), leaving >= 85 GiB on 183 GiB hosts).
 Existing containers keep their settings on reuse; rerun --refresh-containers to
-apply a new memory cap. Coordinator AOT exports cap CUTEAFD_EXPORT_JOBS from live
-host allocatable memory (30 GiB/worker + 32 GiB reserve, fail-closed < 36 GiB,
-default cap 2, explicit values clamped to safe host and container bounds) and
-acquire build,export-mem when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml
-defines export-mem.
+apply a new memory cap. Startup validates the cap and computes an advisory
+CUTEAFD_EXPORT_JOBS preview without aborting --dry-run, cache-hit/slot-reuse,
+or lock-queued builds; fail-closed export admission runs at lease grant on native
+export miss (30 GiB/worker + 32 GiB host reserve, fail-closed < 36 GiB host
+allocatable RAM or < 34 GiB effective container cap, default cap 2, explicit
+values clamped to safe host and container bounds) and acquires build,export-mem
+when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml defines export-mem.
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
@@ -291,8 +293,8 @@ wip_resolve_coordinator_memory_budget() {
     "--memory-limit=${CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT:-}"
     "--export-jobs=${CUTEAFD_EXPORT_JOBS:-}"
     "--container-memory-bytes=$existing_mem"
+    --no-export-admission
   )
-  [[ "$role" != expert ]] || budget_args+=(--no-export-admission)
   local plan_line status=0
   plan_line="$(python3 "$repo_root/scripts/lib/wip_export_memory.py" plan "${budget_args[@]}")" || status=$?
   ((status == 0)) || exit "$status"
@@ -305,7 +307,8 @@ wip_resolve_coordinator_memory_budget() {
     wip_coordinator_export_jobs \
     wip_coordinator_export_max_safe \
     wip_coordinator_export_clamped \
-    wip_coordinator_export_clamp_reason <<<"$plan_line"
+    wip_coordinator_export_clamp_reason \
+    wip_coordinator_export_blocked_reason <<<"$plan_line"
   wip_coordinator_memory_args=(
     --memory "$wip_coordinator_memory_limit_bytes"
     --memory-swap "$wip_coordinator_memory_limit_bytes"
@@ -323,11 +326,15 @@ if ((dry_run)); then
   echo "  WIP root: ${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
   echo "  coordinator memory limit: ${wip_coordinator_memory_limit_gib} GiB (--memory ${wip_coordinator_memory_limit_bytes} --memory-swap ${wip_coordinator_memory_limit_bytes}; ${wip_coordinator_memory_limit_source}, host total ${wip_host_total_gib} GiB)"
   if [[ "$role" != expert ]]; then
-    wip_dry_clamp_note=""
-    [[ "${wip_coordinator_export_clamped:-0}" != 1 ]] ||
-      wip_dry_clamp_note="; clamped from ${CUTEAFD_EXPORT_JOBS}: ${wip_coordinator_export_clamp_reason}"
     wip_dry_native_locks="$(wip_coordinator_native_locks)"
-    echo "  coordinator export jobs: ${wip_coordinator_export_jobs} (max safe ${wip_coordinator_export_max_safe}, host allocatable ${wip_host_allocatable_gib} GiB${wip_dry_clamp_note})"
+    if [[ -n "${wip_coordinator_export_blocked_reason:-}" ]]; then
+      echo "  coordinator export jobs (advisory preview; enforced at native export lease grant): blocked at current budget (host allocatable ${wip_host_allocatable_gib} GiB; native export miss would fail closed: ${wip_coordinator_export_blocked_reason})"
+    else
+      wip_dry_clamp_note=""
+      [[ "${wip_coordinator_export_clamped:-0}" != 1 ]] ||
+        wip_dry_clamp_note="; clamped from ${CUTEAFD_EXPORT_JOBS}: ${wip_coordinator_export_clamp_reason}"
+      echo "  coordinator export jobs (advisory preview; enforced at native export lease grant): ${wip_coordinator_export_jobs} (max safe ${wip_coordinator_export_max_safe}, host allocatable ${wip_host_allocatable_gib} GiB${wip_dry_clamp_note})"
+    fi
     echo "  coordinator native export locks: ${wip_dry_native_locks:-<none (CUTEAFD_WIP_BUILD_SLOT=off)>}"
   fi
   echo "  Spark leg: $( ((wip_spark_leg)) && echo on || echo off)"
