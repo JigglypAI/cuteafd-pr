@@ -313,6 +313,8 @@ for phase in prefill decode; do
 done
 ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
 case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
+# The reference transform on compressed partial replies; checked before any container below.
+spark_reply_transform="$(get SPARK_REPLY_TRANSFORM "")"
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
 if [[ $attention_plan_rows != auto && ! $attention_plan_rows =~ ^[1-9][0-9]*$ ]]; then
   release_die "ATTENTION_PLAN_ROWS must be auto or a positive integer"
@@ -327,6 +329,9 @@ if [[ -n $spark_prefill_reply_format ]]; then
 fi
 if [[ -n $spark_decode_reply_format ]]; then
   shared_env_args+=(-e "CUTEAFD_SPARK_DECODE_REPLY_FORMAT=$spark_decode_reply_format")
+fi
+if [[ -n $spark_reply_transform ]]; then
+  shared_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
 fi
 if [[ $attention_plan_rows != auto ]]; then
   shared_env_args+=(-e "CUTEAFD_ATTENTION_PLAN_ROWS=$attention_plan_rows")
@@ -363,6 +368,9 @@ fi
 # Ergo Spark expert ranks bind the coordinator's MXFP4 activation programs.
 if [[ -n $ergo_expert_activations ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=$ergo_expert_activations")
+fi
+if [[ -n $spark_reply_transform ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -1543,6 +1551,12 @@ described="$(python3 "$repo_root/scripts/lib/checkpoint-family.py" "$root/snapsh
 read -r detected model_type first_layer last_layer <<<"$described"
 [[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
   release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"
+# Only off until the referenced reply kernels are bound (docs/options.md).
+case "$(get SPARK_REPLY_TRANSFORM "")" in
+  ""|off) ;;
+  mean|svd) release_die "SPARK_REPLY_TRANSFORM=$(get SPARK_REPLY_TRANSFORM) is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
+  *) release_die "SPARK_REPLY_TRANSFORM must be off, mean or svd" ;;
+esac
 [[ -z "$family" || "$family" == "$detected" ]] ||
   { echo "--family $family does not match the checkpoint ($detected, model_type $model_type)" >&2; exit 2; }
 family="$detected"
@@ -3151,6 +3165,7 @@ audio_encoder_hash=""
   fi
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-prefill-reply-format "$(get SPARK_PREFILL_REPLY_FORMAT)")
   [[ -z "$(get SPARK_DECODE_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-decode-reply-format "$(get SPARK_DECODE_REPLY_FORMAT)")
+  [[ -z "$(get SPARK_REPLY_TRANSFORM)" ]] || plan_draft_args+=(--spark-reply-transform "$(get SPARK_REPLY_TRANSFORM)")
   if [[ "$family" == inkling2 || "$family" == inkling2_mini ]]; then
     plan_draft_args+=(--gqa-kv-cache "$inkling_kv")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$inkling_swa_kv")
