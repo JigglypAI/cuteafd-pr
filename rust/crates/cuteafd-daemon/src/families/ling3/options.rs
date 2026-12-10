@@ -302,8 +302,9 @@ pub(super) mod tests {
             assert_eq!((launch.context, launch.rope), (1_048_576, Rope::Yarn(yarn)));
             assert_eq!(launch.rope.mscale().unwrap(), yarn.attention_factor as f32);
         }
-        let error = resolved(&["--rope-scaling", "yarn", "--max-context-tokens", "1048577"]).unwrap_err();
-        assert!(matches!(error, OptionError::Context { requested: 1_048_577, maximum: 1_048_576, .. }), "{error}");
+        assert_eq!(resolved(&["--rope-scaling", "yarn", "--max-context-tokens", "524288"]).unwrap().context, 524_288);
+        // The shared token parser bounds every context at 1,048,576.
+        assert!(Cli::try_parse_from(["ling3", "--rope-scaling", "yarn", "--max-context-tokens", "1048577"]).is_err());
         assert_eq!(resolved(&["--max-context-tokens", "auto"]).unwrap().context, 262_144);
     }
 
