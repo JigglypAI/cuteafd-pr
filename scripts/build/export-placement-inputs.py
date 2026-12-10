@@ -31,6 +31,37 @@ ROOT = Path(__file__).resolve().parents[2]
 FP8_CAPACITY_RECIPE = Path("native/cmake/shared/fp8_moe.cmake")
 
 
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Honor explicit engine checkout selection (used by checkout_fingerprints).
+# Otherwise use the real worktree path, not the dev-container bind alias.
+# Ordinary publications stay pinned to that checkout even if a foreign fork
+# override is present; the target-candidate mode validates overrides itself.
+source_root = os.environ.get("CUTEAFD_SOURCE_ROOT")
+if source_root:
+    ROOT = Path(source_root).expanduser().resolve()
+else:
+    paths = load("placement_paths", ROOT / "scripts/lib/cuteafd_paths.py")
+    ROOT = paths.linked_worktree_root(ROOT) or ROOT
+
+# The comparison module derives capacity constants on import. Bind the same
+# resolved engine checkout while loading it, then restore the caller's env.
+os.environ["CUTEAFD_SOURCE_ROOT"] = str(ROOT)
+try:
+    compare = load("placement_compare", ROOT / "scripts/build/compare-sm-exports.py")
+finally:
+    if source_root is None:
+        os.environ.pop("CUTEAFD_SOURCE_ROOT", None)
+    else:
+        os.environ["CUTEAFD_SOURCE_ROOT"] = source_root
+kernel_records = load("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
+
+
 def fp8_capacities(root=ROOT):
     """Use the native package recipe, not EXL3's independent row policy."""
     declarations = re.findall(r'^\s*set\(CUTEAFD_FP8_MOE_CAPACITIES\s+"([0-9,]+)"\)',
@@ -43,16 +74,6 @@ def fp8_capacities(root=ROOT):
         raise ValueError("native FP8 recipe requires 1..8 increasing positive int32 capacities")
     return declarations[0]
 
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-compare = load("placement_compare", ROOT / "scripts/build/compare-sm-exports.py")
-kernel_records = load("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
 
 # Installed names match build-{wip,release}-artifacts.sh. These are allocation
 # inputs to the native planner, not optional release-only executable artifacts.
@@ -205,7 +226,7 @@ def worker_command(payload, staging):
     # request path through execve, with its content hash in the export-cache key.
     request_path = output / (compare.sha(request) + ".worker-request")
     request_path.write_bytes(request)
-    worker = [sys.executable, str(Path(__file__).resolve()), "--worker-request", str(request_path)]
+    worker = [sys.executable, str(ROOT / "scripts/build/export-placement-inputs.py"), "--worker-request", str(request_path)]
     if os.environ.get("CUTEAFD_EXPORT_CACHE", "off") in ("", "off"):
         return worker
     return [sys.executable, str(ROOT / "scripts/build/export-cache.py"), "run", "--build-dir", str(staging), "--", *worker]
@@ -285,6 +306,13 @@ def merge_program_shards(catalog, directories, output):
     return context
 
 
+def pinned_worker_env():
+    """Keep serial, sharded and SM170 workers on the same resolved checkout."""
+    return dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
+                CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / "third_party/sparkinfer"),
+                CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / "third_party/sparkinfer.lock.json"))
+
+
 def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips, pool, workers):
     name, exporter, extra = job
     output = staging / name
@@ -296,7 +324,7 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
     payload = dict(sms=188, exporter=exporter, args=extra, program_records=True)
     if backend_cache:
         payload["backend_cache"] = str(backend_cache)
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT))
+    env = pinned_worker_env()
     started = time.monotonic()
     with (catalog_dir / "export.log").open("w") as log:
         subprocess.run(worker_command({**payload, "output": str(catalog_dir), "catalog_only": True}, staging),
@@ -487,9 +515,7 @@ def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verif
         if skipped:
             verify_job_metadata(prior_directory, output, lock, name, prior_records)
         return summary
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
-               CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / "third_party/sparkinfer"),
-               CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / "third_party/sparkinfer.lock.json"))
+    env = pinned_worker_env()
     print(f"Placement export {name}: {extra}", flush=True)
     with (output / "export.log").open("w") as log:
         subprocess.run(worker_command(payload, staging), env=env, stdout=log,

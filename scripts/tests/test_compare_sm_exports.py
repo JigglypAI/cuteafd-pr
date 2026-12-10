@@ -2,7 +2,9 @@
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -1486,6 +1488,8 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
     alias = tmp_path / "workspace/cuteafd"
     for checkout in (real_wt, alias):
         (checkout / "scripts/build").mkdir(parents=True)
+        (checkout / "scripts/lib").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/lib/cuteafd_paths.py", checkout / "scripts/lib/cuteafd_paths.py")
         (checkout / "python/tools/lib").mkdir(parents=True)
         (checkout / "third_party/sparkinfer").mkdir(parents=True)
         (checkout / ".git").write_text(f"gitdir: {wt_git}\n")
@@ -1500,8 +1504,8 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
     )
     (wt_git / "gitdir").write_text(f"{real_wt / '.git'}\n")
 
-    assert not compare_sm._gitdir_from_file(alias / "third_party/sparkinfer/.git").exists()
-    assert compare_sm._gitdir_from_file(real_wt / "third_party/sparkinfer/.git") == sub_git.resolve()
+    assert not compare_sm.cuteafd_paths.gitdir_from_file(alias / "third_party/sparkinfer/.git").exists()
+    assert compare_sm.cuteafd_paths.gitdir_from_file(real_wt / "third_party/sparkinfer/.git") == sub_git.resolve()
     assert compare_sm.resolve_source_root(alias, env={}) == real_wt.resolve()
 
     monkeypatch.delenv("CUTEAFD_SOURCE_ROOT", raising=False)
@@ -1518,6 +1522,226 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
     assert compare_sm.resolve_source_root(alias, env={"CUTEAFD_SOURCE_ROOT": str(override)}) == real_wt.resolve()
     assert compare_sm.resolve_source_root(env={"CUTEAFD_SOURCE_ROOT": str(override)}) == override.resolve()
 
+
+@pytest.fixture
+def placement_worktree(tmp_path, monkeypatch):
+    def git(path, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(path), "-c", "user.name=Placement Test",
+             "-c", "user.email=placement-test@example.invalid",
+             "-c", "protocol.file.allow=always", *args],
+            text=True, stderr=subprocess.STDOUT,
+        ).strip()
+
+    verifier = compare_sm.load_file("fixture_verifier", ROOT / "scripts/build/verify-sparkinfer-source.py")
+    repository = "https://example.invalid/sparkinfer"
+
+    def make_fork(path, content):
+        path.mkdir(parents=True)
+        git(path, "init")
+        (path / "LICENSE").write_text(content)
+        (path / "pyproject.toml").write_text('[project]\nname = "b12x"\n')
+        (path / "b12x").mkdir()
+        (path / "b12x/__init__.py").write_text("")
+        git(path, "add", ".")
+        git(path, "commit", "-m", content)
+        git(path, "remote", "add", "origin", repository)
+        return dict(schema=1, repository=repository, revision=git(path, "rev-parse", "HEAD"),
+                    source_tree_sha256=verifier.source_tree_sha256(path))
+
+    # Real linked-worktree and submodule Git metadata, not fabricated gitfiles.
+    fork = tmp_path / "fork"
+    lock = make_fork(fork, "pinned source")
+    repo = tmp_path / "home/user/Developer/cuteafd"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    git(repo, "submodule", "add", str(fork), "third_party/sparkinfer")
+    (repo / "third_party/sparkinfer.lock.json").write_text(json.dumps(lock))
+    for name in ("scripts/build/export-placement-inputs.py", "scripts/build/compare-sm-exports.py",
+                 "scripts/build/kernel-records.py", "scripts/lib/cuteafd_paths.py",
+                 "scripts/build/verify-sparkinfer-source.py", "scripts/build/placement-jobs.json",
+                 "scripts/build/assert-build-filesystem.py", "python/tools/lib/v41_capacities.py",
+                 "rust/crates/cuteafd-core/src/dspark_verify.rs"):
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, target)
+    # A minimal complete fingerprint inventory, so the alias can differ from
+    # the actual worktree and reveal an incorrect fingerprint root.
+    (repo / "identity.txt").write_text("real identity")
+    (repo / "scripts/build/placement-sources.json").write_text(json.dumps({
+        "compiled": {kind: ["identity.txt"] for kind in ("all", "v4")},
+        "selection": {kind: {"files": [], "live_configs": False} for kind in ("all", "v4")},
+    }))
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "engine")
+    real = tmp_path / "home/user/Developer/worktrees/task"
+    git(repo, "worktree", "add", "--detach", str(real), "HEAD")
+    git(real, "submodule", "update", "--init")
+    source = real / "third_party/sparkinfer"
+    git(source, "remote", "set-url", "origin", repository)
+    assert verifier.verify(source, real / "third_party/sparkinfer.lock.json") == lock
+
+    alias = tmp_path / "workspace/cuteafd"
+    # Copy checkout files rather than symlinking: Path.resolve must see the
+    # alias, just as it would for a bind mount. Git metadata stays at real paths.
+    shutil.copytree(real, alias)
+    assert (source / ".git").is_file()
+    with pytest.raises(subprocess.CalledProcessError):
+        git(alias / "third_party/sparkinfer", "rev-parse", "HEAD")
+    (alias / "identity.txt").write_text("alias identity")
+
+    foreign = tmp_path / "foreign/third_party/sparkinfer"
+    candidate = make_fork(foreign, "candidate source")
+    candidate_lock = foreign.parent / "sparkinfer.lock.json"
+    candidate_lock.write_text(json.dumps(candidate))
+    monkeypatch.delenv("CUTEAFD_SOURCE_ROOT", raising=False)
+    monkeypatch.delenv("CUTEAFD_SPARKINFER_SOURCE_DIR", raising=False)
+    monkeypatch.delenv("CUTEAFD_SPARKINFER_LOCK_FILE", raising=False)
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", "off")
+    return SimpleNamespace(repo=repo, real=real, alias=alias, lock=lock, source=source,
+                           foreign=foreign, candidate=candidate, candidate_lock=candidate_lock)
+
+
+def placement_probe(publisher, checkout, source, lock, monkeypatch):
+    """Exercise the real worker command and child env; replace only compilation."""
+    run = subprocess.run
+    calls = []
+
+    def cpu_worker(command, *, env=None, **kwargs):
+        if "--worker-request" not in command:
+            return run(command, env=env, **kwargs)
+        assert command[1] == str(checkout / "scripts/build/export-placement-inputs.py")
+        request = Path(command[-1])
+        assert request.stem == compare_sm.sha(request.read_bytes())
+        payload = json.loads(request.read_bytes())
+        # Real child process resolves the actual submodule/candidate gitfile,
+        # rather than a mock that would accept a nonexistent alias path.
+        probe = """
+import json, os, pathlib, subprocess, sys
+source = pathlib.Path(os.environ["CUTEAFD_SPARKINFER_SOURCE_DIR"])
+lock = pathlib.Path(os.environ["CUTEAFD_SPARKINFER_LOCK_FILE"])
+assert str(source) == sys.argv[1]
+assert str(lock) == sys.argv[2]
+revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+assert revision == json.loads(lock.read_text())["revision"]
+assert os.environ["CUTEAFD_SOURCE_ROOT"] == sys.argv[3]
+assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+"""
+        run([sys.executable, "-c", probe, str(source), str(lock), str(checkout)], env=env, **kwargs)
+        calls.append(payload)
+        output = request.parent
+        provenance = json.loads(lock.read_text())
+        context = dict(sparkinfer_revision=provenance["revision"],
+                       source_tree_sha256=provenance["source_tree_sha256"],
+                       cuda_initialized=False, capability=[12, 0], exporter=payload["exporter"],
+                       args=payload["args"], seconds=0, source_reads_sha256={})
+        (output / "comparison-context.json").write_text(json.dumps(context))
+        if not payload.get("program_records"):
+            return
+        programs = [{"name": name, "capacity_rows": 1, "family": "test"} for name in ("a", "b")]
+        if payload.get("catalog_only"):
+            catalog = {"manifest": {"capability": [12, 0]},
+                       "programs": [{"name": p["name"], "labels": [p["name"]]} for p in programs]}
+            (output / "program-catalog.json").write_text(json.dumps(catalog))
+            return
+        labels = payload.get("selected_objects", ["a", "b"])
+        programs = [p for p in programs if p["name"] in labels]
+        (output / "dsv4_programs.json").write_text(json.dumps({"capability": [12, 0], "programs": programs}))
+        (output / "program-records.json").write_text(json.dumps({
+            name + ".o": {"object_sha256": name} for name in labels}))
+        (output / "comparison-plans.json").write_text(json.dumps({name: {} for name in labels}))
+        (output / "dsv4_programs.h").write_text("\n".join([
+            *(f'#include "{name}.h"' for name in labels),
+            "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join('{"' + name + '", entry}' for name in labels),
+        ]))
+    monkeypatch.setattr(publisher.subprocess, "run", cpu_worker)
+    return calls
+
+
+@pytest.mark.parametrize("source_env", ["unset", "wrapper", "foreign"])
+def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monkeypatch, placement_worktree, source_env):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tree = placement_worktree
+    lock_path = tree.real / "third_party/sparkinfer.lock.json"
+    if source_env != "unset":
+        monkeypatch.setenv("CUTEAFD_SPARKINFER_SOURCE_DIR", str(tree.source if source_env == "wrapper" else tree.foreign))
+        monkeypatch.setenv("CUTEAFD_SPARKINFER_LOCK_FILE", str(lock_path if source_env == "wrapper" else tree.candidate_lock))
+    publisher = compare_sm.load_file("placement_alias", tree.alias / "scripts/build/export-placement-inputs.py")
+    assert publisher.ROOT == publisher.compare.ROOT == tree.real
+    calls = placement_probe(publisher, tree.real, tree.source, lock_path, monkeypatch)
+    job = ("programs", "export_b12x_dsv4_aot.py", [])
+    serial = publisher.compile_job(job, tmp_path / "serial", None, tree.lock, 10)
+    assert serial["sparkinfer_revision"] == tree.lock["revision"]
+    assert serial["execution_stats"]["sm170_programs"] == 2
+    assert [p["sms"] for p in calls] == [188, 170]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sharded = publisher.compile_job(job, tmp_path / "sharded", None, tree.lock, 10,
+                                        program_pool=pool, workers=2)
+    assert sharded["execution_stats"]["shards"] == 2
+    assert sharded["execution_stats"]["sm170_programs"] == 2
+    assert calls[2]["catalog_only"]
+    assert {tuple(p["selected_objects"]) for p in calls[3:5]} == {("a",), ("b",)}
+    assert calls[5]["sms"] == 170
+    for path in (tmp_path / "serial", tmp_path / "sharded"):
+        records = json.loads((path / "programs/program-records.json").read_text())
+        assert set(records) == {"a.o", "b.o"}
+        assert all(record["sm170_object_sha256"] == record["object_sha256"] for record in records.values())
+
+
+def test_placement_fingerprints_honor_explicit_alias_and_restore_environment(monkeypatch, placement_worktree):
+    tree = placement_worktree
+    publications = compare_sm.load_file("alias_fingerprint", ROOT / "scripts/lib/placement_publications.py")
+    monkeypatch.setenv("CUTEAFD_SPARKINFER_SOURCE_DIR", str(tree.foreign))
+    for kind, value in publications.checkout_fingerprints(tree.alias).items():
+        assert value["sparkinfer_revision"] == tree.lock["revision"]
+        assert value["engine_sources_sha256"]["identity.txt"] == compare_sm.sha(b"alias identity")
+        assert value["engine_sources_sha256"]["identity.txt"] != compare_sm.sha(b"real identity")
+    assert "CUTEAFD_SOURCE_ROOT" not in os.environ
+    assert os.environ["CUTEAFD_SPARKINFER_SOURCE_DIR"] == str(tree.foreign)
+    monkeypatch.setenv("CUTEAFD_SOURCE_ROOT", str(tree.alias))
+    explicit = compare_sm.load_file("explicit_alias", tree.alias / "scripts/build/export-placement-inputs.py")
+    assert explicit.ROOT == explicit.compare.ROOT == tree.alias
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_placement_primary_checkout_ignores_foreign_fork_for_engine_root(tmp_path, monkeypatch, placement_worktree,
+                                                                       archive):
+    tree = placement_worktree
+    checkout = tree.repo
+    if archive:
+        checkout = tmp_path / "archive"
+        shutil.copytree(tree.repo, checkout, ignore=shutil.ignore_patterns(".git"))
+    monkeypatch.setenv("CUTEAFD_SPARKINFER_SOURCE_DIR", str(tree.foreign))
+    publisher = compare_sm.load_file("primary_publisher", checkout / "scripts/build/export-placement-inputs.py")
+    assert publisher.ROOT == publisher.compare.ROOT == checkout
+    assert "CUTEAFD_SOURCE_ROOT" not in os.environ
+
+
+def test_placement_ernie_target_from_alias_uses_verified_separate_candidate(tmp_path, monkeypatch, placement_worktree):
+    tree = placement_worktree
+    monkeypatch.setenv("CUTEAFD_SPARKINFER_SOURCE_DIR", str(tree.foreign))
+    monkeypatch.setenv("CUTEAFD_SPARKINFER_LOCK_FILE", str(tree.candidate_lock))
+    publisher = compare_sm.load_file("target_publisher", tree.alias / "scripts/build/export-placement-inputs.py")
+    assert publisher.ROOT == publisher.compare.ROOT == tree.real
+    assert publisher.target_candidate_source() == (tree.foreign, tree.candidate_lock, tree.candidate)
+    calls = placement_probe(publisher, tree.real, tree.foreign, tree.candidate_lock, monkeypatch)
+    # Avoid live hardware/host admission checks; candidate verification and
+    # worker/env paths remain the real code, with no compile or publication.
+    monkeypatch.setattr(publisher, "default_workers", lambda: 1)
+    load_file = publisher.compare.load_file
+    monkeypatch.setattr(publisher.compare, "load_file", lambda name, path:
+                        SimpleNamespace(check_path=lambda path: None) if name == "placement_filesystem"
+                        else load_file(name, path))
+    staging = tmp_path / "candidate-stage"
+    monkeypatch.setattr(sys, "argv", ["export-placement-inputs.py", "--ernie55f-target", "--staging", str(staging)])
+    publisher.main()
+    assert len(calls) == 2 and all(not call.get("program_records") for call in calls)
+    assert not (staging / "INPUTS.json").exists()
+    receipt = json.loads((staging / "CANDIDATE_INPUTS.json").read_text())
+    assert receipt["sparkinfer_revision"] == tree.candidate["revision"]
+    assert receipt["source_tree_sha256"] == tree.candidate["source_tree_sha256"]
 
 def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizing():
     path = ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"
