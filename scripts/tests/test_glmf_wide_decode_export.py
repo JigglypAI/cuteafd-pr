@@ -1720,6 +1720,64 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
     assert "glmf_fused_k8_live_programs(families=ctx.dense_families)" in glmf_live_src
 
 
+def test_glmf_live_work_exports_tp2_trellis_output_live_without_duplicating_union(exporter, monkeypatch):
+    """#571: glmf-only dense live exports MUST emit trellis_output_n4096_bf16_live for TP2 K-split
+    fused K8 egress (`reduce_output_live`), and union exports must not duplicate it."""
+    from types import SimpleNamespace
+    import live_programs
+    import live_programs.glmf as glmf_live
+    import live_programs._shared as shared
+
+    for mod_name in ("trellis_linear", "trellis_transform"):
+        mod = _Compilers(f"b12x.integration.cuteafd.{mod_name}")
+        monkeypatch.setattr(sys.modules["b12x.integration.cuteafd"], mod_name, mod, raising=False)
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+
+    monkeypatch.setattr(glmf_live, "_bootstrap_pinned_sparkinfer", lambda: None)
+    monkeypatch.setattr(shared, "_bootstrap_pinned_sparkinfer", lambda: None)
+
+    work = [("dense_trellis_k6", *item) for item in dense_aot.programs(families=("glmf",), input_dtype="bf16")]
+    ctx = live_programs.LiveExportContext(
+        geometries=("dense_trellis_k6",),
+        decode_rows=64,
+        prefill_rows=4096,
+        max_context=131072,
+        context_split="off",
+        kv_caches={},
+        dense_families=("glmf",),
+        glmf_wide_decode_rows=0,
+        geometry_context=lambda _g, m: m,
+        page_rows=64,
+        args=SimpleNamespace(),
+        props=SimpleNamespace(major=12, minor=0),
+    )
+    glmf_live.append_live_work(work, ctx)
+
+    names = [f"{fam}_{suf}" for fam, suf, *_ in work]
+    assert len(names) == len(set(names)), "glmf.append_live_work emitted duplicate entries"
+    out_live_entries = [e for e in work if (e[0], e[1]) == ("dense_trellis_k6", "trellis_output_n4096_bf16_live")]
+    assert len(out_live_entries) == 1, "TP2 K-split output_live twin must be exported for glmf-only builds"
+    _, _, op, params, factory = out_live_entries[0]
+    assert op == "trellis_output"
+    assert params == {"features": 4096, "output_dtype": "bf16", "max_rows": 4096, "live_rows": True}
+    assert factory.func is shared.compile_trellis_output_live
+    assert factory() == (
+        "trellis_transform",
+        "compile_trellis_output_aot",
+        (),
+        {"features": 4096, "output_dtype": "bf16", "max_rows": 4096, "live_rows": True},
+    )
+    # Non-K-split output widths (e.g. N=8192, N=154880 LM head) stay unexported in glmf-only mode.
+    out_live_all = {suf for fam, suf, op_, *_ in work if fam == "dense_trellis_k6" and op_ == "trellis_output" and suf.endswith("_live")}
+    assert out_live_all == {"trellis_output_n4096_bf16_live"}
+    # Calling append_live_work a second time (simulating union exports where another family already
+    # exported trellis_output_n4096_bf16_live) is idempotent with zero duplicates.
+    before = len(work)
+    glmf_live.append_live_work(work, ctx)
+    assert len(work) == before
+
+
 def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()

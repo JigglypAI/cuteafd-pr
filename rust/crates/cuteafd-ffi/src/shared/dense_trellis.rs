@@ -376,10 +376,28 @@ impl<'a> DenseTrellis<'a> {
     }
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
     pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
+    /// Whether the fused K8 `_live` twin is bound and covers `rows` for this projection's side.
+    pub fn fused_live_covers(&self, rows: usize) -> bool {
+        rows > 0
+            && rows <= self.geometry.rows
+            && self.fused_live.as_ref().is_some_and(|f| {
+                f.raw_f32 == (self.geometry.side == 2) && rows <= f.max_rows
+            })
+    }
+    /// Compiled row ceiling of the bound fused K8 `_live` twin, if bound.
+    pub fn fused_live_max_rows(&self) -> Option<usize> {
+        self.fused_live.as_ref().map(|f| f.max_rows)
+    }
     /// Whether the non-fused live core (input + core `_live` twins, #309) is bound.
     pub fn has_unfused_live(&self) -> bool { self.unfused_live.core.is_some() }
     /// Whether the `trellis_output` `_live` twin ([`Self::output_live`]) is bound.
     pub fn has_output_live(&self) -> bool { self.unfused_live.output.is_some() }
+    /// Whether the `trellis_output` `_live` twin is bound with capacity covering `rows`.
+    pub fn output_live_covers(&self, rows: usize) -> bool {
+        rows > 0
+            && rows <= self.geometry.rows
+            && self.unfused_live.output.as_ref().is_some_and(|prog| prog.spec().capacity_rows as usize >= rows)
+    }
 
     /// The non-fused live core serves `rows` only where no fused program owns the exact
     /// route at `rows`: a fused shape keeps fused arithmetic (live or exact), never non-fused.
@@ -1550,10 +1568,16 @@ mod tests {
         load(entries, &|d| {
             let d = d.unwrap();
             assert!(d.has_fused_live() && d.has_output_live() && !d.has_unfused_live());
+            assert_eq!(d.fused_live_max_rows(), Some(cap));
             for rows in [1, 8, 64] {
                 assert!(d.live_covers(TrellisRoute::Core, rows), "{rows}");
+                assert!(d.fused_live_covers(rows), "{rows}");
+                assert!(d.output_live_covers(rows), "{rows}");
                 assert!(d.missing_live(TrellisRoute::Core, rows).is_empty());
+                assert!(d.missing_output_live_for(rows).is_empty());
             }
+            assert!(!d.fused_live_covers(0) && !d.fused_live_covers(cap + 1));
+            assert!(!d.output_live_covers(0) && !d.output_live_covers(cap + 1));
             assert!(!d.live_covers(TrellisRoute::Local, 8));
             assert!(d.missing_live(TrellisRoute::Local, 8)[0].contains("no local route"));
             assert!(d.missing_output_live().is_empty());
@@ -1565,16 +1589,47 @@ mod tests {
         load(entries, &|d| {
             let d = d.unwrap();
             assert!(d.has_unfused_live() && d.has_output_live() && !d.has_fused_live());
+            assert_eq!(d.fused_live_max_rows(), None);
+            assert!(!d.fused_live_covers(8));
             assert!(!d.live_covers(TrellisRoute::Core, 8));
             assert_eq!(d.missing_live(TrellisRoute::Core, 8), vec!["fused_live".to_string()]);
         });
 
-        // No output twin: the egress probe names it.
+        // No output twin: both egress probes name it, and `output_live_covers` is false.
         let mut entries = base();
         entries.push(fused(true));
         load(entries, &|d| {
-            assert_eq!(d.unwrap().missing_output_live(), vec!["out_live".to_string()]);
+            let d = d.unwrap();
+            assert!(!d.output_live_covers(8));
+            assert_eq!(d.missing_output_live(), vec!["out_live".to_string()]);
+            assert_eq!(d.missing_output_live_for(8), vec!["out_live".to_string()]);
         });
+
+        // Bound but undersized output twin (`capacity_rows == 32`): covered up to 32,
+        // rejected at 64 with explicit capacity shortfall.
+        let mut entries = base();
+        entries.push(fused(true));
+        entries.push(json!({
+            "name": "out_live_narrow", "capacity_rows": 32,
+            "pointers": ptrs(OUTPUT, true), "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": geom(json!({"features": n, "output_dtype": "f32", "max_rows": 32}), true),
+        }));
+        fixture.register_programs(&library, &entries).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let mut d = DenseTrellisDispatch {
+            native: DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1").unwrap(),
+            policy: policy.clone(),
+            a8: None,
+        };
+        d.bind_output_live_for_test(&programs, "out_live_narrow").unwrap();
+        assert!(d.has_output_live());
+        assert!(d.output_live_covers(32) && !d.output_live_covers(33));
+        assert!(d.missing_output_live_for(32).is_empty());
+        assert_eq!(
+            d.missing_output_live_for(64),
+            vec!["out_live (capacity 32 below required bucket 64)".to_string()]
+        );
 
         // A core twin without its input twin fails closed at load.
         let mut entries = base();
@@ -2294,8 +2349,14 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
     pub fn has_fused_live(&self) -> bool { self.native.has_fused_live() }
+    /// Whether the fused K8 `_live` twin is bound and covers `rows` for this projection's side.
+    pub fn fused_live_covers(&self, rows: usize) -> bool { self.native.fused_live_covers(rows) }
+    /// Compiled row ceiling of the bound fused K8 `_live` twin, if bound.
+    pub fn fused_live_max_rows(&self) -> Option<usize> { self.native.fused_live_max_rows() }
     pub fn has_unfused_live(&self) -> bool { self.native.has_unfused_live() }
     pub fn has_output_live(&self) -> bool { self.native.has_output_live() }
+    /// Whether the `trellis_output` `_live` twin is bound with capacity covering `rows`.
+    pub fn output_live_covers(&self, rows: usize) -> bool { self.native.output_live_covers(rows) }
     /// Whether any live route is bound (fused K8 `_live`, non-fused live core or output twin).
     /// Admission uses the exact probes [`Self::live_covers`] / [`Self::missing_output_live`].
     pub fn has_live(&self) -> bool {
@@ -2370,6 +2431,20 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn missing_output_live(&self) -> Vec<String> {
         if self.native.has_output_live() { Vec::new() }
         else { vec![crate::live_program_name(&self.policy.output_program)] }
+    }
+    /// Capacity-aware egress probe for [`Self::output_live`] / [`Self::reduce_output_live`]:
+    /// empty when the live output twin is bound with `capacity_rows >= rows`, otherwise names
+    /// the output `_live` twin (including the capacity shortfall when bound but undersized).
+    pub fn missing_output_live_for(&self, rows: usize) -> Vec<String> {
+        let name = crate::live_program_name(&self.policy.output_program);
+        match &self.native.unfused_live.output {
+            None => vec![name],
+            Some(prog) if (prog.spec().capacity_rows as usize) < rows => vec![format!(
+                "{name} (capacity {} below required bucket {rows})",
+                prog.spec().capacity_rows
+            )],
+            Some(_) => Vec::new(),
+        }
     }
     pub fn decode_route_thresholds(&self, route: TrellisRoute, max_rows: usize) -> Result<Vec<usize>> {
         self.native.decode_route_thresholds(route, max_rows)
