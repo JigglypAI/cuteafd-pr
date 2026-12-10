@@ -891,6 +891,28 @@ extern "C" cuteafd_status_t cuteafd_cuda_memory_info(size_t* free_bytes, size_t*
 #endif
 }
 
+extern "C" cuteafd_status_t cuteafd_cuda_graph_mem_used(int device_id, size_t* used_bytes) {
+  if (used_bytes == nullptr) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "graph memory usage output is null");
+  }
+  *used_bytes = 0;
+#if CUTEAFD_NATIVE_ENABLE_CUDA
+  // The graph memory pool is per device and per process: under MPS a peer
+  // client's graph executables live in its own pool, so this delta is this
+  // client's own arena growth, never the card-wide cudaMemGetInfo delta.
+  size_t value = 0;
+  const cudaError_t err = cudaDeviceGetGraphMemAttribute(
+      device_id, cudaGraphMemAttrUsedMemCurrent, &value);
+  if (err != cudaSuccess) {
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaDeviceGetGraphMemAttribute failed", err);
+  }
+  *used_bytes = value;
+  return ok();
+#else
+  return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "graph memory usage requires CUDA");
+#endif
+}
+
 extern "C" cuteafd_status_t cuteafd_cuda_get_device(int* device_id) {
   if (device_id == nullptr) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "device output is null");

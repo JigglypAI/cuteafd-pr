@@ -67,6 +67,13 @@ size_t fixture_device_free_mismatch(int *owner, int *current) {
 static int bind_after = -1, bind_calls;
 void fixture_configure_bind_after(int after) { bind_after = after; bind_calls = 0; }
 static size_t memory_total[8], memory_used[8], graph_bytes;
+/* Per-device graph memory pool usage: this process's own graph arena, which a
+ * peer client's allocations never touch (the card-wide memory_used does). */
+static size_t graph_pool_used[8];
+/* A peer allocation that lands while this client instantiates a graph: it
+ * grows the card-wide memory_used but not this client's graph pool. */
+static size_t peer_alloc_during_capture;
+void fixture_peer_alloc_during_capture(size_t bytes) { peer_alloc_during_capture = bytes; }
 static size_t memory_queries;
 size_t fixture_memory_queries(void) { return memory_queries; }
 static int immediate_copies;
@@ -817,6 +824,11 @@ int cuteafd_cuda_graph_end_capture(void *stream, void **out) {
     graph->uploaded_stream = NULL;
     graph->bytes = graph_bytes;
     memory_used[current_device] += graph_bytes;
+    graph_pool_used[current_device] += graph_bytes;
+    /* A peer client allocating in the same instant grows the card-wide used
+     * bytes only; this client's graph pool is untouched. */
+    memory_used[current_device] += peer_alloc_during_capture;
+    peer_alloc_during_capture = 0;
     *out = graph;
     event('G');
     return 0;
@@ -896,6 +908,7 @@ int cuteafd_cuda_graph_exec_invalidate(void *donor) {
     struct graph_exec *graph = donor;
     if (!graph || graph->invalid) return 0;
     memory_used[graph->device] -= graph->bytes;
+    graph_pool_used[graph->device] -= graph->bytes;
     graph->invalid = 1;
     return 0;
 }
@@ -909,9 +922,18 @@ int cuteafd_cuda_graph_launch(void *handle, void *stream) {
 }
 int cuteafd_cuda_graph_exec_destroy(void *handle) {
     struct graph_exec *graph = handle;
-    if (!graph->invalid) memory_used[graph->device] -= graph->bytes;
+    if (!graph->invalid) {
+        memory_used[graph->device] -= graph->bytes;
+        graph_pool_used[graph->device] -= graph->bytes;
+    }
     free(graph);
     event('g');
+    return 0;
+}
+
+int cuteafd_cuda_graph_mem_used(int device, size_t *used) {
+    if (!used) return 1;
+    *used = graph_pool_used[device];
     return 0;
 }
 

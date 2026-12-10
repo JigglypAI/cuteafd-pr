@@ -16,6 +16,82 @@ type Device = *mut c_void;
 type Ret = c_int;
 const SUCCESS: Ret = 0;
 
+// `nvmlReturn_t` values that mean the handle is gone, not that the query is
+// wrong: a `systemctl daemon-reload` on a GPU host drops NVML in running
+// containers, and a device can vanish. Re-initializing NVML restores it.
+const ERROR_UNINITIALIZED: Ret = 1;
+const ERROR_NOT_FOUND: Ret = 6;
+const ERROR_INSUFFICIENT_SIZE: Ret = 7;
+const ERROR_GPU_IS_LOST: Ret = 15;
+
+/// `NVML_VALUE_NOT_AVAILABLE`: the driver has no measured value for this field.
+pub(crate) const VALUE_NOT_AVAILABLE: u64 = u64::MAX;
+
+/// A failed NVML call, carrying the raw `nvmlReturn_t` so callers can tell a
+/// lost handle from a real fault.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}: {message} ({status})")]
+pub struct NvmlCallError {
+    pub what: &'static str,
+    pub status: Ret,
+    pub message: String,
+}
+
+impl NvmlCallError {
+    /// A handle lost to a driver/module reload or a vanished device.
+    pub fn is_lost_handle(&self) -> bool {
+        matches!(self.status, ERROR_UNINITIALIZED | ERROR_GPU_IS_LOST | ERROR_NOT_FOUND)
+    }
+}
+
+/// `nvmlProcessInfo_t` (nvml.h): pid, usedGpuMemory, gpuInstanceId,
+/// computeInstanceId. 24 bytes on every 64-bit target.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessInfo {
+    pid: c_uint,
+    used_gpu_memory: c_ulonglong,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+/// Test-only override for the per-PID `usedGpuMemory` NVML would report.
+/// `u64::MAX` means "no override": the CPU fixture has no driver, so the
+/// production path would fall back to the tracked floor. The two sentinels
+/// below make the query fail with a lost-handle status.
+#[cfg(test)]
+static TEST_USED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+pub(crate) const TEST_UNINITIALIZED: u64 = u64::MAX - 1;
+#[cfg(test)]
+pub(crate) const TEST_GPU_IS_LOST: u64 = u64::MAX - 2;
+
+#[cfg(test)]
+pub(crate) fn set_test_used_bytes(bytes: u64) {
+    TEST_USED_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn test_used_bytes() -> Option<Result<Option<u64>>> {
+    match TEST_USED_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        TEST_UNINITIALIZED => Some(Err(NvmlCallError {
+            what: "test", status: ERROR_UNINITIALIZED, message: "test".into(),
+        }.into())),
+        TEST_GPU_IS_LOST => Some(Err(NvmlCallError {
+            what: "test", status: ERROR_GPU_IS_LOST, message: "test".into(),
+        }.into())),
+        bytes => Some(Ok(Some(bytes))),
+    }
+}
+
+/// Test-only re-init: the CPU fixture has no library, so a successful re-init
+/// is simulated and the retry re-reads the override.
+#[cfg(test)]
+pub(crate) fn test_reinit() -> Result<()> { Ok(()) }
+
 /// `nvmlFieldValue_t` (nvml.h): 40 bytes on every 64-bit target.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -90,10 +166,13 @@ type ClockFn = unsafe extern "C" fn(Device, c_int, *mut c_uint) -> Ret;
 type ReasonsFn = unsafe extern "C" fn(Device, *mut c_ulonglong) -> Ret;
 type UtilizationFn = unsafe extern "C" fn(Device, *mut Utilization) -> Ret;
 type PowerFn = unsafe extern "C" fn(Device, *mut c_uint) -> Ret;
+type HandleByPciFn = unsafe extern "C" fn(*const c_char, *mut Device) -> Ret;
+type ComputeProcessesFn = unsafe extern "C" fn(Device, *mut c_uint, *mut ProcessInfo) -> Ret;
 
 /// An initialized NVML session. Dropping it calls `nvmlShutdown`.
 pub struct Nvml {
     error_string: ErrorStringFn,
+    init: InitFn,
     shutdown: InitFn,
     count: CountFn,
     handle: HandleFn,
@@ -109,6 +188,8 @@ pub struct Nvml {
     power_limit: Option<PowerFn>,
     pcie_generation: Option<PowerFn>,
     pcie_width: Option<PowerFn>,
+    handle_by_pci: Option<HandleByPciFn>,
+    compute_processes: Option<ComputeProcessesFn>,
     // Keeps every function pointer above valid; dropped last.
     _library: Library,
 }
@@ -145,6 +226,7 @@ impl Nvml {
         let init: InitFn = symbol(&library, b"nvmlInit_v2").context("nvmlInit_v2")?;
         let nvml = Self {
             error_string: symbol(&library, b"nvmlErrorString").context("nvmlErrorString")?,
+            init,
             shutdown: symbol(&library, b"nvmlShutdown").context("nvmlShutdown")?,
             count: symbol(&library, b"nvmlDeviceGetCount_v2").context("nvmlDeviceGetCount_v2")?,
             handle: symbol(&library, b"nvmlDeviceGetHandleByIndex_v2").context("nvmlDeviceGetHandleByIndex_v2")?,
@@ -161,6 +243,10 @@ impl Nvml {
             power_limit: symbol(&library, b"nvmlDeviceGetEnforcedPowerLimit"),
             pcie_generation: symbol(&library, b"nvmlDeviceGetCurrPcieLinkGeneration"),
             pcie_width: symbol(&library, b"nvmlDeviceGetCurrPcieLinkWidth"),
+            handle_by_pci: symbol(&library, b"nvmlDeviceGetHandleByPciBusId_v2"),
+            compute_processes: symbol(&library, b"nvmlDeviceGetComputeRunningProcesses_v3")
+                .or_else(|| symbol(&library, b"nvmlDeviceGetComputeRunningProcesses_v2"))
+                .or_else(|| symbol(&library, b"nvmlDeviceGetComputeRunningProcesses")),
             _library: library,
         };
         // SAFETY: nvmlInit_v2 takes no arguments; a matching nvmlShutdown runs on drop.
@@ -182,8 +268,49 @@ impl Nvml {
         format!("{} ({status})", unsafe { CStr::from_ptr(raw) }.to_string_lossy())
     }
 
-    fn check(&self, what: &str, status: Ret) -> Result<()> {
-        if status == SUCCESS { Ok(()) } else { bail!("{what}: {}", self.message(status)) }
+    fn check(&self, what: &'static str, status: Ret) -> Result<(), NvmlCallError> {
+        if status == SUCCESS { Ok(()) } else {
+            Err(NvmlCallError { what, status, message: self.message(status) })
+        }
+    }
+
+    /// Re-run `nvmlInit_v2` after a lost handle. A `systemctl daemon-reload`
+    /// on a GPU host drops NVML in running containers; re-initializing restores
+    /// the library state without reloading the DSO.
+    pub fn reinit(&self) -> Result<()> {
+        // SAFETY: nvmlInit_v2 takes no arguments; the library stays loaded.
+        let status = unsafe { (self.init)() };
+        self.check("nvmlInit_v2 (re-init)", status).map_err(Into::into)
+    }
+
+    /// This process's own `usedGpuMemory` on the device at `pci_bus_id`.
+    /// `Ok(None)` when NVML does not expose the query or this process holds no
+    /// compute context there; `Err` when the query itself fails.
+    pub fn process_used_bytes(&self, pci_bus_id: &str, pid: u32) -> Result<Option<u64>> {
+        let (Some(handle_by_pci), Some(compute_processes)) = (self.handle_by_pci, self.compute_processes) else {
+            return Ok(None);
+        };
+        let bus_id = std::ffi::CString::new(pci_bus_id).context("PCI bus id contains NUL")?;
+        let mut handle: Device = std::ptr::null_mut();
+        // SAFETY: `handle` is a valid out-pointer; the bus id is NUL-terminated.
+        let status = unsafe { handle_by_pci(bus_id.as_ptr(), &mut handle) };
+        self.check("nvmlDeviceGetHandleByPciBusId_v2", status)?;
+        // Start with one entry; the driver's INSUFFICIENT_SIZE reply gives the
+        // real table size. A process may appear between calls, so retry a
+        // bounded number of times (a burst of clients on one GPU).
+        let mut count: c_uint = 1;
+        let mut processes = vec![ProcessInfo::default(); 1];
+        for _ in 0..4 {
+            // SAFETY: `count` is in/out; `processes` holds `count` entries.
+            let status = unsafe { compute_processes(handle, &mut count, processes.as_mut_ptr()) };
+            if status == SUCCESS { break; }
+            if status != ERROR_INSUFFICIENT_SIZE {
+                self.check("nvmlDeviceGetComputeRunningProcesses_v3", status)?;
+            }
+            processes = vec![ProcessInfo::default(); count as usize];
+        }
+        processes.truncate(count as usize);
+        Ok(processes.iter().find(|p| p.pid == pid).map(|p| p.used_gpu_memory))
     }
 
     /// Every device this process can see, in NVML index order.
@@ -209,6 +336,15 @@ impl Drop for Nvml {
         // SAFETY: paired with the successful nvmlInit_v2 in `open`.
         unsafe { (self.shutdown)() };
     }
+}
+
+/// The process-wide NVML session, opened once. A host without a driver caches
+/// the error; a lost handle is recovered by `Nvml::reinit`.
+pub(crate) fn shared() -> Result<&'static Nvml> {
+    static SHARED: std::sync::OnceLock<std::result::Result<Nvml, String>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| Nvml::open().map_err(|error| format!("{error:#}")))
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("NVML unavailable: {error}"))
 }
 
 impl NvmlDevice<'_> {
@@ -298,7 +434,8 @@ mod tests {
     fn struct_layouts_match_nvml_h() {
         assert_eq!(std::mem::size_of::<FieldValue>(), 40);
         assert_eq!(std::mem::size_of::<PciInfo>(), 68);
-            }
+        assert_eq!(std::mem::size_of::<ProcessInfo>(), 24);
+    }
 
     #[test]
     fn field_values_decode_by_type_and_status() {

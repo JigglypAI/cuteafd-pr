@@ -147,6 +147,12 @@ pub(crate) fn graph_capture_stats(stats: &mut serde_json::Value) {
         decoding,
     );
     stats["exchange"] = crate::shared::spark_waves::exchange_stats::GLOBAL.snapshot();
+    // How many times a per-PID NVML read failed and the
+    // client fell back to its last measured value (a daemon-reload drops NVML
+    // in running containers). Nonzero means the graph charge is stale.
+    stats["gpu"] = serde_json::json!({
+        "nvml_lost_handle_count": cuteafd_ffi::nvml_lost_handle_count(),
+    });
 }
 
 fn record_graph_captures(stats: &mut serde_json::Value, total: u64, sites: Vec<(String, u64)>,

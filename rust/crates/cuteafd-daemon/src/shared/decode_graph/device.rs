@@ -643,6 +643,9 @@ pub(crate) fn device_cache(library: &cuteafd_ffi::NativeLibrary, device: i32,
     let cache = device_cache_sampled(device, reserve, basis, || memory_sample(library, device))?;
     let mut controller = cache.lock().unwrap_or_else(|p| p.into_inner());
     if controller.memory_query.is_none() { controller.memory_query = Some(library.physical_memory_query()?); }
+    // Under MPS the card-wide query also holds peer clients; the baseline
+    // samples this client's own bytes instead (one space with observe_device).
+    controller.mps = cuteafd_ffi::mps_client() && cuteafd_ffi::coordinator_gpu_budget().is_some();
     drop(controller);
     Ok(cache)
 }
@@ -659,9 +662,11 @@ fn ledger_sample(device: i32) -> (u64, u64, u64) {
 }
 
 /// `(free, total, tracked, rounding, unclaimed)` for one physical device.
+/// Under MPS `free` is this client's own free bytes, not the card-wide sample:
+/// a peer replica's allocations must not feed this client's growth observer.
 fn memory_sample(library: &cuteafd_ffi::NativeLibrary, device: i32) -> anyhow::Result<(u64, u64, u64, u64, u64)> {
     let (free, total) = crate::shared::memory::device::Device { library, id: device }
-        .run(|| library.cuda_physical_memory_info())?;
+        .run(|| library.cuda_own_memory_info())?;
     let (tracked, rounding, unclaimed) = ledger_sample(device);
     Ok((free as u64, total as u64, tracked, rounding, unclaimed))
 }
@@ -694,6 +699,7 @@ pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
     // Seed before the first attached bank can capture. Reattachment must not
     // consume growth from an earlier bank or overwrite an explicit baseline.
     let (free, total, tracked, rounding, unclaimed) = sample()?;
+    controller.own_sample = Some((free, total, tracked, rounding, unclaimed));
     controller.level = Some(controller.observer.observe(free, total, tracked, rounding, unclaimed).1);
     controller.sample_physical(free, tracked);
     let cache = Arc::new(Mutex::new(controller));
@@ -1294,6 +1300,7 @@ fn observe_device_sampled(device: i32,
         let charged_before = cache.charged;
         let raw_level_before = cache.level;
         let pending_count_before = if has_diag { cache.pending_capture_count() } else { 0 };
+        cache.own_sample = Some((free, total, tracked, rounding, unclaimed));
         let (growth, level) = cache.observer.observe(free, total, tracked, rounding, unclaimed);
         cache.level = Some(level);
         cache.sample_physical(free, tracked);
@@ -1318,6 +1325,15 @@ fn observe_device_sampled(device: i32,
     Ok(())
 }
 
+/// This client's last own `(free, total)` sample, the same coordinate space
+/// `observe_device` uses. Reconciliation feeds it to `refreshed_arena` so a
+/// peer replica's card-wide bytes never appear as this client's level.
+pub(crate) fn own_memory_sample(device: i32) -> Option<(u64, u64)> {
+    let cache = existing_cache(device)?;
+    let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    cache.own_sample.map(|(free, total, _, _, _)| (free, total))
+}
+
 /// Refresh the reported current level from a settled device sample and return
 /// `(current level, admitted high-water)`. Reconciliation samples once per
 /// stage after the device quiets, so a transient peak that reversed before that
@@ -1338,6 +1354,7 @@ fn refreshed_arena_sampled(device: i32,
     let cache = existing_cache(device)?;
     let (free, total, tracked, rounding, unclaimed) = sample().ok()?;
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    cache.own_sample = Some((free, total, tracked, rounding, unclaimed));
     let raw = cache.observer.current(free, total, tracked, rounding, unclaimed);
     let level = raw.min(cache.charged);
     cache.level = Some(level);
@@ -1954,6 +1971,13 @@ pub(crate) struct DeviceCache {
     observer: GrowthObserver,
     diagnostic_observer: Option<super::observer::DiagnosticObserver>,
     memory_query: Option<cuteafd_ffi::PhysicalMemoryQuery>,
+    /// Under MPS the card-wide sample also holds peer clients; the capture
+    /// baseline must use this client's own bytes, the same space as
+    /// `observe_device`, or a peer's usage raises the high-water and every
+    /// later own sample reads as zero growth.
+    mps: bool,
+    /// The last own `(free, total, tracked, rounding, unclaimed)` sample.
+    own_sample: Option<(u64, u64, u64, u64, u64)>,
     captured_since_observation: bool,
     counters: HashMap<Cycle, Counters>,
     started: Instant,
@@ -2005,7 +2029,7 @@ impl DeviceCache {
             chain_only: true, unmeasured: false, pending_destroy: 0, cycle_demand_nodes: 0,
             bank_lanes: HashMap::new(), lanes: std::array::from_fn(|_| LaneEpoch::default()), clocks: Arc::new(std::array::from_fn(|_| EpochClock::default())),
             lagged: Vec::new(), epochs: EpochStats::default(), reuse_captures: HashSet::new(), selected_epochs: HashMap::new(), pending_lanes: [0; 2], donor_always: super::donor_always(), donor_cold_lag: super::donor_cold_lag(), lane_max_cycles: [1; 2], site_lanes: HashMap::new(), update_sites: Default::default(), native_graphs: HashMap::new(), bank_launches: HashMap::new(), donor_candidates: HashMap::new(), update_requests: HashMap::new(),
-            observer: GrowthObserver::default(), diagnostic_observer: None, memory_query: None, captured_since_observation: false,
+            observer: GrowthObserver::default(), diagnostic_observer: None, memory_query: None, mps: false, own_sample: None, captured_since_observation: false,
             counters: HashMap::new(), started: Instant::now(), clock_ms: 0, last_report: Instant::now(),
             interval_evictions: 0, trace: std::env::var_os("CUTEAFD_GRAPH_TRACE").and_then(|path| {
                 TraceWriter::new(std::path::PathBuf::from(path).with_extension(format!("device-{device}.json")))
@@ -2488,6 +2512,7 @@ impl DeviceCache {
         // Exclude eager first-touch since the last observation, but never swallow
         // growth from another capture in the same unobserved batch.
         let (free, total, tracked, rounding, unclaimed) = sample()?;
+        self.own_sample = Some((free, total, tracked, rounding, unclaimed));
         let (_, level) = self.observer.observe(free, total, tracked, rounding, unclaimed);
         self.level = Some(level);
         self.sample_physical(free, tracked);
@@ -2960,7 +2985,20 @@ impl DeviceCache {
                 return self.floor_skip(old, site.cycle);
             }
             if !self.captured_since_observation {
-                if let Some(query) = &self.memory_query {
+                // Under MPS the card-wide query also holds peer clients; the
+                // baseline must use this client's own bytes, the same space as
+                // `observe_device`, or a peer's usage raises the high-water and
+                // every later own sample reads as zero growth.
+                if self.mps {
+                    if let Some(sample) = self.own_sample {
+                        if let Err(error) = self.capture_baseline_sampled(|| Ok(sample)) {
+                            tracing::warn!(%error, device = self.device, "graph capture baseline unavailable; running eagerly");
+                            self.counters.entry(site.cycle).or_default().eager_runs += 1;
+                            self.site_counters(site.name, site.cycle, identity.bank).eager_runs += 1;
+                            return Miss::Eager;
+                        }
+                    }
+                } else if let Some(query) = &self.memory_query {
                     let sample = query.sample(self.device).map(|(free, total)| {
                         let (tracked, rounding, unclaimed) = ledger_sample(self.device);
                         (free as u64, total as u64, tracked, rounding, unclaimed)
@@ -6869,5 +6907,57 @@ mod observer_tests {
         observe_device_sampled(-99112, || Ok((900, 1000, 0, 0, 64))).unwrap();
         let arena = refreshed_arena_sampled(-99112, || Ok((900, 1000, 0, 0, 64))).unwrap();
         assert_eq!(arena, (0, 0), "a measured owner at a settled sample is not level");
+    }
+
+    /// Under MPS the card-wide `cudaMemGetInfo` also holds
+    /// a peer replica. The capture baseline and the boundary observer must use
+    /// one coordinate space (this client's own bytes), or the baseline raises
+    /// the high-water to the peer's usage and every later own sample reads as
+    /// zero growth. The fixture holds a 45 GiB peer on a 100 GiB card; this
+    /// client's own free falls by 100 MiB across the capture.
+    #[test]
+    fn mps_baseline_and_boundary_share_one_coordinate_space() -> anyhow::Result<()> {
+        const NAME: &str = "shared::decode_graph::device::observer_tests::mps_baseline_and_boundary_share_one_coordinate_space";
+        const GIB: usize = 1 << 30;
+        const MIB: usize = 1 << 20;
+        let Some(mode) = std::env::var_os("CUTEAFD_MPS_OBSERVER_CHILD") else {
+            // The fixture needs a safe builds root; the test binary lives under
+            // the container's CARGO_TARGET_DIR, so its target root is one.
+            let exe = std::env::current_exe()?;
+            let builds_root = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+                .ok_or_else(|| anyhow::anyhow!("test executable has no target root"))?;
+            // The ceiling and the MPS marker are process-wide: one child per mode.
+            for mode in ["mps", "plain"] {
+                let mut child = std::process::Command::new(&exe);
+                child.args(["--exact", NAME, "--nocapture"]).env("CUTEAFD_MPS_OBSERVER_CHILD", mode)
+                    .env("CUTEAFD_BUILD_ROOT", builds_root)
+                    .env_remove("CUDA_MPS_PIPE_DIRECTORY");
+                if mode == "mps" { child.env("CUDA_MPS_PIPE_DIRECTORY", "/nonexistent/cuteafd-mps-fixture"); }
+                let output = child.output()?;
+                anyhow::ensure!(output.status.success(), "{mode} child failed; status={}\nstdout:\n{}\nstderr:\n{}",
+                    output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            return Ok(());
+        };
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        // A peer replica holds 45 GiB of a 100 GiB card; this client's own
+        // runtime base is the SM120 CUDA context.
+        let base = 586_416_128usize;
+        fixture.configure_memory_usage(&library, 7, 100 * GIB, 45 * GIB + base)?;
+        cuteafd_ffi::set_coordinator_gpu_budget(45 * GIB as u64)?;
+        if mode == "plain" {
+            // Non-MPS: the own sample is the raw physical sample, byte-identical.
+            library.cuda_set_device(7)?;
+            assert_eq!(library.cuda_own_memory_info()?, library.cuda_physical_memory_info()?);
+            return Ok(());
+        }
+        let cache = device_cache(&library, 7, 1000, Basis::Bytes)?;
+        cache.lock().unwrap().event_completion = true;
+        pending(&cache);
+        // This client's own free falls by 100 MiB; the peer's 45 GiB is unchanged.
+        observe_device_sampled(7, || Ok(((100 * GIB - base - 100 * MIB) as u64, (100 * GIB) as u64, 0, 0, 0)))?;
+        assert_eq!(cache.lock().unwrap().snapshot().charged, 100 * MIB as u64);
+        Ok(())
     }
 }

@@ -626,6 +626,192 @@ fn mps_client_budget_charges_only_its_own_memory() -> Result<()> {
     Ok(())
 }
 
+/// A peer replica allocating while this client
+/// instantiates a graph must not be booked to this client. The card-wide
+/// `cudaMemGetInfo` delta includes the peer's bytes; the per-process graph
+/// memory pool does not. Production: A's `need` spiked 1.64 GB during B's
+/// boot and every later capture was charged the peer's growth.
+#[test]
+fn mps_graph_charge_excludes_a_peer_allocation_during_instantiate() -> Result<()> {
+    const NAME: &str = "native_library_lifetime::mps_graph_charge_excludes_a_peer_allocation_during_instantiate";
+    const GIB: usize = 1 << 30;
+    let Some(mode) = std::env::var_os("CUTEAFD_MPS_GRAPH_CHILD") else {
+        // The ceiling and the MPS marker are process-wide: one child per mode.
+        for mode in ["mps", "plain"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args(["--exact", NAME, "--nocapture"]).env("CUTEAFD_MPS_GRAPH_CHILD", mode)
+                .env_remove("CUDA_MPS_PIPE_DIRECTORY");
+            if mode == "mps" { child.env("CUDA_MPS_PIPE_DIRECTORY", "/nonexistent/cuteafd-mps-fixture"); }
+            let output = child.output()?;
+            anyhow::ensure!(output.status.success(), "{mode} child failed; status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    };
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let configure = |device: i32, total: usize, used: usize, graph: usize| -> Result<()> {
+        // SAFETY: the CPU fixture's control export takes synthetic byte counts only.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32, usize, usize, usize)> =
+                library.lib.get(b"fixture_configure_memory")?;
+            configure(device, total, used, graph);
+        }
+        Ok(())
+    };
+    // A peer replica holds 45 GiB of a 100 GiB card; this client's graph is 1 GiB.
+    configure(0, 100 * GIB, 45 * GIB, GIB)?;
+    set_coordinator_gpu_budget(45 * GIB as u64)?;
+    let budget = 45 * GIB;
+    if mode == "plain" {
+        // Non-MPS: the card-wide delta is the only measure, unchanged. The
+        // peer's 45 GiB plus this client's 1 GiB graph exceeds the 45 GiB
+        // budget, so the capture is refused — exactly the bug the MPS path
+        // fixes by charging only this client's own bytes.
+        let error = unsafe { library.cuda_graph_end_capture(std::ptr::null_mut()) }
+            .expect_err("the card-wide delta charges the peer and exceeds the budget");
+        assert!(format!("{error:#}").contains("exceeds coordinator GPU budget"), "{error:#}");
+        return Ok(());
+    }
+    let own = budget - 586_416_128;
+    assert_eq!(library.cuda_memory_info()?, (own, budget), "the peer's 45 GiB is not this client's");
+    // A peer allocates 2 GiB while this client instantiates its 1 GiB graph.
+    // SAFETY: the CPU fixture's control export takes a synthetic byte count only.
+    unsafe {
+        let peer: Symbol<unsafe extern "C" fn(usize)> =
+            library.lib.get(b"fixture_peer_alloc_during_capture")?;
+        peer(2 * GIB);
+    }
+    // SAFETY: the CPU graph fixture accepts a null stream; the executable never launches.
+    let graph = unsafe { library.cuda_graph_end_capture(std::ptr::null_mut())? };
+    assert_eq!(library.cuda_memory_info()?, (own - GIB, budget),
+        "only this client's 1 GiB graph is charged, never the peer's 2 GiB");
+    // SAFETY: the graph above never launched.
+    unsafe { library.cuda_graph_exec_destroy(graph)? };
+    assert_eq!(library.cuda_memory_info()?, (own, budget), "a destroyed graph is released");
+    Ok(())
+}
+
+/// `cudaGraphMemAttrUsedMemCurrent` counts only graph
+/// alloc nodes, and our native code has none, so `CUgraphExec` instantiate and
+/// upload memory is invisible to it. NVML's per-PID `usedGpuMemory` measures
+/// this client's true driver VRAM; a peer's growth must never be charged.
+#[test]
+fn mps_nvml_charge_counts_own_used_and_excludes_peer() -> Result<()> {
+    const NAME: &str = "native_library_lifetime::mps_nvml_charge_counts_own_used_and_excludes_peer";
+    const GIB: usize = 1 << 30;
+    let Some(mode) = std::env::var_os("CUTEAFD_MPS_NVML_CHILD") else {
+        // The ceiling and the MPS marker are process-wide: one child per mode.
+        for mode in ["mps", "plain"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args(["--exact", NAME, "--nocapture"]).env("CUTEAFD_MPS_NVML_CHILD", mode)
+                .env_remove("CUDA_MPS_PIPE_DIRECTORY");
+            if mode == "mps" { child.env("CUDA_MPS_PIPE_DIRECTORY", "/nonexistent/cuteafd-mps-fixture"); }
+            let output = child.output()?;
+            anyhow::ensure!(output.status.success(), "{mode} child failed; status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    };
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let configure = |device: i32, total: usize, used: usize, graph: usize| -> Result<()> {
+        // SAFETY: the CPU fixture's control export takes synthetic byte counts only.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32, usize, usize, usize)> =
+                library.lib.get(b"fixture_configure_memory")?;
+            configure(device, total, used, graph);
+        }
+        Ok(())
+    };
+    // The graph pool reports 0: `cudaGraphMemAttrUsedMemCurrent` counts only
+    // graph alloc nodes, and our native code has none. The card-wide used is
+    // 45 GiB (a peer replica); this client's own NVML used is 2 GiB.
+    configure(0, 100 * GIB, 45 * GIB, 0)?;
+    set_coordinator_gpu_budget(45 * GIB as u64)?;
+    let budget = 45 * GIB;
+    if mode == "plain" {
+        // Non-MPS: every byte on the card is charged, exactly as before.
+        assert_eq!(library.cuda_memory_info()?, (0, budget));
+        return Ok(());
+    }
+    // NVML reports this process's own usedGpuMemory; the peer's 45 GiB is a
+    // different pid and never appears.
+    crate::nvml::set_test_used_bytes(2 * GIB as u64);
+    let own = |library: &NativeLibrary| -> Result<usize> {
+        let (free, total) = library.cuda_own_memory_info()?;
+        Ok(total - free)
+    };
+    let before = own(&library)?;
+    assert_eq!(library.graph_mem_used(0)?, 0, "cudaGraphMemAttrUsedMemCurrent sees no alloc nodes");
+    // A peer allocates 2 GiB while this client instantiates a graph; NVML's
+    // per-PID usedGpuMemory grows by this client's 1 GiB only.
+    // SAFETY: the CPU fixture's control export takes a synthetic byte count only.
+    unsafe {
+        let peer: Symbol<unsafe extern "C" fn(usize)> =
+            library.lib.get(b"fixture_peer_alloc_during_capture")?;
+        peer(2 * GIB);
+    }
+    crate::nvml::set_test_used_bytes(3 * GIB as u64);
+    // SAFETY: the CPU graph fixture accepts a null stream; the executable never launches.
+    let graph = unsafe { library.cuda_graph_end_capture(std::ptr::null_mut())? };
+    let after = own(&library)?;
+    assert_eq!(after - before, GIB, "the client charges its own +1 GiB, never the peer's +2 GiB");
+    assert_eq!(after, 3 * GIB, "NVML's own usedGpuMemory is the measured truth");
+    assert_eq!(library.graph_mem_used(0)?, 0, "the graph pool still reports no alloc nodes");
+    // SAFETY: the graph above never launched.
+    unsafe { library.cuda_graph_exec_destroy(graph)? };
+    Ok(())
+}
+
+/// A `systemctl daemon-reload` on a GPU host drops NVML
+/// in running containers. A lost handle must not silently charge zero: the
+/// client keeps its last measured value, the fallback is counted, and a fresh
+/// value is used once NVML answers again.
+#[test]
+fn mps_nvml_lost_handle_falls_back_to_last_good() -> Result<()> {
+    const NAME: &str = "native_library_lifetime::mps_nvml_lost_handle_falls_back_to_last_good";
+    const GIB: usize = 1 << 30;
+    let Some(_mode) = std::env::var_os("CUTEAFD_MPS_NVML_LOST_CHILD") else {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child.args(["--exact", NAME, "--nocapture"]).env("CUTEAFD_MPS_NVML_LOST_CHILD", "1")
+            .env("CUDA_MPS_PIPE_DIRECTORY", "/nonexistent/cuteafd-mps-fixture");
+        let output = child.output()?;
+        anyhow::ensure!(output.status.success(), "child failed; status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return Ok(());
+    };
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    // SAFETY: the CPU fixture's control export takes synthetic byte counts only.
+    unsafe {
+        let configure: Symbol<unsafe extern "C" fn(i32, usize, usize, usize)> =
+            library.lib.get(b"fixture_configure_memory")?;
+        configure(0, 100 * GIB, 45 * GIB, 0);
+    }
+    set_coordinator_gpu_budget(45 * GIB as u64)?;
+    let own = |library: &NativeLibrary| -> Result<usize> {
+        let (free, total) = library.cuda_own_memory_info()?;
+        Ok(total - free)
+    };
+    // A good read establishes the last measured value.
+    crate::nvml::set_test_used_bytes(2 * GIB as u64);
+    assert_eq!(own(&library)?, 2 * GIB);
+    let before = crate::nvml_lost_handle_count();
+    // A lost handle keeps the last measured value, never zero.
+    crate::nvml::set_test_used_bytes(crate::nvml::TEST_UNINITIALIZED);
+    assert_eq!(own(&library)?, 2 * GIB, "a lost handle keeps the last measured value");
+    assert_eq!(crate::nvml_lost_handle_count(), before + 1, "the lost-handle counter increments");
+    // A fresh value is used once NVML answers again.
+    crate::nvml::set_test_used_bytes(3 * GIB as u64);
+    assert_eq!(own(&library)?, 3 * GIB, "a fresh NVML value is used after re-init");
+    assert_eq!(crate::nvml_lost_handle_count(), before + 1, "a good read does not increment the counter");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn normal_drop_frees_pinned_staging_before_unloading_module() -> Result<()> {

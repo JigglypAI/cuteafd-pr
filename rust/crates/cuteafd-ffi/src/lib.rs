@@ -79,7 +79,7 @@ pub fn coordinator_gpu_budget() -> Option<cuteafd_core::serving_capacity::GpuMem
 /// A CUDA MPS client: the launcher exports CUDA_MPS_PIPE_DIRECTORY only for
 /// `MPS=on` (`scripts/launch/run-family.sh`). Under MPS cudaMemGetInfo is
 /// card-wide, so peer clients' bytes must not spend this client's budget.
-fn mps_client() -> bool {
+pub fn mps_client() -> bool {
     static CLIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CLIENT.get_or_init(|| std::env::var_os("CUDA_MPS_PIPE_DIRECTORY").is_some_and(|pipe| !pipe.is_empty()))
 }
@@ -89,10 +89,24 @@ fn mps_client() -> bool {
 struct MpsSelf {
     base: std::collections::BTreeMap<i32, u64>,
     graphs: std::collections::BTreeMap<usize, (i32, u64)>,
+    /// The last per-PID NVML `usedGpuMemory` this client measured, per device.
+    /// A lost NVML handle falls back to it instead of charging zero.
+    last_good: std::collections::BTreeMap<i32, u64>,
 }
 static MPS_SELF: Mutex<MpsSelf> = Mutex::new(MpsSelf {
     base: std::collections::BTreeMap::new(), graphs: std::collections::BTreeMap::new(),
+    last_good: std::collections::BTreeMap::new(),
 });
+
+/// How many times a per-PID NVML read failed and the client fell back to its
+/// last measured value. A `systemctl daemon-reload` on a GPU host drops NVML
+/// in running containers; a nonzero count means the charge is stale.
+static NVML_LOST_HANDLE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The lost-handle fallback count, for the daemon's `/v1/stats`.
+pub fn nvml_lost_handle_count() -> u64 {
+    NVML_LOST_HANDLE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A transferred executable keeps its measured bytes under the new handle.
 pub(crate) fn mps_graph_transfer(donor: usize, receiver: usize) {
@@ -1785,6 +1799,7 @@ native_symbols! {
     cuteafd_cuda_host_buffer_device_alias: CudaHostBufferDeviceAliasFn,
     cuteafd_free_host_buffer: FreeHostBufferFn,
     cuteafd_cuda_memory_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuteafdStatus,
+    cuteafd_cuda_graph_mem_used: unsafe extern "C" fn(i32, *mut usize) -> CuteafdStatus,
     cuteafd_cuda_get_device: unsafe extern "C" fn(*mut i32) -> CuteafdStatus,
     cuteafd_cuda_stream_device: unsafe extern "C" fn(*mut c_void, *mut i32) -> CuteafdStatus,
     cuteafd_cuda_set_device: unsafe extern "C" fn(i32) -> CuteafdStatus,
@@ -2716,16 +2731,53 @@ impl NativeLibrary {
         Ok((usize::try_from(effective.baseline_free_bytes)?, usize::try_from(effective.total_bytes)?))
     }
 
-    /// This MPS client's device bytes: ledger-tracked allocations and measured
-    /// owners, its runtime base, and its live graph executables. The base is
+    /// This client's own free/total device bytes, without the coordinator
+    /// ceiling. Under MPS the card-wide `cudaMemGetInfo` also holds peer
+    /// clients, so a growth observer fed it would charge a peer's allocations
+    /// to this client; this returns `total - own` instead. Outside budgeted
+    /// MPS it is the raw physical sample.
+    pub fn cuda_own_memory_info(&self) -> Result<(usize, usize)> {
+        let (free, total) = self.cuda_allocatable_memory_info()?;
+        if coordinator_gpu_budget().is_none() || !mps_client() { return Ok((free, total)) }
+        let device = self.cuda_get_device()?;
+        let own = self.mps_self_bytes(device, free, total)?;
+        Ok((usize::try_from((total as u64).saturating_sub(own))?, total))
+    }
+
+    /// This client's own live graph-executable bytes on the current device
+    /// (the sum of `MPS_SELF.graphs` entries owned by it). The CUDA graph
+    /// memory pool is per device and per process, so under MPS a peer client's
+    /// graph executables never appear here — unlike the card-wide
+    /// `cuda_allocatable_memory_info` delta, which also holds peer clients.
+    /// Exposed for the two-client MPS charge test; read-only.
+    pub fn mps_graph_bytes(&self) -> Result<usize> {
+        let device = self.cuda_get_device()?;
+        let state = MPS_SELF.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: u64 = state.graphs.values()
+            .filter(|(owner, _)| *owner == device)
+            .map(|(_, bytes)| bytes)
+            .sum();
+        Ok(usize::try_from(bytes)?)
+    }
+
+    /// This client's own graph memory pool usage on `device` (bytes), from
+    /// `cudaGraphMemAttrUsedMemCurrent`. Exposed for the real-CUDA test that
+    /// proves the attribute is blind to `CUgraphExec` instantiate/upload memory.
+    pub fn cuda_graph_mem_used(&self, device: i32) -> Result<usize> {
+        self.graph_mem_used(device)
+    }
+
+    /// This MPS client's device bytes: NVML's per-PID `usedGpuMemory` when it
+    /// answers, else the tracked floor (ledger-tracked allocations and measured
+    /// owners, its runtime base, and its live graph executables). The base is
     /// the card's untracked residual at this client's first sample, capped at
     /// the probe-measured CUDA context for the arch: a peer-free card yields
-    /// the real context, a peer-held card the probe bound. Loaded code beyond
-    /// the context is reserved by the planner's code allowance and cuBLAS by
-    /// its owners, as without MPS. Untracked bytes no rust site measures
-    /// (native-internal graphs) are not charged here; the MPS driver's
-    /// CUDA_MPS_PINNED_DEVICE_MEM_LIMIT (the launcher sets it to this same
-    /// cap) and the physical clamp still bound the client.
+    /// the real context, a peer-held card the probe bound. NVML measures the
+    /// `CUgraphExec` instantiate/upload memory that
+    /// `cudaGraphMemAttrUsedMemCurrent` never sees; the floor still covers a
+    /// sample NVML cannot answer, and a lost handle keeps the last measured
+    /// value. The MPS driver's CUDA_MPS_PINNED_DEVICE_MEM_LIMIT (the launcher
+    /// sets it to this same cap) and the physical clamp still bound the client.
     fn mps_self_bytes(&self, device: i32, free: usize, total: usize) -> Result<u64> {
         use memory_ledger::Space;
         let tracked = (memory_ledger::current_bytes(Space::Device, device)
@@ -2746,24 +2798,88 @@ impl NativeLibrary {
             }
         };
         let graphs: u64 = state.graphs.values().filter(|(owner, _)| *owner == device).map(|(_, bytes)| bytes).sum();
-        Ok(tracked + base + graphs)
+        let floor = tracked + base + graphs;
+        // NVML's per-PID `usedGpuMemory` measures this client's true driver
+        // VRAM, including `CUgraphExec` instantiate/upload memory that
+        // `cudaGraphMemAttrUsedMemCurrent` never sees. It is the measured
+        // truth; the tracked floor still covers a sample NVML cannot answer.
+        match self.nvml_used_bytes(device) {
+            Ok(Some(used)) => {
+                state.last_good.insert(device, used);
+                Ok(used.max(floor))
+            }
+            Ok(None) => Ok(floor),
+            Err(error) => {
+                // A lost NVML handle must not silently charge zero: keep the
+                // last measured value and surface the fallback.
+                let last_good = state.last_good.get(&device).copied().unwrap_or(0);
+                NVML_LOST_HANDLE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(device, %error, last_good_bytes = last_good,
+                    "NVML per-PID usedGpuMemory unavailable; charging the last measured value");
+                Ok(floor.max(last_good))
+            }
+        }
     }
 
-    /// Card-wide usage before an MPS client instantiates a graph executable
-    /// (callers hold `GPU_BUDGET_ALLOCATION`); `None` outside budgeted MPS.
+    /// This process's own `usedGpuMemory` from NVML, or `None` when NVML cannot
+    /// answer. Under a real-GPU MPS client a missing NVML is an error: charging
+    /// zero would hide the client's true VRAM. A lost handle is re-initialized
+    /// once and retried.
+    fn nvml_used_bytes(&self, device: i32) -> Result<Option<u64>> {
+        #[cfg(test)]
+        if let Some(result) = nvml::test_used_bytes() {
+            return match result {
+                Ok(used) => Ok(used),
+                Err(error) if error.downcast_ref::<nvml::NvmlCallError>()
+                    .is_some_and(nvml::NvmlCallError::is_lost_handle) => {
+                    nvml::test_reinit()?;
+                    nvml::test_used_bytes().unwrap_or(Ok(None))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        let Some(pci) = self.cuda_device_pci_bus_id(device) else { return Ok(None) };
+        let nvml = nvml::shared()?;
+        let pid = std::process::id();
+        match nvml.process_used_bytes(&pci, pid) {
+            Ok(used) => Ok(used.filter(|bytes| *bytes != nvml::VALUE_NOT_AVAILABLE)),
+            Err(error) if error.downcast_ref::<nvml::NvmlCallError>()
+                .is_some_and(nvml::NvmlCallError::is_lost_handle) => {
+                nvml.reinit()?;
+                let used = nvml.process_used_bytes(&pci, pid)?;
+                Ok(used.filter(|bytes| *bytes != nvml::VALUE_NOT_AVAILABLE))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// This client's own graph memory pool usage on `device` (bytes). The
+    /// graph pool is per device and per process, so under MPS a peer client's
+    /// graph executables never appear here — unlike the card-wide
+    /// `cuda_allocatable_memory_info` delta, which also holds peer clients.
+    fn graph_mem_used(&self, device: i32) -> Result<usize> {
+        let query = self.cuteafd_cuda_graph_mem_used()?;
+        let mut used = 0usize;
+        self.status_to_result("cuteafd_cuda_graph_mem_used", unsafe { query(device, &mut used) })?;
+        Ok(used)
+    }
+
+    /// This client's own graph pool usage before it instantiates a graph
+    /// executable (callers hold `GPU_BUDGET_ALLOCATION`); `None` outside
+    /// budgeted MPS.
     fn mps_graph_before(&self) -> Result<Option<(i32, usize)>> {
         if coordinator_gpu_budget().is_none() || !mps_client() { return Ok(None) }
-        let (free, total) = self.cuda_allocatable_memory_info()?;
-        Ok(Some((self.cuda_get_device()?, total.saturating_sub(free))))
+        let device = self.cuda_get_device()?;
+        Ok(Some((device, self.graph_mem_used(device)?)))
     }
 
-    /// Books the executable's measured growth as this client's own until it is
-    /// destroyed. A peer allocating in the same instant is charged here
-    /// (conservative); the budget check that follows sees the booked bytes.
+    /// Books the executable's own growth in this client's graph pool until it
+    /// is destroyed. The pool is per process, so a peer allocating in the same
+    /// instant is never charged here; the budget check that follows sees only
+    /// this client's bytes.
     fn mps_graph_book(&self, before: Option<(i32, usize)>, exec: *mut c_void) -> Result<()> {
         let Some((device, used)) = before else { return Ok(()) };
-        let (free, total) = self.cuda_allocatable_memory_info()?;
-        let bytes = total.saturating_sub(free).saturating_sub(used) as u64;
+        let bytes = self.graph_mem_used(device)?.saturating_sub(used) as u64;
         MPS_SELF.lock().unwrap_or_else(|e| e.into_inner()).graphs.insert(exec as usize, (device, bytes));
         Ok(())
     }

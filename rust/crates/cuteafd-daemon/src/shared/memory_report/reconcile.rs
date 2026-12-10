@@ -523,7 +523,12 @@ pub(crate) fn capture(stage: &str) {
     let remote_arena_samples = snapshot_remote_arenas_by_rank();
     let graph_samples = crate::shared::decode_graph::device::snapshots();
     let Some(mut value) = capture_with_remote_arenas(stage, &inputs, &worker_samples, &remote_arena_samples,
-        &memory_ledger::fault::device_memory_observer,
+        // Under MPS the card-wide observer also holds peer clients; use this
+        // client's own sample, the same space as the graph observer.
+        &|device| match crate::shared::decode_graph::device::own_memory_sample(device) {
+            Some((free, total)) => Ok(Some((free as usize, total as usize, 0))),
+            None => memory_ledger::fault::device_memory_observer(device),
+        },
         &|device, sample| sample.and_then(|(free, total, _)| {
             crate::shared::decode_graph::device::refreshed_arena(device, free as u64, total as u64)
         }).or_else(|| graph_samples.iter().find(|sample| sample.device == device)

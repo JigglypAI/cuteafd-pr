@@ -261,6 +261,10 @@ cuteafd_status_t cuteafd_native_version(char* out, size_t out_len);
 cuteafd_status_t cuteafd_cuda_device_info(int device_id, cuteafd_cuda_device_info_t* out);
 // Current CUDA device's available and total memory, including other processes.
 cuteafd_status_t cuteafd_cuda_memory_info(size_t* free_bytes, size_t* total_bytes);
+// This process's CUDA graph memory pool usage on `device` (bytes). Under CUDA
+// MPS each client has its own graph pool, so this is the client's own graph
+// arena, not the card-wide cudaMemGetInfo delta that also holds peer clients.
+cuteafd_status_t cuteafd_cuda_graph_mem_used(int device_id, size_t* used_bytes);
 // Device selection is host-thread-local. Restore it before yielding a task.
 cuteafd_status_t cuteafd_cuda_get_device(int* device_id);
 // Query a live stream independently of the calling thread's current device.
