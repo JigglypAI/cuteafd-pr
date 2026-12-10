@@ -867,11 +867,17 @@ pub fn plan_spark_remote_arenas(
 /// Resolves `ENGRAM_PLACEMENT=auto|local|spark` against a HostCache-first [`SparkRemoteArenaPlan`]
 /// and optional two-phase cluster commit decision for `remote-arena/engram` (Decision #163 A2).
 ///
-/// When HostCache reservation leaves insufficient Spark RAM for the full Engram grant:
-/// - HostCache retains its full grant in `spark_plan.kv`.
-/// - `ENGRAM_PLACEMENT=auto` falls back cleanly to `local` with the HostCache-shortfall reason.
-/// - `ENGRAM_PLACEMENT=spark` refuses startup fail-closed with a clear error naming the short rank
-///   and remaining bytes after HostCache.
+/// Precedence of `unavailable_reason`:
+/// - When `spark_plan.engram` is `SparkEngramPlan::Granted` (Spark RAM capacity fits after
+///   HostCache), `unavailable_reason` is forwarded to [`resolve_engram_placement`] and used when
+///   `engram_commit` is `None`.
+/// - When `spark_plan.engram` is `SparkEngramPlan::Insufficient`,
+///   `spark_plan.engram_unavailable_reason()` always takes precedence (ignoring `unavailable_reason`
+///   and any stale `engram_commit`) so the HostCache-shortfall diagnosis is always surfaced:
+///   - HostCache retains its full grant in `spark_plan.kv`.
+///   - `ENGRAM_PLACEMENT=auto` falls back cleanly to `local` with the HostCache-shortfall reason.
+///   - `ENGRAM_PLACEMENT=spark` refuses startup fail-closed with a clear error naming the short rank
+///     and remaining bytes after HostCache.
 pub fn resolve_engram_placement_for_spark_plan(
     requested: cuteafd_core::remote_arena::EngramPlacementMode,
     engram_warm: bool,

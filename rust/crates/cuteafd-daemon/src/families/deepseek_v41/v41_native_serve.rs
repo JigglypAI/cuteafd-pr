@@ -418,6 +418,85 @@ fn resolve_live_spark_engram_outcome<
     }
 }
 
+/// Enforces that a deferred Spark admission wait on a local-Engram launch (`!spark_engram_active`)
+/// returned `CompletedEngramAdmission::Inactive`. If an invariant violation ever returns an active
+/// Remote Engram admission (`SparkNestPushed` or `CoordinatorRdmaWrite`), issues a best-effort
+/// `discard_prepopulated` release across all resolvable Spark peers before failing closed so zero
+/// Spark Engram arenas can leak (Review `#1734 Important #1`).
+fn ensure_inactive_spark_engram_admission(
+    peers: &[std::net::SocketAddr],
+    completed: crate::shared::placement::CompletedEngramAdmission,
+) -> Result<()> {
+    ensure_inactive_spark_engram_admission_with(
+        peers,
+        completed,
+        cuteafd_transport::worker_selection::peer_worker_session_id,
+    )
+}
+
+fn ensure_inactive_spark_engram_admission_with(
+    peers: &[std::net::SocketAddr],
+    completed: crate::shared::placement::CompletedEngramAdmission,
+    mut lookup_session_id: impl FnMut(std::net::SocketAddr) -> Result<Option<u64>>,
+) -> Result<()> {
+    use crate::shared::placement::CompletedEngramAdmission;
+    match completed {
+        CompletedEngramAdmission::Inactive => Ok(()),
+        CompletedEngramAdmission::Declined { reason } => {
+            anyhow::bail!(
+                "Spark admission returned Declined Remote Engram while admission kept Engram local: {reason}"
+            );
+        }
+        CompletedEngramAdmission::SparkNestPushed { .. }
+        | CompletedEngramAdmission::CoordinatorRdmaWrite { .. } => {
+            let reason = "unexpected active Remote Engram while admission kept Engram local";
+            let mut control_peers = Vec::with_capacity(peers.len());
+            let mut cleanup_errors = Vec::new();
+            for (rank, &addr) in peers.iter().enumerate() {
+                match lookup_session_id(addr) {
+                    Ok(Some(worker_session_id)) => {
+                        control_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
+                            rank,
+                            addr,
+                            worker_session_id,
+                        });
+                    }
+                    Ok(None) => cleanup_errors.push(format!(
+                        "Spark rank {rank} ({addr}) has no sealed worker_session_id"
+                    )),
+                    Err(err) => cleanup_errors.push(format!(
+                        "Spark rank {rank} ({addr}) session lookup failed: {err:#}"
+                    )),
+                }
+            }
+            if !control_peers.is_empty() {
+                if let Err(release_err) =
+                    cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
+                        &control_peers,
+                        cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
+                        reason,
+                        true,
+                        cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
+                    )
+                {
+                    cleanup_errors.push(format!("release failed: {release_err}"));
+                }
+            }
+            if cleanup_errors.is_empty() {
+                anyhow::bail!(
+                    "Spark admission returned active Remote Engram while admission kept Engram local"
+                );
+            } else {
+                anyhow::bail!(
+                    "Spark admission returned active Remote Engram while admission kept Engram local \
+                     (best-effort Engram release incomplete: {})",
+                    cleanup_errors.join("; ")
+                );
+            }
+        }
+    }
+}
+
 /// The Engram pipeline both V4.1 layouts serve: host staging for
 /// the prefill units and the decode lanes (admitted against host
 /// memory), the admitted scale or whole-table preload (or wired Spark
@@ -914,13 +993,8 @@ fn worker(
             !pool.host.spark_engram_active,
             "Spark admission still pending while Spark Engram is active"
         );
-        ensure!(
-            matches!(
-                pending.wait_with_engram_admission()?,
-                crate::shared::placement::CompletedEngramAdmission::Inactive
-            ),
-            "Spark admission returned active Remote Engram while admission kept Engram local"
-        );
+        let completed = pending.wait_with_engram_admission()?;
+        ensure_inactive_spark_engram_admission(&args.peers, completed)?;
     }
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each
@@ -1624,5 +1698,87 @@ mod tests {
             ]).args;
             super::normalize_serving(&mut ok).unwrap_or_else(|e| panic!("value={value} failed: {e:#}"));
         }
+    }
+
+    /// Review #1734 Important #1: unexpected active Remote Engram admission on a local-Engram launch
+    /// must release prepopulated Spark Engram arenas (`0` retained THP bytes) before failing closed;
+    /// `Inactive` succeeds and `Declined` fails cleanly without issuing a release.
+    #[test]
+    fn inactive_spark_engram_guard_releases_unexpected_active_arenas() -> anyhow::Result<()> {
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        use crate::shared::placement::CompletedEngramAdmission;
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES,
+        };
+        use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpHostArena};
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
+        };
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::sync::Arc;
+
+        super::ensure_inactive_spark_engram_admission_with(
+            &[],
+            CompletedEngramAdmission::Inactive,
+            |_| panic!("Inactive must not query worker_session_id"),
+        )?;
+
+        let declined_err = super::ensure_inactive_spark_engram_admission_with(
+            &[],
+            CompletedEngramAdmission::Declined {
+                reason: "already declined".into(),
+            },
+            |_| panic!("Declined already released arenas and must not query worker_session_id"),
+        )
+        .expect_err("Declined must still fail on inactive-only path");
+        assert!(
+            format!("{declined_err:#}").contains("Declined Remote Engram"),
+            "{declined_err:#}"
+        );
+
+        let cols: [&[u64]; 2] = [&[16, 16], &[16, 16]];
+        let col_map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+        let rank_bytes = col_map.per_rank_arena_bytes();
+        let thp_before = unregistered_thp_bytes();
+        let fabric = MockControlFabric::new();
+        let prepop0 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            rank_bytes,
+            &SyntheticThpSystem,
+        )?;
+        assert_eq!(unregistered_thp_bytes(), thp_before + rank_bytes as u64);
+        let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7400,
+            fabric.responder_driver(0, false),
+            Some(prepop0),
+        )));
+        assert!(s0.host.has_prepopulated_engram());
+
+        let err = super::ensure_inactive_spark_engram_admission_with(
+            &[s0.addr],
+            CompletedEngramAdmission::SparkNestPushed {
+                column_map: col_map,
+            },
+            |addr| Ok((addr == s0.addr).then_some(7400)),
+        )
+        .expect_err("unexpected SparkNestPushed must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unexpected active Remote Engram")
+                || msg.contains("returned active Remote Engram"),
+            "{msg}"
+        );
+        assert!(
+            !s0.host.has_prepopulated_engram(),
+            "unexpected SparkNestPushed must discard prepopulated THP arena before returning Err"
+        );
+        assert_eq!(
+            unregistered_thp_bytes(),
+            thp_before,
+            "all prepopulated THP bytes must be unmapped before returning Err"
+        );
+        drop(s0);
+        Ok(())
     }
 }

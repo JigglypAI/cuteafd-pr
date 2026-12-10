@@ -673,27 +673,54 @@ fn discard_accepted_engram_ranks(
             .or_insert(candidate.worker_session_id);
     }
     let mut control_peers = Vec::with_capacity(unique.len());
+    let mut unresolved = Vec::new();
     for (rank, observed_sid) in unique {
-        let addr = *peers
+        let resolved = peers
             .get(rank)
-            .with_context(|| format!("missing peer address for accepted rank {rank}"))?;
-        let sid = resolve_peer_session_id(selection, rank, addr, observed_sid)?.with_context(
-            || format!("missing sealed worker_session_id for accepted rank {rank} ({addr})"),
-        )?;
-        control_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
-            rank,
-            addr,
-            worker_session_id: sid,
-        });
+            .copied()
+            .with_context(|| format!("missing peer address for accepted rank {rank}"))
+            .and_then(|addr| {
+                resolve_peer_session_id(selection, rank, addr, observed_sid)?
+                    .with_context(|| {
+                        format!("missing sealed worker_session_id for accepted rank {rank} ({addr})")
+                    })
+                    .map(|sid| (addr, sid))
+            });
+        match resolved {
+            Ok((addr, sid)) => {
+                control_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
+                    rank,
+                    addr,
+                    worker_session_id: sid,
+                });
+            }
+            Err(err) => unresolved.push(format!("{err:#}")),
+        }
     }
-    cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
-        &control_peers,
-        cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
-        reason,
-        true,
-        cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
-    )
-    .map_err(anyhow::Error::from)
+    let release_err = if !control_peers.is_empty() {
+        cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
+            &control_peers,
+            cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
+            reason,
+            true,
+            cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
+        )
+        .err()
+    } else {
+        None
+    };
+    match (release_err, unresolved.is_empty()) {
+        (None, true) => Ok(()),
+        (Some(release_err), true) => Err(anyhow::Error::from(release_err)),
+        (None, false) => anyhow::bail!(
+            "could not release accepted Engram ranks: {}",
+            unresolved.join("; ")
+        ),
+        (Some(release_err), false) => Err(anyhow::Error::from(release_err).context(format!(
+            "could not release all accepted Engram ranks (unresolved: {})",
+            unresolved.join("; ")
+        ))),
+    }
 }
 
 fn cleanup_engram_after_wait_failure(
@@ -710,12 +737,16 @@ fn cleanup_engram_after_wait_failure(
             .filter(|rank| !observed_ranks.contains(rank))
             .collect();
         if !missing_ranks.is_empty() {
+            // The original `PendingModelAdmission` handle is already consumed and cancelled after
+            // admission failure; post-failure recovery uses a fresh bounded cancel handle.
+            let probe_cancel = cuteafd_transport::worker_selection::AdmissionCancel::default();
             let probed = cuteafd_transport::worker_selection::probe_ready_replies_bounded(
                 peers,
                 selection,
                 &missing_ranks,
                 ENGRAM_CLEANUP_PROBE_TIMEOUT
                     .min(cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE),
+                &probe_cancel,
             );
             for reply in probed {
                 observed_ranks.insert(reply.rank);
@@ -2232,6 +2263,174 @@ mod tests {
             );
             let _ = t1.join();
             drop(p0);
+        }
+
+        Ok(())
+    }
+
+    /// Review #1734 Important #4: `discard_accepted_engram_ranks` must NOT short-circuit when one
+    /// accepted rank lacks a peer address or sealed `worker_session_id`; every resolvable rank's
+    /// prepopulated THP arena MUST still be unmapped (`0` retained bytes) while still returning an
+    /// `Err` naming the unresolved rank (and preserving both errors if release also fails).
+    #[test]
+    fn discard_accepted_engram_ranks_releases_resolvable_ranks_when_sibling_unresolved() -> Result<()> {
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES,
+        };
+        use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpHostArena};
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
+        };
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::sync::Arc;
+
+        let cols: [&[u64]; 2] = [&[16, 16], &[16, 16]];
+        let col_map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+        let rank_bytes = col_map.per_rank_arena_bytes();
+        let plan = idle_plan()?;
+        assert!(plan.selection.expected_worker_sessions().is_none());
+        let thp_before = unregistered_thp_bytes();
+
+        // 1. Rank 0 resolvable, rank 1 missing peer address.
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            assert_eq!(unregistered_thp_bytes(), thp_before + rank_bytes as u64);
+
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7300,
+                fabric.responder_driver(0, false),
+                Some(prepop0),
+            )));
+            assert!(s0.host.has_prepopulated_engram());
+
+            let err = discard_accepted_engram_ranks(
+                &[s0.addr],
+                &plan.selection,
+                &[
+                    EngramCleanupCandidate {
+                        rank: 0,
+                        worker_session_id: Some(7300),
+                    },
+                    EngramCleanupCandidate {
+                        rank: 1,
+                        worker_session_id: None,
+                    },
+                ],
+                "test missing peer address for rank 1",
+            )
+            .expect_err("missing peer address for rank 1 must still return Err");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rank 1") && msg.contains("missing peer address"),
+                "expected missing peer address error naming rank 1, got: {msg}"
+            );
+            assert!(
+                !s0.host.has_prepopulated_engram(),
+                "rank 0 prepopulated Engram arena must still be unmapped when rank 1 has no peer address"
+            );
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "rank 0 THP bytes must be fully unmapped (0 retained bytes)"
+            );
+            drop(s0);
+        }
+
+        // 2. Rank 0 resolvable, rank 1 has peer address but lacks a sealed worker_session_id.
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            assert_eq!(unregistered_thp_bytes(), thp_before + rank_bytes as u64);
+
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7301,
+                fabric.responder_driver(0, false),
+                Some(prepop0),
+            )));
+            let unsealed_rank1 = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let unsealed_addr1 = unsealed_rank1.local_addr()?;
+
+            let err = discard_accepted_engram_ranks(
+                &[s0.addr, unsealed_addr1],
+                &plan.selection,
+                &[
+                    EngramCleanupCandidate {
+                        rank: 0,
+                        worker_session_id: Some(7301),
+                    },
+                    EngramCleanupCandidate {
+                        rank: 1,
+                        worker_session_id: None,
+                    },
+                ],
+                "test missing sealed worker_session_id for rank 1",
+            )
+            .expect_err("missing sealed worker_session_id for rank 1 must still return Err");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rank 1") && msg.contains("missing sealed worker_session_id"),
+                "expected missing session_id error naming rank 1, got: {msg}"
+            );
+            assert!(
+                !s0.host.has_prepopulated_engram(),
+                "rank 0 prepopulated Engram arena must still be unmapped when rank 1 lacks worker_session_id"
+            );
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "rank 0 THP bytes must be fully unmapped (0 retained bytes)"
+            );
+            drop(unsealed_rank1);
+            drop(s0);
+        }
+
+        // 3. Both release error (wrong session_id on rank 0) AND unresolved rank 1 are preserved.
+        {
+            let fabric = MockControlFabric::new();
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7302,
+                fabric.responder_driver(0, false),
+                None,
+            )));
+            let err = discard_accepted_engram_ranks(
+                &[s0.addr],
+                &plan.selection,
+                &[
+                    EngramCleanupCandidate {
+                        rank: 0,
+                        worker_session_id: Some(9999),
+                    },
+                    EngramCleanupCandidate {
+                        rank: 1,
+                        worker_session_id: None,
+                    },
+                ],
+                "test combined release and unresolved error",
+            )
+            .expect_err("combined release + unresolved failure must return Err");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rank 1") && msg.contains("missing peer address"),
+                "expected unresolved rank 1 context preserved, got: {msg}"
+            );
+            assert!(
+                msg.contains("session") || msg.contains("7302") || msg.contains("9999"),
+                "expected rank 0 release error preserved alongside unresolved rank 1, got: {msg}"
+            );
+            drop(s0);
         }
 
         Ok(())

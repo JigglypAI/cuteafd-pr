@@ -1603,7 +1603,6 @@ pub struct RankAdmissionReply {
 
 fn parse_ready_reply(
     rank: usize,
-    peer: SocketAddr,
     selection: &WorkerSelection,
     digest: &str,
     line: &[u8],
@@ -1627,7 +1626,6 @@ fn parse_ready_reply(
         );
     }
     validate_admission_response(selection, rank, ready.admission.as_ref())?;
-    let _ = peer;
     Ok((ready.admission, ready.worker_session_id))
 }
 
@@ -1637,15 +1635,18 @@ fn probe_one_ready_reply(
     selection: &WorkerSelection,
     digest: &str,
     deadline: Instant,
+    cancel: &AdmissionCancel,
 ) -> Option<RankAdmissionReply> {
+    if cancel.check().is_err() {
+        return None;
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return None;
     }
-    let cancel = AdmissionCancel::default();
     let timeout_ms = u64::try_from(remaining.as_millis()).ok()?.max(1);
     let (stream, _) =
-        connect_and_start(peer, rank, selection, remaining, timeout_ms, &cancel, None).ok()?;
+        connect_and_start(peer, rank, selection, remaining, timeout_ms, cancel, None).ok()?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return None;
@@ -1653,7 +1654,7 @@ fn probe_one_ready_reply(
     stream.set_read_timeout(Some(remaining)).ok()?;
     let line = read_control_line(&stream, None).ok()?;
     let (report, worker_session_id) =
-        parse_ready_reply(rank, peer, selection, digest, &line).ok()?;
+        parse_ready_reply(rank, selection, digest, &line).ok()?;
     report.map(|report| RankAdmissionReply {
         rank,
         peer,
@@ -1670,8 +1671,9 @@ pub fn probe_ready_replies_bounded(
     selection: &WorkerSelection,
     ranks: &[usize],
     timeout: Duration,
+    cancel: &AdmissionCancel,
 ) -> Vec<RankAdmissionReply> {
-    if ranks.is_empty() || timeout.is_zero() {
+    if cancel.check().is_err() || ranks.is_empty() || timeout.is_zero() {
         return Vec::new();
     }
     let Ok(digest) = selection.digest() else {
@@ -1687,11 +1689,25 @@ pub fn probe_ready_replies_bounded(
             .filter_map(|rank| peers.get(rank).copied().map(|peer| (rank, peer)))
             .map(|(rank, peer)| {
                 let digest = digest.as_str();
-                scope.spawn(move || probe_one_ready_reply(rank, peer, selection, digest, deadline))
+                (
+                    rank,
+                    scope.spawn(move || {
+                        probe_one_ready_reply(rank, peer, selection, digest, deadline, cancel)
+                    }),
+                )
             })
             .collect();
         jobs.into_iter()
-            .filter_map(|job| job.join().ok().flatten())
+            .filter_map(|(rank, job)| match job.join() {
+                Ok(reply) => reply,
+                Err(_) => {
+                    tracing::warn!(
+                        rank,
+                        "worker selection recovery probe panicked; reply unavailable"
+                    );
+                    None
+                }
+            })
             .collect()
     })
 }
@@ -1756,6 +1772,7 @@ impl PendingModelAdmission {
         };
         let peers = &self.peers;
         let selection = &self.selection;
+        let cancel = &self.cancel;
         let streams = std::mem::take(&mut self.streams);
         let _ = std::mem::take(&mut self.sent);
         std::thread::scope(|scope| {
@@ -1766,13 +1783,16 @@ impl PendingModelAdmission {
                     let peer = peers[rank];
                     let digest = digest.as_str();
                     scope.spawn(move || -> Option<RankAdmissionReply> {
+                        if cancel.check().is_err() {
+                            return None;
+                        }
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
                             return None;
                         }
                         if stream.set_read_timeout(Some(remaining)).is_ok() {
                             if let Ok(line) = read_control_line(&stream, None) {
-                                match parse_ready_reply(rank, peer, selection, digest, &line) {
+                                match parse_ready_reply(rank, selection, digest, &line) {
                                     Ok((Some(report), worker_session_id)) => {
                                         return Some(RankAdmissionReply {
                                             rank,
@@ -1791,12 +1811,22 @@ impl PendingModelAdmission {
                         // If the push driver shut down the initial stream after a worker had
                         // already acknowledged and entered its serving loop, one bounded reconnect
                         // probe recovers its `ModelAdmissionResponse` and `worker_session_id`.
-                        probe_one_ready_reply(rank, peer, selection, digest, deadline)
+                        probe_one_ready_reply(rank, peer, selection, digest, deadline, cancel)
                     })
                 })
                 .collect();
             jobs.into_iter()
-                .filter_map(|job| job.join().ok().flatten())
+                .enumerate()
+                .filter_map(|(rank, job)| match job.join() {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        tracing::warn!(
+                            rank,
+                            "worker selection recovery probe panicked; reply unavailable"
+                        );
+                        None
+                    }
+                })
                 .collect()
         })
     }
@@ -4070,6 +4100,96 @@ mod tests {
 
         push_report.remote_engram = RemoteEngramAdmissionOutcome::NotRequested;
         assert!(validate_admission_response(&push_sel, 0, Some(&push_report)).is_err());
+        Ok(())
+    }
+
+    /// Review #1734 Important #2: recovery probes in `probe_ready_replies_bounded` and
+    /// `PendingModelAdmission::collect_ready_replies_bounded` thread the caller/owner
+    /// `AdmissionCancel` so cancellation wakes stalled probe reads immediately instead of waiting
+    /// out the full probe timeout.
+    #[test]
+    fn recovery_probes_honor_admission_cancel_immediately() -> Result<()> {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let selection = admission_selection();
+        let long_timeout = Duration::from_secs(30);
+        let prompt = Duration::from_secs(5);
+
+        // 1. Direct `probe_ready_replies_bounded` wakes promptly when `cancel` fires.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let peer = listener.local_addr()?;
+            let cancel = AdmissionCancel::default();
+            let cancel_trigger = cancel.clone();
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                receive_worker_selection(&stream, 0, long_timeout)?;
+                accepted_tx.send(())?;
+                stream.set_read_timeout(Some(prompt))?;
+                // Keep socket open without replying until cancellation closes it.
+                let _ = stream.read(&mut [0u8; 1]);
+                Ok(())
+            });
+            let canceller = std::thread::spawn(move || {
+                accepted_rx.recv_timeout(prompt).expect("probe reached worker");
+                cancel_trigger.cancel();
+            });
+            let started = Instant::now();
+            let replies = probe_ready_replies_bounded(&[peer], &selection, &[0], long_timeout, &cancel);
+            assert!(replies.is_empty());
+            assert!(
+                started.elapsed() < prompt,
+                "probe_ready_replies_bounded ignored AdmissionCancel and blocked {:?}",
+                started.elapsed()
+            );
+            canceller.join().unwrap();
+            worker.join().unwrap()?;
+        }
+
+        // 2. `PendingModelAdmission::collect_ready_replies_bounded` reconnect probe wakes promptly
+        //    when the owner's `cancellation_handle()` fires.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let peer = listener.local_addr()?;
+            let (reconnected_tx, reconnected_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<()> {
+                // First connection (from `start_model_admission`): accept, read Start, and close
+                // immediately to force `collect_ready_replies_bounded` into its reconnect probe.
+                let (first, _) = listener.accept()?;
+                receive_worker_selection(&first, 0, long_timeout)?;
+                drop(first);
+
+                // Second connection (the reconnect probe): accept, read Start, hold open silently
+                // until `cancellation_handle().cancel()` shuts it down.
+                let (mut second, _) = listener.accept()?;
+                receive_worker_selection(&second, 0, long_timeout)?;
+                reconnected_tx.send(())?;
+                second.set_read_timeout(Some(prompt))?;
+                let _ = second.read(&mut [0u8; 1]);
+                Ok(())
+            });
+            let pending = start_model_admission(&[peer], &selection, long_timeout)?;
+            let cancel = pending.cancellation_handle();
+            let canceller = std::thread::spawn(move || {
+                reconnected_rx
+                    .recv_timeout(prompt)
+                    .expect("reconnect probe reached worker");
+                cancel.cancel();
+            });
+            let started = Instant::now();
+            let replies = pending.collect_ready_replies_bounded(long_timeout);
+            assert!(replies.is_empty());
+            assert!(
+                started.elapsed() < prompt,
+                "collect_ready_replies_bounded reconnect probe ignored AdmissionCancel and blocked {:?}",
+                started.elapsed()
+            );
+            canceller.join().unwrap();
+            worker.join().unwrap()?;
+        }
+
         Ok(())
     }
 }
