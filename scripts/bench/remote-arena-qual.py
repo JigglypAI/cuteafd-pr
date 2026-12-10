@@ -7242,11 +7242,141 @@ def _pgid_alive(pgid: int) -> bool:
         return False
 
 
-def _clear_pgid_if_empty(pgid: int | None) -> int | None:
-    """Drops a captured dedicated PGID only once the kernel confirms zero members remain."""
-    if pgid is not None and not _pgid_alive(pgid):
+def _pgid_has_live_members(pgid: int, *, exclude_pid: int | None = None) -> bool:
+    """Checks if a process group has any non-zombie members (optionally excluding an unreaped leader PID)."""
+    if not _pgid_alive(pgid):
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in os.scandir(proc_root):
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if exclude_pid is not None and pid == exclude_pid:
+                    continue
+                try:
+                    if os.getpgid(pid) != pgid:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    stat_text = (proc_root / entry.name / "stat").read_text(encoding="utf-8", errors="replace")
+                    rparen = stat_text.rfind(")")
+                    if rparen != -1:
+                        state_fields = stat_text[rparen + 2 :].split()
+                        if state_fields and state_fields[0] == "Z":
+                            continue
+                except OSError:
+                    continue
+                return True
+            return False
+        except OSError:
+            pass
+    return _pgid_alive(pgid)
+
+
+def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
+    """Waits for a real subprocess to exit without reaping it (Linux pidfd_open), pinning its PID/PGID.
+
+    Returns True if exited, False if timed out, or None if pidfd_open is unavailable (e.g. mocks).
+    """
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pid = getattr(proc, "pid", None)
+    if not callable(pidfd_open) or not isinstance(proc, subprocess.Popen) or not isinstance(pid, int) or pid <= 0:
         return None
-    return pgid
+    if getattr(proc, "returncode", None) is not None:
+        return None
+    try:
+        pfd = pidfd_open(pid, 0)
+    except OSError:
+        return None
+    try:
+        ready, _, _ = select.select([pfd], [], [], max(0.0, float(timeout_s)))
+        return bool(ready)
+    finally:
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+
+
+def _terminate_pgid_members_while_pinned(
+    pgid: int,
+    *,
+    exclude_pid: int | None = None,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+    force_kill: bool = False,
+) -> None:
+    """Stops all non-leader members of a dedicated PGID while the unreaped leader pins that PGID."""
+    try:
+        if pgid <= 0 or pgid == os.getpgrp():
+            return
+    except OSError:
+        return
+    if not _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+        return
+    if not force_kill:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return
+        grace_end = time.monotonic() + min(0.5, max(0.0, term_timeout_s))
+        while time.monotonic() < grace_end and _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+            time.sleep(0.02)
+        if not _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    grace_end = time.monotonic() + min(0.5, max(0.0, kill_timeout_s))
+    while time.monotonic() < grace_end and _pgid_has_live_members(pgid, exclude_pid=exclude_pid):
+        time.sleep(0.02)
+
+
+def _wait_launch_and_clean_pgid(
+    proc: Any,
+    *,
+    pgid: int | None,
+    timeout_s: float,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+) -> int:
+    """Waits for the launcher to exit, stops any surviving PGID descendants BEFORE reaping (preventing PGID reuse), then reaps."""
+    safe_pgid: int | None = None
+    if isinstance(pgid, int) and pgid > 0:
+        try:
+            if pgid != os.getpgrp():
+                safe_pgid = pgid
+        except OSError:
+            safe_pgid = None
+
+    pid = getattr(proc, "pid", None) if isinstance(getattr(proc, "pid", None), int) else None
+    exited_unreaped = _wait_pid_exit_without_reap(proc, timeout_s)
+    if exited_unreaped is False:
+        raise subprocess.TimeoutExpired(getattr(proc, "args", []), timeout_s)
+    if exited_unreaped is True:
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=term_timeout_s,
+                kill_timeout_s=kill_timeout_s,
+            )
+        return int(proc.wait(timeout=max(1.0, kill_timeout_s)))
+
+    # Fallback for mocks / platforms without pidfd_open: reap and immediately stop any remaining members.
+    rc = int(proc.wait(timeout=timeout_s))
+    if safe_pgid is not None and _pgid_has_live_members(safe_pgid, exclude_pid=pid):
+        _terminate_pgid_members_while_pinned(
+            safe_pgid,
+            exclude_pid=pid,
+            term_timeout_s=term_timeout_s,
+            kill_timeout_s=kill_timeout_s,
+        )
+    return rc
 
 
 def _stop_process_group(
@@ -7257,7 +7387,7 @@ def _stop_process_group(
     kill_timeout_s: float = 5.0,
     force_kill: bool = False,
 ) -> None:
-    """Stops a subprocess and (when it owns a dedicated process group) every descendant in that group."""
+    """Stops a subprocess and (when it owns a dedicated process group) every descendant before reaping the leader."""
     safe_pgid: int | None = None
     if isinstance(pgid, int) and pgid > 0:
         try:
@@ -7266,7 +7396,12 @@ def _stop_process_group(
         except OSError:
             safe_pgid = None
 
-    poll_fn = getattr(proc, "poll", None)
+    pid = getattr(proc, "pid", None) if isinstance(getattr(proc, "pid", None), int) else None
+    already_reaped = getattr(proc, "returncode", None) is not None
+
+    if already_reaped:
+        # Never signal a potentially recycled PGID after the leader was already reaped.
+        return
 
     if force_kill:
         if safe_pgid is not None:
@@ -7275,18 +7410,21 @@ def _stop_process_group(
             except OSError:
                 pass
         try:
-            if not callable(poll_fn) or poll_fn() is None:
-                proc.kill()
+            proc.kill()
         except Exception:
             pass
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=0.0,
+                kill_timeout_s=kill_timeout_s,
+                force_kill=True,
+            )
         try:
             proc.wait(timeout=kill_timeout_s)
         except Exception:
             pass
-        if safe_pgid is not None and _pgid_alive(safe_pgid):
-            grace_end = time.monotonic() + min(0.5, kill_timeout_s)
-            while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
-                time.sleep(0.02)
         return
 
     if safe_pgid is not None:
@@ -7294,49 +7432,70 @@ def _stop_process_group(
             os.killpg(safe_pgid, signal.SIGTERM)
         except OSError:
             pass
-
-    wait_failed = False
     try:
-        if not callable(poll_fn) or poll_fn() is None:
-            proc.terminate()
-        proc.wait(timeout=term_timeout_s)
+        proc.terminate()
     except Exception:
-        wait_failed = True
+        pass
 
-    needs_kill = wait_failed
-    if callable(poll_fn):
+    exited_unreaped = _wait_pid_exit_without_reap(proc, term_timeout_s)
+    if exited_unreaped is True:
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=term_timeout_s,
+                kill_timeout_s=kill_timeout_s,
+            )
         try:
-            if poll_fn() is None:
-                needs_kill = True
+            proc.wait(timeout=kill_timeout_s)
         except Exception:
-            needs_kill = True
+            pass
+        return
 
-    if safe_pgid is not None and not needs_kill and _pgid_alive(safe_pgid):
-        grace_end = time.monotonic() + min(0.5, term_timeout_s)
-        while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
-            time.sleep(0.05)
-        if _pgid_alive(safe_pgid):
-            needs_kill = True
-
-    if needs_kill:
+    if exited_unreaped is False:
         if safe_pgid is not None:
             try:
                 os.killpg(safe_pgid, signal.SIGKILL)
             except OSError:
                 pass
         try:
-            if not callable(poll_fn) or poll_fn() is None:
-                proc.kill()
+            proc.kill()
+        except Exception:
+            pass
+        if safe_pgid is not None:
+            _terminate_pgid_members_while_pinned(
+                safe_pgid,
+                exclude_pid=pid,
+                term_timeout_s=0.0,
+                kill_timeout_s=kill_timeout_s,
+                force_kill=True,
+            )
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+        return
+
+    # Fallback for mocks / platforms without pidfd_open.
+    wait_failed = False
+    try:
+        proc.wait(timeout=term_timeout_s)
+    except Exception:
+        wait_failed = True
+    if wait_failed:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
         except Exception:
             pass
         try:
             proc.wait(timeout=kill_timeout_s)
         except Exception:
             pass
-        if safe_pgid is not None and _pgid_alive(safe_pgid):
-            grace_end = time.monotonic() + min(0.5, kill_timeout_s)
-            while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
-                time.sleep(0.02)
 
 
 def _start_g5b_launch_proc(
@@ -7726,7 +7885,7 @@ def run_g5_fault_stage(
 
             if barrier_bypassed:
                 _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                launch_pgid = None
                 raise RuntimeError(
                     f"arm {arm.arm_id} launcher bypassed post-probe barrier before starting workers "
                     f"(saw {worker_start_line!r} without {barrier_ready_path})"
@@ -7736,7 +7895,7 @@ def run_g5_fault_stage(
             if not ready_for_occupier:
                 if not launch_eof:
                     _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                    launch_pgid = None
                     wait_desc = (
                         f"post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
                         if enforce_barrier
@@ -7747,9 +7906,17 @@ def run_g5_fault_stage(
                         + (f": {launch_tail}" if launch_tail else "")
                     )
                 try:
-                    launch_rc = launch_proc.wait(timeout=10)
-                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                    launch_rc = _wait_launch_and_clean_pgid(
+                        launch_proc,
+                        pgid=launch_pgid,
+                        timeout_s=10.0,
+                        term_timeout_s=5.0,
+                        kill_timeout_s=5.0,
+                    )
+                    launch_pgid = None
                 except Exception:
+                    _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                    launch_pgid = None
                     launch_rc = -1
                 if launch_rc != 0:
                     raise RuntimeError(
@@ -7862,7 +8029,7 @@ def run_g5_fault_stage(
                         occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                    launch_pgid = None
                 elif isinstance(parsed_occ, Mapping) and (
                     parsed_occ.get("status") == "aborted"
                     or parsed_occ.get("phase") == "aborted_insufficient_starting_headroom"
@@ -7873,7 +8040,7 @@ def run_g5_fault_stage(
                             occ_info["error"] = str(parsed_occ.get("phase") or "occupier aborted before pre-stage")
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                    launch_pgid = None
                 elif (
                     ready_line is None
                     or not ready_line.strip()
@@ -7897,7 +8064,7 @@ def run_g5_fault_stage(
                             )
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                    launch_pgid = None
                 else:
                     # 4. Phase 1 pre-staging is now committed in physical Spark RAM (> 0 bytes):
                     #    acknowledge the launcher barrier so Spark workers and coordinator start under active pressure!
@@ -7906,17 +8073,25 @@ def run_g5_fault_stage(
                         occ_info["barrier_acknowledged"] = bool(barrier_engaged and acked_ok)
                     if barrier_engaged and not acked_ok:
                         _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                        launch_pgid = None
                         raise RuntimeError(f"arm {arm.arm_id} failed to write post-probe barrier ack ({barrier_ack_path})")
 
                     # 5. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
+                    #    Clean up any surviving launcher PGID descendants BEFORE reaping launch_proc so its
+                    #    PGID is pinned by the kernel during cleanup and cleared immediately before health/smoke.
                     remaining_launch_s = max(0.05, launch_deadline - time.monotonic())
                     try:
-                        launch_rc = launch_proc.wait(timeout=remaining_launch_s)
-                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                        launch_rc = _wait_launch_and_clean_pgid(
+                            launch_proc,
+                            pgid=launch_pgid,
+                            timeout_s=remaining_launch_s,
+                            term_timeout_s=5.0,
+                            kill_timeout_s=5.0,
+                        )
+                        launch_pgid = None
                     except subprocess.TimeoutExpired as exc:
                         _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
+                        launch_pgid = None
                         with launch_cond:
                             tail = "\n".join(launch_state["lines"][-25:])[-1000:]
                         raise RuntimeError(
@@ -7975,16 +8150,17 @@ def run_g5_fault_stage(
             launch_reader_stop.set()
             occ_reader_stop.set()
 
-            # 2. Stop launcher and occupier process groups (including lingering background SSH children).
-            #    Keep passing the captured dedicated PGID even after the leader process has been
-            #    reaped so surviving descendants in that process group are deterministically terminated.
-            if launch_proc is not None:
+            # 2. Stop any still-unreaped launcher or occupier process groups (never signaling a reaped PGID).
+            if launch_proc is not None and launch_pgid is not None:
                 _stop_process_group(
                     launch_proc,
                     pgid=launch_pgid,
                     term_timeout_s=5.0,
                     kill_timeout_s=5.0,
                 )
+                launch_pgid = None
+            elif launch_proc is not None:
+                _stop_process_group(launch_proc, pgid=None, term_timeout_s=5.0, kill_timeout_s=5.0)
             if occ_proc is not None:
                 _stop_process_group(
                     occ_proc,
@@ -7993,6 +8169,7 @@ def run_g5_fault_stage(
                     kill_timeout_s=5.0,
                     force_kill=occ_timed_out,
                 )
+                occ_pgid = None
 
             # 3. Run remote occupier cleanup + stop.sh UNCONDITIONALLY — never gated on closing streams!
             td_events = tracker.teardown_all()

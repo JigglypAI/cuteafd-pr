@@ -6486,10 +6486,13 @@ def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descen
             launch_popen_factory=subprocess.Popen,
         )
         assert children_alive_during_wait_ready == {
-            "launch_child": True,
-            "launch_stubborn": True,
+            "launch_child": False,
+            "launch_stubborn": False,
             "occ_child": True,
-        }
+        }, (
+            "launcher PGID descendants must be terminated BEFORE launch_proc is reaped (before wait_ready), "
+            "while occupier PGID descendants stay alive until finally!"
+        )
         for label, pfile in (
             ("launch_child", launch_child_pid_file),
             ("launch_stubborn", launch_stubborn_pid_file),
@@ -6497,6 +6500,25 @@ def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descen
         ):
             assert pfile.is_file(), f"missing {label} pid file"
             _assert_pid_dead(int(pfile.read_text(encoding="utf-8").strip()), label)
+
+        # Also verify _stop_process_group NEVER signals a PGID once proc has already been reaped
+        # (prevents signaling an unrelated process group if the OS recycles the old PGID).
+        reaped_proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+        reaped_pgid = reaped_proc.pid
+        assert reaped_proc.wait(timeout=5.0) == 0
+        killpg_calls: list[tuple[int, int]] = []
+        orig_killpg = mod.os.killpg
+        try:
+            def _spy_killpg(pgid_arg: int, sig_arg: int) -> None:
+                killpg_calls.append((pgid_arg, sig_arg))
+                return orig_killpg(pgid_arg, sig_arg)
+
+            mod.os.killpg = _spy_killpg  # type: ignore[assignment]
+            mod._stop_process_group(reaped_proc, pgid=reaped_pgid, term_timeout_s=1.0, kill_timeout_s=1.0)
+            mod._stop_process_group(reaped_proc, pgid=reaped_pgid, force_kill=True)
+        finally:
+            mod.os.killpg = orig_killpg  # type: ignore[assignment]
+        assert killpg_calls == [], f"_stop_process_group must never signal an already-reaped PGID: {killpg_calls}"
     finally:
         for pfile in (launch_child_pid_file, launch_stubborn_pid_file, occ_child_pid_file):
             if pfile.is_file():
