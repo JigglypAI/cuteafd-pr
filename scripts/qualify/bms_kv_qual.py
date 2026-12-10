@@ -770,6 +770,7 @@ class BmsQualPlan:
     golden_batch_n: int = 4
     max_tokens: int = 64
     g8_prompt_count: int = 3
+    mini_g8_role_receipt: str | None = None
     g9_prefix_chars: int = 12000
     g9_eviction_fillers: int = 4
     g9_filler_chars: int = 65536
@@ -2623,6 +2624,7 @@ def build_bms_qual_plan(
         golden_batch_n=golden_batch_n,
         max_tokens=args.max_tokens,
         g8_prompt_count=args.g8_prompts,
+        mini_g8_role_receipt=getattr(args, "mini_g8_role_receipt", None),
         g9_prefix_chars=args.g9_prefix_chars,
         g9_eviction_fillers=args.g9_eviction_fillers,
         g9_filler_chars=args.g9_filler_chars,
@@ -4979,12 +4981,12 @@ def parse_launch_report(text: str) -> LaunchReport:
                         onboard_layers=None if onboard is None else int(onboard))
 
 
-def read_launch_report(
+def _read_launch_report_text(
     arm: ArmSpec,
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> LaunchReport:
-    """Runs the arm's own launch command as `--dry-run` and parses what it admits."""
+) -> str:
+    """Runs the arm's own launch command as `--dry-run` and retains its stdout."""
     cmd = [part for part in arm.launch_command if part != "--restart"] + ["--dry-run"]
     try:
         proc = run_subprocess(
@@ -5001,8 +5003,18 @@ def read_launch_report(
     if proc.returncode != 0:
         tail = output_tails(proc.stderr, proc.stdout, 600)
         raise RuntimeError(f"arm {arm.arm_id} launch report failed (rc={proc.returncode}): {tail}")
+    return proc.stdout or ""
+
+
+
+def read_launch_report(
+    arm: ArmSpec,
+    *,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> LaunchReport:
+    text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
     try:
-        return parse_launch_report(proc.stdout or "")
+        return parse_launch_report(text)
     except ValueError as exc:
         raise RuntimeError(f"arm {arm.arm_id}: {exc}") from exc
 
@@ -5220,6 +5232,190 @@ def pin_pair_placement(
     return pinned_first, pinned_second, info
 
 
+# Mini's storage-only plan has no CacheRequirements. Do not infer concurrency from its
+# requested config, cache bytes, default, or a successful memory forecast. The ready
+# runtime reconciliation carries the actual admitted sequences and identity.
+MINI_G8_EVIDENCE_PREFIX = "mini-g8-evidence-"
+
+
+@dataclass(frozen=True)
+class MiniG8Role:
+    source_commit: str
+    ordinary_sha256: str
+    native_sha256: str
+    programs_sha256: str
+    slot: str
+    wip_instance: str
+
+
+def read_mini_g8_role(plan: BmsQualPlan) -> MiniG8Role:
+    if not plan.mini_g8_role_receipt:
+        raise ValueError("live Mini G8 requires --mini-g8-role-receipt")
+    value = json.loads(Path(plan.mini_g8_role_receipt).read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("ordinary_feature") != "none":
+        raise ValueError("Mini G8 requires a sealed ordinary no-feature role receipt")
+    role = MiniG8Role(value.get("source_commit"), value.get("ordinary_executable_sha256"),
+                      value.get("dso_sha256"), value.get("program_manifest_sha256"),
+                      value.get("slot"), value.get("wip_instance"))
+    for key, length in (("source_commit", 40), ("ordinary_sha256", 64),
+                        ("native_sha256", 64), ("programs_sha256", 64)):
+        v = getattr(role, key)
+        if not isinstance(v, str) or not re.fullmatch(f"[0-9a-f]{{{length}}}", v):
+            raise ValueError(f"invalid Mini G8 role {key}")
+    config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
+    if (role.slot != plan.wip_slot or not isinstance(role.wip_instance, str)
+            or not WIP_SLOT_RE.fullmatch(role.wip_instance)
+            or config.get("WIP_INSTANCE") != role.wip_instance):
+        raise ValueError("Mini G8 WIP slot/instance differs from sealed ordinary role")
+    if (plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
+            or plan.topology.spark_count != 0 or plan.topology.spark_hosts
+            or plan.batch_widths != [1, 4, 16, 64]
+            or { (a.kv_format, a.speculator) for a in plan.g8_arms }
+               != {(kv, spec) for kv in ("i4m", "i8:i4m") for spec in ("off", "dspark")}
+            or len(plan.g8_arms) != 4):
+        raise ValueError("Mini G8 requires exact TP1 GPU0/C64 four-arm scope")
+    expected = {"CONCURRENCY": "64", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
+                "PREFILL_WAVES": "1", "SWA_KV_CACHE": "i8", "DRAFT_KV_CACHE": "fp8",
+                "VISION": "off", "AUDIO": "off", "HOST_CACHE_BYTES": "0",
+                "DECODE_GRAPHS": "off", "EXPERT_BACKEND": "local"}
+    if any(config.get(k) != v for k, v in expected.items()):
+        raise ValueError("Mini G8 effective config differs from exact C64 text-only recipe")
+    return role
+
+
+def _mini_g8_positive_int(value: Any) -> bool:
+    return _is_nonneg_int(value) and value > 0
+
+
+def parse_mini_g8_plan(text: str, topology: ClusterTopology, arm: ArmSpec) -> dict[str, Any]:
+    """Fit/pool/topology only: deliberately does not return a concurrency."""
+    match = re.search(r"(?m)^\{$", text)
+    if match is None:
+        raise ValueError("Mini G8 launch report has no plan JSON")
+    payload, _ = json.JSONDecoder().raw_decode(text[match.start():])
+    if not isinstance(payload, dict):
+        raise ValueError("invalid Mini G8 plan object")
+    report = payload.get("report")
+    if not isinstance(report, dict):
+        raise ValueError("Mini G8 plan lacks report")
+    layout = report.get("memory_layout")
+    devices = layout.get("devices") if isinstance(layout, dict) else None
+    pool = layout.get("pool_tokens") if isinstance(layout, dict) else None
+    snapshot = payload.get("snapshot")
+    expected_suffix = f"/models--{topology.model_id.replace('/', '--')}/snapshots/{topology.model_revision}"
+    valid = (payload.get("family") == "inkling2_mini"
+             and isinstance(snapshot, str) and snapshot.endswith(expected_suffix)
+             and report.get("snapshot") == snapshot
+             and payload.get("executable") is True and payload.get("wip_launchable") is True
+             and report.get("fits") is True and "config_error" in report and report["config_error"] is None
+             and report.get("missing_shards") == [] and report.get("unclassified") == []
+             and type(payload.get("rtx_gpus")) is int and payload["rtx_gpus"] == 1
+             and type(payload.get("spark_ranks")) is int and payload["spark_ranks"] == 0
+             and type(payload.get("spark_expert_world")) is int and payload["spark_expert_world"] == 0
+             and payload.get("peers") == []
+             and payload.get("spark_roles") == []
+             and report.get("placement") == {"kind": "local"}
+             and report.get("onboard_layers") == 24
+             and payload.get("prefill_unit_rows") == 64
+             and type(payload.get("prefill_waves")) is int and payload["prefill_waves"] == 1
+             and payload.get("decode_rows") == 64
+             and report.get("vision") == "off" and report.get("audio") == "off"
+             and type(report.get("host_budget_bytes")) is int and report["host_budget_bytes"] == 0
+             and payload.get("speculator") == arm.speculator
+             and _mini_g8_positive_int(pool)
+             and isinstance(devices, list) and len(devices) == 1
+             and isinstance(devices[0], dict) and devices[0].get("kind") == "rtx"
+             and type(devices[0].get("index")) is int and devices[0]["index"] == 0
+             and devices[0].get("kv_tokens") == pool
+             and payload.get("memory_layout") == layout)
+    if not valid:
+        raise ValueError(f"Mini G8 {arm.arm_id} invalid fit/pool/TP1/recipe plan")
+    return {"pool_tokens": pool, "onboard_layers": report["onboard_layers"], "snapshot": snapshot}
+
+
+def parse_mini_g8_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec) -> dict[str, Any]:
+    """Only the server's solved READY witness can admit C64, never a plan's request."""
+    rec = stats.get("memory_reconciliation")
+    ready = rec.get("ready") if isinstance(rec, Mapping) else None
+    rows = ready.get("devices") if isinstance(ready, Mapping) else None
+    if (not isinstance(rec, Mapping) or type(rec.get("schema_version")) is not int
+            or rec["schema_version"] != 1 or "first_request" not in rec
+            or not isinstance(ready, Mapping) or ready.get("stage") != "ready"
+            or rec["first_request"] is not None
+            or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping)
+            or rows[0].get("device") != "rtx0"):
+        raise ValueError("Mini G8 requires fresh sole RTX0 READY reconciliation")
+    row = rows[0]
+    prov = row.get("provenance")
+    if not isinstance(prov, Mapping):
+        raise ValueError("Mini G8 missing READY provenance")
+    expected = {"schema_version": 1, "family": "inkling2_mini", "source_commit": role.source_commit,
+                "source_dirty": "0", "native_sha256": role.native_sha256,
+                "programs_sha256": role.programs_sha256, "spark_world": 0,
+                "decode_rows": 64, "sequences": 64, "host_cache_bytes": 0,
+                "gqa_kv_cache": arm.kv_format, "swa_kv_cache": "i8", "decode_graphs": False,
+                "prefill": {"unit_rows": 64, "waves": 1}}
+    for key, value in expected.items():
+        if type(prov.get(key)) is not type(value) or prov[key] != value:
+            raise ValueError(f"Mini G8 READY {key} differs from admitted role/recipe: {prov.get(key)!r}")
+    devices = prov.get("devices")
+    sample = prov.get("device_sample")
+    if (not isinstance(devices, list) or len(devices) != 1
+            or not isinstance(sample, Mapping) or sample != devices[0]
+            or type(sample.get("device")) is not int or sample["device"] != 0
+            or not _mini_g8_positive_int(row.get("measured_bytes"))):
+        raise ValueError("Mini G8 READY lacks sole measured logical RTX0")
+    pool = prov.get("pool_tokens")
+    geometry = stats.get("kv_geometry")
+    if (not _mini_g8_positive_int(pool) or not _mini_g8_positive_int(prov.get("context_tokens"))
+            or not isinstance(geometry, Mapping) or type(geometry.get("capacity_tokens")) is not int
+            or geometry["capacity_tokens"] != pool
+            or type(geometry.get("tokens_per_page")) is not int or geometry["tokens_per_page"] != 64
+            or not _mini_g8_positive_int(geometry.get("pages")) or geometry["pages"] * 64 != pool):
+        raise ValueError("Mini G8 READY pool disagrees with admitted page geometry")
+    draft = stats.get("drafter")
+    if (not isinstance(draft, Mapping) or draft.get("kind") != ("dspark" if arm.speculator == "dspark" else "none")
+            or (arm.speculator == "dspark" and
+                (draft.get("placement") != "whole" or draft.get("ranks") != [{"cuda_rank": 0}]))
+            or (arm.speculator == "off" and draft.get("ranks") != [])):
+        raise ValueError("Mini G8 READY drafter differs from requested arm")
+    if type(prov["prefill"].get("unit_rows")) is not int or type(prov["prefill"].get("waves")) is not int:
+        raise ValueError("Mini G8 READY invalid prefill shape")
+    return {"concurrency": prov["sequences"], "pool_tokens": pool}
+
+
+def _mini_g8_command(cmd: list[str], run_subprocess: Callable[..., subprocess.CompletedProcess[str]]) -> str:
+    proc = run_subprocess(cmd, capture_output=True, text=True, check=False, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Mini G8 identity command failed: {cmd!r}: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def verify_mini_g8_container(plan: BmsQualPlan, role: MiniG8Role,
+                             run_subprocess: Callable[..., subprocess.CompletedProcess[str]]) -> dict[str, Any]:
+    """Same actual stock launcher, then independent device and mounted bytes before prompts."""
+    container = f"cuteafd-coordinator-{plan.topology.instance}"
+    cmd = ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"]
+    expected_uuid = _mini_g8_command(["nvidia-smi", "-i", "0", *cmd[1:]], run_subprocess)
+    visible = _mini_g8_command(["docker", "exec", container, *cmd], run_subprocess)
+    if not re.fullmatch(r"GPU-[0-9a-fA-F-]+", expected_uuid) or visible != expected_uuid:
+        raise RuntimeError("Mini G8 actual container GPU UUID differs from sole GPU0")
+    paths = ["/opt/cuteafd/bin/cuteafd", "/opt/cuteafd/lib/libcuteafd_native.so",
+             "/opt/cuteafd/share/PROGRAMS.json"]
+    hashes = _mini_g8_command(["docker", "exec", container, "sha256sum", *paths], run_subprocess)
+    expected = dict(zip(paths, (role.ordinary_sha256, role.native_sha256, role.programs_sha256)))
+    observed = {line.split(maxsplit=1)[1]: line.split(maxsplit=1)[0] for line in hashes.splitlines()
+                if len(line.split(maxsplit=1)) == 2}
+    if len(hashes.splitlines()) != len(paths) or observed != expected:
+        raise RuntimeError("Mini G8 actual loaded role artifact hashes differ")
+    return {"container": container, "gpu_uuid": visible, "artifact_sha256": observed}
+
+
+def _mini_g8_evidence(plan: BmsQualPlan, arm: ArmSpec, kind: str, value: Any) -> None:
+    path = Path(plan.output_dir) / f"{MINI_G8_EVIDENCE_PREFIX}{arm.arm_id}-{kind}.json"
+    _atomic_write_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
 def run_g8_invariance_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -5244,7 +5440,23 @@ def run_g8_invariance_stage(
         # 0. Each format's decode and spec arms compare like for like: same expert placement.
         g8_arms = list(plan.g8_arms)
         placements: dict[str, dict[str, Any]] = {}
-        for bms_fmt in plan.bms_formats:
+        mini_role = read_mini_g8_role(plan) if plan.family == "inkling2_mini" else None
+        if mini_role is not None:
+            for arm in g8_arms:
+                text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
+                _mini_g8_evidence(plan, arm, "plan", {"stdout": text})
+                fitted = parse_mini_g8_plan(text, plan.topology, arm)
+                placements[arm.arm_id] = fitted
+            for fmt in plan.bms_formats:
+                prefix = f"g8-{fmt.replace(':', '_')}"
+                pair = [placements[prefix + suffix] for suffix in ("-decode", "-spec")]
+                matched, reason = placement_verdict(*(a["onboard_layers"] for a in pair),
+                                                     spark_count=0, names=("decode", "spec"))
+                if not matched:
+                    raise RuntimeError(f"Mini G8 placement differs: {reason}")
+                placements[fmt] = {"matched": True, "reason": None, "onboard_layers": [24, 24],
+                                   "onboard_layers_before": [24, 24], "pinned_rtx_expert_layers": None}
+        for bms_fmt in ([] if mini_role is not None else plan.bms_formats):
             safe_fmt = bms_fmt.replace(":", "_")
             ids = (f"g8-{safe_fmt}-decode", f"g8-{safe_fmt}-spec")
             idx = [next((i for i, a in enumerate(g8_arms) if a.arm_id == arm_id), None) for arm_id in ids]
@@ -5259,7 +5471,7 @@ def run_g8_invariance_stage(
             try:
                 admitted: int | None = None
                 widths = list(plan.batch_widths)
-                if arm.role == "decode_ref":
+                if arm.role == "decode_ref" and mini_role is None:
                     admitted = read_launch_report(arm, run_subprocess=run_subprocess).concurrency
                     widths = cap_batch_widths(plan.batch_widths, admitted)
                 ready_s = _launch_arm(
@@ -5269,11 +5481,24 @@ def run_g8_invariance_stage(
                     ready_timeout_s=plan.ready_timeout_s,
                     run_subprocess=run_subprocess,
                 )
+                if mini_role is not None:
+                    raw_ready = client.get_stats()
+                    _mini_g8_evidence(plan, arm, "ready", {"expected_role": asdict(mini_role), "stats": raw_ready})
+                    identity = verify_mini_g8_container(plan, mini_role, run_subprocess)
+                    _mini_g8_evidence(plan, arm, "container", identity)
+                    live = parse_mini_g8_ready(raw_ready, mini_role, arm)
+                    admitted = live["concurrency"] if arm.role == "decode_ref" else None
                 served_model = client.get_model_id()
+                if mini_role is not None and served_model != plan.topology.model_id:
+                    raise RuntimeError(f"Mini G8 unexpected live model: {served_model!r}")
                 mem_before = audit_bms_memory_ledger(
-                    client.get_memory_snapshot(),
+                    raw_ready if mini_role is not None else client.get_memory_snapshot(),
                     require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
                 )
+                if mini_role is not None:
+                    _mini_g8_evidence(plan, arm, "owners", mem_before)
+                    if not mem_before["ok"]:
+                        raise RuntimeError(f"Mini G8 {arm.arm_id} READY BMS owners failed")
                 if arm.role == "decode_ref":
                     by_width: dict[str, list[dict[str, Any]]] = {}
                     for width in widths:
@@ -5284,6 +5509,13 @@ def run_g8_invariance_stage(
                             width=width,
                             max_tokens=plan.max_tokens,
                         )
+                        if mini_role is not None:
+                            records = by_width[str(width)]
+                            _mini_g8_evidence(plan, arm, f"width-{width}", records)
+                            if width != 1:
+                                cmp = compare_greedy_outputs(by_width["1"], records)
+                                if not cmp["text_exact"] or any(r.get("intra_batch_diverged") for r in records):
+                                    raise RuntimeError(f"Mini G8 {arm.arm_id} width {width} diverged")
                     ref_records = by_width["1"]
                     for width in widths:
                         if width == 1:
@@ -5326,6 +5558,13 @@ def run_g8_invariance_stage(
                         spec_stats_after,
                         spec_records,
                     )
+                    if mini_role is not None:
+                        reference = arm_receipts[arm.arm_id.removesuffix("-spec") + "-decode"]["by_width"]["1"]
+                        parity = compare_greedy_outputs(reference, spec_records)
+                        _mini_g8_evidence(plan, arm, "spec", {"comparison": parity, "activity": spec_activity,
+                                                            "records": spec_records})
+                        if not spec_activity.get("active") or not parity["text_exact"]:
+                            raise RuntimeError(f"Mini G8 {arm.arm_id} spec parity/activity failed")
                     arm_receipts[arm.arm_id] = {
                         "arm": asdict(arm),
                         "served_model": served_model,
@@ -6500,7 +6739,7 @@ def invalidate_prior_artifacts(output_dir: Path) -> None:
             p.unlink()
         elif p.exists():
             raise IsADirectoryError(f"expected artifact file {p}, found directory")
-    for p in output_dir.glob("fidelity-*.json"):
+    for p in [*output_dir.glob("fidelity-*.json"), *output_dir.glob(f"{MINI_G8_EVIDENCE_PREFIX}*.json")]:
         if p.is_symlink() or p.is_file():
             p.unlink()
 
@@ -6893,6 +7132,7 @@ def run_qualification(
         _atomic_write_text(output_dir / "REPORT.md", report_md)
         written_files.append("REPORT.md")
 
+        written_files.extend(p.name for p in output_dir.glob(f"{MINI_G8_EVIDENCE_PREFIX}*.json"))
         seal_sha256sums(output_dir, written_files)
 
     return results
@@ -6982,6 +7222,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional speculator mode for G8 spec==decode check (default: family-dependent; 'off' disables spec arm)",
     )
     parser.add_argument("--g8-prompts", type=int, default=3, help="Number of greedy prompts per G8 width check")
+    parser.add_argument("--mini-g8-role-receipt", default=None,
+                        help="Sealed ordinary Mini WIP role identity JSON; required for live Mini G8")
     parser.add_argument(
         "--speculator",
         default=None,
