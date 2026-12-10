@@ -1010,7 +1010,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
-    let p3d_set = if dense_qwen_public_i4mr {
+    #[cfg(feature = "bms-rht128-candidate")]
+    let candidate_minimax_i4mr = family == "minimax_m3"
+        && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
+    #[cfg(not(feature = "bms-rht128-candidate"))]
+    let candidate_minimax_i4mr = false;
+    let p3d_set = if dense_qwen_public_i4mr || candidate_minimax_i4mr {
         cuteafd_core::KvFormatSet { gqa: None, ..set }
     } else {
         set
@@ -1106,10 +1111,16 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
             }
-            "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
-                full: set.mimo_full(kv.mimo.full)?,
-                sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
-            },
+            "mimo_v2" => {
+                #[cfg(feature = "bms-rht128-candidate")]
+                let full = set.mimo_full(kv.mimo.full)?;
+                #[cfg(not(feature = "bms-rht128-candidate"))]
+                let full = set.mimo_full_unrotated_bms(kv.mimo.full)?;
+                kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
+                    full,
+                    sliding: set.mimo_swa(kv.mimo.sliding.legacy().context("MiMo settings default is not legacy")?)?.into(),
+                };
+            }
             _ => {}
         }
         Ok(())
@@ -3391,7 +3402,24 @@ mod tests {
         for (value, bms) in [("i4m", cuteafd_core::GqaBmsKvLayout::I4m), ("i8:i4m", cuteafd_core::GqaBmsKvLayout::I8I4m)] {
             assert_eq!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", value)]).unwrap().minimax.bms(), Some(bms), "{value}");
         }
-        assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        {
+            assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).is_err());
+            assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
+        }
+        #[cfg(feature = "bms-rht128-candidate")]
+        {
+            assert_eq!(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr")]).unwrap().minimax.bms(),
+                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
+            );
+            assert_eq!(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr")]).unwrap().mimo.full.bms_layout(),
+                Some(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+            );
+        }
+        assert!(resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr")]).is_err());
+        assert!(resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i4mr")]).is_err());
         assert_eq!(resolved_kv("mistral_large4", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().ml4_draft, Mla::Fp8);
         // An explicit planner flag wins over the configuration.
         let mut explicit = args(std::path::Path::new("/model"), 6, false);
@@ -7521,11 +7549,37 @@ mod tests {
                 &format!("{label} i8:i4mr"),
             );
         }
-        for family in ["qwen4", "qwen4_moe", "lfm3", "minimax_m3", "inkling2", "inkling2_mini"] {
+        for family in ["qwen4", "qwen4_moe", "lfm3", "inkling2", "inkling2_mini"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 let err = resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).unwrap_err();
                 assert_needs_bms_rollout(err, &format!("{family} {rotated}"));
             }
+        }
+        assert_needs_bms_rollout(
+            resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+            "minimax_m3 i8:i4mr",
+        );
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        {
+            assert_needs_bms_rollout(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+                "minimax_m3 i4mr",
+            );
+            assert_needs_bms_rollout(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
+                "mimo_v2 i8:i4mr",
+            );
+        }
+        #[cfg(feature = "bms-rht128-candidate")]
+        {
+            assert_eq!(
+                resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")]).unwrap().minimax.bms(),
+                Some(cuteafd_core::GqaBmsKvLayout::I4mr),
+            );
+            assert_eq!(
+                resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap().mimo.full,
+                cuteafd_core::MimoServingKvLayout::Bms(cuteafd_core::GqaBmsKvLayout::I8I4mr),
+            );
         }
         for family in ["muse_spark", "step5", "ergo"] {
             for rotated in ["i4mr", "i8:i4mr"] {

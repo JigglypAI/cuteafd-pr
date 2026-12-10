@@ -199,6 +199,12 @@ impl MimoEngine<'_> {
         if !self.graphable() {
             ineligible.push("decode graph needs resident layers and routed experts".to_string());
         }
+        if let Some(bms) = self.kv_cache.full.bms_layout().filter(|b| b.rotated()) {
+            ineligible.push(format!(
+                "rotated BMS KV format {} requires exact-row execution (live_rows=False)",
+                bms.label()
+            ));
+        }
         let layers = self.weights.layers.iter().enumerate().map(|(index, l)| LiveLayer {
             attention: l.attention, dense: l.dense, split: l.split, o_fp8: Some(l.has("w_o_fp8")),
             expert_quant: Some(!self.tp2_layer(index) && !self.rtx_local_layer(index) && !self.expert_bf16_input(true)),
@@ -614,6 +620,38 @@ mod tests {
             assert_eq!(tables.step_header(bucket)?, DecodeStepHeader::new(live, bucket, live > 1)?);
             assert_eq!(graph_prewarm_tables(live, 2).step_header(bucket)?.flags, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_i8_i4mr_enforces_exact_only_bucket_policy_and_public_cli_gate() -> Result<()> {
+        #[cfg(feature = "bms-rht128-candidate")]
+        use cuteafd_core::{GqaBmsKvLayout, MimoServingKvLayout};
+        let facts = LiveFacts {
+            graphs: DecodeGraphState::Captured,
+            ineligible: vec![
+                "rotated BMS KV format i8:i4mr requires exact-row execution (live_rows=False)".to_string(),
+            ],
+            required: Default::default(),
+            abi: Default::default(),
+        };
+        // Explicit DECODE_GRAPH_BUCKETS=on refuses rotated BMS fail-closed.
+        let err = decide(DecodeGraphBuckets::On, &facts, |_| Vec::new())
+            .expect_err("DECODE_GRAPH_BUCKETS=on must fail closed on i8:i4mr")
+            .to_string();
+        assert!(err.contains("i8:i4mr") && err.contains("live_rows=False"), "{err}");
+        // DECODE_GRAPH_BUCKETS=auto cleanly resolves to exact-row (false/off).
+        assert!(!decide(DecodeGraphBuckets::Auto, &facts, |_| Vec::new())?);
+        assert!(!decide(DecodeGraphBuckets::Off, &facts, |_| Vec::new())?);
+        // Public CLI parser gates i8:i4mr behind bms-rht128-candidate and keeps i4mr refused everywhere.
+        #[cfg(not(feature = "bms-rht128-candidate"))]
+        assert!(crate::families::mimo_v2::parse_full_kv("i8:i4mr").is_err(), "i8:i4mr stays fail-closed publicly");
+        #[cfg(feature = "bms-rht128-candidate")]
+        assert_eq!(
+            crate::families::mimo_v2::parse_full_kv("i8:i4mr").unwrap(),
+            MimoServingKvLayout::Bms(GqaBmsKvLayout::I8I4mr),
+        );
+        assert!(crate::families::mimo_v2::parse_full_kv("i4mr").is_err(), "i4mr stays refused everywhere");
         Ok(())
     }
 }

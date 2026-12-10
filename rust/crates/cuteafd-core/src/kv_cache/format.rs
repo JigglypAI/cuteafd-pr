@@ -306,6 +306,12 @@ impl KvFormatSet {
         self.gqa.map_or(Ok(default), MimoServingKvLayout::full)
     }
 
+    /// Resolve MiMo's full-attention KV format while keeping rotated BMS (`i8:i4mr`) fail-closed
+    /// with [`KvFormatError::NeedsBmsRollout`] until physical qualification clears.
+    pub fn mimo_full_unrotated_bms(&self, default: MimoServingKvLayout) -> Result<MimoServingKvLayout, KvFormatError> {
+        self.gqa.map_or(Ok(default), MimoServingKvLayout::full_unrotated_bms)
+    }
+
     /// The drafter's GQA planar cache (`draft_kv.cuh` / block dSpark / DFlash2).
     pub fn draft_gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
         self.draft.map_or(Ok(default), |p| GqaPlaneKvLayout::resolve(GqaKvFormat::uniform(p)))
@@ -1501,6 +1507,22 @@ impl MimoServingKvLayout {
         }
     }
 
+    /// Public full-attention selector: admits unrotated BMS (`i4m`, `i8:i4m`) and legacy/K1
+    /// formats, refuses `i8:i4mr` with [`KvFormatError::NeedsBmsRollout`] until physical
+    /// qualification clears, and keeps `i4mr` permanently [`KvFormatError::Unsupported`].
+    pub fn full_unrotated_bms(format: GqaKvFormat) -> Result<Self, KvFormatError> {
+        let layout = Self::full(format)?;
+        if let Self::Bms(bms) = layout {
+            if bms.rotated() {
+                return Err(KvFormatError::NeedsBmsRollout {
+                    cache: "MiMo GQA",
+                    choice: bms.label().into(),
+                });
+            }
+        }
+        Ok(layout)
+    }
+
     /// The BMS choice of a BMS page format.
     pub const fn bms_layout(self) -> Option<GqaBmsKvLayout> {
         match self { Self::Bms(layout) => Some(layout), Self::Legacy(_) | Self::Integer(_) => None }
@@ -1887,6 +1909,20 @@ mod tests {
         let refused = full("i4mr").unwrap_err();
         assert!(matches!(&refused, KvFormatError::Unsupported { cache: "MiMo GQA", choice, .. } if choice == "i4mr"));
         assert!(refused.to_string().contains("192-dim keys"), "{refused}");
+        // Public unrotated-BMS resolver keeps `i8:i4mr` gated behind rollout while keeping `i4mr` permanently unsupported.
+        let full_public = |value: &str| KvFormatSet { gqa: Some(value.parse().unwrap()), ..Default::default() }
+            .mimo_full_unrotated_bms(MimoKvLayout::I8.into());
+        for (value, layout) in [("i4m", GqaBmsKvLayout::I4m), ("i8:i4m", GqaBmsKvLayout::I8I4m)] {
+            assert_eq!(full_public(value), Ok(Bms(layout)), "{value}");
+        }
+        assert_eq!(
+            full_public("i8:i4mr"),
+            Err(KvFormatError::NeedsBmsRollout { cache: "MiMo GQA", choice: "i8:i4mr".into() })
+        );
+        assert!(matches!(
+            full_public("i4mr"),
+            Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice, .. }) if choice == "i4mr"
+        ));
         // Sliding rings never take a BMS page: `SWA_KV_CACHE` does not even parse one.
         for value in ["i4m", "i4mr"] {
             assert!(value.parse::<KvPrecision>().is_err() && parse_single_kv::<MimoKvLayout>(value).is_err(), "{value}");

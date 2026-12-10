@@ -145,9 +145,11 @@ impl<'a> MiniMaxPrefix<'a> {
         // of every layer on each rank (and both index planes), a layers split whole layers.
         let kv_heads = if heads { banks.iter().map(|bank| bank.layout.kv_heads() as usize).sum() }
             else { first.layout.kv_heads() as usize };
+        let rht128_digest = rht128_prefix_digest_from_banks(&banks, heads)?;
         let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", first.layout.kv_layout.records(kv_heads))
             .with_draft(draft.as_ref().map(|draft| draft.drafter.draft_records()))
-            .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
+            .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) })
+            .with_rht128_digest(rht128_digest);
         Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft, bms })))
     }
 
@@ -194,6 +196,30 @@ impl<'a> MiniMaxPrefix<'a> {
         }
         Ok(())
     }
+}
+
+/// Derive the canonical RHT_128 prefix-identity digest from the loaded banks' actual sign-table
+/// arenas (`None` for unrotated layouts, `Some` for rotated `i4mr`, verifying loaded SHA-256).
+fn rht128_prefix_digest_from_banks(banks: &[Rc<PageBank<'_>>], heads: bool) -> Result<Option<[u8; 32]>> {
+    let first = banks.first().ok_or_else(|| anyhow::anyhow!("MiniMax prefix requires at least one bank"))?;
+    let rank_layers: Vec<Vec<usize>> = banks.iter().map(|bank| bank.layers.clone().collect()).collect();
+    let mut arenas = cuteafd_loader::families::minimax_m3::execution::MsaBms::rht128_arena_identities(
+        first.model_layers,
+        &rank_layers,
+        heads,
+        first.layout.kv_layout,
+    )?;
+    for (rank, (bank, arena)) in banks.iter().zip(&mut arenas).enumerate() {
+        if let Some(bms) = &bank.bms {
+            let loaded_sha = (!bms.rht128.plan().is_empty()).then(|| bms.rht128.plan().host_bytes_sha256());
+            ensure!(
+                loaded_sha == arena.sign_table_sha256,
+                "MiniMax rank {rank} loaded RHT_128 sign table differs from canonical plan"
+            );
+            arena.sign_table_sha256 = loaded_sha;
+        }
+    }
+    Ok(cuteafd_core::rht128_identity_digest(&arenas)?)
 }
 
 impl PrefixFamily for MiniMaxPrefix<'_> {
@@ -761,6 +787,45 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn minimax_prefix_identity_appends_rht128_digest_only_for_rotated_i4mr() -> Result<()> {
+        use cuteafd_core::{GqaBmsKvLayout::*, KvSplit, PrefixIdentity};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        use cuteafd_loader::families::minimax_m3::execution::MsaBms;
+
+        let all60: Vec<usize> = (0..60).collect();
+        let rank0: Vec<usize> = (0..30).collect();
+        let rank1: Vec<usize> = (30..60).collect();
+
+        // Unrotated i4m / fp8 keep bit-identical prefix identity strings (no /rht128= suffix).
+        for kv in [KvLayout::Fp8, KvLayout::Bms(I4m), KvLayout::Bms(I8I4m)] {
+            let digest = MsaBms::rht128_prefix_digest(60, &[all60.clone()], false, kv)?;
+            assert_eq!(digest, None);
+            let base = PrefixIdentity::new("minimax_msa_index_v1", kv.records(4)).with_split(KvSplit::layers(1));
+            assert_eq!(base.with_rht128_digest(digest).to_string(), base.to_string());
+            assert!(!base.to_string().contains("/rht128="));
+        }
+
+        // Rotated i4mr appends distinct /rht128=<hex> across 1xRTX, 2xRTX Heads, and 2xRTX Layers.
+        let kv = KvLayout::Bms(I4mr);
+        let d_single = MsaBms::rht128_prefix_digest(60, &[all60.clone()], false, kv)?.unwrap();
+        let d_heads = MsaBms::rht128_prefix_digest(60, &[all60.clone(), all60.clone()], true, kv)?.unwrap();
+        let d_layers = MsaBms::rht128_prefix_digest(60, &[rank0, rank1], false, kv)?.unwrap();
+        let id_single = PrefixIdentity::new("minimax_msa_index_v1", kv.records(4))
+            .with_split(KvSplit::layers(1)).with_rht128_digest(Some(d_single));
+        let id_heads = PrefixIdentity::new("minimax_msa_index_v1", kv.records(4))
+            .with_split(KvSplit::Heads { ranks: 2 }).with_rht128_digest(Some(d_heads));
+        let id_layers = PrefixIdentity::new("minimax_msa_index_v1", kv.records(4))
+            .with_split(KvSplit::layers(2)).with_rht128_digest(Some(d_layers));
+        for id in [&id_single, &id_heads, &id_layers] {
+            assert!(id.to_string().contains("/rht128="), "{id}");
+        }
+        assert_ne!(id_single, id_heads);
+        assert_ne!(id_single, id_layers);
+        assert_ne!(id_heads, id_layers);
         Ok(())
     }
 }
