@@ -300,7 +300,8 @@ impl<'a> Core<'a> {
                     state_slots: self.kda.layout().slots(), speculative }), None)
             }
             Ling3Attention::Mla => (None, Some(MlaBatch { cache: self.mla.layer(layer)?,
-                cache_pages: self.mla.layout().pages(), batch, page_table_width: width })),
+                cache_pages: self.mla.layout().pages(), batch, page_table_width: width,
+                rope_mscale: self.resolved.rope.mscale()? })),
         };
         Ok(Layer { cfg: &self.cfg, k: if decode { &self.decode } else { &self.prefill }, w: &self.weights, ws,
             library: self.library, stream: self.stream.raw, rows, kda, mla })

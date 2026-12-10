@@ -661,7 +661,7 @@ rope_live_twins = {f"{f}_{s}" for f, s, *_ in twin_work if f"{f}_{s}" in expecte
 assert len(rope_live_twins) == 11
 """
     proc = subprocess.run(
-        [sys.executable, "-c", script, str(ROOT)],
+        [sys.executable, "-B", "-c", script, str(ROOT)],
         capture_output=True,
         text=True,
         check=False,
