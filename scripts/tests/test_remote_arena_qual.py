@@ -5953,7 +5953,13 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
             if tight_info["status"] == "occupied":
                 assert tight_info["phase"] == "pre_stage"
                 assert tight_info["two_phase"] is True
-                assert tight_info["phase1_occupied_bytes"] <= (128 << 20), (
+                # Bound against the helper's own observed mem_available_before_bytes so unrelated
+                # host RAM freeing between /proc/meminfo read and helper startup cannot flake.
+                observed_headroom_delta = max(
+                    0,
+                    int(tight_info["mem_available_before_bytes"]) - int(tight_info["pre_stage_headroom_bytes"]),
+                )
+                assert tight_info["phase1_occupied_bytes"] <= observed_headroom_delta + (64 << 20), (
                     f"Phase 1 consumed way past pre_stage_headroom: {tight_info}"
                 )
             else:
