@@ -1170,102 +1170,112 @@ def build_spark_memory_occupier_commands(
             "before = _mem_avail()",
             "full_target = min(req_bytes, max(0, before - floor_bytes))",
             "pre_stage_floor = max(floor_bytes, pre_stage_headroom_bytes)",
-            "insufficient_headroom = bool(worker_container and before < pre_stage_floor)",
+            "active_phase1_floor = pre_stage_floor if worker_container else floor_bytes",
+            "insufficient_headroom = (before <= active_phase1_floor)",
             "if worker_container:",
             "  phase1_target = 0 if insufficient_headroom else min(req_bytes, max(0, before - pre_stage_floor))",
             "  two_phase = (not insufficient_headroom) and (phase1_target < full_target)",
             "else:",
-            "  phase1_target = full_target",
+            "  phase1_target = 0 if insufficient_headroom else full_target",
             "  two_phase = False",
             "_write_excl(pid_path, str(os.getpid()) + '\\n')",
+            "def _emit_aborted(after_bytes, err_msg):",
+            "  info = {",
+            "    'status': 'aborted', 'phase': 'aborted_insufficient_starting_headroom',",
+            "    'error': err_msg,",
+            "    'two_phase': bool(worker_container), 'pid': os.getpid(), 'marker': marker,",
+            "    'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "    'safety_floor_bytes': floor_bytes,",
+            "    'occupied_bytes': 0, 'phase1_occupied_bytes': 0,",
+            "    'mem_available_before_bytes': before, 'mem_available_after_bytes': after_bytes, 'ttl_s': ttl_s,",
+            "  }",
+            "  if worker_container:",
+            "    info['worker_container'] = worker_container",
+            "    info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
+            "  _write_excl(state_path, json.dumps(info) + '\\n')",
+            "  print(json.dumps(info), flush=True)",
             "try:",
             "  if insufficient_headroom:",
-            "    info = {",
-            "      'status': 'aborted', 'phase': 'aborted_insufficient_starting_headroom',",
-            "      'error': f'insufficient starting MemAvailable ({before / (1 << 30):.2f} GiB < required pre_stage_headroom {pre_stage_floor / (1 << 30):.2f} GiB)',",
-            "      'two_phase': True, 'pid': os.getpid(), 'marker': marker,",
-            "      'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
-            "      'safety_floor_bytes': floor_bytes, 'pre_stage_headroom_bytes': pre_stage_headroom_bytes,",
-            "      'occupied_bytes': 0, 'phase1_occupied_bytes': 0,",
-            "      'mem_available_before_bytes': before, 'mem_available_after_bytes': before, 'ttl_s': ttl_s,",
-            "      'worker_container': worker_container,",
-            "    }",
-            "    _write_excl(state_path, json.dumps(info) + '\\n')",
-            "    print(json.dumps(info), flush=True)",
+            "    floor_label = 'pre_stage_headroom' if worker_container else 'safety_floor'",
+            "    _emit_aborted(before, f'insufficient starting MemAvailable ({before / (1 << 30):.2f} GiB <= required {floor_label} {active_phase1_floor / (1 << 30):.2f} GiB)')",
             "  else:",
             "    deadline = time.monotonic() + ttl_s",
-            "    _fault_until(phase1_target, pre_stage_floor if worker_container else floor_bytes)",
+            "    _fault_until(phase1_target, active_phase1_floor)",
             "    phase1_occupied = occ_state['occupied']",
-            "    if worker_container and phase1_occupied < full_target:",
-            "      two_phase = True",
             "    after = _mem_avail()",
-            "    info = {",
-            "      'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
-            "      'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
-            "      'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
-            "      'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
-            "      'phase1_occupied_bytes': phase1_occupied,",
-            "      'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
-            "    }",
-            "    if worker_container:",
-            "      info['worker_container'] = worker_container",
-            "      info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
-            "    _write_excl(state_path, json.dumps(info) + '\\n')",
-            "    print(json.dumps(info), flush=True)",
-            "    if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
-            "      phase2_trigger = [None]",
-            "      def _watch_worker_logs():",
+            "    if phase1_occupied <= 0:",
+            "      floor_label = 'pre_stage_headroom' if worker_container else 'safety_floor'",
+            "      _emit_aborted(after, f'Phase 1 occupied 0 bytes (MemAvailable before={before / (1 << 30):.2f} GiB, after={after / (1 << 30):.2f} GiB, required {floor_label}={active_phase1_floor / (1 << 30):.2f} GiB)')",
+            "    else:",
+            "      if worker_container and phase1_occupied < full_target:",
+            "        two_phase = True",
+            "      info = {",
+            "        'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
+            "        'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
+            "        'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "        'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
+            "        'phase1_occupied_bytes': phase1_occupied,",
+            "        'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
+            "      }",
+            "      if worker_container:",
+            "        info['worker_container'] = worker_container",
+            "        info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
+            "      _write_excl(state_path, json.dumps(info) + '\\n')",
+            "      print(json.dumps(info), flush=True)",
+            "      if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
+            "        phase2_trigger = [None]",
+            "        def _watch_worker_logs():",
+            "          while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "            try:",
+            "              chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "            except Exception:",
+            "              time.sleep(0.25)",
+            "              continue",
+            "            if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
+            "              time.sleep(0.25)",
+            "              continue",
+            "            try:",
+            "              lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "              log_proc_ref[0] = lp",
+            "              if lp.stdout is not None:",
+            "                for ln in lp.stdout:",
+            "                  if stop[0] or time.monotonic() >= deadline:",
+            "                    break",
+            "                  for mk in worker_markers:",
+            "                    if mk in ln:",
+            "                      phase2_trigger[0] = f'log:{mk}'",
+            "                      return",
+            "            except Exception:",
+            "              time.sleep(0.25)",
+            "            finally:",
+            "              _stop_log_proc()",
+            "            if phase2_trigger[0] is None:",
+            "              time.sleep(0.25)",
+            "        wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
+            "        wt.start()",
             "        while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "          if after - _mem_avail() >= (12 << 30):",
+            "            phase2_trigger[0] = 'mem_drop_12gib'",
+            "            break",
+            "          time.sleep(0.1)",
+            "        _stop_log_proc()",
+            "        if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
+            "          if phase2_trigger[0].startswith('log:'):",
+            "            wait_end = min(deadline, time.monotonic() + 1.5)",
+            "            while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
+            "              time.sleep(0.05)",
+            "          _fault_until(req_bytes, floor_bytes)",
+            "          after2 = _mem_avail()",
+            "          info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
             "          try:",
-            "            chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "            state_tmp_path.unlink(missing_ok=True)",
+            "            _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
+            "            os.replace(state_tmp_path, state_path)",
             "          except Exception:",
-            "            time.sleep(0.25)",
-            "            continue",
-            "          if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
-            "            time.sleep(0.25)",
-            "            continue",
-            "          try:",
-            "            lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
-            "            log_proc_ref[0] = lp",
-            "            if lp.stdout is not None:",
-            "              for ln in lp.stdout:",
-            "                if stop[0] or time.monotonic() >= deadline:",
-            "                  break",
-            "                for mk in worker_markers:",
-            "                  if mk in ln:",
-            "                    phase2_trigger[0] = f'log:{mk}'",
-            "                    return",
-            "          except Exception:",
-            "            time.sleep(0.25)",
-            "          finally:",
-            "            _stop_log_proc()",
-            "          if phase2_trigger[0] is None:",
-            "            time.sleep(0.25)",
-            "      wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
-            "      wt.start()",
-            "      while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
-            "        if after - _mem_avail() >= (12 << 30):",
-            "          phase2_trigger[0] = 'mem_drop_12gib'",
-            "          break",
-            "        time.sleep(0.1)",
-            "      _stop_log_proc()",
-            "      if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
-            "        if phase2_trigger[0].startswith('log:'):",
-            "          wait_end = min(deadline, time.monotonic() + 1.5)",
-            "          while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
-            "            time.sleep(0.05)",
-            "        _fault_until(req_bytes, floor_bytes)",
-            "        after2 = _mem_avail()",
-            "        info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
-            "        try:",
-            "          state_tmp_path.unlink(missing_ok=True)",
-            "          _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
-            "          os.replace(state_tmp_path, state_path)",
-            "        except Exception:",
-            "          pass",
-            "        print(json.dumps(info2), flush=True)",
-            "    while not stop[0] and time.monotonic() < deadline:",
-            "      time.sleep(0.25)",
+            "            pass",
+            "          print(json.dumps(info2), flush=True)",
+            "      while not stop[0] and time.monotonic() < deadline:",
+            "        time.sleep(0.25)",
             "finally:",
             "  _stop_log_proc()",
             "  for m in bufs:",
@@ -5051,8 +5061,8 @@ def resolve_console_secret_file(
     managed_base_url: str | None = None,
     base_url_overridden: bool = False,
 ) -> str | None:
-    """Resolves console secret file from explicit CLI/env/config, or auto-discovers CuteAFD's
-    default persistent console secret ONLY for the known local managed loopback deployment.
+    """Resolves console secret file from explicit CLI/env, or from config/default ONLY for the
+    known local managed loopback deployment.
 
     Fails closed (returns None) for remote or overridden origins unless explicit console
     credentials were provided via CLI or environment.
@@ -5063,8 +5073,6 @@ def resolve_console_secret_file(
         environ.get("CUTEAFD_CONSOLE_SECRET_FILE"),
         environ.get("CONSOLE_SECRET_FILE"),
     ]
-    if not base_url_overridden:
-        explicit_candidates.append(config_console_secret_file)
     for candidate in explicit_candidates:
         if candidate and str(candidate).strip():
             return str(Path(str(candidate).strip()).expanduser())
@@ -5073,6 +5081,8 @@ def resolve_console_secret_file(
         managed_base_url=managed_base_url,
         base_url_overridden=base_url_overridden,
     ):
+        if config_console_secret_file and str(config_console_secret_file).strip():
+            return str(Path(str(config_console_secret_file).strip()).expanduser())
         return str(default_console_secret_file(env=environ))
     return None
 
@@ -7232,6 +7242,13 @@ def _pgid_alive(pgid: int) -> bool:
         return False
 
 
+def _clear_pgid_if_empty(pgid: int | None) -> int | None:
+    """Drops a captured dedicated PGID only once the kernel confirms zero members remain."""
+    if pgid is not None and not _pgid_alive(pgid):
+        return None
+    return pgid
+
+
 def _stop_process_group(
     proc: Any,
     *,
@@ -7258,13 +7275,18 @@ def _stop_process_group(
             except OSError:
                 pass
         try:
-            proc.kill()
+            if not callable(poll_fn) or poll_fn() is None:
+                proc.kill()
         except Exception:
             pass
         try:
             proc.wait(timeout=kill_timeout_s)
         except Exception:
             pass
+        if safe_pgid is not None and _pgid_alive(safe_pgid):
+            grace_end = time.monotonic() + min(0.5, kill_timeout_s)
+            while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
+                time.sleep(0.02)
         return
 
     if safe_pgid is not None:
@@ -7303,13 +7325,18 @@ def _stop_process_group(
             except OSError:
                 pass
         try:
-            proc.kill()
+            if not callable(poll_fn) or poll_fn() is None:
+                proc.kill()
         except Exception:
             pass
         try:
             proc.wait(timeout=kill_timeout_s)
         except Exception:
             pass
+        if safe_pgid is not None and _pgid_alive(safe_pgid):
+            grace_end = time.monotonic() + min(0.5, kill_timeout_s)
+            while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
+                time.sleep(0.02)
 
 
 def _start_g5b_launch_proc(
@@ -7500,13 +7527,11 @@ def run_g5_fault_stage(
         tracker.register_stop(f"g5b-occupier-cleanup:{occ_cfg['host']}", occ_cfg["cleanup_command"])
         launch_proc: Any = None
         launch_pgid: int | None = None
-        launch_reaped = False
         launch_log_fh: Any = None
         launch_reader_thread: threading.Thread | None = None
         launch_reader_stop = threading.Event()
         occ_proc: Any = None
         occ_pgid: int | None = None
-        occ_reaped = False
         occ_stderr_fh: Any = None
         occ_reader_thread: threading.Thread | None = None
         occ_reader_stop = threading.Event()
@@ -7701,7 +7726,7 @@ def run_g5_fault_stage(
 
             if barrier_bypassed:
                 _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                launch_reaped = True
+                launch_pgid = _clear_pgid_if_empty(launch_pgid)
                 raise RuntimeError(
                     f"arm {arm.arm_id} launcher bypassed post-probe barrier before starting workers "
                     f"(saw {worker_start_line!r} without {barrier_ready_path})"
@@ -7711,7 +7736,7 @@ def run_g5_fault_stage(
             if not ready_for_occupier:
                 if not launch_eof:
                     _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                    launch_reaped = True
+                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
                     wait_desc = (
                         f"post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
                         if enforce_barrier
@@ -7723,7 +7748,7 @@ def run_g5_fault_stage(
                     )
                 try:
                     launch_rc = launch_proc.wait(timeout=10)
-                    launch_reaped = True
+                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
                 except Exception:
                     launch_rc = -1
                 if launch_rc != 0:
@@ -7816,13 +7841,28 @@ def run_g5_fault_stage(
                 except queue.Empty:
                     occ_timed_out = True
 
+                occ_occupied_bytes = (
+                    parsed_occ.get("occupied_bytes") if isinstance(parsed_occ, Mapping) else None
+                )
+                occ_phase1_bytes = (
+                    parsed_occ.get("phase1_occupied_bytes")
+                    if isinstance(parsed_occ, Mapping) and "phase1_occupied_bytes" in parsed_occ
+                    else occ_occupied_bytes
+                )
+                occ_positive_bytes = (
+                    _is_nonneg_int(occ_occupied_bytes)
+                    and int(occ_occupied_bytes) > 0
+                    and _is_nonneg_int(occ_phase1_bytes)
+                    and int(occ_phase1_bytes) > 0
+                )
+
                 if occ_timed_out:
                     with occ_info_lock:
                         occ_info["ready_timed_out"] = True
                         occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_reaped = True
+                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
                 elif isinstance(parsed_occ, Mapping) and (
                     parsed_occ.get("status") == "aborted"
                     or parsed_occ.get("phase") == "aborted_insufficient_starting_headroom"
@@ -7833,42 +7873,50 @@ def run_g5_fault_stage(
                             occ_info["error"] = str(parsed_occ.get("phase") or "occupier aborted before pre-stage")
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_reaped = True
+                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
                 elif (
                     ready_line is None
                     or not ready_line.strip()
                     or not isinstance(parsed_occ, Mapping)
                     or parsed_occ.get("status") != "occupied"
+                    or not occ_positive_bytes
                 ):
                     with occ_info_lock:
                         occ_info["aborted"] = True
-                        occ_info["error"] = (
-                            "occupier exited before emitting Phase 1 readiness JSON"
-                            if (ready_line is None or not ready_line.strip())
-                            else f"occupier emitted unexpected readiness payload (status={parsed_occ.get('status') if isinstance(parsed_occ, Mapping) else None!r})"
-                        )
+                        if ready_line is None or not ready_line.strip():
+                            occ_info["error"] = "occupier exited before emitting Phase 1 readiness JSON"
+                        elif isinstance(parsed_occ, Mapping) and parsed_occ.get("status") == "occupied":
+                            occ_info["error"] = (
+                                "occupier reported status='occupied' without positive Phase 1 occupied_bytes "
+                                f"(occupied_bytes={occ_occupied_bytes!r}, phase1_occupied_bytes={occ_phase1_bytes!r})"
+                            )
+                        else:
+                            occ_info["error"] = (
+                                f"occupier emitted unexpected readiness payload "
+                                f"(status={parsed_occ.get('status') if isinstance(parsed_occ, Mapping) else None!r})"
+                            )
                     _write_barrier_ack("abort")
                     _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
-                    launch_reaped = True
+                    launch_pgid = _clear_pgid_if_empty(launch_pgid)
                 else:
-                    # 4. Phase 1 pre-staging is now committed in physical Spark RAM: acknowledge the
-                    #    launcher barrier so Spark workers and coordinator start under active pressure!
+                    # 4. Phase 1 pre-staging is now committed in physical Spark RAM (> 0 bytes):
+                    #    acknowledge the launcher barrier so Spark workers and coordinator start under active pressure!
                     acked_ok = _write_barrier_ack("ok")
                     with occ_info_lock:
                         occ_info["barrier_acknowledged"] = bool(barrier_engaged and acked_ok)
                     if barrier_engaged and not acked_ok:
                         _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                        launch_reaped = True
+                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
                         raise RuntimeError(f"arm {arm.arm_id} failed to write post-probe barrier ack ({barrier_ack_path})")
 
                     # 5. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
                     remaining_launch_s = max(0.05, launch_deadline - time.monotonic())
                     try:
                         launch_rc = launch_proc.wait(timeout=remaining_launch_s)
-                        launch_reaped = True
+                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
                     except subprocess.TimeoutExpired as exc:
                         _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
-                        launch_reaped = True
+                        launch_pgid = _clear_pgid_if_empty(launch_pgid)
                         with launch_cond:
                             tail = "\n".join(launch_state["lines"][-25:])[-1000:]
                         raise RuntimeError(
@@ -7928,17 +7976,19 @@ def run_g5_fault_stage(
             occ_reader_stop.set()
 
             # 2. Stop launcher and occupier process groups (including lingering background SSH children).
+            #    Keep passing the captured dedicated PGID even after the leader process has been
+            #    reaped so surviving descendants in that process group are deterministically terminated.
             if launch_proc is not None:
                 _stop_process_group(
                     launch_proc,
-                    pgid=None if launch_reaped else launch_pgid,
+                    pgid=launch_pgid,
                     term_timeout_s=5.0,
                     kill_timeout_s=5.0,
                 )
             if occ_proc is not None:
                 _stop_process_group(
                     occ_proc,
-                    pgid=None if occ_reaped else occ_pgid,
+                    pgid=occ_pgid,
                     term_timeout_s=5.0,
                     kill_timeout_s=5.0,
                     force_kill=occ_timed_out,

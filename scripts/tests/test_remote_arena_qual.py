@@ -4575,18 +4575,27 @@ def test_blocker1_console_cookie_auth_for_bench_runs_and_default_secret(tmp_path
         )
         == str(default_secret)
     )
-    assert mod.resolve_console_secret_file(None, str(tmp_path / "cfg.sec"), env={"HOME": str(fake_home)}) == str(
-        tmp_path / "cfg.sec"
-    )
+    assert mod.resolve_console_secret_file(None, str(tmp_path / "cfg.sec"), env={"HOME": str(fake_home)}) is None
+    assert mod.resolve_console_secret_file(
+        None,
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home)},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
+    ) == str(tmp_path / "cfg.sec")
     assert mod.resolve_console_secret_file(
         None,
         str(tmp_path / "cfg.sec"),
         env={"HOME": str(fake_home), "CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
     ) == str(tmp_path / "env.sec")
     assert mod.resolve_console_secret_file(
         str(tmp_path / "cli.sec"),
         str(tmp_path / "cfg.sec"),
         env={"HOME": str(fake_home), "CUTEAFD_CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+        base_url="http://127.0.0.1:8000",
+        managed_base_url="http://127.0.0.1:8000",
     ) == str(tmp_path / "cli.sec")
 
     # Config CONSOLE_SECRET_FILE is extracted into ClusterTopology.
@@ -5529,7 +5538,8 @@ def test_ocr1761_f2_console_secret_origin_scoping_and_no_bearer_to_console_fallb
         )
         is None
     )
-    # Non-loopback ADDR in config also refuses auto-discovery without explicit CONSOLE_SECRET_FILE.
+    # Non-loopback ADDR in config also refuses BOTH default AND config-based secret discovery
+    # (even when base_url_overridden=False and CONSOLE_SECRET_FILE is set in config)!
     assert (
         mod.resolve_console_secret_file(
             None,
@@ -5541,8 +5551,44 @@ def test_ocr1761_f2_console_secret_origin_scoping_and_no_bearer_to_console_fallb
         )
         is None
     )
-    # Explicit CLI --console-secret-file IS honored for an overridden/remote origin.
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="https://remote.example:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    # Local managed loopback deployment DOES honor config CONSOLE_SECRET_FILE (overriding default).
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=False,
+        )
+        == str(cfg_secret)
+    )
+    # Explicit CLI --console-secret-file or env CONSOLE_SECRET_FILE / CUTEAFD_CONSOLE_SECRET_FILE
+    # IS honored for remote or overridden origins.
     explicit_cli = tmp_path / "explicit-remote.secret"
+    explicit_env = tmp_path / "explicit-remote-env.secret"
     assert (
         mod.resolve_console_secret_file(
             str(explicit_cli),
@@ -5551,6 +5597,69 @@ def test_ocr1761_f2_console_secret_origin_scoping_and_no_bearer_to_console_fallb
             base_url="https://remote.example:8000",
             managed_base_url="http://127.0.0.1:8000",
             base_url_overridden=True,
+        )
+        == str(explicit_cli)
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home), "CUTEAFD_CONSOLE_SECRET_FILE": str(explicit_env)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        == str(explicit_env)
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home), "CONSOLE_SECRET_FILE": str(explicit_env)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        == str(explicit_env)
+    )
+
+    # End-to-end remote ADDR config with CONSOLE_SECRET_FILE set: extract_topology + resolve_console_secret_file
+    # MUST fail closed unless explicit CLI/env credentials are passed.
+    remote_cfg = _write_topology_config(tmp_path, name="v41-f2-remote.config", rtx_gpus=1, spark_count=4, port=8000)
+    remote_cfg.write_text(
+        remote_cfg.read_text(encoding="utf-8").replace("ADDR=127.0.0.1:8000", "ADDR=192.0.2.10:8000")
+        + f"CONSOLE_SECRET_FILE={cfg_secret}\n",
+        encoding="utf-8",
+    )
+    topo_remote_cfg = mod.extract_topology(remote_cfg, mod.parse_config_file(remote_cfg))
+    assert topo_remote_cfg.base_url == "http://192.0.2.10:8000"
+    assert topo_remote_cfg.base_url_overridden is False
+    assert topo_remote_cfg.console_secret_file == str(cfg_secret)
+    resolved_remote_cfg_none = mod.resolve_console_secret_file(
+        None,
+        topo_remote_cfg.console_secret_file,
+        env={"HOME": str(fake_home)},
+        base_url=topo_remote_cfg.base_url,
+        managed_base_url=mod.normalize_base_url(topo_remote_cfg.addr),
+        base_url_overridden=topo_remote_cfg.base_url_overridden,
+    )
+    assert resolved_remote_cfg_none is None
+    client_remote_cfg = mod.ServeHttpClient(
+        topo_remote_cfg.base_url,
+        api_key="",
+        console_secret_file=resolved_remote_cfg_none,
+        base_url_overridden=topo_remote_cfg.base_url_overridden,
+    )
+    assert client_remote_cfg._unlock_console_cookie() is None
+    assert "auto-discovery disabled" in (client_remote_cfg._last_console_unlock_error or "")
+    assert (
+        mod.resolve_console_secret_file(
+            str(explicit_cli),
+            topo_remote_cfg.console_secret_file,
+            env={"HOME": str(fake_home)},
+            base_url=topo_remote_cfg.base_url,
+            managed_base_url=mod.normalize_base_url(topo_remote_cfg.addr),
+            base_url_overridden=topo_remote_cfg.base_url_overridden,
         )
         == str(explicit_cli)
     )
@@ -5684,19 +5793,26 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
     c_idx = shell_tokens.index("-c")
     helper_py = shell_tokens[c_idx + 1]
 
-    # 3A. Run exact generated helper logic across synthetic starting MemAvailable values (70, 74, 75, 78, 118 GiB)
-    #     with a mock mmap/meminfo shim so zero real GiB are allocated while exercising every line of the generated helper.
-    def _run_synthetic_phase1(start_gib: float) -> tuple[dict[str, Any], int]:
-        sim_dir = tmp_path / f"occ-sim-{int(start_gib)}"
+    # 3A. Run exact generated helper logic across synthetic starting MemAvailable values
+    #     (70, 74, race-drop-to-74, 75, 76, 78, 118 GiB) with a mock mmap/meminfo shim so zero real GiB
+    #     are allocated while exercising every line of the generated helper.
+    def _run_synthetic_phase1(
+        start_gib: float, *, tag: str | None = None, post_initial_avail_gib: float | None = None
+    ) -> tuple[dict[str, Any], int]:
+        label = tag or f"{int(start_gib)}"
+        sim_dir = tmp_path / f"occ-sim-{label}"
         sim_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(sim_dir, 0o700)
-        runner = tmp_path / f"sim-runner-{int(start_gib)}.py"
+        runner = tmp_path / f"sim-runner-{label}.py"
+        post_init_bytes = int(post_initial_avail_gib * (1 << 30)) if post_initial_avail_gib is not None else None
         # Intercept mmap + /proc/meminfo + Phase 2 wait so the helper completes Phase 1 deterministically and stops.
         runner.write_text(
             "\n".join(
                 [
                     "import json, mmap, os, pathlib, signal, sys",
                     f"avail = [{int(start_gib * (1 << 30))}]",
+                    f"post_init = {post_init_bytes!r}",
+                    "meminfo_reads = [0]",
                     "alloc_calls = [0]",
                     "class _FakeMmap:",
                     "    def __init__(self, _fd, sz, flags=0):",
@@ -5715,6 +5831,9 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
                     "_orig_read_text = pathlib.Path.read_text",
                     "def _patched_read_text(self, *a, **kw):",
                     "    if str(self) == '/proc/meminfo':",
+                    "        meminfo_reads[0] += 1",
+                    "        if post_init is not None and meminfo_reads[0] >= 2:",
+                    "            avail[0] = post_init",
                     "        return f'MemAvailable:   {avail[0] // 1024} kB\\n'",
                     "    return _orig_read_text(self, *a, **kw)",
                     "pathlib.Path.read_text = _patched_read_text",
@@ -5753,23 +5872,36 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
     assert calls_70 == 0
     assert "insufficient starting MemAvailable" in info_70["error"]
 
-    # Exactly 74 GiB: zero Phase 1 allocation, strictly stays in two-phase pre_stage preserving 74 GiB!
+    # Exactly 74 GiB (before == pre_stage_floor): MUST abort fail-closed (never emit status='occupied' with 0 bytes!).
     info_74, calls_74 = _run_synthetic_phase1(74.0)
-    assert info_74["status"] == "occupied"
-    assert info_74["phase"] == "pre_stage"
-    assert info_74["two_phase"] is True
+    assert info_74["status"] == "aborted"
+    assert info_74["phase"] == "aborted_insufficient_starting_headroom"
     assert info_74["occupied_bytes"] == 0
+    assert info_74["phase1_occupied_bytes"] == 0
     assert info_74["mem_available_after_bytes"] == (74 << 30)
     assert calls_74 == 0
+    assert "insufficient starting MemAvailable" in info_74["error"]
 
-    # 75 GiB and 78 GiB (previously broken <= 78 GiB cutoff window): MUST keep >= 74 GiB free and stay two-phase!
-    for start_gib, expected_p1_gib in ((75.0, 1), (78.0, 4), (118.0, 44)):
-        info_mid, _ = _run_synthetic_phase1(start_gib)
+    # Concurrent dip race: starts at 75 GiB (> 74 GiB), but drops to 74 GiB before _fault_until allocates
+    # any chunk -> Phase 1 occupies 0 bytes -> MUST abort fail-closed instead of emitting status='occupied'!
+    info_zero_p1, calls_zero_p1 = _run_synthetic_phase1(75.0, tag="75-zero-p1", post_initial_avail_gib=74.0)
+    assert info_zero_p1["status"] == "aborted"
+    assert info_zero_p1["phase"] == "aborted_insufficient_starting_headroom"
+    assert info_zero_p1["occupied_bytes"] == 0
+    assert info_zero_p1["phase1_occupied_bytes"] == 0
+    assert calls_zero_p1 == 0
+    assert "Phase 1 occupied 0 bytes" in info_zero_p1["error"]
+
+    # 75..78 GiB and 118 GiB (> pre_stage_floor): MUST allocate > 0 bytes down to 74 GiB and stay two-phase!
+    for start_gib, expected_p1_gib in ((75.0, 1), (76.0, 2), (78.0, 4), (118.0, 44)):
+        info_mid, calls_mid = _run_synthetic_phase1(start_gib)
         assert info_mid["status"] == "occupied", (start_gib, info_mid)
         assert info_mid["phase"] == "pre_stage", (start_gib, info_mid)
         assert info_mid["two_phase"] is True, (start_gib, info_mid)
+        assert info_mid["occupied_bytes"] == (expected_p1_gib << 30), (start_gib, info_mid)
         assert info_mid["phase1_occupied_bytes"] == (expected_p1_gib << 30), (start_gib, info_mid)
         assert info_mid["mem_available_after_bytes"] == (74 << 30), (start_gib, info_mid)
+        assert calls_mid > 0, (start_gib, calls_mid)
 
     # 3B. Live OS execution of generated helper (no mocks!) verifying abort < pre_stage_headroom and capped Phase 1 inside [headroom, headroom + 4 GiB].
     meminfo_lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
@@ -5934,6 +6066,53 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
     sub_ab = res_abort["subtests"]["g5b_real_memory_refusal"]
     assert sub_ab["evaluation"]["verdict"] == "FAIL"
     assert any("aborted before pre-stage" in v for v in sub_ab["evaluation"]["violations"])
+
+    # 3D. Launcher-side fail-closed guard: even if an occupier emits status='occupied' with occupied_bytes == 0,
+    #     run_g5_fault_stage MUST NOT write ack=ok, MUST write ack=abort, stop the launcher, and FAIL with violation!
+    ack_seen["value"] = None
+    launch_stopped["called"] = False
+
+    class ZeroByteOccupiedOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "status": "occupied",
+                        "phase": "pre_stage",
+                        "two_phase": True,
+                        "occupied_bytes": 0,
+                        "phase1_occupied_bytes": 0,
+                    }
+                )
+                + "\n"
+            )
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    res_zero = mod.run_g5_fault_stage(
+        plan,
+        MustNotWaitReadyClient(),
+        mod.TeardownTracker(run_subprocess=_ok_subproc),
+        run_subprocess=_ok_subproc,
+        popen_factory=ZeroByteOccupiedOccupier,
+        launch_popen_factory=BarrierWaitingLaunch,
+    )
+    assert launch_stopped["called"] is True
+    assert ack_seen["value"] == "abort"
+    assert res_zero["verdict"] == "FAIL"
+    sub_zero = res_zero["subtests"]["g5b_real_memory_refusal"]
+    assert sub_zero["receipt"]["occupier"]["barrier_acknowledged"] is False
+    assert sub_zero["receipt"]["occupier"]["aborted"] is True
+    assert "positive Phase 1 occupied_bytes" in str(sub_zero["receipt"]["occupier"].get("error") or "")
+    assert sub_zero["evaluation"]["verdict"] == "FAIL"
+    assert any("positive Phase 1 occupied_bytes" in v or "occupy > 0 bytes" in v for v in sub_zero["evaluation"]["violations"])
 
 
 def test_ocr1761_f4_timeout_kills_launcher_process_group_and_tears_down_without_stdout_close_deadlock(tmp_path: Path):
@@ -6168,6 +6347,174 @@ def test_ocr1761_f4_timeout_kills_launcher_process_group_and_tears_down_without_
         unblock_mock.set()
     assert "occupier_cleanup" in order_c
     assert close_called_while_blocked["value"] is False, "must never call blocking stdout.close() while reader is still alive!"
+
+
+def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descendants(tmp_path: Path):
+    """OCR #1762 Finding #1: even after the launcher or occupier leader exits 0 and is reaped, cleanup retains the dedicated PGID and kills surviving process-group descendants."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-1762-f1.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-1762-f1",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-1762-f1",
+            "--output-dir",
+            str(tmp_path / "f1-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-1762-f1", env={}, repo_root=fake_repo)
+
+    # Real bash launcher that engages the post-probe barrier, spawns BOTH a normal child AND a
+    # SIGTERM-ignoring child in its dedicated process group (with fds closed so stdout EOFs cleanly),
+    # and then exits 0 normally (so launch_proc.wait() reaps the leader before wait_ready() runs!).
+    launch_child_pid_file = tmp_path / "launch-surviving-child.pid"
+    launch_stubborn_pid_file = tmp_path / "launch-stubborn-child.pid"
+    normal_exit_launcher = tmp_path / "normal-exit-with-child.sh"
+    normal_exit_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "sleep 60 </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(launch_child_pid_file))}',
+                "bash -c 'trap \"\" TERM; sleep 60' </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(launch_stubborn_pid_file))}',
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    normal_exit_launcher.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(normal_exit_launcher)]
+
+    # Real bash occupier wrapper that emits valid Phase 1 JSON (> 0 bytes), spawns a surviving child
+    # in its own dedicated process group (occ_pgid), and exits 0 immediately!
+    occ_child_pid_file = tmp_path / "occ-surviving-child.pid"
+    early_exit_occ = tmp_path / "early-exit-occ-with-child.sh"
+    occ_payload = json.dumps(
+        {"status": "occupied", "phase": "pre_stage", "two_phase": True, "occupied_bytes": 44 << 30, "phase1_occupied_bytes": 44 << 30}
+    )
+    early_exit_occ.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                "sleep 60 </dev/null >/dev/null 2>&1 &",
+                f'echo "$!" > {shlex.quote(str(occ_child_pid_file))}',
+                f"printf '%s\\n' {shlex.quote(occ_payload)}",
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    early_exit_occ.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]["launch_command"] = [str(early_exit_occ)]
+
+    children_alive_during_wait_ready: dict[str, bool] = {}
+
+    class InspectingClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            # Verify both launcher children survived the launcher leader's normal exit 0!
+            for label, pfile in (
+                ("launch_child", launch_child_pid_file),
+                ("launch_stubborn", launch_stubborn_pid_file),
+                ("occ_child", occ_child_pid_file),
+            ):
+                pid = int(pfile.read_text(encoding="utf-8").strip())
+                try:
+                    os.kill(pid, 0)
+                    children_alive_during_wait_ready[label] = True
+                except ProcessLookupError:
+                    children_alive_during_wait_ready[label] = False
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return {"devices": []}
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {}
+
+        def run_bench_panels(self, panels, *, baseline: bool = False, timeout_s: float = 30.0) -> dict[str, Any]:
+            return {}
+
+        def chat_completion_greedy(self, **kwargs) -> dict[str, Any]:
+            return {"content": "ok"}
+
+    def _ok_subproc(cmd, **kwargs):
+        return subprocess.CompletedProcess([str(x) for x in cmd], 0, "", "")
+
+    def _assert_pid_dead(pid: int, label: str) -> None:
+        deadline = time.monotonic() + 2.0
+        dead = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        if not dead:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        assert dead, f"surviving {label} PID {pid} was NOT killed after leader exited 0!"
+
+    try:
+        mod.run_g5_fault_stage(
+            plan,
+            InspectingClient(),
+            mod.TeardownTracker(run_subprocess=_ok_subproc),
+            run_subprocess=_ok_subproc,
+            popen_factory=subprocess.Popen,
+            launch_popen_factory=subprocess.Popen,
+        )
+        assert children_alive_during_wait_ready == {
+            "launch_child": True,
+            "launch_stubborn": True,
+            "occ_child": True,
+        }
+        for label, pfile in (
+            ("launch_child", launch_child_pid_file),
+            ("launch_stubborn", launch_stubborn_pid_file),
+            ("occ_child", occ_child_pid_file),
+        ):
+            assert pfile.is_file(), f"missing {label} pid file"
+            _assert_pid_dead(int(pfile.read_text(encoding="utf-8").strip()), label)
+    finally:
+        for pfile in (launch_child_pid_file, launch_stubborn_pid_file, occ_child_pid_file):
+            if pfile.is_file():
+                try:
+                    os.kill(int(pfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+                except Exception:
+                    pass
+
+    # Guardrail: _stop_process_group MUST refuse to signal our own process group even if passed os.getpgrp().
+    class _DoneProc:
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    mod._stop_process_group(_DoneProc(), pgid=os.getpgrp(), force_kill=True)
+    mod._stop_process_group(_DoneProc(), pgid=os.getpgrp(), force_kill=False)
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
