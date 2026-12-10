@@ -5050,7 +5050,7 @@ def default_console_secret_file(env: Mapping[str, str] | None = None) -> Path:
     environ = os.environ if env is None else env
     home_raw = environ.get("HOME")
     home = Path(home_raw).expanduser() if home_raw else Path.home()
-    return home / ".cache" / "cuteafd" / "console" / "secret"
+    return home / ".cache/cuteafd/console/secret"
 
 
 def resolve_console_secret_file(

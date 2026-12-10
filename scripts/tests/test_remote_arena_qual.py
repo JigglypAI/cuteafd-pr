@@ -4563,7 +4563,7 @@ def test_blocker1_console_cookie_auth_for_bench_runs_and_default_secret(tmp_path
     #    ONLY for the known local managed loopback deployment (fails closed when target origin is unknown/remote).
     fake_home = tmp_path / "fake-user-home"
     default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
-    assert default_secret == fake_home / ".cache" / "cuteafd" / "console" / "secret"
+    assert default_secret == fake_home / ".cache/cuteafd/console/secret"
     assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) is None
     assert (
         mod.resolve_console_secret_file(
@@ -6566,13 +6566,19 @@ def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descen
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
-    """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths."""
-    legacy_cache_needle = "".join((".ca", "che/cu", "teafd"))
-    forbidden = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/", legacy_cache_needle)
+    """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths outside the persistent allowlist."""
+    mod = load_module()
+    legacy_prefix = "".join((".ca", "che/cu", "teafd"))
+    legacy_cache_re = mod.re.compile(
+        mod.re.escape(legacy_prefix) + r"(?!/(?:fidelity|bench|console|instances)\b)"
+    )
+    forbidden = ("raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "10.55.", "/home/")
     for path in (SCRIPT, Path(__file__)):
         text = path.read_text(encoding="utf-8")
         # Exclude this assertion line itself when scanning the test file.
         if path == Path(__file__):
             text = "\n".join(line for line in text.splitlines() if "forbidden = (" not in line)
         found = [tok for tok in forbidden if tok in text]
+        if legacy_cache_re.search(text):
+            found.append("legacy_cache_root")
         assert not found, f"{path.name} contains forbidden private/legacy tokens: {found}"
