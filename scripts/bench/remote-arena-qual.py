@@ -52,9 +52,11 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -113,7 +115,19 @@ OWNER_REMOTE_ARENA_REGISTRATION = "remote-arena/registration"
 OWNER_V41_ENGRAM_ROW_CACHE = "v41/engram-row-cache"
 OWNER_V41_ENGRAM_UNCACHED_SCRATCH = "v41/engram-uncached-scratch"
 
-ENGRAM_FP8_ROW_BYTES = 264
+ENGRAM_FP8_ROW_BYTES = 264  # rust/crates/cuteafd-core/src/remote_arena.rs: 256 weight + 8 UE8M0 scale
+ENGRAM_NVFP4_ROW_BYTES = 144  # rust/crates/cuteafd-core/src/remote_arena.rs: 128 weight + 16 E4M3 scale
+# Verified against:
+#   - rust/crates/cuteafd-core/src/remote_arena.rs (ENGRAM_FP8_ROW_BYTES=264, ENGRAM_NVFP4_ROW_BYTES=144)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_config.rs (fp8_row_interleaved_v1: 256+8=264)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_catalog.rs (engram_row_bytes -> 264 for strided)
+#   - rust/crates/cuteafd-loader/src/families/deepseek_v41/engram_prefetch.rs (EngramTable::new_strided -> 264)
+#   - rust/crates/cuteafd-loader/src/push_load/builder/engram.rs (strided=[rows,264], fp8=(256,8), nvfp4=(128,16))
+ENGRAM_ENCODING_ROW_BYTES: dict[str, int] = {
+    "fp8": ENGRAM_FP8_ROW_BYTES,
+    "strided-ple": ENGRAM_FP8_ROW_BYTES,
+    "nvfp4": ENGRAM_NVFP4_ROW_BYTES,
+}
 REMOTE_ARENA_THP_BYTES = 2 * 1024 * 1024
 
 # RFC #425 R2 / Item #570 G2-G6 budget constants.
@@ -130,6 +144,7 @@ G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
 G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
 G5_DEFAULT_OCCUPY_TTL_S = 600
 G5_MAX_OCCUPY_TTL_S = 1800
+G5_OCCUPIER_READY_TIMEOUT_S = 60.0
 G6_DEFAULT_CENSUS_TOLERANCE_MIB = 16.0  # <= 16 MiB census tolerance
 
 LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
@@ -820,14 +835,22 @@ def parse_decode_concurrencies(raw: str) -> list[int]:
     return values
 
 
-@functools.lru_cache(maxsize=16)
+@functools.lru_cache(maxsize=32)
 def expected_v41_engram_bytes_per_rank(spark_count: int, encoding: str = "fp8") -> int | None:
-    """Computes exact 2 MiB THP-aligned per-rank Engram arena bytes matching EngramColumnMap::for_v41."""
+    """Computes exact 2 MiB THP-aligned per-rank Engram arena bytes matching EngramColumnMap::for_v41.
+
+    Row widths follow `cuteafd_core::remote_arena` and `cuteafd_loader::families::deepseek_v41`:
+      - `fp8`: paired FP8 weight (256 B) + UE8M0 scale (8 B) = 264 B/row (`ENGRAM_FP8_ROW_BYTES`)
+      - `strided-ple`: `fp8_row_interleaved_v1` opaque U8 rows `[weight(256)|scale(8)]` = 264 B/row
+      - `nvfp4`: paired NVFP4 weight (128 B) + E4M3 scale (16 B) = 144 B/row (`ENGRAM_NVFP4_ROW_BYTES`)
+    """
     if spark_count <= 0:
         return None
-    if encoding not in VALID_ENGRAM_ENCODINGS:
-        raise ValueError(f"unsupported Engram encoding {encoding!r}; expected one of {list(VALID_ENGRAM_ENCODINGS)}")
-    row_bytes = ENGRAM_FP8_ROW_BYTES
+    row_bytes = ENGRAM_ENCODING_ROW_BYTES.get(encoding)
+    if row_bytes is None:
+        raise ValueError(
+            f"unsupported Engram encoding {encoding!r}; expected one of {list(ENGRAM_ENCODING_ROW_BYTES)}"
+        )
 
     def _is_prime(n: int) -> bool:
         if n < 2 or n % 2 == 0:
@@ -915,53 +938,88 @@ def build_spark_memory_occupier_commands(
     if not (10 <= int(ttl_s) <= G5_MAX_OCCUPY_TTL_S):
         raise ValueError(f"--g5-occupy-ttl-s must be in [10, {G5_MAX_OCCUPY_TTL_S}], got {ttl_s!r}")
 
-    safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id)
-    pid_file = f"/tmp/cuteafd-qual-memocc-{safe_sess}.pid"
-    state_file = f"/tmp/cuteafd-qual-memocc-{safe_sess}.json"
+    safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id).strip(".-")[:48] or "run"
+    run_token = secrets.token_hex(8)
+    marker = f"cuteafd-qual-memocc-{safe_sess}-{run_token}"
+    dir_template = f"/tmp/{marker}.XXXXXX"
+    pid_file_template = f"{dir_template}/occupier.pid"
     req_bytes = int(occupy_gib * (1 << 30))
     floor_bytes = int(safety_floor_gib * (1 << 30))
     ttl_int = int(ttl_s)
 
-    # Inline self-cleaning Python helper: allocates bounded anonymous mmap chunks without mlock,
+    # Inline self-cleaning Python helper: validates private mode-0700 mktemp dir, writes PID/state
+    # atomically with O_EXCL|O_NOFOLLOW, allocates bounded anonymous mmap chunks without mlock,
     # touches 4 KiB pages to commit physical RAM, emits readiness JSON, and cleans up on signal/exit.
-    helper_py = (
-        "import json, mmap, os, pathlib, signal, sys, time; "
-        f"pid_path = pathlib.Path({pid_file!r}); "
-        f"state_path = pathlib.Path({state_file!r}); "
-        f"req_bytes, floor_bytes, ttl_s = {req_bytes}, {floor_bytes}, {ttl_int}; "
-        "stop = [False]; "
-        "def _on_sig(_s, _f): stop[0] = True\n"
-        "signal.signal(signal.SIGTERM, _on_sig); signal.signal(signal.SIGINT, _on_sig); "
-        "def _mem_avail():\n"
-        "  for ln in pathlib.Path('/proc/meminfo').read_text().splitlines():\n"
-        "    if ln.startswith('MemAvailable:'): return int(ln.split()[1]) * 1024\n"
-        "  return 0\n"
-        "bufs = []; before = _mem_avail(); target = min(req_bytes, max(0, before - floor_bytes)); "
-        "chunk = 64 * 1024 * 1024; occupied = 0; "
-        "pid_path.write_text(str(os.getpid()) + '\\n'); "
-        "try:\n"
-        "  while occupied < target and not stop[0]:\n"
-        "    sz = min(chunk, target - occupied)\n"
-        "    m = mmap.mmap(-1, sz, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)\n"
-        "    for off in range(0, sz, 4096): m[off] = 1\n"
-        "    bufs.append(m); occupied += sz\n"
-        "  after = _mem_avail(); "
-        "  info = {'status': 'occupied', 'pid': os.getpid(), 'requested_bytes': req_bytes, "
-        "'safety_floor_bytes': floor_bytes, 'occupied_bytes': occupied, "
-        "'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s}; "
-        "  state_path.write_text(json.dumps(info) + '\\n'); "
-        "  print(json.dumps(info), flush=True); "
-        "  deadline = time.monotonic() + ttl_s\n"
-        "  while not stop[0] and time.monotonic() < deadline: time.sleep(0.25)\n"
-        "finally:\n"
-        "  for m in bufs:\n"
-        "    try: m.close()\n"
-        "    except Exception: pass\n"
-        "  for p in (pid_path, state_path):\n"
-        "    try: p.unlink(missing_ok=True)\n"
-        "    except Exception: pass\n"
+    helper_py = "\n".join(
+        [
+            "import json, mmap, os, pathlib, signal, stat, sys, time",
+            f"marker = {marker!r}",
+            "occ_dir = pathlib.Path(os.environ['CUTEAFD_MEMOCC_DIR'])",
+            "st = os.lstat(occ_dir)",
+            "if (not stat.S_ISDIR(st.st_mode)) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o700:",
+            "  raise RuntimeError(f'unsafe occupier directory: {occ_dir}')",
+            "pid_path = occ_dir / 'occupier.pid'",
+            "state_path = occ_dir / 'state.json'",
+            "def _write_excl(p, txt):",
+            "  fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
+            "  with os.fdopen(fd, 'w', encoding='utf-8') as fh:",
+            "    fh.write(txt)",
+            f"req_bytes, floor_bytes, ttl_s = {req_bytes}, {floor_bytes}, {ttl_int}",
+            "stop = [False]",
+            "def _on_sig(_s, _f):",
+            "  stop[0] = True",
+            "signal.signal(signal.SIGTERM, _on_sig)",
+            "signal.signal(signal.SIGINT, _on_sig)",
+            "def _mem_avail():",
+            "  for ln in pathlib.Path('/proc/meminfo').read_text().splitlines():",
+            "    if ln.startswith('MemAvailable:'):",
+            "      return int(ln.split()[1]) * 1024",
+            "  return 0",
+            "bufs = []",
+            "before = _mem_avail()",
+            "target = min(req_bytes, max(0, before - floor_bytes))",
+            "chunk = 64 * 1024 * 1024",
+            "occupied = 0",
+            "_write_excl(pid_path, str(os.getpid()) + '\\n')",
+            "try:",
+            "  while occupied < target and not stop[0]:",
+            "    sz = min(chunk, target - occupied)",
+            "    m = mmap.mmap(-1, sz, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)",
+            "    for off in range(0, sz, 4096):",
+            "      m[off] = 1",
+            "    bufs.append(m)",
+            "    occupied += sz",
+            "  after = _mem_avail()",
+            "  info = {",
+            "    'status': 'occupied', 'pid': os.getpid(), 'marker': marker,",
+            "    'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "    'safety_floor_bytes': floor_bytes, 'occupied_bytes': occupied,",
+            "    'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
+            "  }",
+            "  _write_excl(state_path, json.dumps(info) + '\\n')",
+            "  print(json.dumps(info), flush=True)",
+            "  deadline = time.monotonic() + ttl_s",
+            "  while not stop[0] and time.monotonic() < deadline:",
+            "    time.sleep(0.25)",
+            "finally:",
+            "  for m in bufs:",
+            "    try:",
+            "      m.close()",
+            "    except Exception:",
+            "      pass",
+            "  for p in (pid_path, state_path):",
+            "    try:",
+            "      p.unlink(missing_ok=True)",
+            "    except Exception:",
+            "      pass",
+            "  try:",
+            "    occ_dir.rmdir()",
+            "  except Exception:",
+            "    pass",
+        ]
     )
-    remote_launch = shlex.join(
+    quoted_marker = shlex.quote(marker)
+    remote_exec = shlex.join(
         [
             "timeout",
             "--signal=TERM",
@@ -972,20 +1030,39 @@ def build_spark_memory_occupier_commands(
             helper_py,
         ]
     )
+    remote_launch = (
+        f"set -eu; "
+        f"occ_dir=$(mktemp -d {shlex.quote(dir_template)}); "
+        f'chmod 700 "$occ_dir"; '
+        f'exec env CUTEAFD_MEMOCC_DIR="$occ_dir" CUTEAFD_MEMOCC_MARKER={quoted_marker} {remote_exec}'
+    )
     launch_cmd = [*SSH_COMMON_OPTS, host, remote_launch]
     cleanup_shell = (
-        f"if [ -f {shlex.quote(pid_file)} ]; then "
-        f"pid=$(cat {shlex.quote(pid_file)} 2>/dev/null || true); "
-        'if [ -n "$pid" ]; then '
+        "uid=$(id -u); "
+        f"for d in /tmp/{marker}.*; do "
+        'if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c \'%u\' "$d" 2>/dev/null || true)" = "$uid" ]; then '
+        'pf="$d/occupier.pid"; '
+        'if [ -f "$pf" ] && [ ! -L "$pf" ] && [ "$(stat -c \'%u\' "$pf" 2>/dev/null || true)" = "$uid" ]; then '
+        'pid=$(cat "$pf" 2>/dev/null || true); '
+        'case "$pid" in \'\'|*[!0-9]*) pid="";; esac; '
+        'if [ -n "$pid" ] && [ -d "/proc/$pid" ] '
+        '&& [ "$(stat -c \'%u\' "/proc/$pid" 2>/dev/null || true)" = "$uid" ] '
+        f'&& tr \'\\0\' \' \' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq -- {quoted_marker}; then '
         'kill -TERM "$pid" >/dev/null 2>&1 || true; '
         "sleep 1; "
+        'if [ -d "/proc/$pid" ] '
+        '&& [ "$(stat -c \'%u\' "/proc/$pid" 2>/dev/null || true)" = "$uid" ] '
+        f'&& tr \'\\0\' \' \' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq -- {quoted_marker}; then '
         'kill -KILL "$pid" >/dev/null 2>&1 || true; '
         "fi; "
         "fi; "
-        f"rm -f {shlex.quote(pid_file)} {shlex.quote(state_file)} >/dev/null 2>&1 || true"
+        "fi; "
+        'rm -rf -- "$d" >/dev/null 2>&1 || true; '
+        "fi; "
+        "done"
     )
     cleanup_cmd = [*SSH_COMMON_OPTS, host, cleanup_shell]
-    return launch_cmd, cleanup_cmd, pid_file
+    return launch_cmd, cleanup_cmd, pid_file_template
 
 
 def resolve_nonce_seed(cli_seed: str | None, env: Mapping[str, str] | None = None) -> str:
@@ -3664,7 +3741,7 @@ def analyze_paired_log_diff(
 
         if require_zero_graph_captures:
             for side_key in ("baseline_graph_captures_delta", "candidate_graph_captures_delta"):
-                gc = pair.get(side_key, 0)
+                gc = pair.get(side_key)
                 if not _is_nonneg_int(gc):
                     graph_violations.append(f"pair_{p_idx}:{side_key}_invalid({gc!r})")
                 elif int(gc) > 0:
@@ -3733,7 +3810,11 @@ def analyze_paired_log_diff(
         classification = "fail"
         settled = False
         confounded = False
-        reason = "nonzero_steady_state_graph_captures"
+        reason = (
+            "nonzero_steady_state_graph_captures"
+            if any(">0" in v for v in graph_violations)
+            else "missing_or_invalid_graph_captures"
+        )
     elif thermal_confound_reasons:
         verdict = "not settled"
         classification = "not settled"
@@ -4079,6 +4160,15 @@ def evaluate_g5a_mid_burst_kill(
     if not _is_nonneg_int(hung) or int(hung) != 0:
         violations.append(f"expected zero hung requests during mid-burst kill, got {hung!r}")
 
+    failed = receipt.get("failed_requests")
+    if failed is not None:
+        if not isinstance(failed, list):
+            violations.append(f"invalid failed_requests payload: {failed!r}")
+        elif len(failed) > 0:
+            violations.append(
+                f"expected zero failed requests during mid-burst kill, got {len(failed)}: {failed[:3]!r}"
+            )
+
     if not receipt.get("local_failover_observed"):
         violations.append("local MappedTable failover not observed in coordinator telemetry/logs")
 
@@ -4086,9 +4176,14 @@ def evaluate_g5a_mid_burst_kill(
     if inflight_exact is False:
         violations.append("in-flight failover response diverged from exact local oracle")
 
-    terminal_ok = bool(receipt.get("terminal_health_recorded") or receipt.get("health_post_kill_unhealthy"))
+    terminal_ok = bool(receipt.get("terminal_health_recorded"))
     if not terminal_ok:
-        violations.append("process-terminal health::record_failure / unhealthy post-kill status not observed")
+        violations.append("process-terminal health::record_failure not observed in coordinator logs")
+
+    health_status = receipt.get("health_post_kill_status")
+    health_unhealthy = (
+        isinstance(health_status, int) and not isinstance(health_status, bool) and health_status != 200
+    )
 
     return {
         "ok": len(violations) == 0,
@@ -4096,8 +4191,10 @@ def evaluate_g5a_mid_burst_kill(
         "drain_ms": drain_ms,
         "max_drain_ms": max_drain_ms,
         "hung_requests": hung,
+        "failed_requests": list(failed) if isinstance(failed, list) else failed,
         "local_failover_observed": bool(receipt.get("local_failover_observed")),
         "terminal_health_recorded": terminal_ok,
+        "health_post_kill_unhealthy": health_unhealthy,
         "violations": violations,
     }
 
@@ -4304,6 +4401,10 @@ def verify_g5b_real_memory_refusal_receipt(
     if not isinstance(occ, Mapping):
         violations.append("missing real Spark memory occupier telemetry")
     else:
+        if occ.get("ready_timed_out"):
+            violations.append(
+                f"real Spark memory occupier readiness timed out ({occ.get('error') or 'timeout'})"
+            )
         occ_bytes = occ.get("occupied_bytes")
         if not _is_nonneg_int(occ_bytes) or int(occ_bytes) <= 0:
             violations.append(f"real Spark memory occupier must occupy > 0 bytes, got {occ_bytes!r}")
@@ -4520,7 +4621,11 @@ def audit_g6_memory_accounting(
         if expected_engram_bytes_per_rank is not None:
             for sdev, by_scope in sorted((ledger.get("spark_owners") or {}).items()):
                 hits = by_scope.get(OWNER_REMOTE_ARENA_ENGRAM, [])
-                if len(hits) == 1:
+                if len(hits) != 1:
+                    violations.append(
+                        f"{sdev}: expected exactly one `{OWNER_REMOTE_ARENA_ENGRAM}` entry for exact census, got {len(hits)} ({hits})"
+                    )
+                else:
                     diff = abs(hits[0] - expected_engram_bytes_per_rank)
                     if diff > census_tolerance_bytes:
                         violations.append(
@@ -5789,10 +5894,52 @@ def _arm_from_dict(raw: Mapping[str, Any]) -> ArmSpec:
     )
 
 
-def _stats_graph_captures(stats: Mapping[str, Any] | None) -> int:
+def _stats_graph_captures(stats: Mapping[str, Any] | None) -> int | None:
     if isinstance(stats, Mapping) and _is_nonneg_int(stats.get("graph_captures")):
         return int(stats["graph_captures"])
-    return 0
+    return None
+
+
+def _graph_captures_delta(before: int | None, after: int | None) -> int | None:
+    if before is None or after is None:
+        return None
+    return after - before
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (concurrent.futures.TimeoutError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (concurrent.futures.TimeoutError, TimeoutError, socket.timeout)):
+            return True
+    return False
+
+
+def _read_line_with_timeout(stream: Any, timeout_s: float) -> tuple[str | None, bool]:
+    """Reads one line from `stream` on a daemon thread within `timeout_s`.
+
+    Returns `(line, timed_out)`. When `timed_out` is True, `line` is `None`.
+    """
+    if stream is None:
+        return "", False
+    result: list[str] = []
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            result.append(stream.readline())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(timeout=max(float(timeout_s), 0.001))
+    if reader.is_alive():
+        return None, True
+    if errors:
+        raise errors[0]
+    return (result[0] if result else ""), False
 
 
 def run_g2_fidelity_stage(
@@ -5931,7 +6078,16 @@ def run_g2_fidelity_stage(
             )
             mem_ok = bool(base_rec["memory_leak"]["ok"] and cand_rec["memory_leak"]["ok"])
             thermal_confounded = bool(base_rec["thermal"]["confounded"] or cand_rec["thermal"]["confounded"])
-            verdict = "PASS" if (fid_eval["ok"] and mem_ok) else "FAIL"
+            confound_reasons: list[str] = []
+            if base_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"baseline:{r}" for r in base_rec["thermal"]["reasons"])
+            if cand_rec["thermal"]["confounded"]:
+                confound_reasons.extend(f"candidate:{r}" for r in cand_rec["thermal"]["reasons"])
+            verdict = (
+                "PASS"
+                if (fid_eval["ok"] and mem_ok and not thermal_confounded)
+                else ("CONFOUNDED" if (fid_eval["ok"] and mem_ok and thermal_confounded) else "FAIL")
+            )
             comparisons.append(
                 {
                     "pair_index": pair_idx,
@@ -5944,11 +6100,17 @@ def run_g2_fidelity_stage(
                     "fidelity_evaluation": fid_eval,
                     "memory_ok": mem_ok,
                     "thermal_confounded": thermal_confounded,
+                    "confound_reasons": confound_reasons,
                     "verdict": verdict,
                 }
             )
 
-    stage_verdict = "FAIL" if (not comparisons or any(c["verdict"] != "PASS" for c in comparisons)) else "PASS"
+    if not comparisons or any(c["verdict"] == "FAIL" for c in comparisons):
+        stage_verdict = "FAIL"
+    elif any(c["verdict"] == "CONFOUNDED" for c in comparisons):
+        stage_verdict = "CONFOUNDED"
+    else:
+        stage_verdict = "PASS"
     return {
         "stage": "g2-fidelity",
         "verdict": stage_verdict,
@@ -6081,7 +6243,7 @@ def run_g3_perf_stage(
                         "ready_s": ready_s,
                         "prompts": timed_records,
                         "timing": timing,
-                        "graph_captures_delta": max(0, gc_after - gc_before),
+                        "graph_captures_delta": _graph_captures_delta(gc_before, gc_after),
                         "thermal": th_audit,
                     }
                 finally:
@@ -6219,7 +6381,7 @@ def run_g3_perf_stage(
                         arm_by_c[conc][arm.role] = {
                             "prompts": recs,
                             "decode_tok_s": timing.get("decode_tok_s") if conc == 1 else agg_tok_s,
-                            "graph_captures_delta": max(0, gc_after - gc_before),
+                            "graph_captures_delta": _graph_captures_delta(gc_before, gc_after),
                             "thermal": th_audit,
                         }
                 finally:
@@ -6443,6 +6605,7 @@ def run_g5_fault_stage(
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_factory: Callable[..., Any] | None = None,
+    occupier_ready_timeout_s: float = G5_OCCUPIER_READY_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
     popen_fn = subprocess.Popen if popen_factory is None else popen_factory
@@ -6464,9 +6627,11 @@ def run_g5_fault_stage(
             )
             kill_executed = False
             hung_requests = 0
+            failed_requests: list[str] = []
             completed_replies: list[dict[str, Any]] = []
             t_kill_start = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts))
+            try:
                 futs = [
                     pool.submit(
                         client.chat_completion_greedy,
@@ -6486,14 +6651,35 @@ def run_g5_fault_stage(
                 )
                 kill_executed = kill_proc.returncode == 0
                 t_kill_done = time.monotonic()
+                deadline = t_kill_done + max(float(plan.request_timeout_s), 0.001)
+                _done_futs, not_done_futs = concurrent.futures.wait(
+                    futs,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
                 for idx, fut in enumerate(futs):
-                    try:
-                        completed_replies.append({"id": prompts[idx]["id"], "prompt_sha256": prompts[idx]["prompt_sha256"], **fut.result(timeout=plan.request_timeout_s)})
-                    except concurrent.futures.TimeoutError:
+                    if fut in not_done_futs:
                         hung_requests += 1
-                    except Exception:
-                        # Clean terminal failure after failover is allowed as long as request did not hang.
-                        pass
+                        fut.cancel()
+                        continue
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        reply = fut.result(timeout=remaining)
+                        completed_replies.append(
+                            {
+                                "id": prompts[idx]["id"],
+                                "prompt_sha256": prompts[idx]["prompt_sha256"],
+                                **reply,
+                            }
+                        )
+                    except (concurrent.futures.TimeoutError, TimeoutError, socket.timeout):
+                        hung_requests += 1
+                    except Exception as exc:
+                        if _is_timeout_exception(exc):
+                            hung_requests += 1
+                        else:
+                            failed_requests.append(f"{prompts[idx]['id']}: {type(exc).__name__}: {exc}")
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
             health_code, health_detail = client.check_health(timeout=5.0)
             logs_proc = run_subprocess(
@@ -6524,10 +6710,15 @@ def run_g5_fault_stage(
                 "kill_executed": kill_executed,
                 "drain_ms": measured_drain_ms,
                 "hung_requests": hung_requests,
+                "failed_requests": failed_requests,
+                "completed_requests": len(completed_replies),
+                "total_requests": len(prompts),
                 "local_failover_observed": parsed_a["local_failover_observed"],
                 "terminal_health_recorded": parsed_a["terminal_health_recorded"],
                 "health_post_kill_status": health_code,
-                "health_post_kill_unhealthy": health_code != 200,
+                "health_post_kill_unhealthy": (
+                    isinstance(health_code, int) and not isinstance(health_code, bool) and health_code != 200
+                ),
                 "health_post_kill_detail": health_detail,
                 "inflight_exact_ok": inflight_exact_ok,
             }
@@ -6547,75 +6738,116 @@ def run_g5_fault_stage(
         # Register unconditional remote occupier cleanup BEFORE launching occupier!
         tracker.register_stop(f"g5b-occupier-cleanup:{occ_cfg['host']}", occ_cfg["cleanup_command"])
         occ_proc: Any = None
-        occ_info: dict[str, Any] = {"host": occ_cfg["host"], "occupied_bytes": 0, "cleaned_up": False}
+        occ_stderr_fh: Any = None
+        occ_timed_out = False
+        occ_out_dir = Path(plan.output_dir)
+        occ_out_dir.mkdir(parents=True, exist_ok=True)
+        occ_stderr_path = occ_out_dir / "g5b-occupier-stderr.log"
+        occ_info: dict[str, Any] = {
+            "host": occ_cfg["host"],
+            "occupied_bytes": 0,
+            "cleaned_up": False,
+            "ready_timed_out": False,
+            "stderr_log": str(occ_stderr_path),
+        }
+        mem_after_fallback: dict[str, Any] = {}
+        bench_status: dict[str, Any] = {}
+        mapped_placement: dict[str, Any] | None = None
+        sibling_alive: dict[str, bool] = {}
+        coord_logs = ""
+        smoke_prompts = build_g2_prompts(arm.nonce_seed, 2)
+        smoke_passed = 0
         try:
+            occ_stderr_fh = open(occ_stderr_path, "w", encoding="utf-8")
             occ_proc = popen_fn(
                 occ_cfg["launch_command"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=occ_stderr_fh,
                 text=True,
             )
-            ready_line = occ_proc.stdout.readline() if occ_proc.stdout is not None else ""
-            if ready_line.strip():
+            ready_timeout_s = max(float(occupier_ready_timeout_s), 0.001)
+            ready_line, occ_timed_out = _read_line_with_timeout(occ_proc.stdout, ready_timeout_s)
+            if occ_timed_out:
+                occ_info["ready_timed_out"] = True
+                occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
+            else:
+                if (ready_line or "").strip():
+                    try:
+                        parsed_occ = json.loads((ready_line or "").strip())
+                        if isinstance(parsed_occ, Mapping):
+                            occ_info.update(parsed_occ)
+                    except json.JSONDecodeError:
+                        occ_info["raw_stdout"] = (ready_line or "").strip()[:300]
+
+                _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
+                served_model = client.get_model_id()
+                mem_after_fallback = client.get_memory_snapshot()
                 try:
-                    parsed_occ = json.loads(ready_line.strip())
-                    if isinstance(parsed_occ, Mapping):
-                        occ_info.update(parsed_occ)
-                except json.JSONDecodeError:
-                    occ_info["raw_stdout"] = ready_line.strip()[:300]
+                    bench_status = client.get_bench_status()
+                except Exception:
+                    bench_status = {}
+                try:
+                    cfg_report = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
+                    srv_cfg = ((cfg_report.get("server") or {}).get("configuration")) or {}
+                    if isinstance(srv_cfg.get("mapped_placement"), Mapping):
+                        mapped_placement = dict(srv_cfg["mapped_placement"])
+                except Exception:
+                    pass
 
-            _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
-            served_model = client.get_model_id()
-            mem_after_fallback = client.get_memory_snapshot()
-            try:
-                bench_status = client.get_bench_status()
-            except Exception:
-                bench_status = {}
-            mapped_placement: dict[str, Any] | None = None
-            try:
-                cfg_report = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
-                srv_cfg = ((cfg_report.get("server") or {}).get("configuration")) or {}
-                if isinstance(srv_cfg.get("mapped_placement"), Mapping):
-                    mapped_placement = dict(srv_cfg["mapped_placement"])
-            except Exception:
-                pass
+                for sp in smoke_prompts:
+                    rep = client.chat_completion_greedy(
+                        model=served_model,
+                        messages=[{"role": "user", "content": sp["prompt"]}],
+                        max_tokens=min(32, plan.max_tokens),
+                    )
+                    if (rep.get("content") or rep.get("reasoning_content")):
+                        smoke_passed += 1
 
-            smoke_prompts = build_g2_prompts(arm.nonce_seed, 2)
-            smoke_passed = 0
-            for sp in smoke_prompts:
-                rep = client.chat_completion_greedy(
-                    model=served_model,
-                    messages=[{"role": "user", "content": sp["prompt"]}],
-                    max_tokens=min(32, plan.max_tokens),
+                for host, cmd in (g5b_cfg.get("sibling_worker_liveness_commands") or {}).items():
+                    proc = run_subprocess(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
+                    sibling_alive[host] = proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+                logs_proc = run_subprocess(
+                    g5b_cfg["coordinator_logs_command"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
                 )
-                if (rep.get("content") or rep.get("reasoning_content")):
-                    smoke_passed += 1
-
-            sibling_alive: dict[str, bool] = {}
-            for host, cmd in (g5b_cfg.get("sibling_worker_liveness_commands") or {}).items():
-                proc = run_subprocess(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
-                sibling_alive[host] = proc.returncode == 0 and proc.stdout.strip().lower() == "true"
-
-            logs_proc = run_subprocess(
-                g5b_cfg["coordinator_logs_command"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
+                coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
         finally:
             if occ_proc is not None:
                 try:
-                    occ_proc.terminate()
+                    if occ_timed_out:
+                        occ_proc.kill()
+                    else:
+                        occ_proc.terminate()
                     occ_proc.wait(timeout=10)
                 except Exception:
                     try:
                         occ_proc.kill()
+                        occ_proc.wait(timeout=5)
                     except Exception:
                         pass
+                if getattr(occ_proc, "stdout", None) is not None:
+                    try:
+                        occ_proc.stdout.close()
+                    except Exception:
+                        pass
+            if occ_stderr_fh is not None:
+                try:
+                    occ_stderr_fh.close()
+                except Exception:
+                    pass
+            try:
+                if occ_stderr_path.is_file():
+                    err_text = occ_stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if err_text:
+                        occ_info["stderr_tail"] = err_text[-500:]
+            except Exception:
+                pass
             td_events = tracker.teardown_all()
             occ_td = [
                 ev
@@ -7030,8 +7262,8 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             lines.extend(
                 [
                     "",
-                    "| Pair | Topology | Encoding | Fill | Greedy Exact | KL Delta | `spec_lossless_set` | `cache_exact` | Memory OK | Verdict |",
-                    "|---:|---|---|---|---|---:|---|---|---|---|",
+                    "| Pair | Topology | Encoding | Fill | Greedy Exact | KL Delta | `spec_lossless_set` | `cache_exact` | Memory OK | Thermal Confounded | Verdict |",
+                    "|---:|---|---|---|---|---:|---|---|---|---|---|",
                 ]
             )
             for comp in g2f.get("comparisons") or []:
@@ -7043,8 +7275,12 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     f"{'PASS' if comp['greedy_exactness']['text_exact'] else 'FAIL'} | {_fmt(fe.get('kl_delta'))} | "
                     f"{'PASS' if (fe.get('spec_lossless_set') or {}).get('pass') else 'FAIL'} | "
                     f"{'PASS' if (fe.get('cache_exact') or {}).get('pass') else 'FAIL'} | "
-                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | `{comp['verdict']}` |"
+                    f"{'PASS' if comp['memory_ok'] else 'FAIL'} | {'YES' if comp.get('thermal_confounded') else 'NO'} | `{comp['verdict']}` |"
                 )
+                if comp.get("confound_reasons"):
+                    lines.append(
+                        f"  - Pair {comp['pair_index']} notes: {', '.join(comp['confound_reasons'])}"
+                    )
 
     if "g3-perf" in stages_data:
         g3p = stages_data["g3-perf"]
@@ -7100,10 +7336,12 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
             subs = g5.get("subtests") or {}
             if "g5a_mid_burst_kill" in subs:
                 ev_a = subs["g5a_mid_burst_kill"]["evaluation"]
+                failed_a = ev_a.get("failed_requests")
+                failed_cnt = len(failed_a) if isinstance(failed_a, list) else failed_a
                 lines.append(
                     f"- **G5(a) Mid-Burst Spark Kill:** `{ev_a['verdict']}` "
                     f"(drain=`{_fmt(ev_a.get('drain_ms'), ' ms')}`, hung=`{ev_a.get('hung_requests')}`, "
-                    f"local_failover=`{ev_a.get('local_failover_observed')}`)"
+                    f"failed=`{failed_cnt}`, local_failover=`{ev_a.get('local_failover_observed')}`)"
                 )
             if "g5b_real_memory_refusal" in subs:
                 ev_b = subs["g5b_real_memory_refusal"]["evaluation"]
