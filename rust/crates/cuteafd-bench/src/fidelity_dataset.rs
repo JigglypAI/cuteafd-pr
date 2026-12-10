@@ -986,7 +986,7 @@ fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && definition["harness_commit"] == provenance["harness_commit"]
         && forward["passed"] == true
         && forward["limits"] == json!({"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01})
-        && forward["top1"].as_f64().is_some_and(|x| x >= 0.99)
+        && forward["top1"].as_f64().is_some_and(|x| x.is_finite() && (0.99..=1.0).contains(&x))
         && forward["kl"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=1e-4).contains(&x))
         && forward["relative_logit_l2"].as_f64().is_some_and(|x| x.is_finite() && (0.0..=0.01).contains(&x))
 }
@@ -1604,6 +1604,12 @@ mod tests {
             ("/reference_definition/harness_commit", json!("b".repeat(40))),
             ("/official_forward/passed", json!(false)),
             ("/official_forward/kl", json!(0.0952)),
+            ("/official_forward/kl", json!(-1e-12)),
+            ("/official_forward/kl", json!("6.1e-11")),
+            ("/official_forward/top1", json!(1.01)),
+            ("/official_forward/top1", json!(0.98)),
+            ("/official_forward/relative_logit_l2", json!(-1e-6)),
+            ("/official_forward/relative_logit_l2", json!(0.02)),
             ("/official_forward/limits/kl_max", json!(1.0)),
             ("/source_pin/vllm_files/vllm~1model_executor~1models~1bailing_moe_v3.py", json!("f".repeat(64))),
         ] {
