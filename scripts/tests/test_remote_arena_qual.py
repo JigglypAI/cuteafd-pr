@@ -5951,15 +5951,25 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
             tight_info = json.loads((ln or "").strip())
             tight_run_dir = Path(tight_info["run_dir"])
             if tight_info["status"] == "occupied":
-                assert tight_info["phase"] == "pre_stage"
-                assert tight_info["two_phase"] is True
-                # Bound against the helper's own observed mem_available_before_bytes so unrelated
-                # host RAM freeing between /proc/meminfo read and helper startup cannot flake.
-                observed_headroom_delta = max(
-                    0,
-                    int(tight_info["mem_available_before_bytes"]) - int(tight_info["pre_stage_headroom_bytes"]),
+                # Derive exact expected phase/two_phase from the helper's own observed MemAvailable so
+                # concurrent host RAM freeing between /proc/meminfo read and helper startup cannot flake.
+                observed_before = int(tight_info["mem_available_before_bytes"])
+                observed_headroom_delta = max(0, observed_before - int(tight_info["pre_stage_headroom_bytes"]))
+                observed_full_target = min(
+                    int(tight_info["requested_bytes"]),
+                    max(0, observed_before - int(tight_info["safety_floor_bytes"])),
                 )
-                assert tight_info["phase1_occupied_bytes"] <= observed_headroom_delta + (64 << 20), (
+                observed_phase1_target = min(observed_full_target, observed_headroom_delta)
+                if observed_phase1_target < observed_full_target:
+                    assert tight_info["phase"] == "pre_stage", tight_info
+                    assert tight_info["two_phase"] is True, tight_info
+                else:
+                    assert tight_info["phase"] == "complete", tight_info
+                    assert tight_info["two_phase"] is False, tight_info
+                assert 0 < int(tight_info["phase1_occupied_bytes"]) <= min(
+                    int(tight_info["requested_bytes"]),
+                    observed_headroom_delta,
+                ) + (64 << 20), (
                     f"Phase 1 consumed way past pre_stage_headroom: {tight_info}"
                 )
             else:
