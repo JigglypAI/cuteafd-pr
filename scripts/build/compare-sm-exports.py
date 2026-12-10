@@ -920,6 +920,12 @@ def _export_exl3(extra, output, compute=None):
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
+            # FITQ WS A8 prefill siblings (#491), exactly as package_exl3_aot.py exports them;
+            # a baseline package that predates them has no selector.
+            a8 = getattr(package, "fitq_ws_a8_export", None)
+            if a8 is not None and a8(role, profile, codebook, compact, default_options):
+                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
+                       dtype, **{**default_options, "activations": "a8"})
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(
