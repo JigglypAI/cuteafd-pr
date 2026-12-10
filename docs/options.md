@@ -1090,7 +1090,24 @@ Versioned `tc-*` image tags remain available for older checkouts.
 
 WIP coordinator and Spark AOT kernel exports run CPU-only (`CUDA_VISIBLE_DEVICES=""`)
 with no GPU device or hardware lock required, bounded by host-wide CPU worker
-admission and `build-slot.sh`.
+admission and PeerSwarm resource locks (`build` for Cargo and `build,export-mem`
+for coordinator AOT exports when `CUTEAFD_WIP_BUILD_SLOT=on` and `peerswarm.toml`
+defines `export-mem`).
+
+`CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT` sets the Docker `--memory` and
+`--memory-swap` cap (canonical integer bytes, no additional swap; positive Docker
+byte size >= `10.5g`) applied when `./wip.sh` creates a coordinator container.
+When unset, `./wip.sh` defaults to `min(96 GiB, floor(host_total * 0.55))`
+(leaving >= 85 GiB on a 183 GiB host for serving, `sparknestd`, `peerswarm`, and
+the OS; Spark containers are untouched). Existing containers keep their creation
+settings on incremental reuse; rerun `./wip.sh --refresh-containers` to apply a
+new memory cap. For coordinator AOT exports (`--role coordinator|both`),
+`./wip.sh` bounds `CUTEAFD_EXPORT_JOBS` using live
+`allocatable_memory.host_allocatable_memory()` (`30 GiB/worker` plus a `32 GiB`
+host headroom reserve, failing closed below `36 GiB` allocatable RAM, capped at
+`2` workers by default, and clamping even explicit `CUTEAFD_EXPORT_JOBS` to the
+safe host-available and container-limit bounds); `./wip.sh --dry-run` prints the
+resolved container memory flags, coordinator worker cap, and native export locks.
 
 `./wip.sh --from-slot NAME` reuses that slot's seed within the selected
 `WIP_INSTANCE`/`WIP_ROOT`, rather than choosing the least-loaded seed. New

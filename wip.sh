@@ -47,6 +47,15 @@ Set CUTEAFD_WIP_AUDIO_AOT=ON to build the optional audio tower on both SM120
 and SM121. Audio serving remains separately opt-in.
 AOT exports come from each host's export cache (<cache root>/export-cache,
 keyed by what each export read); CUTEAFD_WIP_EXPORT_CACHE=off exports everything.
+CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT sets the coordinator WIP container's Docker
+--memory and --memory-swap cap (canonical integer bytes, no extra swap, min 10.5g;
+default: min(96g, floor(host_total * 0.55)), leaving >= 85 GiB on 183 GiB hosts).
+Existing containers keep their settings on reuse; rerun --refresh-containers to
+apply a new memory cap. Coordinator AOT exports cap CUTEAFD_EXPORT_JOBS from live
+host allocatable memory (30 GiB/worker + 32 GiB reserve, fail-closed < 36 GiB,
+default cap 2, explicit values clamped to safe host and container bounds) and
+acquire build,export-mem when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml
+defines export-mem.
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
@@ -262,12 +271,65 @@ wip_spark_tp_roles="$(release_spark_tp_roles_canonical \
   "${CUTEAFD_WIP_SPARK_TP_ROLES-$(release_spark_tp_roles_default)}" \
   CUTEAFD_WIP_SPARK_TP_ROLES)"
 
+# wip-coordinator-memory-budget:start
+wip_coordinator_native_locks() {
+  if [[ "${CUTEAFD_WIP_BUILD_SLOT:-off}" != on ]]; then
+    return 0
+  fi
+  local ps_root
+  ps_root="$(peerswarm_repo_root)"
+  if python3 "$repo_root/scripts/lib/wip_export_memory.py" has-resource "$ps_root" export-mem; then
+    printf 'build,export-mem\n'
+  else
+    printf 'build\n'
+  fi
+}
+
+wip_resolve_coordinator_memory_budget() {
+  local existing_mem="${1:-}"
+  local -a budget_args=(
+    "--memory-limit=${CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT:-}"
+    "--export-jobs=${CUTEAFD_EXPORT_JOBS:-}"
+    "--container-memory-bytes=$existing_mem"
+  )
+  [[ "$role" != expert ]] || budget_args+=(--no-export-admission)
+  local plan_line status=0
+  plan_line="$(python3 "$repo_root/scripts/lib/wip_export_memory.py" plan "${budget_args[@]}")" || status=$?
+  ((status == 0)) || exit "$status"
+  IFS='|' read -r \
+    wip_coordinator_memory_limit_bytes \
+    wip_coordinator_memory_limit_gib \
+    wip_coordinator_memory_limit_source \
+    wip_host_total_gib \
+    wip_host_allocatable_gib \
+    wip_coordinator_export_jobs \
+    wip_coordinator_export_max_safe \
+    wip_coordinator_export_clamped \
+    wip_coordinator_export_clamp_reason <<<"$plan_line"
+  wip_coordinator_memory_args=(
+    --memory "$wip_coordinator_memory_limit_bytes"
+    --memory-swap "$wip_coordinator_memory_limit_bytes"
+  )
+}
+# wip-coordinator-memory-budget:end
+
+wip_resolve_coordinator_memory_budget
+
 if ((dry_run)); then
   echo "WIP dry-run passed; no container, image, SSH or build operation was performed."
   echo "  config: $RELEASE_CONFIG"
   echo "  slot: $slot (role $role)"
   echo "  containers: $(release_wip_container coordinator), $(release_wip_container spark-expert)"
   echo "  WIP root: ${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
+  echo "  coordinator memory limit: ${wip_coordinator_memory_limit_gib} GiB (--memory ${wip_coordinator_memory_limit_bytes} --memory-swap ${wip_coordinator_memory_limit_bytes}; ${wip_coordinator_memory_limit_source}, host total ${wip_host_total_gib} GiB)"
+  if [[ "$role" != expert ]]; then
+    wip_dry_clamp_note=""
+    [[ "${wip_coordinator_export_clamped:-0}" != 1 ]] ||
+      wip_dry_clamp_note="; clamped from ${CUTEAFD_EXPORT_JOBS}: ${wip_coordinator_export_clamp_reason}"
+    wip_dry_native_locks="$(wip_coordinator_native_locks)"
+    echo "  coordinator export jobs: ${wip_coordinator_export_jobs} (max safe ${wip_coordinator_export_max_safe}, host allocatable ${wip_host_allocatable_gib} GiB${wip_dry_clamp_note})"
+    echo "  coordinator native export locks: ${wip_dry_native_locks:-<none (CUTEAFD_WIP_BUILD_SLOT=off)>}"
+  fi
   echo "  Spark leg: $( ((wip_spark_leg)) && echo on || echo off)"
   echo "  Spark hosts (${#wip_hosts[@]}): $(IFS=,; echo "${wip_hosts[*]}")"
   echo "  seed host: $seed_host ($( ((wip_seed_serves)) && echo serving || echo build-only), transfer ${CUTEAFD_WIP_SEED_TRANSFER:-auto}${WIP_SEED_ADDR:+ via $WIP_SEED_ADDR})"
@@ -978,15 +1040,24 @@ ensure_local_container() {
     # running containers). Its state is all on the /wip bind mount, so recreate it
     # rather than fail later in the export.
     if wip_container_gpu_ok "$coordinator_container"; then
+      local existing_mem=""
+      existing_mem="$(docker inspect -f '{{.HostConfig.Memory}}' "$coordinator_container" 2>/dev/null || true)"
+      if [[ "$existing_mem" == 0 ]]; then
+        echo "WIP: $coordinator_container has no Docker memory cap; rerun ./wip.sh --refresh-containers to apply the coordinator memory limit" >&2
+      fi
       docker exec "$coordinator_container" mkdir -p /wip/build /wip/output /wip/slots /wip/incoming /wip/run /wip/cache
       return
     fi
     echo "WIP: $coordinator_container lost GPU access (nvidia-smi -L failed); recreating it" >&2
     docker rm -f "$coordinator_container" >/dev/null
   fi
+  if [[ ! -v wip_coordinator_memory_args ]] && declare -F wip_resolve_coordinator_memory_budget >/dev/null 2>&1; then
+    wip_resolve_coordinator_memory_budget
+  fi
   cuteafd_cdi_gpu_args "$RELEASE_COORDINATOR_GPU_UUID" || exit 2
   local -a args=(
     run -d --name "$coordinator_container" --restart no
+    ${wip_coordinator_memory_args[@]+"${wip_coordinator_memory_args[@]}"}
     --label "io.cuteafd.build-caches=${CUTEAFD_BUILD_CACHES:-on}:$wip_toolchain_hash"
     --user "$(id -u):$(id -g)"
     -e HOME=/wip/home -e "USER=$(id -un)" -e "LOGNAME=$(id -un)"
@@ -1581,7 +1652,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_DEV_IMAGE_ID=$image_id" -e "CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}" \
     -e "CUTEAFD_WIP_HOST_ISA=${wip_coordinator_host_isa:-${CUTEAFD_WIP_HOST_ISA:-}}" \
     -e "CUTEAFD_WIP_CARGO_FEATURES=${wip_cargo_features:-}" \
-    -e "CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}" -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}" -e "RUST_TEST_THREADS=${RUST_TEST_THREADS:-}" -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}" \
+    -e "CUTEAFD_EXPORT_JOBS=${wip_coordinator_export_jobs:-${CUTEAFD_EXPORT_JOBS:-}}" -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}" -e "RUST_TEST_THREADS=${RUST_TEST_THREADS:-}" -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}" \
     -e "CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}" \
     -e "CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}" \
     -e "CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}" \
@@ -1661,15 +1732,34 @@ build_coordinator() {
     echo "WIP coordinator export: native cache hit"
     wip_exec docker exec -e CUTEAFD_WIP_NATIVE_REQUIRE_HIT=1 "${coordinator_build[@]:2}" native ||
       release_die "coordinator WIP native restore failed"
-  elif [[ "${CUTEAFD_WIP_BUILD_SLOT:-off}" == on ]]; then
-    echo "WIP coordinator export: CPU export inside a build slot"
-    "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec --locks build --nice 19 --stop-grace 25 --owner "wip-native" -- \
-      python3 "$repo_root/scripts/build/build-process.py" --pipe --grace 15 -- "${coordinator_build[@]:0:2}" -i "${coordinator_build[@]:2}" native ||
-      release_die "coordinator WIP CPU export failed"
   else
-    echo "WIP coordinator export: CPU export"
-    wip_exec "${coordinator_build[@]}" native ||
-      release_die "coordinator WIP CPU export failed"
+    local container_mem_bytes=""
+    container_mem_bytes="$(docker inspect -f '{{.HostConfig.Memory}}' "$coordinator_container" 2>/dev/null || true)"
+    [[ "$container_mem_bytes" =~ ^[1-9][0-9]*$ ]] || container_mem_bytes=""
+    if [[ "${CUTEAFD_WIP_BUILD_SLOT:-off}" == on ]]; then
+      local native_locks native_status=0
+      native_locks="$(wip_coordinator_native_locks)"
+      echo "WIP coordinator export: CPU export inside a build slot ($native_locks)"
+      "$(peerswarm_bin)" --root "$(peerswarm_repo_root)" resource exec --locks "$native_locks" --nice 19 --stop-grace 25 --owner "wip-native" -- \
+        python3 "$repo_root/scripts/lib/wip_export_memory.py" exec-with-budget \
+          "--memory-limit=${CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT:-}" \
+          "--export-jobs=${CUTEAFD_EXPORT_JOBS:-}" \
+          "--container-memory-bytes=$container_mem_bytes" -- \
+        python3 "$repo_root/scripts/build/build-process.py" --pipe --grace 15 -- "${coordinator_build[@]:0:2}" -i "${coordinator_build[@]:2}" native || native_status=$?
+      case "$native_status" in
+        0) ;;
+        77) release_die "peerswarm refused nested locks ($native_locks) for coordinator WIP CPU export; run without outer --locks or include $native_locks in the outer --locks" ;;
+        *) release_die "coordinator WIP CPU export failed (exit $native_status)" ;;
+      esac
+    else
+      echo "WIP coordinator export: CPU export"
+      python3 "$repo_root/scripts/lib/wip_export_memory.py" exec-with-budget \
+        "--memory-limit=${CUTEAFD_WIP_COORDINATOR_MEMORY_LIMIT:-}" \
+        "--export-jobs=${CUTEAFD_EXPORT_JOBS:-}" \
+        "--container-memory-bytes=$container_mem_bytes" -- \
+        python3 "$repo_root/scripts/build/build-process.py" --pipe --grace 20 -- "${coordinator_build[@]:0:2}" -i "${coordinator_build[@]:2}" native ||
+        release_die "coordinator WIP CPU export failed"
+    fi
   fi
   if [[ "${wip_pair_from_slot:-0}" == 1 ]]; then
     local primary="$state_dir/output/coordinator/PROGRAMS.json"
