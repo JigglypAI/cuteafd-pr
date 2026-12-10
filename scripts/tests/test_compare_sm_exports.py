@@ -3,6 +3,7 @@ import ast
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -1517,6 +1518,80 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
     override.mkdir()
     assert compare_sm.resolve_source_root(alias, env={"CUTEAFD_SOURCE_ROOT": str(override)}) == real_wt.resolve()
     assert compare_sm.resolve_source_root(env={"CUTEAFD_SOURCE_ROOT": str(override)}) == override.resolve()
+
+
+
+@pytest.mark.parametrize("wrapper_env", [False, True])
+def test_placement_worker_setup_resolves_real_worktree_submodule(tmp_path, monkeypatch, wrapper_env):
+    def git(path, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(path), "-c", "user.name=Placement Test",
+             "-c", "user.email=placement-test@example.invalid",
+             "-c", "protocol.file.allow=always", *args],
+            text=True, stderr=subprocess.STDOUT,
+        ).strip()
+
+    # Real Git metadata, including the relative submodule gitfile that breaks
+    # when a task checkout is bind-mounted at /workspace/cuteafd.
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    git(fork, "init")
+    (fork / "source.txt").write_text("pinned source")
+    git(fork, "add", ".")
+    git(fork, "commit", "-m", "fork")
+    revision = git(fork, "rev-parse", "HEAD")
+    repo = tmp_path / "home/user/Developer/cuteafd"
+    repo.mkdir(parents=True)
+    git(repo, "init")
+    git(repo, "submodule", "add", str(fork), "third_party/sparkinfer")
+    (repo / "third_party/sparkinfer.lock.json").write_text(json.dumps({"revision": revision}))
+    for name in ("scripts/build/export-placement-inputs.py", "scripts/build/compare-sm-exports.py",
+                 "scripts/build/kernel-records.py", "scripts/lib/cuteafd_paths.py",
+                 "python/tools/lib/v41_capacities.py",
+                 "rust/crates/cuteafd-core/src/dspark_verify.rs"):
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, target)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "engine")
+    real = tmp_path / "home/user/Developer/worktrees/task"
+    git(repo, "worktree", "add", "--detach", str(real), "HEAD")
+    git(real, "submodule", "update", "--init")
+    alias = tmp_path / "workspace/cuteafd"
+    # Copy checkout files rather than symlinking: Path.resolve must see the
+    # alias, just as it would for a bind mount. Git metadata stays at real paths.
+    shutil.copytree(real, alias)
+    assert (real / "third_party/sparkinfer/.git").is_file()
+    assert git(real / "third_party/sparkinfer", "rev-parse", "HEAD") == revision
+    with pytest.raises(subprocess.CalledProcessError):
+        git(alias / "third_party/sparkinfer", "rev-parse", "HEAD")
+
+    monkeypatch.delenv("CUTEAFD_SOURCE_ROOT", raising=False)
+    for key, path in (("CUTEAFD_SPARKINFER_SOURCE_DIR", "third_party/sparkinfer"),
+                      ("CUTEAFD_SPARKINFER_LOCK_FILE", "third_party/sparkinfer.lock.json")):
+        if wrapper_env:
+            monkeypatch.setenv(key, str(real / path))
+        else:
+            monkeypatch.delenv(key, raising=False)
+    publisher = compare_sm.load_file("placement_alias", alias / "scripts/build/export-placement-inputs.py")
+
+    # Exercise actual compile_job's child process environment and pinned
+    # checkout resolution, but stop before importing any native compiler.
+    probe = """
+import json, os, pathlib, subprocess, sys
+source = pathlib.Path(os.environ["CUTEAFD_SPARKINFER_SOURCE_DIR"])
+lock = pathlib.Path(os.environ["CUTEAFD_SPARKINFER_LOCK_FILE"])
+revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+assert revision == json.loads(lock.read_text())["revision"]
+assert pathlib.Path(os.environ["CUTEAFD_SOURCE_ROOT"]) == source.parents[1]
+assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+pathlib.Path(sys.argv[1], "comparison-context.json").write_text(json.dumps({"sparkinfer_revision": revision}))
+"""
+    monkeypatch.setattr(publisher, "worker_command",
+                        lambda payload, staging: [sys.executable, "-c", probe, payload["output"]])
+    summary = publisher.compile_job(("v41-fp8", "export_v41.py", []),
+                                    tmp_path / "staging", None, {"revision": revision}, 10)
+    assert summary["sparkinfer_revision"] == revision
 
 
 def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizing():
