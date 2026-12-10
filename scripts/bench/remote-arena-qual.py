@@ -7277,28 +7277,55 @@ def _pgid_has_live_members(pgid: int, *, exclude_pid: int | None = None) -> bool
 
 
 def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
-    """Waits for a real subprocess to exit without reaping it (Linux pidfd_open), pinning its PID/PGID.
+    """Waits for a real subprocess to exit without reaping it (Linux pidfd_open or POSIX waitid WNOWAIT), pinning its PID/PGID.
 
-    Returns True if exited, False if timed out, or None if pidfd_open is unavailable (e.g. mocks).
+    Returns True if exited, False if timed out, or None if non-reaping wait is unavailable (e.g. mocks).
     """
-    pidfd_open = getattr(os, "pidfd_open", None)
     pid = getattr(proc, "pid", None)
-    if not callable(pidfd_open) or not isinstance(proc, subprocess.Popen) or not isinstance(pid, int) or pid <= 0:
+    if not isinstance(proc, subprocess.Popen) or not isinstance(pid, int) or pid <= 0:
         return None
     if getattr(proc, "returncode", None) is not None:
         return None
-    try:
-        pfd = pidfd_open(pid, 0)
-    except OSError:
-        return None
-    try:
-        ready, _, _ = select.select([pfd], [], [], max(0.0, float(timeout_s)))
-        return bool(ready)
-    finally:
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if callable(pidfd_open):
         try:
-            os.close(pfd)
+            pfd = pidfd_open(pid, 0)
         except OSError:
-            pass
+            pfd = None
+        if pfd is not None:
+            try:
+                ready, _, _ = select.select([pfd], [], [], max(0.0, float(timeout_s)))
+                return bool(ready)
+            finally:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+    waitid = getattr(os, "waitid", None)
+    p_pid = getattr(os, "P_PID", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if callable(waitid) and None not in (p_pid, wexited, wnowait, wnohang):
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        flags = int(wexited) | int(wnowait) | int(wnohang)
+        while True:
+            try:
+                info = waitid(int(p_pid), pid, flags)
+            except ChildProcessError:
+                return None
+            except OSError:
+                return None
+            if info is not None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(0.02, remaining))
+
+    return None
 
 
 def _terminate_pgid_members_while_pinned(
@@ -7367,16 +7394,8 @@ def _wait_launch_and_clean_pgid(
             )
         return int(proc.wait(timeout=max(1.0, kill_timeout_s)))
 
-    # Fallback for mocks / platforms without pidfd_open: reap and immediately stop any remaining members.
-    rc = int(proc.wait(timeout=timeout_s))
-    if safe_pgid is not None and _pgid_has_live_members(safe_pgid, exclude_pid=pid):
-        _terminate_pgid_members_while_pinned(
-            safe_pgid,
-            exclude_pid=pid,
-            term_timeout_s=term_timeout_s,
-            kill_timeout_s=kill_timeout_s,
-        )
-    return rc
+    # Without non-reaping wait support (mocks / non-POSIX), never signal a PGID after reaping its leader.
+    return int(proc.wait(timeout=timeout_s))
 
 
 def _stop_process_group(
@@ -7476,18 +7495,21 @@ def _stop_process_group(
             pass
         return
 
-    # Fallback for mocks / platforms without pidfd_open.
+    # Fallback for mocks / non-POSIX platforms without pidfd_open or waitid(WNOWAIT):
+    # clean any surviving PGID members strictly BEFORE reaping proc, never after proc.wait().
+    if safe_pgid is not None:
+        _terminate_pgid_members_while_pinned(
+            safe_pgid,
+            exclude_pid=pid,
+            term_timeout_s=term_timeout_s,
+            kill_timeout_s=kill_timeout_s,
+        )
     wait_failed = False
     try:
         proc.wait(timeout=term_timeout_s)
     except Exception:
         wait_failed = True
     if wait_failed:
-        if safe_pgid is not None:
-            try:
-                os.killpg(safe_pgid, signal.SIGKILL)
-            except OSError:
-                pass
         try:
             proc.kill()
         except Exception:
