@@ -1,4 +1,10 @@
-"""Calibration numerics moved into MCQ: byte parity with the GLM Flash MUL1 sources they came from."""
+"""Calibration numerics moved into MCQ.
+
+The expected values were recorded from the GLM Flash MUL1 and Hy4-flash sources these numerics
+came from (byte parity, M1 of #449) before those pipelines were deleted (#451).
+"""
+import hashlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -8,24 +14,31 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcq import calibrate, profiles
-from glm5_flash.mul1_mc import experts as legacy_experts, numerics as legacy_numerics
-from hy4_flash import storage as legacy_storage
 
 CONTRACT = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10")
+
+
+def digest(*tensors):
+    """SHA-256 over each tensor's dtype, shape and raw bytes."""
+    h = hashlib.sha256()
+    for t in tensors:
+        t = t.detach().cpu().contiguous()
+        h.update(f"{t.dtype}{tuple(t.shape)}".encode())
+        h.update(t.view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
 
 
 def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
     inputs = torch.randn(300, 5, generator=torch.Generator().manual_seed(7))
     accumulator = CONTRACT.accumulator(5, "cpu")
     accumulator.add(inputs)
-    legacy = legacy_numerics.covariance_accumulator(5, "cpu")
-    legacy.add(inputs)
     expected = sum((x.T @ x).double() for x in inputs.split(128)).float()
-    assert type(accumulator) is type(legacy)
+    assert f"{type(accumulator).__module__}.{type(accumulator).__qualname__}" == (
+        "gptqmodel.utils.exl3_hessian.BoundedHessianAccumulator")
     torch.testing.assert_close(accumulator.snapshot(), expected, rtol=0, atol=0)
-    ours, theirs = calibrate.raw_hessian(accumulator, 724), legacy_numerics.raw_hessian(legacy, 724)
-    assert torch.equal(ours["H"], theirs["H"]) and {k: v for k, v in ours.items() if k != "H"} == {
-        k: v for k, v in theirs.items() if k != "H"}
+    ours = calibrate.raw_hessian(accumulator, 724)
+    assert digest(ours["H"]) == "da92f86956ef29ed881cd099260a1123ca8dbb87bcb164d23d78fb6b2a062e18"
+    assert {k: v for k, v in ours.items() if k != "H"} == dict(count=1024, finalized=False, identity_rows=724)
     assert calibrate.hessian_witness(ours)["count"] == 1024
     with pytest.raises(ValueError):
         calibrate.raw_hessian(CONTRACT.accumulator(5, "cpu"))
@@ -58,36 +71,46 @@ def route_batches(tokens=700, experts=40, width=16, seed=3, top_k=8):
         yield hidden, scores, choice, ids, gamma, config
 
 
+CANDIDATE_ROUTES = ("5d613d61d0a7addb7eb9bdc25dffbf106e5a58c80ba439f49dab4f99bb61a510",
+                    "5bd004d9f9d0bd9016952c884a0cbc38aeaf78046bf8aaf5af8f3ee031840c81",
+                    "8f24b7a3062cfd4da599b4a5ffffd20230344c65c7bf0cbbe7d10b9baaadc71c")
+
+
+def candidates(scores, choice, ids):
+    return calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=True, scale=2.5)
+
+
 def test_candidate_routes_match_the_hy4_source():
-    for _, scores, choice, ids, _, config in route_batches():
-        ours = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=True, scale=2.5)
-        theirs = legacy_storage.candidate_routes(scores, choice, ids, config)
-        assert torch.equal(ours[0], theirs[0]) and torch.equal(ours[1], theirs[1])
+    for (_, scores, choice, ids, _, _), expected in zip(route_batches(), CANDIDATE_ROUTES, strict=True):
+        ours = candidates(scores, choice, ids)
+        assert digest(*ours) == expected
         plain = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=False, scale=1.0)
         assert torch.equal(plain[1], scores.gather(1, plain[0].long()))
 
 
 def test_expert_bank_matches_the_glm_flash_bank_row_for_row():
     batches = []
-    for hidden, scores, choice, ids, gamma, config in route_batches():
-        near, near_gamma = legacy_storage.candidate_routes(scores, choice, ids, config)
+    for hidden, scores, choice, ids, gamma, _ in route_batches():
+        near, near_gamma = candidates(scores, choice, ids)
         batches.append((hidden, ids, gamma, near, near_gamma))
     ours = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")
-    theirs = legacy_experts.ExpertBank(iter(batches), tokens=700, width=16, experts=40, device="cpu")
     receipts = list(ours.receipts())
-    assert receipts == list(theirs.receipts())
+    assert hashlib.sha256(json.dumps(receipts, sort_keys=True).encode()).hexdigest() == (
+        "f5069809c9d2069310d1058f42c04d8f8fb844f0f9d8f693f0e44281d7973e8b")
     assert any(row["augmented_rows"] for row in receipts) and any(row["identity_rows"] for row in receipts)
+    selections = hashlib.sha256()
     for expert in range(40):
-        a, b = ours.selection(expert), theirs.selection(expert)
-        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and a[2:] == b[2:]
+        a = ours.selection(expert)
+        selections.update(digest(a[0], a[1]).encode())
+        selections.update(repr(a[2:]).encode())
+    assert selections.hexdigest() == "13cd8464a26b99f3d3a55fb6b1250a4ee41c24810e7146f345398766c0ed75a7"
     buffer = torch.empty(64, 16)
-    def outputs(bank):
-        return lambda expert, rows: (chunk * (expert + 1) for chunk in bank.chunks(rows, buffer))
-    assert torch.equal(ours.combine(outputs(ours)), theirs.combine(outputs(theirs)))
+    combined = ours.combine(lambda expert, rows: (chunk * (expert + 1) for chunk in ours.chunks(rows, buffer)))
+    assert digest(combined) == "3d6805483eebb0076bfed587481505bcda6c73f7c588c09f244f408645c5717c"
 
 
 def test_reducer_requires_ascending_experts_and_a_complete_inventory():
-    batches = [(h, i, g, *legacy_storage.candidate_routes(s, c, i, cfg)) for h, s, c, i, g, cfg in route_batches()]
+    batches = [(h, i, g, *candidates(s, c, i)) for h, s, c, i, g, _ in route_batches()]
     bank = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")
     reducer = bank.reducer()
     with pytest.raises(ValueError, match="ascending"):
@@ -119,8 +142,9 @@ def test_core_hessian_cache_round_trips_and_drops_torn_entries(tmp_path):
 
 def test_admission_names_every_owner_and_fails_closed():
     owners = profiles.expert_owners(1000, 4096, 8, input_dtype_bytes=2, weight_bytes=5, hessian_bytes=7, workspace_bytes=11)
-    legacy = legacy_experts.memory_plan(1000, 4096, frontier_bytes=0, weight_bytes=5, hessian_bytes=7,
-                                        workspace_bytes=11, mem_available=64 << 30, input_dtype=torch.bfloat16)
+    # The GLM Flash MUL1 memory plan for the same inputs.
+    legacy = dict(owners=dict(frontier=0, hessians=7, input_bank=8192000, output_sum=16384000, routes=576000,
+                              weights=5, workspace=11), required=25152023, available=57982058496)
     assert owners == legacy["owners"]
     gb10, rtx = profiles.profile("gb10"), profiles.profile("rtx")
     assert (gb10.name, gb10.pin, rtx.name, rtx.pin, rtx.workers) == ("unified", False, "discrete", True, 4)

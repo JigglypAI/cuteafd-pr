@@ -126,8 +126,40 @@ def test_package_files_are_safetensors_with_native_bytes_and_planned_packed_tens
     assert torch.isfinite(restored).all() and restored.abs().sum() > 0
 
 
+# The GLM Flash MUL1 writer's view declarations for the tiny inventory (recorded before it was deleted
+# in #451): SHA-256 of each view's ``quantization_config`` and of its quantize file with the run's
+# provenance taken out. Everything else in a view's config.json is the source config.
+MUL1_VIEWS = {
+    "original": ("15b9064fd841fd0b656d8d43cc16496637b0ad8b4f4f5fac45a05a1ec13e303d",
+                 "3959d783d27aacb5b9d0eb3ce1f239408e198e743b2def48cf8028dc32f27d41"),
+    "k8-compact": ("97b61110c38913e07bf3b16b6e8dd864d3e57c61bd2e5b023c5000e3ed9d5c89",
+                   "96d7ef02cbc2d40f6cf52ade75fab21da07d21f47a80da5c67e0470d577ff49e"),
+    "k6-compact": ("85b665e8e46379ea2552497f31ec58771df1329c2b57eff39f08b3ab2653bfc0",
+                   "aca4d636e87a5d8bf834c8cf0d2e45b67e9fa68a55d0c0c0883b12536281ea92"),
+}
+
+
+def without_provenance(value, provenance):
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key == "provenance":
+                assert item == provenance
+                out[key] = "<run.json provenance>"
+            else:
+                out[key] = without_provenance(item, provenance)
+        return out
+    if isinstance(value, list):
+        return [without_provenance(item, provenance) for item in value]
+    return value
+
+
+def sha256_json(value):
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
 def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, snapshot):
-    from glm5_flash.mul1_mc import export as legacy
     recipe, root, output, result = reference
     adapter, plan = adapter_and_plan(snapshot)
     manifest = json.loads((output / "cuteafd-mc.json").read_text())
@@ -139,17 +171,14 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
         "experts", "k6-compact", "k8-compact", "native", "original"]
     # The same declarations the replaced GLM Flash MUL1 writer produced for this inventory.
     provenance = json.loads((root / "run.json").read_text())["provenance"]
-    geometry = lambda m, bits: dict(in_features=m.in_features, out_features=m.out_features,
-                                    stored_out_features=m.stored_out_features, bits=bits, codebook="mul1")
-    core = {m.name: geometry(m, 8) for m in plan.modules.values() if not m.expert}
-    experts = {m.name: geometry(m, 4) for m in plan.modules.values() if m.expert}
-    native = {name: (extent.dtype, list(extent.shape)) for name, extent in adapter.inventory.items()
-              if adapter.role(name) == "native"}
-    configs, quantizes = legacy.view_metadata(adapter.document, native, core, experts, provenance)
+    source = json.loads((snapshot / "config.json").read_text())
     for view in plan.views:
         index, config, quantize, bits = VIEW_FILES[view]
-        assert json.loads((output / config).read_text()) == json.loads(json.dumps(configs[view]))
-        assert json.loads((output / quantize).read_text()) == json.loads(json.dumps(quantizes[view]))
+        written = json.loads((output / config).read_text())
+        declaration = written.pop("quantization_config")
+        assert written["text_config"].pop("quantization_config") == declaration and written == source
+        assert (sha256_json(declaration), sha256_json(without_provenance(
+            json.loads((output / quantize).read_text()), provenance))) == MUL1_VIEWS[view]
         document = json.loads((output / index).read_text())
         assert document["weight_map"] == plan.weight_map(view)
         assert document["metadata"]["total_size"] == result["view_payload_bytes"][view]

@@ -254,3 +254,15 @@ def test_family_store_links_one_sidecar_per_source(tmp_path, snapshot):
     (directory / reply_ref.SIDECAR).write_bytes(bytes(data))
     with pytest.raises(ValueError, match="SHA256 mismatch"):
         reply_ref.store_entry(store, SOURCE)
+
+
+def test_ergo_source_pass_and_its_legacy_remainder_still_import():
+    """``--family ergo`` runs the legacy Ergo source pass until item #588 replaces it with an MCQ adapter."""
+    import importlib
+    assert reply_ref.family_adapter("ergo").__module__ == "ergo.source_pass"
+    for name in ("ergo.dataflow", "ergo.forward", "ergo.prepare_corpus", "ergo.recipe", "ergo.routing",
+                 "hy4_flash.storage", "kimi_k3.core_k6.storage", "kimi_k3.uniform_k2.storage"):
+        importlib.import_module(name)
+    from ergo import recipe
+    # trellis I16 [8, 16, 64] + suh F16 [128] + svh F16 [256] + the mul1 marker I32 [].
+    assert recipe.TensorRole("core", (256, 128)).packed_bytes(4) == 16384 + 256 + 512 + 4

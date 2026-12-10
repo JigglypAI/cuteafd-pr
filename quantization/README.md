@@ -5,7 +5,7 @@ New quants are made by **MCQ** (`quantization/mcq/`): one streaming pipeline for
 - Writing a brief: [`docs/quantization/brief-template.md`](../docs/quantization/brief-template.md).
 - A new family: [`docs/quantization/adding-a-family.md`](../docs/quantization/adding-a-family.md). A new codebook: [`docs/quantization/adding-a-codebook.md`](../docs/quantization/adding-a-codebook.md).
 - Package format: [`docs/mc-checkpoints.md`](../docs/mc-checkpoints.md).
-- The family directories beside `mcq/` (`glm5`, `glm5_flash`, `hy4`, `inkling2`, `kimi_k3`, `ergo`, ...) and the V4.1 K3.25 tools ([`V41_K325.md`](V41_K325.md), [`FP4PLE_PLAN.md`](FP4PLE_PLAN.md)) are the pipelines that made the published quants. They are kept for reproduction and are not a base for new work.
+- The legacy per-family pipelines and the V4.1 K3.25 tools that made the earlier published quants were deleted in #451. Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. What remains of them (`ergo/`, `hy4_flash/storage.py`, `kimi_k3/` storage) serves only `reply_ref.py --family ergo` until the MCQ Ergo adapter replaces it (#588).
 
 ## The recipe
 
@@ -156,8 +156,8 @@ Publishing needs a complete package verification (held-out bars, format and sour
 Published weights follow TJ's file rule (item 392). Routed experts use at most one file
 per layer, and so does core. Files hold whole layers and aim for 2–5 GB. Shared experts,
 shared native core, original core, each K8/K6 core and PLE/Engram tables each keep
-separate files. `file_layout.py` plans the files, the MC writer and `export_layout.py`
-use it, and the validators and publishers refuse any other layout.
+separate files. `file_layout.py` plans the files, the MC writer uses it, and the
+verifier and publisher refuse any other layout.
 `repack_layout.py` rewrites an existing snapshot into this layout without changing its
 tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weight and
 scale tables keep their own files.

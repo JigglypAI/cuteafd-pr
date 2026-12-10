@@ -17,10 +17,35 @@ import shlex
 import stat
 import subprocess
 import socket
+import tempfile
 import time
 import tomllib
 
-from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
+
+def sha256_file(path):
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def atomic_json(path, value):
+    """Durably replace ``path`` with compact, key-sorted JSON and a trailing newline."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            file.write(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def load(path):
