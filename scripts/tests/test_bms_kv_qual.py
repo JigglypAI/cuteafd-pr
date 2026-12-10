@@ -4486,3 +4486,83 @@ def test_g8_a_pin_that_fails_its_preflight_is_never_launched():
     assert info["onboard_layers"] == [18, 17]
     assert info["reason"] == ("placement unverified: pinned launch report failed (RTX_EXPERT_LAYERS=17): "
                               "pinned launch report failed (rc=2)")
+
+
+def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(tmp_path: Path):
+    """Wave 2 (#493): minimax_m3 `i4mr` and mimo_v2 V-only `i8:i4mr` remain fail-closed publicly,
+    unlock under `--allow-rotated-bms` with `rht128-sign-tables` required, while permanently
+    unsupported formats (`minimax_m3` `i8:i4mr`, `mimo_v2` `i4mr`, `muse_spark`/`step5` rotated)
+    remain refused even with `--allow-rotated-bms`."""
+    mod = load_module(launch_report=None)
+    minimax = mod.resolve_family_spec("minimax_m3")
+    mimo = mod.resolve_family_spec("mimo_v2")
+    muse = mod.resolve_family_spec("muse_spark")
+    step5 = mod.resolve_family_spec("step5")
+
+    # Publicly fail-closed without --allow-rotated-bms.
+    for fmt, spec in [("i4mr", minimax), ("i8:i4mr", minimax), ("i8:i4mr", mimo), ("i4mr", mimo)]:
+        with pytest.raises(ValueError, match="unsupported"):
+            mod.parse_bms_formats(fmt, spec)
+
+    # Candidate opt-in admits ONLY each Wave 2 family's valid rotated format.
+    assert mod.parse_bms_formats("i4mr,i4m", minimax, allow_rotated_bms=True) == ["i4mr", "i4m"]
+    assert mod.parse_bms_formats("i8:i4mr,i8:i4m", mimo, allow_rotated_bms=True) == ["i8:i4mr", "i8:i4m"]
+
+    # Permanently unsupported rotated formats stay refused even under --allow-rotated-bms.
+    for fmt, spec in [
+        ("i8:i4mr", minimax),
+        ("i4mr", mimo),
+        ("i4mr", muse),
+        ("i8:i4mr", muse),
+        ("i4mr", step5),
+        ("i8:i4mr", step5),
+    ]:
+        with pytest.raises(ValueError, match="unsupported"):
+            mod.parse_bms_formats(fmt, spec, allow_rotated_bms=True)
+
+    # Memory ledger owner expectations require rht128-sign-tables on both i4mr and i8:i4mr,
+    # and forbid it on unrotated BMS (i4m, i8:i4m) and baselines.
+    assert mod.expected_bms_owners_for_format("i4mr", is_bms=True) == (
+        [mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER],
+        [],
+    )
+    assert mod.expected_bms_owners_for_format("i8:i4mr", is_bms=True) == (
+        [mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER],
+        [],
+    )
+    assert mod.expected_bms_owners_for_format("i8:i4m", is_bms=True) == (
+        [mod.KV_BMS_STAGING_OWNER],
+        [mod.RHT128_SIGN_TABLES_OWNER],
+    )
+    assert mod.expected_bms_owners_for_format("i8:i4mr", is_bms=False) == (
+        [],
+        [mod.RHT128_SIGN_TABLES_OWNER],
+    )
+
+    # Full private candidate plans skip ONLY the actively qualified rotated format from G8
+    # refusal probes while keeping the permanently refused partner in G8 refusal checks.
+    for fam, model_id, rot_fmt, refused_fmt, base_fmt, port in [
+        ("minimax_m3", "MiniMaxAI/MiniMax-M3", "i4mr", "i8_i4mr", "fp8", 8830),
+        ("mimo_v2", "XiaomiMiMo/MiMo-V2-Pro", "i8:i4mr", "i4mr", "i8", 8831),
+    ]:
+        fam_dir = tmp_path / fam
+        fam_dir.mkdir()
+        cfg = write_sample_config(fam_dir, model_id=model_id, port=port, spark_count=0, rtx_gpus=1)
+        args = mod.build_parser().parse_args([
+            "--family", fam, "--config", str(cfg), "--wip", f"agy-rht493-{fam}",
+            "--allow-rotated-bms", "--bms-format", rot_fmt, "--baseline-format", base_fmt,
+            "--stages", "all", "--nonce-seed", "rht493-w2", "--output-dir", str(fam_dir / "out"),
+        ])
+        plan = mod.build_bms_qual_plan(args, session_id="rht493-w2", env={"CUTEAFD_API_KEY": "k"}, repo_root=ROOT)
+        assert plan.allow_rotated_bms is True
+        refusal_ids = {chk.case_id for chk in plan.g8_refusal_checks}
+        assert f"refuse_rotated_{rot_fmt.replace(':', '_')}" not in refusal_ids
+        assert f"refuse_rotated_{refused_fmt}" in refusal_ids
+        for arm in [*plan.g8_arms, *plan.g9_arms, *plan.g10_arms, *plan.g11_arms]:
+            if arm.kv_format == rot_fmt:
+                assert arm.expected_bms_owners == [mod.KV_BMS_STAGING_OWNER, mod.RHT128_SIGN_TABLES_OWNER]
+                assert arm.forbidden_bms_owners == []
+            elif not arm.is_bms:
+                assert arm.expected_bms_owners == []
+                assert arm.forbidden_bms_owners == [mod.RHT128_SIGN_TABLES_OWNER]
+

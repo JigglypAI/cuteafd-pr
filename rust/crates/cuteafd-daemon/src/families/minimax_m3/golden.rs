@@ -164,7 +164,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
 }
 
 fn run(args: GoldenArgs) -> Result<()> {
-    args.kv_layout.require_serving()?;
+    super::require_serving_kv(args.kv_layout)?;
     if args.kv_layout.bms().is_some() {
         // The manifest gate first (BmsKernelsNotExported); the cold caches below never stage pages.
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;

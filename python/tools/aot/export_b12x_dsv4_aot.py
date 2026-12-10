@@ -28,6 +28,7 @@ import dataclasses
 import functools
 import gc
 import hashlib
+import inspect
 import json
 import multiprocessing
 import os
@@ -1637,15 +1638,42 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
 
 # Opt-in BMS page values of MiMo's full attention (`GQA_KV_CACHE=i4m`, `i8:i4m`).
 MIMO_BMS_KV_FORMATS = ("i4m", "i8:i4m")
+# Private opt-in V-only rotated BMS page value of MiMo's full attention (#493 Wave 2: `i8:i4mr`
+# only; `i4mr` is permanently unsupported on MiMo because `k_dim=192` is not divisible by 128).
+MIMO_RHT128_KV_FORMATS = ("i8:i4mr",)
+
+
+def _supports_mimo_rht128(a) -> bool:
+    """Return True when the SparkInfer pin exposes S2 MiMo V-only RHT_128 `i8:i4mr` compilers.
+
+    Pre-S2 pins and stub fixtures without the S2 RHT classes return False; a partial pin
+    exposing only a subset or missing `live_rows` fails loudly.
+    """
+    ns = vars(a)
+    markers = ("_QkvPostBmsRhtV", "_FullAttentionDecodeRhtV", "_FullAttentionPrefillRhtV")
+    present = [m in ns for m in markers]
+    if not any(present):
+        return False
+    if not all(present):
+        raise AttributeError("MiMo RHT_128 pin has incomplete V-only i8:i4mr compiler support")
+    for fn_name in ("compile_mimo_qkv_post_aot", "compile_mimo_attention_aot"):
+        fn = ns.get(fn_name)
+        if not callable(fn) or "live_rows" not in inspect.signature(fn).parameters:
+            raise AttributeError(f"mimo_attention.{fn_name} lacks S2 live_rows=False ABI")
+    return True
 
 
 def mimo_bms_kv_programs(g, decode_rows, prefill_rows, family):
-    """Opt-in BMS full-attention pages (RFC #402): per value, the record writer and both
-    readers under the value's tag, then the staging seal and the launch-row seal of the
-    geometry ``family`` (``{family}_bms_seal{tag}``, ``{family}_bms_seal_from{tag}``), exactly
-    the names the daemon binds (``mimo_v2/bms.rs`` ``program_names``). Sliding rings never take
-    BMS, and the RHT-128 values have no MiMo kernels. A pin without the MiMo BMS kernels exports
-    none of them; on a pin that has them a missing seal is an export error."""
+    """Opt-in BMS full-attention pages (RFC #402, #493 Wave 2): per unrotated value (`i4m`,
+    `i8:i4m`), the record writer and both readers under the value's tag, then the staging seal
+    and the launch-row seal of the geometry ``family`` (``{family}_bms_seal{tag}``,
+    ``{family}_bms_seal_from{tag}``), exactly the names the daemon binds (``mimo_v2/bms.rs``
+    ``program_names``). On S2 RHT-capable pins, also exports V-only rotated `i8:i4mr` exact-row
+    writer and decode/prefill readers (+3 programs per family, +18 total across all 6 MiMo
+    geometries, reusing the base `i8:i4m` sealer cubins with zero duplicate sealers and zero
+    `*_live` twins; `i4mr` stays permanently unexported). Sliding rings never take BMS. A pin
+    without the MiMo BMS kernels exports none of them; on a pin that has them a missing seal is
+    an export error."""
     from b12x.integration.cuteafd import mimo_attention as a
     if not hasattr(a, "mimo_bms_seal_programs"):
         return []
@@ -1662,6 +1690,18 @@ def mimo_bms_kv_programs(g, decode_rows, prefill_rows, family):
                                           max_rows=rows, kv=kv)))
         for stem in ("bms_seal", "bms_seal_from"):
             out.append((stem + tag, stem, {"kind": "full", "kv": kv}, seals[f"{family}_{stem}{tag}"]))
+    if _supports_mimo_rht128(a):
+        bms_decode_rows = min(decode_rows, 64)
+        for kv in MIMO_RHT128_KV_FORMATS:
+            tag = "_kv_" + kv.replace(":", "_")
+            out.append((f"full_qkv_post{tag}", "qkv_post", {"kind": "full", "max_rows": prefill_rows, "kv": kv},
+                        functools.partial(a.compile_mimo_qkv_post_aot, g, kind="full", max_rows=prefill_rows,
+                                          kv=kv, live_rows=False)))
+            for route, rows in (("decode", bms_decode_rows), ("prefill", prefill_rows)):
+                out.append((f"full_attention{tag}_{route}_m{rows}", "attention",
+                            {"kind": "full", "route": route, "max_rows": rows, "kv": kv},
+                            functools.partial(a.compile_mimo_attention_aot, g, kind="full", route=route,
+                                              max_rows=rows, kv=kv, live_rows=False)))
     return out
 
 

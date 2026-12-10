@@ -65,7 +65,7 @@ fn fix_geometry() -> Result<()> {
 }
 
 fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
-    options.kv_layout.require_serving()?;
+    super::require_serving_kv(options.kv_layout)?;
     validate_devices(options.device, options.split_device)?;
     validate_wire(options.split_device, options.split_wire)?;
     cuteafd_core::concurrency::validate("minimax_m3", options.sequences)?;

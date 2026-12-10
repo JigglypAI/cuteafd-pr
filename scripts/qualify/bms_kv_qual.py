@@ -186,6 +186,9 @@ class FamilyKvSpec:
     default_bms: str
     supported_bms: tuple[str, ...]
     rotated_refusal_formats: tuple[str, ...]
+    # Private `--allow-rotated-bms` opt-in candidate rotated formats (never unlocked publicly
+    # until live G8-G11 + Standard-v2 verdict() + matched A/B promotion clears).
+    candidate_rotated_bms: tuple[str, ...] = ()
     swa_key: str | None = None
     swa_default: str | None = None
     draft_key: str | None = None
@@ -227,6 +230,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
         reuse_rule="exact",
@@ -244,6 +248,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
         native_mtp_refused_with_bms=True,
         default_g8_speculator="off",
@@ -302,6 +307,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i8:i4m",
         supported_bms=("i8:i4m", "i4m"),
         rotated_refusal_formats=("i8:i4mr", "i4mr"),
+        candidate_rotated_bms=("i4mr",),
         swa_key="SWA_KV_CACHE",
         swa_default="fp8",
         default_g8_speculator="off",
@@ -378,6 +384,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i8:i4mr",),
         swa_key="SWA_KV_CACHE",
         swa_default="i8",
         draft_key="DRAFT_KV_CACHE",
@@ -397,6 +404,7 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_bms="i4m",
         supported_bms=("i4m", "i8:i4m"),
         rotated_refusal_formats=("i4mr", "i8:i4mr"),
+        candidate_rotated_bms=("i4mr",),
         draft_key="DRAFT_KV_CACHE",
         default_g8_speculator="auto",
         reuse_rule="paged(64)",
@@ -853,7 +861,7 @@ def expected_bms_owners_for_format(kv_format: str, *, is_bms: bool) -> tuple[lis
     """Returns `(required_owners, forbidden_owners)` for `/v1/memory` auditing of `kv_format`."""
     if not is_bms:
         return [], [RHT128_SIGN_TABLES_OWNER]
-    if kv_format == "i4mr":
+    if kv_format in ("i4mr", "i8:i4mr"):
         return [KV_BMS_STAGING_OWNER, RHT128_SIGN_TABLES_OWNER], []
     return [KV_BMS_STAGING_OWNER], [RHT128_SIGN_TABLES_OWNER]
 
@@ -873,13 +881,10 @@ def parse_bms_formats(
     if len(set(parts)) != len(parts):
         raise ValueError(f"duplicate BMS format(s) in --bms-format: {parts}")
     allowed = list(spec.supported_bms)
-    if (
-        allow_rotated_bms
-        and spec.attention_kind == "gqa"
-        and "i4mr" in spec.rotated_refusal_formats
-        and "i4mr" not in allowed
-    ):
-        allowed.append("i4mr")
+    if allow_rotated_bms:
+        for cand_fmt in spec.candidate_rotated_bms:
+            if cand_fmt not in allowed:
+                allowed.append(cand_fmt)
     for fmt in parts:
         if fmt not in allowed:
             raise ValueError(
@@ -6927,7 +6932,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-rotated-bms",
         action="store_true",
-        help="Private qualification opt-in for rotated i4mr on GQA families (keeps i8:i4mr refused and requires rht128-sign-tables owner)",
+        help=(
+            "Private qualification opt-in for candidate rotated BMS formats "
+            "(i4mr on Qwen4/LFM3/MiniMax-M3, V-only i8:i4mr on MiMo-V2; "
+            "keeps unsupported rotated formats refused and requires rht128-sign-tables owner)"
+        ),
     )
     parser.add_argument(
         "--boundary-reasoning-effort",
