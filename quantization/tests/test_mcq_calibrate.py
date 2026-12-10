@@ -19,6 +19,17 @@ from mcq import calibrate, profiles
 CONTRACT = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10")
 
 
+def raw_bytes(tensor):
+    flat = torch.empty(tensor.numel(), dtype=tensor.dtype)       # a fresh unit-stride buffer
+    flat.copy_(tensor.reshape(-1))
+    return flat.view(torch.uint8)
+
+
+def same_bits(a, b):
+    """Bit-exact: same dtype and shape, and identical bytes (signed zeros and NaN payloads count)."""
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(raw_bytes(a), raw_bytes(b))
+
+
 def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
     # Exact on any host: the witness and the accumulator run the same FP32 products in this runtime,
     # and the identity rows are an exact integer add on the diagonal.
@@ -33,7 +44,7 @@ def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
     # The legacy raw_hessian: the snapshot with the identity deficit added to the diagonal.
     legacy = expected.clone()
     legacy.diagonal().add_(724)
-    assert ours["H"].dtype == torch.float32 and torch.equal(ours["H"], legacy)
+    assert ours["H"].dtype == torch.float32 and same_bits(ours["H"], legacy)
     assert {k: v for k, v in ours.items() if k != "H"} == dict(count=1024, finalized=False, identity_rows=724)
     assert calibrate.hessian_witness(ours)["count"] == 1024
     with pytest.raises(ValueError):
@@ -61,6 +72,9 @@ def route_batches(tokens=700, experts=40, width=16, seed=3, top_k=8):
         # A skewed router: several experts are cold and need candidate and identity rows.
         scores = torch.sigmoid(torch.randn(count, experts, generator=g) + torch.linspace(3, -6, experts))
         choice = scores + bias
+        # Tie-free by construction check: every row's scores and ranking scores are distinct, so any correct
+        # top-k (torch.topk or the per-row sort in legacy_candidate_routes) picks the same set and order.
+        assert all(len(set(row)) == experts for t in (scores, choice) for row in t.tolist())
         ids = choice.topk(top_k, dim=1, sorted=False).indices
         picked = scores.gather(1, ids)
         gamma = picked / picked.sum(dim=1, keepdim=True) * 2.5
@@ -99,8 +113,8 @@ def test_candidate_routes_match_the_hy4_source():
     # FP32 values from the same reduction in this runtime.
     for _, scores, choice, ids, _, _ in route_batches():
         ours, legacy = candidates(scores, choice, ids), legacy_candidate_routes(scores, choice, ids)
-        assert ours[0].dtype == legacy[0].dtype and torch.equal(ours[0], legacy[0])
-        assert ours[1].dtype == legacy[1].dtype and torch.equal(ours[1], legacy[1])
+        assert same_bits(ours[0], legacy[0])
+        assert same_bits(ours[1], legacy[1])
         plain = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=False, scale=1.0)
         assert torch.equal(plain[1], scores.gather(1, plain[0].long()))
 
@@ -185,11 +199,10 @@ def test_expert_bank_matches_the_glm_flash_bank_row_for_row():
     assert any(row["augmented_rows"] for row in receipts) and any(row["identity_rows"] for row in receipts)
     for expert in range(40):
         a, b = ours.selection(expert), legacy.selection(expert)
-        assert a[0].dtype == b[0].dtype and a[1].dtype == b[1].dtype
-        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and a[2:] == b[2:]
+        assert same_bits(a[0], b[0]) and same_bits(a[1], b[1]) and a[2:] == b[2:]
     buffer = torch.empty(64, 16)
     combined = ours.combine(lambda expert, rows: (chunk * (expert + 1) for chunk in ours.chunks(rows, buffer)))
-    assert torch.equal(combined, legacy.combine(lambda expert: expert + 1))
+    assert same_bits(combined, legacy.combine(lambda expert: expert + 1))
 
 
 def test_reducer_requires_ascending_experts_and_a_complete_inventory():

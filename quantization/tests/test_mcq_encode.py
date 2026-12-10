@@ -16,6 +16,17 @@ import mcq_synthetic as synthetic
 MARKERS = {"mcg": None, "mul1": (".mul1", 0x83DCD12D), "fitq": (".fitq", 6)}
 
 
+def raw_bytes(tensor):
+    flat = torch.empty(tensor.numel(), dtype=tensor.dtype)       # a fresh unit-stride buffer
+    flat.copy_(tensor.reshape(-1))
+    return flat.view(torch.uint8)
+
+
+def same_bits(a, b):
+    """Bit-exact: same dtype and shape, and identical bytes (signed zeros and NaN payloads count)."""
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(raw_bytes(a), raw_bytes(b))
+
+
 def raw_hessian(width, seed=1, rows=256):
     accumulator = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10").accumulator(width, "cpu")
     accumulator.add(torch.randn(rows, width, generator=torch.Generator().manual_seed(seed)))
@@ -105,18 +116,18 @@ def test_core_and_expert_encodes_match_the_glm_flash_mul1_encode(monkeypatch):
     # checks the wrapping (seed, sigma, widths, serialization, records), not FP arithmetic across hosts.
     ours = encode.encode_core("m", weight, raw, "cpu", codec=codec, evaluate=evaluate)
     theirs = legacy_mul1_encode("m", weight, raw, (8, 6), evaluate)
-    assert torch.equal(ours.reconstruction, theirs.reconstruction)
+    assert same_bits(ours.reconstruction, theirs.reconstruction)
     for bits in (8, 6):
         assert ours.packed[bits].keys() == theirs.packed[bits].keys()
-        assert all(torch.equal(ours.packed[bits][k], theirs.packed[bits][k]) for k in ours.packed[bits])
+        assert all(same_bits(ours.packed[bits][k], theirs.packed[bits][k]) for k in ours.packed[bits])
         shared = theirs.metrics[bits].keys() - {"multiplier"}
         assert {k: ours.metrics[bits][k] for k in shared} == {k: theirs.metrics[bits][k] for k in shared}
         assert ours.metrics[bits]["marker"] == dict(mul1=theirs.metrics[bits]["multiplier"])
     raw4 = calibrate.raw_hessian(SimpleNamespace(count=200, snapshot=lambda: raw["H"].clone()), 824)
     mine = encode.encode_expert("e", weight, raw4, "cpu", codec=codec)
     old = legacy_mul1_encode("e", weight, raw4, (4,))
-    assert torch.equal(mine.packed[4]["trellis"], old.packed[4]["trellis"])
-    assert torch.equal(mine.reconstruction, old.reconstruction)
+    assert same_bits(mine.packed[4]["trellis"], old.packed[4]["trellis"])
+    assert same_bits(mine.reconstruction, old.reconstruction)
 
 
 def test_contract_bars_are_enforced(monkeypatch):
