@@ -38,13 +38,27 @@ def load(name, path):
     return module
 
 
-compare = load("placement_compare", ROOT / "scripts/build/compare-sm-exports.py")
-# cuteafd-dev.sh also mounts a task checkout at its real path.  A bind-mount
-# alias can read the files but the relative submodule gitfile cannot resolve
-# there.  Use the same worktree metadata resolver as the comparison worker.
-# Supply the script's root explicitly: ordinary publications stay pinned to
-# this checkout, not a separate candidate fork supplied via the environment.
-ROOT = compare.resolve_source_root(ROOT)
+# Honor explicit engine checkout selection (used by checkout_fingerprints).
+# Otherwise use the real worktree path, not the dev-container bind alias.
+# Ordinary publications stay pinned to that checkout even if a foreign fork
+# override is present; the target-candidate mode validates overrides itself.
+source_root = os.environ.get("CUTEAFD_SOURCE_ROOT")
+if source_root:
+    ROOT = Path(source_root).expanduser().resolve()
+else:
+    paths = load("placement_paths", ROOT / "scripts/lib/cuteafd_paths.py")
+    ROOT = paths.linked_worktree_root(ROOT) or ROOT
+
+# The comparison module derives capacity constants on import. Bind the same
+# resolved engine checkout while loading it, then restore the caller's env.
+os.environ["CUTEAFD_SOURCE_ROOT"] = str(ROOT)
+try:
+    compare = load("placement_compare", ROOT / "scripts/build/compare-sm-exports.py")
+finally:
+    if source_root is None:
+        os.environ.pop("CUTEAFD_SOURCE_ROOT", None)
+    else:
+        os.environ["CUTEAFD_SOURCE_ROOT"] = source_root
 kernel_records = load("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
 
 
