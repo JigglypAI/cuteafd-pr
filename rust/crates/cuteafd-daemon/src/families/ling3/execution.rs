@@ -186,7 +186,6 @@ impl<'a> LingExecution<'a> {
         ensure!(kda.readers().iter().any(|reader| Rc::ptr_eq(reader, &stream)),
             "Ling lane stream is not one of the KDA bank's prefix readers");
         let names = programs::programs(resolved, cfg)?;
-        programs::require_exported(&names, programs)?;
         experts.validate(cfg.routed_layers())?;
         let decode_rows = resolved.decode_rows;
         let decode = Kernels::bind(programs, cfg, &names.decode, decode_rows, true)?;

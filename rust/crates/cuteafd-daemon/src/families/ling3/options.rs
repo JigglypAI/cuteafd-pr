@@ -96,12 +96,6 @@ pub(crate) enum OptionError {
     SplitDevice(i32),
     #[error("--max-context-tokens {requested} exceeds the {maximum} tokens {rope} RoPE serves")]
     Context { requested: usize, maximum: usize, rope: &'static str },
-    /// HF and vLLM YaRN scale cos/sin by `attention_factor` (0.1 ln 4 + 1); the frozen ling3
-    /// MLA programs (`rank_norm_pack`, `q_absorb`) take `inv_freq` but no rope-mscale operand.
-    #[error("--rope-scaling yarn needs a rope-mscale operand (attention_factor {attention_factor:.6}) in \
-        the ling3 MLA rank_norm_pack and q_absorb programs, which take inv_freq only; \
-        serving YaRN without it would be silently wrong")]
-    YarnMscale { attention_factor: f64 },
     #[error("--rope-scaling yarn: {0:#}")]
     RopeMscale(anyhow::Error),
     #[error("Ling restores exact KDA frontiers only: --prefix-partial must be off")]
@@ -188,9 +182,6 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
         RopeScaling::Yarn => Rope::Yarn(Yarn::ling3(cfg)),
     };
     rope.mscale().map_err(OptionError::RopeMscale)?;
-    if let Rope::Yarn(yarn) = rope {
-        return Err(OptionError::YarnMscale { attention_factor: yarn.attention_factor });
-    }
     if args.prefix.prefix_partial == Toggle::On { return Err(OptionError::PartialPrefix); }
     let prefill = prefill_shape(spark_ranks, prefill_limits(), PrefillOverrides {
         unit_rows: args.prefill_rows.map(|rows| rows as u64),
@@ -299,17 +290,20 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn context_defaults_to_max_position_and_yarn_refuses_without_the_mscale_operand() {
+    fn context_defaults_to_max_position_and_yarn_serves_one_million_tokens() {
         assert_eq!(resolved(&["--max-context-tokens", "131072"]).unwrap().context, 131_072);
         let error = resolved(&["--max-context-tokens", "262145"]).unwrap_err();
         assert!(matches!(error, OptionError::Context { requested: 262_145, maximum: 262_144, .. }), "{error}");
+        assert_eq!(resolved(&["--max-context-tokens", "auto"]).unwrap().rope, Rope::Native);
+        let yarn = Yarn::ling3(&config());
+        assert!((yarn.attention_factor - (0.1 * 4f64.ln() + 1.0)).abs() < 1e-12);
         for flags in [&["--rope-scaling", "yarn"][..], &["--rope-scaling", "yarn", "--max-context-tokens", "1048576"]] {
-            let error = resolved(flags).unwrap_err();
-            let OptionError::YarnMscale { attention_factor } = &error else { panic!("{error}") };
-            assert!((*attention_factor - (0.1 * 4f64.ln() + 1.0)).abs() < 1e-6);
-            let message = error.to_string();
-            assert!(message.contains("rope-mscale") && message.contains("rank_norm_pack"), "{message}");
+            let launch = resolved(flags).unwrap();
+            assert_eq!((launch.context, launch.rope), (1_048_576, Rope::Yarn(yarn)));
+            assert_eq!(launch.rope.mscale().unwrap(), yarn.attention_factor as f32);
         }
+        let error = resolved(&["--rope-scaling", "yarn", "--max-context-tokens", "1048577"]).unwrap_err();
+        assert!(matches!(error, OptionError::Context { requested: 1_048_577, maximum: 1_048_576, .. }), "{error}");
         assert_eq!(resolved(&["--max-context-tokens", "auto"]).unwrap().context, 262_144);
     }
 

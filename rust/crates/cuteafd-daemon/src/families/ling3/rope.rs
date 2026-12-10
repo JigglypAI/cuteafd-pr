@@ -11,10 +11,9 @@
 //! (reference `model.py::inv_freq`).
 //!
 //! [`Yarn`] is HF `_compute_yarn_parameters` for the long-context option. Its
-//! `attention_factor` scales cos/sin: one F32 rope-mscale scalar that every
-//! rope program (q and k alike) must take from the one [`Rope`]. Until the
-//! programs carry that operand the option refuses at launch
-//! ([`super::options::OptionError::YarnMscale`]).
+//! `attention_factor` scales cos/sin: one F32 `rope_mscale` scalar that every
+//! rope program (`rank_norm_pack` for k, `q_absorb` for q) takes from the one
+//! [`Rope`] ([`Rope::mscale`]), so q and k never differ.
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader::families::ling3::Ling3Config;
 
