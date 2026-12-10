@@ -2770,6 +2770,7 @@ def test_r2_lease_command_preserves_every_non_dry_run_parser_option(tmp_path: Pa
         "batch_widths": ["--batch-widths", "1,8,32"],
         "g8_speculator": ["--g8-speculator", "off"],
         "g8_prompts": ["--g8-prompts", "5"],
+        "mini_g8_role_receipt": ["--mini-g8-role-receipt", str(tmp_path / "ordinary-role.json")],
         "speculator": ["--speculator", "off"],
         "host_cache_bytes": ["--host-cache-bytes", "6GiB"],
         "g9_prefix_chars": ["--g9-prefix-chars", "16384"],
@@ -3924,11 +3925,12 @@ def test_the_settle_deadline_bounds_each_stats_fetch():
 
 
 def test_every_stage_stats_check_reads_settled_stats():
-    """Stage checks read `/v1/stats` only through `get_settled_stats`; the one raw read left is
-    the eviction progress poll, which compares counters while fillers may still be running."""
+    """Post-request stage checks read settled stats. Two intentional exceptions: the
+    eviction progress poll and Mini G8's pre-first-request READY admission witness (the
+    scheduler may not have published active/prefilling counters until the first request)."""
     source = SCRIPT.read_text(encoding="utf-8")
     raw = [line.strip() for line in source.splitlines() if "client.get_stats()" in line]
-    assert raw == ['hc_now = client.get_stats().get("host_cache")']
+    assert raw == ['raw_ready = client.get_stats()', 'hc_now = client.get_stats().get("host_cache")']
     assert source.count("client.get_settled_stats()") == 6
 
 
@@ -4566,3 +4568,247 @@ def test_wave2_minimax_i4mr_and_mimo_i8_i4mr_allow_rotated_bms_opt_in_contract(t
                 assert arm.expected_bms_owners == []
                 assert arm.forbidden_bms_owners == [mod.RHT128_SIGN_TABLES_OWNER]
 
+
+
+# Typed protocol fixtures for harness control-flow tests only. These are not model
+# references, runtime receipts, measured owners, or admission/correctness evidence.
+def mini_g8_contract(tmp_path: Path, mod):
+    config = tmp_path / "mini.config"
+    config.write_text((ROOT / "examples/configs/inkling2-mini-bms-qual.config").read_text()
+                      + "\nWIP_INSTANCE=test-mini-role\nINSTANCE=test-mini-g8\n")
+    role_path = tmp_path / "role.json"
+    role_path.write_text(json.dumps({
+        "ordinary_feature": "none", "source_commit": "a" * 40,
+        "ordinary_executable_sha256": "b" * 64, "dso_sha256": "c" * 64,
+        "program_manifest_sha256": "d" * 64, "slot": "test-mini-slot",
+        "wip_instance": "test-mini-role",
+    }))
+    args = mod.build_parser().parse_args([
+        "--family", "inkling2_mini", "--config", str(config),
+        "--wip", "test-mini-slot", "--stages", "g8-invariance",
+        "--bms-format", "i4m,i8:i4m", "--nonce-seed", "contract-only",
+        "--mini-g8-role-receipt", str(role_path), "--output-dir", str(tmp_path / "out"),
+    ])
+    plan = mod.build_bms_qual_plan(args, session_id="contract-only", repo_root=ROOT, env={})
+    mod.ensure_effective_config_written(plan)
+    role = mod.read_mini_g8_role(plan)
+    return plan, role
+
+
+def mini_g8_plan_contract(plan, arm):
+    snapshot = (f"/test/models--{plan.topology.model_id.replace('/', '--')}"
+                f"/snapshots/{plan.topology.model_revision}")
+    layout = {"pool_tokens": 65536, "devices": [{"kind": "rtx", "index": 0, "kv_tokens": 65536}]}
+    return {
+        "family": "inkling2_mini", "snapshot": snapshot, "executable": True,
+        "wip_launchable": True, "rtx_gpus": 1, "spark_ranks": 0,
+        "spark_expert_world": 0, "peers": [], "spark_roles": [],
+        "prefill_unit_rows": 64, "prefill_waves": 1, "decode_rows": 64,
+        "speculator": arm.speculator, "memory_layout": layout,
+        "report": {"snapshot": snapshot, "fits": True, "config_error": None,
+                   "missing_shards": [], "unclassified": [], "placement": {"kind": "local"},
+                   "onboard_layers": 24, "vision": "off", "audio": "off", "host_budget_bytes": 0,
+                   "cache_requirements": None, "memory_layout": layout},
+    }
+
+
+def mini_g8_ready_contract(role, arm):
+    device = {"device": 0}
+    prov = {"schema_version": 1, "family": "inkling2_mini", "source_commit": role.source_commit,
+            "source_dirty": "0", "native_sha256": role.native_sha256, "programs_sha256": role.programs_sha256,
+            "spark_world": 0, "decode_rows": 64, "sequences": 64,
+            "host_cache_bytes": 0, "gqa_kv_cache": arm.kv_format, "swa_kv_cache": "i8",
+            "decode_graphs": False, "prefill": {"unit_rows": 64, "waves": 1},
+            "devices": [device], "device_sample": dict(device), "pool_tokens": 65536,
+            "context_tokens": 65536}
+    return {
+        "memory_reconciliation": {"schema_version": 1, "ready": {"stage": "ready", "devices": [
+            {"device": "rtx0", "measured_bytes": 123, "provenance": prov,
+             "allocations": [{"owner": "kv bms open pages", "bytes": 1}],
+             "owners": {"other_bytes": 0, "kv_bytes": 1}}]}, "first_request": None},
+        "kv_geometry": {"capacity_tokens": 65536, "pages": 1024, "tokens_per_page": 64},
+        "drafter": {"kind": "dspark", "placement": "whole", "ranks": [{"cuda_rank": 0}]}
+                   if arm.speculator == "dspark" else {"kind": "none", "ranks": []},
+    }
+
+
+def test_mini_g8_plan_fit_is_not_admitted_width(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, _ = mini_g8_contract(tmp_path, mod)
+    for arm in plan.g8_arms:
+        payload = mini_g8_plan_contract(plan, arm)
+        text = json.dumps(payload, indent=2)
+        fit = mod.parse_mini_g8_plan(text, plan.topology, arm)
+        assert fit["pool_tokens"] == 65536 and fit["onboard_layers"] == 24
+        assert "concurrency" not in fit
+        with pytest.raises(ValueError, match="no admitted concurrency"):
+            mod.parse_launch_report(text)
+        for key, bad in (("fits", False), ("onboard_layers", 23), ("host_budget_bytes", 1),
+                         ("missing_shards", ["missing"]), ("placement", {"kind": "split"})):
+            saved = payload["report"][key]
+            payload["report"][key] = bad
+            with pytest.raises(ValueError, match="invalid fit"):
+                mod.parse_mini_g8_plan(json.dumps(payload, indent=2), plan.topology, arm)
+            payload["report"][key] = saved
+
+
+def test_mini_g8_role_receipt_required_and_no_feature(tmp_path):
+    from dataclasses import replace
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    assert role.slot == plan.wip_slot
+    with pytest.raises(ValueError, match="requires --mini-g8-role-receipt"):
+        mod.read_mini_g8_role(replace(plan, mini_g8_role_receipt=None))
+    with pytest.raises(ValueError, match="exact TP1"):
+        mod.read_mini_g8_role(replace(plan, batch_widths=[1, 4, 16]))
+    p = Path(plan.mini_g8_role_receipt)
+    d = json.loads(p.read_text())
+    d["ordinary_feature"] = "dev-inkling-fp8-swa-qual"
+    p.write_text(json.dumps(d))
+    with pytest.raises(ValueError, match="ordinary no-feature"):
+        mod.read_mini_g8_role(plan)
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("schema_version", True), ("family", "inkling2"), ("source_commit", "f" * 40),
+    ("source_dirty", "1"), ("native_sha256", "f" * 64), ("programs_sha256", None),
+    ("spark_world", 1), ("sequences", 63), ("sequences", True), ("sequences", "64"),
+    ("decode_rows", 128), ("prefill", {"unit_rows": 32, "waves": 1}),
+    ("host_cache_bytes", 1), ("gqa_kv_cache", "i8"), ("swa_kv_cache", "fp8"),
+    ("decode_graphs", True), ("pool_tokens", 0), ("context_tokens", None),
+])
+def test_mini_g8_ready_exact_provenance_rejects(tmp_path, field, bad):
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    arm = plan.g8_arms[0]
+    ready = mini_g8_ready_contract(role, arm)
+    assert mod.parse_mini_g8_ready(ready, role, arm) == {"concurrency": 64, "pool_tokens": 65536}
+    ready["memory_reconciliation"]["ready"]["devices"][0]["provenance"][field] = bad
+    with pytest.raises(ValueError, match="Mini G8 READY"):
+        mod.parse_mini_g8_ready(ready, role, arm)
+
+
+def test_mini_g8_ready_rejects_missing_stale_devices_pool_and_wrong_drafter(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    for arm in plan.g8_arms:
+        make = lambda: mini_g8_ready_contract(role, arm)
+        assert mod.parse_mini_g8_ready(make(), role, arm)["concurrency"] == 64
+        for mutate in (
+            lambda x: x.pop("memory_reconciliation"),
+            lambda x: x["memory_reconciliation"].update(ready=None),
+            lambda x: x["memory_reconciliation"].update(first_request={"stage": "first_request"}),
+            lambda x: x["memory_reconciliation"].pop("first_request"),
+            lambda x: x["memory_reconciliation"]["ready"].update(stage="preweight"),
+            lambda x: x["memory_reconciliation"]["ready"]["devices"].append({"device": "rtx1"}),
+            lambda x: x["memory_reconciliation"]["ready"]["devices"][0].update(device="rtx1"),
+            lambda x: x["memory_reconciliation"]["ready"]["devices"][0]["provenance"].update(device_sample={"device": 1}),
+            lambda x: x["memory_reconciliation"]["ready"]["devices"][0].update(measured_bytes=None),
+            lambda x: x["kv_geometry"].update(pages=1023),
+            lambda x: x["drafter"].update(kind="dflash2"),
+        ):
+            ready = make()
+            mutate(ready)
+            with pytest.raises(ValueError, match="Mini G8"):
+                mod.parse_mini_g8_ready(ready, role, arm)
+
+
+def test_mini_g8_container_requires_actual_uuid_and_artifacts(tmp_path):
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    uuid = "GPU-abcd-1234"
+    paths = ["/opt/cuteafd/bin/cuteafd", "/opt/cuteafd/lib/libcuteafd_native.so",
+             "/opt/cuteafd/share/PROGRAMS.json"]
+    hashes = dict(zip(paths, (role.ordinary_sha256, role.native_sha256, role.programs_sha256)))
+    def run(cmd, **kw):
+        value = "\n".join(f"{v}  {k}" for k, v in hashes.items()) if "sha256sum" in cmd else uuid
+        return subprocess.CompletedProcess(cmd, 0, value, "")
+    assert mod.verify_mini_g8_container(plan, role, run)["artifact_sha256"] == hashes
+    def wrong_uuid(cmd, **kw):
+        result = run(cmd, **kw)
+        if cmd[0] == "docker" and "nvidia-smi" in cmd:
+            result.stdout = uuid + "\nGPU-other"
+        return result
+    with pytest.raises(RuntimeError, match="sole GPU0"):
+        mod.verify_mini_g8_container(plan, role, wrong_uuid)
+    hashes[paths[0]] = "f" * 64
+    with pytest.raises(RuntimeError, match="artifact hashes differ"):
+        mod.verify_mini_g8_container(plan, role, run)
+
+
+def test_mini_g8_ready_red_is_sealed_before_no_prompt_and_teardown(tmp_path, monkeypatch):
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    seen = []
+    def launch(arm, tracker, client, **kw):
+        seen.append(arm.arm_id)
+        tracker.register_stop("test", arm.stop_command)
+        return 0.0
+    monkeypatch.setattr(mod, "_launch_arm", launch)
+    monkeypatch.setattr(mod, "_read_launch_report_text",
+                        lambda arm, **kw: json.dumps(mini_g8_plan_contract(plan, arm), indent=2))
+    monkeypatch.setattr(mod, "verify_mini_g8_container", lambda *args: {"unit-test": True})
+    monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
+    monkeypatch.setattr(mod, "_run_concurrent_width",
+                        lambda *a, **kw: pytest.fail("no requests before READY admission"))
+    class Client:
+        def get_stats(self):
+            ready = mini_g8_ready_contract(role, plan.g8_arms[0])
+            ready["memory_reconciliation"]["ready"]["devices"][0]["provenance"]["sequences"] = 63
+            return ready
+    def stop(cmd, **kw):
+        seen.append("stop")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    result = mod.run_qualification(plan, http_client=Client(), run_subprocess=stop)
+    assert result["overall_verdict"] == "FAIL" and seen == [plan.g8_arms[0].arm_id, "stop"]
+    evidence = Path(plan.output_dir) / f"mini-g8-evidence-{plan.g8_arms[0].arm_id}-ready.json"
+    assert evidence.exists()
+    assert evidence.name in (Path(plan.output_dir) / "SHA256SUMS").read_text()
+
+
+def test_mini_g8_mock_flow_requires_four_ready_receipts_and_exact_widths(tmp_path, monkeypatch):
+    mod = load_module(launch_report=None)
+    plan, role = mini_g8_contract(tmp_path, mod)
+    seen = []
+    state = {"arm": None, "validated": False}
+    def launch(arm, tracker, client, **kw):
+        state.update(arm=arm, validated=False)
+        tracker.register_stop("test", arm.stop_command)
+        return 0.0
+    monkeypatch.setattr(mod, "_launch_arm", launch)
+    monkeypatch.setattr(mod, "_read_launch_report_text",
+                        lambda arm, **kw: json.dumps(mini_g8_plan_contract(plan, arm), indent=2))
+    monkeypatch.setattr(mod, "verify_mini_g8_container", lambda *args: {"unit-test": True})
+    actual_parser = mod.parse_mini_g8_ready
+    def validate(stats, role, arm):
+        result = actual_parser(stats, role, arm)
+        state["validated"] = True
+        return result
+    monkeypatch.setattr(mod, "parse_mini_g8_ready", validate)
+    def width(client, model, prompts, *, width, max_tokens):
+        assert state["validated"] and model == plan.topology.model_id
+        seen.append((state["arm"].arm_id, width))
+        # Protocol-only mocked responses. Not reference model outputs.
+        return [{**p, "content": "contract", "finish_reason": "stop", "completion_tokens": 1,
+                 "speculation": {"proposed": 1, "accepted": 1, "cycles": 1} if state["arm"].role == "spec_cand" else None}
+                for p in prompts]
+    monkeypatch.setattr(mod, "_run_concurrent_width", width)
+    class Client:
+        def get_stats(self):
+            return mini_g8_ready_contract(role, state["arm"])
+        def get_model_id(self):
+            return plan.topology.model_id
+        def get_settled_stats(self):
+            return {}
+    def run(cmd, **kw):
+        for refusal in plan.g8_refusal_checks:
+            if cmd == refusal.command:
+                return subprocess.CompletedProcess(cmd, 2, "", refusal.expected_error_patterns[0])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    tracker = mod.TeardownTracker(run_subprocess=run)
+    result = mod.run_g8_invariance_stage(plan, Client(), tracker, run_subprocess=run)
+    assert result["verdict"] == "PASS"
+    assert seen == [(a.arm_id, width) for a in plan.g8_arms
+                    for width in ([1, 4, 16, 64] if a.role == "decode_ref" else [1])]
+    assert len(list(Path(plan.output_dir).glob("mini-g8-evidence-*-ready.json"))) == 4
+    assert all(r["matched"] for r in (c["placement"] for c in result["spec_checks"]))
