@@ -4456,6 +4456,33 @@ def test_r3_f8_g6_duplicate_or_missing_engram_owner_fails_closed():
     )
 
 
+def test_r4_occupier_readiness_timeout_scaling_and_template_label(tmp_path):
+    """OCR #1732 R4: readiness timeout scales with occupy_gib, page-touch uses C-speed slice, and plan labels pid_file_template."""
+    mod = load_module()
+    assert mod.g5_occupier_ready_timeout_s(0.0) == pytest.approx(mod.G5_OCCUPIER_READY_TIMEOUT_S)
+    assert mod.g5_occupier_ready_timeout_s(80.0) == pytest.approx(220.0)
+    assert set(mod.VALID_ENGRAM_ENCODINGS).issubset(mod.ENGRAM_ENCODING_ROW_BYTES)
+
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-r4.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config", str(cfg),
+            "--wip", "agy-570-r4",
+            "--stages", "g5-fault",
+            "--g5-occupy-gib", "80",
+            "--nonce-seed", "seed-r4",
+            "--output-dir", str(tmp_path / "r4-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-r4", env={}, repo_root=fake_repo)
+    occ = plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]
+    assert occ["ready_timeout_s"] == pytest.approx(220.0)
+    assert "pid_file_template" in occ and "pid_file" not in occ
+    assert "XXXXXX/occupier.pid" in occ["pid_file_template"]
+    assert "mv[::4096]" in " ".join(occ["launch_command"])
+
+
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
     """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths."""
     legacy_cache_needle = "".join((".ca", "che/cu", "teafd"))

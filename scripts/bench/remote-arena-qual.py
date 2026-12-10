@@ -123,11 +123,14 @@ ENGRAM_NVFP4_ROW_BYTES = 144  # rust/crates/cuteafd-core/src/remote_arena.rs: 12
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_catalog.rs (engram_row_bytes -> 264 for strided)
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/engram_prefetch.rs (EngramTable::new_strided -> 264)
 #   - rust/crates/cuteafd-loader/src/push_load/builder/engram.rs (strided=[rows,264], fp8=(256,8), nvfp4=(128,16))
+# Full known row-byte table across all V4.1 encodings; CLI/qualification gates intentionally
+# restrict to VALID_ENGRAM_ENCODINGS (the RFC #425 qualified subset; nvfp4 stays Local/unqualified).
 ENGRAM_ENCODING_ROW_BYTES: dict[str, int] = {
     "fp8": ENGRAM_FP8_ROW_BYTES,
     "strided-ple": ENGRAM_FP8_ROW_BYTES,
     "nvfp4": ENGRAM_NVFP4_ROW_BYTES,
 }
+assert set(VALID_ENGRAM_ENCODINGS).issubset(ENGRAM_ENCODING_ROW_BYTES)
 REMOTE_ARENA_THP_BYTES = 2 * 1024 * 1024
 
 # RFC #425 R2 / Item #570 G2-G6 budget constants.
@@ -144,7 +147,8 @@ G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
 G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
 G5_DEFAULT_OCCUPY_TTL_S = 600
 G5_MAX_OCCUPY_TTL_S = 1800
-G5_OCCUPIER_READY_TIMEOUT_S = 60.0
+G5_OCCUPIER_READY_TIMEOUT_S = 60.0  # base readiness timeout; scaled by occupy_gib via g5_occupier_ready_timeout_s()
+G5_OCCUPIER_READY_PER_GIB_S = 2.0  # additional readiness allowance per GiB faulted on Spark hardware
 G6_DEFAULT_CENSUS_TOLERANCE_MIB = 16.0  # <= 16 MiB census tolerance
 
 LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
@@ -911,6 +915,12 @@ def build_balanced_pair_order(pair_count: int, *, mode: str = "abba") -> list[st
     return [pattern[idx % 4] for idx in range(pair_count)]
 
 
+def g5_occupier_ready_timeout_s(occupy_gib: float) -> float:
+    """Computes the G5(b) occupier readiness timeout scaled with target occupy size (GiB)."""
+    size = max(0.0, float(occupy_gib)) if math.isfinite(occupy_gib) else 0.0
+    return G5_OCCUPIER_READY_TIMEOUT_S + size * G5_OCCUPIER_READY_PER_GIB_S
+
+
 def build_spark_memory_occupier_commands(
     *,
     host: str,
@@ -920,6 +930,10 @@ def build_spark_memory_occupier_commands(
     ttl_s: int = G5_DEFAULT_OCCUPY_TTL_S,
 ) -> tuple[list[str], list[str], str]:
     """Builds a bounded, self-cleaning SSH host-RAM occupier helper for G5(b) real Spark refusal.
+
+    Returns `(launch_cmd, cleanup_cmd, pid_file_template)`. Note that `pid_file_template` is the
+    `mktemp -d` template path; the resolved per-run `run_dir` and `pid_file` are emitted by the
+    remote helper in its readiness JSON line and recorded in the live G5(b) receipt.
 
     Guarantees:
       - Zero `mlock` and strict OS safety floor (`>= 8 GiB`) so Linux OOM-killer is never triggered.
@@ -985,8 +999,9 @@ def build_spark_memory_occupier_commands(
             "  while occupied < target and not stop[0]:",
             "    sz = min(chunk, target - occupied)",
             "    m = mmap.mmap(-1, sz, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)",
-            "    for off in range(0, sz, 4096):",
-            "      m[off] = 1",
+            "    mv = memoryview(m)",
+            "    mv[::4096] = b'\\x01' * ((sz + 4095) // 4096)",
+            "    mv.release()",
             "    bufs.append(m)",
             "    occupied += sz",
             "  after = _mem_avail()",
@@ -2180,7 +2195,8 @@ def build_qual_plan(
                     "occupy_gib": g5_occupy_gib,
                     "safety_floor_gib": g5_occupy_safety_floor_gib,
                     "ttl_s": g5_occupy_ttl_s,
-                    "pid_file": occ_pid_file,
+                    "ready_timeout_s": g5_occupier_ready_timeout_s(g5_occupy_gib),
+                    "pid_file_template": occ_pid_file,
                     "launch_command": occ_launch,
                     "cleanup_command": occ_cleanup,
                 },
@@ -6605,7 +6621,7 @@ def run_g5_fault_stage(
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_factory: Callable[..., Any] | None = None,
-    occupier_ready_timeout_s: float = G5_OCCUPIER_READY_TIMEOUT_S,
+    occupier_ready_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
     popen_fn = subprocess.Popen if popen_factory is None else popen_factory
@@ -6766,7 +6782,17 @@ def run_g5_fault_stage(
                 stderr=occ_stderr_fh,
                 text=True,
             )
-            ready_timeout_s = max(float(occupier_ready_timeout_s), 0.001)
+            effective_ready_timeout = (
+                float(occupier_ready_timeout_s)
+                if occupier_ready_timeout_s is not None
+                else float(
+                    occ_cfg.get(
+                        "ready_timeout_s",
+                        g5_occupier_ready_timeout_s(float(occ_cfg.get("occupy_gib", G5_DEFAULT_OCCUPY_GIB))),
+                    )
+                )
+            )
+            ready_timeout_s = max(effective_ready_timeout, 0.001)
             ready_line, occ_timed_out = _read_line_with_timeout(occ_proc.stdout, ready_timeout_s)
             if occ_timed_out:
                 occ_info["ready_timed_out"] = True
