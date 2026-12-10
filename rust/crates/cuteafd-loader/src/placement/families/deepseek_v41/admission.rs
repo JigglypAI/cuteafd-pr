@@ -1030,21 +1030,138 @@ pub fn resolve_engram_placement(
     Ok(decision)
 }
 
+/// Typed refusal when explicit `ENGRAM_PLACEMENT=spark` is combined with a nonzero
+/// `MAPPED_SCALE_PRELOAD_GIB` cap (Item #570 / `#1712 I5`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB \
+     (requested {preload_cap_bytes} bytes); set MAPPED_SCALE_PRELOAD_GIB=0"
+)]
+pub struct SparkEngramPreloadConflict {
+    pub preload_cap_bytes: u64,
+}
+
+/// Exact per-rank Spark vision tower footprint (`vision_layout_from_headers(headers)?.bytes() +
+/// vision_scratch_bytes() + V41_SPARK_CUDA_OVERHEAD_BYTES`), shared between daemon startup
+/// admission and offline `cuteafd plan`.
+pub fn v41_spark_vision_bytes_from_headers<'a>(
+    headers: impl IntoIterator<Item = &'a crate::SafetensorsTensorMetadata>,
+) -> anyhow::Result<u64> {
+    let layout = super::weight_layout::vision_layout_from_headers(headers)?;
+    let weights = u64::try_from(layout.bytes())
+        .map_err(|_| anyhow::anyhow!("V4.1 Spark vision arena bytes overflow"))?;
+    weights
+        .checked_add(super::resident::vision_scratch_bytes())
+        .and_then(|n| n.checked_add(crate::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES))
+        .ok_or_else(|| anyhow::anyhow!("V4.1 Spark vision footprint overflow"))
+}
+
+/// Maps comma-separated `vision_peers` endpoints onto physical expert Spark ranks in
+/// `expert_peers` by normalized host/IP identity (`spark_memory::normalize_host_identity`).
+///
+/// An idle non-expert vision Spark outside `expert_peers` matches no rank and charges `0` on
+/// expert ranks. Duplicate endpoints referring to the same physical host count once per rank.
+pub fn map_vision_peers_to_spark_ranks(
+    expert_peers: &[String],
+    vision_peers: Option<&str>,
+) -> anyhow::Result<Vec<usize>> {
+    use anyhow::ensure;
+    let Some(raw) = vision_peers else {
+        return Ok(Vec::new());
+    };
+    let mut vision_hosts = std::collections::BTreeSet::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        ensure!(!trimmed.is_empty(), "empty entry in --vision-peers {raw:?}");
+        vision_hosts.insert(crate::serving_capacity::spark_memory::normalize_host_identity(trimmed)?);
+    }
+    let mut ranks = Vec::new();
+    for (rank, peer) in expert_peers.iter().enumerate() {
+        let host = crate::serving_capacity::spark_memory::normalize_host_identity(peer)?;
+        if vision_hosts.contains(&host) {
+            ranks.push(rank);
+        }
+    }
+    Ok(ranks)
+}
+
+/// Exact per-rank Spark I/O ring bytes for V4.1 (`decode_lanes` decode links at
+/// `decode_rows.min(prefill_rows)` + 1 prefill link at `prefill_rows`), shared between offline
+/// `cuteafd plan` and daemon startup admission.
+pub fn v41_spark_io_bytes(
+    catalog: &crate::OfficialV41Catalog,
+    prefill_rows: u32,
+    decode_lanes: u8,
+    decode_rows: u32,
+    rings: cuteafd_core::SparkRings,
+) -> anyhow::Result<u64> {
+    use anyhow::Context;
+    let geometry = catalog.routed_experts().geometry()?;
+    let ingress = if catalog.nvfp4().is_some() {
+        cuteafd_core::SparkIngress::Bf16
+    } else {
+        cuteafd_core::SparkIngress::Fp8K32
+    };
+    let decode_link = cuteafd_core::SparkEndpoint {
+        ring_depth: None,
+        capacity: decode_rows.min(prefill_rows),
+        ingress,
+        partial_reply_bytes: None,
+    };
+    let prefill_link = cuteafd_core::SparkEndpoint {
+        ring_depth: None,
+        capacity: prefill_rows,
+        ingress,
+        partial_reply_bytes: None,
+    };
+    let decode_bytes = decode_link
+        .ring_bytes(geometry, rings)
+        .context("V4.1 Spark decode endpoint ring bytes")? as u64;
+    let prefill_bytes = prefill_link
+        .ring_bytes(geometry, rings)
+        .context("V4.1 Spark prefill endpoint ring bytes")? as u64;
+    decode_bytes
+        .checked_mul(u64::from(decode_lanes))
+        .and_then(|n| n.checked_add(prefill_bytes))
+        .context("V4.1 Spark I/O ring bytes overflow")
+}
+
 /// Computes per-rank leftover Spark RAM available for RemoteArena admission
-/// (`remote-arena/kv` FIRST, `remote-arena/engram` SECOND) after deducting routed expert
-/// residency for `spark_layers`, Spark runtime reserve, `SPARK_RESERVE`, and endpoint ring I/O.
+/// (`remote-arena/kv` FIRST when `HOST_CACHE_PLACEMENT=spark`, `remote-arena/engram` SECOND)
+/// from idle pre-vision `(MemAvailable, carveout)` capacity parts:
+///
+/// `leftover_r = available_r - max(0, resident_r - carveout_r) - runtime_reserve_r - SPARK_RESERVE - io_r - vision_r`
+///
+/// - `carveout_credit_r = min(resident_r, carveout_r)`: GB10 display carveout backs ONLY routed
+///   expert arenas, so empty selections (`resident_r == 0`) or partial residency
+///   (`resident_r < carveout_r`) never inflate `ThpHostArena`-usable `MemAvailable`.
+/// - Under explicit `SPARK_MEMORY_CAP` or `--spark-carveout off`, callers supply `carveout_r = 0`
+///   so explicit caps are never double-credited.
+/// - `vision_per_rank_bytes` deducts the exact Spark vision tower footprint on hosting ranks
+///   (`0` on non-vision ranks; empty slice means zero vision deduction on every rank).
 pub fn v41_spark_leftover_bytes(
     catalog: &crate::OfficialV41Catalog,
-    spark_capacities: &[u64],
+    spark_capacity_parts: &[(u64, u64)],
     spark_layers: &[usize],
     prefill_lanes: u64,
-    extra_per_rank_bytes: u64,
+    io_per_rank_bytes: u64,
+    vision_per_rank_bytes: &[u64],
 ) -> anyhow::Result<Vec<u64>> {
-    use anyhow::Context;
-    let world = spark_capacities.len();
+    use anyhow::{Context, ensure};
+    let world = spark_capacity_parts.len();
     if world == 0 {
+        ensure!(
+            vision_per_rank_bytes.is_empty(),
+            "Spark vision deductions ({}) supplied for 0 Spark ranks",
+            vision_per_rank_bytes.len()
+        );
         return Ok(Vec::new());
     }
+    ensure!(
+        vision_per_rank_bytes.is_empty() || vision_per_rank_bytes.len() == world,
+        "Spark vision deduction length {} differs from Spark world {world}",
+        vision_per_rank_bytes.len()
+    );
     let shape = catalog.routed_experts();
     let spark_reserve = crate::placement::reserve::spark();
     let working = crate::placement::SparkWorkingSet {
@@ -1054,7 +1171,7 @@ pub fn v41_spark_leftover_bytes(
         prefill_lanes,
     };
     let mut leftovers = Vec::with_capacity(world);
-    for (rank, &capacity) in spark_capacities.iter().enumerate() {
+    for (rank, &(available_bytes, carveout_bytes)) in spark_capacity_parts.iter().enumerate() {
         let resident_bytes = if spark_layers.is_empty() {
             0
         } else {
@@ -1076,13 +1193,17 @@ pub fn v41_spark_leftover_bytes(
             .with_context(|| format!("V4.1 Spark rank {rank} routed expert residency"))?
             .resident_bytes
         };
+        let carveout_credit = resident_bytes.min(carveout_bytes);
+        let resident_from_available = resident_bytes - carveout_credit;
         let runtime_reserve = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(resident_bytes)
             .context("V4.1 Spark runtime reserve overflow")?;
-        let used = resident_bytes
+        let vision_bytes = vision_per_rank_bytes.get(rank).copied().unwrap_or(0);
+        let used_from_available = resident_from_available
             .saturating_add(runtime_reserve)
             .saturating_add(spark_reserve)
-            .saturating_add(extra_per_rank_bytes);
-        leftovers.push(capacity.saturating_sub(used));
+            .saturating_add(io_per_rank_bytes)
+            .saturating_add(vision_bytes);
+        leftovers.push(available_bytes.saturating_sub(used_from_available));
     }
     Ok(leftovers)
 }
@@ -1238,12 +1359,17 @@ impl HostFacts {
         );
         let shape = crate::EngramStagingShape::new(prefill.rows as usize, prefill.waves as usize, decode_lanes)?;
         let row_bytes = engram_row_bytes_from_headers(headers)?;
-        let effective_preload_cap = if engram_placement == EngramPlacementMode::Spark { 0 } else { preload_cap };
+        if engram_placement == EngramPlacementMode::Spark && preload_cap > 0 {
+            return Err(SparkEngramPreloadConflict {
+                preload_cap_bytes: preload_cap,
+            }
+            .into());
+        }
         let mut mapped = Self::mapped_placement(
             headers,
             shape,
             preload_budget.unwrap_or_else(|| host.1.saturating_sub(host.0 / 10)),
-            effective_preload_cap,
+            preload_cap,
         )?;
         let resolved_prefix_bytes = resolve_v41_host_cache_quota(
             config,
@@ -1297,6 +1423,13 @@ impl HostFacts {
         };
         let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
         if spark_engram_active {
+            if engram_placement == EngramPlacementMode::Auto && mapped.preloaded_bytes > 0 {
+                tracing::info!(
+                    suppressed_preloaded_bytes = mapped.preloaded_bytes,
+                    preload_cap_bytes = preload_cap,
+                    "ENGRAM_PLACEMENT=auto selected Spark offload; suppressing coordinator local preload to 0"
+                );
+            }
             mapped.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
         }
         let mut owners = Vec::new();
@@ -2898,6 +3031,35 @@ mod measured_adoption_tests {
         let header_refs: Vec<&crate::SafetensorsTensorMetadata> = headers_owned.iter().collect();
         let prefill = PrefillShape { rows: 2752, waves: 3 };
         let commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
+        // Explicit ENGRAM_PLACEMENT=spark with nonzero MAPPED_SCALE_PRELOAD_GIB refuses with typed error (#1712 I5).
+        let preload_conflict = HostFacts::prepare_with_engram_placement(
+            &config,
+            &header_refs,
+            prefill,
+            1,
+            1,
+            6,
+            262144,
+            16,
+            false,
+            None,
+            false,
+            256 << 20,
+            (512u64 << 30, 480u64 << 30),
+            256u64 << 30,
+            None,
+            EngramPlacementMode::Spark,
+            false,
+            Some(&commit),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            preload_conflict.downcast_ref::<SparkEngramPreloadConflict>(),
+            Some(&SparkEngramPreloadConflict {
+                preload_cap_bytes: 256u64 << 30,
+            })
+        );
         let host_facts = HostFacts::prepare_with_engram_placement(
             &config,
             &header_refs,
@@ -2912,7 +3074,7 @@ mod measured_adoption_tests {
             false,
             256 << 20,
             (512u64 << 30, 480u64 << 30),
-            256u64 << 30, // plenty of preload cap, yet ENGRAM_PLACEMENT=spark MUST suppress it!
+            0,
             None,
             EngramPlacementMode::Spark,
             false,
@@ -2920,7 +3082,7 @@ mod measured_adoption_tests {
             None,
         )
         .unwrap();
-        assert_eq!(host_facts.mapped.preloaded_bytes, 0, "spark must suppress local preload");
+        assert_eq!(host_facts.mapped.preloaded_bytes, 0, "spark must keep local preload at 0");
         assert!(host_facts.spark_engram_active);
         assert_eq!(
             host_facts.engram_decision.resolved,
@@ -3580,5 +3742,371 @@ mod measured_adoption_tests {
                 "row_bytes={row_bytes}: larger RowCache must strictly improve hit rate ({first_hit_rate:.3} -> {last_hit_rate:.3})"
             );
         }
+    }
+
+    #[test]
+    fn v41_spark_leftover_caps_carveout_to_expert_residency() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = crate::read_expert_catalog(dir.path())?;
+        let spark_reserve = crate::placement::reserve::spark();
+        let avail = 120u64 << 30;
+        let carveout = 2_143_289_344u64;
+        let io = 512u64 << 20;
+
+        // 1. Empty selection (resident == 0): carveout credit MUST be 0 (never inflate leftover),
+        //    while the fixed base Spark runtime reserve (`spark_runtime_reserve_bytes(0)`) still applies.
+        let empty = v41_spark_leftover_bytes(
+            &catalog,
+            &[(avail, carveout); 4],
+            &[],
+            2,
+            io,
+            &[],
+        )?;
+        let base_runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
+            .ok_or_else(|| anyhow::anyhow!("base runtime reserve overflow"))?;
+        let expected_empty = avail - base_runtime - spark_reserve - io;
+        assert_eq!(empty, vec![expected_empty; 4]);
+        // Also explicitly check empty selection with carveout == 0 gives identical leftover (0 carveout credit).
+        let empty_zero_carveout = v41_spark_leftover_bytes(
+            &catalog,
+            &[(avail, 0); 4],
+            &[],
+            2,
+            io,
+            &[],
+        )?;
+        assert_eq!(empty, empty_zero_carveout);
+
+        // 2. Partial residency (resident < carveout): carveout credit is capped at resident, so
+        //    surplus carveout NEVER inflates ThpHostArena-usable leftover.
+        let one_layer_layers = [0usize];
+        let one_layer_working = crate::placement::SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: one_layer_layers.to_vec(),
+            spark_ranks: 4,
+            prefill_lanes: 2,
+        };
+        let one_layer_resident = crate::placement::SparkAssignment::resident_from_catalog(
+            &catalog,
+            &one_layer_working,
+            0,
+            crate::placement::SparkResidentLayout::Native { world: 4, rank: 0 },
+        )?
+        .resident_bytes;
+        assert!(one_layer_resident > 0);
+        let huge_carveout = one_layer_resident + (4u64 << 30);
+        let one_layer_runtime =
+            cuteafd_core::memory_layout::spark_runtime_reserve_bytes(one_layer_resident)
+                .ok_or_else(|| anyhow::anyhow!("runtime reserve overflow"))?;
+        let partial = v41_spark_leftover_bytes(
+            &catalog,
+            &[(avail, huge_carveout); 4],
+            &one_layer_layers,
+            2,
+            io,
+            &[],
+        )?;
+        // With carveout >= resident, resident_from_available == 0 (never negative / never inflating avail).
+        let expected_partial = avail - one_layer_runtime - spark_reserve - io;
+        assert_eq!(partial[0], expected_partial);
+
+        // 3. Full residency (resident > carveout): carveout credit equals full carveout.
+        let all_layers: Vec<usize> = (0..40).collect();
+        let full_with_carveout = v41_spark_leftover_bytes(
+            &catalog,
+            &[(avail, carveout); 4],
+            &all_layers,
+            2,
+            io,
+            &[],
+        )?;
+        let full_no_carveout = v41_spark_leftover_bytes(
+            &catalog,
+            &[(avail, 0); 4],
+            &all_layers,
+            2,
+            io,
+            &[],
+        )?;
+        for rank in 0..4 {
+            assert_eq!(full_with_carveout[rank] - full_no_carveout[rank], carveout);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v41_spark_leftover_zeroes_carveout_on_explicit_cap_or_carveout_off() -> anyhow::Result<()> {
+        use crate::plan::layout::LayoutOptions;
+
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = crate::read_expert_catalog(dir.path())?;
+        let all_layers: Vec<usize> = (0..40).collect();
+
+        // Default LayoutOptions carries separate (MemAvailable, carveout) from the serving census.
+        let default_opts = LayoutOptions::default();
+        let default_parts = default_opts.spark_capacity_parts(4);
+        assert_eq!(default_parts.len(), 4);
+        assert!(default_parts[1].1 > 0, "dodo census carveout should be nonzero");
+
+        // Explicit spark_allocation_budget_bytes (SPARK_MEMORY_CAP) zeroes carveout (no double credit).
+        let cap = 110u64 << 30;
+        let capped_opts = LayoutOptions {
+            spark_allocation_budget_bytes: Some(cap),
+            ..Default::default()
+        };
+        assert_eq!(capped_opts.spark_capacity_parts(4), vec![(cap, 0); 4]);
+
+        // Explicit spark_bytes override zeroes carveout.
+        let legacy_capped = LayoutOptions {
+            spark_bytes: cap,
+            ..Default::default()
+        };
+        assert_eq!(legacy_capped.spark_capacity_parts(4), vec![(cap, 0); 4]);
+
+        // Direct spark_rank_bytes override without matching spark_rank_parts zeroes carveout.
+        let direct_override = LayoutOptions {
+            spark_rank_bytes: vec![cap; 4],
+            ..Default::default()
+        };
+        assert_eq!(direct_override.spark_capacity_parts(4), vec![(cap, 0); 4]);
+
+        // Carveout-off parts ((avail, 0)) reduce leftover by exactly carveout compared to (avail, carveout).
+        let carveout_off_parts: Vec<(u64, u64)> =
+            default_parts.iter().map(|&(avail, _)| (avail, 0)).collect();
+        let with_carveout = v41_spark_leftover_bytes(&catalog, &default_parts, &all_layers, 2, 0, &[])?;
+        let without_carveout =
+            v41_spark_leftover_bytes(&catalog, &carveout_off_parts, &all_layers, 2, 0, &[])?;
+        for rank in 0..4 {
+            assert_eq!(with_carveout[rank] - without_carveout[rank], default_parts[rank].1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v41_spark_leftover_deducts_vision_by_physical_host_identity() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = crate::read_expert_catalog(dir.path())?;
+        let headers: Vec<&crate::SafetensorsTensorMetadata> =
+            catalog.tensors().iter().map(|t| &t.metadata).collect();
+        let expected_vision =
+            crate::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
+                headers.iter().copied(),
+            )?
+            .bytes() as u64
+            + crate::placement::families::deepseek_v41::resident::vision_scratch_bytes()
+            + crate::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES;
+        let vision_bytes = v41_spark_vision_bytes_from_headers(headers.iter().copied())?;
+        assert_eq!(vision_bytes, expected_vision);
+        assert!(vision_bytes > (2u64 << 30));
+
+        let expert_peers: Vec<String> = [
+            "10.55.0.1:19441",
+            "10.55.0.2:19441",
+            "10.55.0.3:19441",
+            "10.55.0.4:19441",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        // Lane A expert peer matches Lane B vision peer and hostname vision peer.
+        assert_eq!(
+            map_vision_peers_to_spark_ranks(&expert_peers, Some("10.55.1.1:19541"))?,
+            vec![0]
+        );
+        assert_eq!(
+            map_vision_peers_to_spark_ranks(&expert_peers, Some("OSTRICH:19541"))?,
+            vec![0]
+        );
+        // Multi-replica deduplicated across Lane B + hostname.
+        assert_eq!(
+            map_vision_peers_to_spark_ranks(
+                &expert_peers,
+                Some("10.55.1.1:19541,dodo:19541,ostrich:19541")
+            )?,
+            vec![0, 1]
+        );
+        // Idle non-expert Spark (rhea / 10.55.1.5) outside the 4-Spark expert pool deducts 0 from ranks 0..4.
+        assert_eq!(
+            map_vision_peers_to_spark_ranks(&expert_peers, Some("rhea:19541,10.55.1.5:19541"))?,
+            Vec::<usize>::new()
+        );
+        // None returns no ranks; empty or malformed explicit --vision-peers fails closed.
+        assert_eq!(map_vision_peers_to_spark_ranks(&expert_peers, None)?, Vec::<usize>::new());
+        assert!(map_vision_peers_to_spark_ranks(&expert_peers, Some("")).is_err());
+        assert!(map_vision_peers_to_spark_ranks(&expert_peers, Some(":19541")).is_err());
+
+        // Leftover deduction applies ONLY to matched vision-hosting ranks.
+        let parts = vec![(120u64 << 30, 0); 4];
+        let all_layers: Vec<usize> = (0..40).collect();
+        let baseline = v41_spark_leftover_bytes(&catalog, &parts, &all_layers, 2, 0, &[])?;
+        let with_vision = v41_spark_leftover_bytes(
+            &catalog,
+            &parts,
+            &all_layers,
+            2,
+            0,
+            &[vision_bytes, 0, vision_bytes, 0],
+        )?;
+        assert_eq!(baseline[0] - with_vision[0], vision_bytes);
+        assert_eq!(baseline[1], with_vision[1]);
+        assert_eq!(baseline[2] - with_vision[2], vision_bytes);
+        assert_eq!(baseline[3], with_vision[3]);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_spark_refuses_nonzero_mapped_scale_preload_gib() -> anyhow::Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, RemoteArenaDecision,
+            ResolvedEngramPlacement,
+        };
+
+        let ratios: Vec<u64> = (0..40)
+            .map(|l| if l < 2 { 0 } else if l < 20 { 2 } else { 1 })
+            .collect();
+        let config = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "vocab_size": 129280,
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "num_attention_heads": 64,
+            "head_dim": 512,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "sliding_window": 128,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "compress_ratios": ratios,
+            "index_head_dim": 128,
+            "index_n_heads": 32,
+            "v_head_dim": 128,
+            "qk_nope_head_dim": 128,
+        });
+        let non_strided = vec![
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[0] as usize, 256],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[0] * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[0] as usize, 8],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[0] * 8,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[1] as usize, 256],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[1] * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[1] as usize, 8],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[1] * 8,
+            },
+        ];
+        let strided = vec![
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.strided_0".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[0] as usize, 264],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[0] * 264,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.strided_0".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[1] as usize, 264],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[1] * 264,
+            },
+        ];
+        let non_strided_refs: Vec<&crate::SafetensorsTensorMetadata> = non_strided.iter().collect();
+        let strided_refs: Vec<&crate::SafetensorsTensorMetadata> = strided.iter().collect();
+        let prefill = PrefillShape { rows: 2752, waves: 2 };
+        let host_512g = (512u64 << 30, 480u64 << 30);
+        let leftovers = [50u64 << 30; 6];
+        let commit = RemoteArenaDecision::Commit;
+
+        // 1. Explicit ENGRAM_PLACEMENT=spark with any nonzero MAPPED_SCALE_PRELOAD_GIB refuses with typed error.
+        for cap in [1u64, 6u64 << 30, 189u64 << 30] {
+            let err = HostFacts::prepare_with_spark_plan(
+                &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+                256 << 20, host_512g, cap, None, HostCachePlacementMode::Auto,
+                EngramPlacementMode::Spark, false, Some(&leftovers), Some(&commit), None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<SparkEngramPreloadConflict>(),
+                Some(&SparkEngramPreloadConflict { preload_cap_bytes: cap }),
+                "cap={cap}"
+            );
+        }
+
+        // 2. Local non-strided checkpoint honors scale-only (6 GiB) and full-table (200 GiB) preload.
+        let local_scales = HostFacts::prepare_with_spark_plan(
+            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Local, false, Some(&leftovers), None, None,
+        )?;
+        assert!(local_scales.mapped.preloaded_bytes > 0);
+        assert!(!local_scales.mapped.tables_preloaded());
+        let local_full = HostFacts::prepare_with_spark_plan(
+            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Local, false, Some(&leftovers), None, None,
+        )?;
+        assert!(local_full.mapped.tables_preloaded());
+
+        // 3. Local strided checkpoint (#16840 contract): scale-only cap stays 0; >= 189 GiB preloads full tables.
+        let strided_scales = HostFacts::prepare_with_spark_plan(
+            &config, &strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Local, false, Some(&leftovers), None, None,
+        )?;
+        assert_eq!(strided_scales.mapped.preloaded_bytes, 0);
+        assert!(!strided_scales.mapped.tables_preloaded());
+        let strided_full = HostFacts::prepare_with_spark_plan(
+            &config, &strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Local, false, Some(&leftovers), None, None,
+        )?;
+        assert!(strided_full.mapped.tables_preloaded());
+        assert!(strided_full.mapped.preloaded_bytes >= (185u64 << 30));
+
+        // 4. ENGRAM_PLACEMENT=auto selecting Spark offload (when tables are un-preloaded) logs suppression
+        //    to preloaded_bytes = 0 instead of refusing, while full-table preload stays Local.
+        let auto_spark = HostFacts::prepare_with_spark_plan(
+            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
+        )?;
+        assert_eq!(auto_spark.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert_eq!(auto_spark.mapped.preloaded_bytes, 0);
+        assert!(
+            auto_spark.mapped.reason.contains("suppressed by ENGRAM_PLACEMENT=spark"),
+            "{}",
+            auto_spark.mapped.reason
+        );
+
+        let auto_preloaded = HostFacts::prepare_with_spark_plan(
+            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
+            EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
+        )?;
+        assert_eq!(auto_preloaded.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(auto_preloaded.mapped.tables_preloaded());
+        Ok(())
     }
 }

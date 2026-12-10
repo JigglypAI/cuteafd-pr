@@ -37,6 +37,19 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
+    let mapped_scale_preload_bytes =
+        cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
+    if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
+        && mapped_scale_preload_bytes > 0
+    {
+        return Err(PlanError::InvalidOption {
+            option: "--mapped-scale-preload-gib",
+            reason: cuteafd_loader::placement::families::deepseek_v41::admission::SparkEngramPreloadConflict {
+                preload_cap_bytes: mapped_scale_preload_bytes,
+            }
+            .to_string(),
+        });
+    }
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
@@ -44,7 +57,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         decode_rows: args.decode_rows.as_option(),
         draft_length: args.draft_length,
         attention_precision: args.attention.attention_precision,
-        mapped_scale_preload_bytes: cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?,
+        mapped_scale_preload_bytes,
         mapped_scale_host_budget_bytes: None,
         draft_ownership: None,
         qwen_auto_mtp: false,
@@ -67,6 +80,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     crate::shared::prefix::HostBudget::Auto => None,
                     crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
                 },
+                host_cache_placement: args.host_cache_placement.into_mode(),
+                engram_placement: args.engram_placement.into_mode(),
                 media_cache_bytes: args.media_cache_bytes,
                 rtx_bytes: vec![coordinator_bytes(args); args.rtx],
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
@@ -174,10 +189,10 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 option: "Spark memory inventory", reason: error.to_string() };
             use cuteafd_loader::serving_capacity::spark_memory;
             let expert_ranks = args.spark_ranks.unwrap_or(usize::MAX);
-            layout.spark_rank_bytes = if let Some(samples) = &args.spark_memory_samples {
+            let mut parts = if let Some(samples) = &args.spark_memory_samples {
                 // Ranks past the requested expert world host media only: no
                 // routed-expert arena, so no display-carveout credit (#2546).
-                spark_memory::sample_bytes_for(samples, expert_ranks).map_err(invalid)?
+                spark_memory::sample_parts_for(samples, expert_ranks).map_err(invalid)?
             } else {
                 let cfg = launch_config(args.config.as_deref()).map_err(invalid)?;
                 let hosts = configured_spark_hosts(&cfg).into_iter()
@@ -185,19 +200,29 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 if args.spark_ranks == Some(0) {
                     Vec::new()
                 } else if hosts.iter().any(|host| host.starts_with("REPLACE-ME")) {
-                    spark_memory::serving_bytes_for(expert_ranks)
+                    spark_memory::serving_parts_for(expert_ranks)
                 } else if !hosts.is_empty() {
                     hosts.iter().enumerate().map(|(rank, host)|
-                        spark_memory::measured_bytes_for(host, rank, expert_ranks))
+                        spark_memory::measured_parts_for(host, rank, expert_ranks))
                         .collect::<anyhow::Result<Vec<_>>>().map_err(invalid)?
                 } else if !args.deployment_peers.is_empty() {
                     args.deployment_peers.iter().take(args.spark_ranks.unwrap_or(args.available_sparks))
-                        .enumerate().map(|(rank, peer)| spark_memory::measured_bytes_for(peer, rank, expert_ranks))
+                        .enumerate().map(|(rank, peer)| spark_memory::measured_parts_for(peer, rank, expert_ranks))
                         .collect::<anyhow::Result<Vec<_>>>().map_err(invalid)?
                 } else {
-                    spark_memory::serving_bytes_for(expert_ranks)
+                    spark_memory::serving_parts_for(expert_ranks)
                 }
             };
+            if args.memory.spark_carveout == Some(crate::cli::SparkCarveout::Off) {
+                for (_, carveout) in &mut parts {
+                    *carveout = 0;
+                }
+            }
+            layout.spark_rank_bytes = parts.iter().map(|&(available, carveout)| available.saturating_add(carveout)).collect();
+            layout.spark_rank_parts = parts;
+        } else {
+            // Explicit SPARK_MEMORY_CAP carries zero separate display carveout credit.
+            layout.spark_rank_parts.clear();
         }
     }
     options.apply_spark_budget();
@@ -861,6 +886,18 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     if !args.explicit_settings.contains("host_cache_bytes") {
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
+    if !args.explicit_settings.contains("host_cache_placement") {
+        if let Some(value) = get("HOST_CACHE_PLACEMENT") {
+            args.host_cache_placement = clap::ValueEnum::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("HOST_CACHE_PLACEMENT must be auto, local or spark"))?;
+        }
+    }
+    if !args.explicit_settings.contains("engram_placement") {
+        if let Some(value) = get("ENGRAM_PLACEMENT") {
+            args.engram_placement = clap::ValueEnum::from_str(value, false)
+                .map_err(|_| anyhow::anyhow!("ENGRAM_PLACEMENT must be auto, local or spark"))?;
+        }
+    }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
     Ok(())
 }
@@ -1253,7 +1290,20 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
         }
     }
-    if family == "deepseek_v41" { resolve_v41_audio(args, cfg)?; }
+    if family == "deepseek_v41" {
+        resolve_v41_audio(args, cfg)?;
+    } else {
+        anyhow::ensure!(
+            args.host_cache_placement != crate::shared::prefix::HostCachePlacementArg::Spark,
+            "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1"
+        );
+        anyhow::ensure!(
+            args.engram_placement == crate::cli::EngramPlacementArg::Auto
+                && !args.explicit_settings.contains("engram_placement")
+                && get("ENGRAM_PLACEMENT").is_none(),
+            "ENGRAM_PLACEMENT is only supported for DeepSeek V4.1"
+        );
+    }
     resolve_kv_config(args, family, cfg)?;
     if family == "inkling2" {
         anyhow::ensure!(!args.draft_fp8.unwrap_or(false)
@@ -5562,6 +5612,8 @@ mod tests {
             mark_lanes: None,
             prefix_slots: None,
             host_cache_bytes: crate::shared::prefix::HostBudget::Auto,
+            host_cache_placement: crate::shared::prefix::HostCachePlacementArg::Auto,
+            engram_placement: crate::cli::EngramPlacementArg::Auto,
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
@@ -7720,5 +7772,68 @@ mod tests {
             let rows_err = run_cli(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{rows_err:#}").contains("supported up to 64"), "{label}: {rows_err:#}");
         }
+    }
+
+    #[test]
+    fn v41_plan_options_wire_engram_host_cache_carveout_and_refuse_preload_conflict() {
+        use cuteafd_core::remote_arena::{EngramPlacementMode, HostCachePlacementMode};
+
+        let model = std::path::Path::new("/unused");
+        let empty_cfg = std::collections::BTreeMap::new();
+
+        // 1. Default uncapped options carry nonzero carveout parts and forward explicit engram/host-cache modes.
+        let mut a = args(model, 4, false);
+        a.layout = true;
+        a.spark_ranks = Some(4);
+        a.memory.spark_memory_cap = None;
+        a.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        a.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        a.mapped_scale_preload_gib = 0.0;
+        let opts = options(&a).unwrap();
+        let layout = opts.layout.as_ref().unwrap();
+        assert_eq!(layout.engram_placement, EngramPlacementMode::Spark);
+        assert_eq!(layout.host_cache_placement, HostCachePlacementMode::Spark);
+        assert_eq!(layout.spark_capacity_parts(4).len(), 4);
+        assert!(layout.spark_capacity_parts(4)[1].1 > 0, "dodo census carveout should be nonzero");
+
+        // 2. --spark-carveout off zeroes every rank's carveout without changing available bytes.
+        let mut carveout_off = a.clone();
+        carveout_off.memory.spark_carveout = Some(crate::cli::SparkCarveout::Off);
+        let off_parts = options(&carveout_off).unwrap().layout.unwrap().spark_capacity_parts(4);
+        let on_parts = layout.spark_capacity_parts(4);
+        for rank in 0..4 {
+            assert_eq!(off_parts[rank], (on_parts[rank].0, 0));
+        }
+
+        // 3. Explicit --spark-memory-cap zeroes carveout (zero double credit).
+        let mut capped = a.clone();
+        capped.memory.spark_memory_cap = Some(100u64 << 30);
+        let capped_layout = options(&capped).unwrap().layout.unwrap();
+        assert_eq!(capped_layout.spark_capacity_parts(4), vec![(100u64 << 30, 0); 4]);
+
+        // 4. Explicit --engram-placement spark + nonzero --mapped-scale-preload-gib refuses cleanly.
+        let mut conflict = a.clone();
+        conflict.mapped_scale_preload_gib = 6.0;
+        let err = options(&conflict).unwrap_err();
+        assert!(
+            err.to_string().contains("ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB"),
+            "{err}"
+        );
+
+        // 5. Config family scope: non-V4.1 rejects ENGRAM_PLACEMENT and HOST_CACHE_PLACEMENT=spark.
+        let mut non_v41 = args(model, 4, false);
+        non_v41.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        let err = resolve_family_config(&mut non_v41, "glm5", &empty_cfg).unwrap_err();
+        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        let mut non_v41_hc = args(model, 4, false);
+        non_v41_hc.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        let err = resolve_family_config(&mut non_v41_hc, "deepseek_v4", &empty_cfg).unwrap_err();
+        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        let mut v41_ok = args(model, 4, false);
+        v41_ok.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        v41_ok.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+        resolve_family_config(&mut v41_ok, "deepseek_v41", &empty_cfg).unwrap();
     }
 }

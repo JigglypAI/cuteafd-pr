@@ -733,6 +733,15 @@ pub(crate) struct PlanArgs {
     /// capped at min(32GiB, 25% host RAM); explicit bytes override both).
     #[arg(long, default_value_t = crate::shared::prefix::HostBudget::DEFAULT)]
     pub(crate) host_cache_bytes: crate::shared::prefix::HostBudget,
+    /// Retained-prefix host tier placement (`auto`, `local`, or `spark`) for --layout.
+    /// `auto` and `local` are accepted on every family; `spark` is DeepSeek V4.1 only.
+    #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
+    pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
+    /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
+    /// `spark` plans Spark RemoteArena Engram (`spark (pending live commit)`) and refuses
+    /// nonzero `--mapped-scale-preload-gib`.
+    #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
+    pub(crate) engram_placement: EngramPlacementArg,
     /// Host media embedding-cache quota for --layout (default min(8GiB, 5% RAM)).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub(crate) media_cache_bytes: Option<u64>,
@@ -1455,7 +1464,7 @@ mod tests {
     #[test]
     fn engram_placement_defaults_auto_and_accepts_local_or_spark() {
         use clap::Parser;
-        use cuteafd_core::remote_arena::EngramPlacementMode;
+        use cuteafd_core::remote_arena::{EngramPlacementMode, HostCachePlacementMode};
         let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
         for (flags, expected) in [
             (vec![], EngramPlacementMode::Auto),
@@ -1468,7 +1477,25 @@ mod tests {
             assert_eq!(args.engram_placement.into_mode(), expected);
         }
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--engram-placement", "remote"])).is_err());
-        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-placement", "spark"]).is_err());
+
+        // `cuteafd plan` accepts `--engram-placement` and `--host-cache-placement` with identical spelling.
+        let plan_base = ["cuteafd", "plan", "/model"];
+        for (flags, expected_engram, expected_hc) in [
+            (vec![], EngramPlacementMode::Auto, HostCachePlacementMode::Auto),
+            (vec!["--engram-placement", "auto", "--host-cache-placement", "auto"],
+                EngramPlacementMode::Auto, HostCachePlacementMode::Auto),
+            (vec!["--engram-placement", "local", "--host-cache-placement", "local"],
+                EngramPlacementMode::Local, HostCachePlacementMode::Local),
+            (vec!["--engram-placement", "spark", "--host-cache-placement", "spark"],
+                EngramPlacementMode::Spark, HostCachePlacementMode::Spark),
+        ] {
+            let super::Commands::Plan(args) = super::Cli::try_parse_from(plan_base.into_iter().chain(flags))
+                .unwrap().command else { panic!("expected plan"); };
+            assert_eq!(args.engram_placement.into_mode(), expected_engram);
+            assert_eq!(args.host_cache_placement.into_mode(), expected_hc);
+        }
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-placement", "remote"]).is_err());
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--host-cache-placement", "remote"]).is_err());
     }
 
     #[test]
@@ -2065,7 +2092,7 @@ pub(crate) struct NativeServeArgs {
     pub engram_warm: bool,
     /// V4.1 Engram table placement (`ENGRAM_PLACEMENT`): `auto`, `local`, or `spark` (default `auto`).
     /// `auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits;
-    /// `spark` suppresses local preload and refuses `--engram-warm`.
+    /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
     /// Checked Spark vision replicas; omitted for local RTX fallback.

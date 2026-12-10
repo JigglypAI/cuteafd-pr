@@ -705,15 +705,18 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 # tables: a cap that holds every table, rows and scales (about 189 GiB for the official
 # checkpoint), loads them all before readiness, so no row is read from storage again;
 # a smaller cap that holds the scales (about 6 GiB) preloads those alone.
+v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
 # ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas only when
-# local preload leaves Engram bytes un-preloaded and every Spark commits; spark suppresses
-# local preload and refuses ENGRAM_WARM=on (RFC #425 R2 §5).
+# local preload leaves Engram bytes un-preloaded and every Spark commits; spark refuses
+# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
   release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+[[ "$v41_engram_placement" != spark || "$v41_mapped_scale_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
+  release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($v41_mapped_scale_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0"
 [[ "$v41_engram_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
 case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2" ;; esac
@@ -840,7 +843,9 @@ case "${PREFILL_PACKING:-}" in
   *) release_die "PREFILL_PACKING must be unrestricted or exact" ;;
 esac
 # Select and admit the count before touching any serving container or Spark.
-count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$v41_mapped_scale_preload_gib")
+[[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"

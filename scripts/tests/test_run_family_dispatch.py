@@ -3106,7 +3106,7 @@ def _qwen4_moe_config() -> dict:
 
 @pytest.mark.parametrize("mode", ["auto", "local", "spark"])
 def test_v41_validates_and_forwards_host_cache_placement(tmp_path: Path, mode: str) -> None:
-    """Review #1301 I3: launch_deepseek_v41 validates and forwards HOST_CACHE_PLACEMENT."""
+    """Review #1301 I3 + Item #570 PR 1a: launch_deepseek_v41 forwards HOST_CACHE_PLACEMENT to both plan and serve."""
     result = _family_launch_result(
         tmp_path,
         {"model_type": "deepseek_v41"},
@@ -3115,11 +3115,70 @@ def test_v41_validates_and_forwards_host_cache_placement(tmp_path: Path, mode: s
         extra_args=("--wip", "v41-hc-test"),
     )
     assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
-    if mode == "auto":
-        assert "--host-cache-placement" not in serve, serve
-    else:
-        assert f"--host-cache-placement {mode}" in serve, serve
+    for command in (plan, serve):
+        if mode == "auto":
+            assert "--host-cache-placement" not in command, command
+        else:
+            assert f"--host-cache-placement {mode}" in command, command
+
+
+@pytest.mark.parametrize("mode", ["auto", "local", "spark"])
+def test_v41_validates_and_forwards_engram_placement_to_plan_and_serve(tmp_path: Path, mode: str) -> None:
+    """Item #570 PR 1a: launch_deepseek_v41 forwards ENGRAM_PLACEMENT to both cuteafd plan and serve-native."""
+    result = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=2\nVISION=off\nENGRAM_PLACEMENT={mode}\n",
+        extra_args=("--wip", "v41-engram-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    for command in (plan, serve):
+        if mode == "auto":
+            assert "--engram-placement" not in command, command
+        else:
+            assert f"--engram-placement {mode}" in command, command
+
+
+@pytest.mark.parametrize("preload_gib", ["6", "189", "0.5"])
+def test_v41_refuses_explicit_spark_engram_with_nonzero_mapped_scale_preload(
+    tmp_path: Path, preload_gib: str
+) -> None:
+    """Item #570 PR 1a (#1712 I5): explicit ENGRAM_PLACEMENT=spark + nonzero MAPPED_SCALE_PRELOAD_GIB fails closed."""
+    refused = _family_launch_result(
+        tmp_path / f"refuse-{preload_gib}",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=4\nVISION=off\nENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB={preload_gib}\n",
+        extra_args=("--wip", "v41-preload-refuse"),
+    )
+    assert refused.returncode == 2, refused.stderr
+    assert "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB" in refused.stderr
+    assert "docker run" not in refused.stderr
+
+
+@pytest.mark.parametrize("extra_keys", [
+    "ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0\n",
+    "ENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=0.0\n",
+    "ENGRAM_PLACEMENT=local\nMAPPED_SCALE_PRELOAD_GIB=189\n",
+    "ENGRAM_PLACEMENT=auto\nMAPPED_SCALE_PRELOAD_GIB=189\n",
+])
+def test_v41_allows_zero_preload_with_spark_and_full_preload_with_local_or_auto(
+    tmp_path: Path, extra_keys: str
+) -> None:
+    """Item #570 PR 1a: preserves #16840 local/auto full-table preload and allows explicit 0/0.0 with spark."""
+    ok = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"SPARK_COUNT=4\nVISION=off\n{extra_keys}",
+        extra_args=("--wip", "v41-preload-ok"),
+    )
+    assert ok.returncode == 0, ok.stderr
 
 
 def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:
