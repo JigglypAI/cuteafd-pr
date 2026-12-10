@@ -238,6 +238,9 @@ impl BudgetedPlanInput {
             // production's serving pool remains the six RoCE hosts.
             if options.placement.spark_ranks() > 6 && layout.spark_rank_bytes.len() == 6 {
                 layout.spark_rank_bytes.extend([crate::serving_capacity::spark_memory::measured_bytes("ostrich").unwrap(); 2]);
+                if layout.spark_rank_parts.len() == 6 {
+                    layout.spark_rank_parts.extend([crate::serving_capacity::spark_memory::census_parts("ostrich").unwrap(); 2]);
+                }
             }
             layout.host_memory.get_or_insert(self.host.host_ram);
             let manifest = self.checkpoint().snapshot.join("share/PROGRAMS.json");
