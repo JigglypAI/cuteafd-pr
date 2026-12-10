@@ -311,6 +311,9 @@ pub(crate) enum Commands {
     /// Qualify Ergo coordinator + expert forward, NLL/KL fidelity verdict, decode, and prefix restore.
     #[command(name = "ergo-golden", hide = true)]
     ErgoGolden(crate::families::ergo::golden::GoldenArgs),
+    /// Ling-3.2-flash text serving through the shared scheduler (refuses until its routed-expert owners exist).
+    #[command(name = "serve-ling3", hide = true)]
+    ServeLing3(crate::families::ling3::serve::ServeArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),
