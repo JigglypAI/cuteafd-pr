@@ -264,7 +264,7 @@ const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
     DerivedArguments { family: Some("qwen4"), names: &["slots", "mtp", "decode-graph-buckets"] },
     DerivedArguments { family: Some("hy4_flash"), names: &["dfly2", "tp2-dflash"] },
     DerivedArguments { family: Some("hy4"), names: &["dfly2", "tp2-dflash"] },
-    DerivedArguments { family: Some("deepseek_v41"), names: &["prefill-batch-tokens", "prefill-reserve-rows", "decode-lanes", "max-context-tokens", "embedding-placement", "kv-pool-size"] },
+    DerivedArguments { family: Some("deepseek_v41"), names: &["prefill-batch-tokens", "prefill-reserve-rows", "decode-lanes", "max-context-tokens", "embedding-placement", "kv-pool-size", "engram-placement"] },
 ];
 fn derived_argument(family: &str, name: &str) -> bool {
     DERIVED_ARGUMENTS.iter().any(|rule| rule.family.is_none_or(|id| id == family) && rule.names.contains(&name))

@@ -709,6 +709,8 @@ fn invalid(detail: &str) -> Refusal {
 #[derive(Debug, Clone)]
 pub struct HostFacts {
     pub engram_shape: crate::EngramStagingShape,
+    /// Packed `[weight|scale]` Engram row width in bytes (`264` FP8 / StridedPLE or `144` NVFP4).
+    pub engram_row_bytes: usize,
     pub owners: Vec<Owner>,
     pub estimates: Vec<Opaque>,
     /// Coordinator-local pinned HostCache quota in bytes (`0` when HostCache is disabled or placed
@@ -865,17 +867,24 @@ pub fn plan_spark_remote_arenas(
 /// Resolves `ENGRAM_PLACEMENT=auto|local|spark` against a HostCache-first [`SparkRemoteArenaPlan`]
 /// and optional two-phase cluster commit decision for `remote-arena/engram` (Decision #163 A2).
 ///
-/// When HostCache reservation leaves insufficient Spark RAM for the full Engram grant:
-/// - HostCache retains its full grant in `spark_plan.kv`.
-/// - `ENGRAM_PLACEMENT=auto` falls back cleanly to `local` with the HostCache-shortfall reason.
-/// - `ENGRAM_PLACEMENT=spark` refuses startup fail-closed with a clear error naming the short rank
-///   and remaining bytes after HostCache.
+/// Precedence of `unavailable_reason`:
+/// - When `spark_plan.engram` is `SparkEngramPlan::Granted` (Spark RAM capacity fits after
+///   HostCache), `unavailable_reason` is forwarded to [`resolve_engram_placement`] and used when
+///   `engram_commit` is `None`.
+/// - When `spark_plan.engram` is `SparkEngramPlan::Insufficient`,
+///   `spark_plan.engram_unavailable_reason()` always takes precedence (ignoring `unavailable_reason`
+///   and any stale `engram_commit`) so the HostCache-shortfall diagnosis is always surfaced:
+///   - HostCache retains its full grant in `spark_plan.kv`.
+///   - `ENGRAM_PLACEMENT=auto` falls back cleanly to `local` with the HostCache-shortfall reason.
+///   - `ENGRAM_PLACEMENT=spark` refuses startup fail-closed with a clear error naming the short rank
+///     and remaining bytes after HostCache.
 pub fn resolve_engram_placement_for_spark_plan(
     requested: cuteafd_core::remote_arena::EngramPlacementMode,
     engram_warm: bool,
     mapped: &crate::formats::mapped_preload::MappedPlacement,
     spark_plan: &cuteafd_core::remote_arena::SparkRemoteArenaPlan,
     engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+    unavailable_reason: Option<&str>,
 ) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
     let spark_ranks = spark_plan.per_rank_remaining_bytes.len();
     match &spark_plan.engram {
@@ -885,7 +894,7 @@ pub fn resolve_engram_placement_for_spark_plan(
             mapped,
             spark_ranks,
             engram_commit,
-            None,
+            unavailable_reason,
         ),
         cuteafd_core::remote_arena::SparkEngramPlan::Insufficient { .. } => {
             let reason = spark_plan.engram_unavailable_reason();
@@ -1406,6 +1415,7 @@ impl HostFacts {
                     &mapped,
                     &plan,
                     spark_commit,
+                    unavailable_reason,
                 )?;
                 (Some(plan), decision)
             }
@@ -1498,6 +1508,7 @@ impl HostFacts {
         estimate("staging/tables-and-sync", (prefill.rows + 64) * 5120 * 8 + (2 << 20), true);
         Ok(Self {
             engram_shape: shape,
+            engram_row_bytes: row_bytes,
             owners,
             estimates,
             prefix_bytes,
@@ -1510,25 +1521,192 @@ impl HostFacts {
     }
 }
 
+/// Projects the admitted shared host budget directly from a [`ResolvedPlan`].
+pub fn host_ledger_from_solved(
+    solved: &ResolvedPlan,
+    quota: u64,
+) -> Result<cuteafd_core::memory_layout::HostLayout, Refusal> {
+    use cuteafd_core::memory_layout::{HostLayout, Item, ItemLifetime};
+    let budget = solved
+        .budgets
+        .iter()
+        .find(|b| b.locations.contains(&Location::HOST))
+        .ok_or_else(|| invalid("missing host budget"))?;
+    let available = budget.available()?;
+    let peak = solved
+        .phases
+        .iter()
+        .filter(|p| p.budget == budget.id)
+        .map(|p| p.owned + p.opaque)
+        .max()
+        .unwrap_or(0);
+    let mut items = solved.items(Location::HOST)?;
+    items.extend(solved.items(Location::PINNED)?);
+    items.retain(|item| item.group != "host prefix cache");
+    let ready = items.iter().map(|i| i.bytes).sum::<u64>() + quota;
+    if peak > ready {
+        items.push(
+            Item::new(
+                Category::Staging,
+                "load phase above retained host owners",
+                "",
+                peak - ready,
+                Basis::Exact,
+            )
+            .with_lifetime(ItemLifetime::ReadyResident),
+        );
+    }
+    Ok(HostLayout {
+        total_bytes: budget.physical_bytes,
+        available_bytes: available,
+        reserve_bytes: budget.headroom,
+        host_budget_bytes: quota,
+        resident_bytes: peak.saturating_sub(quota),
+        deferred_bytes: 0,
+        headroom_bytes: available.saturating_sub(peak),
+        shortfall_bytes: peak.saturating_sub(available),
+        items,
+    })
+}
+
+/// Re-emits the V4.1 mapped-only local host owner plan and `HostLayout` (`host_ledger`) after a
+/// confirmed recoverable pre-ready `ENGRAM_PLACEMENT=auto` Spark refusal at fixed accepted
+/// GPU/expert/KV grants (RFC #425 R2, Item #570 `#1712 I2` & `#1713 I1`).
+///
+/// - Keeps `host.mapped.preloaded_bytes == 0` (mapped-only; never restores uncharged 5.72/11.44 GiB
+///   scale preload after `adopt_measured_pool` fixed grants) and records `decline_reason` in
+///   `host.mapped.reason`.
+/// - Sets `host.spark_engram_active = false` and updates `host.engram_decision` to `Local`.
+/// - Drops pinned `v41/engram-uncached-scratch`, replaces pinned THP `v41/engram-row-cache`
+///   (`spark_cache_bytes`) with unpinned local `v41/engram-row-cache` (`cache_bytes <=
+///   spark_cache_bytes`), removes their `Sm120Portable` driver page-table entries, re-evaluates
+///   `solved.phases`, and returns the updated `HostLayout` (`other_bytes == 0`, GPU/expert/KV
+///   grants unchanged).
+pub fn apply_engram_auto_local_fallback(
+    host: &mut HostFacts,
+    solved: &mut ResolvedPlan,
+    decline_reason: &str,
+) -> anyhow::Result<cuteafd_core::memory_layout::HostLayout> {
+    use anyhow::ensure;
+    use cuteafd_core::remote_arena::{
+        EngramPlacementDecision, EngramPlacementMode, ResolvedEngramPlacement,
+        OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+    };
+
+    ensure!(
+        host.engram_placement == EngramPlacementMode::Auto,
+        "live Engram local fallback is allowed only under ENGRAM_PLACEMENT=auto (got {})",
+        host.engram_placement
+    );
+    ensure!(
+        host.spark_engram_active
+            && host.engram_decision.resolved == ResolvedEngramPlacement::Spark,
+        "live Engram local fallback invoked when Spark Engram was not active"
+    );
+
+    let [prefill_share, decode_share] = host.engram_shape.cache_shares();
+    let spark_cache_bytes = host
+        .engram_shape
+        .spark_cache_bytes(host.engram_row_bytes, prefill_share + decode_share)?
+        as u64;
+    let local_cache_bytes = host.engram_shape.cache_bytes(host.engram_row_bytes) as u64;
+    ensure!(
+        local_cache_bytes <= spark_cache_bytes,
+        "local RowCache bytes ({local_cache_bytes}) exceed Spark THP RowCache bytes ({spark_cache_bytes})"
+    );
+
+    let mapped_reason = format!(
+        "mapped-only local fallback after ENGRAM_PLACEMENT=auto Spark refusal: {decline_reason}"
+    );
+    host.mapped.suppress_preload(&mapped_reason);
+    ensure!(
+        host.mapped.preloaded == 0 && host.mapped.preloaded_bytes == 0,
+        "live ENGRAM_PLACEMENT=auto fallback must remain mapped-only (preloaded_bytes=0)"
+    );
+    host.spark_engram_active = false;
+    host.engram_decision = EngramPlacementDecision {
+        requested: EngramPlacementMode::Auto,
+        resolved: ResolvedEngramPlacement::Local,
+        reason: format!(
+            "ENGRAM_PLACEMENT=auto fell back to mapped-only local after Spark refusal: {decline_reason}"
+        ),
+    };
+
+    // Update `host.owners`: drop pinned `v41/engram-uncached-scratch` and convert pinned THP
+    // `v41/engram-row-cache` to unpinned local `v41/engram-row-cache`.
+    let owners_before = host.owners.len();
+    host.owners
+        .retain(|owner| owner.group != OWNER_V41_ENGRAM_UNCACHED_SCRATCH);
+    ensure!(
+        host.owners.len() < owners_before,
+        "Spark Engram host owners missing {OWNER_V41_ENGRAM_UNCACHED_SCRATCH}"
+    );
+    let mut updated_owner = false;
+    for owner in &mut host.owners {
+        if owner.group == OWNER_V41_ENGRAM_ROW_CACHE {
+            ensure!(
+                owner.location == Location::PINNED && owner.bytes == spark_cache_bytes,
+                "Spark Engram {OWNER_V41_ENGRAM_ROW_CACHE} owner mismatch: {:?} {} B (expected PINNED {} B)",
+                owner.location,
+                owner.bytes,
+                spark_cache_bytes
+            );
+            owner.location = Location::HOST;
+            owner.bytes = local_cache_bytes;
+            updated_owner = true;
+        }
+    }
+    ensure!(
+        updated_owner,
+        "Spark Engram host owners missing {OWNER_V41_ENGRAM_ROW_CACHE}"
+    );
+
+    // Update `solved.facts.allocations` and drop the removed/unpinned `Sm120Portable` driver
+    // page-table backings in lockstep, keeping every GPU/expert/KV/prefix grant untouched.
+    let mut removed_pinned_ids: Vec<String> = Vec::new();
+    let mut removed_scratch = false;
+    let mut updated_cache = false;
+    solved.facts.allocations.retain_mut(|alloc| {
+        if alloc.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH && alloc.location == Location::PINNED {
+            removed_pinned_ids.push(alloc.id.clone());
+            removed_scratch = true;
+            return false;
+        }
+        if alloc.group == OWNER_V41_ENGRAM_ROW_CACHE && alloc.location == Location::PINNED {
+            removed_pinned_ids.push(alloc.id.clone());
+            alloc.location = Location::HOST;
+            alloc.bytes = local_cache_bytes;
+            alloc.shape = vec![local_cache_bytes];
+            updated_cache = true;
+        }
+        true
+    });
+    ensure!(
+        removed_scratch && updated_cache,
+        "solved V4.1 facts missing Spark Engram host owners (scratch={removed_scratch}, cache={updated_cache})"
+    );
+    solved
+        .facts
+        .driver_page_tables
+        .retain(|mapping| !removed_pinned_ids.iter().any(|id| id == &mapping.backing));
+    for owner in &mut solved.facts.allocation_granularity {
+        owner
+            .backings
+            .retain(|b| !removed_pinned_ids.iter().any(|id| id == &b.backing));
+    }
+    solved
+        .facts
+        .allocation_granularity
+        .retain(|owner| !owner.backings.is_empty());
+
+    solved.phases = evaluate(&solved.facts, &solved.budgets)?;
+    Ok(host_ledger_from_solved(solved, host.prefix_bytes)?)
+}
+
 impl AdmittedV41 {
     /// A projection of the admitted shared host budget, never another admission.
     pub fn host_ledger(&self, quota: u64) -> Result<cuteafd_core::memory_layout::HostLayout, Refusal> {
-        use cuteafd_core::memory_layout::{HostLayout, Item, ItemLifetime};
-        let budget = self.solved.budgets.iter().find(|b| b.locations.contains(&Location::HOST))
-            .ok_or_else(|| invalid("missing host budget"))?;
-        let available = budget.available()?;
-        let peak = self.solved.phases.iter().filter(|p| p.budget == budget.id)
-            .map(|p| p.owned + p.opaque).max().unwrap_or(0);
-        let mut items = self.solved.items(Location::HOST)?;
-        items.extend(self.solved.items(Location::PINNED)?);
-        items.retain(|item| item.group != "host prefix cache");
-        let ready = items.iter().map(|i| i.bytes).sum::<u64>() + quota;
-        if peak > ready { items.push(Item::new(Category::Staging, "load phase above retained host owners", "", peak - ready,
-            Basis::Exact).with_lifetime(ItemLifetime::ReadyResident)); }
-        Ok(HostLayout { total_bytes: budget.physical_bytes, available_bytes: available,
-            reserve_bytes: budget.headroom, host_budget_bytes: quota,
-            resident_bytes: peak.saturating_sub(quota), deferred_bytes: 0,
-            headroom_bytes: available.saturating_sub(peak), shortfall_bytes: peak.saturating_sub(available), items })
+        host_ledger_from_solved(&self.solved, quota)
     }
 }
 
@@ -3247,6 +3425,7 @@ mod measured_adoption_tests {
                 &unpreloaded,
                 &plan,
                 Some(&commit),
+                None,
             )
             .unwrap();
             assert_eq!(auto.resolved, ResolvedEngramPlacement::Spark);
@@ -3256,6 +3435,7 @@ mod measured_adoption_tests {
                 &unpreloaded,
                 &plan,
                 Some(&commit),
+                None,
             )
             .unwrap();
             assert_eq!(explicit.resolved, ResolvedEngramPlacement::Spark);
@@ -3297,6 +3477,7 @@ mod measured_adoption_tests {
             &tight_plan,
             // Even a stale Commit must be ignored because HostCache-first admission left Engram short.
             Some(&commit),
+            None,
         )
         .unwrap();
         assert_eq!(auto_fallback.resolved, ResolvedEngramPlacement::Local);
@@ -3308,6 +3489,7 @@ mod measured_adoption_tests {
             &unpreloaded,
             &tight_plan,
             Some(&commit),
+            None,
         )
         .unwrap_err();
         let msg = format!("{spark_refused:#}");
@@ -3340,6 +3522,7 @@ mod measured_adoption_tests {
             &unpreloaded,
             &zero_kv_plan,
             Some(&commit),
+            None,
         )
         .unwrap();
         assert_eq!(zero_kv_decision.resolved, ResolvedEngramPlacement::Spark);

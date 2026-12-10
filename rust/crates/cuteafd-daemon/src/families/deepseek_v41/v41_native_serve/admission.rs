@@ -561,6 +561,37 @@ impl Admitted {
             })
             .collect()
     }
+
+    /// Re-emits the mapped-only local host owner plan and `host_ledger` after a confirmed
+    /// recoverable pre-ready `ENGRAM_PLACEMENT=auto` Spark refusal while preserving accepted
+    /// GPU/expert/KV grants verbatim (`#1712 I2`, `#1713 I1`).
+    pub(super) fn apply_engram_auto_local_fallback(&mut self, decline_reason: &str) -> Result<()> {
+        let host_ledger = families::deepseek_v41::admission::apply_engram_auto_local_fallback(
+            &mut self.host,
+            &mut self.solved,
+            decline_reason,
+        )?;
+        let ranks = self.placement.items.len();
+        self.placement.items = (0..ranks)
+            .map(|rank| {
+                self.solved
+                    .items(cuteafd_loader::placement::planner::Location::coordinator(
+                        rank as u8,
+                    ))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        self.host_ledger = host_ledger;
+        Ok(())
+    }
+}
+
+/// Publishes the resolved `engram-placement` runtime setting into `ResolvedSettings` so `/v1/`
+/// telemetry and benchmark cards always reflect the effective served Engram placement (both on
+/// initial admission and after any live `auto -> local` fallback before readiness).
+pub(super) fn publish_engram_placement(
+    decision: &cuteafd_core::remote_arena::EngramPlacementDecision,
+) {
+    cuteafd_bench::context::set_resolved("engram-placement", decision.resolved.as_str());
 }
 
 pub(super) fn local_workspace(
@@ -596,6 +627,83 @@ pub(super) fn resolve(
     resolve_with_owners(args, memory, experts, workspace, deferred, minimum, &[], &[], &[], draft, &[])
 }
 
+/// Qualified Spark rank counts eligible for `ENGRAM_PLACEMENT=auto` Spark candidate admission
+/// under `--features dev-engram-auto-candidate` (Item #570, Review `#1714 (4)-(5)` & `#1715`).
+const QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS: &[usize] = &[4];
+
+/// Single feature-gated decision site for `ENGRAM_PLACEMENT=auto` Spark candidate enablement
+/// (Review `#1714 (4)`):
+/// - Default builds keep `ENGRAM_PLACEMENT=auto` conservatively `Local` while keeping 100% of the
+///   push-group, rollback, local fallback, and `ResolvedSettings` machinery compiled and tested.
+/// - `--features dev-engram-auto-candidate` enables candidate Spark admission ONLY for qualified
+///   `(encoding, spark_ranks)` cells (FP8/StridedPLE on 4 Sparks); NVFP4 and unqualified Spark
+///   counts stay `Local` with an explicit reason string (`#1715`).
+fn evaluate_spark_engram_candidate(
+    mode: cuteafd_core::remote_arena::EngramPlacementMode,
+    engram_row_bytes: usize,
+    catalog_nvfp4: bool,
+    catalog_exl3: bool,
+    spark_ranks: usize,
+) -> (
+    Option<cuteafd_core::remote_arena::RemoteArenaDecision>,
+    Option<String>,
+) {
+    use cuteafd_core::remote_arena::{
+        EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+    };
+    match mode {
+        EngramPlacementMode::Local => (None, None),
+        EngramPlacementMode::Spark => (Some(RemoteArenaDecision::Commit), None),
+        EngramPlacementMode::Auto => {
+            if !cfg!(feature = "dev-engram-auto-candidate") {
+                return (None, None);
+            }
+            if spark_ranks == 0 {
+                return (None, None);
+            }
+            if catalog_nvfp4 || engram_row_bytes == ENGRAM_NVFP4_ROW_BYTES {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: NVFP4 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if catalog_exl3 {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: EXL3 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if engram_row_bytes != ENGRAM_FP8_ROW_BYTES {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: unqualified Engram encoding ({engram_row_bytes} B/row) is not yet hardware-qualified"
+                    )),
+                );
+            }
+            if !QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS.contains(&spark_ranks) {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: {spark_ranks}-Spark topology is not yet hardware-qualified (qualified Spark counts: {QUALIFIED_AUTO_ENGRAM_SPARK_COUNTS:?})"
+                    )),
+                );
+            }
+            (Some(RemoteArenaDecision::Commit), None)
+        }
+    }
+}
+
+enum SparkEngramCommitSelection {
+    Policy,
+    #[cfg(test)]
+    Explicit(Option<cuteafd_core::remote_arena::RemoteArenaDecision>),
+}
+
 /// `startup` contains full sequential peaks above `memory`, never staging-only
 /// deltas. Draft owners supplied separately must not also appear in `owners`.
 /// `preweight_context` holds the measured pre-weight occupancy per rank.
@@ -626,18 +734,9 @@ pub(super) fn resolve_with_owners(
     // (Decision #163 A2) ONLY when `HOST_CACHE_PLACEMENT` resolves to `spark`; when it resolves
     // to `local` (including `auto -> local`), `0` bytes are deducted for `remote-arena/kv` on
     // Sparks so 100% of Spark leftover RAM remains available for `remote-arena/engram` (#568).
-    // - Explicit `ENGRAM_PLACEMENT=spark` passes `Some(&RemoteArenaDecision::Commit)` so startup
-    //   admits Remote Engram whenever it fits (driving SparkNest host-push or M2c RDMA_WRITE fill
-    //   during Spark admission) and fails closed with the exact shortfall reason otherwise.
-    // - `ENGRAM_PLACEMENT=auto` keeps `spark_engram_commit = None` in PR 1a (`#473` already
-    //   wired the live `ENGRAM_SERVING` RDMA reader factory; flipping `auto` waits for PR 1b
-    //   atomic push-group/rollback hardening and `#570` RFC #425 G2-G6 hardware qualification),
-    //   preserving default V4.1 launches while still computing and recording `SparkRemoteArenaPlan`.
-    let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
-    let spark_engram_commit = (args.engram_placement.into_mode()
-        == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
-        .then_some(&explicit_spark_commit);
-    resolve_with_owners_for_host_with_catalog(
+    // `SparkEngramCommitSelection::Policy` routes `ENGRAM_PLACEMENT=auto` through the single
+    // feature-gated candidate site (`evaluate_spark_engram_candidate`).
+    resolve_with_owners_for_host_with_catalog_policy(
         args,
         memory,
         experts,
@@ -650,7 +749,7 @@ pub(super) fn resolve_with_owners(
         draft,
         preweight_context,
         host_memory,
-        spark_engram_commit,
+        SparkEngramCommitSelection::Policy,
         None,
     )
 }
@@ -672,11 +771,7 @@ fn resolve_with_owners_with_catalog(
     catalog: &cuteafd_loader::OfficialV41Catalog,
 ) -> Result<Admitted> {
     let host_memory = (1u64 << 40, 1u64 << 40);
-    let explicit_spark_commit = cuteafd_core::remote_arena::RemoteArenaDecision::Commit;
-    let spark_engram_commit = (args.engram_placement.into_mode()
-        == cuteafd_core::remote_arena::EngramPlacementMode::Spark)
-        .then_some(&explicit_spark_commit);
-    resolve_with_owners_for_host_with_catalog(
+    resolve_with_owners_for_host_with_catalog_policy(
         args,
         memory,
         experts,
@@ -689,13 +784,14 @@ fn resolve_with_owners_with_catalog(
         draft,
         preweight_context,
         host_memory,
-        spark_engram_commit,
+        SparkEngramCommitSelection::Policy,
         Some(catalog),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_with_owners_for_host_with_catalog(
+#[cfg(test)]
+pub(super) fn resolve_with_owners_for_host_with_catalog(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
@@ -709,6 +805,41 @@ fn resolve_with_owners_for_host_with_catalog(
     preweight_context: &[u64],
     host_memory: (u64, u64),
     spark_engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+) -> Result<Admitted> {
+    resolve_with_owners_for_host_with_catalog_policy(
+        args,
+        memory,
+        experts,
+        workspace,
+        deferred,
+        minimum,
+        owners,
+        weight_arenas,
+        startup,
+        draft,
+        preweight_context,
+        host_memory,
+        SparkEngramCommitSelection::Explicit(spark_engram_commit.cloned()),
+        preloaded_catalog,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_owners_for_host_with_catalog_policy(
+    args: &crate::cli::NativeServeArgs,
+    memory: &[(usize, usize)],
+    experts: Vec<ExpertCost>,
+    workspace: u64,
+    deferred: &[u64],
+    minimum: usize,
+    owners: &[Demand],
+    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    startup: &[Demand],
+    draft: Option<&families::deepseek_v41::DraftInventory>,
+    preweight_context: &[u64],
+    host_memory: (u64, u64),
+    spark_engram_commit_selection: SparkEngramCommitSelection,
     preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
 ) -> Result<Admitted> {
     use families::deepseek_v41::admission::{
@@ -849,6 +980,19 @@ fn resolve_with_owners_for_host_with_catalog(
         }
     };
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
+    let engram_row_bytes = admission::engram_row_bytes_from_headers(&headers)?;
+    let (policy_commit, spark_engram_unavailable_reason) = match spark_engram_commit_selection {
+        SparkEngramCommitSelection::Policy => evaluate_spark_engram_candidate(
+            engram_placement,
+            engram_row_bytes,
+            catalog.nvfp4().is_some(),
+            catalog.exl3().is_some(),
+            args.peers.len(),
+        ),
+        #[cfg(test)]
+        SparkEngramCommitSelection::Explicit(explicit) => (explicit, None),
+    };
+    let spark_engram_commit = policy_commit.as_ref();
     let explicit_prefix = match args.prefix.host_cache_bytes {
         crate::shared::prefix::HostBudget::Auto => None,
         crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
@@ -915,6 +1059,7 @@ fn resolve_with_owners_for_host_with_catalog(
                         hc_mode: cuteafd_core::remote_arena::HostCachePlacementMode,
                         mode: cuteafd_core::remote_arena::EngramPlacementMode,
                         commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+                        unavailable_reason: Option<&str>,
                         local_prefix_enabled: bool|
      -> Result<admission::HostFacts> {
         admission::HostFacts::prepare_with_spark_plan(
@@ -938,7 +1083,7 @@ fn resolve_with_owners_for_host_with_catalog(
             args.engram_warm,
             (!leftovers.is_empty()).then_some(leftovers),
             commit,
-            None,
+            unavailable_reason,
         )
     };
 
@@ -1051,6 +1196,7 @@ fn resolve_with_owners_for_host_with_catalog(
                 cuteafd_core::remote_arena::HostCachePlacementMode::Local,
                 cuteafd_core::remote_arena::EngramPlacementMode::Local,
                 None,
+                None,
                 prefix_enabled && !spark_host_cache_requested,
             )?;
             let probe_admitted = solve_for(&probe_host)?;
@@ -1061,6 +1207,7 @@ fn resolve_with_owners_for_host_with_catalog(
                 host_cache_mode,
                 engram_placement,
                 spark_engram_commit,
+                spark_engram_unavailable_reason.as_deref(),
                 prefix_enabled,
             )?;
             let refined_admitted = solve_for(&refined_host)?;
@@ -1081,6 +1228,7 @@ fn resolve_with_owners_for_host_with_catalog(
                 host_cache_mode,
                 engram_placement,
                 spark_engram_commit,
+                spark_engram_unavailable_reason.as_deref(),
                 prefix_enabled,
             )?;
             let admitted = solve_for(&host)?;
@@ -1159,6 +1307,7 @@ fn resolve_with_owners_for_host_with_catalog(
     let host_ledger = admitted.host_ledger(host.prefix_bytes)?;
     let placement = admitted.placement;
     cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
+    publish_engram_placement(&host.engram_decision);
     let groups = usize::try_from(placement.pool_tokens.div_ceil(512) + tails)?;
     let exact = cuteafd_loader::serving_capacity::deepseek_v41_cache_bytes(
         &config,
@@ -3627,6 +3776,711 @@ mod admission_tests {
                 preload_cap_bytes: 6u64 << 30,
             })
         );
+        Ok(())
+    }
+
+    fn write_v41_strided_snapshot(dir: &std::path::Path) -> Result<()> {
+        use std::collections::BTreeSet;
+        use std::io::{Read, Write};
+
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir);
+
+        let config_path = dir.join("config.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+        config["engram_storage"] = serde_json::json!({
+            "layout": "fp8_row_interleaved_v1",
+            "weight_bytes": 256,
+            "scale_bytes": 8,
+            "tensor_suffix": "strided",
+            "parts": {
+                "1": [
+                    {"tensor": "layers.1.engram.embed.strided_00000", "rows": 128_002_056u64},
+                    {"tensor": "layers.1.engram.embed.strided_00001", "rows": 128_002_056u64},
+                    {"tensor": "layers.1.engram.embed.strided_00002", "rows": 128_002_056u64}
+                ],
+                "14": [
+                    {"tensor": "layers.14.engram.embed.strided_00000", "rows": 128_005_561u64},
+                    {"tensor": "layers.14.engram.embed.strided_00001", "rows": 128_005_561u64},
+                    {"tensor": "layers.14.engram.embed.strided_00002", "rows": 128_005_560u64}
+                ]
+            }
+        });
+        std::fs::remove_file(&config_path)?;
+        std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+        let weight_map = index["weight_map"]
+            .as_object_mut()
+            .context("index weight_map object")?;
+        let removed_names = [
+            "layers.1.engram.embed.weight",
+            "layers.1.engram.embed.scale",
+            "layers.14.engram.embed.weight",
+            "layers.14.engram.embed.scale",
+        ];
+        let mut touched_shards = BTreeSet::new();
+        for name in removed_names {
+            if let Some(shard) = weight_map.remove(name).and_then(|v| v.as_str().map(str::to_owned)) {
+                touched_shards.insert(shard);
+            }
+        }
+        // Rewrite only the touched shard headers onto fresh files (never mutate hardlinked template cache).
+        for shard in touched_shards {
+            let shard_path = dir.join(&shard);
+            let mut f = std::fs::File::open(&shard_path)?;
+            let mut len_buf = [0u8; 8];
+            f.read_exact(&mut len_buf)?;
+            let header_len = u64::from_le_bytes(len_buf) as usize;
+            let mut header_bytes = vec![0u8; header_len];
+            f.read_exact(&mut header_bytes)?;
+            drop(f);
+            let mut header: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&header_bytes)?;
+            for name in removed_names {
+                header.remove(name);
+            }
+            let mut cursor = 0u64;
+            for (k, v) in &mut header {
+                if k == "__metadata__" {
+                    continue;
+                }
+                let obj = v.as_object_mut().context("tensor header object")?;
+                let offsets = obj["data_offsets"].as_array().context("data_offsets")?;
+                let len = offsets[1].as_u64().unwrap() - offsets[0].as_u64().unwrap();
+                obj.insert(
+                    "data_offsets".into(),
+                    serde_json::json!([cursor, cursor + len]),
+                );
+                cursor += len;
+            }
+            let new_header = serde_json::to_vec(&header)?;
+            std::fs::remove_file(&shard_path)?;
+            let mut out = std::fs::File::create(&shard_path)?;
+            out.write_all(&(new_header.len() as u64).to_le_bytes())?;
+            out.write_all(&new_header)?;
+            out.set_len(8 + new_header.len() as u64 + cursor)?;
+        }
+
+        for (layer, rows_list) in [
+            (1usize, [128_002_056u64, 128_002_056, 128_002_056]),
+            (14usize, [128_005_561u64, 128_005_561, 128_005_560]),
+        ] {
+            for (part_idx, rows) in rows_list.into_iter().enumerate() {
+                let tensor_name = format!("layers.{layer}.engram.embed.strided_{part_idx:05}");
+                let shard = format!("engram-{layer:02}-part-{part_idx:05}.safetensors");
+                let bytes = rows * 264;
+                let header = serde_json::to_vec(&serde_json::json!({
+                    tensor_name.clone(): {
+                        "dtype": "U8",
+                        "shape": [rows, 264],
+                        "data_offsets": [0u64, bytes],
+                    }
+                }))?;
+                let mut out = std::fs::File::create(dir.join(&shard))?;
+                out.write_all(&(header.len() as u64).to_le_bytes())?;
+                out.write_all(&header)?;
+                out.set_len(8 + header.len() as u64 + bytes)?;
+                weight_map.insert(tensor_name, serde_json::json!(shard));
+            }
+        }
+        std::fs::remove_file(&index_path)?;
+        std::fs::write(&index_path, serde_json::to_vec(&index)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_spark_decline_fails_startup_closed() -> Result<()> {
+        use crate::shared::remote_arena_session::SparkEngramAttachOutcome;
+        use cuteafd_core::remote_arena::{RemoteArenaDecision, ResolvedEngramPlacement};
+        use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let mut a = args(dir.path());
+        a.peers = (1..=4)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        a.rtx_expert_layers = LocalLayers::Count(10);
+        a.engram_placement = crate::cli::EngramPlacementArg::Spark;
+        a.mapped_scale_preload_gib = 0.0;
+        let memory = vec![(80usize << 30, 96usize << 30)];
+        let commit = RemoteArenaDecision::Commit;
+        let mut pool = resolve_with_owners_for_host_with_catalog(
+            &a,
+            &memory,
+            no_experts(),
+            0,
+            &[0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            (128u64 << 30, 120u64 << 30),
+            Some(&commit),
+            Some(&catalog),
+        )?;
+        assert!(pool.host.spark_engram_active);
+        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+
+        let err = super::super::resolve_live_spark_engram_outcome::<MockRemoteArenaBackend>(
+            &mut pool,
+            SparkEngramAttachOutcome::DeclinedAndReleased {
+                reason: "rank 2 THP mmap ENOMEM".into(),
+            },
+        )
+        .err()
+        .expect("explicit ENGRAM_PLACEMENT=spark must fail closed on live decline");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ENGRAM_PLACEMENT=spark refused") && msg.contains("rank 2 THP mmap ENOMEM"),
+            "unexpected explicit-spark error: {msg}"
+        );
+        // Must NOT have silently mutated pool into local fallback.
+        assert!(pool.host.spark_engram_active);
+        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_incomplete_release_fails_startup_closed() -> Result<()> {
+        use crate::shared::remote_arena_session::SparkEngramAttachOutcome;
+        use cuteafd_core::remote_arena::{RemoteArenaDecision, ResolvedEngramPlacement};
+        use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let mut a = args(dir.path());
+        a.peers = (1..=4)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        a.rtx_expert_layers = LocalLayers::Count(10);
+        a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+        a.mapped_scale_preload_gib = 8.0;
+        let memory = vec![(80usize << 30, 96usize << 30)];
+        let commit = RemoteArenaDecision::Commit;
+        let mut pool = resolve_with_owners_for_host_with_catalog(
+            &a,
+            &memory,
+            no_experts(),
+            0,
+            &[0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            (128u64 << 30, 120u64 << 30),
+            Some(&commit),
+            Some(&catalog),
+        )?;
+        assert!(pool.host.spark_engram_active);
+
+        // Both incomplete release and 1,024-row spot-check mismatch arrive as `Fatal` and MUST
+        // ALWAYS fail startup closed under `ENGRAM_PLACEMENT=auto` (never fall back to local!).
+        for fatal_reason in [
+            "incomplete Spark Engram discard_prepopulated release: rank 3 ack timed out",
+            "Spark Engram spot-check mismatch at layer 1 row 42",
+        ] {
+            let err = super::super::resolve_live_spark_engram_outcome::<MockRemoteArenaBackend>(
+                &mut pool,
+                SparkEngramAttachOutcome::Fatal(anyhow::anyhow!("{fatal_reason}")),
+            )
+            .err()
+            .expect("Fatal Spark Engram outcome must fail startup closed under ENGRAM_PLACEMENT=auto");
+            assert!(format!("{err:#}").contains(fatal_reason), "{err:#}");
+            assert!(pool.host.spark_engram_active);
+            assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_fallback_preserves_mapped_only_and_republishes_resolved_settings() -> Result<()> {
+        use crate::shared::remote_arena_session::SparkEngramAttachOutcome;
+        use cuteafd_core::remote_arena::{
+            RemoteArenaDecision, ResolvedEngramPlacement, OWNER_V41_ENGRAM_ROW_CACHE,
+            OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+        use cuteafd_loader::placement::planner::Location;
+        use cuteafd_transport::remote_arena::MockRemoteArenaBackend;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let commit = RemoteArenaDecision::Commit;
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let decline_reason = "Spark rank 1 THP mmap ENOMEM during SparkNestPush";
+
+        // Cover BOTH 1x RTX (fallback runs AFTER `adopt_measured`) AND 2x RTX (fallback runs
+        // BEFORE `adopt_measured`, followed by `adopt_measured` matching `distributed.rs`)!
+        for rtx_gpus in [1usize, 2usize] {
+            let mut a = args(dir.path());
+            a.rtx_gpus = rtx_gpus as u32;
+            a.peers = (1..=4)
+                .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                .collect();
+            a.rtx_expert_layers = LocalLayers::Count(10);
+            a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+            // Nonzero scale preload cap (8 GiB > 5.72 GiB FP8 scale size) proves fallback stays
+            // strictly mapped-only (`preloaded_bytes == 0`) instead of reviving uncharged preload.
+            a.mapped_scale_preload_gib = 8.0;
+            let memory = vec![(80usize << 30, 96usize << 30); rtx_gpus];
+            let deferred = vec![0u64; rtx_gpus];
+
+            let (mut pool, initial_facts) = cuteafd_bench::context::capture_resolved(|| {
+                resolve_with_owners_for_host_with_catalog(
+                    &a,
+                    &memory,
+                    no_experts(),
+                    0,
+                    &deferred,
+                    usize::from(rtx_gpus == 2),
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_128g,
+                    Some(&commit),
+                    Some(&catalog),
+                )
+            });
+            let mut pool = pool?;
+            let mut ctx = cuteafd_bench::context::ServerContext::default();
+            ctx.require_resolved("engram-placement");
+            initial_facts.apply(&mut ctx);
+            assert_eq!(
+                ctx.settings
+                    .iter()
+                    .find(|s| s.name == "engram-placement")
+                    .and_then(|s| s.value.as_deref()),
+                Some("spark"),
+                "rtx_gpus={rtx_gpus}: initial ResolvedSettings must report spark"
+            );
+            assert!(pool.host.spark_engram_active);
+            assert_eq!(pool.host.mapped.preloaded_bytes, 0);
+            let spark_cache_bytes = pool
+                .host_ledger
+                .items
+                .iter()
+                .find(|i| i.group == OWNER_V41_ENGRAM_ROW_CACHE)
+                .expect("Spark Engram RowCache item")
+                .bytes;
+            let spark_resident_before = pool.host_ledger.resident_bytes;
+            assert!(pool
+                .host_ledger
+                .items
+                .iter()
+                .any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
+
+            let measured: Vec<families::deepseek_v41::admission::MeasuredOccupancy> = (0..rtx_gpus)
+                .map(|gpu| families::deepseek_v41::admission::MeasuredOccupancy {
+                    gpu: gpu as u8,
+                    backing: 64 << 20,
+                    unattributed: 32 << 20,
+                })
+                .collect();
+            let slots = a.concurrency as u64;
+            let retained = a.resolved_prefix_entries() as u64;
+
+            if rtx_gpus == 1 {
+                // 1x RTX: `adopt_measured_pool` runs BEFORE `resolve_live_spark_engram_outcome`.
+                let adopted = families::deepseek_v41::admission::adopt_measured(
+                    &pool.config,
+                    rtx_gpus,
+                    slots,
+                    retained,
+                    a.tp2_attention,
+                    pool.maximum_pool_tokens,
+                    &mut pool.solved,
+                    &measured,
+                )?;
+                let groups = usize::try_from(adopted.groups)?;
+                pool.pages = [groups, groups, groups, 2 * groups];
+                pool.cache_bytes = adopted
+                    .bytes
+                    .iter()
+                    .map(|&b| usize::try_from(b).unwrap())
+                    .collect();
+                pool.placement.pool_tokens = pool.solved.pool_tokens;
+            }
+
+            let pages_before = pool.pages;
+            let cache_bytes_before = pool.cache_bytes.clone();
+            let global_bytes_before = pool.global_bytes;
+            let pool_tokens_before = pool.placement.pool_tokens;
+            let onboard_before = pool.placement.onboard_layers;
+            let expert_ranges_before = pool.placement.expert_ranges.clone();
+            let spark_kv_grant_before = pool.spark_kv_grant;
+            let dmabuf_pad_before = pool.dmabuf_kv_pad_bytes.clone();
+            let host_budget_before = pool.host_ledger.host_budget_bytes;
+
+            let (session_res, fallback_facts) = cuteafd_bench::context::capture_resolved(|| {
+                super::super::resolve_live_spark_engram_outcome::<MockRemoteArenaBackend>(
+                    &mut pool,
+                    SparkEngramAttachOutcome::DeclinedAndReleased {
+                        reason: decline_reason.into(),
+                    },
+                )
+            });
+            assert!(
+                session_res?.is_none(),
+                "rtx_gpus={rtx_gpus}: auto fallback must return Ok(None) local session"
+            );
+
+            // 1. Mapped-only invariants (`preloaded_bytes == 0`, fallback reason recorded).
+            assert_eq!(pool.host.mapped.preloaded, 0);
+            assert_eq!(pool.host.mapped.preloaded_bytes, 0);
+            assert!(
+                pool.host.mapped.reason.contains(decline_reason),
+                "rtx_gpus={rtx_gpus}: mapped.reason={}",
+                pool.host.mapped.reason
+            );
+            assert!(!pool.host.spark_engram_active);
+            assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(pool.host.engram_decision.reason.contains(decline_reason));
+
+            // 2. Exact `host_ledger` invariants (`other_bytes == 0`, scratch dropped, local
+            //    unpinned RowCache <= Spark THP RowCache, resident_bytes strictly reduced).
+            assert!(
+                !pool
+                    .host_ledger
+                    .items
+                    .iter()
+                    .any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH),
+                "rtx_gpus={rtx_gpus}: pinned scratch owner must be dropped on fallback"
+            );
+            assert!(
+                pool.host_ledger
+                    .items
+                    .iter()
+                    .all(|i| !i.group.eq_ignore_ascii_case("other")),
+                "rtx_gpus={rtx_gpus}: host_ledger must have zero 'other' owner"
+            );
+            let local_cache_item = pool
+                .host_ledger
+                .items
+                .iter()
+                .find(|i| i.group == OWNER_V41_ENGRAM_ROW_CACHE)
+                .expect("local fallback must retain RowCache owner");
+            assert!(
+                local_cache_item.bytes <= spark_cache_bytes,
+                "rtx_gpus={rtx_gpus}: local RowCache {} B must be <= Spark RowCache {} B",
+                local_cache_item.bytes,
+                spark_cache_bytes
+            );
+            let row_cache_owner = pool
+                .host
+                .owners
+                .iter()
+                .find(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE)
+                .expect("host.owners RowCache");
+            assert_eq!(row_cache_owner.location, Location::HOST);
+            assert_eq!(row_cache_owner.bytes, local_cache_item.bytes);
+            assert!(pool.host_ledger.resident_bytes < spark_resident_before);
+            assert_eq!(pool.host_ledger.shortfall_bytes, 0);
+            assert_eq!(pool.host_ledger.host_budget_bytes, host_budget_before);
+
+            // 3. Accepted GPU/expert/KV grants stay 100% fixed!
+            assert_eq!(pool.pages, pages_before);
+            assert_eq!(pool.cache_bytes, cache_bytes_before);
+            assert_eq!(pool.global_bytes, global_bytes_before);
+            assert_eq!(pool.placement.pool_tokens, pool_tokens_before);
+            assert_eq!(pool.placement.onboard_layers, onboard_before);
+            assert_eq!(pool.placement.expert_ranges, expert_ranges_before);
+            assert_eq!(pool.spark_kv_grant, spark_kv_grant_before);
+            assert_eq!(pool.dmabuf_kv_pad_bytes, dmabuf_pad_before);
+
+            // 4. `ResolvedSettings` republished `engram-placement = local` before readiness!
+            fallback_facts.apply(&mut ctx);
+            assert_eq!(ctx.validate_resolved(), Ok(()));
+            let resolved_engram = ctx
+                .settings
+                .iter()
+                .find(|s| s.name == "engram-placement")
+                .expect("engram-placement resolved setting");
+            assert_eq!(resolved_engram.source, "resolved");
+            assert_eq!(resolved_engram.value.as_deref(), Some("local"));
+
+            if rtx_gpus == 2 {
+                // 2x RTX: `adopt_measured_pool` runs AFTER `resolve_live_spark_engram_outcome`
+                // (`distributed.rs:556`) and must re-evaluate the fallback facts cleanly!
+                let adopted = families::deepseek_v41::admission::adopt_measured(
+                    &pool.config,
+                    rtx_gpus,
+                    slots,
+                    retained,
+                    a.tp2_attention,
+                    pool.maximum_pool_tokens,
+                    &mut pool.solved,
+                    &measured,
+                )?;
+                assert!(adopted.pages > 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_fallback_on_coordinator_rdma_write_path_releases_and_falls_back() -> Result<()> {
+        use crate::shared::memory::push_engram::EngramFillCoordinatorPlan;
+        use crate::shared::placement::CompletedEngramAdmission;
+        use crate::shared::remote_arena_session::{SparkEngramAttachOutcome, SparkEngramServingSession};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaDecision, ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES,
+        };
+        use cuteafd_loader::push_load::builder::EngramFillRoute;
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric,
+        };
+        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
+
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let mut a = args(dir.path());
+        a.peers = (1..=4)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        a.rtx_expert_layers = LocalLayers::Count(10);
+        a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+        a.mapped_scale_preload_gib = 8.0;
+        let memory = vec![(80usize << 30, 96usize << 30)];
+        let commit = RemoteArenaDecision::Commit;
+        let mut pool = resolve_with_owners_for_host_with_catalog(
+            &a,
+            &memory,
+            no_experts(),
+            0,
+            &[0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            (128u64 << 30, 120u64 << 30),
+            Some(&commit),
+            Some(&catalog),
+        )?;
+        assert!(pool.host.spark_engram_active);
+
+        // Stand up a live 4-rank `MockControlFabric` for the `CoordinatorRdmaWrite` path where
+        // rank 2 refuses THP allocation on `attach_engram_fill`, verifying confirmed all-rank
+        // `discard_prepopulated=true` release -> `DeclinedAndReleased` -> mapped-only local
+        // fallback + `ResolvedSettings` republish (`engram-placement = local`).
+        let fabric = MockControlFabric::new();
+        let mut servers = Vec::new();
+        let mut control_peers = Vec::new();
+        for rank in 0..4usize {
+            let session_id = 0x5700 + rank as u64;
+            let host = std::sync::Arc::new(SparkRemoteArenaHost::new(
+                rank,
+                session_id,
+                fabric.responder_driver(rank, rank == 2),
+                None,
+            ));
+            let server = LoopbackSparkControlServer::spawn(host);
+            control_peers.push(SparkControlPeer {
+                rank,
+                addr: server.addr,
+                worker_session_id: session_id,
+            });
+            servers.push(server);
+        }
+
+        let layer_cols = [1200u64; 4];
+        let column_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            4,
+        )?;
+        let initiator = fabric.initiator_driver();
+        let completed = CompletedEngramAdmission::CoordinatorRdmaWrite {
+            plan: EngramFillCoordinatorPlan {
+                route: EngramFillRoute::CoordinatorRdmaWrite {
+                    reason: "non-SparkNest test snapshot".into(),
+                },
+                column_map,
+                push_plan: None,
+            },
+        };
+        let outcome = SparkEngramServingSession::attach_with_driver_outcome(
+            std::sync::Arc::clone(&initiator),
+            std::sync::Arc::clone(&initiator),
+            None,
+            &control_peers,
+            completed,
+            || anyhow::bail!("open_fill_tables must not run after rank 2 fill-attach refusal"),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(
+            matches!(outcome, SparkEngramAttachOutcome::DeclinedAndReleased { .. }),
+            "CoordinatorRdmaWrite rank-2 THP refusal must roll back all ranks and return DeclinedAndReleased"
+        );
+        // Every rank's Engram slot MUST be released (ranks 0 and 1 rolled back with discard_prepopulated).
+        for (rank, server) in servers.iter().enumerate() {
+            assert!(
+                !server.host.has_committed_engram(),
+                "rank {rank} Engram slot must be released after CoordinatorRdmaWrite rollback"
+            );
+            assert!(
+                !server.host.has_prepopulated_engram(),
+                "rank {rank} must retain zero prepopulated Engram bytes"
+            );
+        }
+        fabric.settle(|f| f.live_remote_mr_count() == 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        drop(servers);
+
+        let (session_res, facts) = cuteafd_bench::context::capture_resolved(|| {
+            super::super::resolve_live_spark_engram_outcome(&mut pool, outcome)
+        });
+        assert!(session_res?.is_none());
+        assert!(!pool.host.spark_engram_active);
+        assert_eq!(pool.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(pool.host.mapped.preloaded_bytes, 0);
+        let mut ctx = cuteafd_bench::context::ServerContext::default();
+        ctx.require_resolved("engram-placement");
+        facts.apply(&mut ctx);
+        assert_eq!(ctx.validate_resolved(), Ok(()));
+        assert_eq!(
+            ctx.settings
+                .iter()
+                .find(|s| s.name == "engram-placement")
+                .and_then(|s| s.value.as_deref()),
+            Some("local")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn engram_auto_candidate_feature_gate_and_qualified_cells() -> Result<()> {
+        use cuteafd_core::remote_arena::ResolvedEngramPlacement;
+
+        let fp8_dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(fp8_dir.path());
+        let fp8_catalog = cuteafd_loader::read_expert_catalog(fp8_dir.path())?;
+
+        let strided_dir = tempfile::tempdir()?;
+        write_v41_strided_snapshot(strided_dir.path())?;
+        let strided_catalog = cuteafd_loader::read_expert_catalog(strided_dir.path())?;
+        assert!(strided_catalog.config().strided_engram());
+
+        let nvfp4_dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_nvfp4_snapshot(nvfp4_dir.path());
+        let nvfp4_catalog = cuteafd_loader::read_expert_catalog(nvfp4_dir.path())?;
+
+        let memory = vec![(80usize << 30, 96usize << 30)];
+        let run_auto_policy = |label: &str,
+                               snapshot: &std::path::Path,
+                               catalog: &cuteafd_loader::OfficialV41Catalog,
+                               spark_ranks: usize|
+         -> Result<Admitted> {
+            let mut a = args(snapshot);
+            a.peers = (1..=spark_ranks)
+                .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                .collect();
+            a.rtx_expert_layers = match spark_ranks {
+                0 => LocalLayers::All,
+                // 3 Sparks with 10 onboarded layers physically lacks RAM for 3-way Engram (~67.6 GiB);
+                // onboard 25 layers so 3-Spark RAM fits and the topology qualification reason is tested.
+                3 => LocalLayers::Count(25),
+                _ => LocalLayers::Count(10),
+            };
+            a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+            // Use 0 preload so 1 TiB test host RAM never masks Spark candidate admission via
+            // full local preload.
+            a.mapped_scale_preload_gib = 0.0;
+            resolve_with_owners_with_catalog(
+                &a,
+                &memory,
+                no_experts(),
+                0,
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                catalog,
+            )
+            .with_context(|| format!("auto policy cell {label} (sparks={spark_ranks})"))
+        };
+
+        let fp8_4 = run_auto_policy("fp8-4spark", fp8_dir.path(), &fp8_catalog, 4)?;
+        let strided_4 = run_auto_policy("strided-4spark", strided_dir.path(), &strided_catalog, 4)?;
+        let nvfp4_4 = run_auto_policy("nvfp4-4spark", nvfp4_dir.path(), &nvfp4_catalog, 4)?;
+        let fp8_6 = run_auto_policy("fp8-6spark", fp8_dir.path(), &fp8_catalog, 6)?;
+        let fp8_3 = run_auto_policy("fp8-3spark", fp8_dir.path(), &fp8_catalog, 3)?;
+        let fp8_0 = run_auto_policy("fp8-0spark", fp8_dir.path(), &fp8_catalog, 0)?;
+
+        #[cfg(not(feature = "dev-engram-auto-candidate"))]
+        {
+            // Default builds keep ENGRAM_PLACEMENT=auto conservatively Local across all cells.
+            for (label, admitted) in [
+                ("fp8-4spark", &fp8_4),
+                ("strided-4spark", &strided_4),
+                ("nvfp4-4spark", &nvfp4_4),
+                ("fp8-6spark", &fp8_6),
+                ("fp8-3spark", &fp8_3),
+                ("fp8-0spark", &fp8_0),
+            ] {
+                assert_eq!(
+                    admitted.host.engram_decision.resolved,
+                    ResolvedEngramPlacement::Local,
+                    "default build must keep ENGRAM_PLACEMENT=auto Local for {label}"
+                );
+                assert!(!admitted.host.spark_engram_active, "{label}");
+            }
+        }
+
+        #[cfg(feature = "dev-engram-auto-candidate")]
+        {
+            // `--features dev-engram-auto-candidate` enables candidate Spark Engram ONLY on
+            // qualified FP8 / StridedPLE 4-Spark cells...
+            for (label, admitted) in [("fp8-4spark", &fp8_4), ("strided-4spark", &strided_4)] {
+                assert_eq!(
+                    admitted.host.engram_decision.resolved,
+                    ResolvedEngramPlacement::Spark,
+                    "dev-engram-auto-candidate must enable Spark Engram candidate for {label}: {}",
+                    admitted.host.engram_decision.reason
+                );
+                assert!(admitted.host.spark_engram_active, "{label}");
+            }
+            // ...while keeping NVFP4 and unqualified Spark counts Local with explicit reason!
+            assert_eq!(nvfp4_4.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(!nvfp4_4.host.spark_engram_active);
+            assert!(
+                nvfp4_4.host.engram_decision.reason.contains("NVFP4")
+                    && nvfp4_4.host.engram_decision.reason.contains("not yet hardware-qualified"),
+                "nvfp4 reason: {}",
+                nvfp4_4.host.engram_decision.reason
+            );
+            for (label, admitted, count_str) in [
+                ("fp8-6spark", &fp8_6, "6-Spark"),
+                ("fp8-3spark", &fp8_3, "3-Spark"),
+            ] {
+                assert_eq!(admitted.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
+                assert!(!admitted.host.spark_engram_active, "{label}");
+                assert!(
+                    admitted.host.engram_decision.reason.contains(count_str)
+                        && admitted.host.engram_decision.reason.contains("not yet hardware-qualified"),
+                    "{label} reason: {}",
+                    admitted.host.engram_decision.reason
+                );
+            }
+            assert_eq!(fp8_0.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+            assert!(!fp8_0.host.spark_engram_active);
+        }
         Ok(())
     }
 }
