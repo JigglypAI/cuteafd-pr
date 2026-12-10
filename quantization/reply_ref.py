@@ -1,30 +1,34 @@
-"""Reply-reference sidecar (#573): each routed expert's mean down_proj input, from the source checkpoint.
+"""Reply-reference sidecar (RFC #573 R2): each routed expert's mean down_proj input, from the source.
 
 The reply wire transform derives each Spark rank's reference direction at load as
-``W_down[:, slice] · mean``. This tool computes ``mean`` once per family, from the
-source (unquantized) checkpoint that every quant of the family was made from, so
-the same sidecar attaches to all of them.
+``W_down[:, slice] · mean``. ``mean`` comes from one SOURCE-only pass per family: the
+source (unquantized or vendor) checkpoint every quant of the family was made from,
+never an encoder's causal quantized forward. The same sidecar attaches to all of
+those quants, bound to the source's repo and revision.
 
     python3 quantization/reply_ref.py corpus --family F --source SNAPSHOT --panel PANEL --root ROOT
     python3 quantization/reply_ref.py run    --family F --source SNAPSHOT --root ROOT [--layers N]
-    python3 quantization/reply_ref.py attach PACKAGE --root ROOT
+    python3 quantization/reply_ref.py store  --root ROOT --store STORE
+    python3 quantization/reply_ref.py attach PACKAGE --root ROOT|STORE_ENTRY
 
 ``run`` is MCQ's causal pass without Hessians or encodes: the same snapshot
 streaming (``mcq.source``), durable activation edge and per-unit journal
 (``mcq.journal``), the family adapter's own layer arithmetic and routes, and
 ``calibrate.ExpertBank`` for the natural routed rows. Core and expert weights stay
-source-native. Each routed layer accumulates, per expert, the F64 column sum and
-the count of its unweighted down_proj input over natural rows only (no low-row
-recovery candidates, no identity rows, no route gains). A killed run resumes at
-the first unsealed unit; sealed layers keep their saved sums, so a resumed run
-writes the same file. MTP layers are not covered.
+source-native. Each routed layer accumulates on the device, per expert, the F64
+column sum and the count of its unweighted down_proj input over natural rows only
+(no low-row recovery candidates, no identity rows, no route gains, no per-chunk
+host syncs). A killed run resumes at the first unsealed unit; sealed layers keep
+their saved sums, so a resumed run writes the same file. MTP layers are not covered.
+``refinalize`` re-assembles a completed pass under this revision's schema.
 
 Outputs under ``ROOT/output``: ``reply-ref-00001-of-00001.safetensors`` (its own
 ``reply-ref`` stack, listed in no view index; per layer an F32 ``[E, I]`` mean and
-I32 ``[E]`` rows; ``__metadata__`` ``{"schema": "cuteafd-reply-ref-v1"}``) and
+I32 ``[E]`` rows; ``__metadata__`` names the schema and the source) and
 ``reply-ref.json``, the receipt with the manifest entry and per-layer coverage.
-``attach`` copies the sidecar into a local quant package and adds the entry to its
-``cuteafd-mc.json``; the entry binds to the package's pinned source checkpoint.
+The family store keeps one sidecar per ``repo@revision``; the MCQ encoder runs
+``ensure`` as its pre-stage (link from the store, else compute), and ``attach``
+patches an existing local package.
 """
 from __future__ import annotations
 
@@ -276,7 +280,7 @@ def coverage(layer, rows):
                 below_min_rows=int((rows < MIN_ROWS).sum()), zero_rows=int((rows == 0).sum()))
 
 
-def sidecar_bytes(layer_files):
+def sidecar_bytes(layer_files, source):
     """The sidecar from saved per-layer sums: ``{layer: path}`` -> (bytes, geometry, coverage rows)."""
     tensors, report, geometry = {}, [], None
     for layer in sorted(layer_files):
@@ -298,7 +302,7 @@ def sidecar_bytes(layer_files):
     plan = file_layout.plan_files({STACK: {name: t.numel() * t.element_size() for name, t in tensors.items()}})
     if list(plan) != [SIDECAR]:
         raise ValueError(f"the reply-ref stack must be one file, got {sorted(plan)}")
-    return _safetensors_bytes(tensors, dict(schema=SCHEMA)), geometry, report
+    return _safetensors_bytes(tensors, mc_manifest.reply_ref_metadata(source)), geometry, report
 
 
 def producer_commit(commit=None):
@@ -311,21 +315,26 @@ def producer_commit(commit=None):
     return commit
 
 
+def manifest_entry(sha256, *, source, layers, experts, intermediate, dataset, tokens, commit):
+    """The ``reply_ref`` manifest object (RFC #573 R2 section 4); validated before it is returned."""
+    entry = dict(schema=SCHEMA, file=SIDECAR, sha256=sha256,
+                 source=dict(repo=source["repo"], revision=source["revision"]), layers=sorted(layers),
+                 experts=experts, intermediate=intermediate, dtype="F32", min_rows=MIN_ROWS,
+                 calibration=dict(dataset={key: dataset[key] for key in mc_manifest.REPLY_REF_DATASET},
+                                  tokens=tokens, method=METHOD, producer=dict(commit=producer_commit(commit))))
+    return mc_manifest.validate_reply_ref(entry, entry["source"])
+
+
 def finalize(root, layers, *, source, dataset, tokens, commit):
     """Assemble ``ROOT/output`` from the saved layers: the sidecar, then the receipt naming it."""
     root = Path(root)
     output = root / "output"
     output.mkdir(parents=True, exist_ok=True)
-    data, (experts, intermediate), report = sidecar_bytes({layer: root / "layers" / f"layer-{layer:05d}.safetensors"
-                                                           for layer in layers})
+    data, (experts, intermediate), report = sidecar_bytes(
+        {layer: root / "layers" / f"layer-{layer:05d}.safetensors" for layer in layers}, source)
     _atomic_write(output / SIDECAR, data)
-    entry = dict(schema=SCHEMA, file=SIDECAR, sha256=hashlib.sha256(data).hexdigest(),
-                 source=dict(repo=source["repo"], revision=source["revision"]), layers=sorted(layers),
-                 experts=experts, intermediate=intermediate, dtype="F32", min_rows=MIN_ROWS,
-                 calibration=dict(dataset=dict(repo_id=dataset["repo_id"], revision=dataset["revision"]),
-                                  tokens=tokens, method=METHOD,
-                                  producer=dict(repo="cuteafd", commit=producer_commit(commit))))
-    mc_manifest.validate_reply_ref(entry, entry["source"])
+    entry = manifest_entry(hashlib.sha256(data).hexdigest(), source=source, layers=layers, experts=experts,
+                           intermediate=intermediate, dataset=dataset, tokens=tokens, commit=commit)
     mc_manifest.check_reply_ref_file(output, entry)
     receipt = dict(entry=entry, bytes=len(data), coverage=report,
                    totals=dict(layers=len(report), experts=sum(r["experts"] for r in report),
@@ -337,13 +346,12 @@ def finalize(root, layers, *, source, dataset, tokens, commit):
 
 # Families.
 def family_adapter(name):
-    if name == "glm5_flash":
-        from mcq.adapters.glm5_flash import Adapter
-        return Adapter
+    """Ergo's source-pass adapter, or any MCQ family adapter by its recipe name."""
     if name == "ergo":
         from ergo.source_pass import Adapter
         return Adapter
-    raise ValueError(f"unknown family {name!r}: expected one of {', '.join(FAMILIES)}")
+    from mcq import adapters
+    return adapters.load(name)
 
 
 def decoder_units(adapter, layers=None):
@@ -355,10 +363,9 @@ def decoder_units(adapter, layers=None):
                        if unit.startswith("layer-") and layer_index(unit) < count]]
 
 
-def _corpus_records(root):
+def _corpus_records(corpus):
     import panel_corpus
-    corpus = Path(root) / "corpus"
-    manifest = json.loads((corpus / "manifest.json").read_text())
+    manifest = json.loads((Path(corpus) / "manifest.json").read_text())
     return panel_corpus.load_token_records(corpus, "calibration", full=True), manifest
 
 
@@ -376,29 +383,32 @@ def corpus(family, source_path, panel, root):
     return dict(dataset=manifest["dataset"], components=manifest["components"])
 
 
-def identity(source, adapter, corpus_manifest, *, window_tokens, numeric_files):
+def identity(source, adapter, corpus_digest, *, window_tokens, numeric_files):
     pins = adapter.pins() if hasattr(adapter, "pins") else {}
     return journaling.numeric_identity(
-        source=source.identity(), corpus=journaling.file_digest(corpus_manifest),
+        source=source.identity(), corpus=corpus_digest,
         recipe=dict(tool="reply-ref", method=METHOD, adapter=adapter.name, units=adapter.units(),
                     window_tokens=window_tokens, pins=pins),
         fork_pin=None, numeric_files=numeric_files, contract=dict(accumulation="fp64-column-sum", output="f32"))
 
 
-def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_TOKENS, commit=None):
-    """Run or resume the source pass; a complete pass ends with the sidecar and its receipt."""
+def _routed(adapter):
+    return [layer_index(unit) for unit in adapter.units() if adapter.expert_groups(unit) is not None]
+
+
+def source_pass(adapter_class, source, prompts, root, *, corpus_digest, dataset, device, layers=None,
+                window_tokens=WINDOW_TOKENS, commit=None):
+    """Run or resume the source pass under ``root``; a complete pass ends with the sidecar and receipt.
+
+    ``prompts`` are the calibration split's token rows in corpus order, ``corpus_digest`` their
+    prepared manifest's identity and ``dataset`` its pinned panel (repo, revision, SHA256SUMS digest).
+    """
     commit = producer_commit(commit)
     root = Path(root).resolve()
-    adapter_class = family_adapter(family)
-    source = sourcing.SnapshotSource(Path(source_path).resolve(strict=True))
-    records, manifest = _corpus_records(root)
-    if (manifest["source"]["repo_id"], manifest["source"]["revision"]) != (source.repo, source.revision):
-        raise ValueError("the prepared corpus was rendered from a different source checkpoint")
-    prompts = [torch.tensor(row["input_ids"]) for row in records]
     probe = adapter_class(source, [])
     adapter = adapter_class(source, prompts, units=decoder_units(probe, layers))
     numeric = [__file__, calibrate.__file__, encode.__file__, *adapter.numeric_files]
-    key = identity(source, adapter, root / "corpus/manifest.json", window_tokens=window_tokens, numeric_files=numeric)
+    key = identity(source, adapter, corpus_digest, window_tokens=window_tokens, numeric_files=numeric)
     journal = journaling.Journal(root / "journal", root / "journal-output", key, [])
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
     started = time.time()
@@ -409,27 +419,112 @@ def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_
                              window_tokens=window_tokens).run()
     finally:
         journal.close()
-    routed = [layer_index(unit) for unit in adapter.units() if adapter.expert_groups(unit) is not None]
-    tokens = adapter.tokens(adapter.units()[-1])
     result = dict(status="pilot" if layers is not None else "complete", units=journal.sealed,
                   seconds=round(time.time() - started, 1))
     if layers is None:
-        receipt = finalize(root, routed, source=dict(repo=source.repo, revision=source.revision),
-                           dataset=manifest["dataset"], tokens=tokens, commit=commit)
+        receipt = finalize(root, _routed(adapter), source=dict(repo=source.repo, revision=source.revision),
+                           dataset=dataset, tokens=adapter.tokens(adapter.units()[-1]), commit=commit)
         result.update(sidecar=str(root / "output" / SIDECAR), sha256=receipt["entry"]["sha256"],
                       totals=receipt["totals"])
     journaling.atomic_json(root / "run.json", dict(result, identity=journal.key))
     return result
 
 
+def _prepared(family, source_path, root):
+    adapter_class = family_adapter(family)
+    source = sourcing.SnapshotSource(Path(source_path).resolve(strict=True))
+    corpus_dir = Path(root).resolve() / "corpus"
+    records, manifest = _corpus_records(corpus_dir)
+    if (manifest["source"]["repo_id"], manifest["source"]["revision"]) != (source.repo, source.revision):
+        raise ValueError("the prepared corpus was rendered from a different source checkpoint")
+    return adapter_class, source, [torch.tensor(row["input_ids"]) for row in records], manifest, corpus_dir
+
+
+def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_TOKENS, commit=None):
+    adapter_class, source, prompts, manifest, corpus_dir = _prepared(family, source_path, root)
+    return source_pass(adapter_class, source, prompts, root, corpus_digest=journaling.file_digest(
+        corpus_dir / "manifest.json"), dataset=manifest["dataset"], device=device, layers=layers,
+        window_tokens=window_tokens, commit=commit)
+
+
+def refinalize(family, source_path, root, *, commit):
+    """Assemble the sidecar of a pass that completed under an earlier revision of this tool.
+
+    The saved per-layer sums do not depend on the manifest schema. The journal must hold every
+    decoder unit for this source and this corpus; only its code identity may differ.
+    """
+    adapter_class, source, prompts, manifest, corpus_dir = _prepared(family, source_path, root)
+    adapter = adapter_class(source, prompts, units=decoder_units(adapter_class(source, [])))
+    root = Path(root).resolve()
+    saved = json.loads((root / "journal/identity.json").read_text())["identity"]
+    frontier = json.loads((root / "journal/frontier.json").read_text())
+    if (saved["source"] != source.identity() or saved["corpus"] != journaling.file_digest(corpus_dir / "manifest.json")
+            or saved["recipe"]["units"] != adapter.units() or frontier["units"] != adapter.units()):
+        raise ValueError("the journal is not a complete pass of this source and corpus")
+    receipt = finalize(root, _routed(adapter), source=dict(repo=source.repo, revision=source.revision),
+                       dataset=manifest["dataset"], tokens=adapter.tokens(adapter.units()[-1]), commit=commit)
+    return dict(status="complete", sidecar=str(root / "output" / SIDECAR), sha256=receipt["entry"]["sha256"],
+                totals=receipt["totals"])
+
+
+# The family store: one sidecar per source, linked by every quant of that source.
+def store_entry(store, source):
+    """``(directory, receipt)`` of the stored sidecar of ``source`` = {repo, revision}, or (dir, None)."""
+    directory = Path(store) / f"{source['repo'].replace('/', '--')}@{source['revision']}"
+    path = directory / RECEIPT
+    if not path.is_file():
+        return directory, None
+    receipt = json.loads(path.read_text())
+    entry = mc_manifest.validate_reply_ref(receipt["entry"], dict(repo=source["repo"], revision=source["revision"]))
+    mc_manifest.check_reply_ref_file(directory, entry)
+    return directory, receipt
+
+
+def publish_to_store(store, output):
+    """Copy a finished ``output`` (sidecar, then receipt) into the store; an existing entry must match."""
+    receipt = json.loads((Path(output) / RECEIPT).read_text())
+    directory, existing = store_entry(store, receipt["entry"]["source"])
+    if existing is not None:
+        if existing["entry"]["sha256"] != receipt["entry"]["sha256"]:
+            raise ValueError(f"the store already holds a different sidecar for this source: {directory}")
+        return directory
+    directory.mkdir(parents=True, exist_ok=True)
+    _atomic_write(directory / SIDECAR, (Path(output) / SIDECAR).read_bytes())
+    journaling.atomic_json(directory / RECEIPT, receipt)
+    store_entry(store, receipt["entry"]["source"])
+    return directory
+
+
+def ensure(adapter_class, source, prompts, root, *, corpus_digest, dataset, device, store=None,
+           window_tokens=WINDOW_TOKENS, commit=None):
+    """The encoder pre-stage: link the family store's sidecar for this source, or compute and store it.
+
+    Returns ``(entry, sidecar path)``.
+    """
+    if store is not None:
+        directory, receipt = store_entry(store, dict(repo=source.repo, revision=source.revision))
+        if receipt is not None:
+            return receipt["entry"], directory / SIDECAR
+    source_pass(adapter_class, source, prompts, root, corpus_digest=corpus_digest, dataset=dataset, device=device,
+                window_tokens=window_tokens, commit=commit)
+    output = Path(root) / "output"
+    if store is not None:
+        directory = publish_to_store(store, output)
+        return json.loads((directory / RECEIPT).read_text())["entry"], directory / SIDECAR
+    return json.loads((output / RECEIPT).read_text())["entry"], output / SIDECAR
+
+
 # Attaching to a local package.
 def attach(package, root):
     """Copy ``ROOT/output``'s sidecar into a local MC package and add its entry to ``cuteafd-mc.json``.
 
-    The entry must bind to the package's own source checkpoint. A Hub cache snapshot is refused:
-    its files are a published revision.
+    ``ROOT`` is a run root or a family-store directory (``ROOT/output`` or ``ROOT`` holds the
+    receipt). The entry must bind to the package's own source checkpoint. A Hub cache snapshot is
+    refused: its files are a published revision.
     """
     package, output = Path(package), Path(root) / "output"
+    if not (output / RECEIPT).is_file():
+        output = Path(root)
     if package.resolve().parent.name == "snapshots" and package.resolve().parent.parent.name.startswith("models--"):
         raise ValueError("refusing to patch a Hub cache snapshot in place; attach to a local package copy")
     entry = json.loads((output / RECEIPT).read_text())["entry"]
@@ -457,12 +552,13 @@ def attach(package, root):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("corpus", "run", "attach"))
+    parser.add_argument("command", choices=("corpus", "run", "refinalize", "store", "attach"))
     parser.add_argument("package", nargs="?", type=Path, help="attach: the local MC package directory")
-    parser.add_argument("--family", choices=FAMILIES)
+    parser.add_argument("--family", help=f"{', '.join(FAMILIES)} (or another MCQ adapter name)")
     parser.add_argument("--source", type=Path, help="the source checkpoint snapshot (BF16 or vendor)")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
     parser.add_argument("--root", required=True, type=Path, help="run root: corpus, journal, saved layers, output")
+    parser.add_argument("--store", type=Path, help="store: the family store directory to publish into")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--layers", type=int, help="pilot: the first N decoder layers, no sidecar")
     parser.add_argument("--producer-commit", help="run: the producing cuteafd commit (default: this checkout's HEAD)")
@@ -473,6 +569,10 @@ def main(argv=None):
         if args.package is None:
             parser.error("attach needs PACKAGE")
         result = attach(args.package, args.root)
+    elif args.command == "store":
+        if args.store is None:
+            parser.error("store needs --store")
+        result = dict(store=str(publish_to_store(args.store, args.root / "output")))
     else:
         if args.family is None or args.source is None:
             parser.error(f"{args.command} needs --family and --source")
@@ -481,6 +581,8 @@ def main(argv=None):
             if args.panel is None:
                 parser.error("corpus needs --panel")
             result = corpus(args.family, args.source, args.panel, args.root)
+        elif args.command == "refinalize":
+            result = refinalize(args.family, args.source, args.root, commit=args.producer_commit)
         else:
             result = run(args.family, args.source, args.root, device=args.device, layers=args.layers,
                          window_tokens=args.window_tokens, commit=args.producer_commit)

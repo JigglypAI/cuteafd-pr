@@ -27,8 +27,14 @@ ENGRAM_TENSOR = re.compile(r"model\.layers\.(0|[1-9][0-9]{0,3})\.engram_layer\.m
 # The optional reply-reference sidecar (#573): its own stack, listed in no view index.
 REPLY_REF_SCHEMA = "cuteafd-reply-ref-v1"
 REPLY_REF_FILE = "reply-ref-00001-of-00001.safetensors"
-REPLY_REF_METHOD = "down-input-natural-mean-v1"
+REPLY_REF_METHOD = "source-natural-down-input-mean-v1"
 REPLY_REF_MARKER = ".reply_ref."
+# The schema in one place (RFC #573 R2 section 4): entry fields, nested fields and file metadata.
+REPLY_REF_FIELDS = ("schema", "file", "sha256", "source", "layers", "experts", "intermediate", "dtype", "min_rows",
+                    "calibration")
+REPLY_REF_CALIBRATION = ("dataset", "tokens", "method", "producer")
+REPLY_REF_DATASET = ("repo_id", "revision", "sha256sums_sha256")
+REPLY_REF_PRODUCER = ("commit",)
 FILES = {
     "original": ("model.safetensors.index.json", "config.json", "quantize_config.json", 16),
     "k8-compact": ("model.k8.safetensors.index.json", "config.k8.json", "quantize_config.k8.json", 8),
@@ -118,6 +124,11 @@ def _check_engram_index(engram, weights, core):
                      for part in layer["parts"]), "FP8 Engram part leaked into standard index")
 
 
+def reply_ref_metadata(source):
+    """The sidecar file's exact ``__metadata__``: the schema and the source it was computed from."""
+    return {"schema": REPLY_REF_SCHEMA, "source_repo": source["repo"], "source_revision": source["revision"]}
+
+
 def reply_ref_tensors(layer):
     """The sidecar's two tensors of one routed decoder layer: F32 mean ``[E, I]`` and I32 rows ``[E]``."""
     stem = f"model.layers.{layer}.mlp.experts.reply_ref"
@@ -130,8 +141,7 @@ def validate_reply_ref(entry, source):
     The sidecar is computed once per family from the source checkpoint, so it binds to the
     source the quant was made from, never to one quant's inventory.
     """
-    _fields(entry, ("schema", "file", "sha256", "source", "layers", "experts", "intermediate", "dtype",
-                    "min_rows", "calibration"))
+    _fields(entry, REPLY_REF_FIELDS)
     _require(entry["schema"] == REPLY_REF_SCHEMA, "unsupported reply_ref schema")
     _require(entry["file"] == REPLY_REF_FILE, "noncanonical reply_ref file name")
     _require(_digest(entry["sha256"]), "invalid reply_ref SHA256")
@@ -144,14 +154,15 @@ def validate_reply_ref(entry, source):
              and type(entry["min_rows"]) is int and entry["min_rows"] > 0, "invalid reply_ref geometry")
     _require(entry["dtype"] == "F32", "reply_ref means are F32")
     calibration = entry["calibration"]
-    _fields(calibration, ("dataset", "tokens", "method", "producer"))
-    _fields(calibration["dataset"], ("repo_id", "revision"))
-    _fields(calibration["producer"], ("repo", "commit"))
-    _require(all(_text(v) for v in calibration["dataset"].values()), "reply_ref requires a pinned dataset")
+    _fields(calibration, REPLY_REF_CALIBRATION)
+    _fields(calibration["dataset"], REPLY_REF_DATASET)
+    _fields(calibration["producer"], REPLY_REF_PRODUCER)
+    dataset = calibration["dataset"]
+    _require(_text(dataset["repo_id"]) and _text(dataset["revision"]) and _digest(dataset["sha256sums_sha256"]),
+             "reply_ref requires a pinned dataset")
     _require(type(calibration["tokens"]) is int and calibration["tokens"] > 0, "invalid reply_ref token count")
     _require(calibration["method"] == REPLY_REF_METHOD, "unknown reply_ref method")
-    _require(calibration["producer"]["repo"] == "cuteafd"
-             and re.fullmatch(r"[0-9a-f]{40}", str(calibration["producer"]["commit"])) is not None,
+    _require(re.fullmatch(r"[0-9a-f]{40}", str(calibration["producer"]["commit"])) is not None,
              "reply_ref producer must pin a cuteafd commit")
     return entry
 
@@ -176,7 +187,8 @@ def check_reply_ref_file(root, entry):
     length = int.from_bytes(data[:8], "little")
     _require(8 + length <= len(data), "truncated reply_ref sidecar header")
     header = json.loads(data[8:8 + length])
-    _require(header.pop("__metadata__", None) == {"schema": REPLY_REF_SCHEMA}, "reply_ref sidecar schema mismatch")
+    _require(header.pop("__metadata__", None) == reply_ref_metadata(entry["source"]),
+             "reply_ref sidecar schema or source metadata mismatch")
     experts, intermediate = entry["experts"], entry["intermediate"]
     expected = {}
     for layer in entry["layers"]:

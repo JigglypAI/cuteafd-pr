@@ -16,7 +16,8 @@ from mcq import journal as journaling, source as sourcing  # noqa: E402
 
 ROUTED = list(range(synthetic.LAYERS))
 SOURCE = dict(repo="example/source", revision="0123456789abcdef0123456789abcdef01234567")
-DATASET = dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", revision="e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99")
+DATASET = dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", revision="e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+               sha256sums_sha256="c504793259a6ea0e323e6e4e95d347ecd585d79dc80f67529b4c4b325ea05a7f")
 COMMIT = "c" * 40
 FIXTURE = HERE.parents[1] / "scripts/tests/fixtures/mc-v1"
 
@@ -91,7 +92,8 @@ def sidecar(root):
 def test_mean_matches_brute_force_over_natural_rows_only(tmp_path, snapshot):
     receipt = run_pass(tmp_path / "run", snapshot)
     tensors, metadata = sidecar(tmp_path / "run")
-    assert metadata == {"schema": "cuteafd-reply-ref-v1"}
+    assert metadata == {"schema": "cuteafd-reply-ref-v1", "source_repo": SOURCE["repo"],
+                        "source_revision": SOURCE["revision"]}
     natural, augmented = brute_force(snapshot), brute_force(snapshot, candidates=True)
     tokens = sum(synthetic.PROMPTS)
     for layer in ROUTED:
@@ -113,6 +115,8 @@ def test_mean_matches_brute_force_over_natural_rows_only(tmp_path, snapshot):
     entry = receipt["entry"]
     assert entry["layers"] == ROUTED and entry["experts"] == synthetic.EXPERTS
     assert entry["intermediate"] == synthetic.INNER and entry["calibration"]["tokens"] == tokens
+    assert entry["calibration"]["method"] == "source-natural-down-input-mean-v1"
+    assert entry["calibration"]["producer"] == {"commit": COMMIT} and entry["calibration"]["dataset"] == DATASET
     assert [row["rows_total"] for row in receipt["coverage"]] == [tokens * synthetic.TOP_K] * len(ROUTED)
     assert receipt["totals"]["below_min_rows"] == sum(
         int((natural[layer][1] < reply_ref.MIN_ROWS).sum()) for layer in ROUTED)
@@ -229,3 +233,24 @@ def test_glm5_flash_tiny_covers_the_routed_target_layers_and_never_the_mtp_layer
     other, _ = sidecar(tmp_path / "whole")
     for name, value in tensors.items():
         torch.testing.assert_close(other[name], value, rtol=1e-5, atol=1e-6)
+
+
+def test_family_store_links_one_sidecar_per_source(tmp_path, snapshot):
+    run_pass(tmp_path / "run", snapshot)
+    store = tmp_path / "store"
+    directory = reply_ref.publish_to_store(store, tmp_path / "run/output")
+    assert directory.name == "example--source@" + SOURCE["revision"]
+    _, receipt = reply_ref.store_entry(store, SOURCE)
+    assert receipt["entry"]["sha256"] == json.loads((tmp_path / "run/output/reply-ref.json").read_text())["entry"]["sha256"]
+    assert reply_ref.publish_to_store(store, tmp_path / "run/output") == directory      # idempotent
+    assert reply_ref.store_entry(store, dict(SOURCE, revision="f" * 40))[1] is None
+    # A package attaches from the store entry as from a run root.
+    package = package_from_fixture(tmp_path / "package")
+    reply_ref.attach(package, directory)
+    assert json.loads((package / "cuteafd-mc.json").read_text())["reply_ref"] == receipt["entry"]
+    # Tampered store bytes are never linked.
+    data = bytearray((directory / reply_ref.SIDECAR).read_bytes())
+    data[-1] ^= 1
+    (directory / reply_ref.SIDECAR).write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        reply_ref.store_entry(store, SOURCE)

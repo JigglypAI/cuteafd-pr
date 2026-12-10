@@ -136,18 +136,27 @@ For each routed decoder layer `L` the file holds two tensors:
 - `model.layers.L.mlp.experts.reply_ref.rows`: I32 `[E]`, the natural row count
   behind each mean.
 
-The file's `__metadata__` is exactly `{"schema": "cuteafd-reply-ref-v1"}`.
+The file's `__metadata__` is exactly `{"schema": "cuteafd-reply-ref-v1",
+"source_repo": <repo>, "source_revision": <revision>}`.
 Nothing is stored per Spark rank. The reply-wire transform derives each rank's
 direction at load as `W_down[:, slice] · mean`, which holds for any slicing.
 
-The means come from the family's source checkpoint (`source` below), not from any
-quant. They are computed once per family by `quantization/reply_ref.py`, so one
-file attaches to every quant made from that source. For example, the GLM Flash
-MUL1 and FITQ packages share one sidecar. The tool runs the MCQ calibration pass
-over source weights on the pinned panel's calibration split. It counts only
-natural top-k routes, with no recovery candidates, no identity rows and no route
-gains. It accumulates in F64 and stores F32. An expert with no rows stores a zero
-mean. MTP layers are not covered.
+The means come from a SOURCE-only pass over the family's source checkpoint
+(`source` below), never from an encoder's causal quantized forward. They are
+computed once per family by `quantization/reply_ref.py`, so one file attaches to
+every quant made from that source. For example, the GLM Flash MUL1 and FITQ
+packages share one sidecar. The pass is the MCQ calibration pass over source
+weights on the pinned panel's calibration split. It counts only natural top-k
+routes, with no recovery candidates, no identity rows and no route gains. It
+accumulates in F64 and stores F32. An expert with no rows stores a zero mean and
+`rows = 0`. MTP layers are not covered.
+
+The MCQ encoder runs this pass as a pre-stage of every complete MC run. With
+`--reply-ref-store`, it first links the family store's sidecar for the same source
+(`<store>/<org>--<name>@<revision>/`, checked by SHA256, geometry and source) and
+fills the store otherwise. The writer copies the file into the package and lists
+it in the manifest, and `verify` checks it. Pilots and plain packages skip it.
+`reply_ref.py attach` adds a sidecar to an existing local package.
 
 ```json
 "reply_ref": {
@@ -159,10 +168,11 @@ mean. MTP layers are not covered.
   "experts": 256, "intermediate": 4096, "dtype": "F32", "min_rows": 8,
   "calibration": {
     "dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
-                "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"},
+                "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                "sha256sums_sha256": "<panel SHA256SUMS digest>"},
     "tokens": 1797832,
-    "method": "down-input-natural-mean-v1",
-    "producer": {"repo": "cuteafd", "commit": "<40-hex commit>"}
+    "method": "source-natural-down-input-mean-v1",
+    "producer": {"commit": "<40-hex cuteafd commit>"}
   }
 }
 ```

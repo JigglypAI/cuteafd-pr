@@ -20,7 +20,7 @@ const ENGRAM_FP8_RECIPE_PREFIX: &str =
 /// checkpoint. Its own stack, listed in no view index, so view fingerprints never change.
 pub const REPLY_REF_SCHEMA: &str = "cuteafd-reply-ref-v1";
 pub const REPLY_REF_FILE: &str = "reply-ref-00001-of-00001.safetensors";
-pub const REPLY_REF_METHOD: &str = "down-input-natural-mean-v1";
+pub const REPLY_REF_METHOD: &str = "source-natural-down-input-mean-v1";
 const REPLY_REF_MARKER: &str = ".reply_ref.";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,13 +217,13 @@ pub struct ReplyRefSource {
 pub struct ReplyRefDataset {
     pub repo_id: String,
     pub revision: String,
+    pub sha256sums_sha256: String,
     #[serde(flatten)]
     extra: BTreeMap<String, IgnoredAny>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReplyRefProducer {
-    pub repo: String,
     pub commit: String,
     #[serde(flatten)]
     extra: BTreeMap<String, IgnoredAny>,
@@ -281,12 +281,11 @@ impl ReplyRef {
             && self.min_rows > 0, "invalid reply_ref geometry");
         ensure!(self.dtype == "F32", "reply_ref means are F32");
         let calibration = &self.calibration;
-        ensure!(safe_text(&calibration.dataset.repo_id) && safe_text(&calibration.dataset.revision),
-            "reply_ref requires a pinned dataset");
+        ensure!(safe_text(&calibration.dataset.repo_id) && safe_text(&calibration.dataset.revision)
+            && is_digest(&calibration.dataset.sha256sums_sha256), "reply_ref requires a pinned dataset");
         ensure!(calibration.tokens > 0, "invalid reply_ref token count");
         ensure!(calibration.method == REPLY_REF_METHOD, "unknown reply_ref method {}", calibration.method);
-        ensure!(calibration.producer.repo == "cuteafd" && is_hex(&calibration.producer.commit, 40),
-            "reply_ref producer must pin a cuteafd commit");
+        ensure!(is_hex(&calibration.producer.commit, 40), "reply_ref producer must pin a cuteafd commit");
         Ok(())
     }
 
@@ -1267,10 +1266,11 @@ mod family_tests {
             "min_rows": 8,
             "calibration": {
                 "dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
-                            "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"},
+                            "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                            "sha256sums_sha256": "b".repeat(64)},
                 "tokens": 1_797_832u64,
                 "method": REPLY_REF_METHOD,
-                "producer": {"repo": "cuteafd", "commit": "e".repeat(40)}
+                "producer": {"commit": "e".repeat(40)}
             }
         })
     }
@@ -1336,7 +1336,8 @@ mod family_tests {
             (Box::new(|r| { r["layers"] = serde_json::json!([]); }), "sorted, unique and nonempty"),
             (Box::new(|r| { r["experts"] = 0.into(); }), "invalid reply_ref geometry"),
             (Box::new(|r| { r["dtype"] = "BF16".into(); }), "reply_ref means are F32"),
-            (Box::new(|r| { r["calibration"]["method"] = "down-input-weighted-mean-v1".into(); }), "unknown reply_ref method"),
+            (Box::new(|r| { r["calibration"]["method"] = "down-input-natural-mean-v1".into(); }), "unknown reply_ref method"),
+            (Box::new(|r| { r["calibration"]["dataset"]["sha256sums_sha256"] = "x".into(); }), "pinned dataset"),
             (Box::new(|r| { r["calibration"]["tokens"] = 0.into(); }), "invalid reply_ref token count"),
             (Box::new(|r| { r["calibration"]["producer"]["commit"] = "abc".into(); }), "pin a cuteafd commit"),
         ];

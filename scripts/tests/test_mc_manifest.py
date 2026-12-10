@@ -160,10 +160,11 @@ def test_resolved_core_identity_is_precision_only(family):
     assert "declared_view()" in settings
 
 
-def _sidecar(root, layers=(1, 2), experts=4, intermediate=8, schema=None):
+def _sidecar(root, layers=(1, 2), experts=4, intermediate=8, metadata=None):
     """A reply-reference sidecar written by hand: per layer F32 [E, I] means and I32 [E] rows."""
     import struct
-    header, payload = {"__metadata__": {"schema": schema or mc.REPLY_REF_SCHEMA}}, b""
+    source = json.loads((FIXTURE / mc.MANIFEST).read_text())["source"]
+    header, payload = {"__metadata__": metadata or mc.reply_ref_metadata(source)}, b""
     for layer in layers:
         mean, rows = mc.reply_ref_tensors(layer)
         for name, dtype, shape, data in ((mean, "F32", [experts, intermediate],
@@ -184,9 +185,9 @@ def _reply_ref(manifest, digest, **changes):
              "source": dict(manifest["source"]), "layers": [1, 2], "experts": 4, "intermediate": 8,
              "dtype": "F32", "min_rows": 8,
              "calibration": {"dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
-                                         "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"},
-                             "tokens": 1000, "method": mc.REPLY_REF_METHOD,
-                             "producer": {"repo": "cuteafd", "commit": "c" * 40}}}
+                                         "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99",
+                                         "sha256sums_sha256": "b" * 64},
+                             "tokens": 1000, "method": mc.REPLY_REF_METHOD, "producer": {"commit": "c" * 40}}}
     entry.update(changes)
     return entry
 
@@ -225,10 +226,12 @@ def test_reply_ref_fails_closed(change, error):
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
-    ("method", "down-input-weighted-mean-v1", "unknown reply_ref method"),
+    ("method", "down-input-natural-mean-v1", "unknown reply_ref method"),
     ("tokens", 0, "invalid reply_ref token count"),
-    ("producer", {"repo": "cuteafd", "commit": "abc"}, "pin a cuteafd commit"),
-    ("dataset", {"repo_id": "", "revision": "x"}, "pinned dataset"),
+    ("producer", {"commit": "abc"}, "pin a cuteafd commit"),
+    ("producer", {"repo": "cuteafd", "commit": "c" * 40}, "expected fields"),
+    ("dataset", {"repo_id": "", "revision": "x", "sha256sums_sha256": "b" * 64}, "pinned dataset"),
+    ("dataset", {"repo_id": "r", "revision": "x"}, "expected fields"),
 ])
 def test_reply_ref_calibration_is_strict(field, value, error):
     manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
@@ -245,9 +248,11 @@ def test_reply_ref_sidecar_bytes_and_geometry_are_bound(tmp_path):
     mc.check_reply_ref_file(tmp_path, entry)
     with pytest.raises(ValueError, match="tensors differ from the manifest geometry"):
         mc.check_reply_ref_file(tmp_path, dict(entry, experts=5))
-    entry = _reply_ref(manifest, _sidecar(tmp_path, schema="cuteafd-reply-ref-v0"))
-    with pytest.raises(ValueError, match="schema mismatch"):
-        mc.check_reply_ref_file(tmp_path, entry)
+    for metadata in ({"schema": mc.REPLY_REF_SCHEMA},
+                     dict(mc.reply_ref_metadata(manifest["source"]), source_revision="f" * 40)):
+        entry = _reply_ref(manifest, _sidecar(tmp_path, metadata=metadata))
+        with pytest.raises(ValueError, match="source metadata mismatch"):
+            mc.check_reply_ref_file(tmp_path, entry)
     data = bytearray((tmp_path / mc.REPLY_REF_FILE).read_bytes())
     data[-1] ^= 1
     (tmp_path / mc.REPLY_REF_FILE).write_bytes(bytes(data))
