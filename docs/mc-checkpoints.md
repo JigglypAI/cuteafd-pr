@@ -121,6 +121,70 @@ Decode multiplies in F32 and casts to BF16. The exporter compares every row
 bitwise with the pinned stock BF16 lookup expression, including signed zero.
 All standard indexes use the original BF16 tables.
 
+### Reply-reference sidecar
+
+The optional top-level `reply_ref` object names one more file of the package,
+`reply-ref-00001-of-00001.safetensors`. That file is its own `reply-ref` stack and
+is listed in no view index, so adding it changes no index, no
+`shared_inventory_sha256` and no view fingerprint. Only `cuteafd-mc.json` changes.
+
+For each routed decoder layer `L` the file holds two tensors:
+
+- `model.layers.L.mlp.experts.reply_ref.down_input_mean`: F32 `[E, I]`, each
+  expert's mean down_proj input (the activated intermediate, such as `act(gate)·up`
+  or Ergo's `relu²(up)`).
+- `model.layers.L.mlp.experts.reply_ref.rows`: I32 `[E]`, the natural row count
+  behind each mean.
+
+The file's `__metadata__` is exactly `{"schema": "cuteafd-reply-ref-v1"}`.
+Nothing is stored per Spark rank. The reply-wire transform derives each rank's
+direction at load as `W_down[:, slice] · mean`, which holds for any slicing.
+
+The means come from the family's source checkpoint (`source` below), not from any
+quant. They are computed once per family by `quantization/reply_ref.py`, so one
+file attaches to every quant made from that source. For example, the GLM Flash
+MUL1 and FITQ packages share one sidecar. The tool runs the MCQ calibration pass
+over source weights on the pinned panel's calibration split. It counts only
+natural top-k routes, with no recovery candidates, no identity rows and no route
+gains. It accumulates in F64 and stores F32. An expert with no rows stores a zero
+mean. MTP layers are not covered.
+
+```json
+"reply_ref": {
+  "schema": "cuteafd-reply-ref-v1",
+  "file": "reply-ref-00001-of-00001.safetensors",
+  "sha256": "<sha256 of the file>",
+  "source": {"repo": "organization/original", "revision": "pinned-commit"},
+  "layers": [1, 2, 3],
+  "experts": 256, "intermediate": 4096, "dtype": "F32", "min_rows": 8,
+  "calibration": {
+    "dataset": {"repo_id": "wrldsuksgo2mars/agentic-quant-panel-v3",
+                "revision": "e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99"},
+    "tokens": 1797832,
+    "method": "down-input-natural-mean-v1",
+    "producer": {"repo": "cuteafd", "commit": "<40-hex commit>"}
+  }
+}
+```
+
+Field rules:
+
+- `source` must equal the manifest's own `source`. That binds the means to the
+  checkpoint the quant was made from.
+- `layers` is the sorted list of covered routed layers.
+- `min_rows` is the producer's threshold. An expert with fewer natural rows takes
+  the weights-only fallback at load.
+- Writers and publication validators accept only these fields. They also check
+  that no view index names the file or any `.reply_ref.` tensor.
+- `check_reply_ref_file` (`scripts/lib/mc_manifest.py`) binds the file's SHA256,
+  schema metadata and per-layer geometry. Writers and `reply_ref.py attach` call
+  it. Discovery never reads the sidecar.
+- The entry is not a `required_features` entry, because it does not change how
+  weights are read.
+- The loader parses it and exposes it as `CheckpointView::reply_ref()`. No engine
+  path reads the file yet.
+- Any schema change becomes `cuteafd-reply-ref-v2`, with no v1 reader kept.
+
 Calibration corpus provenance is not duplicated in `cuteafd-mc.json` (which stays
 strictly discovery/view metadata); it lives in each view's `quantize_config*.json`
 under `provenance` (`dataset`: `{repo_id, revision, sha256sums_sha256}`,
