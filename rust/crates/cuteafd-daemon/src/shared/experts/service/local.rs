@@ -469,6 +469,73 @@ fn spawn_classified_connection<D, F>(
     }
 }
 
+struct SettledRemoteEngramPush {
+    arena: Option<cuteafd_ffi::thp_arena::ThpHostArena>,
+    outcome: cuteafd_core::RemoteEngramAdmissionOutcome,
+    arena_bytes: usize,
+    delivered_bytes: u64,
+    passes_committed: usize,
+}
+
+/// Settles any requested SparkNest Remote Engram host-arena push prior to `ModelAdmissionResponse`
+/// ack across both empty-selection and expert-serving Spark workers, keeping outcome mapping and
+/// warning/rejection behavior identical across both worker paths (Review `#1729 Nit 1`).
+fn settle_remote_engram_push(
+    library: &NativeLibrary,
+    config: &NativeExpertServiceConfig,
+    stream: &mut std::net::TcpStream,
+    remote_engram: Option<cuteafd_transport::worker_selection::RemoteEngramSelection>,
+    worker_role: &'static str,
+) -> Result<SettledRemoteEngramPush> {
+    let Some(engram) = remote_engram.filter(|engram| engram.push_host_arena) else {
+        return Ok(SettledRemoteEngramPush {
+            arena: None,
+            outcome: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            arena_bytes: 0,
+            delivered_bytes: 0,
+            passes_committed: 0,
+        });
+    };
+    // Settle the SparkNest push group AND convert to `ThpHostArena` BEFORE
+    // acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
+    let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
+        super::push::load_remote_engram_host_arena(library, config, engram, stream)
+    });
+    match pushed {
+        Ok(super::push::RemoteEngramPushOutcome::Accepted {
+            arena,
+            arena_bytes,
+            delivered_bytes,
+            passes_committed,
+        }) => Ok(SettledRemoteEngramPush {
+            arena: Some(arena),
+            outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Accepted,
+            arena_bytes,
+            delivered_bytes,
+            passes_committed,
+        }),
+        Ok(super::push::RemoteEngramPushOutcome::Declined { reason }) => {
+            tracing::warn!(
+                rank = config.rank,
+                worker_role,
+                %reason,
+                "Spark worker Remote Engram host-arena push declined cleanly; continuing without prepopulated arena"
+            );
+            Ok(SettledRemoteEngramPush {
+                arena: None,
+                outcome: cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason },
+                arena_bytes: 0,
+                delivered_bytes: 0,
+                passes_committed: 0,
+            })
+        }
+        Err(error) => {
+            let _ = cuteafd_transport::worker_selection::reject_worker_selection(stream, &error);
+            Err(error)
+        }
+    }
+}
+
 fn run_empty_selection(
     listener: TcpListener,
     rank: usize,
@@ -900,53 +967,18 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     return Err(error);
                 }
             };
-            let (prepop_engram, remote_engram_bytes, remote_engram_delivered_bytes, remote_engram_passes) =
-                if let Some(engram) = selection
-                    .remote_engram()
-                    .filter(|engram| engram.push_host_arena)
-                {
-                    // Settle the SparkNest push group AND convert to `ThpHostArena` BEFORE
-                    // acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
-                    let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
-                        super::push::load_remote_engram_host_arena(
-                            &library,
-                            &config,
-                            engram,
-                            &mut stream,
-                        )
-                    });
-                    match pushed {
-                        Ok(super::push::RemoteEngramPushOutcome::Accepted {
-                            arena,
-                            arena_bytes,
-                            delivered_bytes,
-                            passes_committed,
-                        }) => {
-                            report.remote_engram =
-                                cuteafd_core::RemoteEngramAdmissionOutcome::Accepted;
-                            (Some(arena), arena_bytes, delivered_bytes, passes_committed)
-                        }
-                        Ok(super::push::RemoteEngramPushOutcome::Declined { reason }) => {
-                            tracing::warn!(
-                                rank = config.rank,
-                                %reason,
-                                "Spark empty worker Remote Engram host-arena push declined cleanly; continuing without prepopulated arena"
-                            );
-                            report.remote_engram =
-                                cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason };
-                            (None, 0, 0, 0)
-                        }
-                        Err(error) => {
-                            let _ = cuteafd_transport::worker_selection::reject_worker_selection(
-                                &mut stream,
-                                &error,
-                            );
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    (None, 0, 0, 0)
-                };
+            let settled_engram = settle_remote_engram_push(
+                &library,
+                &config,
+                &mut stream,
+                selection.remote_engram(),
+                "empty",
+            )?;
+            report.remote_engram = settled_engram.outcome;
+            let prepop_engram = settled_engram.arena;
+            let remote_engram_bytes = settled_engram.arena_bytes;
+            let remote_engram_delivered_bytes = settled_engram.delivered_bytes;
+            let remote_engram_passes = settled_engram.passes_committed;
             let installed = match cuteafd_transport::worker_selection::InstalledModelAdmission::new(
                 config.rank,
                 selection,
@@ -1221,52 +1253,18 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 return Err(error);
             }
         };
-        let (prepop_engram, remote_engram_bytes, remote_engram_delivered_bytes, remote_engram_passes) =
-            if let Some(engram) = selection
-                .remote_engram()
-                .filter(|engram| engram.push_host_arena)
-            {
-                // Settle the SparkNest push group AND convert to `ThpHostArena` BEFORE
-                // acknowledging `ModelAdmissionResponse` (Review #1714 (1)).
-                let pushed = super::push::catch_startup("Remote Engram host-arena push", || {
-                    super::push::load_remote_engram_host_arena(
-                        &library,
-                        &config,
-                        engram,
-                        &mut stream,
-                    )
-                });
-                match pushed {
-                    Ok(super::push::RemoteEngramPushOutcome::Accepted {
-                        arena,
-                        arena_bytes,
-                        delivered_bytes,
-                        passes_committed,
-                    }) => {
-                        report.remote_engram = cuteafd_core::RemoteEngramAdmissionOutcome::Accepted;
-                        (Some(arena), arena_bytes, delivered_bytes, passes_committed)
-                    }
-                    Ok(super::push::RemoteEngramPushOutcome::Declined { reason }) => {
-                        tracing::warn!(
-                            rank = config.rank,
-                            %reason,
-                            "Spark expert worker Remote Engram host-arena push declined cleanly; continuing without prepopulated arena"
-                        );
-                        report.remote_engram =
-                            cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason };
-                        (None, 0, 0, 0)
-                    }
-                    Err(error) => {
-                        let _ = cuteafd_transport::worker_selection::reject_worker_selection(
-                            &mut stream,
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                }
-            } else {
-                (None, 0, 0, 0)
-            };
+        let settled_engram = settle_remote_engram_push(
+            &library,
+            &config,
+            &mut stream,
+            selection.remote_engram(),
+            "expert",
+        )?;
+        report.remote_engram = settled_engram.outcome;
+        let prepop_engram = settled_engram.arena;
+        let remote_engram_bytes = settled_engram.arena_bytes;
+        let remote_engram_delivered_bytes = settled_engram.delivered_bytes;
+        let remote_engram_passes = settled_engram.passes_committed;
         let installed = match cuteafd_transport::worker_selection::InstalledModelAdmission::new(
             config.rank,
             selection,

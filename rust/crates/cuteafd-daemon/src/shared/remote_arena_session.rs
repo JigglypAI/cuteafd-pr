@@ -346,31 +346,18 @@ impl SparkEngramServingSession<NativeRemoteArenaBackend> {
             Ok(peers) => peers,
             Err(err) => return SparkEngramAttachOutcome::Fatal(err),
         };
-        let setup_rdma = || -> Result<Arc<NativeArenaContext>> {
+        let setup_rdma = || -> Result<(
+            Arc<NativeRemoteArenaInitiatorDriver>,
+            Arc<NativeArenaRegistrar>,
+            Option<Arc<NativeArenaContext>>,
+        )> {
             let selection = resolve_coordinator_rdma_selection(peers)?;
-            NativeArenaContext::open(library, selection)
-                .context("opening coordinator RemoteArena RDMA context for Remote Engram")
+            let ctx = NativeArenaContext::open(library, selection)
+                .context("opening coordinator RemoteArena RDMA context for Remote Engram")?;
+            let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
+            let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&ctx)));
+            Ok((driver, registrar, Some(ctx)))
         };
-        let ctx = match setup_rdma() {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                let reason = format!("{err:#}");
-                return match release_remote_arena_peers_with_deadline(
-                    &control_peers,
-                    RemoteArenaOwner::Engram,
-                    &reason,
-                    true,
-                    POST_COMMIT_RELEASE_DEADLINE,
-                ) {
-                    Ok(()) => SparkEngramAttachOutcome::DeclinedAndReleased { reason },
-                    Err(release_err) => SparkEngramAttachOutcome::Fatal(err.context(format!(
-                        "incomplete discard_prepopulated release after coordinator RDMA setup failure: {release_err}"
-                    ))),
-                };
-            }
-        };
-        let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
-        let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&ctx)));
         let tables_provider = || -> Result<[EngramTable; 2]> {
             // SAFETY: checkpoint files remain immutable for the duration of fill.
             Ok([
@@ -378,22 +365,78 @@ impl SparkEngramServingSession<NativeRemoteArenaBackend> {
                 unsafe { catalog.map_engram(ENGRAM_LAYERS[1] as usize)? },
             ])
         };
-        Self::attach_with_driver_outcome(
-            driver,
-            registrar,
-            Some(ctx),
+        Self::attach_with_rdma_setup(
             &control_peers,
             completed,
+            setup_rdma,
             tables_provider,
             timeout,
+            POST_COMMIT_RELEASE_DEADLINE,
         )
     }
 }
 
 impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
-    /// Generic attachment shared by production `NativeRemoteArenaInitiatorDriver` and fast
-    /// loopback CPU tests over `MockControlFabric`, returning the typed
-    /// [`SparkEngramAttachOutcome`].
+    /// Runs coordinator RDMA setup before delegating to [`Self::attach_with_driver_outcome_with_rollback_timeout`].
+    ///
+    /// Coordinator-local RDMA setup failures (`resolve_coordinator_rdma_selection` /
+    /// `NativeArenaContext::open`) are NEVER Spark-side refusals: we issue best-effort
+    /// `RemoteArenaRelease { owner: Engram, discard_prepopulated: true }` across all control peers
+    /// so prepopulated Spark arenas do not leak, then ALWAYS return [`SparkEngramAttachOutcome::Fatal`]
+    /// so `ENGRAM_PLACEMENT=auto` fails closed rather than silently falling back (Review `#1729 Important #2`).
+    fn attach_with_rdma_setup<D, R>(
+        control_peers: &[SparkControlPeer],
+        completed: CompletedEngramAdmission,
+        setup_rdma: impl FnOnce() -> Result<(Arc<D>, Arc<R>, Option<Arc<NativeArenaContext>>)>,
+        open_fill_tables: impl FnOnce() -> Result<[EngramTable; 2]>,
+        timeout: Duration,
+        rollback_timeout: Duration,
+    ) -> SparkEngramAttachOutcome<B>
+    where
+        D: RemoteArenaInitiatorDriver<Backend = B> + 'static,
+        R: ArenaRegistrar + 'static,
+    {
+        match completed {
+            CompletedEngramAdmission::Inactive => return SparkEngramAttachOutcome::Inactive,
+            CompletedEngramAdmission::Declined { reason } => {
+                return SparkEngramAttachOutcome::DeclinedAndReleased { reason };
+            }
+            CompletedEngramAdmission::SparkNestPushed { .. }
+            | CompletedEngramAdmission::CoordinatorRdmaWrite { .. } => {}
+        }
+        let (driver, registrar, native_ctx) = match setup_rdma() {
+            Ok(ready) => ready,
+            Err(err) => {
+                let reason = format!("{err:#}");
+                if let Err(release_err) = release_remote_arena_peers_with_deadline(
+                    control_peers,
+                    RemoteArenaOwner::Engram,
+                    &reason,
+                    true,
+                    rollback_timeout,
+                ) {
+                    return SparkEngramAttachOutcome::Fatal(err.context(format!(
+                        "incomplete discard_prepopulated release after coordinator RDMA setup failure: {release_err}"
+                    )));
+                }
+                return SparkEngramAttachOutcome::Fatal(err);
+            }
+        };
+        Self::attach_with_driver_outcome_with_rollback_timeout(
+            driver,
+            registrar,
+            native_ctx,
+            control_peers,
+            completed,
+            open_fill_tables,
+            timeout,
+            rollback_timeout,
+        )
+    }
+
+    /// Generic attachment shared by fast loopback CPU tests over `MockControlFabric`, returning
+    /// the typed [`SparkEngramAttachOutcome`].
+    #[cfg(test)]
     pub(crate) fn attach_with_driver_outcome<D, R>(
         driver: Arc<D>,
         registrar: Arc<R>,
@@ -1539,7 +1582,7 @@ mod tests {
     }
 
     /// RFC #570 PR 1b named test #3 (Review `#1714 (2)`):
-    /// 1. `SparkNestPushed` attach-path failure (`remote_arena_session.rs:288-297`) when rank 1
+    /// 1. `SparkNestPushed` attach-path failure (`attach_engram_serving_pushed`) when rank 1
     ///    refuses `RemoteArenaStart(Engram, SparkNestPush)` triggers the discard rollback guard
     ///    sending `RemoteArenaRelease { owner: Engram, discard_prepopulated: true }` across ALL
     ///    ranks -> rank 0's `prepopulated_engram` THP arena is completely unmapped (`0` bytes
@@ -1547,7 +1590,7 @@ mod tests {
     /// 2. Non-recoverable wire error (wrong `worker_session_id`) returns `Fatal`, never
     ///    `DeclinedAndReleased`.
     #[test]
-    fn sparknest_post_push_ract_abort_discard_prepopulated_unmaps_all_ranks() {
+    fn sparknest_attach_refusal_discard_prepopulated_unmaps_all_ranks() {
         use cuteafd_ffi::thp_arena::unregistered_thp_bytes;
 
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
@@ -1569,8 +1612,9 @@ mod tests {
             &SyntheticThpSystem,
         )
         .unwrap();
-        // Rank 0 holds its pushed THP arena; rank 1 lacks a prepopulated arena so RACT Phase 1
-        // refuses rank 1 and aborts rank 0 (which restores prepop0 until the discard guard runs!).
+        // Rank 0 holds its pushed THP arena; rank 1 lacks a prepopulated arena so RemoteArena
+        // control Phase 1 (`RemoteArenaStart`) refuses rank 1 and aborts rank 0 (which restores
+        // prepop0 until the discard guard runs!).
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
             7300,
@@ -1619,7 +1663,7 @@ mod tests {
                 );
             }
             SparkEngramAttachOutcome::Attached(_) => {
-                panic!("expected DeclinedAndReleased when rank 1 refuses SparkNestPush RACT")
+                panic!("expected DeclinedAndReleased when rank 1 refuses RemoteArenaStart(SparkNestPush)")
             }
             SparkEngramAttachOutcome::Inactive => panic!("unexpected Inactive"),
             SparkEngramAttachOutcome::Fatal(err) => {
@@ -1853,7 +1897,7 @@ mod tests {
                             rank: 1,
                             owner: RemoteArenaOwner::Engram,
                             reason: cuteafd_core::remote_arena::RemoteArenaRefusal::RegistrationFailed {
-                                detail: "simulated rank 1 RACT refusal".into(),
+                                detail: "simulated rank 1 RemoteArenaStart refusal".into(),
                             },
                         },
                     );
@@ -2122,6 +2166,181 @@ mod tests {
             assert_eq!(fabric.live_remote_mr_count(), 0);
             drop(s0);
             drop(s1);
+        }
+    }
+
+    /// Review #1729 Important #2: coordinator-local RDMA setup failure
+    /// (`resolve_coordinator_rdma_selection` / `NativeArenaContext::open`) MUST issue
+    /// `RemoteArenaRelease { owner: Engram, discard_prepopulated: true }` across all Spark ranks
+    /// AND return `SparkEngramAttachOutcome::Fatal` (NEVER `DeclinedAndReleased`) for BOTH
+    /// `SparkNestPushed` and `CoordinatorRdmaWrite` plans so `ENGRAM_PLACEMENT=auto` never
+    /// silently falls back on a coordinator-local RDMA failure.
+    #[test]
+    fn coordinator_local_rdma_setup_failure_discards_prepopulated_and_returns_fatal() {
+        use cuteafd_ffi::thp_arena::unregistered_thp_bytes;
+
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let col_rows = 1200u64;
+        let layer_cols = [col_rows, col_rows];
+        let col_map = EngramColumnMap::from_layer_columns(
+            &[&layer_cols[..], &layer_cols[..]],
+            ENGRAM_FP8_ROW_BYTES,
+            2,
+        )
+        .unwrap();
+        let rank_bytes = col_map.per_rank_arena_bytes();
+        let thp_before = unregistered_thp_bytes();
+
+        // --- Subcase 1: `SparkNestPushed` with live prepopulated THP arenas on both ranks ---
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )
+            .unwrap();
+            let prepop1 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )
+            .unwrap();
+            assert_eq!(unregistered_thp_bytes(), thp_before + 2 * rank_bytes as u64);
+
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7900,
+                fabric.responder_driver(0, false),
+                Some(prepop0),
+            )));
+            let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                1,
+                7901,
+                fabric.responder_driver(1, false),
+                Some(prepop1),
+            )));
+            assert!(s0.host.has_prepopulated_engram());
+            assert!(s1.host.has_prepopulated_engram());
+
+            let peers = [
+                SparkControlPeer {
+                    rank: 0,
+                    addr: s0.addr,
+                    worker_session_id: 7900,
+                },
+                SparkControlPeer {
+                    rank: 1,
+                    addr: s1.addr,
+                    worker_session_id: 7901,
+                },
+            ];
+
+            let outcome = SparkEngramServingSession::<
+                cuteafd_transport::remote_arena::control::test_fabric::MockFabricBackend,
+            >::attach_with_rdma_setup(
+                &peers,
+                CompletedEngramAdmission::SparkNestPushed {
+                    column_map: col_map.clone(),
+                },
+                || -> Result<(
+                    Arc<cuteafd_transport::remote_arena::control::test_fabric::MockInitiatorDriver>,
+                    Arc<cuteafd_transport::remote_arena::control::test_fabric::MockInitiatorDriver>,
+                    Option<Arc<NativeArenaContext>>,
+                )> {
+                    anyhow::bail!("simulated coordinator RoCEv2 RDMA context open failure")
+                },
+                || unreachable!("SparkNestPushed must not open fill tables"),
+                Duration::from_secs(5),
+                POST_COMMIT_RELEASE_DEADLINE,
+            );
+            match outcome {
+                SparkEngramAttachOutcome::Fatal(err) => {
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains("simulated coordinator RoCEv2 RDMA context open failure"),
+                        "expected coordinator RDMA error in Fatal outcome, got: {msg}"
+                    );
+                }
+                SparkEngramAttachOutcome::DeclinedAndReleased { reason } => {
+                    panic!(
+                        "coordinator-local RDMA setup failure MUST NEVER return DeclinedAndReleased: {reason}"
+                    )
+                }
+                SparkEngramAttachOutcome::Attached(_) | SparkEngramAttachOutcome::Inactive => {
+                    panic!("expected Fatal on coordinator-local RDMA setup failure")
+                }
+            }
+
+            assert!(
+                !s0.host.has_prepopulated_engram(),
+                "rank 0 prepopulated THP arena must be discarded on coordinator RDMA setup failure"
+            );
+            assert!(
+                !s1.host.has_prepopulated_engram(),
+                "rank 1 prepopulated THP arena must be discarded on coordinator RDMA setup failure"
+            );
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "all prepopulated THP bytes must be unmapped before returning Fatal"
+            );
+            drop(s0);
+            drop(s1);
+        }
+
+        // --- Subcase 2: `CoordinatorRdmaWrite` plan also returns Fatal (never DeclinedAndReleased) ---
+        {
+            let fabric = MockControlFabric::new();
+            let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7910,
+                fabric.responder_driver(0, false),
+                None,
+            )));
+            let peers = [SparkControlPeer {
+                rank: 0,
+                addr: s0.addr,
+                worker_session_id: 7910,
+            }];
+            let plan = EngramFillCoordinatorPlan {
+                route: EngramFillRoute::CoordinatorRdmaWrite {
+                    reason: "non-SparkNest coordinator RDMA failure test".into(),
+                },
+                column_map: col_map,
+                push_plan: None,
+            };
+            let outcome = SparkEngramServingSession::<
+                cuteafd_transport::remote_arena::control::test_fabric::MockFabricBackend,
+            >::attach_with_rdma_setup(
+                &peers,
+                CompletedEngramAdmission::CoordinatorRdmaWrite { plan },
+                || -> Result<(
+                    Arc<cuteafd_transport::remote_arena::control::test_fabric::MockInitiatorDriver>,
+                    Arc<cuteafd_transport::remote_arena::control::test_fabric::MockInitiatorDriver>,
+                    Option<Arc<NativeArenaContext>>,
+                )> {
+                    anyhow::bail!("simulated coordinator RDMA route mismatch")
+                },
+                || unreachable!("must fail before opening fill tables"),
+                Duration::from_secs(5),
+                POST_COMMIT_RELEASE_DEADLINE,
+            );
+            match outcome {
+                SparkEngramAttachOutcome::Fatal(err) => {
+                    let msg = format!("{err:#}");
+                    assert!(msg.contains("simulated coordinator RDMA route mismatch"), "{msg}");
+                }
+                SparkEngramAttachOutcome::DeclinedAndReleased { reason } => {
+                    panic!(
+                        "CoordinatorRdmaWrite local RDMA setup failure MUST NEVER return DeclinedAndReleased: {reason}"
+                    )
+                }
+                SparkEngramAttachOutcome::Attached(_) | SparkEngramAttachOutcome::Inactive => {
+                    panic!("expected Fatal on CoordinatorRdmaWrite local RDMA setup failure")
+                }
+            }
+            drop(s0);
         }
     }
 }

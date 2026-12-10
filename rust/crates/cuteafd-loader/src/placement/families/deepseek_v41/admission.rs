@@ -878,6 +878,7 @@ pub fn resolve_engram_placement_for_spark_plan(
     mapped: &crate::formats::mapped_preload::MappedPlacement,
     spark_plan: &cuteafd_core::remote_arena::SparkRemoteArenaPlan,
     engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+    unavailable_reason: Option<&str>,
 ) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
     let spark_ranks = spark_plan.per_rank_remaining_bytes.len();
     match &spark_plan.engram {
@@ -887,7 +888,7 @@ pub fn resolve_engram_placement_for_spark_plan(
             mapped,
             spark_ranks,
             engram_commit,
-            None,
+            unavailable_reason,
         ),
         cuteafd_core::remote_arena::SparkEngramPlan::Insufficient { .. } => {
             let reason = spark_plan.engram_unavailable_reason();
@@ -1402,27 +1403,14 @@ impl HostFacts {
                     &column_map,
                     REMOTE_ARENA_DMABUF_ALIGN as u64,
                 )?;
-                let decision = match &plan.engram {
-                    cuteafd_core::remote_arena::SparkEngramPlan::Granted { .. } => {
-                        resolve_engram_placement(
-                            engram_placement,
-                            engram_warm,
-                            &mapped,
-                            sparks,
-                            spark_commit,
-                            unavailable_reason,
-                        )?
-                    }
-                    cuteafd_core::remote_arena::SparkEngramPlan::Insufficient { .. } => {
-                        resolve_engram_placement_for_spark_plan(
-                            engram_placement,
-                            engram_warm,
-                            &mapped,
-                            &plan,
-                            spark_commit,
-                        )?
-                    }
-                };
+                let decision = resolve_engram_placement_for_spark_plan(
+                    engram_placement,
+                    engram_warm,
+                    &mapped,
+                    &plan,
+                    spark_commit,
+                    unavailable_reason,
+                )?;
                 (Some(plan), decision)
             }
             _ => {
@@ -3431,6 +3419,7 @@ mod measured_adoption_tests {
                 &unpreloaded,
                 &plan,
                 Some(&commit),
+                None,
             )
             .unwrap();
             assert_eq!(auto.resolved, ResolvedEngramPlacement::Spark);
@@ -3440,6 +3429,7 @@ mod measured_adoption_tests {
                 &unpreloaded,
                 &plan,
                 Some(&commit),
+                None,
             )
             .unwrap();
             assert_eq!(explicit.resolved, ResolvedEngramPlacement::Spark);
@@ -3481,6 +3471,7 @@ mod measured_adoption_tests {
             &tight_plan,
             // Even a stale Commit must be ignored because HostCache-first admission left Engram short.
             Some(&commit),
+            None,
         )
         .unwrap();
         assert_eq!(auto_fallback.resolved, ResolvedEngramPlacement::Local);
@@ -3492,6 +3483,7 @@ mod measured_adoption_tests {
             &unpreloaded,
             &tight_plan,
             Some(&commit),
+            None,
         )
         .unwrap_err();
         let msg = format!("{spark_refused:#}");
@@ -3524,6 +3516,7 @@ mod measured_adoption_tests {
             &unpreloaded,
             &zero_kv_plan,
             Some(&commit),
+            None,
         )
         .unwrap();
         assert_eq!(zero_kv_decision.resolved, ResolvedEngramPlacement::Spark);

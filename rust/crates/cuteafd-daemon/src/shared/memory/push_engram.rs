@@ -1123,13 +1123,20 @@ mod tests {
                         })
                         .collect();
 
-                    let coord_outcome = drive_spark_host_push_outcome(
-                        &PushClient::default(),
-                        plan.push_plan()?,
-                        4,
-                        |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                    )?;
-                    match coord_outcome {
+                    let coord_result = plan.push_plan().and_then(|push_plan| {
+                        drive_spark_host_push_outcome(
+                            &PushClient::default(),
+                            push_plan,
+                            4,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    });
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    match coord_result? {
                         EngramHostPushOutcome::Declined { reason, .. } => {
                             assert!(
                                 reason.contains("rank 1") && reason.contains("allocate 2 MiB THP"),
@@ -1140,12 +1147,7 @@ mod tests {
                             bail!("expected group decline when rank 1 THP allocation fails");
                         }
                     }
-
-                    let mut out = Vec::with_capacity(4);
-                    for w in workers {
-                        out.push(w.join().expect("worker panicked")?);
-                    }
-                    Ok(out)
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
                 })?;
 
             for (rank, outcome) in worker_outcomes.into_iter().enumerate() {
@@ -1233,13 +1235,21 @@ mod tests {
                         })
                         .collect();
 
-                    let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
-                    let coord_outcome = drive_spark_host_push_outcome(
-                        &coord_client,
-                        plan.push_plan()?,
-                        2,
-                        |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                    )?;
+                    let coord_result = (|| -> Result<_> {
+                        let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                        drive_spark_host_push_outcome(
+                            &coord_client,
+                            plan.push_plan()?,
+                            2,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    })();
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    let coord_outcome = coord_result?;
                     assert!(
                         matches!(
                             coord_outcome,
@@ -1250,11 +1260,7 @@ mod tests {
                         ),
                         "expected pass-2 Scales group decline, got {coord_outcome:?}"
                     );
-                    let mut out = Vec::with_capacity(2);
-                    for w in workers {
-                        out.push(w.join().expect("worker panicked")?);
-                    }
-                    Ok(out)
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
                 })?;
             hub.join().expect("hub panicked")?;
 
@@ -1365,14 +1371,21 @@ mod tests {
                         })
                         .collect();
 
-                    let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
-                    let coord_outcome = drive_spark_host_push_outcome(
-                        &coord_client,
-                        plan.push_plan()?,
-                        2,
-                        |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                    )?;
-                    match coord_outcome {
+                    let coord_result = (|| -> Result<_> {
+                        let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                        drive_spark_host_push_outcome(
+                            &coord_client,
+                            plan.push_plan()?,
+                            2,
+                            |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                        )
+                    })();
+                    drop(coord_streams);
+                    let worker_results: Vec<_> = workers
+                        .into_iter()
+                        .map(|w| w.join().expect("worker panicked"))
+                        .collect();
+                    match coord_result? {
                         EngramHostPushOutcome::Declined { kind, reason, .. } => {
                             assert_eq!(kind, EngramPushPassKind::Scales);
                             assert!(
@@ -1384,12 +1397,7 @@ mod tests {
                             bail!("final-pass into_thp failure must abort the push group");
                         }
                     }
-
-                    let mut out = Vec::with_capacity(2);
-                    for w in workers {
-                        out.push(w.join().expect("worker panicked")?);
-                    }
-                    Ok(out)
+                    worker_results.into_iter().collect::<Result<Vec<_>>>()
                 })?;
             hub.join().expect("hub panicked")?;
 
@@ -1473,8 +1481,14 @@ mod tests {
                                 slots,
                                 slot_bytes,
                                 move |delivered| {
-                                    let expected_bytes =
-                                        if rank == 1 { rank_used + 264 } else { rank_used };
+                                    // Perturb rank 1's expected delivered byte count by one FP8 row
+                                    // (any nonzero delta triggers the final-pass verification mismatch).
+                                    const MISMATCH_DELTA_BYTES: u64 = ENGRAM_FP8_ROW_BYTES as u64;
+                                    let expected_bytes = if rank == 1 {
+                                        rank_used + MISMATCH_DELTA_BYTES
+                                    } else {
+                                        rank_used
+                                    };
                                     ensure!(
                                         delivered.delivered_bytes() == expected_bytes,
                                         "Spark rank {rank} Remote Engram delivered {} B differs from planned {expected_bytes} B",
@@ -1487,14 +1501,21 @@ mod tests {
                     })
                     .collect();
 
-                let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
-                let coord_outcome = drive_spark_host_push_outcome(
-                    &coord_client,
-                    plan.push_plan()?,
-                    2,
-                    |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
-                )?;
-                match coord_outcome {
+                let coord_result = (|| -> Result<_> {
+                    let coord_client = PushClient::at(socket.clone(), Duration::from_secs(5))?;
+                    drive_spark_host_push_outcome(
+                        &coord_client,
+                        plan.push_plan()?,
+                        2,
+                        |_kind, prepare| coordinate_outcome(&mut coord_streams, prepare),
+                    )
+                })();
+                drop(coord_streams);
+                let worker_results: Vec<_> = workers
+                    .into_iter()
+                    .map(|w| w.join().expect("worker panicked"))
+                    .collect();
+                match coord_result? {
                     EngramHostPushOutcome::Declined { reason, .. } => {
                         assert!(
                             reason.contains("rank 1") && reason.contains("differs from planned"),
@@ -1505,8 +1526,8 @@ mod tests {
                         bail!("final-pass delivered-byte mismatch must abort the push group");
                     }
                 }
-                for w in workers {
-                    let outcome = w.join().expect("worker panicked")?;
+                for outcome in worker_results {
+                    let outcome = outcome?;
                     assert!(
                         matches!(outcome, HostArenaPassOutcome::Aborted { .. }),
                         "every rank must abort and drop its ThpHostArena when rank 1 fails final-pass byte verification"

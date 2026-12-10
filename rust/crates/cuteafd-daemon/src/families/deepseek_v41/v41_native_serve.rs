@@ -907,13 +907,20 @@ fn worker(
             "local RTX experts ready");
     }
     if let Some(pending) = spark_admission {
-        let outcome = complete_spark_engram_admission(
-            std::sync::Arc::clone(&lib),
-            &args.peers,
-            pending,
-            &catalog,
+        // When `pool.host.spark_engram_active` is true, `spark_admission` was already consumed
+        // before `engram_pipeline` above; any remaining handle here completes Spark routed-expert
+        // and/or Spark HostCache admission only (no Remote Engram attach).
+        ensure!(
+            !pool.host.spark_engram_active,
+            "Spark admission still pending while Spark Engram is active"
         );
-        let _ = resolve_live_spark_engram_outcome(&mut pool, outcome)?;
+        ensure!(
+            matches!(
+                pending.wait_with_engram_admission()?,
+                crate::shared::placement::CompletedEngramAdmission::Inactive
+            ),
+            "Spark admission returned active Remote Engram while admission kept Engram local"
+        );
     }
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each

@@ -318,7 +318,7 @@ impl SparkAdmission {
             AdmissionWait::Push(PushAdmissionDriver { cancel, thread: Some(std::thread::spawn(move || {
                 let mut pending = pending;
                 if let Some(snapshot) = snapshot {
-                    pending.push_weights(streams, |offers| {
+                    if let Err(err) = pending.push_weights(streams, |offers| {
                         if let Some(layers) = qwen4moe.clone() {
                             return super::memory::push_qwen4moe::prepare(&snapshot, layers, &assignments, offers);
                         }
@@ -338,39 +338,38 @@ impl SparkAdmission {
                         } else {
                             super::memory::push_native::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
                         }
-                    })?;
-                }
-                let mut push_declined_reason: Option<String> = None;
-                if let Some(engram_plan) = engram_push_plan {
-                    let client = cuteafd_loader::push_load::PushClient::default();
-                    let push_plan = engram_plan.push_plan()?;
-                    match super::memory::push_engram::drive_spark_host_push_outcome(
-                        &client,
-                        push_plan,
-                        engram_plan.column_map.num_ranks(),
-                        |_kind, prepare| pending.push_host_arena_pass(prepare),
-                    )? {
-                        super::memory::push_engram::EngramHostPushOutcome::Committed(report) => {
-                            tracing::info!(
-                                encoding = ?report.encoding,
-                                interleaved = report.interleaved,
-                                passes = ?report.passes_committed,
-                                total_bytes = report.total_bytes,
-                                per_rank_bytes = ?report.per_rank_bytes,
-                                "Remote Engram SparkNest host-arena push committed across all Spark ranks"
-                            );
-                        }
-                        super::memory::push_engram::EngramHostPushOutcome::Declined {
-                            reason, ..
-                        } => {
-                            // Workers already dropped/unmapped their host arenas before ack;
-                            // continue to `pending.wait()` so every rank's `ModelAdmissionResponse`
-                            // (`remote_engram: Declined`) is reconciled cleanly!
-                            push_declined_reason = Some(reason);
-                        }
+                    }) {
+                        return PushDriverWaitResult::Failed {
+                            error: err,
+                            engram_push_started: false,
+                            accepted_ranks: Vec::new(),
+                            reported_ranks: std::collections::BTreeSet::new(),
+                        };
                     }
                 }
-                Ok((pending.wait()?, push_declined_reason))
+                if let Some(engram_plan) = engram_push_plan {
+                    let client = cuteafd_loader::push_load::PushClient::default();
+                    let push_plan = match engram_plan.push_plan() {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            return PushDriverWaitResult::Failed {
+                                error: err,
+                                engram_push_started: false,
+                                accepted_ranks: Vec::new(),
+                                reported_ranks: std::collections::BTreeSet::new(),
+                            };
+                        }
+                    };
+                    return finish_engram_push_and_wait(pending, |pending| {
+                        super::memory::push_engram::drive_spark_host_push_outcome(
+                            &client,
+                            push_plan,
+                            engram_plan.column_map.num_ranks(),
+                            |_kind, prepare| pending.push_host_arena_pass(prepare),
+                        )
+                    });
+                }
+                finish_plain_admission_wait(pending, false)
             })) })
         } else {
             // Callers add coordinator ranks only when this admission pushes.
@@ -390,14 +389,131 @@ impl SparkAdmission {
     }
 }
 
+/// Bounded probe window for recovering already-acknowledged `worker_selection_ready` replies
+/// after a push-driver or partial-wait failure so accepted Remote Engram arenas can be released.
+const ENGRAM_CLEANUP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy)]
+struct EngramCleanupCandidate {
+    rank: usize,
+    worker_session_id: Option<u64>,
+}
+
+enum PushDriverWaitResult {
+    Completed {
+        reports: Vec<ModelAdmissionResponse>,
+        push_declined_reason: Option<String>,
+    },
+    Failed {
+        error: anyhow::Error,
+        engram_push_started: bool,
+        accepted_ranks: Vec<EngramCleanupCandidate>,
+        reported_ranks: std::collections::BTreeSet<usize>,
+    },
+}
+
+impl PushDriverWaitResult {
+    fn from_partial_failure(
+        error: anyhow::Error,
+        engram_push_started: bool,
+        replies: Vec<cuteafd_transport::worker_selection::RankAdmissionReply>,
+    ) -> Self {
+        let mut reported_ranks = std::collections::BTreeSet::new();
+        let mut accepted_ranks = Vec::new();
+        for reply in replies {
+            reported_ranks.insert(reply.rank);
+            if reply.report.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::Accepted {
+                accepted_ranks.push(EngramCleanupCandidate {
+                    rank: reply.rank,
+                    worker_session_id: reply.worker_session_id,
+                });
+            }
+        }
+        Self::Failed {
+            error,
+            engram_push_started,
+            accepted_ranks,
+            reported_ranks,
+        }
+    }
+}
+
+fn finish_plain_admission_wait(
+    pending: cuteafd_transport::worker_selection::PendingModelAdmission,
+    engram_push_started: bool,
+) -> PushDriverWaitResult {
+    match pending.wait_with_partial_replies() {
+        Ok(reports) => PushDriverWaitResult::Completed {
+            reports,
+            push_declined_reason: None,
+        },
+        Err((error, partial_replies)) => {
+            PushDriverWaitResult::from_partial_failure(error, engram_push_started, partial_replies)
+        }
+    }
+}
+
+fn finish_engram_push_and_wait(
+    mut pending: cuteafd_transport::worker_selection::PendingModelAdmission,
+    drive_engram_push: impl FnOnce(
+        &mut cuteafd_transport::worker_selection::PendingModelAdmission,
+    ) -> Result<super::memory::push_engram::EngramHostPushOutcome>,
+) -> PushDriverWaitResult {
+    let push_declined_reason = match drive_engram_push(&mut pending) {
+        Ok(super::memory::push_engram::EngramHostPushOutcome::Committed(report)) => {
+            tracing::info!(
+                encoding = ?report.encoding,
+                interleaved = report.interleaved,
+                passes = ?report.passes_committed,
+                total_bytes = report.total_bytes,
+                per_rank_bytes = ?report.per_rank_bytes,
+                "Remote Engram SparkNest host-arena push committed across all Spark ranks"
+            );
+            None
+        }
+        Ok(super::memory::push_engram::EngramHostPushOutcome::Declined { reason, .. }) => {
+            // Workers already dropped/unmapped their host arenas before ack;
+            // continue to `pending.wait()` so every rank's `ModelAdmissionResponse`
+            // (`remote_engram: Declined`) is reconciled cleanly!
+            Some(reason)
+        }
+        Err(push_err) => {
+            // Push driver failed after Engram push started: drain any ranks that already
+            // acknowledged `Accepted` before propagating `push_err` so the caller releases their
+            // prepopulated THP arenas (Review #1729 Important #1).
+            let replies = pending.collect_ready_replies_bounded(
+                ENGRAM_CLEANUP_PROBE_TIMEOUT
+                    .min(cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE),
+            );
+            return PushDriverWaitResult::from_partial_failure(push_err, true, replies);
+        }
+    };
+    match pending.wait_with_partial_replies() {
+        Ok(reports) => PushDriverWaitResult::Completed {
+            reports,
+            push_declined_reason,
+        },
+        Err((wait_err, partial_replies)) => {
+            PushDriverWaitResult::from_partial_failure(wait_err, true, partial_replies)
+        }
+    }
+}
+
 struct PushAdmissionDriver {
     cancel: cuteafd_transport::worker_selection::AdmissionCancel,
-    thread: Option<std::thread::JoinHandle<Result<(Vec<ModelAdmissionResponse>, Option<String>)>>>,
+    thread: Option<std::thread::JoinHandle<PushDriverWaitResult>>,
 }
 impl PushAdmissionDriver {
-    fn wait(mut self) -> Result<(Vec<ModelAdmissionResponse>, Option<String>)> {
-        self.thread.take().expect("owned admission driver").join()
-            .map_err(|_| anyhow::anyhow!("Spark push admission driver panicked"))?
+    fn wait(mut self, engram_push_requested: bool) -> PushDriverWaitResult {
+        match self.thread.take().expect("owned admission driver").join() {
+            Ok(result) => result,
+            Err(_) => PushDriverWaitResult::Failed {
+                error: anyhow::anyhow!("Spark push admission driver panicked"),
+                engram_push_started: engram_push_requested,
+                accepted_ranks: Vec::new(),
+                reported_ranks: std::collections::BTreeSet::new(),
+            },
+        }
     }
 }
 impl Drop for PushAdmissionDriver {
@@ -505,6 +621,158 @@ pub(crate) fn reconcile_engram_push_outcomes(
     anyhow::bail!("{detail}; discarded prepopulated arenas on accepted ranks {accepted_ranks:?}")
 }
 
+fn accepted_candidates_from_reports(
+    reports: &[ModelAdmissionResponse],
+) -> Vec<EngramCleanupCandidate> {
+    reports
+        .iter()
+        .filter(|r| r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::Accepted)
+        .map(|r| EngramCleanupCandidate {
+            rank: r.rank as usize,
+            worker_session_id: None,
+        })
+        .collect()
+}
+
+fn resolve_peer_session_id(
+    selection: &WorkerSelection,
+    rank: usize,
+    addr: SocketAddr,
+    observed: Option<u64>,
+) -> Result<Option<u64>> {
+    if let Some(sid) = observed {
+        return Ok(Some(sid));
+    }
+    if let Some(sid) = cuteafd_transport::worker_selection::peer_worker_session_id(addr)? {
+        return Ok(Some(sid));
+    }
+    Ok(selection
+        .expected_worker_sessions()
+        .and_then(|sessions| sessions.get(rank).copied()))
+}
+
+fn discard_accepted_engram_ranks(
+    peers: &[SocketAddr],
+    selection: &WorkerSelection,
+    accepted: &[EngramCleanupCandidate],
+    reason: &str,
+) -> Result<()> {
+    if accepted.is_empty() {
+        return Ok(());
+    }
+    let mut unique: std::collections::BTreeMap<usize, Option<u64>> =
+        std::collections::BTreeMap::new();
+    for candidate in accepted {
+        unique
+            .entry(candidate.rank)
+            .and_modify(|sid| {
+                if sid.is_none() {
+                    *sid = candidate.worker_session_id;
+                }
+            })
+            .or_insert(candidate.worker_session_id);
+    }
+    let mut control_peers = Vec::with_capacity(unique.len());
+    for (rank, observed_sid) in unique {
+        let addr = *peers
+            .get(rank)
+            .with_context(|| format!("missing peer address for accepted rank {rank}"))?;
+        let sid = resolve_peer_session_id(selection, rank, addr, observed_sid)?.with_context(
+            || format!("missing sealed worker_session_id for accepted rank {rank} ({addr})"),
+        )?;
+        control_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
+            rank,
+            addr,
+            worker_session_id: sid,
+        });
+    }
+    cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
+        &control_peers,
+        cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
+        reason,
+        true,
+        cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
+    )
+    .map_err(anyhow::Error::from)
+}
+
+fn cleanup_engram_after_wait_failure(
+    peers: &[SocketAddr],
+    selection: &WorkerSelection,
+    error: &anyhow::Error,
+    engram_push_started: bool,
+    mut accepted_ranks: Vec<EngramCleanupCandidate>,
+    reported_ranks: &std::collections::BTreeSet<usize>,
+) -> Result<()> {
+    let mut observed_ranks = reported_ranks.clone();
+    if engram_push_started {
+        let missing_ranks: Vec<usize> = (0..peers.len())
+            .filter(|rank| !observed_ranks.contains(rank))
+            .collect();
+        if !missing_ranks.is_empty() {
+            let probed = cuteafd_transport::worker_selection::probe_ready_replies_bounded(
+                peers,
+                selection,
+                &missing_ranks,
+                ENGRAM_CLEANUP_PROBE_TIMEOUT
+                    .min(cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE),
+            );
+            for reply in probed {
+                observed_ranks.insert(reply.rank);
+                if reply.report.remote_engram
+                    == cuteafd_core::RemoteEngramAdmissionOutcome::Accepted
+                {
+                    accepted_ranks.push(EngramCleanupCandidate {
+                        rank: reply.rank,
+                        worker_session_id: reply.worker_session_id,
+                    });
+                }
+            }
+        }
+    }
+
+    let reason = format!("Spark admission failed after Remote Engram push started: {error:#}");
+    let confirmed_result = discard_accepted_engram_ranks(peers, selection, &accepted_ranks, &reason);
+
+    // If `engram_push_started` and some ranks still returned no report (e.g., `pending.wait()`
+    // failed before their `Ready` arrived), send best-effort `discard_prepopulated: true` to
+    // any remaining control peers whose `worker_session_id` is already known.
+    if engram_push_started {
+        let mut best_effort_peers = Vec::new();
+        for (rank, &addr) in peers.iter().enumerate() {
+            if observed_ranks.contains(&rank) {
+                continue;
+            }
+            if let Ok(Some(sid)) = resolve_peer_session_id(selection, rank, addr, None) {
+                best_effort_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
+                    rank,
+                    addr,
+                    worker_session_id: sid,
+                });
+            }
+        }
+        if !best_effort_peers.is_empty() {
+            if let Err(err) =
+                cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
+                    &best_effort_peers,
+                    cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
+                    &reason,
+                    true,
+                    cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
+                )
+            {
+                tracing::warn!(
+                    peers = best_effort_peers.len(),
+                    %err,
+                    "best-effort discard_prepopulated release on unreported Spark peers after admission failure was incomplete"
+                );
+            }
+        }
+    }
+
+    confirmed_result
+}
+
 impl PendingSparkAdmission {
     pub(crate) fn wait(self) -> Result<()> {
         self.wait_with_engram_admission().map(|_| ())
@@ -513,13 +781,71 @@ impl PendingSparkAdmission {
     /// Waits for Spark admission reconciliation and reports whether Remote Engram was inactive,
     /// already host-pushed via SparkNest, cleanly declined across all ranks, or deferred to
     /// coordinator `RDMA_WRITE` fill.
-    pub(crate) fn wait_with_engram_admission(mut self) -> Result<CompletedEngramAdmission> {
-        let (reports, push_declined_reason) = match self.pending {
-            AdmissionWait::Mount(pending) => pending.wait().map(|reports| (reports, None)),
-            AdmissionWait::Push(driver) => driver.wait(),
+    pub(crate) fn wait_with_engram_admission(self) -> Result<CompletedEngramAdmission> {
+        let Self {
+            mut plan,
+            peers,
+            pending,
+            timeout,
+        } = self;
+        let engram_push_requested = plan.engram_pushed_map.is_some();
+        let wait_result = match pending {
+            AdmissionWait::Mount(pending) => {
+                finish_plain_admission_wait(pending, engram_push_requested)
+            }
+            AdmissionWait::Push(driver) => driver.wait(engram_push_requested),
+        };
+        let (reports, push_declined_reason) = match wait_result {
+            PushDriverWaitResult::Completed {
+                reports,
+                push_declined_reason,
+            } => (reports, push_declined_reason),
+            PushDriverWaitResult::Failed {
+                error,
+                engram_push_started,
+                accepted_ranks,
+                reported_ranks,
+            } => {
+                let error = error.context(format!(
+                    "Spark worker admission failed (timeout {} s)",
+                    timeout.as_secs()
+                ));
+                if engram_push_started || !accepted_ranks.is_empty() {
+                    if let Err(release_err) = cleanup_engram_after_wait_failure(
+                        &peers,
+                        &plan.selection,
+                        &error,
+                        engram_push_started,
+                        accepted_ranks,
+                        &reported_ranks,
+                    ) {
+                        return Err(error.context(format!(
+                            "discard_prepopulated release after Spark admission failure also failed: {release_err:#}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        if let Err(reconcile_err) = plan.reconcile(&reports) {
+            let accepted = accepted_candidates_from_reports(&reports);
+            if !accepted.is_empty() {
+                let reason = format!(
+                    "Spark admission reconciliation failed after Remote Engram push acceptance: {reconcile_err:#}"
+                );
+                if let Err(release_err) =
+                    discard_accepted_engram_ranks(&peers, &plan.selection, &accepted, &reason)
+                {
+                    return Err(reconcile_err.context(format!(
+                        "discard_prepopulated release on accepted Engram ranks {:?} also failed: {release_err:#}",
+                        accepted.iter().map(|c| c.rank).collect::<Vec<_>>()
+                    )));
+                }
+            }
+            return Err(reconcile_err);
         }
-            .with_context(|| format!("Spark worker admission failed (timeout {} s)", self.timeout.as_secs()))?;
-        self.plan.reconcile(&reports)?;
+
         for report in &reports {
             super::memory_report::reconcile::spark_ready(report);
             tracing::info!(rank = report.rank, resident_bytes = report.resident_bytes,
@@ -527,51 +853,68 @@ impl PendingSparkAdmission {
                 remote_engram = ?report.remote_engram,
                 slices = ?report.slices, "Spark checkpoint assignment reconciled before transport connection");
         }
-        if let Some(plan) = self.plan.engram_fill.take() {
-            ensure!(
-                reports.iter().all(|r| r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested),
-                "CoordinatorRdmaWrite Spark admission received unexpected SparkNest push outcome"
-            );
-            Ok(CompletedEngramAdmission::CoordinatorRdmaWrite { plan })
-        } else if let Some(column_map) = self.plan.engram_pushed_map.take() {
-            let peers = &self.peers;
+        if let Some(engram_plan) = plan.engram_fill.take() {
+            if !reports.iter().all(|r| {
+                r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested
+            }) {
+                let err = anyhow::anyhow!(
+                    "CoordinatorRdmaWrite Spark admission received unexpected SparkNest push outcome"
+                );
+                let accepted = accepted_candidates_from_reports(&reports);
+                if !accepted.is_empty() {
+                    if let Err(release_err) = discard_accepted_engram_ranks(
+                        &peers,
+                        &plan.selection,
+                        &accepted,
+                        &format!("{err:#}"),
+                    ) {
+                        return Err(err.context(format!(
+                            "discard_prepopulated release on unexpected accepted Engram ranks also failed: {release_err:#}"
+                        )));
+                    }
+                }
+                return Err(err);
+            }
+            Ok(CompletedEngramAdmission::CoordinatorRdmaWrite { plan: engram_plan })
+        } else if let Some(column_map) = plan.engram_pushed_map.take() {
+            let selection = &plan.selection;
             reconcile_engram_push_outcomes(
                 &reports,
                 column_map,
                 push_declined_reason,
                 |accepted_ranks, reason| {
-                    let mut control_peers = Vec::with_capacity(accepted_ranks.len());
-                    for &rank in accepted_ranks {
-                        let addr = *peers.get(rank).with_context(|| {
-                            format!("missing peer address for accepted rank {rank}")
-                        })?;
-                        let sid = cuteafd_transport::worker_selection::peer_worker_session_id(addr)?
-                            .with_context(|| {
-                                format!(
-                                    "missing sealed worker_session_id for accepted rank {rank} ({addr})"
-                                )
-                            })?;
-                        control_peers.push(cuteafd_transport::remote_arena::SparkControlPeer {
+                    let candidates: Vec<EngramCleanupCandidate> = accepted_ranks
+                        .iter()
+                        .map(|&rank| EngramCleanupCandidate {
                             rank,
-                            addr,
-                            worker_session_id: sid,
-                        });
-                    }
-                    cuteafd_transport::remote_arena::release_remote_arena_peers_with_deadline(
-                        &control_peers,
-                        cuteafd_core::remote_arena::RemoteArenaOwner::Engram,
-                        reason,
-                        true,
-                        cuteafd_transport::remote_arena::POST_COMMIT_RELEASE_DEADLINE,
-                    )
-                    .map_err(anyhow::Error::from)
+                            worker_session_id: None,
+                        })
+                        .collect();
+                    discard_accepted_engram_ranks(&peers, selection, &candidates, reason)
                 },
             )
         } else {
-            ensure!(
-                reports.iter().all(|r| r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested),
-                "Inactive Remote Engram Spark admission received unexpected push outcome"
-            );
+            if !reports.iter().all(|r| {
+                r.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested
+            }) {
+                let err = anyhow::anyhow!(
+                    "Inactive Remote Engram Spark admission received unexpected push outcome"
+                );
+                let accepted = accepted_candidates_from_reports(&reports);
+                if !accepted.is_empty() {
+                    if let Err(release_err) = discard_accepted_engram_ranks(
+                        &peers,
+                        &plan.selection,
+                        &accepted,
+                        &format!("{err:#}"),
+                    ) {
+                        return Err(err.context(format!(
+                            "discard_prepopulated release on unexpected accepted Engram ranks also failed: {release_err:#}"
+                        )));
+                    }
+                }
+                return Err(err);
+            }
             Ok(CompletedEngramAdmission::Inactive)
         }
     }
@@ -630,7 +973,7 @@ mod tests {
         let pending = cuteafd_transport::worker_selection::start_model_admission(&peers, &plan.selection, timeout)?
             .with_ready_attempt(Duration::from_millis(300));
         let driver = PushAdmissionDriver { cancel: pending.cancellation_handle(),
-            thread: Some(std::thread::spawn(move || Ok((pending.wait()?, None)))) };
+            thread: Some(std::thread::spawn(move || finish_plain_admission_wait(pending, false))) };
         std::thread::scope(|scope| -> Result<()> {
             let (ready_tx, ready_rx) = mpsc::channel();
             let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
@@ -1586,6 +1929,311 @@ mod tests {
         );
         drop(s0);
         drop(s1);
+        Ok(())
+    }
+
+    /// Review #1729 Important #1: `wait_with_engram_admission` MUST NOT short-circuit on
+    /// `self.plan.reconcile(&reports)`, a push-driver `Err`, or a partial `pending.wait()`
+    /// failure without first sending `RemoteArenaRelease { owner: Engram, discard_prepopulated: true }`
+    /// to every rank that reported `RemoteEngramAdmissionOutcome::Accepted`.
+    #[test]
+    fn wait_with_engram_admission_discards_accepted_ranks_on_reconcile_and_driver_errors() -> Result<()> {
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES,
+        };
+        use cuteafd_core::RemoteEngramAdmissionOutcome;
+        use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpHostArena};
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            MockControlFabric, SyntheticThpSystem,
+        };
+        use cuteafd_transport::remote_arena::{
+            peek_is_remote_arena_control, SparkRemoteArenaHost,
+        };
+        use cuteafd_transport::worker_selection::{
+            receive_worker_selection, reject_worker_selection, start_model_admission,
+            InstalledModelAdmission,
+        };
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct TestSparkPeer {
+            addr: SocketAddr,
+            host: Arc<SparkRemoteArenaHost<cuteafd_transport::remote_arena::control::test_fabric::MockResponderDriver>>,
+            stop: Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+        impl TestSparkPeer {
+            fn spawn_accepting(
+                rank: usize,
+                session_id: u64,
+                host: Arc<SparkRemoteArenaHost<cuteafd_transport::remote_arena::control::test_fabric::MockResponderDriver>>,
+                report: ModelAdmissionResponse,
+            ) -> Result<Self> {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let addr = listener.local_addr()?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let host_bg = Arc::clone(&host);
+                let thread = std::thread::spawn(move || {
+                    let Ok((mut stream, _)) = listener.accept() else { return };
+                    let selection = receive_worker_selection(&stream, rank, Duration::from_secs(10))
+                        .expect("test peer receive_worker_selection");
+                    let installed = InstalledModelAdmission::new(rank, selection, Some(report))
+                        .and_then(|i| i.with_session_id(session_id))
+                        .expect("test peer InstalledModelAdmission::new");
+                    let _ = installed.acknowledge(&mut stream);
+                    drop(stream);
+                    let _ = listener.set_nonblocking(true);
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((mut s, _)) => {
+                                let _ = s.set_nonblocking(false);
+                                match peek_is_remote_arena_control(&s) {
+                                    Ok(true) => {
+                                        let _ = host_bg.serve_stream(s);
+                                    }
+                                    Ok(false) => {
+                                        if let Ok(sel) = receive_worker_selection(&s, rank, Duration::from_secs(5)) {
+                                            if &sel == installed.selection() {
+                                                let _ = installed.acknowledge(&mut s);
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Ok(Self { addr, host, stop, thread: Some(thread) })
+            }
+
+            fn spawn_rejecting(rank: usize, reason: &'static str) -> Result<(SocketAddr, std::thread::JoinHandle<()>)> {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                let addr = listener.local_addr()?;
+                let thread = std::thread::spawn(move || {
+                    let Ok((mut stream, _)) = listener.accept() else { return };
+                    let Ok(_) = receive_worker_selection(&stream, rank, Duration::from_secs(10)) else { return };
+                    let _ = reject_worker_selection(&mut stream, &anyhow::anyhow!("{reason}"));
+                });
+                Ok((addr, thread))
+            }
+        }
+        impl Drop for TestSparkPeer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        let cols: [&[u64]; 2] = [&[16, 16], &[16, 16]];
+        let col_map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2)?;
+        let rank_bytes = col_map.per_rank_arena_bytes();
+        let thp_before = unregistered_thp_bytes();
+
+        // --- Subcase 1: `self.plan.reconcile(&reports)` fails when both ranks reported `Accepted` ---
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            let prepop1 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            assert_eq!(unregistered_thp_bytes(), thp_before + 2 * rank_bytes as u64);
+
+            let mut r0 = idle_report(0);
+            r0.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            let mut r1 = idle_report(1);
+            r1.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            // Mismatch `resident_bytes` against `idle_plan()` (expects 0) to fail `reconcile(&reports)`.
+            r1.resident_bytes = 4096;
+
+            let p0 = TestSparkPeer::spawn_accepting(
+                0,
+                7200,
+                Arc::new(SparkRemoteArenaHost::new(0, 7200, fabric.responder_driver(0, false), Some(prepop0))),
+                r0,
+            )?;
+            let p1 = TestSparkPeer::spawn_accepting(
+                1,
+                7201,
+                Arc::new(SparkRemoteArenaHost::new(1, 7201, fabric.responder_driver(1, false), Some(prepop1))),
+                r1,
+            )?;
+            let peers = vec![p0.addr, p1.addr];
+            let mut plan = idle_plan()?;
+            plan.selection = plan.selection.with_remote_engram(RemoteEngramSelection {
+                row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
+                push_host_arena: true,
+            })?;
+            plan.engram_pushed_map = Some(col_map.clone());
+            let timeout = Duration::from_secs(10);
+            let pending = start_model_admission(&peers, &plan.selection, timeout)?;
+            let admission = PendingSparkAdmission {
+                plan,
+                peers,
+                pending: AdmissionWait::Mount(pending),
+                timeout,
+            };
+
+            let err = admission
+                .wait_with_engram_admission()
+                .err()
+                .expect("reconcile mismatch must fail wait_with_engram_admission");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("Spark rank 1") && msg.contains("resident"),
+                "expected reconcile resident_bytes error, got: {msg}"
+            );
+            assert!(!p0.host.has_prepopulated_engram(), "rank 0 prepopulated Engram arena must be discarded on reconcile error");
+            assert!(!p1.host.has_prepopulated_engram(), "rank 1 prepopulated Engram arena must be discarded on reconcile error");
+            assert_eq!(unregistered_thp_bytes(), thp_before, "all prepopulated THP bytes must be unmapped on reconcile error");
+            drop(p0);
+            drop(p1);
+        }
+
+        // --- Subcase 2: Push-driver error (`drive_engram_push` returns `Err`) when ranks reported `Accepted` ---
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            let prepop1 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            assert_eq!(unregistered_thp_bytes(), thp_before + 2 * rank_bytes as u64);
+
+            let mut r0 = idle_report(0);
+            r0.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            let mut r1 = idle_report(1);
+            r1.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+
+            let p0 = TestSparkPeer::spawn_accepting(
+                0,
+                7210,
+                Arc::new(SparkRemoteArenaHost::new(0, 7210, fabric.responder_driver(0, false), Some(prepop0))),
+                r0,
+            )?;
+            let p1 = TestSparkPeer::spawn_accepting(
+                1,
+                7211,
+                Arc::new(SparkRemoteArenaHost::new(1, 7211, fabric.responder_driver(1, false), Some(prepop1))),
+                r1,
+            )?;
+            let peers = vec![p0.addr, p1.addr];
+            let mut plan = idle_plan()?;
+            plan.selection = plan.selection.with_remote_engram(RemoteEngramSelection {
+                row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
+                push_host_arena: true,
+            })?;
+            plan.engram_pushed_map = Some(col_map.clone());
+            let timeout = Duration::from_secs(10);
+            let pending = start_model_admission(&peers, &plan.selection, timeout)?;
+            let cancel = pending.cancellation_handle();
+            let driver = PushAdmissionDriver {
+                cancel,
+                thread: Some(std::thread::spawn(move || {
+                    finish_engram_push_and_wait(pending, |_| {
+                        anyhow::bail!("simulated SparkNest Engram push-driver transport error")
+                    })
+                })),
+            };
+            let admission = PendingSparkAdmission {
+                plan,
+                peers,
+                pending: AdmissionWait::Push(driver),
+                timeout,
+            };
+
+            let err = admission
+                .wait_with_engram_admission()
+                .err()
+                .expect("push-driver error must fail wait_with_engram_admission");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("simulated SparkNest Engram push-driver transport error"), "{msg}");
+            assert!(!p0.host.has_prepopulated_engram(), "rank 0 prepopulated Engram arena must be discarded on push-driver error");
+            assert!(!p1.host.has_prepopulated_engram(), "rank 1 prepopulated Engram arena must be discarded on push-driver error");
+            assert_eq!(unregistered_thp_bytes(), thp_before, "all prepopulated THP bytes must be unmapped on push-driver error");
+            drop(p0);
+            drop(p1);
+        }
+
+        // --- Subcase 3: Partial `pending.wait()` failure (rank 0 `Accepted`, rank 1 rejects) ---
+        {
+            let fabric = MockControlFabric::new();
+            let prepop0 = ThpHostArena::allocate_with_system(
+                RemoteArenaOwner::Engram.tag(),
+                rank_bytes,
+                &SyntheticThpSystem,
+            )?;
+            assert_eq!(unregistered_thp_bytes(), thp_before + rank_bytes as u64);
+
+            let mut r0 = idle_report(0);
+            r0.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            let p0 = TestSparkPeer::spawn_accepting(
+                0,
+                7220,
+                Arc::new(SparkRemoteArenaHost::new(0, 7220, fabric.responder_driver(0, false), Some(prepop0))),
+                r0,
+            )?;
+            let (addr1, t1) = TestSparkPeer::spawn_rejecting(1, "simulated rank 1 post-push refusal")?;
+            let peers = vec![p0.addr, addr1];
+            let mut plan = idle_plan()?;
+            plan.selection = plan.selection.with_remote_engram(RemoteEngramSelection {
+                row_bytes: ENGRAM_FP8_ROW_BYTES as u32,
+                push_host_arena: true,
+            })?;
+            plan.engram_pushed_map = Some(col_map);
+            let timeout = Duration::from_secs(10);
+            let pending = start_model_admission(&peers, &plan.selection, timeout)?;
+            let cancel = pending.cancellation_handle();
+            let driver = PushAdmissionDriver {
+                cancel,
+                thread: Some(std::thread::spawn(move || finish_plain_admission_wait(pending, true))),
+            };
+            let admission = PendingSparkAdmission {
+                plan,
+                peers,
+                pending: AdmissionWait::Push(driver),
+                timeout,
+            };
+
+            let err = admission
+                .wait_with_engram_admission()
+                .err()
+                .expect("partial wait failure must fail wait_with_engram_admission");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("simulated rank 1 post-push refusal"), "{msg}");
+            assert!(
+                !p0.host.has_prepopulated_engram(),
+                "rank 0 prepopulated Engram arena must be discarded when sibling rank 1 fails pending.wait()"
+            );
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "rank 0 prepopulated THP bytes must be unmapped on partial pending.wait() failure"
+            );
+            let _ = t1.join();
+            drop(p0);
+        }
+
         Ok(())
     }
 }
