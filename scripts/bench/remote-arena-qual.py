@@ -43,6 +43,7 @@ import datetime
 import functools
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -85,7 +86,8 @@ STAGE_ALIASES: dict[str, tuple[str, ...]] = {
 VALID_ENGRAM_FILLS: tuple[str, ...] = ("sparknest", "rdma", "both")
 VALID_ENGRAM_ENCODINGS: tuple[str, ...] = ("fp8", "strided-ple")
 VALID_PLACEMENT_MODES: tuple[str, ...] = ("auto", "local", "spark")
-VALID_G3_PERF_MODES: tuple[str, ...] = ("ab-8k", "aa-32k", "ab-32k", "decode", "all")
+G3_PERF_ATOMIC_MODES: tuple[str, ...] = ("ab-8k", "aa-32k", "ab-32k", "decode")
+VALID_G3_PERF_MODES: tuple[str, ...] = (*G3_PERF_ATOMIC_MODES, "all")
 VALID_G3_PAIR_ORDERS: tuple[str, ...] = ("abba", "alternating")
 VALID_G5_SUBTESTS: tuple[str, ...] = ("kill", "memory-refusal", "both")
 
@@ -145,10 +147,27 @@ G5_MAX_DRAIN_MS = 500.0  # #408 drain <= 500 ms
 G5_DEFAULT_OCCUPY_GIB = 80.0
 G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB = 16.0
 G5_MIN_OCCUPY_SAFETY_FLOOR_GIB = 8.0
+G5_DEFAULT_PRE_STAGE_HEADROOM_GIB = 74.0  # preserves >= 74 GiB before routed-expert admit_worker_peak on 128 GiB Sparks
 G5_DEFAULT_OCCUPY_TTL_S = 600
 G5_MAX_OCCUPY_TTL_S = 1800
 G5_OCCUPIER_READY_TIMEOUT_S = 60.0  # base readiness timeout; scaled by occupy_gib via g5_occupier_ready_timeout_s()
 G5_OCCUPIER_READY_PER_GIB_S = 2.0  # additional readiness allowance per GiB faulted on Spark hardware
+G5B_POST_PROBE_LAUNCH_TRIGGERS: tuple[str, ...] = (
+    "== starting native Spark experts ==",
+    "== starting native RTX coordinator ==",
+)
+G5B_WORKER_EXPERT_LOAD_MARKERS: tuple[str, ...] = (
+    "Spark native push rank joined",
+    "Spark native push committed; publishing ready rank arena",
+    "Spark native planes push rank joining load group",
+    "Spark native planes push committed; publishing ready rank arena",
+    "Spark push rank joining load group",
+    "Qwen4 MoE Spark push rank joining load group",
+    "FP8 expert layer resident",
+    "native expert layer loaded",
+    "compressed EXL3 expert layer loaded",
+    "released load-time pinned upload staging",
+)
 G6_DEFAULT_CENSUS_TOLERANCE_MIB = 16.0  # <= 16 MiB census tolerance
 
 LOCKED_RDMA_DEFAULTS: dict[str, Any] = {
@@ -333,6 +352,7 @@ class ClusterTopology:
     api_key_file: str | None
     host_cache_bytes: str
     spark_override_set_pairs: list[tuple[str, str]] = field(default_factory=list)
+    console_secret_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -670,6 +690,7 @@ def extract_topology(
                         spark_override_set_pairs.append((f"SPARK_{idx}_LANE_B", ""))
 
     api_key_file = (config.get("API_KEY_FILE") or "").strip() or None
+    console_secret_file = (config.get("CONSOLE_SECRET_FILE") or "").strip() or None
     host_cache_bytes = (config.get("HOST_CACHE_BYTES") or "auto").strip()
 
     return ClusterTopology(
@@ -688,6 +709,7 @@ def extract_topology(
         api_key_file=api_key_file,
         host_cache_bytes=host_cache_bytes,
         spark_override_set_pairs=spark_override_set_pairs,
+        console_secret_file=console_secret_file,
     )
 
 
@@ -820,6 +842,29 @@ def validate_wip_cargo_features(raw: str | None, *, forbid_fault_hooks: bool = F
     return ",".join(tokens)
 
 
+def parse_g3_perf_modes(raw: str) -> list[str]:
+    """Parses `--g3-perf-mode` (`all` or comma-separated subset of ab-8k, aa-32k, ab-32k, decode), deduplicating in order."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("--g3-perf-mode cannot be empty")
+    tokens = [tok.strip() for tok in cleaned.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError(f"invalid --g3-perf-mode {raw!r}: empty mode token")
+    invalid = [tok for tok in tokens if tok not in VALID_G3_PERF_MODES]
+    if invalid:
+        raise ValueError(
+            f"unknown --g3-perf-mode token(s) {invalid}; expected 'all' or comma-separated subset of "
+            f"{list(G3_PERF_ATOMIC_MODES)}"
+        )
+    modes: list[str] = []
+    for tok in tokens:
+        expanded = G3_PERF_ATOMIC_MODES if tok == "all" else (tok,)
+        for item in expanded:
+            if item not in modes:
+                modes.append(item)
+    return modes
+
+
 def parse_decode_concurrencies(raw: str) -> list[int]:
     """Parses comma-separated decode concurrency widths (e.g. '1,8,16')."""
     cleaned = raw.strip()
@@ -928,12 +973,25 @@ def build_spark_memory_occupier_commands(
     occupy_gib: float = G5_DEFAULT_OCCUPY_GIB,
     safety_floor_gib: float = G5_DEFAULT_OCCUPY_SAFETY_FLOOR_GIB,
     ttl_s: int = G5_DEFAULT_OCCUPY_TTL_S,
+    worker_container: str | None = None,
+    pre_stage_headroom_gib: float = G5_DEFAULT_PRE_STAGE_HEADROOM_GIB,
 ) -> tuple[list[str], list[str], str]:
     """Builds a bounded, self-cleaning SSH host-RAM occupier helper for G5(b) real Spark refusal.
 
     Returns `(launch_cmd, cleanup_cmd, pid_file_template)`. Note that `pid_file_template` is the
     `mktemp -d` template path; the resolved per-run `run_dir` and `pid_file` are emitted by the
     remote helper in its readiness JSON line and recorded in the live G5(b) receipt.
+
+    When `worker_container` is supplied, uses a deterministic two-phase occupancy schedule after
+    `run-family.sh`'s `spark-memory-probe.py` has already completed:
+      1. Phase 1 (`pre_stage`): faults host RAM immediately down to `pre_stage_headroom_gib`
+         (default `74 GiB` free on 128 GiB Sparks) so the target Spark's routed-expert
+         `admit_worker_peak` ALWAYS succeeds while already consuming most of the excess headroom.
+      2. Phase 2 (`post_expert_topup`): watches `docker logs -f <worker_container>` for the
+         post-admission routed-expert load markers (plus a live `MemAvailable` drop fallback) and
+         tops up remaining chunks toward `occupy_gib` while strictly honoring `safety_floor_gib`,
+         so `ThpHostArena` genuinely fails with `InsufficientHeadroom` during `SparkNestPush` /
+         `RemoteArenaStart(Engram)` without ever threatening routed-expert admission or OOM.
 
     Guarantees:
       - Zero `mlock` and strict OS safety floor (`>= 8 GiB`) so Linux OOM-killer is never triggered.
@@ -951,6 +1009,12 @@ def build_spark_memory_occupier_commands(
         )
     if not (10 <= int(ttl_s) <= G5_MAX_OCCUPY_TTL_S):
         raise ValueError(f"--g5-occupy-ttl-s must be in [10, {G5_MAX_OCCUPY_TTL_S}], got {ttl_s!r}")
+    if not math.isfinite(pre_stage_headroom_gib) or pre_stage_headroom_gib < safety_floor_gib:
+        raise ValueError(
+            f"pre_stage_headroom_gib must be >= safety_floor_gib ({safety_floor_gib}), got {pre_stage_headroom_gib!r}"
+        )
+    if worker_container is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", worker_container):
+        raise ValueError(f"invalid target Spark worker container name {worker_container!r}")
 
     safe_sess = re.sub(r"[^a-zA-Z0-9_.-]+", "-", session_id).strip(".-")[:48] or "run"
     run_token = secrets.token_hex(8)
@@ -959,27 +1023,34 @@ def build_spark_memory_occupier_commands(
     pid_file_template = f"{dir_template}/occupier.pid"
     req_bytes = int(occupy_gib * (1 << 30))
     floor_bytes = int(safety_floor_gib * (1 << 30))
+    pre_stage_headroom_bytes = int(pre_stage_headroom_gib * (1 << 30))
     ttl_int = int(ttl_s)
+    worker_markers = list(G5B_WORKER_EXPERT_LOAD_MARKERS)
 
     # Inline self-cleaning Python helper: validates private mode-0700 mktemp dir, writes PID/state
     # atomically with O_EXCL|O_NOFOLLOW, allocates bounded anonymous mmap chunks without mlock,
-    # touches 4 KiB pages to commit physical RAM, emits readiness JSON, and cleans up on signal/exit.
+    # touches 4 KiB pages to commit physical RAM, emits readiness JSON, optionally runs Phase 2
+    # post-expert-admission top-up, and cleans up on signal/exit.
     helper_py = "\n".join(
         [
-            "import json, mmap, os, pathlib, signal, stat, sys, time",
+            "import json, mmap, os, pathlib, signal, stat, subprocess, sys, threading, time",
             f"marker = {marker!r}",
+            f"worker_container = {worker_container!r}",
+            f"worker_markers = {worker_markers!r}",
             "occ_dir = pathlib.Path(os.environ['CUTEAFD_MEMOCC_DIR'])",
             "st = os.lstat(occ_dir)",
             "if (not stat.S_ISDIR(st.st_mode)) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o700:",
             "  raise RuntimeError(f'unsafe occupier directory: {occ_dir}')",
             "pid_path = occ_dir / 'occupier.pid'",
             "state_path = occ_dir / 'state.json'",
+            "state_tmp_path = occ_dir / 'state.json.phase2'",
             "def _write_excl(p, txt):",
             "  fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
             "  with os.fdopen(fd, 'w', encoding='utf-8') as fh:",
             "    fh.write(txt)",
-            f"req_bytes, floor_bytes, ttl_s = {req_bytes}, {floor_bytes}, {ttl_int}",
+            f"req_bytes, floor_bytes, pre_stage_headroom_bytes, ttl_s = {req_bytes}, {floor_bytes}, {pre_stage_headroom_bytes}, {ttl_int}",
             "stop = [False]",
+            "log_proc_ref = [None]",
             "def _on_sig(_s, _f):",
             "  stop[0] = True",
             "signal.signal(signal.SIGTERM, _on_sig)",
@@ -989,40 +1060,125 @@ def build_spark_memory_occupier_commands(
             "    if ln.startswith('MemAvailable:'):",
             "      return int(ln.split()[1]) * 1024",
             "  return 0",
+            "def _stop_log_proc():",
+            "  lp = log_proc_ref[0]",
+            "  log_proc_ref[0] = None",
+            "  if lp is not None:",
+            "    try:",
+            "      lp.terminate()",
+            "      lp.wait(timeout=2)",
+            "    except Exception:",
+            "      try:",
+            "        lp.kill()",
+            "      except Exception:",
+            "        pass",
             "bufs = []",
-            "before = _mem_avail()",
-            "target = min(req_bytes, max(0, before - floor_bytes))",
             "chunk = 64 * 1024 * 1024",
-            "occupied = 0",
-            "_write_excl(pid_path, str(os.getpid()) + '\\n')",
-            "try:",
-            "  while occupied < target and not stop[0]:",
-            "    sz = min(chunk, target - occupied)",
+            "occ_state = {'occupied': 0}",
+            "def _fault_until(target_bytes):",
+            "  while occ_state['occupied'] < target_bytes and not stop[0]:",
+            "    cur = _mem_avail()",
+            "    avail_for_occ = cur - floor_bytes",
+            "    if avail_for_occ < 4096:",
+            "      break",
+            "    sz = min(chunk, target_bytes - occ_state['occupied'], avail_for_occ)",
+            "    sz = (sz // 4096) * 4096",
+            "    if sz <= 0:",
+            "      break",
             "    m = mmap.mmap(-1, sz, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)",
             "    mv = memoryview(m)",
-            "    mv[::4096] = b'\\x01' * ((sz + 4095) // 4096)",
+            "    mv[::4096] = b'\\x01' * (sz // 4096)",
             "    mv.release()",
             "    bufs.append(m)",
-            "    occupied += sz",
+            "    occ_state['occupied'] += sz",
+            "before = _mem_avail()",
+            "full_target = min(req_bytes, max(0, before - floor_bytes))",
+            "if worker_container and before > pre_stage_headroom_bytes + (4 << 30):",
+            "  phase1_target = min(req_bytes, max(0, before - max(floor_bytes, pre_stage_headroom_bytes)))",
+            "  two_phase = phase1_target < full_target",
+            "else:",
+            "  phase1_target = full_target",
+            "  two_phase = False",
+            "_write_excl(pid_path, str(os.getpid()) + '\\n')",
+            "try:",
+            "  deadline = time.monotonic() + ttl_s",
+            "  _fault_until(phase1_target)",
+            "  phase1_occupied = occ_state['occupied']",
             "  after = _mem_avail()",
             "  info = {",
-            "    'status': 'occupied', 'pid': os.getpid(), 'marker': marker,",
+            "    'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
+            "    'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
             "    'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
-            "    'safety_floor_bytes': floor_bytes, 'occupied_bytes': occupied,",
+            "    'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
+            "    'phase1_occupied_bytes': phase1_occupied,",
             "    'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
             "  }",
+            "  if worker_container:",
+            "    info['worker_container'] = worker_container",
             "  _write_excl(state_path, json.dumps(info) + '\\n')",
             "  print(json.dumps(info), flush=True)",
-            "  deadline = time.monotonic() + ttl_s",
+            "  if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
+            "    phase2_trigger = [None]",
+            "    def _watch_worker_logs():",
+            "      while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "        try:",
+            "          chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "        except Exception:",
+            "          time.sleep(0.25)",
+            "          continue",
+            "        if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
+            "          time.sleep(0.25)",
+            "          continue",
+            "        try:",
+            "          lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "          log_proc_ref[0] = lp",
+            "          if lp.stdout is not None:",
+            "            for ln in lp.stdout:",
+            "              if stop[0] or time.monotonic() >= deadline:",
+            "                break",
+            "              for mk in worker_markers:",
+            "                if mk in ln:",
+            "                  phase2_trigger[0] = f'log:{mk}'",
+            "                  return",
+            "        except Exception:",
+            "          time.sleep(0.25)",
+            "        finally:",
+            "          _stop_log_proc()",
+            "        if phase2_trigger[0] is None:",
+            "          time.sleep(0.25)",
+            "    wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
+            "    wt.start()",
+            "    while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "      if after - _mem_avail() >= (12 << 30):",
+            "        phase2_trigger[0] = 'mem_drop_12gib'",
+            "        break",
+            "      time.sleep(0.1)",
+            "    _stop_log_proc()",
+            "    if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
+            "      if phase2_trigger[0].startswith('log:'):",
+            "        wait_end = min(deadline, time.monotonic() + 1.5)",
+            "        while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
+            "          time.sleep(0.05)",
+            "      _fault_until(req_bytes)",
+            "      after2 = _mem_avail()",
+            "      info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
+            "      try:",
+            "        state_tmp_path.unlink(missing_ok=True)",
+            "        _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
+            "        os.replace(state_tmp_path, state_path)",
+            "      except Exception:",
+            "        pass",
+            "      print(json.dumps(info2), flush=True)",
             "  while not stop[0] and time.monotonic() < deadline:",
             "    time.sleep(0.25)",
             "finally:",
+            "  _stop_log_proc()",
             "  for m in bufs:",
             "    try:",
             "      m.close()",
             "    except Exception:",
             "      pass",
-            "  for p in (pid_path, state_path):",
+            "  for p in (pid_path, state_path, state_tmp_path):",
             "    try:",
             "      p.unlink(missing_ok=True)",
             "    except Exception:",
@@ -1441,9 +1597,12 @@ def build_qual_plan(
     if not math.isfinite(g2_max_kl_delta) or g2_max_kl_delta < 0.0:
         raise ValueError(f"--g2-max-kl-delta must be finite and >= 0.0, got {g2_max_kl_delta!r}")
 
-    g3_perf_mode = getattr(args, "g3_perf_mode", "all")
-    if g3_perf_mode not in VALID_G3_PERF_MODES:
-        raise ValueError(f"--g3-perf-mode must be one of {list(VALID_G3_PERF_MODES)}, got {g3_perf_mode!r}")
+    g3_perf_modes = parse_g3_perf_modes(str(getattr(args, "g3_perf_mode", "all")))
+    g3_perf_mode = (
+        "all"
+        if len(g3_perf_modes) == len(G3_PERF_ATOMIC_MODES) and set(g3_perf_modes) == set(G3_PERF_ATOMIC_MODES)
+        else ",".join(g3_perf_modes)
+    )
     g3_8k_pairs = int(getattr(args, "g3_8k_pairs", G3_DEFAULT_8K_PAIRS))
     if g3_8k_pairs < 1:
         raise ValueError(f"--g3-8k-pairs must be >= 1, got {g3_8k_pairs}")
@@ -1870,10 +2029,10 @@ def build_qual_plan(
     g3_perf_plan: dict[str, Any] = {}
     if "g3-perf" in stages:
         primary_fill = engram_fill_modes[0]
-        run_8k = g3_perf_mode in ("ab-8k", "all")
-        run_32k_aa = g3_perf_mode in ("aa-32k", "all")
-        run_32k_ab = g3_perf_mode in ("ab-32k", "all")
-        run_decode = g3_perf_mode in ("decode", "all")
+        run_8k = "ab-8k" in g3_perf_modes
+        run_32k_aa = "aa-32k" in g3_perf_modes
+        run_32k_ab = "ab-32k" in g3_perf_modes
+        run_decode = "decode" in g3_perf_modes
 
         def _build_perf_pair_specs(cell_name: str, n_pairs: int) -> list[dict[str, Any]]:
             seeds_cell = derive_pair_seeds(nonce_seed, f"g3-perf-{cell_name}", n_pairs)
@@ -1993,6 +2152,7 @@ def build_qual_plan(
 
         g3_perf_plan = {
             "mode": g3_perf_mode,
+            "modes": list(g3_perf_modes),
             "pair_order": g3_pair_order,
             "stop_bar_ratio": g3_stop_bar_ratio,
             "require_zero_steady_state_graph_captures": True,
@@ -2137,6 +2297,7 @@ def build_qual_plan(
                 occupy_gib=g5_occupy_gib,
                 safety_floor_gib=g5_occupy_safety_floor_gib,
                 ttl_s=g5_occupy_ttl_s,
+                worker_container=target_worker_container,
             )
             g5b_extra = {
                 **rdma_env,
@@ -2192,6 +2353,10 @@ def build_qual_plan(
                 "coordinator_logs_command": ["docker", "logs", coord_container],
                 "occupier": {
                     "host": target_spark,
+                    "worker_container": target_worker_container,
+                    "trigger_mode": "post_probe_two_phase",
+                    "post_probe_triggers": list(G5B_POST_PROBE_LAUNCH_TRIGGERS),
+                    "pre_stage_headroom_gib": G5_DEFAULT_PRE_STAGE_HEADROOM_GIB,
                     "occupy_gib": g5_occupy_gib,
                     "safety_floor_gib": g5_occupy_safety_floor_gib,
                     "ttl_s": g5_occupy_ttl_s,
@@ -4762,8 +4927,69 @@ def read_api_key(
     return environ.get("CUTEAFD_API_KEY", "").strip()
 
 
+def default_console_secret_file(env: Mapping[str, str] | None = None) -> Path:
+    """Returns CuteAFD's default persistent console secret path provisioned by release-common.sh."""
+    environ = os.environ if env is None else env
+    home_raw = environ.get("HOME")
+    home = Path(home_raw).expanduser() if home_raw else Path.home()
+    return home / ".cache" / "cuteafd" / "console" / "secret"
+
+
+def resolve_console_secret_file(
+    cli_console_secret_file: str | None = None,
+    config_console_secret_file: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolves console secret file from CLI, env, config, or CuteAFD's default persistent console secret."""
+    environ = os.environ if env is None else env
+    for candidate in (
+        cli_console_secret_file,
+        environ.get("CUTEAFD_CONSOLE_SECRET_FILE"),
+        environ.get("CONSOLE_SECRET_FILE"),
+        config_console_secret_file,
+    ):
+        if candidate and str(candidate).strip():
+            return str(Path(str(candidate).strip()).expanduser())
+    return str(default_console_secret_file(env=environ))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents urllib from following 303 redirects on /console/unlock so Set-Cookie headers are preserved."""
+
+    def redirect_request(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any, newurl: Any) -> Any:
+        return None
+
+
+def _extract_console_cookie_header(headers: Any) -> str | None:
+    """Extracts the `cuteafd_console=...` cookie pair (or first Set-Cookie pair) from HTTP response headers."""
+    if headers is None:
+        return None
+    raw_values: list[str] = []
+    if hasattr(headers, "get_all"):
+        raw_values = [str(v) for v in (headers.get_all("Set-Cookie") or ()) if v]
+    elif hasattr(headers, "get"):
+        single = headers.get("Set-Cookie")
+        if single:
+            raw_values = [str(single)]
+    fallback: str | None = None
+    for raw in raw_values:
+        pair = raw.split(";", 1)[0].strip()
+        if "=" not in pair:
+            continue
+        name, value = pair.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name or not value:
+            continue
+        if name == "cuteafd_console":
+            return f"{name}={value}"
+        if fallback is None:
+            fallback = f"{name}={value}"
+    return fallback
+
+
 class ServeHttpClient:
-    """Stdlib-only HTTP client for CuteAFD serving endpoints (/health, /v1/models, /v1/stats, /v1/memory, /v1/thermal, /v1/chat/completions)."""
+    """Stdlib-only HTTP client for CuteAFD serving endpoints (/health, /v1/models, /v1/stats, /v1/memory, /v1/thermal, /v1/bench/*, /v1/chat/completions)."""
 
     def __init__(
         self,
@@ -4777,9 +5003,15 @@ class ServeHttpClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.memory_endpoint = memory_endpoint
-        self.console_secret_file = console_secret_file
+        if console_secret_file is None:
+            self.console_secret_file: str | None = str(default_console_secret_file())
+        elif str(console_secret_file).strip():
+            self.console_secret_file = str(Path(str(console_secret_file).strip()).expanduser())
+        else:
+            self.console_secret_file = None
         self.request_timeout_s = request_timeout_s
         self._console_cookie: str | None = None
+        self._last_console_unlock_error: str | None = None
 
     def _headers(self, *, content_type: str | None = None, cookie: str | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {}
@@ -4795,6 +5027,41 @@ class ServeHttpClient:
         req = urllib.request.Request(self.base_url + path, headers=self._headers(cookie=cookie))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _post_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float = 30.0,
+        cookie: str | None = None,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=body,
+            headers=self._headers(content_type="application/json", cookie=cookie),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _format_auth_failure(self, method: str, path: str, exc: urllib.error.HTTPError) -> str:
+        detail = ""
+        try:
+            raw = exc.read()
+            if raw:
+                detail = raw.decode("utf-8", errors="replace").strip()[:300]
+        except Exception:
+            detail = ""
+        unlock_note = self._last_console_unlock_error or "none"
+        secret_note = self.console_secret_file or "<unset>"
+        return (
+            f"{method} {path} rejected with HTTP {exc.code}"
+            + (f" ({detail})" if detail else "")
+            + f"; authentication failed (api_key_configured={bool(self.api_key)}, "
+            + f"console_secret_file={secret_note!r}, console_unlock={unlock_note})"
+        )
 
     def wait_ready(self, timeout_s: float = 900.0, poll_interval_s: float = 1.0) -> None:
         deadline = time.monotonic() + timeout_s
@@ -4844,24 +5111,53 @@ class ServeHttpClient:
         timeout_s: float = 3600.0,
         poll_interval_s: float = 1.0,
     ) -> dict[str, Any]:
-        """Starts a `/v1/bench/runs` panel run and polls `/v1/bench/runs/<id>` until completion."""
-        body = json.dumps({"panels": list(panels), "baseline": bool(baseline)}).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + "/v1/bench/runs",
-            data=body,
-            headers=self._headers(content_type="application/json"),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            started = json.loads(resp.read().decode("utf-8"))
+        """Starts a `/v1/bench/runs` panel run and polls `/v1/bench/runs/<id>` until completion.
+
+        Authenticates via Bearer `api_key` when configured, or unlocks and attaches the CuteAFD
+        console cookie (`GET /console/unlock`) when `api_key` is absent. Retries once with a
+        refreshed console cookie on HTTP 401/403 (e.g. after server restart/cookie expiry), and
+        fails closed with a clear diagnostic if authentication still fails.
+        """
+        payload = {"panels": list(panels), "baseline": bool(baseline)}
+        cookie: str | None = None
+        fresh_unlock = False
+        if not self.api_key:
+            had_cached = bool(self._console_cookie)
+            cookie = self._unlock_console_cookie()
+            fresh_unlock = (not had_cached) and bool(cookie)
+
+        try:
+            started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise
+            if not fresh_unlock:
+                refreshed = self._unlock_console_cookie(force_refresh=True)
+                if refreshed:
+                    cookie = refreshed
+                    try:
+                        started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+                    except urllib.error.HTTPError as exc2:
+                        if exc2.code in (401, 403):
+                            raise RuntimeError(
+                                self._format_auth_failure("POST", "/v1/bench/runs", exc2)
+                            ) from exc2
+                        raise
+                else:
+                    raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+            else:
+                raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+
         run_id = started.get("id")
         if not run_id:
             raise RuntimeError(f"POST /v1/bench/runs did not return a run id: {started!r}")
 
+        run_path = f"/v1/bench/runs/{urllib.parse.quote(str(run_id))}"
         deadline = time.monotonic() + timeout_s
+        poll_refreshed = False
         while time.monotonic() < deadline:
             try:
-                report = self.get_json(f"/v1/bench/runs/{urllib.parse.quote(str(run_id))}", timeout=30.0)
+                report = self.get_json(run_path, timeout=30.0, cookie=cookie)
                 if isinstance(report, Mapping) and (
                     report.get("finished") is True
                     or report.get("completed_at") is not None
@@ -4872,7 +5168,18 @@ class ServeHttpClient:
                     if not isinstance(active, Mapping) or active.get("id") != run_id:
                         return dict(report)
             except urllib.error.HTTPError as exc:
-                if exc.code != 404:
+                if exc.code == 404:
+                    pass
+                elif exc.code in (401, 403) and not poll_refreshed:
+                    poll_refreshed = True
+                    refreshed = self._unlock_console_cookie(force_refresh=True)
+                    if refreshed:
+                        cookie = refreshed
+                        continue
+                    raise RuntimeError(self._format_auth_failure("GET", run_path, exc)) from exc
+                elif exc.code in (401, 403):
+                    raise RuntimeError(self._format_auth_failure("GET", run_path, exc)) from exc
+                else:
                     raise
             time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
         raise TimeoutError(f"bench run {run_id} (panels={list(panels)}) did not complete within {timeout_s:.1f}s")
@@ -4886,38 +5193,79 @@ class ServeHttpClient:
             path = f"{path}?{urllib.parse.urlencode(params)}"
         return self.get_json(path, timeout=30.0)
 
-    def _unlock_console_cookie(self) -> str | None:
+    def _unlock_console_cookie(self, *, force_refresh: bool = False) -> str | None:
+        if force_refresh:
+            self._console_cookie = None
         if self._console_cookie:
             return self._console_cookie
+        self._last_console_unlock_error = None
         if not self.console_secret_file:
+            self._last_console_unlock_error = "console_secret_file is unset"
             return None
         path = Path(self.console_secret_file).expanduser()
         if not path.is_file():
+            self._last_console_unlock_error = f"console secret file not found: {path}"
             return None
-        token = path.read_text(encoding="utf-8").strip()
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            self._last_console_unlock_error = f"could not read console secret file {path}: {exc}"
+            return None
         if not token:
+            self._last_console_unlock_error = f"console secret file is empty: {path}"
             return None
         url = f"{self.base_url}/console/unlock?{urllib.parse.urlencode({'token': token})}"
         req = urllib.request.Request(url, headers=self._headers())
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        headers_obj: Any = None
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw_cookie = resp.headers.get("Set-Cookie") or ""
-                if raw_cookie:
-                    self._console_cookie = raw_cookie.split(";", 1)[0].strip()
-                    return self._console_cookie
-        except (urllib.error.URLError, http.client.HTTPException, OSError):
+            with opener.open(req, timeout=10.0) as resp:
+                headers_obj = resp.headers
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code in (301, 302, 303, 307, 308):
+                    headers_obj = exc.headers
+                else:
+                    self._last_console_unlock_error = f"HTTP {exc.code} from /console/unlock"
+                    return None
+            finally:
+                exc.close()
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            # Never echo `url` or `token` in diagnostics.
+            self._last_console_unlock_error = f"{type(exc).__name__} contacting /console/unlock"
             return None
+
+        cookie = _extract_console_cookie_header(headers_obj)
+        if cookie:
+            self._console_cookie = cookie
+            self._last_console_unlock_error = None
+            return self._console_cookie
+        self._last_console_unlock_error = "/console/unlock response omitted Set-Cookie header"
         return None
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory` (configured memory endpoint), falling back cleanly to `/v1/stats` or `/console/memory`."""
+        mem_cookie = self._console_cookie
+        if self.memory_endpoint.startswith("/console/") and not mem_cookie:
+            mem_cookie = self._unlock_console_cookie()
         try:
-            data = self.get_json(self.memory_endpoint, timeout=30.0)
+            data = self.get_json(self.memory_endpoint, timeout=30.0, cookie=mem_cookie)
             devices, _ = _extract_memory_devices(data)
             if devices:
                 return data
         except urllib.error.HTTPError as exc:
-            if exc.code not in (401, 404, 405):
+            if exc.code in (401, 403):
+                refreshed = self._unlock_console_cookie(force_refresh=True)
+                if refreshed:
+                    try:
+                        data = self.get_json(self.memory_endpoint, timeout=30.0, cookie=refreshed)
+                        devices, _ = _extract_memory_devices(data)
+                        if devices:
+                            return data
+                    except urllib.error.HTTPError as exc2:
+                        if exc2.code not in (401, 403, 404, 405):
+                            raise
+            elif exc.code not in (404, 405):
                 raise
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             raise
@@ -4927,9 +5275,17 @@ class ServeHttpClient:
         if devices:
             return stats
 
+        had_cached = bool(self._console_cookie)
         cookie = self._unlock_console_cookie()
         if cookie:
-            return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+            try:
+                return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403) and had_cached:
+                    refreshed = self._unlock_console_cookie(force_refresh=True)
+                    if refreshed:
+                        return self.get_json("/console/memory", timeout=30.0, cookie=refreshed)
+                raise
         return stats
 
     def chat_completion_greedy(
@@ -6614,6 +6970,67 @@ def run_g4_interference_stage(
     }
 
 
+class _CompletedProcessStreamAdapter:
+    """Adapts a synchronous `subprocess.CompletedProcess` result to a Popen-like stdout stream for mocked tests."""
+
+    def __init__(self, proc: subprocess.CompletedProcess[str]) -> None:
+        combined = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        self.stdout = io.StringIO(combined)
+        self.returncode: int | None = int(proc.returncode)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        assert self.returncode is not None
+        return self.returncode
+
+    def terminate(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        return None
+
+
+def _start_g5b_launch_proc(
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+    run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
+    launch_popen_factory: Callable[..., Any] | None,
+) -> Any:
+    """Starts G5(b)'s `run.sh` launcher as a line-streaming process so the occupier fires strictly post-probe."""
+    if launch_popen_factory is not None:
+        return launch_popen_factory(
+            list(command),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    if run_subprocess is subprocess.run:
+        return subprocess.Popen(
+            list(command),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    proc = run_subprocess(
+        list(command),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return _CompletedProcessStreamAdapter(proc)
+
+
 def run_g5_fault_stage(
     plan: QualPlan,
     client: ServeHttpClient,
@@ -6621,6 +7038,7 @@ def run_g5_fault_stage(
     *,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_factory: Callable[..., Any] | None = None,
+    launch_popen_factory: Callable[..., Any] | None = None,
     occupier_ready_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
@@ -6751,20 +7169,31 @@ def run_g5_fault_stage(
     if isinstance(g5b_cfg, Mapping):
         arm = _arm_from_dict(g5b_cfg["arm"])
         occ_cfg = g5b_cfg["occupier"]
-        # Register unconditional remote occupier cleanup BEFORE launching occupier!
+        post_probe_triggers = tuple(
+            str(t) for t in (occ_cfg.get("post_probe_triggers") or G5B_POST_PROBE_LAUNCH_TRIGGERS) if str(t)
+        )
+        # Register unconditional remote occupier cleanup BEFORE launching anything!
         tracker.register_stop(f"g5b-occupier-cleanup:{occ_cfg['host']}", occ_cfg["cleanup_command"])
+        launch_proc: Any = None
+        launch_log_fh: Any = None
+        launch_reader_thread: threading.Thread | None = None
         occ_proc: Any = None
         occ_stderr_fh: Any = None
+        occ_update_thread: threading.Thread | None = None
         occ_timed_out = False
         occ_out_dir = Path(plan.output_dir)
         occ_out_dir.mkdir(parents=True, exist_ok=True)
         occ_stderr_path = occ_out_dir / "g5b-occupier-stderr.log"
+        launch_log_path = occ_out_dir / "g5b-launch.log"
+        occ_info_lock = threading.Lock()
         occ_info: dict[str, Any] = {
             "host": occ_cfg["host"],
             "occupied_bytes": 0,
             "cleaned_up": False,
             "ready_timed_out": False,
+            "launched_after_probe": False,
             "stderr_log": str(occ_stderr_path),
+            "launch_log": str(launch_log_path),
         }
         mem_after_fallback: dict[str, Any] = {}
         bench_status: dict[str, Any] = {}
@@ -6774,76 +7203,268 @@ def run_g5_fault_stage(
         smoke_prompts = build_g2_prompts(arm.nonce_seed, 2)
         smoke_passed = 0
         try:
-            occ_stderr_fh = open(occ_stderr_path, "w", encoding="utf-8")
-            occ_proc = popen_fn(
-                occ_cfg["launch_command"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=occ_stderr_fh,
-                text=True,
-            )
-            effective_ready_timeout = (
-                float(occupier_ready_timeout_s)
-                if occupier_ready_timeout_s is not None
-                else float(
-                    occ_cfg.get(
-                        "ready_timeout_s",
-                        g5_occupier_ready_timeout_s(float(occ_cfg.get("occupy_gib", G5_DEFAULT_OCCUPY_GIB))),
-                    )
-                )
-            )
-            ready_timeout_s = max(effective_ready_timeout, 0.001)
-            ready_line, occ_timed_out = _read_line_with_timeout(occ_proc.stdout, ready_timeout_s)
-            if occ_timed_out:
-                occ_info["ready_timed_out"] = True
-                occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
-            else:
-                if (ready_line or "").strip():
-                    try:
-                        parsed_occ = json.loads((ready_line or "").strip())
-                        if isinstance(parsed_occ, Mapping):
-                            occ_info.update(parsed_occ)
-                    except json.JSONDecodeError:
-                        occ_info["raw_stdout"] = (ready_line or "").strip()[:300]
-
-                _launch_arm(arm, tracker, client, ready_timeout_s=plan.ready_timeout_s, run_subprocess=run_subprocess)
-                served_model = client.get_model_id()
-                mem_after_fallback = client.get_memory_snapshot()
-                try:
-                    bench_status = client.get_bench_status()
-                except Exception:
-                    bench_status = {}
-                try:
-                    cfg_report = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
-                    srv_cfg = ((cfg_report.get("server") or {}).get("configuration")) or {}
-                    if isinstance(srv_cfg.get("mapped_placement"), Mapping):
-                        mapped_placement = dict(srv_cfg["mapped_placement"])
-                except Exception:
-                    pass
-
-                for sp in smoke_prompts:
-                    rep = client.chat_completion_greedy(
-                        model=served_model,
-                        messages=[{"role": "user", "content": sp["prompt"]}],
-                        max_tokens=min(32, plan.max_tokens),
-                    )
-                    if (rep.get("content") or rep.get("reasoning_content")):
-                        smoke_passed += 1
-
-                for host, cmd in (g5b_cfg.get("sibling_worker_liveness_commands") or {}).items():
-                    proc = run_subprocess(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
-                    sibling_alive[host] = proc.returncode == 0 and proc.stdout.strip().lower() == "true"
-
-                logs_proc = run_subprocess(
-                    g5b_cfg["coordinator_logs_command"],
+            # 1. Pre-clean prior deployment BEFORE run.sh probes idle Spark memory so
+            #    spark-memory-probe.py observes healthy full RAM and initial admission selects Spark!
+            try:
+                run_subprocess(
+                    arm.stop_command,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=120,
                     check=False,
                 )
-                coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
+            except subprocess.TimeoutExpired as exc:
+                tail = _format_timeout_output(exc)[-1000:]
+                raise RuntimeError(
+                    f"arm {arm.arm_id} pre-launch stop timed out after {exc.timeout}s"
+                    + (f": {tail}" if tail else "")
+                ) from exc
+            tracker.register_stop(f"stop:{arm.arm_id}", arm.stop_command)
+            for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
+                tracker.register_stop(f"fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
+
+            # 2. Launch run.sh FIRST (zero occupier running yet) and stream output until the
+            #    post-probe milestone (`== starting native Spark experts ==` / `== starting native RTX coordinator ==`),
+            #    which is emitted strictly AFTER `spark-memory-probe.py` and `cuteafd plan` complete.
+            merged_env = {**os.environ, **arm.launch_env}
+            launch_timeout_s = max(120.0, float(plan.ready_timeout_s))
+            launch_deadline = time.monotonic() + launch_timeout_s
+            launch_log_fh = open(launch_log_path, "w", encoding="utf-8")
+            launch_proc = _start_g5b_launch_proc(
+                arm.launch_command,
+                env=merged_env,
+                timeout_s=launch_timeout_s,
+                run_subprocess=run_subprocess,
+                launch_popen_factory=launch_popen_factory,
+            )
+
+            launch_cond = threading.Condition()
+            launch_state: dict[str, Any] = {
+                "trigger_line": None,
+                "eof": False,
+                "lines": [],
+            }
+
+            def _drain_launch_stdout() -> None:
+                stream = getattr(launch_proc, "stdout", None)
+                try:
+                    if stream is not None:
+                        for raw_ln in stream:
+                            try:
+                                launch_log_fh.write(raw_ln)
+                                launch_log_fh.flush()
+                            except Exception:
+                                pass
+                            stripped = raw_ln.strip()
+                            with launch_cond:
+                                launch_state["lines"].append(stripped)
+                                if len(launch_state["lines"]) > 200:
+                                    del launch_state["lines"][:100]
+                                if launch_state["trigger_line"] is None and any(
+                                    mk in stripped for mk in post_probe_triggers
+                                ):
+                                    launch_state["trigger_line"] = stripped
+                                    launch_cond.notify_all()
+                finally:
+                    with launch_cond:
+                        launch_state["eof"] = True
+                        launch_cond.notify_all()
+
+            launch_reader_thread = threading.Thread(target=_drain_launch_stdout, daemon=True)
+            launch_reader_thread.start()
+
+            with launch_cond:
+                while launch_state["trigger_line"] is None and not launch_state["eof"]:
+                    rem = launch_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    launch_cond.wait(timeout=min(0.25, rem))
+                trigger_line = launch_state["trigger_line"]
+                launch_eof = bool(launch_state["eof"])
+                launch_tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+
+            if trigger_line is None:
+                if not launch_eof:
+                    try:
+                        launch_proc.kill()
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s waiting for "
+                        f"post-probe trigger ({list(post_probe_triggers)})"
+                        + (f": {launch_tail}" if launch_tail else "")
+                    )
+                try:
+                    launch_rc = launch_proc.wait(timeout=10)
+                except Exception:
+                    launch_rc = -1
+                if launch_rc != 0:
+                    raise RuntimeError(
+                        f"arm {arm.arm_id} launch failed before post-probe occupier trigger (rc={launch_rc})"
+                        + (f": {launch_tail}" if launch_tail else "")
+                    )
+                with occ_info_lock:
+                    occ_info["error"] = (
+                        f"launcher exited 0 without emitting a post-probe trigger line ({list(post_probe_triggers)})"
+                    )
+            else:
+                with occ_info_lock:
+                    occ_info["launched_after_probe"] = True
+                    occ_info["trigger_line"] = trigger_line
+
+                # 3. Now spawn the real Spark memory occupier strictly AFTER spark-memory-probe.py completed.
+                occ_stderr_fh = open(occ_stderr_path, "w", encoding="utf-8")
+                occ_proc = popen_fn(
+                    occ_cfg["launch_command"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=occ_stderr_fh,
+                    text=True,
+                )
+                effective_ready_timeout = (
+                    float(occupier_ready_timeout_s)
+                    if occupier_ready_timeout_s is not None
+                    else float(
+                        occ_cfg.get(
+                            "ready_timeout_s",
+                            g5_occupier_ready_timeout_s(float(occ_cfg.get("occupy_gib", G5_DEFAULT_OCCUPY_GIB))),
+                        )
+                    )
+                )
+                ready_timeout_s = max(effective_ready_timeout, 0.001)
+                ready_line, occ_timed_out = _read_line_with_timeout(occ_proc.stdout, ready_timeout_s)
+                if occ_timed_out:
+                    with occ_info_lock:
+                        occ_info["ready_timed_out"] = True
+                        occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
+                    try:
+                        launch_proc.terminate()
+                        launch_proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            launch_proc.kill()
+                        except Exception:
+                            pass
+                else:
+                    if (ready_line or "").strip():
+                        try:
+                            parsed_occ = json.loads((ready_line or "").strip())
+                            if isinstance(parsed_occ, Mapping):
+                                with occ_info_lock:
+                                    occ_info.update(parsed_occ)
+                        except json.JSONDecodeError:
+                            with occ_info_lock:
+                                occ_info["raw_stdout"] = (ready_line or "").strip()[:300]
+
+                    # Keep draining any Phase 2 post-expert top-up JSON updates emitted by the occupier.
+                    def _drain_occ_updates() -> None:
+                        stream = getattr(occ_proc, "stdout", None)
+                        if stream is None:
+                            return
+                        try:
+                            for upd_ln in stream:
+                                txt = (upd_ln or "").strip()
+                                if not txt:
+                                    continue
+                                try:
+                                    parsed_upd = json.loads(txt)
+                                except json.JSONDecodeError:
+                                    continue
+                                if isinstance(parsed_upd, Mapping):
+                                    with occ_info_lock:
+                                        occ_info.update(parsed_upd)
+                        except Exception:
+                            pass
+
+                    occ_update_thread = threading.Thread(target=_drain_occ_updates, daemon=True)
+                    occ_update_thread.start()
+
+                    # 4. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
+                    remaining_launch_s = max(1.0, launch_deadline - time.monotonic())
+                    try:
+                        launch_rc = launch_proc.wait(timeout=remaining_launch_s)
+                    except subprocess.TimeoutExpired as exc:
+                        try:
+                            launch_proc.kill()
+                        except Exception:
+                            pass
+                        with launch_cond:
+                            tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+                        raise RuntimeError(
+                            f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s"
+                            + (f": {tail}" if tail else "")
+                        ) from exc
+                    if launch_reader_thread is not None:
+                        launch_reader_thread.join(timeout=2.0)
+                    if launch_rc != 0:
+                        with launch_cond:
+                            tail = "\n".join(launch_state["lines"][-25:])[-1000:]
+                        raise RuntimeError(f"arm {arm.arm_id} launch failed (rc={launch_rc}): {tail}")
+
+                    client.wait_ready(timeout_s=plan.ready_timeout_s)
+                    served_model = client.get_model_id()
+                    mem_after_fallback = client.get_memory_snapshot()
+                    try:
+                        bench_status = client.get_bench_status()
+                    except Exception:
+                        bench_status = {}
+                    try:
+                        cfg_report = client.run_bench_panels(["configuration"], baseline=False, timeout_s=120.0)
+                        srv_cfg = ((cfg_report.get("server") or {}).get("configuration")) or {}
+                        if isinstance(srv_cfg.get("mapped_placement"), Mapping):
+                            mapped_placement = dict(srv_cfg["mapped_placement"])
+                    except Exception:
+                        pass
+
+                    for sp in smoke_prompts:
+                        rep = client.chat_completion_greedy(
+                            model=served_model,
+                            messages=[{"role": "user", "content": sp["prompt"]}],
+                            max_tokens=min(32, plan.max_tokens),
+                        )
+                        if rep.get("content") or rep.get("reasoning_content"):
+                            smoke_passed += 1
+
+                    for host, cmd in (g5b_cfg.get("sibling_worker_liveness_commands") or {}).items():
+                        proc = run_subprocess(
+                            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False
+                        )
+                        sibling_alive[host] = proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+                    logs_proc = run_subprocess(
+                        g5b_cfg["coordinator_logs_command"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
         finally:
+            if launch_proc is not None:
+                try:
+                    if launch_proc.poll() is None:
+                        launch_proc.terminate()
+                        launch_proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        launch_proc.kill()
+                        launch_proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                if getattr(launch_proc, "stdout", None) is not None:
+                    try:
+                        launch_proc.stdout.close()
+                    except Exception:
+                        pass
+            if launch_reader_thread is not None:
+                launch_reader_thread.join(timeout=2.0)
+            if launch_log_fh is not None:
+                try:
+                    launch_log_fh.close()
+                except Exception:
+                    pass
             if occ_proc is not None:
                 try:
                     if occ_timed_out:
@@ -6862,6 +7483,8 @@ def run_g5_fault_stage(
                         occ_proc.stdout.close()
                     except Exception:
                         pass
+            if occ_update_thread is not None:
+                occ_update_thread.join(timeout=2.0)
             if occ_stderr_fh is not None:
                 try:
                     occ_stderr_fh.close()
@@ -6871,7 +7494,8 @@ def run_g5_fault_stage(
                 if occ_stderr_path.is_file():
                     err_text = occ_stderr_path.read_text(encoding="utf-8", errors="replace").strip()
                     if err_text:
-                        occ_info["stderr_tail"] = err_text[-500:]
+                        with occ_info_lock:
+                            occ_info["stderr_tail"] = err_text[-500:]
             except Exception:
                 pass
             td_events = tracker.teardown_all()
@@ -6881,13 +7505,15 @@ def run_g5_fault_stage(
                 if str(ev.get("label", "")).startswith("g5b-occupier-cleanup:")
             ]
             cleanup_ok = bool(occ_td) and all(ev.get("ok", False) for ev in occ_td)
-            occ_info["cleaned_up"] = cleanup_ok
+            with occ_info_lock:
+                occ_info["cleaned_up"] = cleanup_ok
+                occ_snapshot = dict(occ_info)
 
         g5b_receipt = {
             "engram_placement_requested": arm.engram_placement,
             "wip_cargo_features": g5b_cfg["wip_cargo_features"],
             "launch_env": arm.launch_env,
-            "occupier": occ_info,
+            "occupier": occ_snapshot,
             "coordinator_logs": coord_logs,
             "memory_after_fallback": mem_after_fallback,
             "bench_status": bench_status,
@@ -7408,6 +8034,7 @@ def run_qualification(
     repo_root: Path = REPO_ROOT,
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_factory: Callable[..., Any] | None = None,
+    launch_popen_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Runs all planned stages with unconditional teardown, writes artifacts, and seals SHA256SUMS."""
     output_dir = Path(plan.output_dir)
@@ -7426,11 +8053,15 @@ def run_qualification(
     }
     _atomic_write_text(output_dir / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
+    resolved_console_secret = resolve_console_secret_file(
+        console_secret_file,
+        plan.topology.console_secret_file,
+    )
     client = http_client or ServeHttpClient(
         plan.topology.base_url,
         api_key=api_key,
         memory_endpoint=plan.memory_endpoint,
-        console_secret_file=console_secret_file,
+        console_secret_file=resolved_console_secret,
         request_timeout_s=plan.request_timeout_s,
     )
     tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
@@ -7473,6 +8104,7 @@ def run_qualification(
                         tracker,
                         run_subprocess=run_subprocess,
                         popen_factory=popen_factory,
+                        launch_popen_factory=launch_popen_factory,
                     )
                 elif stage == "g6-accounting":
                     res = run_g6_accounting_stage(plan, client, tracker, run_subprocess=run_subprocess)
@@ -7580,8 +8212,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--g3-perf-mode",
         default="all",
-        choices=VALID_G3_PERF_MODES,
-        help="G3 performance sub-mode(s): ab-8k, aa-32k, ab-32k, decode, or all (default: all)",
+        help="G3 performance sub-mode(s): 'all' or comma-separated subset of ab-8k, aa-32k, ab-32k, decode (default: all)",
     )
     parser.add_argument(
         "--g3-8k-pairs",
@@ -7726,7 +8357,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Primary memory ledger HTTP path (falls back to /v1/stats and /console/memory on 404/401)",
     )
     parser.add_argument("--api-key-file", default=None, help="Optional API key file for Bearer auth")
-    parser.add_argument("--console-secret-file", default=None, help="Optional console secret file for /console/memory")
+    parser.add_argument(
+        "--console-secret-file",
+        default=None,
+        help="Optional console secret file for /console/unlock (defaults to CONSOLE_SECRET_FILE or CuteAFD's persistent console secret)",
+    )
     parser.add_argument("--model-id", default=None, help="Override MODEL_ID from config")
     parser.add_argument("--model-revision", default=None, help="Override MODEL_REVISION from config")
     parser.add_argument("--instance", default=None, help="Override INSTANCE container namespace from config")
@@ -7835,10 +8470,13 @@ def main(argv: Sequence[str] | None = None, *, repo_root: Path | None = None) ->
     prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
     try:
         api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
+        console_secret_file = resolve_console_secret_file(
+            args.console_secret_file, plan.topology.console_secret_file
+        )
         results = run_qualification(
             plan,
             api_key=api_key,
-            console_secret_file=args.console_secret_file,
+            console_secret_file=console_secret_file,
             repo_root=resolved_root,
         )
     finally:

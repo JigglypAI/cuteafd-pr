@@ -3603,7 +3603,12 @@ def test_e2e_mocked_g2_fidelity_g5_fault_and_g6_accounting_with_occupier_cleanup
                 srv_state["mode"] = "local"
                 srv_state["engram_placement"] = "local"
                 srv_state["preloaded_bytes"] = 0
-            return subprocess.CompletedProcess(cmd_list, 0, "started\n", "")
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                "== starting native Spark experts ==\n== starting native RTX coordinator ==\nstarted\n",
+                "",
+            )
         if cmd_list[0] == "ssh" and "docker kill " in cmd_list[-1]:
             srv_state["health_code"] = 503
             return subprocess.CompletedProcess(cmd_list, 0, "killed\n", "")
@@ -3965,7 +3970,60 @@ def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path:
     plan = mod.build_qual_plan(args, session_id="sess-f3", env={}, repo_root=fake_repo)
 
     stall_ev = threading.Event()
-    observed: dict[str, Any] = {"killed": False, "stderr_is_pipe": None, "stderr_name": None, "launch_called": False, "cleanup_called": False}
+    launch_release = threading.Event()
+    observed: dict[str, Any] = {
+        "killed": False,
+        "stderr_is_pipe": None,
+        "stderr_name": None,
+        "launch_called": False,
+        "launch_terminated": False,
+        "cleanup_called": False,
+    }
+
+    class FakeStreamingLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            observed["launch_called"] = True
+            self.returncode: int | None = None
+
+            class _LaunchStream:
+                def __init__(self_s):
+                    self_s._lines = [
+                        "== starting native Spark experts ==\n",
+                    ]
+                    self_s._idx = 0
+
+                def __iter__(self_s):
+                    return self_s
+
+                def __next__(self_s) -> str:
+                    if self_s._idx < len(self_s._lines):
+                        ln = self_s._lines[self_s._idx]
+                        self_s._idx += 1
+                        return ln
+                    launch_release.wait(timeout=15.0)
+                    raise StopIteration
+
+                def close(self_s) -> None:
+                    launch_release.set()
+
+            self.stdout = _LaunchStream()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            observed["launch_terminated"] = True
+            self.returncode = -15
+            launch_release.set()
+
+        def kill(self):
+            observed["launch_terminated"] = True
+            self.returncode = -9
+            launch_release.set()
+
+        def wait(self, timeout=None):
+            launch_release.wait(timeout=timeout)
+            return 0 if self.returncode is None else self.returncode
 
     class StalledOccupierProc:
         def __init__(self, cmd, **kwargs):
@@ -3998,15 +4056,13 @@ def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path:
 
     def _fake_subproc(cmd, **kwargs):
         cmd_list = [str(x) for x in cmd]
-        if cmd_list[0].endswith("run.sh"):
-            observed["launch_called"] = True
         if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
             observed["cleanup_called"] = True
         return subprocess.CompletedProcess(cmd_list, 0, "", "")
 
     class UnusedClient:
         def wait_ready(self, timeout_s: float = 10.0) -> None:
-            raise AssertionError("server should not be launched when occupier readiness timed out")
+            raise AssertionError("server readiness should not be awaited when occupier readiness timed out")
 
     tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
     t_start = time.monotonic()
@@ -4017,19 +4073,23 @@ def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path:
             tracker,
             run_subprocess=_fake_subproc,
             popen_factory=StalledOccupierProc,
+            launch_popen_factory=FakeStreamingLaunchProc,
             occupier_ready_timeout_s=0.05,
         )
     finally:
         stall_ev.set()
+        launch_release.set()
     elapsed = time.monotonic() - t_start
 
     assert elapsed < 3.0, f"G5(b) occupier readiness blocked past timeout ({elapsed:.2f}s)"
     assert observed["stderr_is_pipe"] is False
     assert observed["stderr_name"] == str(out_dir / "g5b-occupier-stderr.log")
+    assert observed["launch_called"] is True
+    assert observed["launch_terminated"] is True
     assert observed["killed"] is True
     assert observed["cleanup_called"] is True
-    assert observed["launch_called"] is False
     sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["receipt"]["occupier"]["launched_after_probe"] is True
     assert sub["receipt"]["occupier"]["ready_timed_out"] is True
     assert sub["receipt"]["occupier"]["cleaned_up"] is True
     assert "simulated ssh warning" in sub["receipt"]["occupier"].get("stderr_tail", "")
@@ -4481,6 +4541,669 @@ def test_r4_occupier_readiness_timeout_scaling_and_template_label(tmp_path):
     assert "pid_file_template" in occ and "pid_file" not in occ
     assert "XXXXXX/occupier.pid" in occ["pid_file_template"]
     assert "mv[::4096]" in " ".join(occ["launch_command"])
+
+
+def test_blocker1_console_cookie_auth_for_bench_runs_and_default_secret(tmp_path: Path):
+    """Blocker 1 (#570): ServeHttpClient unlocks 303 console cookie, sends Cookie on POST /v1/bench/runs, retries expiry, and fails closed cleanly."""
+    import urllib.parse
+
+    mod = load_module()
+
+    # 1. Default console secret path resolution order: CLI > env > config > persistent default under $HOME.
+    fake_home = tmp_path / "fake-user-home"
+    default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
+    assert default_secret == fake_home / ".cache" / "cuteafd" / "console" / "secret"
+    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) == str(default_secret)
+    assert mod.resolve_console_secret_file(None, str(tmp_path / "cfg.sec"), env={"HOME": str(fake_home)}) == str(
+        tmp_path / "cfg.sec"
+    )
+    assert mod.resolve_console_secret_file(
+        None,
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home), "CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+    ) == str(tmp_path / "env.sec")
+    assert mod.resolve_console_secret_file(
+        str(tmp_path / "cli.sec"),
+        str(tmp_path / "cfg.sec"),
+        env={"HOME": str(fake_home), "CUTEAFD_CONSOLE_SECRET_FILE": str(tmp_path / "env.sec")},
+    ) == str(tmp_path / "cli.sec")
+
+    # Config CONSOLE_SECRET_FILE is extracted into ClusterTopology.
+    cfg = _write_topology_config(tmp_path, name="v41-console.config", rtx_gpus=1, spark_count=4)
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8") + f"CONSOLE_SECRET_FILE={tmp_path / 'from-cfg.sec'}\n",
+        encoding="utf-8",
+    )
+    topo = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    assert topo.console_secret_file == str(tmp_path / "from-cfg.sec")
+
+    # 2. Live local HTTP server enforcing Rust ConsoleGate (303 See Other + Set-Cookie) + cuteafd-bench 403 console_locked.
+    secret_hex = "a1b2c3d4" * 8  # 64-char hex token
+    secret_file = tmp_path / "console.secret"
+    secret_file.write_text(secret_hex + "\n", encoding="utf-8")
+    bearer_key = "test-api-bearer-secret"
+
+    state: dict[str, Any] = {
+        "valid_token": secret_hex,
+        "valid_cookie": "cuteafd_console=v1.1700000000.sig0",
+        "cookie_gen": 0,
+        "expected_api_key": "",
+        "unlock_calls": 0,
+        "root_redirect_fetches": 0,
+        "bench_post_cookies": [],
+        "bench_get_cookies": [],
+        "console_mem_cookies": [],
+    }
+
+    class ConsoleLockedHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_authorized(self) -> bool:
+            if state["expected_api_key"] and self.headers.get("Authorization") == f"Bearer {state['expected_api_key']}":
+                return True
+            cookie_hdr = self.headers.get("Cookie") or ""
+            return state["valid_cookie"] in cookie_hdr
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
+                state["root_redirect_fetches"] += 1
+                self._send_json(200, {"page": "home"})
+                return
+            if path == "/console/unlock":
+                state["unlock_calls"] += 1
+                qs = urllib.parse.parse_qs(parsed.query)
+                tok = (qs.get("token") or [""])[0]
+                if tok == state["valid_token"]:
+                    state["cookie_gen"] += 1
+                    state["valid_cookie"] = f"cuteafd_console=v1.170000000{state['cookie_gen']}.sig{state['cookie_gen']}"
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"{state['valid_cookie']}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000",
+                    )
+                    self.end_headers()
+                else:
+                    self._send_json(401, {"error": {"type": "console_locked"}})
+                return
+            if path == "/v1/bench/status":
+                self._send_json(200, {"active": None, "settings": [{"name": "engram-placement", "value": "spark"}]})
+                return
+            if path.startswith("/v1/bench/runs/"):
+                state["bench_get_cookies"].append(self.headers.get("Cookie"))
+                self._send_json(200, _make_bench_report(kl=0.0142, engram_placement="spark"))
+                return
+            if path in ("/v1/memory", "/v1/stats"):
+                # Force fallback to /console/memory.
+                self._send_json(404 if path == "/v1/memory" else 200, {})
+                return
+            if path == "/console/memory":
+                cookie_hdr = self.headers.get("Cookie") or ""
+                state["console_mem_cookies"].append(cookie_hdr)
+                if state["valid_cookie"] not in cookie_hdr:
+                    self._send_json(401, {"error": {"type": "console_locked"}})
+                    return
+                self._send_json(200, {"schema_version": 1, "stats": make_reconciliation_payload(spark_count=4)})
+                return
+            self._send_json(404, {"error": "unknown"})
+
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            if path == "/v1/bench/runs":
+                state["bench_post_cookies"].append(self.headers.get("Cookie"))
+                if not self._is_authorized():
+                    self._send_json(
+                        403,
+                        {
+                            "error": {
+                                "message": "benchmark controls need the admin console link",
+                                "type": "console_locked",
+                            }
+                        },
+                    )
+                    return
+                self._send_json(202, {"id": "run-cookie-1"})
+                return
+            self._send_json(404, {"error": "unknown"})
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), ConsoleLockedHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Case A: Keyless server (api_key="") unlocks 303 cookie WITHOUT following redirect and sends Cookie on POST /v1/bench/runs!
+        client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(secret_file))
+        report = client.run_bench_panels(["configuration", "fidelity"], baseline=True, timeout_s=10.0)
+        assert report["finished"] is True
+        assert state["unlock_calls"] == 1
+        assert state["root_redirect_fetches"] == 0, "unlock must NOT follow 303 redirect to /"
+        assert state["bench_post_cookies"][-1] == state["valid_cookie"]
+        assert state["bench_get_cookies"][-1] == state["valid_cookie"]
+
+        # Case B: Stale cached cookie (after server restart/rotation) triggers 403 -> single refresh -> retry PASS!
+        client._console_cookie = "cuteafd_console=v1.0.stale_expired"
+        report2 = client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        assert report2["finished"] is True
+        assert state["unlock_calls"] == 2
+        assert state["bench_post_cookies"][-2] == "cuteafd_console=v1.0.stale_expired"
+        assert state["bench_post_cookies"][-1] == state["valid_cookie"]
+
+        # Case C: /console/memory fallback also authenticates with cookie and retries once on stale 401!
+        client._console_cookie = "cuteafd_console=v1.0.stale_mem"
+        mem_snap = client.get_memory_snapshot()
+        assert "stats" in mem_snap and "memory_reconciliation" in mem_snap["stats"]
+        assert state["console_mem_cookies"][-2] == "cuteafd_console=v1.0.stale_mem"
+        assert state["console_mem_cookies"][-1] == state["valid_cookie"]
+
+        # Case D: Missing or wrong console secret file FAILS CLOSED with a clear diagnostic (and NEVER leaks the token!).
+        bad_secret = tmp_path / "wrong.secret"
+        bad_token = "f0e1d2c3" * 8
+        bad_secret.write_text(bad_token + "\n", encoding="utf-8")
+        bad_client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(bad_secret))
+        with pytest.raises(RuntimeError, match="HTTP 403") as exc_info:
+            bad_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        msg = str(exc_info.value)
+        assert "console_locked" in msg
+        assert "HTTP 401 from /console/unlock" in msg
+        assert bad_token not in msg, "diagnostic must NEVER expose the secret token!"
+
+        missing_client = mod.ServeHttpClient(base_url, api_key="", console_secret_file=str(tmp_path / "no-such-secret"))
+        with pytest.raises(RuntimeError, match="console secret file not found"):
+            missing_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+
+        # Case E: Bearer API key works directly without hitting /console/unlock.
+        state["expected_api_key"] = bearer_key
+        unlocks_before = state["unlock_calls"]
+        keyed_client = mod.ServeHttpClient(base_url, api_key=bearer_key, console_secret_file="")
+        rep_keyed = keyed_client.run_bench_panels(["configuration"], baseline=False, timeout_s=10.0)
+        assert rep_keyed["finished"] is True
+        assert state["unlock_calls"] == unlocks_before
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(tmp_path: Path):
+    """Blocker 2 (#570): G5(b) launches occupier strictly AFTER spark-memory-probe.py, preserves all 4 transitions, and cleans up unconditionally."""
+    import io
+
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-b2.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b2",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-b2",
+            "--output-dir",
+            str(tmp_path / "b2-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-b2", env={}, repo_root=fake_repo)
+    g5b_occ_cfg = plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]
+    assert g5b_occ_cfg["trigger_mode"] == "post_probe_two_phase"
+    assert g5b_occ_cfg["worker_container"] == "cuteafd-spark-expert-spark-3-19441"
+
+    # Verify post-probe launch triggers exist verbatim in run-family.sh AFTER release_spark_memory_samples
+    # (which invokes spark-memory-probe.py in release-common.sh), and every Phase 2 worker expert-load
+    # marker exists verbatim in Rust Spark worker sources!
+    live_repo = SCRIPT.parents[2]
+    run_family_src = (live_repo / "scripts" / "launch" / "run-family.sh").read_text(encoding="utf-8")
+    release_common_src = (live_repo / "scripts" / "lib" / "release-common.sh").read_text(encoding="utf-8")
+    assert "spark-memory-probe.py" in release_common_src
+    probe_pos = run_family_src.find("release_spark_memory_samples")
+    assert probe_pos != -1
+    for trig in mod.G5B_POST_PROBE_LAUNCH_TRIGGERS:
+        trig_pos = run_family_src.find(trig, probe_pos)
+        assert trig_pos > probe_pos, f"post-probe trigger {trig!r} missing after release_spark_memory_samples in run-family.sh"
+    experts_dir = live_repo / "rust" / "crates" / "cuteafd-daemon" / "src" / "shared" / "experts"
+    experts_corpus = "\n".join(p.read_text(encoding="utf-8") for p in sorted(experts_dir.rglob("*.rs")))
+    for wmk in mod.G5B_WORKER_EXPERT_LOAD_MARKERS:
+        assert wmk in experts_corpus, f"Phase 2 worker marker {wmk!r} missing from Rust Spark worker sources"
+
+    # Verify the two-phase remote Python helper executes cleanly locally with tiny footprint & cleans up on signal!
+    tiny_launch, tiny_cleanup, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="two-phase-local",
+        occupy_gib=0.001,
+        safety_floor_gib=8.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+    )
+    assert "Spark native push rank joined" in tiny_launch[-1]
+    assert "Spark native planes push rank joining load group" in tiny_launch[-1]
+    assert "post_expert_topup" in tiny_launch[-1]
+    assert "mv[::4096]" in tiny_launch[-1]
+    local_proc = subprocess.Popen(
+        ["bash", "-c", tiny_launch[-1]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    local_run_dir: Path | None = None
+    try:
+        first_ln, timed_out = mod._read_line_with_timeout(local_proc.stdout, 10.0)
+        assert timed_out is False, f"two-phase helper timed out: {local_proc.stderr.read() if local_proc.stderr else ''}"
+        first_info = json.loads((first_ln or "").strip())
+        assert first_info["status"] == "occupied"
+        assert first_info["occupied_bytes"] > 0
+        assert first_info["worker_container"] == "cuteafd-spark-expert-spark-3-19441"
+        local_run_dir = Path(first_info["run_dir"])
+        rc_clean = subprocess.run(["bash", "-c", tiny_cleanup[-1]], capture_output=True, text=True, timeout=15, check=False)
+        assert rc_clean.returncode == 0
+        local_proc.wait(timeout=10)
+        assert not local_run_dir.exists()
+    finally:
+        if local_proc.poll() is None:
+            local_proc.kill()
+            local_proc.wait(timeout=5)
+        if local_run_dir is not None and local_run_dir.exists():
+            subprocess.run(["bash", "-c", tiny_cleanup[-1]], capture_output=True, text=True, timeout=10, check=False)
+
+    # 1. End-to-end streaming ordering proof: probe runs while occupier is NOT yet started -> trigger fires ->
+    #    occupier starts & emits Phase 1 + Phase 2 JSON updates -> launch finishes -> all 4 transitions PASS -> cleanup runs!
+    events: list[str] = []
+    occ_started = threading.Event()
+    occ_phase2_emitted = threading.Event()
+    cleanup_calls: list[list[str]] = []
+    occ_terminated = {"called": False}
+
+    class OrderedLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            self.returncode: int | None = None
+
+            def _gen_lines():
+                # Simulate spark-memory-probe.py completing BEFORE occupier is ever spawned!
+                assert not occ_started.is_set(), "occupier MUST NOT start before spark-memory-probe.py finishes!"
+                events.append("spark_memory_probe_idle")
+                yield "probed idle spark memory\n"
+                events.append("trigger_emitted")
+                yield "== starting native Spark experts ==\n"
+                # Wait until occupier actually started and emitted Phase 1 + Phase 2 before launch completes.
+                assert occ_started.wait(timeout=5.0), "occupier did not launch after post-probe trigger!"
+                occ_phase2_emitted.wait(timeout=5.0)
+                yield "== starting native RTX coordinator ==\n"
+                events.append("launch_ready")
+                self.returncode = 0
+
+            self.stdout = _gen_lines()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+    class TwoPhaseOccupierProc:
+        def __init__(self, cmd, **kwargs):
+            assert "spark_memory_probe_idle" in events, "occupier started before spark-memory-probe.py!"
+            assert "trigger_emitted" in events, "occupier started before post-probe trigger!"
+            events.append("occupier_launched")
+            occ_started.set()
+            phase1 = json.dumps(
+                {
+                    "status": "occupied",
+                    "phase": "pre_stage",
+                    "two_phase": True,
+                    "pid": 51515,
+                    "occupied_bytes": 44 << 30,
+                    "phase1_occupied_bytes": 44 << 30,
+                    "mem_available_before_bytes": 118 << 30,
+                    "mem_available_after_bytes": 74 << 30,
+                }
+            )
+            phase2 = json.dumps(
+                {
+                    "status": "occupied",
+                    "phase": "post_expert_topup",
+                    "two_phase": True,
+                    "pid": 51515,
+                    "occupied_bytes": 66 << 30,
+                    "phase1_occupied_bytes": 44 << 30,
+                    "phase2_trigger": "log:Spark native planes push rank joining load group",
+                    "mem_available_before_bytes": 118 << 30,
+                    "mem_available_after_bytes": 16 << 30,
+                }
+            )
+
+            class _TwoPhaseStream:
+                def __init__(self_s):
+                    self_s._lines = [phase1 + "\n", phase2 + "\n"]
+                    self_s._idx = 0
+
+                def readline(self_s) -> str:
+                    if self_s._idx >= len(self_s._lines):
+                        return ""
+                    ln = self_s._lines[self_s._idx]
+                    self_s._idx += 1
+                    if self_s._idx == 2:
+                        events.append("occupier_phase2")
+                        occ_phase2_emitted.set()
+                    return ln
+
+                def __iter__(self_s):
+                    return self_s
+
+                def __next__(self_s) -> str:
+                    ln = self_s.readline()
+                    if not ln:
+                        raise StopIteration
+                    return ln
+
+                def close(self_s) -> None:
+                    occ_phase2_emitted.set()
+
+            self.stdout = _TwoPhaseStream()
+
+        def terminate(self):
+            occ_terminated["called"] = True
+
+        def kill(self):
+            occ_terminated["called"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            cleanup_calls.append(cmd_list)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        if cmd_list[0] == "ssh" and "docker inspect" in cmd_list[-1]:
+            return subprocess.CompletedProcess(cmd_list, 0, "true\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "INFO V4.1 Spark RemoteArena admission planned engram_granted=true engram_resolved=spark\n"
+                    "WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+                    "reason=rank 3 THP host arena InsufficientHeadroom preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    class FallbackClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return make_reconciliation_payload(spark_count=4, rtx_other_bytes=0, spark_allocs=[])
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {"settings": [{"name": "engram-placement", "value": "local", "source": "resolved"}]}
+
+        def run_bench_panels(self, panels: Any, *, baseline: bool = False, timeout_s: float = 60.0) -> dict[str, Any]:
+            return _make_bench_report(
+                engram_placement="local",
+                preloaded_bytes=0,
+                mapped_reason="spark-engram-declined: InsufficientHeadroom",
+            )
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "smoke-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+    tracker = mod.TeardownTracker(run_subprocess=_fake_subproc)
+    res = mod.run_g5_fault_stage(
+        plan,
+        FallbackClient(),
+        tracker,
+        run_subprocess=_fake_subproc,
+        popen_factory=TwoPhaseOccupierProc,
+        launch_popen_factory=OrderedLaunchProc,
+    )
+    assert res["verdict"] == "PASS"
+    sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["evaluation"]["verdict"] == "PASS"
+    for tkey in (
+        "t1_selected_spark_initially",
+        "t2_target_spark_declined",
+        "t3_siblings_released_zero_bytes",
+        "t4_local_fallback_republished_and_served",
+    ):
+        assert sub["evaluation"]["transitions"][tkey]["ok"] is True
+    assert events.index("spark_memory_probe_idle") < events.index("trigger_emitted") < events.index("occupier_launched")
+    assert sub["receipt"]["occupier"]["launched_after_probe"] is True
+    assert sub["receipt"]["occupier"]["trigger_line"] == "== starting native Spark experts =="
+    assert sub["receipt"]["occupier"]["occupied_bytes"] == (66 << 30)
+    assert sub["receipt"]["occupier"]["cleaned_up"] is True
+    assert occ_terminated["called"] is True
+    assert len(cleanup_calls) == 1
+
+    # 2. Unconditional cleanup on post-occupier launch failure (exception propagates, occupier terminated & remote cleanup runs).
+    cleanup_calls_err: list[list[str]] = []
+    occ_term_err = {"called": False}
+
+    class FailingAfterTriggerLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO("== starting native Spark experts ==\nboom error\n")
+            self.returncode = 1
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 1
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    class SimpleOccProc:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(json.dumps({"status": "occupied", "occupied_bytes": 44 << 30}) + "\n")
+
+        def terminate(self):
+            occ_term_err["called"] = True
+
+        def kill(self):
+            occ_term_err["called"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _err_subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            cleanup_calls_err.append(cmd_list)
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    tracker_err = mod.TeardownTracker(run_subprocess=_err_subproc)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        mod.run_g5_fault_stage(
+            plan,
+            FallbackClient(),
+            tracker_err,
+            run_subprocess=_err_subproc,
+            popen_factory=SimpleOccProc,
+            launch_popen_factory=FailingAfterTriggerLaunchProc,
+        )
+    assert occ_term_err["called"] is True
+    assert len(cleanup_calls_err) == 1
+
+    # 3. Fail closed if launcher exits 0 without ever emitting a post-probe trigger line (occupier never started).
+    occ_should_not_run = {"called": False}
+
+    class MissingTriggerLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO("unexpected silent output\n")
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    def _forbid_occ(cmd, **kwargs):
+        occ_should_not_run["called"] = True
+        raise AssertionError("occupier should not spawn when no post-probe trigger was emitted")
+
+    tracker_missing = mod.TeardownTracker(run_subprocess=_err_subproc)
+    res_missing = mod.run_g5_fault_stage(
+        plan,
+        FallbackClient(),
+        tracker_missing,
+        run_subprocess=_err_subproc,
+        popen_factory=_forbid_occ,
+        launch_popen_factory=MissingTriggerLaunchProc,
+    )
+    assert occ_should_not_run["called"] is False
+    assert res_missing["verdict"] == "FAIL"
+    assert res_missing["subtests"]["g5b_real_memory_refusal"]["evaluation"]["verdict"] == "FAIL"
+
+
+def test_blocker3_g3_perf_mode_comma_separated_parsing_dedup_and_rejection(tmp_path: Path, capsys):
+    """Blocker 3 (#570): --g3-perf-mode accepts comma-separated subsets, deduplicates cleanly, rejects invalid tokens, and round-trips lease_command."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-b3.config", rtx_gpus=1, spark_count=4)
+
+    # 1. Pure parser: single modes, comma-separated subsets, deduplication, and 'all' expansion.
+    assert mod.parse_g3_perf_modes("ab-8k") == ["ab-8k"]
+    assert mod.parse_g3_perf_modes("aa-32k") == ["aa-32k"]
+    assert mod.parse_g3_perf_modes("ab-32k") == ["ab-32k"]
+    assert mod.parse_g3_perf_modes("decode") == ["decode"]
+    assert mod.parse_g3_perf_modes("all") == ["ab-8k", "aa-32k", "ab-32k", "decode"]
+    assert mod.parse_g3_perf_modes("ab-8k,aa-32k,decode") == ["ab-8k", "aa-32k", "decode"]
+    assert mod.parse_g3_perf_modes("aa-32k, decode") == ["aa-32k", "decode"]
+    assert mod.parse_g3_perf_modes("ab-8k,decode,ab-8k,decode") == ["ab-8k", "decode"]
+    assert mod.parse_g3_perf_modes("decode,all,ab-8k") == ["decode", "ab-8k", "aa-32k", "ab-32k"]
+
+    # 2. Invalid / empty / malformed tokens fail closed with ValueError.
+    for bad in ("", "   ", ",ab-8k", "ab-8k,", "ab-8k,,decode", "bogus", "ab-8k,ab-64k", "ab-16k"):
+        with pytest.raises(ValueError, match="g3-perf-mode"):
+            mod.parse_g3_perf_modes(bad)
+
+    # 3. build_qual_plan builds ONLY the requested subset of G3 cells (bounded lease splitting).
+    parser = mod.build_parser()
+    args_sub1 = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "ab-8k,aa-32k,decode",
+            "--g3-8k-pairs",
+            "5",
+            "--g3-32k-aa-launches",
+            "4",
+            "--nonce-seed",
+            "seed-b3-sub1",
+            "--output-dir",
+            str(tmp_path / "b3-sub1"),
+        ]
+    )
+    plan1 = mod.build_qual_plan(args_sub1, session_id="sess-b3-1", env={}, repo_root=fake_repo)
+    g3p1 = plan1.g3_perf_plan
+    assert g3p1["mode"] == "ab-8k,aa-32k,decode"
+    assert g3p1["modes"] == ["ab-8k", "aa-32k", "decode"]
+    assert len(g3p1["prefill_8k_pairs"]) == 5
+    assert len(g3p1["aa_32k_launches"]) == 4
+    assert g3p1["prefill_32k_pairs"] == []
+    assert len(g3p1["decode_pairs"]) == 3
+
+    # Verify lease_command preserves comma-separated --g3-perf-mode identically.
+    sep = plan1.lease_command.index("--")
+    reparsed1 = parser.parse_args(plan1.lease_command[sep + 3 :])
+    assert reparsed1.g3_perf_mode == "ab-8k,aa-32k,decode"
+
+    # Subset 2: aa-32k,decode skips both 8k and 32k A/B cells cleanly.
+    args_sub2 = parser.parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "aa-32k,decode,aa-32k",
+            "--g3-32k-aa-launches",
+            "3",
+            "--nonce-seed",
+            "seed-b3-sub2",
+            "--output-dir",
+            str(tmp_path / "b3-sub2"),
+        ]
+    )
+    plan2 = mod.build_qual_plan(args_sub2, session_id="sess-b3-2", env={}, repo_root=fake_repo)
+    g3p2 = plan2.g3_perf_plan
+    assert g3p2["mode"] == "aa-32k,decode"
+    assert g3p2["modes"] == ["aa-32k", "decode"]
+    assert g3p2["prefill_8k_pairs"] == []
+    assert g3p2["prefill_32k_pairs"] == []
+    assert len(g3p2["aa_32k_launches"]) == 3
+    assert len(g3p2["decode_pairs"]) == 3
+
+    # 4. CLI main() rejects invalid comma-separated token cleanly with exit code 2.
+    rc_bad = mod.main(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-b3",
+            "--stages",
+            "g3-perf",
+            "--g3-perf-mode",
+            "ab-8k,unknown-cell",
+            "--nonce-seed",
+            "seed-b3-bad",
+            "--output-dir",
+            str(tmp_path / "b3-bad"),
+            "--dry-run",
+        ],
+        repo_root=fake_repo,
+    )
+    assert rc_bad == 2
+    assert "unknown --g3-perf-mode token" in capsys.readouterr().err
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
