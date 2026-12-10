@@ -520,7 +520,8 @@ sys.path.insert(0, str(root / "third_party" / "sparkinfer"))
 import export_b12x_dsv4_aot as dsv4_exporter
 import export_b12x_ling3_aot as ling3_exporter
 import live_programs.ling3 as ling3_live
-from b12x.integration.cuteafd import _common, glmf, kimi_split, ling3_mla, mla_bms, pointwise
+from b12x._lib.quant import mxfp8_rows
+from b12x.integration.cuteafd import _common, glmf, kimi_split, ling3_mla, mla_bms, native_dense, pointwise
 
 def _record_program(launch, *, name, operands, scalars, key, geometry=None, scratch=None,
                     doc="", version=1, validate_scalars=None):
@@ -535,8 +536,9 @@ def _record_program(launch, *, name, operands, scalars, key, geometry=None, scra
         validate_scalars=validate_scalars,
     )
 
-for mod in (ling3_mla, mla_bms, kimi_split, glmf, pointwise):
+for mod in (ling3_mla, mla_bms, kimi_split, glmf, native_dense, pointwise):
     mod.compile_program = _record_program
+mxfp8_rows.compile_mxfp8_rows_quant_aot = lambda *a, **kw: None
 
 # Build full TP1 + TP2 Ling3 worklists (exact + direct live) and live-twinned worklist.
 exact_work = (
