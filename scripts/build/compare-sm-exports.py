@@ -36,7 +36,10 @@ def load_file(name, path):
     return module
 
 
-cuteafd_paths = load_file("comparison_paths", Path(__file__).resolve().parents[1] / "lib/cuteafd_paths.py")
+# Load the helper from the selected checkout, not a module cached by an
+# orchestrator inspecting another checkout (nor the script-only worker copy).
+paths_root = Path(os.environ.get("CUTEAFD_SOURCE_ROOT") or Path(__file__).resolve().parents[2]).expanduser().resolve()
+cuteafd_paths = load_file("comparison_paths", paths_root / "scripts/lib/cuteafd_paths.py")
 
 
 def resolve_source_root(path: Path | str | None = None, env=os.environ) -> Path:
