@@ -330,21 +330,92 @@ const ENGRAM_WARM_READERS: usize = 8;
 /// Finishes Spark worker admission and, when Remote Engram is active, attaches the live
 /// coordinator RDMA `ENGRAM_SERVING` session (directly for SparkNest host-pushed arenas, or via
 /// `ENGRAM_FILL` -> `fill_spark_engram` -> `EngramFillComplete` -> `ENGRAM_SERVING` for
-/// non-SparkNest snapshots).
+/// non-SparkNest snapshots), returning a typed [`SparkEngramAttachOutcome`] so only confirmed
+/// zero-leak declines can ever trigger `ENGRAM_PLACEMENT=auto` local fallback.
 fn complete_spark_engram_admission(
     library: std::sync::Arc<NativeLibrary>,
     peers: &[std::net::SocketAddr],
     pending: crate::shared::placement::PendingSparkAdmission,
     catalog: &cuteafd_loader::OfficialV41Catalog,
-) -> Result<Option<crate::shared::remote_arena_session::SparkEngramServingSession>> {
-    let completed = pending.wait_with_engram_admission()?;
-    crate::shared::remote_arena_session::SparkEngramServingSession::attach_native(
+) -> crate::shared::remote_arena_session::SparkEngramAttachOutcome {
+    let completed = match pending.wait_with_engram_admission() {
+        Ok(completed) => completed,
+        Err(err) => {
+            return crate::shared::remote_arena_session::SparkEngramAttachOutcome::Fatal(err);
+        }
+    };
+    crate::shared::remote_arena_session::SparkEngramServingSession::attach_native_outcome(
         library,
         peers,
         catalog,
         completed,
         cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
     )
+}
+
+/// Applies a typed live Spark Remote Engram admission outcome against `pool` on BOTH 1x RTX
+/// (`v41_native_serve.rs`) and 2x RTX (`v41_native_serve/distributed.rs`) startup paths:
+///
+/// - `Attached`: preserves Spark Engram session and publishes `engram-placement = spark`.
+/// - `DeclinedAndReleased`:
+///   - under `ENGRAM_PLACEMENT=auto`: transitions `pool` to mapped-only local (`preloaded_bytes=0`),
+///     re-emits `pool.host_ledger` at fixed GPU/expert/KV grants, republishes `ResolvedSettings`
+///     (`engram-placement = local`) before readiness, and returns `Ok(None)`;
+///   - under explicit `ENGRAM_PLACEMENT=spark`: fails startup closed.
+/// - `Fatal`: ALWAYS fails startup closed under both `auto` and `spark`.
+fn resolve_live_spark_engram_outcome<
+    B: cuteafd_transport::remote_arena::RemoteArenaBackend + 'static,
+>(
+    pool: &mut admission::Admitted,
+    outcome: crate::shared::remote_arena_session::SparkEngramAttachOutcome<B>,
+) -> Result<Option<crate::shared::remote_arena_session::SparkEngramServingSession<B>>> {
+    use crate::shared::remote_arena_session::SparkEngramAttachOutcome;
+    use cuteafd_core::remote_arena::EngramPlacementMode;
+
+    match outcome {
+        SparkEngramAttachOutcome::Inactive => {
+            ensure!(
+                !pool.host.spark_engram_active,
+                "Spark worker admission returned Inactive Remote Engram while admission activated Spark Engram"
+            );
+            Ok(None)
+        }
+        SparkEngramAttachOutcome::Attached(session) => {
+            ensure!(
+                pool.host.spark_engram_active,
+                "Spark worker admission attached Remote Engram session while admission kept Engram local"
+            );
+            admission::publish_engram_placement(&pool.host.engram_decision);
+            Ok(Some(session))
+        }
+        SparkEngramAttachOutcome::DeclinedAndReleased { reason } => {
+            match pool.host.engram_placement {
+                EngramPlacementMode::Auto => {
+                    pool.apply_engram_auto_local_fallback(&reason)?;
+                    tracing::warn!(
+                        %reason,
+                        preloaded_bytes = pool.host.mapped.preloaded_bytes,
+                        mapped_reason = %pool.host.mapped.reason,
+                        host_resident_bytes = pool.host_ledger.resident_bytes,
+                        host_budget_bytes = pool.host_ledger.host_budget_bytes,
+                        "ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup"
+                    );
+                    cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+                    admission::publish_engram_placement(&pool.host.engram_decision);
+                    Ok(None)
+                }
+                EngramPlacementMode::Spark => {
+                    anyhow::bail!("ENGRAM_PLACEMENT=spark refused during live Spark startup: {reason}")
+                }
+                EngramPlacementMode::Local => {
+                    anyhow::bail!(
+                        "unexpected Spark Remote Engram decline under ENGRAM_PLACEMENT=local: {reason}"
+                    )
+                }
+            }
+        }
+        SparkEngramAttachOutcome::Fatal(err) => Err(err),
+    }
 }
 
 /// The Engram pipeline both V4.1 layouts serve: host staging for
@@ -483,6 +554,7 @@ fn worker(
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_engram_placement(&pool.host.engram_decision);
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     let usage = expert_usage(&lib, &args, pool.expert_usage.as_ref())?;
     let remote_experts = pool.placement.onboard_layers < catalog.routed_experts().layers;
@@ -768,14 +840,16 @@ fn worker(
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_engram_placement(&pool.host.engram_decision);
     let mut spark_engram_session = if pool.host.spark_engram_active {
         if let Some(pending) = spark_admission.take() {
-            complete_spark_engram_admission(
+            let outcome = complete_spark_engram_admission(
                 std::sync::Arc::clone(&lib),
                 &args.peers,
                 pending,
                 &catalog,
-            )?
+            );
+            resolve_live_spark_engram_outcome(&mut pool, outcome)?
         } else {
             None
         }
@@ -833,12 +907,13 @@ fn worker(
             "local RTX experts ready");
     }
     if let Some(pending) = spark_admission {
-        let _ = complete_spark_engram_admission(
+        let outcome = complete_spark_engram_admission(
             std::sync::Arc::clone(&lib),
             &args.peers,
             pending,
             &catalog,
-        )?;
+        );
+        let _ = resolve_live_spark_engram_outcome(&mut pool, outcome)?;
     }
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each

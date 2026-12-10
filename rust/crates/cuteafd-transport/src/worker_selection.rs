@@ -8,8 +8,8 @@ use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{So
 pub mod push;
 
 const CONTROL_LIMIT: usize = 64 * 1024;
-const VERSION: u32 = 9;
-const PMUL1X_VERSION: u32 = 10;
+const VERSION: u32 = 11;
+const PMUL1X_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1131,6 +1131,28 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
                     _ => anyhow::bail!("ModelAdmissionResponse slice codec differs from selected checkpoint"),
                 }
             }
+            if selection.remote_engram().is_some_and(|engram| engram.push_host_arena) {
+                match &report.remote_engram {
+                    cuteafd_core::RemoteEngramAdmissionOutcome::Accepted => {}
+                    cuteafd_core::RemoteEngramAdmissionOutcome::Declined { reason } => {
+                        ensure!(
+                            !reason.trim().is_empty(),
+                            "ModelAdmissionResponse declined Remote Engram without a reason for rank {rank}"
+                        );
+                    }
+                    cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested => {
+                        anyhow::bail!(
+                            "ModelAdmissionResponse reported NotRequested for admitted SparkNest Remote Engram push on rank {rank}"
+                        );
+                    }
+                }
+            } else {
+                ensure!(
+                    report.remote_engram == cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+                    "ModelAdmissionResponse reported unexpected Remote Engram outcome {:?} on rank {rank}",
+                    report.remote_engram
+                );
+            }
             Ok(())
         }
         (None, None) => Ok(()),
@@ -2150,7 +2172,15 @@ mod tests {
     }
 
     fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
-        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory, SparkSlice};
+        use cuteafd_core::{
+            ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
+            SparkRuntimeInventory, SparkSlice,
+        };
+        let remote_engram = if selection.remote_engram().is_some_and(|e| e.push_host_arena) {
+            RemoteEngramAdmissionOutcome::Accepted
+        } else {
+            RemoteEngramAdmissionOutcome::NotRequested
+        };
         ModelAdmissionResponse { rank: 0, resident_bytes: 1 << 30,
             slices: vec![SparkSlice { unit_map: None, layer: 13, first: 0, width: 2048, stored_width: 2048,
                 tiers: vec![], projection_counts: vec![] }.into()],
@@ -2159,7 +2189,8 @@ mod tests {
                 context_bytes: 1 << 30, module_bytes: 1 << 20 },
                 workspace_bytes: 1 << 28, pinned_workspace_bytes: 0 },
             mapped_ring_bytes: selection.model().unwrap().ring_bytes(selection.geometry()).unwrap() as u64,
-            host_exchange_bytes: 4096 * (6144 * 2 + 8 * 8), row_indices_bytes: 4096 * 4 }
+            host_exchange_bytes: 4096 * (6144 * 2 + 8 * 8), row_indices_bytes: 4096 * 4,
+            remote_engram }
     }
 
     #[test]
@@ -3722,6 +3753,83 @@ mod tests {
         let closed_addr = closed.local_addr()?;
         drop(closed);
         assert!(probe_preweight_memory(&[closed_addr], Duration::from_millis(200)).is_err());
+        Ok(())
+    }
+
+    /// Review #1714 Nit: `ModelAdmissionResponse.remote_engram` is a required typed field with
+    /// zero `#[serde(default)]` compat shim, `#[serde(deny_unknown_fields)]` preserved, bumped
+    /// `VERSION`/`PMUL1X_VERSION`, and strict consistency enforcement against `RemoteEngramSelection`.
+    #[test]
+    fn model_admission_response_requires_remote_engram_and_validates_against_selection() -> Result<()> {
+        use cuteafd_core::{ModelAdmissionResponse, RemoteEngramAdmissionOutcome};
+
+        assert_eq!(VERSION, 11);
+        assert_eq!(PMUL1X_VERSION, 12);
+
+        let base = admission_selection();
+        let base_report = admission_report(&base);
+        validate_admission_response(&base, 0, Some(&base_report))?;
+
+        // Missing `remote_engram` field MUST fail deserialization (no `#[serde(default)]` shim).
+        let mut json = serde_json::to_value(&base_report)?;
+        json.as_object_mut().unwrap().remove("remote_engram");
+        assert!(
+            serde_json::from_value::<ModelAdmissionResponse>(json).is_err(),
+            "ModelAdmissionResponse without required remote_engram must fail JSON decode"
+        );
+
+        // Unknown field on `ModelAdmissionResponse` or `RemoteEngramSelection` fails closed.
+        let mut extra = serde_json::to_value(&base_report)?;
+        extra.as_object_mut().unwrap().insert("optional_fallback".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<ModelAdmissionResponse>(extra).is_err());
+        assert!(
+            serde_json::from_value::<RemoteEngramSelection>(serde_json::json!({
+                "row_bytes": 264,
+                "push_host_arena": true,
+                "optional_fallback": true,
+            }))
+            .is_err(),
+            "RemoteEngramSelection must refuse unknown optional_fallback field"
+        );
+
+        // Non-push selection (absent or CoordinatorRdmaWrite) requires `NotRequested`.
+        for sel in [
+            base.clone(),
+            base.clone().with_remote_engram(RemoteEngramSelection {
+                row_bytes: 264,
+                push_host_arena: false,
+            })?,
+        ] {
+            let mut ok_report = admission_report(&sel);
+            assert_eq!(ok_report.remote_engram, RemoteEngramAdmissionOutcome::NotRequested);
+            validate_admission_response(&sel, 0, Some(&ok_report))?;
+            ok_report.remote_engram = RemoteEngramAdmissionOutcome::Accepted;
+            assert!(validate_admission_response(&sel, 0, Some(&ok_report)).is_err());
+            ok_report.remote_engram = RemoteEngramAdmissionOutcome::Declined {
+                reason: "unexpected".into(),
+            };
+            assert!(validate_admission_response(&sel, 0, Some(&ok_report)).is_err());
+        }
+
+        // SparkNestPush selection requires `Accepted` or `Declined { non-empty reason }`.
+        let push_sel = base.with_remote_engram(RemoteEngramSelection {
+            row_bytes: 264,
+            push_host_arena: true,
+        })?;
+        let mut push_report = admission_report(&push_sel);
+        assert_eq!(push_report.remote_engram, RemoteEngramAdmissionOutcome::Accepted);
+        validate_admission_response(&push_sel, 0, Some(&push_report))?;
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::Declined {
+            reason: "rank 1 THP allocation refused".into(),
+        };
+        validate_admission_response(&push_sel, 0, Some(&push_report))?;
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::Declined { reason: "   ".into() };
+        assert!(validate_admission_response(&push_sel, 0, Some(&push_report)).is_err());
+
+        push_report.remote_engram = RemoteEngramAdmissionOutcome::NotRequested;
+        assert!(validate_admission_response(&push_sel, 0, Some(&push_report)).is_err());
         Ok(())
     }
 }
