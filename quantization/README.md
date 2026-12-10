@@ -22,6 +22,11 @@ use it, and the validators and publishers refuse any other layout.
 tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weight and
 scale tables keep their own files.
 
+The reply-reference sidecar (`reply_ref.py`, see `docs/mc-checkpoints.md`) is a
+separate `reply-ref` stack. It is one file, listed in no view index, and is computed
+once per family from the source checkpoint. `reply_ref.py attach` adds it to a local
+MC package.
+
 ## Completed v1 artifact
 
 Public model: https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-v1
