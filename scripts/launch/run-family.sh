@@ -1332,6 +1332,25 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "$
   "${namespace_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${args[@]}" >/dev/null
 }
 deadline=$((SECONDS + ${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}))
+if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then
+  _barrier_dir="$CUTEAFD_TEST_POST_PROBE_BARRIER_DIR"
+  [[ -d "$_barrier_dir" && ! -L "$_barrier_dir" && -O "$_barrier_dir" ]] ||
+    release_die "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR must be an owned non-symlink directory"
+  [[ "$(stat -c '%a' "$_barrier_dir" 2>/dev/null || true)" == "700" ]] ||
+    release_die "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR must have mode 0700"
+  [[ ! -L "$_barrier_dir/ready" ]] || release_die "post-probe barrier ready path must not be a symlink"
+  printf '%s\n' "$$" > "$_barrier_dir/.ready.$$"
+  mv -f "$_barrier_dir/.ready.$$" "$_barrier_dir/ready"
+  echo "== waiting for post-probe barrier acknowledgment =="
+  while true; do
+    [[ ! -L "$_barrier_dir/ack" ]] || release_die "post-probe barrier ack path must not be a symlink"
+    [[ ! -f "$_barrier_dir/ack" ]] || break
+    ((SECONDS < deadline)) || release_die "post-probe barrier acknowledgment timed out"
+    sleep 0.1
+  done
+  [[ "$(cat "$_barrier_dir/ack" 2>/dev/null || true)" == "ok" ]] ||
+    release_die "post-probe barrier aborted by caller"
+fi
 echo "== starting native Spark experts =="
 pids=()
 for i in "${spark_worker_ranks[@]}"; do

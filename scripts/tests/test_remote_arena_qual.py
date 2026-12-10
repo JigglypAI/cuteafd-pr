@@ -7,9 +7,11 @@ from dataclasses import asdict
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import socketserver
@@ -3983,12 +3985,16 @@ def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path:
     class FakeStreamingLaunchProc:
         def __init__(self, cmd, **kwargs):
             observed["launch_called"] = True
+            observed["launch_start_new_session"] = kwargs.get("start_new_session")
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            observed["barrier_dir"] = bdir
+            (bdir / "ready").write_text("1234\n", encoding="utf-8")
             self.returncode: int | None = None
 
             class _LaunchStream:
                 def __init__(self_s):
                     self_s._lines = [
-                        "== starting native Spark experts ==\n",
+                        mod.G5B_POST_PROBE_BARRIER_MARKER + "\n",
                     ]
                     self_s._idx = 0
 
@@ -4085,11 +4091,15 @@ def test_r3_f3_g5b_occupier_readiness_timeout_and_stderr_file_redirect(tmp_path:
     assert observed["stderr_is_pipe"] is False
     assert observed["stderr_name"] == str(out_dir / "g5b-occupier-stderr.log")
     assert observed["launch_called"] is True
+    assert observed["launch_start_new_session"] is True
     assert observed["launch_terminated"] is True
+    assert not observed["barrier_dir"].exists()
     assert observed["killed"] is True
     assert observed["cleanup_called"] is True
     sub = res["subtests"]["g5b_real_memory_refusal"]
     assert sub["receipt"]["occupier"]["launched_after_probe"] is True
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is False
     assert sub["receipt"]["occupier"]["ready_timed_out"] is True
     assert sub["receipt"]["occupier"]["cleaned_up"] is True
     assert "simulated ssh warning" in sub["receipt"]["occupier"].get("stderr_tail", "")
@@ -4549,11 +4559,22 @@ def test_blocker1_console_cookie_auth_for_bench_runs_and_default_secret(tmp_path
 
     mod = load_module()
 
-    # 1. Default console secret path resolution order: CLI > env > config > persistent default under $HOME.
+    # 1. Default console secret path resolution order: CLI > env > config > persistent default under $HOME
+    #    ONLY for the known local managed loopback deployment (fails closed when target origin is unknown/remote).
     fake_home = tmp_path / "fake-user-home"
     default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
     assert default_secret == fake_home / ".cache" / "cuteafd" / "console" / "secret"
-    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) == str(default_secret)
+    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) is None
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+        )
+        == str(default_secret)
+    )
     assert mod.resolve_console_secret_file(None, str(tmp_path / "cfg.sec"), env={"HOME": str(fake_home)}) == str(
         tmp_path / "cfg.sec"
     )
@@ -4764,18 +4785,24 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
     )
     plan = mod.build_qual_plan(args, session_id="sess-b2", env={}, repo_root=fake_repo)
     g5b_occ_cfg = plan.g5_fault_plan["g5b_real_memory_refusal"]["occupier"]
-    assert g5b_occ_cfg["trigger_mode"] == "post_probe_two_phase"
+    assert g5b_occ_cfg["trigger_mode"] == "post_probe_barrier_two_phase"
+    assert g5b_occ_cfg["barrier_env"] == mod.G5B_POST_PROBE_BARRIER_ENV
+    assert g5b_occ_cfg["barrier_marker"] == mod.G5B_POST_PROBE_BARRIER_MARKER
     assert g5b_occ_cfg["worker_container"] == "cuteafd-spark-expert-spark-3-19441"
 
-    # Verify post-probe launch triggers exist verbatim in run-family.sh AFTER release_spark_memory_samples
-    # (which invokes spark-memory-probe.py in release-common.sh), and every Phase 2 worker expert-load
-    # marker exists verbatim in Rust Spark worker sources!
+    # Verify post-probe barrier and launch triggers exist verbatim in run-family.sh AFTER
+    # release_spark_memory_samples (which invokes spark-memory-probe.py in release-common.sh),
+    # with the barrier strictly BEFORE `== starting native Spark experts ==`, and every Phase 2
+    # worker expert-load marker exists verbatim in Rust Spark worker sources!
     live_repo = SCRIPT.parents[2]
     run_family_src = (live_repo / "scripts" / "launch" / "run-family.sh").read_text(encoding="utf-8")
     release_common_src = (live_repo / "scripts" / "lib" / "release-common.sh").read_text(encoding="utf-8")
     assert "spark-memory-probe.py" in release_common_src
     probe_pos = run_family_src.find("release_spark_memory_samples")
     assert probe_pos != -1
+    barrier_pos = run_family_src.find(mod.G5B_POST_PROBE_BARRIER_MARKER, probe_pos)
+    experts_pos = run_family_src.find("== starting native Spark experts ==", probe_pos)
+    assert probe_pos < barrier_pos < experts_pos, "post-probe barrier must sit strictly between probe and worker start"
     for trig in mod.G5B_POST_PROBE_LAUNCH_TRIGGERS:
         trig_pos = run_family_src.find(trig, probe_pos)
         assert trig_pos > probe_pos, f"post-probe trigger {trig!r} missing after release_spark_memory_samples in run-family.sh"
@@ -4792,6 +4819,7 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
         safety_floor_gib=8.0,
         ttl_s=15,
         worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=8.0,
     )
     assert "Spark native push rank joined" in tiny_launch[-1]
     assert "Spark native planes push rank joining load group" in tiny_launch[-1]
@@ -4835,16 +4863,26 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
     class OrderedLaunchProc:
         def __init__(self, cmd, **kwargs):
             self.returncode: int | None = None
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
 
             def _gen_lines():
                 # Simulate spark-memory-probe.py completing BEFORE occupier is ever spawned!
                 assert not occ_started.is_set(), "occupier MUST NOT start before spark-memory-probe.py finishes!"
                 events.append("spark_memory_probe_idle")
                 yield "probed idle spark memory\n"
-                events.append("trigger_emitted")
+                (bdir / "ready").write_text("999\n", encoding="utf-8")
+                events.append("barrier_ready")
+                yield mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                # Block on the launcher acknowledgment barrier until occupier Phase 1 finishes!
+                ack_path = bdir / "ack"
+                deadline = time.monotonic() + 5.0
+                while not ack_path.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ack_path.is_file(), "harness did not acknowledge post-probe barrier!"
+                assert ack_path.read_text(encoding="utf-8").strip() == "ok"
+                assert occ_started.is_set(), "barrier acknowledged before occupier started!"
+                events.append("barrier_acked_workers_starting")
                 yield "== starting native Spark experts ==\n"
-                # Wait until occupier actually started and emitted Phase 1 + Phase 2 before launch completes.
-                assert occ_started.wait(timeout=5.0), "occupier did not launch after post-probe trigger!"
                 occ_phase2_emitted.wait(timeout=5.0)
                 yield "== starting native RTX coordinator ==\n"
                 events.append("launch_ready")
@@ -4869,7 +4907,8 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
     class TwoPhaseOccupierProc:
         def __init__(self, cmd, **kwargs):
             assert "spark_memory_probe_idle" in events, "occupier started before spark-memory-probe.py!"
-            assert "trigger_emitted" in events, "occupier started before post-probe trigger!"
+            assert "barrier_ready" in events, "occupier started before post-probe barrier!"
+            assert "barrier_acked_workers_starting" not in events, "workers started before occupier!"
             events.append("occupier_launched")
             occ_started.set()
             phase1 = json.dumps(
@@ -4998,9 +5037,16 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
         "t4_local_fallback_republished_and_served",
     ):
         assert sub["evaluation"]["transitions"][tkey]["ok"] is True
-    assert events.index("spark_memory_probe_idle") < events.index("trigger_emitted") < events.index("occupier_launched")
+    assert (
+        events.index("spark_memory_probe_idle")
+        < events.index("barrier_ready")
+        < events.index("occupier_launched")
+        < events.index("barrier_acked_workers_starting")
+    )
     assert sub["receipt"]["occupier"]["launched_after_probe"] is True
-    assert sub["receipt"]["occupier"]["trigger_line"] == "== starting native Spark experts =="
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is True
+    assert sub["receipt"]["occupier"]["trigger_line"] == mod.G5B_POST_PROBE_BARRIER_MARKER
     assert sub["receipt"]["occupier"]["occupied_bytes"] == (66 << 30)
     assert sub["receipt"]["occupier"]["cleaned_up"] is True
     assert occ_terminated["called"] is True
@@ -5012,7 +5058,9 @@ def test_blocker2_g5b_post_probe_occupier_sequencing_and_unconditional_cleanup(t
 
     class FailingAfterTriggerLaunchProc:
         def __init__(self, cmd, **kwargs):
-            self.stdout = io.StringIO("== starting native Spark experts ==\nboom error\n")
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("1001\n", encoding="utf-8")
+            self.stdout = io.StringIO(mod.G5B_POST_PROBE_BARRIER_MARKER + "\nboom error\n")
             self.returncode = 1
 
         def poll(self):
@@ -5204,6 +5252,922 @@ def test_blocker3_g3_perf_mode_comma_separated_parsing_dedup_and_rejection(tmp_p
     )
     assert rc_bad == 2
     assert "unknown --g3-perf-mode token" in capsys.readouterr().err
+
+
+def test_ocr1761_f1_post_probe_barrier_blocks_workers_until_occupier_prestage_and_rejects_bypass(tmp_path: Path):
+    """OCR #1761 Finding #1: run-family.sh post-probe acknowledgment barrier deterministically blocks worker startup until occupier Phase 1 finishes, and bypasses fail closed."""
+    mod = load_module()
+    live_repo = SCRIPT.parents[2]
+    run_family_src = (live_repo / "scripts" / "launch" / "run-family.sh").read_text(encoding="utf-8")
+
+    # Extract the exact post-probe barrier block shipped in scripts/launch/run-family.sh.
+    barrier_start = run_family_src.index('if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then')
+    experts_echo = run_family_src.index('echo "== starting native Spark experts =="', barrier_start)
+    barrier_block = run_family_src[barrier_start:experts_echo]
+    assert mod.G5B_POST_PROBE_BARRIER_MARKER in barrier_block
+
+    # 1A. Real bash launcher executing the exact run-family.sh barrier block + slow occupier:
+    #     workers CANNOT start until occupier Phase 1 completes and harness writes `ack=ok`.
+    event_log = tmp_path / "barrier-events.log"
+    fake_launcher = tmp_path / "fake-v41-launch.sh"
+    fake_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'release_die() { echo "die: $*" >&2; exit 2; }',
+                "deadline=$((SECONDS + 30))",
+                f'echo "probe_done" >> {shlex.quote(str(event_log))}',
+                'echo "probed idle spark memory"',
+                barrier_block,
+                f'echo "worker_started" >> {shlex.quote(str(event_log))}',
+                'echo "== starting native Spark experts =="',
+                'echo "== starting native RTX coordinator =="',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fake_launcher.chmod(0o755)
+
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f1-barrier.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f1",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-f1",
+            "--output-dir",
+            str(tmp_path / "f1-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f1", env={}, repo_root=fake_repo)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(fake_launcher)]
+
+    observed_barrier_dirs: list[Path] = []
+
+    def _real_popen_capturing_barrier(cmd, **kwargs):
+        bdir_val = (kwargs.get("env") or {}).get(mod.G5B_POST_PROBE_BARRIER_ENV)
+        assert bdir_val, "expected CUTEAFD_TEST_POST_PROBE_BARRIER_DIR in launch env"
+        observed_barrier_dirs.append(Path(bdir_val))
+        return subprocess.Popen(cmd, **kwargs)
+
+    class DelayedPhase1Occupier:
+        def __init__(self, cmd, **kwargs):
+            # Sleep meaningfully so any unsynchronized launcher would have already started workers!
+            def _slow_stream():
+                time.sleep(0.25)
+                with open(event_log, "a", encoding="utf-8") as fh:
+                    fh.write("occupier_phase1_done\n")
+                yield json.dumps(
+                    {
+                        "status": "occupied",
+                        "phase": "pre_stage",
+                        "two_phase": True,
+                        "pid": 61616,
+                        "occupied_bytes": 44 << 30,
+                        "phase1_occupied_bytes": 44 << 30,
+                    }
+                ) + "\n"
+
+            self.stdout = _slow_stream()
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _subproc(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "docker inspect" in cmd_list[-1]:
+            return subprocess.CompletedProcess(cmd_list, 0, "true\n", "")
+        if cmd_list[:2] == ["docker", "logs"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                (
+                    "INFO V4.1 Spark RemoteArena admission planned engram_granted=true engram_resolved=spark\n"
+                    "WARN ENGRAM_PLACEMENT=auto fell back to mapped-only local after confirmed all-rank Spark cleanup "
+                    "reason=rank 3 THP host arena InsufficientHeadroom preloaded_bytes=0 mapped_reason=spark-engram-declined\n"
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    class OkClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            return None
+
+        def get_model_id(self) -> str:
+            return "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+        def get_memory_snapshot(self) -> dict[str, Any]:
+            return make_reconciliation_payload(spark_count=4, rtx_other_bytes=0, spark_allocs=[])
+
+        def get_bench_status(self) -> dict[str, Any]:
+            return {"settings": [{"name": "engram-placement", "value": "local", "source": "resolved"}]}
+
+        def run_bench_panels(self, panels: Any, *, baseline: bool = False, timeout_s: float = 60.0) -> dict[str, Any]:
+            return _make_bench_report(
+                engram_placement="local",
+                preloaded_bytes=0,
+                mapped_reason="spark-engram-declined: InsufficientHeadroom",
+            )
+
+        def chat_completion_greedy(self, *, model: str, messages: Any, max_tokens: int) -> dict[str, Any]:
+            return {"content": "smoke-ok", "reasoning_content": "", "ttft_s": 0.01, "decode_s": 0.01, "completion_tokens": 2}
+
+    tracker = mod.TeardownTracker(run_subprocess=_subproc)
+    res = mod.run_g5_fault_stage(
+        plan,
+        OkClient(),
+        tracker,
+        run_subprocess=_subproc,
+        popen_factory=DelayedPhase1Occupier,
+        launch_popen_factory=_real_popen_capturing_barrier,
+    )
+    assert res["verdict"] == "PASS"
+    sub = res["subtests"]["g5b_real_memory_refusal"]
+    assert sub["receipt"]["occupier"]["barrier_engaged"] is True
+    assert sub["receipt"]["occupier"]["barrier_acknowledged"] is True
+    lines = [ln.strip() for ln in event_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert lines == ["probe_done", "occupier_phase1_done", "worker_started"], f"unexpected barrier ordering: {lines}"
+    assert observed_barrier_dirs and not observed_barrier_dirs[0].exists(), "barrier dir must be cleaned up"
+
+    # 1B. Launcher that emits worker startup WITHOUT engaging the barrier fails closed immediately!
+    bypass_launcher = tmp_path / "bypass-launch.sh"
+    bypass_launcher.write_text('#!/usr/bin/env bash\necho "== starting native Spark experts =="\nsleep 10\n', encoding="utf-8")
+    bypass_launcher.chmod(0o755)
+    plan.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(bypass_launcher)]
+    occ_spawned = {"called": False}
+
+    def _forbid_occ(cmd, **kwargs):
+        occ_spawned["called"] = True
+        raise AssertionError("occupier must not spawn after barrier bypass")
+
+    tracker_bp = mod.TeardownTracker(run_subprocess=_subproc)
+    with pytest.raises(RuntimeError, match="bypassed post-probe barrier"):
+        mod.run_g5_fault_stage(
+            plan,
+            OkClient(),
+            tracker_bp,
+            run_subprocess=_subproc,
+            popen_factory=_forbid_occ,
+            launch_popen_factory=subprocess.Popen,
+        )
+    assert occ_spawned["called"] is False
+
+    # 1C. Real run-family.sh barrier snippet rejects abort ack, non-0700 directory, and symlinked directory.
+    abort_dir = tmp_path / "abort-bdir"
+    abort_dir.mkdir(mode=0o700)
+    os.chmod(abort_dir, 0o700)
+    (abort_dir / "ack").write_text("abort\n", encoding="utf-8")
+    abort_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(abort_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert abort_res.returncode != 0
+    assert "aborted by caller" in abort_res.stderr
+    assert "== starting native Spark experts ==" not in abort_res.stdout
+
+    wide_dir = tmp_path / "wide-bdir"
+    wide_dir.mkdir()
+    os.chmod(wide_dir, 0o755)
+    wide_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(wide_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert wide_res.returncode != 0
+    assert "mode 0700" in wide_res.stderr
+
+    link_dir = tmp_path / "link-bdir"
+    link_dir.symlink_to(abort_dir)
+    link_res = subprocess.run(
+        [str(fake_launcher)],
+        env={**os.environ, mod.G5B_POST_PROBE_BARRIER_ENV: str(link_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert link_res.returncode != 0
+    assert "non-symlink directory" in link_res.stderr
+
+
+def test_ocr1761_f2_console_secret_origin_scoping_and_no_bearer_to_console_fallback(tmp_path: Path):
+    """OCR #1761 Finding #2: local console secret is never auto-discovered for remote/overridden origins, and Bearer 401/403 never falls back to /console/unlock."""
+    import urllib.parse
+
+    mod = load_module()
+    fake_home = tmp_path / "home-f2"
+    default_secret = mod.default_console_secret_file(env={"HOME": str(fake_home)})
+    default_secret.parent.mkdir(parents=True, exist_ok=True)
+    local_secret_tok = "11223344" * 8
+    default_secret.write_text(local_secret_tok + "\n", encoding="utf-8")
+    cfg_secret = tmp_path / "cfg-local.secret"
+    cfg_secret.write_text("55667788" * 8 + "\n", encoding="utf-8")
+
+    # 2A. Origin checks & resolve_console_secret_file scoping.
+    assert mod.is_loopback_base_url("http://127.0.0.1:8000") is True
+    assert mod.is_loopback_base_url("http://localhost:8000") is True
+    assert mod.is_loopback_base_url("http://[::1]:8000") is True
+    assert mod.is_loopback_base_url("https://remote.example:8000") is False
+    assert mod.is_loopback_base_url("http://192.0.2.10:8000") is False
+
+    # Local managed loopback deployment auto-discovers default persistent console secret.
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=False,
+        )
+        == str(default_secret)
+    )
+    # Unknown, remote, or overridden origins MUST return None (even if config had CONSOLE_SECRET_FILE).
+    assert mod.resolve_console_secret_file(None, None, env={"HOME": str(fake_home)}) is None
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        is None
+    )
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="http://127.0.0.1:9999",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        is None
+    )
+    # Non-loopback ADDR in config also refuses auto-discovery without explicit CONSOLE_SECRET_FILE.
+    assert (
+        mod.resolve_console_secret_file(
+            None,
+            None,
+            env={"HOME": str(fake_home)},
+            base_url="http://192.0.2.10:8000",
+            managed_base_url="http://192.0.2.10:8000",
+            base_url_overridden=False,
+        )
+        is None
+    )
+    # Explicit CLI --console-secret-file IS honored for an overridden/remote origin.
+    explicit_cli = tmp_path / "explicit-remote.secret"
+    assert (
+        mod.resolve_console_secret_file(
+            str(explicit_cli),
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url="https://remote.example:8000",
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        == str(explicit_cli)
+    )
+
+    # extract_topology sets base_url_overridden strictly when --base-url differs from managed ADDR origin.
+    cfg = _write_topology_config(tmp_path, name="v41-f2.config", rtx_gpus=1, spark_count=4, port=8000)
+    topo_local = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    assert topo_local.base_url_overridden is False
+    topo_same = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="http://127.0.0.1:8000")
+    assert topo_same.base_url_overridden is False
+    topo_diff_port = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="http://127.0.0.1:9999")
+    assert topo_diff_port.base_url_overridden is True
+    topo_remote = mod.extract_topology(cfg, mod.parse_config_file(cfg), base_url_override="https://other.example:8000")
+    assert topo_remote.base_url_overridden is True
+
+    # ServeHttpClient never secretly auto-discovers default_console_secret_file when console_secret_file=None.
+    direct_client = mod.ServeHttpClient("http://127.0.0.1:8000")
+    assert direct_client.console_secret_file is None
+
+    # 2B. Live server proving ZERO /console/unlock leakage on overridden origin or Bearer 401/403!
+    observed: dict[str, Any] = {
+        "unlock_requests": [],
+        "poll_mode_403": False,
+    }
+
+    class GuardedServerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/console/unlock":
+                observed["unlock_requests"].append(self.path)
+                self._send_json(200, {"leaked": True})
+                return
+            if parsed.path.startswith("/v1/bench/runs/"):
+                self._send_json(403, {"error": {"type": "bearer_poll_rejected"}})
+                return
+            if parsed.path == "/v1/memory":
+                self._send_json(401, {"error": {"type": "invalid_bearer"}})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            if parsed.path == "/v1/bench/runs":
+                if observed["poll_mode_403"]:
+                    self._send_json(202, {"id": "run-bearer-poll"})
+                    return
+                code = 401 if self.headers.get("Authorization") else 403
+                self._send_json(code, {"error": {"type": "unauthorized"}})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = Server(("127.0.0.1", 0), GuardedServerHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    overridden_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Overridden base_url without explicit console_secret_file fails closed without hitting /console/unlock.
+        resolved_none = mod.resolve_console_secret_file(
+            None,
+            str(cfg_secret),
+            env={"HOME": str(fake_home)},
+            base_url=overridden_url,
+            managed_base_url="http://127.0.0.1:8000",
+            base_url_overridden=True,
+        )
+        assert resolved_none is None
+        client_overridden = mod.ServeHttpClient(
+            overridden_url,
+            api_key="",
+            console_secret_file=resolved_none,
+            base_url_overridden=True,
+        )
+        with pytest.raises(RuntimeError, match="auto-discovery disabled"):
+            client_overridden.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "overridden origin must NEVER send local console secret!"
+
+        # Bearer 401 on POST /v1/bench/runs MUST NOT fall back to /console/unlock even if console_secret_file is set!
+        client_bearer = mod.ServeHttpClient(
+            overridden_url,
+            api_key="wrong-bearer-token",
+            console_secret_file=str(default_secret),
+        )
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            client_bearer.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "Bearer 401 on POST must NEVER leak console secret to /console/unlock!"
+
+        # Bearer 403 on GET /v1/bench/runs/<id> MUST NOT fall back to /console/unlock!
+        observed["poll_mode_403"] = True
+        with pytest.raises(RuntimeError, match="HTTP 403"):
+            client_bearer.run_bench_panels(["configuration"], baseline=False, timeout_s=5.0)
+        assert observed["unlock_requests"] == [], "Bearer 403 on GET poll must NEVER leak console secret to /console/unlock!"
+
+        # Bearer 401 on GET /v1/memory MUST NOT fall back to /console/unlock!
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            client_bearer.get_memory_snapshot()
+        assert observed["unlock_requests"] == [], "Bearer 401 on /v1/memory must NEVER leak console secret to /console/unlock!"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below_cutoff(tmp_path: Path):
+    """OCR #1761 Finding #3: with worker_container set, MemAvailable <= 78 GiB never drops to safety_floor pre-admission; < 74 GiB aborts cleanly with 0 allocated."""
+    mod = load_module()
+    launch_cmd, cleanup_cmd, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="f3-headroom",
+        occupy_gib=80.0,
+        safety_floor_gib=16.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=74.0,
+    )
+    # Extract the inline Python source passed to `python3 -c <helper_py>` inside remote_launch.
+    shell_tokens = shlex.split(launch_cmd[-1])
+    c_idx = shell_tokens.index("-c")
+    helper_py = shell_tokens[c_idx + 1]
+
+    # 3A. Run exact generated helper logic across synthetic starting MemAvailable values (70, 74, 75, 78, 118 GiB)
+    #     with a mock mmap/meminfo shim so zero real GiB are allocated while exercising every line of the generated helper.
+    def _run_synthetic_phase1(start_gib: float) -> tuple[dict[str, Any], int]:
+        sim_dir = tmp_path / f"occ-sim-{int(start_gib)}"
+        sim_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(sim_dir, 0o700)
+        runner = tmp_path / f"sim-runner-{int(start_gib)}.py"
+        # Intercept mmap + /proc/meminfo + Phase 2 wait so the helper completes Phase 1 deterministically and stops.
+        runner.write_text(
+            "\n".join(
+                [
+                    "import json, mmap, os, pathlib, signal, sys",
+                    f"avail = [{int(start_gib * (1 << 30))}]",
+                    "alloc_calls = [0]",
+                    "class _FakeMmap:",
+                    "    def __init__(self, _fd, sz, flags=0):",
+                    "        self._sz = sz",
+                    "        alloc_calls[0] += 1",
+                    "        avail[0] = max(0, avail[0] - sz)",
+                    "    def close(self): pass",
+                    "class _FakeMv:",
+                    "    def __init__(self, m): self._m = m",
+                    "    def __setitem__(self, k, v): pass",
+                    "    def release(self): pass",
+                    "mmap.mmap = _FakeMmap",
+                    "import builtins",
+                    "_orig_mv = builtins.memoryview",
+                    "builtins.memoryview = lambda obj: _FakeMv(obj) if isinstance(obj, _FakeMmap) else _orig_mv(obj)",
+                    "_orig_read_text = pathlib.Path.read_text",
+                    "def _patched_read_text(self, *a, **kw):",
+                    "    if str(self) == '/proc/meminfo':",
+                    "        return f'MemAvailable:   {avail[0] // 1024} kB\\n'",
+                    "    return _orig_read_text(self, *a, **kw)",
+                    "pathlib.Path.read_text = _patched_read_text",
+                    "# Stop cleanly right after Phase 1 readiness line is printed.",
+                    "_orig_print = builtins.print",
+                    "def _stopping_print(*a, **kw):",
+                    "    _orig_print(*a, **kw)",
+                    "    os.kill(os.getpid(), signal.SIGTERM)",
+                    "builtins.print = _stopping_print",
+                    f"code = {helper_py!r}",
+                    "exec(compile(code, '<occupier-helper>', 'exec'), {'__name__': '__main__'})",
+                    "_orig_print(json.dumps({'_alloc_calls': alloc_calls[0]}), flush=True)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(runner)],
+            env={**os.environ, "CUTEAFD_MEMOCC_DIR": str(sim_dir)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"sim failed for {start_gib} GiB: stderr={proc.stderr}"
+        out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        assert len(out_lines) >= 2, f"unexpected output: {proc.stdout!r}"
+        return json.loads(out_lines[0]), int(json.loads(out_lines[-1])["_alloc_calls"])
+
+    # Below 74 GiB: MUST abort cleanly with 0 bytes allocated (never drop down to 16 GiB!).
+    info_70, calls_70 = _run_synthetic_phase1(70.0)
+    assert info_70["status"] == "aborted"
+    assert info_70["phase"] == "aborted_insufficient_starting_headroom"
+    assert info_70["occupied_bytes"] == 0
+    assert info_70["phase1_occupied_bytes"] == 0
+    assert calls_70 == 0
+    assert "insufficient starting MemAvailable" in info_70["error"]
+
+    # Exactly 74 GiB: zero Phase 1 allocation, strictly stays in two-phase pre_stage preserving 74 GiB!
+    info_74, calls_74 = _run_synthetic_phase1(74.0)
+    assert info_74["status"] == "occupied"
+    assert info_74["phase"] == "pre_stage"
+    assert info_74["two_phase"] is True
+    assert info_74["occupied_bytes"] == 0
+    assert info_74["mem_available_after_bytes"] == (74 << 30)
+    assert calls_74 == 0
+
+    # 75 GiB and 78 GiB (previously broken <= 78 GiB cutoff window): MUST keep >= 74 GiB free and stay two-phase!
+    for start_gib, expected_p1_gib in ((75.0, 1), (78.0, 4), (118.0, 44)):
+        info_mid, _ = _run_synthetic_phase1(start_gib)
+        assert info_mid["status"] == "occupied", (start_gib, info_mid)
+        assert info_mid["phase"] == "pre_stage", (start_gib, info_mid)
+        assert info_mid["two_phase"] is True, (start_gib, info_mid)
+        assert info_mid["phase1_occupied_bytes"] == (expected_p1_gib << 30), (start_gib, info_mid)
+        assert info_mid["mem_available_after_bytes"] == (74 << 30), (start_gib, info_mid)
+
+    # 3B. Live OS execution of generated helper (no mocks!) verifying abort < pre_stage_headroom and capped Phase 1 inside [headroom, headroom + 4 GiB].
+    meminfo_lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+    avail_kb = next(int(ln.split()[1]) for ln in meminfo_lines if ln.startswith("MemAvailable:"))
+    avail_gib = avail_kb / (1024.0 * 1024.0)
+
+    abort_launch, abort_cleanup, _ = mod.build_spark_memory_occupier_commands(
+        host="spark-3",
+        session_id="f3-live-abort",
+        occupy_gib=2.0,
+        safety_floor_gib=8.0,
+        ttl_s=15,
+        worker_container="cuteafd-spark-expert-spark-3-19441",
+        pre_stage_headroom_gib=avail_gib + 10.0,
+    )
+    abort_proc = subprocess.run(["bash", "-c", abort_launch[-1]], capture_output=True, text=True, timeout=15, check=False)
+    assert abort_proc.returncode == 0, abort_proc.stderr
+    abort_info = json.loads(abort_proc.stdout.strip().splitlines()[0])
+    assert abort_info["status"] == "aborted"
+    assert abort_info["phase"] == "aborted_insufficient_starting_headroom"
+    assert abort_info["occupied_bytes"] == 0
+    assert not Path(abort_info["run_dir"]).exists()
+
+    if avail_gib > 10.0:
+        # Target 24 MiB above pre_stage_headroom (strictly inside the old +4 GiB bug window!).
+        tight_headroom = round(avail_gib - 0.024, 3)
+        tight_launch, tight_cleanup, _ = mod.build_spark_memory_occupier_commands(
+            host="spark-3",
+            session_id="f3-live-tight",
+            occupy_gib=2.0,
+            safety_floor_gib=8.0,
+            ttl_s=15,
+            worker_container="cuteafd-spark-expert-spark-3-19441",
+            pre_stage_headroom_gib=tight_headroom,
+        )
+        tight_proc = subprocess.Popen(
+            ["bash", "-c", tight_launch[-1]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        tight_run_dir: Path | None = None
+        try:
+            ln, timed_out = mod._read_line_with_timeout(tight_proc.stdout, 10.0)
+            assert not timed_out, tight_proc.stderr.read() if tight_proc.stderr else ""
+            tight_info = json.loads((ln or "").strip())
+            tight_run_dir = Path(tight_info["run_dir"])
+            if tight_info["status"] == "occupied":
+                assert tight_info["phase"] == "pre_stage"
+                assert tight_info["two_phase"] is True
+                assert tight_info["phase1_occupied_bytes"] <= (128 << 20), (
+                    f"Phase 1 consumed way past pre_stage_headroom: {tight_info}"
+                )
+            else:
+                # If host MemAvailable dipped 24 MiB concurrently, aborting with 0 allocated is also strictly safe!
+                assert tight_info["status"] == "aborted"
+                assert tight_info["occupied_bytes"] == 0
+        finally:
+            subprocess.run(["bash", "-c", tight_cleanup[-1]], capture_output=True, text=True, timeout=15, check=False)
+            if tight_proc.poll() is None:
+                tight_proc.kill()
+            tight_proc.wait(timeout=5)
+            assert tight_run_dir is None or not tight_run_dir.exists()
+
+    # 3C. Harness integration: aborted occupier writes `abort` to barrier, stops launcher, skips /health, and FAILS cleanly.
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f3-abort.config", rtx_gpus=1, spark_count=4)
+    args = mod.build_parser().parse_args(
+        [
+            "--config",
+            str(cfg),
+            "--wip",
+            "agy-570-f3",
+            "--stages",
+            "g5-fault",
+            "--g5-subtests",
+            "memory-refusal",
+            "--nonce-seed",
+            "seed-f3",
+            "--output-dir",
+            str(tmp_path / "f3-out"),
+        ]
+    )
+    plan = mod.build_qual_plan(args, session_id="sess-f3-abort", env={}, repo_root=fake_repo)
+    ack_seen: dict[str, str | None] = {"value": None}
+    launch_stopped = {"called": False}
+
+    class BarrierWaitingLaunch:
+        def __init__(self, cmd, **kwargs):
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("42\n", encoding="utf-8")
+            self._bdir = bdir
+            self._ev = threading.Event()
+            self.returncode: int | None = None
+
+            def _lines():
+                yield mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                self._ev.wait(timeout=5.0)
+
+            self.stdout = _lines()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            launch_stopped["called"] = True
+            ack_f = self._bdir / "ack"
+            if ack_f.is_file():
+                ack_seen["value"] = ack_f.read_text(encoding="utf-8").strip()
+            self.returncode = -15
+            self._ev.set()
+
+        def kill(self):
+            self.terminate()
+
+        def wait(self, timeout=None):
+            self._ev.wait(timeout=timeout)
+            return -15
+
+    class AbortingOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(
+                json.dumps(
+                    {
+                        "status": "aborted",
+                        "phase": "aborted_insufficient_starting_headroom",
+                        "error": "insufficient starting MemAvailable (70.00 GiB < required pre_stage_headroom 74.00 GiB)",
+                        "occupied_bytes": 0,
+                    }
+                )
+                + "\n"
+            )
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    class MustNotWaitReadyClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            raise AssertionError("must not await server /health after occupier aborted on insufficient headroom")
+
+    def _ok_subproc(cmd, **kwargs):
+        return subprocess.CompletedProcess([str(x) for x in cmd], 0, "", "")
+
+    res_abort = mod.run_g5_fault_stage(
+        plan,
+        MustNotWaitReadyClient(),
+        mod.TeardownTracker(run_subprocess=_ok_subproc),
+        run_subprocess=_ok_subproc,
+        popen_factory=AbortingOccupier,
+        launch_popen_factory=BarrierWaitingLaunch,
+    )
+    assert launch_stopped["called"] is True
+    assert ack_seen["value"] == "abort"
+    assert res_abort["verdict"] == "FAIL"
+    sub_ab = res_abort["subtests"]["g5b_real_memory_refusal"]
+    assert sub_ab["evaluation"]["verdict"] == "FAIL"
+    assert any("aborted before pre-stage" in v for v in sub_ab["evaluation"]["violations"])
+
+
+def test_ocr1761_f4_timeout_kills_launcher_process_group_and_tears_down_without_stdout_close_deadlock(tmp_path: Path):
+    """OCR #1761 Finding #4: launch timeout kills the entire launcher process group (including grandchildren holding stdout) and runs teardown without deadlocking on stdout.close()."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+    cfg = _write_topology_config(tmp_path, name="v41-f4.config", rtx_gpus=1, spark_count=4)
+
+    def _make_plan(out_name: str):
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-570-f4",
+                "--stages",
+                "g5-fault",
+                "--g5-subtests",
+                "memory-refusal",
+                "--nonce-seed",
+                "seed-f4",
+                "--output-dir",
+                str(tmp_path / out_name),
+            ]
+        )
+        return mod.build_qual_plan(args, session_id=f"sess-{out_name}", env={}, repo_root=fake_repo)
+
+    class ImmediateOccupier:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = io.StringIO(json.dumps({"status": "occupied", "occupied_bytes": 44 << 30}) + "\n")
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    class UnusedClient:
+        def wait_ready(self, timeout_s: float = 10.0) -> None:
+            raise AssertionError("should have timed out before wait_ready")
+
+    # 4A. Real subprocess launcher with a background grandchild holding stdout write fd open in the same process group.
+    gc_pid_file = tmp_path / "grandchild.pid"
+    hanging_launcher = tmp_path / "hanging-with-grandchild.sh"
+    hanging_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "sleep 60 &",
+                f'echo "$!" > {shlex.quote(str(gc_pid_file))}',
+                "sleep 60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hanging_launcher.chmod(0o755)
+
+    plan_a = _make_plan("f4a-out")
+    plan_a.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(hanging_launcher)]
+    teardown_labels_a: list[str] = []
+
+    def _subproc_a(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            teardown_labels_a.append("occupier_cleanup")
+        elif cmd_list[0].endswith("stop.sh"):
+            teardown_labels_a.append("stop_sh")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="launch timed out"):
+        mod.run_g5_fault_stage(
+            plan_a,
+            UnusedClient(),
+            mod.TeardownTracker(run_subprocess=_subproc_a),
+            run_subprocess=_subproc_a,
+            popen_factory=ImmediateOccupier,
+            launch_popen_factory=subprocess.Popen,
+            launch_timeout_override_s=0.4,
+        )
+    elapsed_a = time.monotonic() - t0
+    assert elapsed_a < 5.0, f"timeout teardown hung ({elapsed_a:.2f}s)"
+    assert "occupier_cleanup" in teardown_labels_a
+    assert "stop_sh" in teardown_labels_a
+    assert gc_pid_file.is_file()
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    # Grandchild in the launcher's process group MUST have been killed!
+    deadline = time.monotonic() + 2.0
+    gc_dead = False
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            gc_dead = True
+            break
+    if not gc_dead:
+        try:
+            os.kill(gc_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    assert gc_dead, f"background grandchild PID {gc_pid} survived launcher timeout!"
+
+    # 4B. Even if a descendant escapes into a separate session via `setsid` while still holding stdout write fd open,
+    #     cancellable select reader exits promptly and teardown completes without deadlocking!
+    escaped_pid_file = tmp_path / "escaped.pid"
+    escaped_launcher = tmp_path / "hanging-with-escaped-grandchild.sh"
+    escaped_launcher.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'bdir="${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:?missing}"',
+                'echo "$$" > "$bdir/ready"',
+                f'echo {shlex.quote(mod.G5B_POST_PROBE_BARRIER_MARKER)}',
+                'while [[ ! -f "$bdir/ack" ]]; do sleep 0.02; done',
+                "setsid sleep 15 </dev/null &",
+                f'echo "$!" > {shlex.quote(str(escaped_pid_file))}',
+                "sleep 60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    escaped_launcher.chmod(0o755)
+
+    plan_b = _make_plan("f4b-out")
+    plan_b.g5_fault_plan["g5b_real_memory_refusal"]["arm"]["launch_command"] = [str(escaped_launcher)]
+    teardown_labels_b: list[str] = []
+
+    def _subproc_b(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            teardown_labels_b.append("occupier_cleanup")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    try:
+        t1 = time.monotonic()
+        with pytest.raises(RuntimeError, match="launch timed out"):
+            mod.run_g5_fault_stage(
+                plan_b,
+                UnusedClient(),
+                mod.TeardownTracker(run_subprocess=_subproc_b),
+                run_subprocess=_subproc_b,
+                popen_factory=ImmediateOccupier,
+                launch_popen_factory=subprocess.Popen,
+                launch_timeout_override_s=0.35,
+            )
+        elapsed_b = time.monotonic() - t1
+        assert elapsed_b < 5.0, f"escaped-grandchild timeout teardown hung ({elapsed_b:.2f}s)"
+        assert "occupier_cleanup" in teardown_labels_b
+    finally:
+        if escaped_pid_file.is_file():
+            try:
+                esc_pid = int(escaped_pid_file.read_text(encoding="utf-8").strip())
+                os.kill(esc_pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    # 4C. Non-fd mock stream whose readline() stays blocked after timeout:
+    #     teardown_all() runs BEFORE reader join, and stdout.close() is NOT called while reader is still alive!
+    unblock_mock = threading.Event()
+    order_c: list[str] = []
+    close_called_while_blocked = {"value": False}
+
+    class BlockedNonFdLaunchProc:
+        def __init__(self, cmd, **kwargs):
+            bdir = Path((kwargs.get("env") or {})[mod.G5B_POST_PROBE_BARRIER_ENV])
+            (bdir / "ready").write_text("77\n", encoding="utf-8")
+            self.returncode: int | None = None
+
+            class _LockedStream:
+                def __init__(self_s):
+                    self_s._first = True
+
+                def readline(self_s) -> str:
+                    if self_s._first:
+                        self_s._first = False
+                        return mod.G5B_POST_PROBE_BARRIER_MARKER + "\n"
+                    unblock_mock.wait(timeout=15.0)
+                    return ""
+
+                def close(self_s) -> None:
+                    if not unblock_mock.is_set():
+                        close_called_while_blocked["value"] = True
+                    order_c.append("stdout_close")
+
+            self.stdout = _LockedStream()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(cmd=["fake"], timeout=timeout or 0.1)
+            return self.returncode
+
+    def _subproc_c(cmd, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if cmd_list[0] == "ssh" and "cuteafd-qual-memocc-" in cmd_list[-1]:
+            order_c.append("occupier_cleanup")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    plan_c = _make_plan("f4c-out")
+    try:
+        with pytest.raises(RuntimeError, match="launch timed out"):
+            mod.run_g5_fault_stage(
+                plan_c,
+                UnusedClient(),
+                mod.TeardownTracker(run_subprocess=_subproc_c),
+                run_subprocess=_subproc_c,
+                popen_factory=ImmediateOccupier,
+                launch_popen_factory=BlockedNonFdLaunchProc,
+                launch_timeout_override_s=0.1,
+            )
+    finally:
+        unblock_mock.set()
+    assert "occupier_cleanup" in order_c
+    assert close_called_while_blocked["value"] is False, "must never call blocking stdout.close() while reader is still alive!"
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():

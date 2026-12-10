@@ -37,6 +37,7 @@ and stage plan without touching Docker, SSH, or GPUs.
 from __future__ import annotations
 
 import argparse
+import codecs
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
 import datetime
@@ -49,18 +50,22 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
+import select
 import shlex
+import shutil
 import signal
 import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -152,9 +157,15 @@ G5_DEFAULT_OCCUPY_TTL_S = 600
 G5_MAX_OCCUPY_TTL_S = 1800
 G5_OCCUPIER_READY_TIMEOUT_S = 60.0  # base readiness timeout; scaled by occupy_gib via g5_occupier_ready_timeout_s()
 G5_OCCUPIER_READY_PER_GIB_S = 2.0  # additional readiness allowance per GiB faulted on Spark hardware
-G5B_POST_PROBE_LAUNCH_TRIGGERS: tuple[str, ...] = (
+G5B_POST_PROBE_BARRIER_ENV = "CUTEAFD_TEST_POST_PROBE_BARRIER_DIR"
+G5B_POST_PROBE_BARRIER_MARKER = "== waiting for post-probe barrier acknowledgment =="
+G5B_WORKER_START_MARKERS: tuple[str, ...] = (
     "== starting native Spark experts ==",
     "== starting native RTX coordinator ==",
+)
+G5B_POST_PROBE_LAUNCH_TRIGGERS: tuple[str, ...] = (
+    G5B_POST_PROBE_BARRIER_MARKER,
+    *G5B_WORKER_START_MARKERS,
 )
 G5B_WORKER_EXPERT_LOAD_MARKERS: tuple[str, ...] = (
     "Spark native push rank joined",
@@ -353,6 +364,7 @@ class ClusterTopology:
     host_cache_bytes: str
     spark_override_set_pairs: list[tuple[str, str]] = field(default_factory=list)
     console_secret_file: str | None = None
+    base_url_overridden: bool = False
 
 
 @dataclass(frozen=True)
@@ -483,6 +495,64 @@ def normalize_base_url(addr: str) -> str:
     return f"http://{host}:{port}"
 
 
+def _canonical_http_origin(url: str) -> tuple[str, str, int] | None:
+    """Returns `(scheme, canonical_host, port)` for an http(s) URL, or None if malformed."""
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    return (scheme, host, port)
+
+
+def is_loopback_base_url(url: str) -> bool:
+    """Returns True strictly when `url` is an http(s) URL targeting a loopback address."""
+    origin = _canonical_http_origin(url)
+    if origin is None:
+        return False
+    _scheme, host, _port = origin
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_local_managed_base_url(
+    base_url: str | None,
+    *,
+    managed_base_url: str | None = None,
+    base_url_overridden: bool = False,
+) -> bool:
+    """Returns True strictly when `base_url` targets the known local managed loopback deployment."""
+    if not base_url or base_url_overridden:
+        return False
+    if not is_loopback_base_url(base_url):
+        return False
+    if managed_base_url is not None:
+        if not is_loopback_base_url(managed_base_url):
+            return False
+        if _canonical_http_origin(base_url) != _canonical_http_origin(managed_base_url):
+            return False
+    return True
+
+
 def _validate_ipv4(value: str, *, context: str) -> str:
     """Validates a strict dotted-quad IPv4 address matching run.sh's SPARK_<n>_LANE_A check."""
     cleaned = value.strip()
@@ -549,7 +619,12 @@ def extract_topology(
         raise ValueError(f"MODEL_ID must be a Hugging Face repo ID (`org/model`), got {model_id!r}")
     model_revision = (model_revision_override or config.get("MODEL_REVISION") or "").strip()
     addr = (config.get("ADDR") or "0.0.0.0:8000").strip()
+    local_base_url = normalize_base_url(addr)
     base_url = normalize_base_url(base_url_override or addr)
+    base_url_overridden = (
+        base_url_override is not None
+        and _canonical_http_origin(base_url) != _canonical_http_origin(local_base_url)
+    )
     port_raw = (config.get("EXPERT_PORT") or "19441").strip()
     if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
         raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
@@ -710,6 +785,7 @@ def extract_topology(
         host_cache_bytes=host_cache_bytes,
         spark_override_set_pairs=spark_override_set_pairs,
         console_secret_file=console_secret_file,
+        base_url_overridden=base_url_overridden,
     )
 
 
@@ -1075,10 +1151,10 @@ def build_spark_memory_occupier_commands(
             "bufs = []",
             "chunk = 64 * 1024 * 1024",
             "occ_state = {'occupied': 0}",
-            "def _fault_until(target_bytes):",
+            "def _fault_until(target_bytes, active_floor_bytes):",
             "  while occ_state['occupied'] < target_bytes and not stop[0]:",
             "    cur = _mem_avail()",
-            "    avail_for_occ = cur - floor_bytes",
+            "    avail_for_occ = cur - active_floor_bytes",
             "    if avail_for_occ < 4096:",
             "      break",
             "    sz = min(chunk, target_bytes - occ_state['occupied'], avail_for_occ)",
@@ -1093,84 +1169,103 @@ def build_spark_memory_occupier_commands(
             "    occ_state['occupied'] += sz",
             "before = _mem_avail()",
             "full_target = min(req_bytes, max(0, before - floor_bytes))",
-            "if worker_container and before > pre_stage_headroom_bytes + (4 << 30):",
-            "  phase1_target = min(req_bytes, max(0, before - max(floor_bytes, pre_stage_headroom_bytes)))",
-            "  two_phase = phase1_target < full_target",
+            "pre_stage_floor = max(floor_bytes, pre_stage_headroom_bytes)",
+            "insufficient_headroom = bool(worker_container and before < pre_stage_floor)",
+            "if worker_container:",
+            "  phase1_target = 0 if insufficient_headroom else min(req_bytes, max(0, before - pre_stage_floor))",
+            "  two_phase = (not insufficient_headroom) and (phase1_target < full_target)",
             "else:",
             "  phase1_target = full_target",
             "  two_phase = False",
             "_write_excl(pid_path, str(os.getpid()) + '\\n')",
             "try:",
-            "  deadline = time.monotonic() + ttl_s",
-            "  _fault_until(phase1_target)",
-            "  phase1_occupied = occ_state['occupied']",
-            "  after = _mem_avail()",
-            "  info = {",
-            "    'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
-            "    'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
-            "    'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
-            "    'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
-            "    'phase1_occupied_bytes': phase1_occupied,",
-            "    'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
-            "  }",
-            "  if worker_container:",
-            "    info['worker_container'] = worker_container",
-            "  _write_excl(state_path, json.dumps(info) + '\\n')",
-            "  print(json.dumps(info), flush=True)",
-            "  if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
-            "    phase2_trigger = [None]",
-            "    def _watch_worker_logs():",
+            "  if insufficient_headroom:",
+            "    info = {",
+            "      'status': 'aborted', 'phase': 'aborted_insufficient_starting_headroom',",
+            "      'error': f'insufficient starting MemAvailable ({before / (1 << 30):.2f} GiB < required pre_stage_headroom {pre_stage_floor / (1 << 30):.2f} GiB)',",
+            "      'two_phase': True, 'pid': os.getpid(), 'marker': marker,",
+            "      'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "      'safety_floor_bytes': floor_bytes, 'pre_stage_headroom_bytes': pre_stage_headroom_bytes,",
+            "      'occupied_bytes': 0, 'phase1_occupied_bytes': 0,",
+            "      'mem_available_before_bytes': before, 'mem_available_after_bytes': before, 'ttl_s': ttl_s,",
+            "      'worker_container': worker_container,",
+            "    }",
+            "    _write_excl(state_path, json.dumps(info) + '\\n')",
+            "    print(json.dumps(info), flush=True)",
+            "  else:",
+            "    deadline = time.monotonic() + ttl_s",
+            "    _fault_until(phase1_target, pre_stage_floor if worker_container else floor_bytes)",
+            "    phase1_occupied = occ_state['occupied']",
+            "    if worker_container and phase1_occupied < full_target:",
+            "      two_phase = True",
+            "    after = _mem_avail()",
+            "    info = {",
+            "      'status': 'occupied', 'phase': 'pre_stage' if two_phase else 'complete',",
+            "      'two_phase': two_phase, 'pid': os.getpid(), 'marker': marker,",
+            "      'run_dir': str(occ_dir), 'pid_file': str(pid_path), 'requested_bytes': req_bytes,",
+            "      'safety_floor_bytes': floor_bytes, 'occupied_bytes': phase1_occupied,",
+            "      'phase1_occupied_bytes': phase1_occupied,",
+            "      'mem_available_before_bytes': before, 'mem_available_after_bytes': after, 'ttl_s': ttl_s,",
+            "    }",
+            "    if worker_container:",
+            "      info['worker_container'] = worker_container",
+            "      info['pre_stage_headroom_bytes'] = pre_stage_headroom_bytes",
+            "    _write_excl(state_path, json.dumps(info) + '\\n')",
+            "    print(json.dumps(info), flush=True)",
+            "    if two_phase and worker_container and not stop[0] and time.monotonic() < deadline:",
+            "      phase2_trigger = [None]",
+            "      def _watch_worker_logs():",
+            "        while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "          try:",
+            "            chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "          except Exception:",
+            "            time.sleep(0.25)",
+            "            continue",
+            "          if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
+            "            time.sleep(0.25)",
+            "            continue",
+            "          try:",
+            "            lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "            log_proc_ref[0] = lp",
+            "            if lp.stdout is not None:",
+            "              for ln in lp.stdout:",
+            "                if stop[0] or time.monotonic() >= deadline:",
+            "                  break",
+            "                for mk in worker_markers:",
+            "                  if mk in ln:",
+            "                    phase2_trigger[0] = f'log:{mk}'",
+            "                    return",
+            "          except Exception:",
+            "            time.sleep(0.25)",
+            "          finally:",
+            "            _stop_log_proc()",
+            "          if phase2_trigger[0] is None:",
+            "            time.sleep(0.25)",
+            "      wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
+            "      wt.start()",
             "      while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
+            "        if after - _mem_avail() >= (12 << 30):",
+            "          phase2_trigger[0] = 'mem_drop_12gib'",
+            "          break",
+            "        time.sleep(0.1)",
+            "      _stop_log_proc()",
+            "      if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
+            "        if phase2_trigger[0].startswith('log:'):",
+            "          wait_end = min(deadline, time.monotonic() + 1.5)",
+            "          while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
+            "            time.sleep(0.05)",
+            "        _fault_until(req_bytes, floor_bytes)",
+            "        after2 = _mem_avail()",
+            "        info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
             "        try:",
-            "          chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', worker_container], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)",
+            "          state_tmp_path.unlink(missing_ok=True)",
+            "          _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
+            "          os.replace(state_tmp_path, state_path)",
             "        except Exception:",
-            "          time.sleep(0.25)",
-            "          continue",
-            "        if chk.returncode != 0 or chk.stdout.strip().lower() != 'true':",
-            "          time.sleep(0.25)",
-            "          continue",
-            "        try:",
-            "          lp = subprocess.Popen(['docker', 'logs', '-f', worker_container], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
-            "          log_proc_ref[0] = lp",
-            "          if lp.stdout is not None:",
-            "            for ln in lp.stdout:",
-            "              if stop[0] or time.monotonic() >= deadline:",
-            "                break",
-            "              for mk in worker_markers:",
-            "                if mk in ln:",
-            "                  phase2_trigger[0] = f'log:{mk}'",
-            "                  return",
-            "        except Exception:",
-            "          time.sleep(0.25)",
-            "        finally:",
-            "          _stop_log_proc()",
-            "        if phase2_trigger[0] is None:",
-            "          time.sleep(0.25)",
-            "    wt = threading.Thread(target=_watch_worker_logs, daemon=True)",
-            "    wt.start()",
-            "    while not stop[0] and time.monotonic() < deadline and phase2_trigger[0] is None:",
-            "      if after - _mem_avail() >= (12 << 30):",
-            "        phase2_trigger[0] = 'mem_drop_12gib'",
-            "        break",
-            "      time.sleep(0.1)",
-            "    _stop_log_proc()",
-            "    if phase2_trigger[0] is not None and not stop[0] and time.monotonic() < deadline:",
-            "      if phase2_trigger[0].startswith('log:'):",
-            "        wait_end = min(deadline, time.monotonic() + 1.5)",
-            "        while not stop[0] and time.monotonic() < wait_end and (after - _mem_avail()) < (4 << 30):",
-            "          time.sleep(0.05)",
-            "      _fault_until(req_bytes)",
-            "      after2 = _mem_avail()",
-            "      info2 = dict(info, phase='post_expert_topup', occupied_bytes=occ_state['occupied'], mem_available_after_bytes=after2, phase2_trigger=phase2_trigger[0])",
-            "      try:",
-            "        state_tmp_path.unlink(missing_ok=True)",
-            "        _write_excl(state_tmp_path, json.dumps(info2) + '\\n')",
-            "        os.replace(state_tmp_path, state_path)",
-            "      except Exception:",
-            "        pass",
-            "      print(json.dumps(info2), flush=True)",
-            "  while not stop[0] and time.monotonic() < deadline:",
-            "    time.sleep(0.25)",
+            "          pass",
+            "        print(json.dumps(info2), flush=True)",
+            "    while not stop[0] and time.monotonic() < deadline:",
+            "      time.sleep(0.25)",
             "finally:",
             "  _stop_log_proc()",
             "  for m in bufs:",
@@ -2354,7 +2449,9 @@ def build_qual_plan(
                 "occupier": {
                     "host": target_spark,
                     "worker_container": target_worker_container,
-                    "trigger_mode": "post_probe_two_phase",
+                    "trigger_mode": "post_probe_barrier_two_phase",
+                    "barrier_env": G5B_POST_PROBE_BARRIER_ENV,
+                    "barrier_marker": G5B_POST_PROBE_BARRIER_MARKER,
                     "post_probe_triggers": list(G5B_POST_PROBE_LAUNCH_TRIGGERS),
                     "pre_stage_headroom_gib": G5_DEFAULT_PRE_STAGE_HEADROOM_GIB,
                     "occupy_gib": g5_occupy_gib,
@@ -4586,6 +4683,16 @@ def verify_g5b_real_memory_refusal_receipt(
             violations.append(
                 f"real Spark memory occupier readiness timed out ({occ.get('error') or 'timeout'})"
             )
+        if (
+            occ.get("status") == "aborted"
+            or occ.get("phase") == "aborted_insufficient_starting_headroom"
+            or occ.get("aborted") is True
+        ):
+            violations.append(
+                f"real Spark memory occupier aborted before pre-stage ({occ.get('error') or occ.get('phase')})"
+            )
+        elif occ.get("error") and not occ.get("ready_timed_out"):
+            violations.append(f"real Spark memory occupier failed ({occ.get('error')})")
         occ_bytes = occ.get("occupied_bytes")
         if not _is_nonneg_int(occ_bytes) or int(occ_bytes) <= 0:
             violations.append(f"real Spark memory occupier must occupy > 0 bytes, got {occ_bytes!r}")
@@ -4939,18 +5046,35 @@ def resolve_console_secret_file(
     cli_console_secret_file: str | None = None,
     config_console_secret_file: str | None = None,
     env: Mapping[str, str] | None = None,
-) -> str:
-    """Resolves console secret file from CLI, env, config, or CuteAFD's default persistent console secret."""
+    *,
+    base_url: str | None = None,
+    managed_base_url: str | None = None,
+    base_url_overridden: bool = False,
+) -> str | None:
+    """Resolves console secret file from explicit CLI/env/config, or auto-discovers CuteAFD's
+    default persistent console secret ONLY for the known local managed loopback deployment.
+
+    Fails closed (returns None) for remote or overridden origins unless explicit console
+    credentials were provided via CLI or environment.
+    """
     environ = os.environ if env is None else env
-    for candidate in (
+    explicit_candidates: list[str | None] = [
         cli_console_secret_file,
         environ.get("CUTEAFD_CONSOLE_SECRET_FILE"),
         environ.get("CONSOLE_SECRET_FILE"),
-        config_console_secret_file,
-    ):
+    ]
+    if not base_url_overridden:
+        explicit_candidates.append(config_console_secret_file)
+    for candidate in explicit_candidates:
         if candidate and str(candidate).strip():
             return str(Path(str(candidate).strip()).expanduser())
-    return str(default_console_secret_file(env=environ))
+    if is_local_managed_base_url(
+        base_url,
+        managed_base_url=managed_base_url,
+        base_url_overridden=base_url_overridden,
+    ):
+        return str(default_console_secret_file(env=environ))
+    return None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -4998,15 +5122,15 @@ class ServeHttpClient:
         api_key: str = "",
         memory_endpoint: str = "/v1/memory",
         console_secret_file: str | None = None,
+        base_url_overridden: bool = False,
         request_timeout_s: float = 300.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.memory_endpoint = memory_endpoint
-        if console_secret_file is None:
-            self.console_secret_file: str | None = str(default_console_secret_file())
-        elif str(console_secret_file).strip():
-            self.console_secret_file = str(Path(str(console_secret_file).strip()).expanduser())
+        self._base_url_overridden = bool(base_url_overridden)
+        if console_secret_file and str(console_secret_file).strip():
+            self.console_secret_file: str | None = str(Path(str(console_secret_file).strip()).expanduser())
         else:
             self.console_secret_file = None
         self.request_timeout_s = request_timeout_s
@@ -5113,40 +5237,46 @@ class ServeHttpClient:
     ) -> dict[str, Any]:
         """Starts a `/v1/bench/runs` panel run and polls `/v1/bench/runs/<id>` until completion.
 
-        Authenticates via Bearer `api_key` when configured, or unlocks and attaches the CuteAFD
-        console cookie (`GET /console/unlock`) when `api_key` is absent. Retries once with a
-        refreshed console cookie on HTTP 401/403 (e.g. after server restart/cookie expiry), and
-        fails closed with a clear diagnostic if authentication still fails.
+        Authenticates strictly via Bearer `api_key` when configured (never falling back to
+        `/console/unlock` on Bearer 401/403), or unlocks and attaches the CuteAFD console cookie
+        (`GET /console/unlock`) when `api_key` is absent. Retries once with a refreshed console
+        cookie on HTTP 401/403 in keyless cookie mode (e.g. after server restart/cookie expiry),
+        and fails closed with a clear diagnostic if authentication still fails.
         """
         payload = {"panels": list(panels), "baseline": bool(baseline)}
         cookie: str | None = None
-        fresh_unlock = False
-        if not self.api_key:
+        if self.api_key:
+            try:
+                started = self._post_json("/v1/bench/runs", payload, timeout=30.0)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
+                raise
+        else:
             had_cached = bool(self._console_cookie)
             cookie = self._unlock_console_cookie()
             fresh_unlock = (not had_cached) and bool(cookie)
-
-        try:
-            started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (401, 403):
-                raise
-            if not fresh_unlock:
-                refreshed = self._unlock_console_cookie(force_refresh=True)
-                if refreshed:
-                    cookie = refreshed
-                    try:
-                        started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
-                    except urllib.error.HTTPError as exc2:
-                        if exc2.code in (401, 403):
-                            raise RuntimeError(
-                                self._format_auth_failure("POST", "/v1/bench/runs", exc2)
-                            ) from exc2
-                        raise
+            try:
+                started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (401, 403):
+                    raise
+                if not fresh_unlock:
+                    refreshed = self._unlock_console_cookie(force_refresh=True)
+                    if refreshed:
+                        cookie = refreshed
+                        try:
+                            started = self._post_json("/v1/bench/runs", payload, timeout=30.0, cookie=cookie)
+                        except urllib.error.HTTPError as exc2:
+                            if exc2.code in (401, 403):
+                                raise RuntimeError(
+                                    self._format_auth_failure("POST", "/v1/bench/runs", exc2)
+                                ) from exc2
+                            raise
+                    else:
+                        raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
                 else:
                     raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
-            else:
-                raise RuntimeError(self._format_auth_failure("POST", "/v1/bench/runs", exc)) from exc
 
         run_id = started.get("id")
         if not run_id:
@@ -5170,7 +5300,7 @@ class ServeHttpClient:
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
                     pass
-                elif exc.code in (401, 403) and not poll_refreshed:
+                elif exc.code in (401, 403) and (not self.api_key) and not poll_refreshed:
                     poll_refreshed = True
                     refreshed = self._unlock_console_cookie(force_refresh=True)
                     if refreshed:
@@ -5200,7 +5330,13 @@ class ServeHttpClient:
             return self._console_cookie
         self._last_console_unlock_error = None
         if not self.console_secret_file:
-            self._last_console_unlock_error = "console_secret_file is unset"
+            if self._base_url_overridden or not is_loopback_base_url(self.base_url):
+                self._last_console_unlock_error = (
+                    "local console secret auto-discovery disabled for remote or overridden base_url; "
+                    "pass --console-secret-file or --api-key-file"
+                )
+            else:
+                self._last_console_unlock_error = "console_secret_file is unset"
             return None
         path = Path(self.console_secret_file).expanduser()
         if not path.is_file():
@@ -5245,8 +5381,8 @@ class ServeHttpClient:
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory` (configured memory endpoint), falling back cleanly to `/v1/stats` or `/console/memory`."""
-        mem_cookie = self._console_cookie
-        if self.memory_endpoint.startswith("/console/") and not mem_cookie:
+        mem_cookie = None if self.api_key else self._console_cookie
+        if (not self.api_key) and self.memory_endpoint.startswith("/console/") and not mem_cookie:
             mem_cookie = self._unlock_console_cookie()
         try:
             data = self.get_json(self.memory_endpoint, timeout=30.0, cookie=mem_cookie)
@@ -5255,6 +5391,8 @@ class ServeHttpClient:
                 return data
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
+                if self.api_key:
+                    raise RuntimeError(self._format_auth_failure("GET", self.memory_endpoint, exc)) from exc
                 refreshed = self._unlock_console_cookie(force_refresh=True)
                 if refreshed:
                     try:
@@ -5275,17 +5413,18 @@ class ServeHttpClient:
         if devices:
             return stats
 
-        had_cached = bool(self._console_cookie)
-        cookie = self._unlock_console_cookie()
-        if cookie:
-            try:
-                return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
-            except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403) and had_cached:
-                    refreshed = self._unlock_console_cookie(force_refresh=True)
-                    if refreshed:
-                        return self.get_json("/console/memory", timeout=30.0, cookie=refreshed)
-                raise
+        if not self.api_key:
+            had_cached = bool(self._console_cookie)
+            cookie = self._unlock_console_cookie()
+            if cookie:
+                try:
+                    return self.get_json("/console/memory", timeout=30.0, cookie=cookie)
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403) and had_cached:
+                        refreshed = self._unlock_console_cookie(force_refresh=True)
+                        if refreshed:
+                            return self.get_json("/console/memory", timeout=30.0, cookie=refreshed)
+                    raise
         return stats
 
     def chat_completion_greedy(
@@ -6992,6 +7131,187 @@ class _CompletedProcessStreamAdapter:
         return None
 
 
+def _iter_stream_lines(
+    stream: Any,
+    stop_event: threading.Event,
+    *,
+    poll_s: float = 0.05,
+) -> Iterator[str]:
+    """Yields lines from `stream`, stopping promptly when `stop_event` is set.
+
+    For real OS pipe/file descriptors (`fileno()` available), uses `select.select` + `os.read`
+    with incremental UTF-8 decoding so cancellation wakes within `poll_s` without holding
+    `TextIOWrapper` locks even if a descendant still holds the write end open.
+    """
+    if stream is None:
+        return
+    fd: int | None = None
+    try:
+        raw_fd = stream.fileno()
+        if isinstance(raw_fd, int) and raw_fd >= 0:
+            fd = raw_fd
+    except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+        fd = None
+
+    if fd is None:
+        if hasattr(stream, "readline"):
+            while not stop_event.is_set():
+                raw_ln = stream.readline()
+                if not raw_ln:
+                    break
+                yield raw_ln
+        else:
+            for raw_ln in stream:
+                yield raw_ln
+                if stop_event.is_set():
+                    return
+        return
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    while not stop_event.is_set():
+        try:
+            ready, _, _ = select.select([fd], [], [], poll_s)
+        except (ValueError, OSError):
+            break
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                buf += tail
+            if buf:
+                yield buf
+            break
+        buf += decoder.decode(chunk, final=False)
+        while True:
+            nl = buf.find("\n")
+            if nl < 0:
+                break
+            yield buf[: nl + 1]
+            buf = buf[nl + 1 :]
+            if stop_event.is_set():
+                return
+
+
+def _dedicated_pgid(proc: Any) -> int | None:
+    """Returns `proc.pid` when `proc` is a real subprocess.Popen in its own dedicated process group."""
+    if not isinstance(proc, subprocess.Popen):
+        return None
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        own_pgrp = os.getpgrp()
+    except OSError:
+        return None
+    if pid == own_pgrp:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return None
+    return pgid if pgid == pid and pgid != own_pgrp else None
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _stop_process_group(
+    proc: Any,
+    *,
+    pgid: int | None = None,
+    term_timeout_s: float = 5.0,
+    kill_timeout_s: float = 5.0,
+    force_kill: bool = False,
+) -> None:
+    """Stops a subprocess and (when it owns a dedicated process group) every descendant in that group."""
+    safe_pgid: int | None = None
+    if isinstance(pgid, int) and pgid > 0:
+        try:
+            if pgid != os.getpgrp():
+                safe_pgid = pgid
+        except OSError:
+            safe_pgid = None
+
+    poll_fn = getattr(proc, "poll", None)
+
+    if force_kill:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+        return
+
+    if safe_pgid is not None:
+        try:
+            os.killpg(safe_pgid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    wait_failed = False
+    try:
+        if not callable(poll_fn) or poll_fn() is None:
+            proc.terminate()
+        proc.wait(timeout=term_timeout_s)
+    except Exception:
+        wait_failed = True
+
+    needs_kill = wait_failed
+    if callable(poll_fn):
+        try:
+            if poll_fn() is None:
+                needs_kill = True
+        except Exception:
+            needs_kill = True
+
+    if safe_pgid is not None and not needs_kill and _pgid_alive(safe_pgid):
+        grace_end = time.monotonic() + min(0.5, term_timeout_s)
+        while time.monotonic() < grace_end and _pgid_alive(safe_pgid):
+            time.sleep(0.05)
+        if _pgid_alive(safe_pgid):
+            needs_kill = True
+
+    if needs_kill:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=kill_timeout_s)
+        except Exception:
+            pass
+
+
 def _start_g5b_launch_proc(
     command: Sequence[str],
     *,
@@ -7000,7 +7320,7 @@ def _start_g5b_launch_proc(
     run_subprocess: Callable[..., subprocess.CompletedProcess[str]],
     launch_popen_factory: Callable[..., Any] | None,
 ) -> Any:
-    """Starts G5(b)'s `run.sh` launcher as a line-streaming process so the occupier fires strictly post-probe."""
+    """Starts G5(b)'s `run.sh` launcher in its own process group so barrier/timeout teardown kills all descendants."""
     if launch_popen_factory is not None:
         return launch_popen_factory(
             list(command),
@@ -7009,6 +7329,7 @@ def _start_g5b_launch_proc(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
     if run_subprocess is subprocess.run:
         return subprocess.Popen(
@@ -7018,6 +7339,7 @@ def _start_g5b_launch_proc(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
     proc = run_subprocess(
         list(command),
@@ -7040,6 +7362,8 @@ def run_g5_fault_stage(
     popen_factory: Callable[..., Any] | None = None,
     launch_popen_factory: Callable[..., Any] | None = None,
     occupier_ready_timeout_s: float | None = None,
+    launch_timeout_override_s: float | None = None,
+    require_post_probe_barrier: bool | None = None,
 ) -> dict[str, Any]:
     """Executes G5 (`g5-fault`): (a) mid-burst Spark kill and (b) real Spark memory refusal under `auto`."""
     popen_fn = subprocess.Popen if popen_factory is None else popen_factory
@@ -7175,12 +7499,23 @@ def run_g5_fault_stage(
         # Register unconditional remote occupier cleanup BEFORE launching anything!
         tracker.register_stop(f"g5b-occupier-cleanup:{occ_cfg['host']}", occ_cfg["cleanup_command"])
         launch_proc: Any = None
+        launch_pgid: int | None = None
+        launch_reaped = False
         launch_log_fh: Any = None
         launch_reader_thread: threading.Thread | None = None
+        launch_reader_stop = threading.Event()
         occ_proc: Any = None
+        occ_pgid: int | None = None
+        occ_reaped = False
         occ_stderr_fh: Any = None
-        occ_update_thread: threading.Thread | None = None
+        occ_reader_thread: threading.Thread | None = None
+        occ_reader_stop = threading.Event()
         occ_timed_out = False
+        barrier_dir: Path | None = None
+        barrier_ready_path: Path | None = None
+        barrier_ack_path: Path | None = None
+        barrier_acked = False
+        barrier_engaged = False
         occ_out_dir = Path(plan.output_dir)
         occ_out_dir.mkdir(parents=True, exist_ok=True)
         occ_stderr_path = occ_out_dir / "g5b-occupier-stderr.log"
@@ -7192,6 +7527,8 @@ def run_g5_fault_stage(
             "cleaned_up": False,
             "ready_timed_out": False,
             "launched_after_probe": False,
+            "barrier_engaged": False,
+            "barrier_acknowledged": False,
             "stderr_log": str(occ_stderr_path),
             "launch_log": str(launch_log_path),
         }
@@ -7202,6 +7539,39 @@ def run_g5_fault_stage(
         coord_logs = ""
         smoke_prompts = build_g2_prompts(arm.nonce_seed, 2)
         smoke_passed = 0
+
+        def _write_barrier_ack(status: str) -> bool:
+            nonlocal barrier_acked
+            if barrier_acked or barrier_dir is None or barrier_ack_path is None or not barrier_dir.is_dir():
+                return False
+            tmp_ack = barrier_dir / f".ack.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            try:
+                fd = os.open(str(tmp_ack), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f"{status}\n")
+                os.replace(tmp_ack, barrier_ack_path)
+                barrier_acked = True
+                return True
+            except OSError:
+                try:
+                    tmp_ack.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+
+        def _barrier_ready_exists() -> bool:
+            return (
+                barrier_ready_path is not None
+                and barrier_ready_path.is_file()
+                and not barrier_ready_path.is_symlink()
+            )
+
+        enforce_barrier = (
+            bool(require_post_probe_barrier)
+            if require_post_probe_barrier is not None
+            else ((launch_popen_factory is not None) or (run_subprocess is subprocess.run))
+        )
+
         try:
             # 1. Pre-clean prior deployment BEFORE run.sh probes idle Spark memory so
             #    spark-memory-probe.py observes healthy full RAM and initial admission selects Spark!
@@ -7224,11 +7594,20 @@ def run_g5_fault_stage(
             for idx, fb_cmd in enumerate(arm.fallback_cleanup_commands):
                 tracker.register_stop(f"fallback-cleanup:{arm.arm_id}:{idx}", fb_cmd)
 
-            # 2. Launch run.sh FIRST (zero occupier running yet) and stream output until the
-            #    post-probe milestone (`== starting native Spark experts ==` / `== starting native RTX coordinator ==`),
-            #    which is emitted strictly AFTER `spark-memory-probe.py` and `cuteafd plan` complete.
-            merged_env = {**os.environ, **arm.launch_env}
-            launch_timeout_s = max(120.0, float(plan.ready_timeout_s))
+            # 2. Launch run.sh FIRST (zero occupier running yet) with an explicit post-probe
+            #    acknowledgment barrier (`CUTEAFD_TEST_POST_PROBE_BARRIER_DIR`) so `run-family.sh`
+            #    pauses strictly AFTER `spark-memory-probe.py` + `cuteafd plan` and strictly BEFORE
+            #    starting any Spark worker or coordinator container until occupier Phase 1 completes.
+            barrier_dir = Path(tempfile.mkdtemp(prefix="cuteafd-qual-g5b-barrier-"))
+            os.chmod(barrier_dir, 0o700)
+            barrier_ready_path = barrier_dir / "ready"
+            barrier_ack_path = barrier_dir / "ack"
+            merged_env = {**os.environ, **arm.launch_env, G5B_POST_PROBE_BARRIER_ENV: str(barrier_dir)}
+            launch_timeout_s = (
+                max(0.05, float(launch_timeout_override_s))
+                if launch_timeout_override_s is not None
+                else max(120.0, float(plan.ready_timeout_s))
+            )
             launch_deadline = time.monotonic() + launch_timeout_s
             launch_log_fh = open(launch_log_path, "w", encoding="utf-8")
             launch_proc = _start_g5b_launch_proc(
@@ -7238,10 +7617,13 @@ def run_g5_fault_stage(
                 run_subprocess=run_subprocess,
                 launch_popen_factory=launch_popen_factory,
             )
+            launch_pgid = _dedicated_pgid(launch_proc)
 
             launch_cond = threading.Condition()
             launch_state: dict[str, Any] = {
                 "trigger_line": None,
+                "barrier_line": None,
+                "worker_start_line": None,
                 "eof": False,
                 "lines": [],
             }
@@ -7249,23 +7631,36 @@ def run_g5_fault_stage(
             def _drain_launch_stdout() -> None:
                 stream = getattr(launch_proc, "stdout", None)
                 try:
-                    if stream is not None:
-                        for raw_ln in stream:
-                            try:
-                                launch_log_fh.write(raw_ln)
-                                launch_log_fh.flush()
-                            except Exception:
-                                pass
-                            stripped = raw_ln.strip()
-                            with launch_cond:
-                                launch_state["lines"].append(stripped)
-                                if len(launch_state["lines"]) > 200:
-                                    del launch_state["lines"][:100]
-                                if launch_state["trigger_line"] is None and any(
-                                    mk in stripped for mk in post_probe_triggers
-                                ):
-                                    launch_state["trigger_line"] = stripped
-                                    launch_cond.notify_all()
+                    for raw_ln in _iter_stream_lines(stream, launch_reader_stop):
+                        try:
+                            launch_log_fh.write(raw_ln)
+                            launch_log_fh.flush()
+                        except Exception:
+                            pass
+                        stripped = raw_ln.strip()
+                        with launch_cond:
+                            launch_state["lines"].append(stripped)
+                            if len(launch_state["lines"]) > 200:
+                                del launch_state["lines"][:100]
+                            notify = False
+                            if (
+                                launch_state["barrier_line"] is None
+                                and G5B_POST_PROBE_BARRIER_MARKER in stripped
+                            ):
+                                launch_state["barrier_line"] = stripped
+                                notify = True
+                            if launch_state["worker_start_line"] is None and any(
+                                mk in stripped for mk in G5B_WORKER_START_MARKERS
+                            ):
+                                launch_state["worker_start_line"] = stripped
+                                notify = True
+                            if launch_state["trigger_line"] is None and any(
+                                mk in stripped for mk in post_probe_triggers
+                            ):
+                                launch_state["trigger_line"] = stripped
+                                notify = True
+                            if notify:
+                                launch_cond.notify_all()
                 finally:
                     with launch_cond:
                         launch_state["eof"] = True
@@ -7274,46 +7669,84 @@ def run_g5_fault_stage(
             launch_reader_thread = threading.Thread(target=_drain_launch_stdout, daemon=True)
             launch_reader_thread.start()
 
+            barrier_bypassed = False
             with launch_cond:
-                while launch_state["trigger_line"] is None and not launch_state["eof"]:
+                while True:
+                    if enforce_barrier:
+                        if _barrier_ready_exists():
+                            barrier_engaged = True
+                            break
+                        if launch_state["worker_start_line"] is not None:
+                            if _barrier_ready_exists():
+                                barrier_engaged = True
+                            else:
+                                barrier_bypassed = True
+                            break
+                        if launch_state["eof"]:
+                            if _barrier_ready_exists():
+                                barrier_engaged = True
+                            break
+                    else:
+                        if launch_state["trigger_line"] is not None or launch_state["eof"]:
+                            barrier_engaged = _barrier_ready_exists()
+                            break
                     rem = launch_deadline - time.monotonic()
                     if rem <= 0.0:
                         break
-                    launch_cond.wait(timeout=min(0.25, rem))
-                trigger_line = launch_state["trigger_line"]
+                    launch_cond.wait(timeout=min(0.05, rem))
+                trigger_line = launch_state["barrier_line"] or launch_state["trigger_line"]
+                worker_start_line = launch_state["worker_start_line"]
                 launch_eof = bool(launch_state["eof"])
                 launch_tail = "\n".join(launch_state["lines"][-25:])[-1000:]
 
-            if trigger_line is None:
+            if barrier_bypassed:
+                _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                launch_reaped = True
+                raise RuntimeError(
+                    f"arm {arm.arm_id} launcher bypassed post-probe barrier before starting workers "
+                    f"(saw {worker_start_line!r} without {barrier_ready_path})"
+                )
+
+            ready_for_occupier = barrier_engaged if enforce_barrier else (trigger_line is not None)
+            if not ready_for_occupier:
                 if not launch_eof:
-                    try:
-                        launch_proc.kill()
-                    except Exception:
-                        pass
+                    _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                    launch_reaped = True
+                    wait_desc = (
+                        f"post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
+                        if enforce_barrier
+                        else f"post-probe trigger ({list(post_probe_triggers)})"
+                    )
                     raise RuntimeError(
-                        f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s waiting for "
-                        f"post-probe trigger ({list(post_probe_triggers)})"
+                        f"arm {arm.arm_id} launch timed out after {launch_timeout_s:.1f}s waiting for {wait_desc}"
                         + (f": {launch_tail}" if launch_tail else "")
                     )
                 try:
                     launch_rc = launch_proc.wait(timeout=10)
+                    launch_reaped = True
                 except Exception:
                     launch_rc = -1
                 if launch_rc != 0:
                     raise RuntimeError(
-                        f"arm {arm.arm_id} launch failed before post-probe occupier trigger (rc={launch_rc})"
+                        f"arm {arm.arm_id} launch failed before post-probe occupier barrier (rc={launch_rc})"
                         + (f": {launch_tail}" if launch_tail else "")
                     )
                 with occ_info_lock:
                     occ_info["error"] = (
-                        f"launcher exited 0 without emitting a post-probe trigger line ({list(post_probe_triggers)})"
+                        f"launcher exited 0 without engaging post-probe barrier ({G5B_POST_PROBE_BARRIER_ENV})"
+                        if enforce_barrier
+                        else f"launcher exited 0 without emitting a post-probe trigger line ({list(post_probe_triggers)})"
                     )
             else:
                 with occ_info_lock:
                     occ_info["launched_after_probe"] = True
-                    occ_info["trigger_line"] = trigger_line
+                    occ_info["barrier_engaged"] = barrier_engaged
+                    occ_info["trigger_line"] = trigger_line or (
+                        G5B_POST_PROBE_BARRIER_MARKER if barrier_engaged else None
+                    )
 
-                # 3. Now spawn the real Spark memory occupier strictly AFTER spark-memory-probe.py completed.
+                # 3. Spawn the real Spark memory occupier strictly AFTER spark-memory-probe.py
+                #    completed while the launcher stays paused at the post-probe barrier.
                 occ_stderr_fh = open(occ_stderr_path, "w", encoding="utf-8")
                 occ_proc = popen_fn(
                     occ_cfg["launch_command"],
@@ -7321,7 +7754,9 @@ def run_g5_fault_stage(
                     stdout=subprocess.PIPE,
                     stderr=occ_stderr_fh,
                     text=True,
+                    start_new_session=True,
                 )
+                occ_pgid = _dedicated_pgid(occ_proc)
                 effective_ready_timeout = (
                     float(occupier_ready_timeout_s)
                     if occupier_ready_timeout_s is not None
@@ -7333,62 +7768,107 @@ def run_g5_fault_stage(
                     )
                 )
                 ready_timeout_s = max(effective_ready_timeout, 0.001)
-                ready_line, occ_timed_out = _read_line_with_timeout(occ_proc.stdout, ready_timeout_s)
+
+                # Single cancellable reader thread owns occ_proc.stdout in strict stream order so
+                # Phase 1 readiness and Phase 2 top-up JSON updates never race or hold stream locks.
+                occ_first_line_q: queue.Queue[tuple[str | None, dict[str, Any] | None]] = queue.Queue(maxsize=1)
+
+                def _drain_occ_stdout() -> None:
+                    first_sent = False
+                    stream = getattr(occ_proc, "stdout", None)
+                    try:
+                        for upd_ln in _iter_stream_lines(stream, occ_reader_stop):
+                            txt = (upd_ln or "").strip()
+                            parsed_obj: dict[str, Any] | None = None
+                            if txt:
+                                try:
+                                    loaded = json.loads(txt)
+                                    if isinstance(loaded, Mapping):
+                                        parsed_obj = dict(loaded)
+                                except json.JSONDecodeError:
+                                    parsed_obj = None
+                            if not first_sent:
+                                first_sent = True
+                                with occ_info_lock:
+                                    if parsed_obj is not None:
+                                        occ_info.update(parsed_obj)
+                                    elif txt:
+                                        occ_info["raw_stdout"] = txt[:300]
+                                occ_first_line_q.put((upd_ln, parsed_obj))
+                                continue
+                            if parsed_obj is not None:
+                                with occ_info_lock:
+                                    occ_info.update(parsed_obj)
+                    except Exception:
+                        pass
+                    finally:
+                        if not first_sent:
+                            first_sent = True
+                            occ_first_line_q.put((None, None))
+
+                occ_reader_thread = threading.Thread(target=_drain_occ_stdout, daemon=True)
+                occ_reader_thread.start()
+
+                ready_line: str | None = None
+                parsed_occ: dict[str, Any] | None = None
+                try:
+                    ready_line, parsed_occ = occ_first_line_q.get(timeout=ready_timeout_s)
+                except queue.Empty:
+                    occ_timed_out = True
+
                 if occ_timed_out:
                     with occ_info_lock:
                         occ_info["ready_timed_out"] = True
                         occ_info["error"] = f"occupier readiness timed out after {ready_timeout_s:.3f}s"
-                    try:
-                        launch_proc.terminate()
-                        launch_proc.wait(timeout=5)
-                    except Exception:
-                        try:
-                            launch_proc.kill()
-                        except Exception:
-                            pass
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_reaped = True
+                elif isinstance(parsed_occ, Mapping) and (
+                    parsed_occ.get("status") == "aborted"
+                    or parsed_occ.get("phase") == "aborted_insufficient_starting_headroom"
+                ):
+                    with occ_info_lock:
+                        occ_info["aborted"] = True
+                        if not occ_info.get("error"):
+                            occ_info["error"] = str(parsed_occ.get("phase") or "occupier aborted before pre-stage")
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_reaped = True
+                elif (
+                    ready_line is None
+                    or not ready_line.strip()
+                    or not isinstance(parsed_occ, Mapping)
+                    or parsed_occ.get("status") != "occupied"
+                ):
+                    with occ_info_lock:
+                        occ_info["aborted"] = True
+                        occ_info["error"] = (
+                            "occupier exited before emitting Phase 1 readiness JSON"
+                            if (ready_line is None or not ready_line.strip())
+                            else f"occupier emitted unexpected readiness payload (status={parsed_occ.get('status') if isinstance(parsed_occ, Mapping) else None!r})"
+                        )
+                    _write_barrier_ack("abort")
+                    _stop_process_group(launch_proc, pgid=launch_pgid, term_timeout_s=5.0, kill_timeout_s=5.0)
+                    launch_reaped = True
                 else:
-                    if (ready_line or "").strip():
-                        try:
-                            parsed_occ = json.loads((ready_line or "").strip())
-                            if isinstance(parsed_occ, Mapping):
-                                with occ_info_lock:
-                                    occ_info.update(parsed_occ)
-                        except json.JSONDecodeError:
-                            with occ_info_lock:
-                                occ_info["raw_stdout"] = (ready_line or "").strip()[:300]
+                    # 4. Phase 1 pre-staging is now committed in physical Spark RAM: acknowledge the
+                    #    launcher barrier so Spark workers and coordinator start under active pressure!
+                    acked_ok = _write_barrier_ack("ok")
+                    with occ_info_lock:
+                        occ_info["barrier_acknowledged"] = bool(barrier_engaged and acked_ok)
+                    if barrier_engaged and not acked_ok:
+                        _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                        launch_reaped = True
+                        raise RuntimeError(f"arm {arm.arm_id} failed to write post-probe barrier ack ({barrier_ack_path})")
 
-                    # Keep draining any Phase 2 post-expert top-up JSON updates emitted by the occupier.
-                    def _drain_occ_updates() -> None:
-                        stream = getattr(occ_proc, "stdout", None)
-                        if stream is None:
-                            return
-                        try:
-                            for upd_ln in stream:
-                                txt = (upd_ln or "").strip()
-                                if not txt:
-                                    continue
-                                try:
-                                    parsed_upd = json.loads(txt)
-                                except json.JSONDecodeError:
-                                    continue
-                                if isinstance(parsed_upd, Mapping):
-                                    with occ_info_lock:
-                                        occ_info.update(parsed_upd)
-                        except Exception:
-                            pass
-
-                    occ_update_thread = threading.Thread(target=_drain_occ_updates, daemon=True)
-                    occ_update_thread.start()
-
-                    # 4. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
-                    remaining_launch_s = max(1.0, launch_deadline - time.monotonic())
+                    # 5. Wait for run.sh + coordinator /health readiness (while occupier holds memory pressure!).
+                    remaining_launch_s = max(0.05, launch_deadline - time.monotonic())
                     try:
                         launch_rc = launch_proc.wait(timeout=remaining_launch_s)
+                        launch_reaped = True
                     except subprocess.TimeoutExpired as exc:
-                        try:
-                            launch_proc.kill()
-                        except Exception:
-                            pass
+                        _stop_process_group(launch_proc, pgid=launch_pgid, force_kill=True)
+                        launch_reaped = True
                         with launch_cond:
                             tail = "\n".join(launch_state["lines"][-25:])[-1000:]
                         raise RuntimeError(
@@ -7442,49 +7922,61 @@ def run_g5_fault_stage(
                     )
                     coord_logs = (logs_proc.stdout or "") + "\n" + (logs_proc.stderr or "")
         finally:
+            # 1. Release any blocked post-probe barrier and cancel stream readers immediately.
+            _write_barrier_ack("abort")
+            launch_reader_stop.set()
+            occ_reader_stop.set()
+
+            # 2. Stop launcher and occupier process groups (including lingering background SSH children).
             if launch_proc is not None:
-                try:
-                    if launch_proc.poll() is None:
-                        launch_proc.terminate()
-                        launch_proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        launch_proc.kill()
-                        launch_proc.wait(timeout=5)
-                    except Exception:
-                        pass
-                if getattr(launch_proc, "stdout", None) is not None:
+                _stop_process_group(
+                    launch_proc,
+                    pgid=None if launch_reaped else launch_pgid,
+                    term_timeout_s=5.0,
+                    kill_timeout_s=5.0,
+                )
+            if occ_proc is not None:
+                _stop_process_group(
+                    occ_proc,
+                    pgid=None if occ_reaped else occ_pgid,
+                    term_timeout_s=5.0,
+                    kill_timeout_s=5.0,
+                    force_kill=occ_timed_out,
+                )
+
+            # 3. Run remote occupier cleanup + stop.sh UNCONDITIONALLY — never gated on closing streams!
+            td_events = tracker.teardown_all()
+            occ_td = [
+                ev
+                for ev in td_events
+                if str(ev.get("label", "")).startswith("g5b-occupier-cleanup:")
+            ]
+            cleanup_ok = bool(occ_td) and all(ev.get("ok", False) for ev in occ_td)
+
+            # 4. Bounded join of cancellable readers; only close streams/logs once their readers exited.
+            if launch_reader_thread is not None:
+                launch_reader_thread.join(timeout=2.0)
+            if launch_proc is not None and getattr(launch_proc, "stdout", None) is not None:
+                if launch_reader_thread is None or not launch_reader_thread.is_alive():
                     try:
                         launch_proc.stdout.close()
                     except Exception:
                         pass
-            if launch_reader_thread is not None:
-                launch_reader_thread.join(timeout=2.0)
             if launch_log_fh is not None:
-                try:
-                    launch_log_fh.close()
-                except Exception:
-                    pass
-            if occ_proc is not None:
-                try:
-                    if occ_timed_out:
-                        occ_proc.kill()
-                    else:
-                        occ_proc.terminate()
-                    occ_proc.wait(timeout=10)
-                except Exception:
+                if launch_reader_thread is None or not launch_reader_thread.is_alive():
                     try:
-                        occ_proc.kill()
-                        occ_proc.wait(timeout=5)
+                        launch_log_fh.close()
                     except Exception:
                         pass
-                if getattr(occ_proc, "stdout", None) is not None:
+
+            if occ_reader_thread is not None:
+                occ_reader_thread.join(timeout=2.0)
+            if occ_proc is not None and getattr(occ_proc, "stdout", None) is not None:
+                if occ_reader_thread is None or not occ_reader_thread.is_alive():
                     try:
                         occ_proc.stdout.close()
                     except Exception:
                         pass
-            if occ_update_thread is not None:
-                occ_update_thread.join(timeout=2.0)
             if occ_stderr_fh is not None:
                 try:
                     occ_stderr_fh.close()
@@ -7498,13 +7990,8 @@ def run_g5_fault_stage(
                             occ_info["stderr_tail"] = err_text[-500:]
             except Exception:
                 pass
-            td_events = tracker.teardown_all()
-            occ_td = [
-                ev
-                for ev in td_events
-                if str(ev.get("label", "")).startswith("g5b-occupier-cleanup:")
-            ]
-            cleanup_ok = bool(occ_td) and all(ev.get("ok", False) for ev in occ_td)
+            if barrier_dir is not None:
+                shutil.rmtree(barrier_dir, ignore_errors=True)
             with occ_info_lock:
                 occ_info["cleaned_up"] = cleanup_ok
                 occ_snapshot = dict(occ_info)
@@ -8053,15 +8540,20 @@ def run_qualification(
     }
     _atomic_write_text(output_dir / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
+    managed_base_url = normalize_base_url(plan.topology.addr)
     resolved_console_secret = resolve_console_secret_file(
         console_secret_file,
         plan.topology.console_secret_file,
+        base_url=plan.topology.base_url,
+        managed_base_url=managed_base_url,
+        base_url_overridden=plan.topology.base_url_overridden,
     )
     client = http_client or ServeHttpClient(
         plan.topology.base_url,
         api_key=api_key,
         memory_endpoint=plan.memory_endpoint,
         console_secret_file=resolved_console_secret,
+        base_url_overridden=plan.topology.base_url_overridden,
         request_timeout_s=plan.request_timeout_s,
     )
     tracker = teardown_tracker if teardown_tracker is not None else TeardownTracker(run_subprocess=run_subprocess)
@@ -8471,7 +8963,11 @@ def main(argv: Sequence[str] | None = None, *, repo_root: Path | None = None) ->
     try:
         api_key = read_api_key(args.api_key_file, plan.topology.api_key_file)
         console_secret_file = resolve_console_secret_file(
-            args.console_secret_file, plan.topology.console_secret_file
+            args.console_secret_file,
+            plan.topology.console_secret_file,
+            base_url=plan.topology.base_url,
+            managed_base_url=normalize_base_url(plan.topology.addr),
+            base_url_overridden=plan.topology.base_url_overridden,
         )
         results = run_qualification(
             plan,
