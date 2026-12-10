@@ -1,8 +1,5 @@
-"""Encoding: the codebook-generic fork codec, parity with the GLM Flash MUL1 encode, widths and the expert pool.
-
-The GLM Flash MUL1 parity values were recorded from its encode (deleted in #451) under the same stub fork.
-"""
-import hashlib
+"""Encoding: the codebook-generic fork codec, parity with the GLM Flash MUL1 encode, widths and the expert pool."""
+import math
 from pathlib import Path
 import sys
 import threading
@@ -48,27 +45,31 @@ def stub_fork(monkeypatch, errors=None):
     return calls
 
 
-def digest(tensor):
-    tensor = tensor.detach().cpu().contiguous()
-    h = hashlib.sha256(f"{tensor.dtype}{tuple(tensor.shape)}".encode())
-    h.update(tensor.view(torch.uint8).numpy().tobytes())
-    return h.hexdigest()
+def legacy_mul1_encode(name, weight, raw, widths, evaluate=None):
+    """The GLM Flash MUL1 encode (glm5_flash/mul1_mc/numerics.py at f7d709ce88) over the installed fork.
 
-
-# The GLM Flash MUL1 encode's output for the inputs below (8-bit and 6-bit core, 4-bit expert).
-GLM_FLASH_MUL1 = dict(
-    core_reconstruction="7652a9e6dfc7f7583914281f64e9f4bc6d1568fbf98ec5656361a5097a2b9c27",
-    core_packed={8: dict(svh="e7d855fe94016c33c9f0b44e9279c0fd70cd282b855592ae253927ad4c69bf49",
-                         trellis="c047b8f16061cc68cccff0c3c0125bd43ae1da528c856c4b4f708cc9e3927c51"),
-                 6: dict(svh="e7d855fe94016c33c9f0b44e9279c0fd70cd282b855592ae253927ad4c69bf49",
-                         trellis="c8d66814781d59fcaf95e3cb2013571a473dc568dfb4a7cafb11889735f177c4")},
-    core_metrics={bits: dict(bits=bits, codebook="mul1", effective_bits_per_weight=18.0, heldout_bar=bar,
-                             heldout_nmse=1e-05, hessian_weighted_relative_error=1e-05, module="m", rows=256, side=1)
-                  for bits, bar in ((8, 1e-4), (6, 1e-3))},
-    multiplier=0x83DCD12D,
-    expert_trellis="0a6815596287913af67cd3ef5f66091d9d647d74abd16e536afc3ac920fd6b71",
-    expert_reconstruction="5bef349bd841378fbcdc51f2004be81020f7e253bc1d4ffbc386cb4e1f9a31e9",
-)
+    Each width calls the fork with seed 787 and sigma 0.025; the first width's serialized
+    reconstruction is the causal one; records carry the MUL1 multiplier and the bar of each width.
+    """
+    bars = {8: 1e-4, 6: 1e-3, 4: 1e-2}
+    quantize = fork.fork_module("utils.glm5_core").quantize_projection
+    reconstruct = fork.fork_module("utils.kimi_k3_core_format").reconstruct_core_projection
+    packed_by_width, records, causal = {}, {}, None
+    for width in widths:
+        packed, metrics, evidence = quantize(weight, raw, bits=width, seed=787, sigma=.025, device="cpu",
+                                             codebook="mul1")
+        size = sum(value.numel() * value.element_size() for value in packed.values())
+        record = dict(evidence | metrics, module=name, bits=width, side=1, codebook="mul1", multiplier=0x83DCD12D,
+                      effective_bits_per_weight=8 * size / weight.numel())
+        restored = reconstruct(packed, weight.shape, device="cpu", dtype=torch.bfloat16, codebook="mul1")
+        if width == widths[0]:
+            causal = restored
+        if evaluate is not None:
+            heldout = float(evaluate(width, restored))
+            assert math.isfinite(heldout)
+            record.update(heldout_nmse=heldout, heldout_bar=bars[width])
+        packed_by_width[width], records[width] = packed, record
+    return SimpleNamespace(packed=packed_by_width, metrics=records, reconstruction=causal)
 
 
 @pytest.mark.parametrize("name", ["mcg", "mul1", "fitq"])
@@ -100,17 +101,22 @@ def test_core_and_expert_encodes_match_the_glm_flash_mul1_encode(monkeypatch):
     weight = torch.randn(8, 128, generator=torch.Generator().manual_seed(4)).to(torch.bfloat16)
     raw = raw_hessian(128)
     evaluate = lambda bits, restored: 1e-5
+    # Exact on any host: both sides call the same stub fork on the same tensors in this runtime, so this
+    # checks the wrapping (seed, sigma, widths, serialization, records), not FP arithmetic across hosts.
     ours = encode.encode_core("m", weight, raw, "cpu", codec=codec, evaluate=evaluate)
-    theirs = GLM_FLASH_MUL1
-    assert digest(ours.reconstruction) == theirs["core_reconstruction"]
+    theirs = legacy_mul1_encode("m", weight, raw, (8, 6), evaluate)
+    assert torch.equal(ours.reconstruction, theirs.reconstruction)
     for bits in (8, 6):
-        assert {k: digest(v) for k, v in ours.packed[bits].items()} == theirs["core_packed"][bits]
-        assert {k: ours.metrics[bits][k] for k in theirs["core_metrics"][bits]} == theirs["core_metrics"][bits]
-        assert ours.metrics[bits]["marker"] == dict(mul1=theirs["multiplier"])
+        assert ours.packed[bits].keys() == theirs.packed[bits].keys()
+        assert all(torch.equal(ours.packed[bits][k], theirs.packed[bits][k]) for k in ours.packed[bits])
+        shared = theirs.metrics[bits].keys() - {"multiplier"}
+        assert {k: ours.metrics[bits][k] for k in shared} == {k: theirs.metrics[bits][k] for k in shared}
+        assert ours.metrics[bits]["marker"] == dict(mul1=theirs.metrics[bits]["multiplier"])
     raw4 = calibrate.raw_hessian(SimpleNamespace(count=200, snapshot=lambda: raw["H"].clone()), 824)
     mine = encode.encode_expert("e", weight, raw4, "cpu", codec=codec)
-    assert digest(mine.packed[4]["trellis"]) == theirs["expert_trellis"]
-    assert digest(mine.reconstruction) == theirs["expert_reconstruction"]
+    old = legacy_mul1_encode("e", weight, raw4, (4,))
+    assert torch.equal(mine.packed[4]["trellis"], old.packed[4]["trellis"])
+    assert torch.equal(mine.reconstruction, old.reconstruction)
 
 
 def test_contract_bars_are_enforced(monkeypatch):

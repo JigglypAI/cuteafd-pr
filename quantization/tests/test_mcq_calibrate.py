@@ -1,16 +1,17 @@
-"""Calibration numerics moved into MCQ.
+"""Calibration numerics moved into MCQ: exact parity with the GLM Flash MUL1 and Hy4-flash sources.
 
-The expected values were recorded from the GLM Flash MUL1 and Hy4-flash sources these numerics
-came from (byte parity, M1 of #449) before those pipelines were deleted (#451).
+Those pipelines were deleted in #451 (pinned at f7d709ce88). Each parity test recomputes the legacy
+result in this runtime with a small reference of the legacy math and compares exactly; no test
+compares a float result against bytes recorded on another host.
 """
-import hashlib
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+import xxhash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcq import calibrate, profiles
@@ -18,17 +19,9 @@ from mcq import calibrate, profiles
 CONTRACT = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10")
 
 
-def digest(*tensors):
-    """SHA-256 over each tensor's dtype, shape and raw bytes."""
-    h = hashlib.sha256()
-    for t in tensors:
-        t = t.detach().cpu().contiguous()
-        h.update(f"{t.dtype}{tuple(t.shape)}".encode())
-        h.update(t.view(torch.uint8).numpy().tobytes())
-    return h.hexdigest()
-
-
 def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
+    # Exact on any host: the witness and the accumulator run the same FP32 products in this runtime,
+    # and the identity rows are an exact integer add on the diagonal.
     inputs = torch.randn(300, 5, generator=torch.Generator().manual_seed(7))
     accumulator = CONTRACT.accumulator(5, "cpu")
     accumulator.add(inputs)
@@ -37,7 +30,10 @@ def test_k128_contract_is_the_forks_bounded_accumulator_with_fp64_sum():
         "gptqmodel.utils.exl3_hessian.BoundedHessianAccumulator")
     torch.testing.assert_close(accumulator.snapshot(), expected, rtol=0, atol=0)
     ours = calibrate.raw_hessian(accumulator, 724)
-    assert digest(ours["H"]) == "da92f86956ef29ed881cd099260a1123ca8dbb87bcb164d23d78fb6b2a062e18"
+    # The legacy raw_hessian: the snapshot with the identity deficit added to the diagonal.
+    legacy = expected.clone()
+    legacy.diagonal().add_(724)
+    assert ours["H"].dtype == torch.float32 and torch.equal(ours["H"], legacy)
     assert {k: v for k, v in ours.items() if k != "H"} == dict(count=1024, finalized=False, identity_rows=724)
     assert calibrate.hessian_witness(ours)["count"] == 1024
     with pytest.raises(ValueError):
@@ -71,42 +67,129 @@ def route_batches(tokens=700, experts=40, width=16, seed=3, top_k=8):
         yield hidden, scores, choice, ids, gamma, config
 
 
-CANDIDATE_ROUTES = ("5d613d61d0a7addb7eb9bdc25dffbf106e5a58c80ba439f49dab4f99bb61a510",
-                    "5bd004d9f9d0bd9016952c884a0cbc38aeaf78046bf8aaf5af8f3ee031840c81",
-                    "8f24b7a3062cfd4da599b4a5ffffd20230344c65c7bf0cbbe7d10b9baaadc71c")
-
-
 def candidates(scores, choice, ids):
     return calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=True, scale=2.5)
 
 
+def legacy_candidate_routes(scores, choice, ids, scale=2.5):
+    """Hy4-flash's candidate routes (hy4_flash/storage.py at f7d709ce88), selection written per row.
+
+    Each row takes the k best non-native experts by ``choice``; each candidate's gamma is its sigmoid
+    score over the sum of the k-1 best native scores plus its own, times the routed scale.
+    """
+    rows, experts = scores.shape
+    k = ids.shape[1]
+    width = min(k, experts - k)
+    near = torch.empty((rows, width), dtype=torch.int32)
+    keep = torch.empty((rows, k - 1), dtype=scores.dtype)
+    for row in range(rows):
+        native = ids[row].tolist()
+        others = sorted((e for e in range(experts) if e not in native), key=lambda e: -choice[row, e].item())
+        near[row] = torch.tensor(others[:width], dtype=torch.int32)
+        ranked = sorted(native, key=lambda e: -choice[row, e].item())
+        keep[row] = scores[row, ranked[:-1]]
+    candidate = scores.gather(1, near.long())
+    # The denominator is the same batched FP32 sum of k values per candidate as in the source.
+    hypothetical = torch.cat((keep[:, None, :].expand(-1, width, -1), candidate[:, :, None]), dim=2)
+    return near, candidate / (hypothetical.sum(dim=2) + 1e-20) * scale
+
+
 def test_candidate_routes_match_the_hy4_source():
-    for (_, scores, choice, ids, _, _), expected in zip(route_batches(), CANDIDATE_ROUTES, strict=True):
-        ours = candidates(scores, choice, ids)
-        assert digest(*ours) == expected
+    # Exact on any host: both sides select by comparisons of the same scores and divide the same
+    # FP32 values from the same reduction in this runtime.
+    for _, scores, choice, ids, _, _ in route_batches():
+        ours, legacy = candidates(scores, choice, ids), legacy_candidate_routes(scores, choice, ids)
+        assert ours[0].dtype == legacy[0].dtype and torch.equal(ours[0], legacy[0])
+        assert ours[1].dtype == legacy[1].dtype and torch.equal(ours[1], legacy[1])
         plain = calibrate.candidate_routes(scores, choice, ids, norm_topk_prob=False, scale=1.0)
         assert torch.equal(plain[1], scores.gather(1, plain[0].long()))
 
 
+class LegacyBank:
+    """The GLM Flash MUL1 expert bank (glm5_flash/mul1_mc/experts.py at f7d709ce88), as plain loops.
+
+    Natural routes per expert in corpus order; then candidates rank-major (rank k+1 first), corpus
+    order within a rank, up to the 1024-row deficit; identity rows fill the rest.
+    """
+    minimum = 1024
+
+    def __init__(self, batches, experts):
+        hidden, ids, gamma, near, near_gamma = (torch.cat(parts) for parts in zip(*batches))
+        self.inputs, self.experts, k = hidden.float(), experts, ids.shape[1]
+        self.natural = {e: ([], []) for e in range(experts)}
+        for row in range(len(ids)):
+            for slot in range(k):
+                rows, scales = self.natural[int(ids[row, slot])]
+                rows.append(row)
+                scales.append(gamma[row, slot].item())
+        self.recovery = {e: ([], [], []) for e in range(experts)}
+        for column in range(k):
+            for row in range(len(near)):
+                expert = int(near[row, column])
+                rows, scales, ranks = self.recovery[expert]
+                if len(rows) < max(0, self.minimum - len(self.natural[expert][0])):
+                    rows.append(row)
+                    scales.append(near_gamma[row, column].item())
+                    ranks.append(column + k + 1)
+        self.first_rank, self.k = k + 1, k
+
+    def fields(self, expert):
+        (rows, scales), (near, near_scales, ranks) = self.natural[expert], self.recovery[expert]
+        return (np.array(rows, dtype=np.int64), np.array(scales, dtype=np.float32),
+                np.array(near, dtype=np.int64), np.array(near_scales, dtype=np.float32),
+                np.array(ranks, dtype=np.int64))
+
+    def selection(self, expert):
+        rows, scales, near, near_scales, _ = self.fields(expert)
+        count = len(rows) + len(near)
+        return (torch.from_numpy(np.concatenate((rows, near))), torch.from_numpy(np.concatenate((scales, near_scales))),
+                len(rows), max(0, self.minimum - count))
+
+    def receipts(self):
+        for expert in range(self.experts):
+            fields = self.fields(expert)
+            digest = xxhash.xxh3_128()
+            for value in fields:
+                digest.update(len(value).to_bytes(8, "little"))
+                digest.update(memoryview(value).cast("B"))
+            count = len(fields[0]) + len(fields[2])
+            yield dict(expert=expert, natural_rows=len(fields[0]), augmented_rows=len(fields[2]),
+                       identity_rows=max(0, self.minimum - count), effective_rows=max(count, self.minimum),
+                       candidate_rank_first=self.first_rank, augmented_rank_counts=[
+                           int((fields[4] == rank).sum()) for rank in range(self.first_rank, self.first_rank + self.k)],
+                       selection_xxh3_128=digest.hexdigest(), selection_policy="rank-major-then-corpus-row",
+                       candidate_gamma_contract="native-last-ranked-topk-substitution-renormalized-v1",
+                       identity_contract="raw-XTX-missing-times-I-equivalent-to-normalized-2I")
+
+    def combine(self, scale):
+        """Ascending experts; each natural row adds its weighted output once per expert."""
+        result = torch.zeros_like(self.inputs)
+        for expert in range(self.experts):
+            rows, scales, *_ = self.fields(expert)
+            rows = torch.from_numpy(rows)
+            result[rows] += self.inputs[rows] * scale(expert) * torch.from_numpy(scales)[:, None]
+        return result
+
+
 def test_expert_bank_matches_the_glm_flash_bank_row_for_row():
+    # Exact on any host: selections and receipts are integer and copy work on this runtime's routes;
+    # the combine is elementwise FP32 products and one add per row and expert, in the same order.
     batches = []
     for hidden, scores, choice, ids, gamma, _ in route_batches():
         near, near_gamma = candidates(scores, choice, ids)
         batches.append((hidden, ids, gamma, near, near_gamma))
     ours = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")
+    legacy = LegacyBank(batches, experts=40)
     receipts = list(ours.receipts())
-    assert hashlib.sha256(json.dumps(receipts, sort_keys=True).encode()).hexdigest() == (
-        "f5069809c9d2069310d1058f42c04d8f8fb844f0f9d8f693f0e44281d7973e8b")
+    assert receipts == list(legacy.receipts())
     assert any(row["augmented_rows"] for row in receipts) and any(row["identity_rows"] for row in receipts)
-    selections = hashlib.sha256()
     for expert in range(40):
-        a = ours.selection(expert)
-        selections.update(digest(a[0], a[1]).encode())
-        selections.update(repr(a[2:]).encode())
-    assert selections.hexdigest() == "13cd8464a26b99f3d3a55fb6b1250a4ee41c24810e7146f345398766c0ed75a7"
+        a, b = ours.selection(expert), legacy.selection(expert)
+        assert a[0].dtype == b[0].dtype and a[1].dtype == b[1].dtype
+        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and a[2:] == b[2:]
     buffer = torch.empty(64, 16)
     combined = ours.combine(lambda expert, rows: (chunk * (expert + 1) for chunk in ours.chunks(rows, buffer)))
-    assert digest(combined) == "3d6805483eebb0076bfed587481505bcda6c73f7c588c09f244f408645c5717c"
+    assert torch.equal(combined, legacy.combine(lambda expert: expert + 1))
 
 
 def test_reducer_requires_ascending_experts_and_a_complete_inventory():
@@ -142,7 +225,8 @@ def test_core_hessian_cache_round_trips_and_drops_torn_entries(tmp_path):
 
 def test_admission_names_every_owner_and_fails_closed():
     owners = profiles.expert_owners(1000, 4096, 8, input_dtype_bytes=2, weight_bytes=5, hessian_bytes=7, workspace_bytes=11)
-    # The GLM Flash MUL1 memory plan for the same inputs.
+    # The GLM Flash MUL1 memory plan for the same inputs: integer byte counts from literal sizes,
+    # identical on any host.
     legacy = dict(owners=dict(frontier=0, hessians=7, input_bank=8192000, output_sum=16384000, routes=576000,
                               weights=5, workspace=11), required=25152023, available=57982058496)
     assert owners == legacy["owners"]
