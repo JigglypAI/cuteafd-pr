@@ -301,13 +301,17 @@ def sidecar_bytes(layer_files):
     return _safetensors_bytes(tensors, dict(schema=SCHEMA)), geometry, report
 
 
-def producer_commit():
-    commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"], capture_output=True,
-                            text=True, check=True).stdout.strip()
+def producer_commit(commit=None):
+    """The producing checkout's commit: given, or this checkout's HEAD. Resolved before a run starts."""
+    if commit is None:
+        commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"], capture_output=True,
+                                text=True, check=True).stdout.strip()
+    if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise ValueError(f"producer commit must be a 40-hex SHA, got {commit!r}")
     return commit
 
 
-def finalize(root, layers, *, source, dataset, tokens, commit=None):
+def finalize(root, layers, *, source, dataset, tokens, commit):
     """Assemble ``ROOT/output`` from the saved layers: the sidecar, then the receipt naming it."""
     root = Path(root)
     output = root / "output"
@@ -320,7 +324,7 @@ def finalize(root, layers, *, source, dataset, tokens, commit=None):
                  experts=experts, intermediate=intermediate, dtype="F32", min_rows=MIN_ROWS,
                  calibration=dict(dataset=dict(repo_id=dataset["repo_id"], revision=dataset["revision"]),
                                   tokens=tokens, method=METHOD,
-                                  producer=dict(repo="cuteafd", commit=commit or producer_commit())))
+                                  producer=dict(repo="cuteafd", commit=producer_commit(commit))))
     mc_manifest.validate_reply_ref(entry, entry["source"])
     mc_manifest.check_reply_ref_file(output, entry)
     receipt = dict(entry=entry, bytes=len(data), coverage=report,
@@ -381,8 +385,9 @@ def identity(source, adapter, corpus_manifest, *, window_tokens, numeric_files):
         fork_pin=None, numeric_files=numeric_files, contract=dict(accumulation="fp64-column-sum", output="f32"))
 
 
-def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_TOKENS):
+def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_TOKENS, commit=None):
     """Run or resume the source pass; a complete pass ends with the sidecar and its receipt."""
+    commit = producer_commit(commit)
     root = Path(root).resolve()
     adapter_class = family_adapter(family)
     source = sourcing.SnapshotSource(Path(source_path).resolve(strict=True))
@@ -410,7 +415,7 @@ def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_
                   seconds=round(time.time() - started, 1))
     if layers is None:
         receipt = finalize(root, routed, source=dict(repo=source.repo, revision=source.revision),
-                           dataset=manifest["dataset"], tokens=tokens)
+                           dataset=manifest["dataset"], tokens=tokens, commit=commit)
         result.update(sidecar=str(root / "output" / SIDECAR), sha256=receipt["entry"]["sha256"],
                       totals=receipt["totals"])
     journaling.atomic_json(root / "run.json", dict(result, identity=journal.key))
@@ -460,6 +465,7 @@ def main(argv=None):
     parser.add_argument("--root", required=True, type=Path, help="run root: corpus, journal, saved layers, output")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--layers", type=int, help="pilot: the first N decoder layers, no sidecar")
+    parser.add_argument("--producer-commit", help="run: the producing cuteafd commit (default: this checkout's HEAD)")
     parser.add_argument("--window-tokens", type=int, default=WINDOW_TOKENS,
                         help="routed tokens per expert bank (memory; part of the run identity)")
     args = parser.parse_args(argv)
@@ -477,7 +483,7 @@ def main(argv=None):
             result = corpus(args.family, args.source, args.panel, args.root)
         else:
             result = run(args.family, args.source, args.root, device=args.device, layers=args.layers,
-                         window_tokens=args.window_tokens)
+                         window_tokens=args.window_tokens, commit=args.producer_commit)
     print(json.dumps(result, sort_keys=True), flush=True)
 
 
