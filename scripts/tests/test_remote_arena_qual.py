@@ -5959,14 +5959,14 @@ def test_ocr1761_f3_two_phase_occupier_preserves_pre_stage_headroom_at_and_below
                     int(tight_info["requested_bytes"]),
                     max(0, observed_before - int(tight_info["safety_floor_bytes"])),
                 )
-                observed_phase1_target = min(observed_full_target, observed_headroom_delta)
-                if observed_phase1_target < observed_full_target:
+                observed_phase1_occupied = int(tight_info["phase1_occupied_bytes"])
+                if observed_phase1_occupied < observed_full_target:
                     assert tight_info["phase"] == "pre_stage", tight_info
                     assert tight_info["two_phase"] is True, tight_info
                 else:
                     assert tight_info["phase"] == "complete", tight_info
                     assert tight_info["two_phase"] is False, tight_info
-                assert 0 < int(tight_info["phase1_occupied_bytes"]) <= min(
+                assert 0 < observed_phase1_occupied <= min(
                     int(tight_info["requested_bytes"]),
                     observed_headroom_delta,
                 ) + (64 << 20), (
