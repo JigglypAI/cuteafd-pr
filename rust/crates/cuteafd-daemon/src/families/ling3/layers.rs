@@ -240,6 +240,8 @@ pub(crate) struct MlaBatch {
     pub cache_pages: usize,
     pub batch: usize,
     pub page_table_width: usize,
+    /// Single validated `rope_mscale` scalar shared by both `pack` (K) and `absorb` (Q).
+    pub rope_mscale: f32,
 }
 
 /// One layer step on one rank: kernels, weights, the workspace and its stream.
@@ -377,14 +379,15 @@ impl Layer<'_, '_> {
             self.k.qkv_a.launch(QkvAFp8Batch { rows, x, w_qkv_a: qkv_a.values, s_qkv_a: qkv_a.scales, qkv_a: v(0)?,
                 scratch: crate::shared::prefix::view(scratch, 0, self.k.qkv_a.scratch_bytes()?)? }, self.stream)?;
             self.k.pack.launch(RankNormPackBatch { rows, cache_pages: batch.cache_pages, qkv_a: v(0)?, q_norm, kv_norm,
-                slots: self.plane("mla.slots", 1, 8)?, positions, inv_freq, q_resid: v(1)?, kv_cache: batch.cache },
+                slots: self.plane("mla.slots", 1, 8)?, positions, inv_freq, q_resid: v(1)?, kv_cache: batch.cache,
+                rope_mscale: batch.rope_mscale },
                 self.stream)?;
         }
         self.project(s[1], q_b, s[2], cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim())?;
         let attention = self.k.attention.layout;
         unsafe {
             self.k.absorb.launch(QAbsorbFp8Batch { rows, q_raw: v(2)?, w_uk: uk.values, s_uk: uk.scales, positions,
-                inv_freq, query: v(3)? }, self.stream)?;
+                inv_freq, query: v(3)?, rope_mscale: batch.rope_mscale }, self.stream)?;
             self.k.attention.launch(DenseMlaBatch { rows, batch: batch.batch, cache_pages: batch.cache_pages,
                 page_table_width: batch.page_table_width,
                 // Every split of the program: the reduction depends on the program, never the batch.
