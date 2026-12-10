@@ -41,6 +41,7 @@ import codecs
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
 import datetime
+import errno
 import functools
 import hashlib
 import http.client
@@ -7289,14 +7290,36 @@ def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
 
     pidfd_open = getattr(os, "pidfd_open", None)
     if callable(pidfd_open):
-        try:
-            pfd = pidfd_open(pid, 0)
-        except OSError:
-            pfd = None
+        pfd = None
+        while True:
+            try:
+                pfd = pidfd_open(pid, 0)
+                break
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                pfd = None
+                break
         if pfd is not None:
             try:
-                ready, _, _ = select.select([pfd], [], [], max(0.0, float(timeout_s)))
-                return bool(ready)
+                deadline = time.monotonic() + max(0.0, float(timeout_s))
+                while True:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        ready, _, _ = select.select([pfd], [], [], remaining)
+                        return bool(ready)
+                    except InterruptedError:
+                        if time.monotonic() >= deadline:
+                            return False
+                        continue
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            if time.monotonic() >= deadline:
+                                return False
+                            continue
+                        raise
             finally:
                 try:
                     os.close(pfd)
@@ -7314,10 +7337,20 @@ def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
         while True:
             try:
                 info = waitid(int(p_pid), pid, flags)
+            except InterruptedError:
+                if time.monotonic() >= deadline:
+                    return False
+                continue
             except ChildProcessError:
                 return None
-            except OSError:
-                return None
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    if time.monotonic() >= deadline:
+                        return False
+                    continue
+                if exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EPERM, errno.EACCES, errno.ECHILD):
+                    return None
+                raise
             if info is not None:
                 return True
             remaining = deadline - time.monotonic()

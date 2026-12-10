@@ -6519,6 +6519,32 @@ def test_ocr1762_f1_normal_launcher_and_occupier_exit_still_clean_up_pgid_descen
         finally:
             mod.os.killpg = orig_killpg  # type: ignore[assignment]
         assert killpg_calls == [], f"_stop_process_group must never signal an already-reaped PGID: {killpg_calls}"
+
+        # Verify waitid(WNOWAIT) fallback retries EINTR/InterruptedError instead of abandoning pinned cleanup.
+        eintr_proc = subprocess.Popen(["/bin/true"], start_new_session=True)
+        orig_pidfd = getattr(mod.os, "pidfd_open", None)
+        orig_waitid = getattr(mod.os, "waitid", None)
+        waitid_attempts = {"n": 0}
+        try:
+            if callable(orig_waitid):
+                mod.os.pidfd_open = None  # type: ignore[assignment]
+                def _eintr_then_real_waitid(idtype: int, pid_arg: int, options: int):
+                    waitid_attempts["n"] += 1
+                    if waitid_attempts["n"] == 1:
+                        raise InterruptedError(mod.errno.EINTR, "interrupted")
+                    if waitid_attempts["n"] == 2:
+                        raise OSError(mod.errno.EINTR, "interrupted-oserror")
+                    return orig_waitid(idtype, pid_arg, options)
+                mod.os.waitid = _eintr_then_real_waitid  # type: ignore[assignment]
+                assert mod._wait_pid_exit_without_reap(eintr_proc, 5.0) is True
+                assert waitid_attempts["n"] >= 3
+                assert eintr_proc.returncode is None, "waitid WNOWAIT must leave leader unreaped!"
+        finally:
+            if orig_pidfd is not None:
+                mod.os.pidfd_open = orig_pidfd  # type: ignore[assignment]
+            if orig_waitid is not None:
+                mod.os.waitid = orig_waitid  # type: ignore[assignment]
+            eintr_proc.wait(timeout=5.0)
     finally:
         for pfile in (launch_child_pid_file, launch_stubborn_pid_file, occ_child_pid_file):
             if pfile.is_file():
