@@ -486,3 +486,83 @@ fn mini_actual_bundled_draft_pinned_uploads_are_admitted_once() -> anyhow::Resul
     }
     Ok(())
 }
+
+/// Explicit offline replay of real header inventory + installed manifest, with
+/// recorded fixed memory inputs; no live GPU inventory or data/weight load.
+#[test]
+#[ignore = "requires the separately supplied Mini/DFlash2 snapshots and PROGRAMS manifest"]
+fn mini_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
+    use crate::placement::planner::serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use std::path::PathBuf;
+
+    let target = PathBuf::from(std::env::var("CUTEAFD_MINI526_TARGET")?);
+    let draft = PathBuf::from(std::env::var("CUTEAFD_MINI526_DFLASH")?);
+    let manifest = PathBuf::from(std::env::var("CUTEAFD_MINI526_PROGRAMS")?);
+    // Fixed, recorded inputs from the #9968 dry-run (not a live capacity probe).
+    let gpu_bytes = 101_973_491_712;
+    let host = (197_356_064_768, 163_934_642_176);
+    let input = PlanInput::open(&target)?;
+    for (head, dflash) in [
+        (BlasHead::TensorLt, false),
+        (BlasHead::TensorLt, true),
+        (BlasHead::Gemm, true),
+    ] {
+        let mut opts = PlanOptions::default();
+        opts.placement = ExpertPlacement::Local;
+        opts.vision = crate::plan::MediaMode::Off;
+        opts.audio = crate::plan::MediaMode::Off;
+        opts.decode_rows = Some(64);
+        opts.coordinator_gpu_budget_bytes = gpu_bytes;
+        opts.coordinator_budget_bytes = gpu_bytes;
+        opts.inventory_host_memory = Some(host);
+        opts.inventory_workspace_manifest = Some(manifest.clone());
+        opts.mapped_scale_host_budget_bytes = Some(host.1);
+
+        let mut layout = crate::plan::layout::LayoutOptions::default();
+        layout.rtx_bytes = vec![gpu_bytes];
+        layout.physical_sms = Some(188);
+        layout.host_memory = Some(host);
+        layout.concurrency = 64;
+        layout.decode_rows = 64;
+        layout.prefill_rows = 4096;
+        layout.prefill_unit_rows = Some(4096);
+        layout.prefill_waves = 1;
+        layout.context_tokens = 1_048_576;
+        layout.pool_tokens = None;
+        layout.target_pool_tokens = Some(2_097_152);
+        layout.inkling_kv = GqaRowServingLayout::I8;
+        layout.inkling_swa_kv = GqaRowServingLayout::I8;
+        layout.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+        layout.inkling_dspark = false;
+        layout.inkling_mini_dflash = dflash.then(|| draft.clone());
+        layout.decode_graphs = true;
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.bf16_target_head = head;
+        layout.weight_budget_bytes = gpu_bytes;
+        opts.layout = Some(layout);
+
+        let report = input.plan(&opts)?;
+        assert!(report.fits && report.placement_supported, "{head:?} {dflash}: {:?}", report.hints);
+        let layout = report.memory_layout.as_ref().expect("TP1 planner layout");
+        let ledger = report.phase_ledger.as_ref().expect("solved phase ledger");
+        assert_eq!(layout.devices.len(), 1);
+        assert!(layout.pool_tokens >= 2_097_152);
+        let items = &layout.devices[0].items;
+        let init = items.iter().filter(|i| i.group.starts_with(BLAS_INITIALIZATION_OWNER)).collect::<Vec<_>>();
+        let handles = items.iter().filter(|i| i.group.starts_with(CUBLAS_HANDLE_OWNER)).collect::<Vec<_>>();
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].bytes, 2 << 20);
+        let expected = usize::from(dflash || head.gemm());
+        assert_eq!(handles.len(), expected);
+        assert_eq!(handles.iter().map(|i| i.bytes).sum::<u64>(), (expected as u64) * (64 << 20));
+        for phase in &ledger.phases {
+            assert!(phase.owned + phase.opaque <= phase.available, "{phase:?}");
+        }
+        println!("CPU_SIMULATED_CAPACITY head={head:?} dflash={dflash} pool={} context={} host={} init={} handles={} min_margin={}",
+            layout.pool_tokens, ledger.served_context_tokens, report.host_budget_bytes,
+            init[0].bytes, handles.iter().map(|i| i.bytes).sum::<u64>(),
+            ledger.phases.iter().map(|p| p.available - p.owned - p.opaque).min().unwrap());
+    }
+    Ok(())
+}
