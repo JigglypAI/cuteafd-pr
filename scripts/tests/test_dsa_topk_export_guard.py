@@ -673,9 +673,13 @@ def _install_mock_b12x(monkeypatch, *, route="paged_tiled", indexer_route=None):
     monkeypatch.setitem(sys.modules, "b12x.integration", types.ModuleType("b12x.integration"))
     monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd", pkg)
 
-    for key in list(sys.modules):
-        if key == "live_programs" or key.startswith("live_programs."):
-            monkeypatch.delitem(sys.modules, key, raising=False)
+    saved_live = {
+        key: sys.modules[key]
+        for key in list(sys.modules)
+        if key == "live_programs" or key.startswith("live_programs.")
+    }
+    for key in saved_live:
+        monkeypatch.delitem(sys.modules, key, raising=False)
 
     def _load(mod_name, path):
         spec = importlib.util.spec_from_file_location(mod_name, path)
@@ -690,6 +694,13 @@ def _install_mock_b12x(monkeypatch, *, route="paged_tiled", indexer_route=None):
     import live_programs.glmf as live_glmf
     import live_programs.kimik3 as live_kimi
     import live_programs.ml4 as live_ml4
+
+    # Track every newly imported live_programs* module in monkeypatch so teardown removes it
+    # cleanly rather than leaving submodules bound to a stale live_programs._shared instance.
+    for key in list(sys.modules):
+        if (key == "live_programs" or key.startswith("live_programs.")) and key not in saved_live:
+            mod = sys.modules.pop(key)
+            monkeypatch.setitem(sys.modules, key, mod)
 
     return types.SimpleNamespace(
         dsv4=dsv4_exp,
