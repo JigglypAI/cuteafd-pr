@@ -7288,6 +7288,8 @@ def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
     if getattr(proc, "returncode", None) is not None:
         return None
 
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
     pidfd_open = getattr(os, "pidfd_open", None)
     if callable(pidfd_open):
         pfd = None
@@ -7296,15 +7298,18 @@ def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
                 pfd = pidfd_open(pid, 0)
                 break
             except InterruptedError:
+                if time.monotonic() >= deadline:
+                    return False
                 continue
             except OSError as exc:
                 if exc.errno == errno.EINTR:
+                    if time.monotonic() >= deadline:
+                        return False
                     continue
                 pfd = None
                 break
         if pfd is not None:
             try:
-                deadline = time.monotonic() + max(0.0, float(timeout_s))
                 while True:
                     remaining = max(0.0, deadline - time.monotonic())
                     try:
@@ -7332,7 +7337,6 @@ def _wait_pid_exit_without_reap(proc: Any, timeout_s: float) -> bool | None:
     wnowait = getattr(os, "WNOWAIT", None)
     wnohang = getattr(os, "WNOHANG", None)
     if callable(waitid) and None not in (p_pid, wexited, wnowait, wnohang):
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
         flags = int(wexited) | int(wnowait) | int(wnohang)
         while True:
             try:
