@@ -108,9 +108,20 @@ impl EngramWave {
         Ok(())
     }
     /// Commit accepted prefixes only after validating the complete physical wave.
-    /// Rejected speculative rows never enter history; remaining I/O is cancelled.
+    /// Rejected speculative rows never enter history. Success and failure both
+    /// cancel remaining I/O and release ready leases. Use [`Self::validate_commit`]
+    /// for a retryable preflight.
     pub fn commit(
         &mut self,
+        histories: &mut [&mut EngramHistory],
+        accepted: &[usize],
+    ) -> Result<()> {
+        let result = self.commit_inner(histories, accepted);
+        self.cancel();
+        result
+    }
+    fn commit_inner(
+        &self,
         histories: &mut [&mut EngramHistory],
         accepted: &[usize],
     ) -> Result<()> {
@@ -122,7 +133,6 @@ impl EngramWave {
         for ((history, batch), &count) in histories.iter_mut().zip(&self.batches).zip(accepted) {
             history.commit(batch, count)?;
         }
-        self.cancel();
         Ok(())
     }
 }
@@ -696,6 +706,33 @@ mod wait_tests {
             batches: vec![batch],
             layers: [LayerIo::AwaitingAdmission, LayerIo::Consumed], finished: false,
             waiting: [None; 2], decode: false, l14_gates: Vec::new() }
+    }
+
+    #[test]
+    fn failed_commit_releases_ready_lease_before_wave_drop() -> Result<()> {
+        let history = EngramHistory::new(2)?;
+        let batch = Arc::new(history.prepare(0, &[Some(11)], 1)?);
+        let table = table_fixture(&batch.prefetch_rows(0)?)?;
+        let budget = crate::EngramBatchStaging::storage_bytes(1)?;
+        let gatherer = Arc::new(EngramGatherer::new(1, 1, budget)?);
+        let mut wave = wave_fixture(table.clone(), gatherer.clone(), batch);
+        block_on(wave.wait_gather(0))?;
+        assert!(matches!(wave.layers[0], LayerIo::Ready(_)));
+
+        // Preflight is retryable and must leave the sole staging slot held.
+        let mut foreign = EngramHistory::new(2)?;
+        assert!(wave.validate_commit(&[&foreign], &[1]).is_err());
+        wave.validate_commit(&[&history], &[1])?;
+        assert!(gatherer.try_submit(table.clone(), wave.batches(), 0)?.is_none());
+
+        let error = wave.commit(&mut [&mut foreign], &[1]).unwrap_err();
+        assert!(error.to_string().contains("stale or foreign engram batch"));
+        assert_eq!(foreign.position(), 0);
+        let mut recycled = gatherer.try_submit(table, wave.batches(), 0)?
+            .context("failed commit retained the only staging slot")?;
+        assert!(matches!(block_on(recycled.wait())?, EngramGatherPoll::Ready(_)));
+        assert!(wave.finished);
+        Ok(())
     }
 
     #[test]
