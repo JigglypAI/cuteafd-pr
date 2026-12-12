@@ -37,8 +37,9 @@ pub(crate) struct EngineArgs {
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
     pub(crate) core_view: cuteafd_loader::plan::checkpoint::CoreView,
-    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the A8
-    /// prefill exports above the decode capacities; exact keeps A16 everywhere.
+    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the FITQ
+    /// package's (t4/t6 or SyAv t2/t3) A8 prefill exports above the decode capacities; exact
+    /// keeps A16 everywhere.
     #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
     pub(crate) fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
@@ -1681,8 +1682,9 @@ impl Opened {
                 args.manifest.with_file_name(ProgramKit::DIRECTORY).display()
             )
         })?;
+        // MC EXL3 Spark ranks run the exl3-qwen4moe package, not the kit's FP8 Spark role (#614).
         let (expert_programs, core_programs) =
-            kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
+            kit.open_with_native_lib(plan.shape.sparks > 0 && self.moe.is_some(), Some(&args.native_lib))?;
         let model = moe_plan::Model::open_view(&args.snapshot, args.core_view)?;
         let bucket_reason = if graph_census_trial_cap.is_none() {
             model.resolve_live_core(&mut plan.shape, args.decode_graph_buckets.into(),

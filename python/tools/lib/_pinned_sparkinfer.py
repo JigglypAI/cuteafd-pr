@@ -188,6 +188,44 @@ def require_routed_fitq_ws_a8_shared_rotation(source: Path = SOURCE, revision: s
         )
 
 
+def supports_routed_fitq_syav(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree decodes FITQ SyAv t2/t3 routed-expert tiles
+    (#619)."""
+    fitq = source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    return fitq.is_file() and "def fitq_syav_windows_to_half2x4(" in fitq.read_text(encoding="utf-8")
+
+
+def supports_routed_fitq_syav_prefill(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree also runs FITQ SyAv t2/t3 routed prefill on both
+    the warp-specialized A16 kernel and the fused FITQ WS A8 kernel (#629): the SyAv INT8
+    fragment decode, the WS A16 SyAv K step, the fused WS A8 SyAv K loop, and the fused WS A8
+    schedule itself (`supports_routed_fitq_ws_a8`). A tree missing any of them would build a
+    K2/K3 package without its A8 siblings, so the packager refuses it instead."""
+    kernels = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    markers = (
+        (source / "b12x" / "gemm" / "trellis_linear" / "_fitq.py", "def fitq_syav_windows_to_s8x4x2("),
+        (kernels / "mixed_trellis_ws.py", "def _ws_kloop_step_syav("),
+        (kernels / "fitq_ws_a8.py", "def _ws_kloop_syav_a8("),
+    )
+    return supports_routed_fitq_ws_a8(source) and all(
+        path.is_file() and marker in path.read_text(encoding="utf-8") for path, marker in markers)
+
+
+def require_routed_fitq_syav_prefill(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_syav_prefill(source):
+        raise ValueError(
+            "EXL3 routed-expert FITQ SyAv (t2/t3) warp-specialized and A8 prefill requires a newer "
+            f"SparkInfer pin (current revision {revision})"
+        )
+
+
+def require_routed_fitq_syav(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_syav(source):
+        raise ValueError(
+            f"EXL3 routed-expert FITQ SyAv (t2/t3) requires a newer SparkInfer pin (current revision {revision})"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

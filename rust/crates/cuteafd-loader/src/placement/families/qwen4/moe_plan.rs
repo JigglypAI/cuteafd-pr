@@ -1181,6 +1181,19 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
 }
 
+/// Qwen4 MoE MC EXL3 layouts with Spark ranks are refused until the QwenMoe contract prices the
+/// Spark ranks' routed EXL3 arenas and package workspace (#691, review #2396): [`Exl3Experts`]
+/// charges only the coordinators' onboarded prefix, so admitting them would report a fit without
+/// the dominant Spark allocations. The K4 Spark recipes, packages and build scopes stay (#614);
+/// the K2/K3 packages are refused earlier by their recipe (#630).
+#[derive(Debug, thiserror::Error)]
+#[error("Qwen4 MoE MC EXL3 Spark experts ({package}, {sparks} Sparks) are not priced yet: the QwenMoe \
+    contract charges no Spark-side routed arena or package workspace (#691); serve an RTX-only layout")]
+pub struct Exl3SparkUnpriced {
+    pub package: String,
+    pub sparks: usize,
+}
+
 impl<'a> QwenMoe<'a> {
     /// `pending_code[rank]` is the loaded-code owner of coordinator `rank`'s own
     /// `Model::selected_programs`, measured (runtime) or forecast (planner).
@@ -1232,8 +1245,12 @@ impl<'a> QwenMoe<'a> {
         ensure!(s.embedding_home == EmbeddingHome::Device(0) || !s.graphs,
             "Qwen4 MoE host embedding has no qualified decode graph reserve");
         model.selected_core_names(s, core)?;
-        ensure!(model.split_core().is_none() || s.sparks == 0 && !s.mtp && !s.live_core,
-            "Qwen4 MoE split core views (compact, fp8-compact) run on 1 or 2 RTX without native MTP, with exact-row decode graphs");
+        // Split core views live on the RTX coordinators. The trellis compact views also plan with
+        // Spark ranks holding routed experts only (#614); fp8-compact stays RTX-only (#613).
+        ensure!(model.split_core().is_none() || !s.mtp && !s.live_core
+            && (s.sparks == 0 || model.compact_core().is_some()),
+            "Qwen4 MoE split core views (compact, fp8-compact) run on the RTX coordinators without native MTP, \
+             with exact-row decode graphs; fp8-compact has no Spark layout");
         ensure!(
             (1..=2).contains(&s.rtx)
                 && s.sparks <= 8
@@ -1327,14 +1344,22 @@ impl<'a> QwenMoe<'a> {
     }
 
     /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610):
-    /// every routed layer on the 1 or 2 RTX coordinators (whole, or TP2 halves), with no
-    /// Spark ranks and no native MTP (its EXL3 experts are not run yet).
+    /// the onboarded prefix on the 1 or 2 RTX coordinators (whole, or TP2 halves) and, with
+    /// Spark ranks (#614), the rest on the Spark workers at an even world (1, 2 or 4: no compact
+    /// storage), with no native MTP (its EXL3 experts are not run yet).
     pub fn with_exl3_experts(mut self, experts: Exl3Experts) -> Result<Self> {
         let s = self.shape;
         ensure!(self.model.publication() == Publication::Exl3,
             "EXL3 routed owners need an MC EXL3 checkpoint");
-        ensure!(s.sparks == 0, "Qwen4 MoE MC EXL3 experts run on the RTX coordinators only (Spark layouts are a \
-            follow-up); use 1 or 2 RTX with local experts");
+        if s.sparks > 0 {
+            // The exact package (codebook and routed width): the K2/K3 packages have no Spark
+            // layouts yet and are refused by name (#630); the K4 ones take 1, 2 or 4 Sparks (#614).
+            let package = experts.package();
+            crate::plan::experts::spark_serving_recipe(&package, self.model.geometry().moe_intermediate, s.sparks)
+                .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
+            // The K4 recipes exist (#614), but this contract charges no Spark-side owner yet.
+            return Err(Exl3SparkUnpriced { package, sparks: s.sparks }.into());
+        }
         ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
         ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers
             && experts.rows == s.prefill_rows.max(s.decode_rows),
@@ -1904,7 +1929,7 @@ impl<'a> QwenMoe<'a> {
             }
 
             if let Some(exl3) = &self.exl3 {
-                exl3.extend(&mut c, &act)?;
+                exl3.extend(&mut c, &act, prefix)?;
             }
             for rank in self.rank_experts(prefix)? {
                 for a in &rank.arenas {

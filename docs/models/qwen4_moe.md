@@ -117,14 +117,55 @@ programs run the keep-list between the program kit's compact-core stage programs
 `qwen4moe_attn_gate`, `qwen4moe_shared_act`, `qwen4moe_shared_gate`), and a kit
 without them refuses the view by name. `FITQ_PREFILL=int8` also runs FITQ core
 projections through their A8 prefill programs. The b|a projection and the
-shared-expert gate stay BF16. Compact views run exact-row decode graphs only; no
-Sparks and no native MTP. `fp8-compact` (#613, unmeasured) reads the original
+shared-expert gate stay BF16. Compact views run exact-row decode graphs only and
+no native MTP. `fp8-compact` (#613, unmeasured) reads the original
 view and converts exactly that keep-list at load to row-major E4M3 with FP32
 128x128 block scales (no BF16 copy stays resident); the shared native FP8
 projections (`native_attention_n{N}_k{K}_m{64,4096}`, the F32 head at `m64`,
 `m128` above 64 decode rows) run it between the same stage programs. Decode and
 verify bind the GEMV stage and prefill its own stage, chosen by phase. A build
-without those exports refuses the view by name.
+without those exports refuses the view by name. fp8-compact runs on the RTX only (no
+Spark layout).
+
+**Spark experts (#614, refused until priced, #691).** The K4 MC packages have a
+Spark recipe: the RTX would keep the core and attention (and any onboarded
+prefix), and the Spark workers would read the same catalog and run the
+`exl3-qwen4moe` Spark package (BF16 rows in, BF16 replies; FITQ adds the
+`m<capacity>-a8` prefill siblings, with the #622 shared FC1 rotation and dynamic
+tile claims), at the worlds that split the four H128 blocks evenly (1, 2 or 4
+Sparks: no codebook has compact Spark storage, and 3 Sparks is refused by name).
+The packager and the WIP build scope produce those Spark exports. The planner
+still refuses every MC layout with Spark ranks by name, because the `QwenMoe`
+contract charges only the RTX coordinators' EXL3 owners and would report a fit
+without the Spark ranks' routed arenas and package workspace; the Spark example
+configs return with that pricing (#691). The K2/K3 quants below have no Spark
+recipe at all yet (#630).
+
+The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
+FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
+`-FITQ-K2-MC` and `-FITQ-K3-MC`. Their target layers' routed experts are K2
+(MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay K4 and do not
+select the package. The routed packages are `exl3-qwen4moe-k23`,
+`exl3-qwen4moe-k23-mul1` and `exl3-qwen4moe-k23-fitq` (one package for FITQ
+K2 and K3). FITQ SyAv decodes in the cooperative kernel and prefills on the
+warp-specialized kernel, with the same `m<capacity>-a8` siblings as FITQ K4, so
+`FITQ_PREFILL=int8` (default) runs routed prefill units above 128 rows on the
+FITQ WS A8 exports (#629). Core views (original, k8-compact, k6-compact) and RTX layouts as above
+([MCG-K2](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-max.config),
+[MUL1-K2](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-max.config),
+[FITQ-K2](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitq-k2-mc-max.config),
+[FITQ-K3](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-min.config) /
+[max](../../examples/configs/qwen4-35b-a3b-fitq-k3-mc-max.config)).
+
+The K2/K3 experts run on the RTX cards only. The packager builds Spark (SM121)
+exports of the K2/K3 packages when asked for explicit profiles; FITQ SyAv t2/t3
+takes the same even worlds as FITQ t4/t6 (TP1, TP2, TP4), since FITQ has no
+compact storage. The planner and the WIP build scope refuse Spark ranks for the
+K2/K3 packages by name until their Spark layouts exist (#630); the K4 packages
+resolve theirs (#614) and stop at the unpriced Spark owners (#691).
 
 ## Changelog
 

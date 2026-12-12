@@ -409,6 +409,16 @@ CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
 FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
 FITQ_BITS = [4, 6]
+# MC-FITQ SyAv routed experts (K2 t2 / K3 t3 tiers, #619): Qwen4 MoE only. They take the
+# FITQ t4/t6 recipe: cooperative decode, warp-specialized prefill and its FITQ WS A8
+# siblings (#629).
+FITQ_SYAV_GEOMETRIES = frozenset({'qwen4moe'})
+FITQ_SYAV_BITS = [2, 3]
+
+
+def fitq_syav(codebook: str, bits) -> bool:
+    """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
+    return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
 
 
 def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = None) -> None:
@@ -418,9 +428,11 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
-                               or (bits is not None and sorted(bits) != FITQ_BITS)
+                               or (bits is not None and sorted(bits) != FITQ_BITS
+                                   and not (geometry in FITQ_SYAV_GEOMETRIES and sorted(bits) == FITQ_SYAV_BITS))
                                or (role is not None and role not in ('coordinator', 'spark'))):
-        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 packages only')
+        raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 '
+                         'packages and Qwen4 MoE SyAv K2/K3 packages only')
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -935,7 +947,8 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     FITQ warp-specialized prefill capacities of every coordinator and Spark
     layout (#587): decode capacities stay A16 exact, and the routed int8 path
     runs only when FITQ_PREFILL=int8 selects these siblings. Additive; the A16
-    export of the same capacity is unchanged.
+    export of the same capacity is unchanged. FITQ SyAv t2/t3 packages (#629) take
+    them like t4/t6.
     """
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
@@ -1425,6 +1438,13 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_mul1()
     if codebook == 'fitq':
         pinned_sparkinfer.require_routed_fitq()
+    if fitq_syav(codebook, args.bits):
+        pinned_sparkinfer.require_routed_fitq_syav()
+        # The SyAv WS A16 and WS A8 kernels serve only the capacities that export warp-specialized
+        # (prefill) variants; a decode-only build runs the cooperative kernel alone (review #2396).
+        if any(warp_specialized(geometry, args.role, width, capacity)
+               for _, width, *_ in profiles for capacity in capacities):
+            pinned_sparkinfer.require_routed_fitq_syav_prefill()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)

@@ -778,7 +778,7 @@ mod tests {
         use cuteafd_loader::families::qwen4::weight_layout::{coordinator_arenas, fp8_arena_names, fp8_core, fp8_weight};
         use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg");
+        cuteafd_loader::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "mcg", 4);
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?)?;
         let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
         let keep = fp8_core(&checkpoint, &cfg)?;

@@ -3,7 +3,9 @@
 //! FITQ weights decoded with no weight error) and the routed experts of every lane (the 2-RTX
 //! TP2 ranks, the 1-RTX whole layer and the Spark workers) on the #490 FITQ WS A8 fused
 //! direct-reduce exports; `exact` keeps A16 for all of them. Decode and verify always run
-//! exact. Other codebooks (MCG, MUL1) and non-trellis cores ignore the setting.
+//! exact. The routed part covers every FITQ package that ships the A8 prefill programs (split
+//! t4/t6 and SyAv t2/t3, #619, #629); a FITQ package without them prefills A16. Other codebooks
+//! (MCG, MUL1) and non-trellis cores ignore the setting ([`Policy::routed_for`]).
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
@@ -39,6 +41,15 @@ impl Policy {
     /// Whether FITQ routed-expert prefill steps (above [`ROUTED_DECODE_ROWS`]) run the
     /// `m<capacity>-a8` FITQ WS A8 exports, on the coordinator and on the Sparks alike.
     pub fn routed(self) -> bool { self == Self::Int8 }
+    /// The routed prefill policy of a checkpoint whose experts are `codebook` and whose routed
+    /// package `ships_a8` (carries `m<capacity>-a8` FITQ WS A8 prefill programs): this policy
+    /// for a FITQ package with A8 programs, whatever its decoder tiers (split t4/t6, SyAv t2/t3
+    /// since #629, any later width that ships them); exact (A16) for a FITQ package without
+    /// them (t2p5, #631) and for every other routed family. The package, not a width list,
+    /// decides, so a width that gains A8 programs is never silently run A16 (#680).
+    pub fn routed_for(self, codebook: crate::Exl3Codebook, ships_a8: bool) -> Self {
+        if codebook == crate::Exl3Codebook::Fitq && ships_a8 { self } else { Self::Exact }
+    }
     /// Whether a routed EXL3 capacity of a `codebook` checkpoint runs its A8 sibling.
     pub fn routed_a8(self, codebook: crate::Exl3Codebook, capacity: u32) -> bool {
         self.routed() && codebook == crate::Exl3Codebook::Fitq && capacity > ROUTED_DECODE_ROWS
@@ -99,6 +110,19 @@ mod tests {
             assert_eq!(policy.routed_a8(codebook, capacity), directory.ends_with("-a8"));
         }
         assert!(Policy::default().routed() && !Policy::Exact.routed());
+        // The package decides (#680): a FITQ package with A8 programs passes the policy through,
+        // whatever its tiers; one without them (t2p5, #631) and MCG/MUL1 resolve exact.
+        for policy in [Policy::Int8, Policy::Exact] {
+            assert_eq!(policy.routed_for(Fitq, true), policy);
+            assert_eq!(policy.routed_for(Fitq, false), Policy::Exact);
+            for codebook in [Mcg, Mul1] {
+                for ships_a8 in [false, true] {
+                    let resolved = policy.routed_for(codebook, ships_a8);
+                    assert_eq!(resolved, Policy::Exact, "{codebook:?} {ships_a8}");
+                    assert!(!resolved.routed_a8(codebook, 4096));
+                }
+            }
+        }
         for value in ["int8", "exact"] {
             assert_eq!(value.parse::<Policy>().unwrap().to_string(), value);
         }
