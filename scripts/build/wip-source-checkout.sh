@@ -22,14 +22,22 @@ git -C "$repo" worktree add --detach "$dest" "$rev" >/dev/null
 # does; any other URL comes back unchanged.
 resolve_url() {
   local repo="$1" url="$2" branch remote base sep=/ relative=0
+  if [ -z "$url" ]; then
+    echo "resolve_url: empty submodule URL in $repo" >&2
+    return 1
+  fi
   case "$url" in ./* | ../*) ;; *) printf '%s\n' "$url"; return 0 ;; esac
   branch="$(git -C "$repo" symbolic-ref -q --short HEAD || true)"
   remote=origin
   if [ -n "$branch" ]; then
     remote="$(git -C "$repo" config "branch.$branch.remote" || echo origin)"
   fi
-  base="$(git -C "$repo" config "remote.$remote.url" || git -C "$repo" rev-parse --show-toplevel)"
+  base="$(git -C "$repo" config "remote.$remote.url" || git -C "$repo" rev-parse --show-toplevel)" || base=
   base="${base%/}"
+  if [ -z "$base" ]; then
+    echo "resolve_url: no remote URL or top level in $repo to resolve '$url' against" >&2
+    return 1
+  fi
   # Git's url_is_local_not_ssh: no ':' before the first '/' (scp-style host:path
   # and scheme://host URLs are remote); a local path not starting with '/' is relative.
   case "${base%%/*}" in
@@ -52,7 +60,9 @@ resolve_url() {
   url="$base$sep${url%/}"
   # A relative remote is relative to REPO's top level, not to the caller's cwd.
   if [ "$relative" -eq 1 ]; then
-    url="$(cd "$(git -C "$repo" rev-parse --show-toplevel)" && realpath -m -- "$url")"
+    local top
+    top="$(git -C "$repo" rev-parse --show-toplevel)" || return 1
+    url="$(cd "$top" && realpath -m -- "$url")" || return 1
   fi
   printf '%s\n' "$url"
 }
@@ -67,25 +77,29 @@ resolve_url() {
 # submodule.<name>.active flag it would set (needed by `git submodule status`,
 # which wip-cards checks) is recorded only when missing and names no URL.
 submodule_from_local() {
-  local super="$1" path="$2" modules="$3" pinned name url reference
+  local super="$1" path="$2" modules="$3" pinned name raw url reference
   pinned="$(git -C "$super" ls-tree HEAD -- "$path" | awk '$2 == "commit" {print $3}')"
   [[ -n "$pinned" ]] || { echo "$path is not a submodule of $super" >&2; return 2; }
   name="$(git -C "$super" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
     awk -v p="$path" '$2 == p {sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1; exit}')"
   [[ -n "$name" ]] || { echo "$path has no .gitmodules entry in $super" >&2; return 2; }
-  url="$(resolve_url "$super" "$(git -C "$super" config -f .gitmodules --get "submodule.$name.url")")"
+  # Separate steps: a lookup inside the argument of another substitution would
+  # hide its failure, and an empty URL must stop the checkout.
+  raw="$(git -C "$super" config -f .gitmodules --get "submodule.$name.url")" || raw=
+  [[ -n "$raw" ]] || { echo "$super: submodule $name has no url in .gitmodules" >&2; return 2; }
+  url="$(resolve_url "$super" "$raw")" || { echo "$super: cannot resolve the url of submodule $name" >&2; return 2; }
   reference="$modules/$path"
   if [[ -d "$reference" ]] && git -C "$reference" cat-file -e "$pinned^{commit}" 2>/dev/null; then
     git -C "$super" -c protocol.file.allow=always -c "submodule.$name.url=$reference" \
-      submodule update -q --reference "$reference" -- "$path"
+      submodule update -q --reference "$reference" -- "$path" || return 2
   elif [[ -d "$reference" ]]; then
-    git -C "$super" -c "submodule.$name.url=$url" submodule update -q --reference "$reference" -- "$path"
+    git -C "$super" -c "submodule.$name.url=$url" submodule update -q --reference "$reference" -- "$path" || return 2
   else
-    git -C "$super" -c "submodule.$name.url=$url" submodule update -q -- "$path"
+    git -C "$super" -c "submodule.$name.url=$url" submodule update -q -- "$path" || return 2
   fi
-  git -C "$super/$path" remote set-url origin "$url"
+  git -C "$super/$path" remote set-url origin "$url" || return 2
   if [[ "$(git -C "$super" config --type=bool "submodule.$name.active" 2>/dev/null)" != true ]]; then
-    git -C "$super" config "submodule.$name.active" true
+    git -C "$super" config "submodule.$name.active" true || return 2
   fi
 }
 

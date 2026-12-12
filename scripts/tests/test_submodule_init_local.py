@@ -313,6 +313,73 @@ class SubmoduleInitLocalTest(unittest.TestCase):
         self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
                          fixture.middle_url)
 
+    def broken_url_fixture(self, how):
+        """A fixture already initialized from its upstream, then given a .gitmodules
+        whose submodule url is missing or cannot be resolved."""
+        fixture = self.fixture()
+        self.assertEqual(run_script("off", fixture.super_repo).returncode, 0)
+        if how == "missing":
+            git(fixture.super_repo, "config", "-f", ".gitmodules", "--unset",
+                "submodule.modules/sub.url")
+        else:
+            # A relative remote one level deep cannot lose two components.
+            git(fixture.super_repo, "remote", "add", "origin", "super.git")
+            git(fixture.super_repo, "config", "-f", ".gitmodules",
+                "submodule.modules/sub.url", "../../middle.git")
+        git(fixture.super_repo, "commit", "-qam", f"{how} submodule url")
+        return fixture
+
+    def test_a_missing_or_unresolvable_url_fails_closed(self):
+        """A failed URL lookup must stop the run with a clear error, never become an
+        empty -c override or an empty origin (review #2485)."""
+        expected = {"missing": "has no url in .gitmodules",
+                    "unresolvable": "cannot resolve the url of submodule modules/sub"}
+        for how, message in expected.items():
+            for mirrors in ("store", "off"):
+                with self.subTest(how=how, mirrors=mirrors):
+                    fixture = self.broken_url_fixture(how)
+                    env, log = git_call_log(fixture.root)
+                    store = fixture.mirrors if mirrors == "store" else "off"
+                    result = run_script(store, fixture.super_repo, env)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    calls = log.read_text()
+                    self.assertNotRegex(calls, r"submodule\.\S*\.url=(\s|$)")
+                    self.assertNotRegex(calls, r"remote (set-url|add) origin\s*$")
+                    sub = fixture.super_repo / "modules/sub"
+                    self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
+                                     fixture.middle_url)
+
+    def test_source_checkout_fails_closed_on_a_missing_or_unresolvable_url(self):
+        """wip-source-checkout.sh's submodule_from_local stops before any clone."""
+        script = (SCRIPT.parents[1] / "build/wip-source-checkout.sh").read_text()
+        functions = script[script.index("resolve_url() {"):script.index("\nsubmodule_from_local \"$dest\"")]
+        expected = {"missing": "has no url in .gitmodules",
+                    "unresolvable": "cannot resolve the url of submodule modules/sub"}
+        for how, message in expected.items():
+            with self.subTest(how=how):
+                fixture = self.fixture()
+                if how == "missing":
+                    git(fixture.super_repo, "config", "-f", ".gitmodules", "--unset",
+                        "submodule.modules/sub.url")
+                else:
+                    git(fixture.super_repo, "remote", "add", "origin", "super.git")
+                    git(fixture.super_repo, "config", "-f", ".gitmodules",
+                        "submodule.modules/sub.url", "../../middle.git")
+                git(fixture.super_repo, "commit", "-qam", f"{how} submodule url")
+                git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
+                shutil.rmtree(fixture.super_repo / ".git/modules/modules/sub")
+                env, log = git_call_log(fixture.root)
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + functions +
+                     '\nsubmodule_from_local "$1" modules/sub "$2"', "checkout",
+                     str(fixture.super_repo), str(fixture.root / "no-modules")],
+                    text=True, capture_output=True, env={**os.environ, **HERMETIC, **env})
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("submodule update", log.read_text())
+                self.assertFalse((fixture.super_repo / "modules/sub/.git").exists())
+
     def test_default_worktree_is_the_checkout_containing_the_script(self):
         fixture = self.fixture()
         script = fixture.super_repo / "scripts/dev/submodule-init-local"
