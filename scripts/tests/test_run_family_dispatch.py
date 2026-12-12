@@ -230,18 +230,21 @@ def test_unreadable_cleanup_marker_refuses_every_launch(tmp_path):
     assert marker.read_text() == "{truncated"
 
 
-def _fake_nest(folder: Path, down: dict[str, str], holders: dict[str, list[str]]) -> Path:
+def _fake_nest(folder: Path, down: dict[str, str], holders: dict[str, list[str]],
+               archives: tuple[str, ...] = ()) -> Path:
     """A `nest` JSON answer: `down` nodes report errors; a listed file's holders come from the
-    first `holders` key in its name (default h0). The mount is `folder`."""
+    first `holders` key in its name (default h0). `archives` are off-fabric nodes; every other
+    node is on the fabric, h0 is the launching host. The mount is `folder`."""
     script = folder / "fake-nest.py"
     script.write_text(f"""import json, os, sys
-down, holders, mount = {down!r}, {holders!r}, {str(folder)!r}
+down, holders, archives, mount = {down!r}, {holders!r}, {archives!r}, {str(folder)!r}
 args = sys.argv[1:]
 with open(os.path.join(mount, "nest-calls"), "a") as calls:
     calls.write(" ".join(args[:2]) + "\\n")
 if args[:2] == ["--json", "status"]:
-    print(json.dumps({{"mountpoint": mount, "nodes": [{{"name": h, "error": e}} for h, e in down.items()]
-                      + [{{"name": "h0", "error": None}}]}}))
+    names = ["h0", *down, *archives]
+    print(json.dumps({{"mountpoint": mount, "me": 1, "nodes": [
+        {{"name": h, "node": i + 1, "error": down.get(h), "offgrid": h in archives}} for i, h in enumerate(names)]}}))
 elif args[:2] == ["--json", "ls"]:
     entries = [{{"name": n, "kind": "regular", "size": 1 << 30,
                  "hosts": next((v for k, v in holders.items() if k in n), ["h0"])}} for n in os.listdir(args[2])]
@@ -262,6 +265,19 @@ def test_checkpoint_on_an_unreachable_spark_fails_fast_naming_the_host(tmp_path)
     assert not any("cuteafd plan" in line and "--deployment" in line for line in result.stderr.splitlines())
 
 
+def test_checkpoint_on_the_archive_only_refuses_naming_the_replicate_command(tmp_path):
+    """#694: a file held only off the fabric (eyrie) would be read at archive speed and miss the
+    readiness deadline; the launcher refuses before the planner with the fix."""
+    fake = _fake_nest(tmp_path, {}, {"config": ["eyrie"]}, archives=("eyrie",))
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env={"STUB_NEST_JSON": str(fake)})
+    assert result.returncode == 2, result.stderr
+    assert "checkpoint unavailable: 1 file(s) (1.0 GiB) of " in result.stderr
+    assert "have no reachable copy on a fabric host (a Spark or raptor), only on eyrie" in result.stderr
+    assert re.search(r"\n  nest replicate --hosts h0 \S+/blobs/config-abc  # 1\.0 GiB\n", result.stderr), result.stderr
+    assert not any("cuteafd plan" in line and "--deployment" in line for line in result.stderr.splitlines())
+
+
 def test_down_spark_holding_none_of_the_checkpoint_does_not_block(tmp_path):
     fake = _fake_nest(tmp_path, {"h1": "data unavailable: peer 3 unreachable: connect timeout"},
                       {"config": ["h0", "h1"]})
@@ -271,9 +287,9 @@ def test_down_spark_holding_none_of_the_checkpoint_does_not_block(tmp_path):
     assert "--json ls" in (tmp_path / "nest-calls").read_text(), "the down host made the launcher list the holders"
 
 
-def _nest_helper(tmp_path, monkeypatch, status: str, listing: str):
+def _nest_helper(tmp_path, monkeypatch, status: str, listing: str, files=("model.safetensors",)):
     """nest-availability.py in-process, with a `nest` on PATH that answers `status` and `ls` (JSON,
-    or "fail") and a SparkNest namespace at tmp_path/nest holding one snapshot file."""
+    or "fail") and a SparkNest namespace at tmp_path/nest holding one snapshot with `files`."""
     import importlib.util
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -285,7 +301,8 @@ def _nest_helper(tmp_path, monkeypatch, status: str, listing: str):
     namespace = tmp_path / "nest"
     snapshot = namespace / "hf-home/hub/models--x--y/snapshots/abc"
     snapshot.mkdir(parents=True)
-    (snapshot / "model.safetensors").write_text("x")
+    for name in files:
+        (snapshot / name).write_text("x")
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(namespace))
     monkeypatch.setenv("FAKE_NEST_STATUS", status)
@@ -297,7 +314,25 @@ def _nest_helper(tmp_path, monkeypatch, status: str, listing: str):
     return helper, str(snapshot.resolve())
 
 
-_DODO_DOWN = json.dumps({"nodes": [{"name": "dodo", "error": "data unavailable: peer 3 unreachable"}]})
+def _nest_status(down: dict[str, str] | None = None, **extra) -> str:
+    """`nest status` for the real cluster's shape: raptor (the launching host, node 1) and the six
+    Sparks on the fabric; kakapo and the eyrie archive off it. `extra` adds nodes as given."""
+    down = down or {}
+    fabric = ["raptor", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa"]
+    nodes = [{"name": h, "node": i + 1, "error": down.get(h), "offgrid": False} for i, h in enumerate(fabric)]
+    nodes += [{"name": "kakapo", "node": 8, "error": None, "offgrid": True},
+              {"name": "eyrie", "node": 13, "error": None, "offgrid": True}]
+    nodes += [{"name": name, **node} for name, node in extra.items()]
+    return json.dumps({"me": 1, "nodes": nodes})
+
+
+def _nest_ls(**holders) -> str:
+    return json.dumps({"entries": [{"name": name.replace("__", "."), "kind": "regular", "size": size, "hosts": hosts}
+                                   for name, (hosts, size) in holders.items()]})
+
+
+_DODO_DOWN = _nest_status({"dodo": "data unavailable: peer 3 unreachable"})
+_GIB = 1 << 30
 
 
 def test_nest_availability_unknown_refuses_only_snapshots_on_sparknest(tmp_path, monkeypatch):
@@ -344,6 +379,171 @@ def test_nest_availability_file_missing_from_the_listing_is_unknown(tmp_path, mo
     # Listed with a reachable holder: available.
     monkeypatch.setenv("FAKE_NEST_LS", json.dumps({"entries": [{"name": "model.safetensors", "hosts": ["moa"]}]}))
     assert helper.problems([snapshot]) == []
+
+
+def test_nest_availability_archive_only_file_refuses_with_the_replicate_command(tmp_path, monkeypatch):
+    """#694: a file held only off the fabric (eyrie, kakapo, the scratch store) refuses, naming the
+    file, the total size and the `nest replicate` that gives it a fabric copy."""
+    listing = _nest_ls(model__safetensors=(["eyrie"], 15 * _GIB))
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), listing)
+    found = helper.problems([snapshot])
+    assert len(found) == 1, found
+    lines = found[0].splitlines()
+    assert lines[0].startswith(f"1 file(s) (15.0 GiB) of {snapshot} have no reachable copy on a fabric host "
+                               "(a Spark or raptor), only on eyrie: "), lines
+    assert lines[1:] == [f"  nest replicate --hosts ostrich {snapshot}/model.safetensors  # 15.0 GiB"]
+    # The 10 GbE hosts and archive stores do not count either.
+    for holders in (["kakapo"], ["scratch"], ["kakapo", "eyrie (D2)"]):
+        monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(holders, _GIB)))
+        assert "have no reachable copy on a fabric host" in helper.problems([snapshot])[0], holders
+
+
+def test_nest_availability_down_fabric_holder_is_named_beside_the_archive_copy(tmp_path, monkeypatch):
+    """#694 review #2504: a file on a down Spark and the reachable eyrie archive still refuses
+    (no reachable fabric copy), and the message names the down Spark: bringing it back may
+    avoid replicating."""
+    listing = _nest_ls(a__safetensors=(["dodo", "eyrie"], 4 * _GIB), b__safetensors=(["eyrie"], 2 * _GIB),
+                       c__safetensors=(["dodo", "rhea"], _GIB))
+    files = ("a.safetensors", "b.safetensors", "c.safetensors")
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, listing, files)
+    found = helper.problems([snapshot])
+    assert len(found) == 1, found
+    assert found[0].splitlines() == [
+        f"2 file(s) (6.0 GiB) of {snapshot} have no reachable copy on a fabric host (a Spark or raptor), only on "
+        "eyrie: the load would read them at archive speed and miss the readiness deadline. 1 of them also have a "
+        "copy on dodo, which SparkNest cannot reach: bringing dodo back avoids replicating those. Otherwise give "
+        "each a fabric copy, then relaunch:",
+        f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 4.0 GiB, also on unreachable dodo",
+        f"  nest replicate --hosts emu {snapshot}/b.safetensors  # 2.0 GiB"]
+    # With every host up, no down holder is named.
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status())
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(a__safetensors=(["eyrie"], 4 * _GIB)))
+    for name in files[1:]:
+        (Path(snapshot) / name).unlink()
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "cannot reach" not in found[0] and "unreachable" not in found[0], found
+
+
+def test_nest_availability_fabric_copies_pass(tmp_path, monkeypatch):
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), "fail")
+    for holders in (["ostrich"], ["raptor (D3)"], ["eyrie", "raptor (D2)"], ["eyrie", "kakapo", "moa"]):
+        monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(holders, _GIB)))
+        assert helper.problems([snapshot]) == [], holders
+
+
+def test_nest_availability_mixed_checkpoint_lists_only_the_archive_only_files(tmp_path, monkeypatch):
+    listing = _nest_ls(a__safetensors=(["eyrie"], 20 * _GIB), b__safetensors=(["eyrie"], 12 * _GIB),
+                       c__safetensors=(["eyrie"], 10 * _GIB), d__safetensors=(["moa", "eyrie"], 30 * _GIB),
+                       e__safetensors=(["raptor (D3)"], 5 * _GIB), config__json=(["eyrie", "scratch"], 4096))
+    files = ("a.safetensors", "b.safetensors", "c.safetensors", "d.safetensors", "e.safetensors", "config.json")
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), listing, files)
+    found = helper.problems([snapshot])
+    assert len(found) == 1, found
+    lines = found[0].splitlines()
+    assert lines[0].startswith(f"4 file(s) (42.0 GiB) of {snapshot} have no reachable copy on a fabric host "
+                               "(a Spark or raptor), only on eyrie, scratch: "), lines
+    # Large files spread over the Sparks, small ones go to the launching host (raptor).
+    assert lines[1:] == [f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 20.0 GiB",
+                         f"  nest replicate --hosts dodo {snapshot}/b.safetensors  # 12.0 GiB",
+                         f"  nest replicate --hosts emu {snapshot}/c.safetensors  # 10.0 GiB",
+                         f"  nest replicate --hosts raptor {snapshot}/config.json  # 0.0 GiB"]
+    assert "d.safetensors" not in found[0] and "e.safetensors" not in found[0]
+    # A down host's files are reported as stranded, beside the archive-only ones.
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status({"moa": "data unavailable: peer 7 unreachable"}))
+    monkeypatch.setenv("FAKE_NEST_LS", listing.replace('["moa", "eyrie"]', '["moa"]'))
+    found = helper.problems([snapshot])
+    assert len(found) == 2 and "stored only on moa, which SparkNest cannot reach" in found[0], found
+    assert found[1].startswith("4 file(s) (42.0 GiB)") and "--hosts moa" not in found[1]
+
+
+def test_nest_availability_unknown_listing_stays_unknown(tmp_path, monkeypatch):
+    """#692/#694: with every host up, a listing that fails, omits a file or names no holder, and a
+    holder whose fabric membership `nest status` does not report, are unknown, never available."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), "fail")
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "is unknown: `nest ls" in found[0] and "may have no copy on a fabric host" in found[0]
+    for listing in (_nest_ls(other__safetensors=(["moa"], _GIB)), _nest_ls(model__safetensors=([], _GIB))):
+        monkeypatch.setenv("FAKE_NEST_LS", listing)
+        found = helper.problems([snapshot])
+        assert len(found) == 1 and "is unknown" in found[0] and "model.safetensors" in found[0], found
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status(newhost={"node": 14, "error": None}))
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(["newhost", "eyrie"], _GIB)))
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "is unknown: SparkNest does not say whether 1 file(s) (model.safetensors) have a " \
+        "copy on a fabric host" in found[0], found
+    # A fabric copy beside it settles it.
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(["newhost", "rhea"], _GIB)))
+    assert helper.problems([snapshot]) == []
+
+
+def test_nest_availability_unknown_files_do_not_hide_confirmed_findings(tmp_path, monkeypatch):
+    """#694 review #2501: an unknown file refuses beside the confirmed archive-only and stranded
+    files, never instead of them, so the operator still gets every replicate line."""
+    listing = _nest_ls(a__safetensors=(["eyrie"], 3 * _GIB), b__safetensors=(["newhost", "eyrie"], _GIB),
+                       c__safetensors=([], _GIB), d__safetensors=(["moa"], 2 * _GIB),
+                       e__safetensors=(["ostrich"], _GIB))
+    files = ("a.safetensors", "b.safetensors", "c.safetensors", "d.safetensors", "e.safetensors", "f.safetensors")
+    status = _nest_status({"moa": "data unavailable: peer 7 unreachable"}, newhost={"node": 14, "error": None})
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, status, listing, files)
+    found = helper.problems([snapshot])
+    assert len(found) == 4, found
+    assert found[0].startswith(f"1 file(s) (2.0 GiB) of {snapshot} are stored only on moa, which SparkNest cannot reach")
+    assert found[1].splitlines() == [
+        f"1 file(s) (3.0 GiB) of {snapshot} have no reachable copy on a fabric host (a Spark or raptor), only on eyrie: "
+        "the load would read them at archive speed and miss the readiness deadline; give each a fabric copy, "
+        "then relaunch:",
+        f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 3.0 GiB"]
+    assert found[2].startswith(f"SparkNest availability of {snapshot} is unknown: `nest ls {snapshot}` did not "
+                               "list 1 walked file(s) (f.safetensors), so they may be held only by moa"), found[2]
+    assert found[3].startswith(f"SparkNest availability of {snapshot} is unknown: SparkNest does not say whether "
+                               "2 file(s) (b.safetensors, c.safetensors) have a copy on a fabric host"), found[3]
+    assert all("moa: data unavailable" in line for line in found[2:])
+    # A failed listing is reported beside another directory's confirmed findings too.
+    other = Path(snapshot).parent / "other"
+    other.mkdir()
+    (other / "g.safetensors").write_text("x")
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status())
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(["eyrie"], _GIB)))
+    # The listing of the other directory fails; the snapshot's still answers.
+    (tmp_path / "tools" / "nest").write_text("#!/usr/bin/env bash\n"
+                                             'case "$2:$3" in status:*) answer="$FAKE_NEST_STATUS" ;; *"/other") '
+                                             'echo "nest: peer 3 unreachable" >&2; exit 1 ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                             'printf "%s\\n" "$answer"\n')
+    (Path(snapshot) / "model.safetensors").write_text("x")
+    for name in files:
+        (Path(snapshot) / name).unlink()
+    found = helper.problems([snapshot, str(other)])
+    assert len(found) == 2, found
+    assert "nest replicate --hosts ostrich " + snapshot + "/model.safetensors" in found[0]
+    assert "is unknown: `nest ls " + str(other) + "` failed" in found[1] and "may have no copy on a fabric host" in found[1]
+
+
+def test_nest_availability_malformed_listing_is_unknown_for_its_directory(tmp_path, monkeypatch):
+    """#694 review #2507: `nest ls` JSON of the wrong shape is unknown for that directory (never a
+    crash or a misread), reported beside the other directories' confirmed findings."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), _nest_ls(model__safetensors=(["eyrie"], _GIB)))
+    other = Path(snapshot).parent / "other"
+    other.mkdir()
+    (other / "g.safetensors").write_text("x")
+    (tmp_path / "tools" / "nest").write_text("#!/usr/bin/env bash\n"
+                                             'case "$2:$3" in status:*) answer="$FAKE_NEST_STATUS" ;; '
+                                             '*"/other") answer="$FAKE_NEST_LS_OTHER" ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                             'printf "%s\\n" "$answer"\n')
+    good = {"name": "g.safetensors", "hosts": ["moa"], "size": 1}
+    for malformed in ({"entries": None}, {"entries": {"g.safetensors": ["moa"]}}, {"entries": [1]},
+                      {"entries": [{**good, "hosts": "moa"}]}, {"entries": [{**good, "hosts": [None]}]},
+                      {"entries": [{**good, "size": "1"}]}, {"entries": [{**good, "size": -1}]},
+                      {"entries": [{**good, "size": True}]}, {"entries": [{"hosts": ["moa"]}]}):
+        monkeypatch.setenv("FAKE_NEST_LS_OTHER", json.dumps(malformed))
+        found = helper.problems([snapshot, str(other)])
+        assert len(found) == 2, (malformed, found)
+        assert f"nest replicate --hosts ostrich {snapshot}/model.safetensors  # 1.0 GiB" in found[0], malformed
+        assert found[1].startswith(f"SparkNest availability of {snapshot}, {other} is unknown: `nest ls {other}` "
+                                   "returned "), (malformed, found[1])
+        assert f"so 1 file(s) in {other} may have no copy on a fabric host" in found[1], (malformed, found[1])
+    # The well-formed answer settles that directory.
+    monkeypatch.setenv("FAKE_NEST_LS_OTHER", json.dumps({"entries": [good]}))
+    assert len(helper.problems([snapshot, str(other)])) == 1
 
 
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
