@@ -98,6 +98,24 @@ def bounded(what: str, work):
     return result[0]
 
 
+def listing_entries(directory: str, listing: dict) -> list[tuple[str, set[str], int]]:
+    """(name, holder hosts, size) of each entry of a `nest ls --json` answer, checked whole: a
+    malformed answer is unknown for its directory, never misread or raised past the caller."""
+    entries = listing.get("entries")
+    if not isinstance(entries, list):
+        raise Unknown(f"`nest ls {directory}` returned no entries list")
+    parsed = []
+    for entry in entries:
+        hosts = entry.get("hosts") if isinstance(entry, dict) else None
+        size = entry.get("size") if isinstance(entry, dict) else None
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                or not (hosts is None or isinstance(hosts, list) and all(isinstance(h, str) for h in hosts))
+                or not (size is None or isinstance(size, int) and not isinstance(size, bool) and size >= 0)):
+            raise Unknown(f"`nest ls {directory}` returned a malformed entry: {str(entry)[:120]}")
+        parsed.append((entry["name"], {host_name(h) for h in hosts or []}, size or 0))
+    return parsed
+
+
 def host_name(holder: str) -> str:
     """A holder is a host or one of its extra disk stores ("raptor (D3)")."""
     return re.sub(r"\s*\(.*\)$", "", holder)
@@ -181,7 +199,7 @@ def problems(directories: list[str]) -> list[str]:
         pending = sorted(by_directory.items())
         for index, (directory, names) in enumerate(pending):
             try:
-                listing = nest_json("ls", directory)
+                entries = listing_entries(directory, nest_json("ls", directory))
             except Unknown as error:
                 unknown.append(f"{error}, so {len(names)} file(s) in {directory} {at_risk}")
                 unchecked = sum(len(rest) for _, rest in pending[index + 1:])
@@ -190,25 +208,23 @@ def problems(directories: list[str]) -> list[str]:
                     break
                 continue
             listed = set()
-            for entry in listing.get("entries", []):
-                name = entry.get("name")
+            for name, holders, size in entries:
                 listed.add(name)
                 if name not in names:
                     continue
-                holders = {host_name(h) for h in entry.get("hosts") or []}
                 reachable = holders - down.keys()
                 if not holders:
                     undecided.append(name)  # no known holder: not available (#692)
                 elif not reachable:
                     key = ",".join(sorted(holders))
                     stranded[key][0] += 1
-                    stranded[key][1] += int(entry.get("size") or 0)
+                    stranded[key][1] += size
                 elif reachable & fabric:
                     continue
                 elif reachable & unclassified:
                     undecided.append(name)
                 else:
-                    off_fabric.append((os.path.join(directory, name), int(entry.get("size") or 0), reachable,
+                    off_fabric.append((os.path.join(directory, name), size, reachable,
                                        holders & down.keys() & fabric))
             # A walked file the listing omits has no known holder: not available (#692).
             omitted = sorted(names - listed)

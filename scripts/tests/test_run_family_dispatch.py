@@ -518,6 +518,34 @@ def test_nest_availability_unknown_files_do_not_hide_confirmed_findings(tmp_path
     assert "is unknown: `nest ls " + str(other) + "` failed" in found[1] and "may have no copy on a fabric host" in found[1]
 
 
+def test_nest_availability_malformed_listing_is_unknown_for_its_directory(tmp_path, monkeypatch):
+    """#694 review #2507: `nest ls` JSON of the wrong shape is unknown for that directory (never a
+    crash or a misread), reported beside the other directories' confirmed findings."""
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), _nest_ls(model__safetensors=(["eyrie"], _GIB)))
+    other = Path(snapshot).parent / "other"
+    other.mkdir()
+    (other / "g.safetensors").write_text("x")
+    (tmp_path / "tools" / "nest").write_text("#!/usr/bin/env bash\n"
+                                             'case "$2:$3" in status:*) answer="$FAKE_NEST_STATUS" ;; '
+                                             '*"/other") answer="$FAKE_NEST_LS_OTHER" ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                             'printf "%s\\n" "$answer"\n')
+    good = {"name": "g.safetensors", "hosts": ["moa"], "size": 1}
+    for malformed in ({"entries": None}, {"entries": {"g.safetensors": ["moa"]}}, {"entries": [1]},
+                      {"entries": [{**good, "hosts": "moa"}]}, {"entries": [{**good, "hosts": [None]}]},
+                      {"entries": [{**good, "size": "1"}]}, {"entries": [{**good, "size": -1}]},
+                      {"entries": [{**good, "size": True}]}, {"entries": [{"hosts": ["moa"]}]}):
+        monkeypatch.setenv("FAKE_NEST_LS_OTHER", json.dumps(malformed))
+        found = helper.problems([snapshot, str(other)])
+        assert len(found) == 2, (malformed, found)
+        assert f"nest replicate --hosts ostrich {snapshot}/model.safetensors  # 1.0 GiB" in found[0], malformed
+        assert found[1].startswith(f"SparkNest availability of {snapshot}, {other} is unknown: `nest ls {other}` "
+                                   "returned "), (malformed, found[1])
+        assert f"so 1 file(s) in {other} may have no copy on a fabric host" in found[1], (malformed, found[1])
+    # The well-formed answer settles that directory.
+    monkeypatch.setenv("FAKE_NEST_LS_OTHER", json.dumps({"entries": [good]}))
+    assert len(helper.problems([snapshot, str(other)])) == 1
+
+
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
     helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
     helper.DEADLINE = time.monotonic() + 0.5
