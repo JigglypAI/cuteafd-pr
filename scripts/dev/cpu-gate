@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
 """One CPU gate for a checkout: cargo workspace tests and the script suite.
 
+Changes to the placement group producer, offline CLI, parity tests or grouped
+reader require scripts/dev/placement-parity to pass on the same clean HEAD.
+Raptor checks the successful local job and its retained evidence. For
+every synced worker gate, including unrelated changes, fetch origin/dev on
+raptor and append the following to scripts/dev/cpu-gate before dispatching
+peerswarm job run --host maxq --sync. Sync leaves worker origin/dev stale.
+  --placement-merge-base "$(git merge-base origin/dev HEAD)"
+For placement changes also append
+  --placement-advisory "$(scripts/dev/placement-parity --worker-hint)"
+A worker checks consistency only. land-pr verifies parity on raptor before
+staging and before changing the integration branch. Keep the producer checkout
+clean at the tested revision through landing.
+
   scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--mcq] [--benches] [--skip-live-planners] [--base REV] [--keep]
 
 --jobs is the total worker budget: split evenly between Cargo and pytest when
@@ -230,6 +243,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import gate_privacy as privacy  # noqa: E402
+import placement_parity_receipt as parity  # noqa: E402
 BUILDS = cuteafd_paths.builds_root(REPO)
 GATE_REQUIREMENTS = REPO / 'scripts/dev/gate-requirements.txt'
 # Real-checkpoint V4 placement tests: minutes each, need sparknest snapshots.
@@ -2965,6 +2979,8 @@ def publishable(record):
             return shown
 
         safe = {key: part[key] for key in RECORD_FIELDS if key in part}
+        if part.get('placement_parity') in ('verified on raptor', 'advisory, pending raptor check'):
+            safe['placement_parity'] = part['placement_parity']
         safe['head'] = commit(part.get('head'))
         if part.get('placement_inputs') is not None:
             safe['placement_inputs'] = placement(part['placement_inputs'])
@@ -3017,6 +3033,8 @@ def render(record):
              (' (moved during the gate: rerun)' if record.get('moved') else '') +
              (f", base {record['base']['head'][:12]}" if record.get('base') else ''), '',
              '| Suite | Status | Passed | Failed | Seconds | Note |', '| --- | --- | ---: | ---: | ---: | --- |']
+    if record.get('placement_parity'):
+        lines[3:3] = [f"Placement archive replay {record['placement_parity']}", '']
     for suite in record['suites']:
         note = suite.get('error', '')
         if suite.get('note'):
@@ -3102,6 +3120,8 @@ def main():
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')
     parser.add_argument('--base', metavar='REV', help='also gate REV in a detached worktree; fail only on new failing ids')
+    parser.add_argument('--placement-merge-base', help='required on workers for every gate, full merge base computed on raptor')
+    parser.add_argument('--placement-advisory', help='worker hint from placement-parity --worker-hint')
     parser.add_argument('--source', type=Path, default=REPO, help='checkout to gate (default: this one)')
     parser.add_argument('--keep', action='store_true',
                         help='keep tmp/ and any overflow Cargo targets after the run (primary per-task targets are always kept)')
@@ -3272,6 +3292,15 @@ def _run_base_two_phase(args, root):
 
 
 def run_gate(args, root):
+    def git(*cmd):
+        return checked(['git', '-C', str(args.source.resolve()), *cmd], timeout=60)
+
+    head = git('rev-parse', 'HEAD').strip()
+    merge_base = getattr(args, 'placement_merge_base', None)
+    hint = getattr(args, 'placement_advisory', None)
+    needs_parity = parity.relevant(git, head, args.base, merge_base)
+    if needs_parity:
+        parity.require(git, head, hint, merge_base)
     started = time.strftime('%Y-%m-%dT%H:%M:%S%z')
     take_lease = getattr(args, 'take_gate_lease', False)
     base_record = None
@@ -3304,6 +3333,11 @@ def run_gate(args, root):
             compare_suites(record, args)
     else:
         record['verdict'] = record['status']
+    if record['verdict'] == 'pass' and (needs_parity or parity.relevant(git, record['head'], args.base, merge_base)):
+        if record['head'] != head or record.get('moved') or record.get('dirty'):
+            raise SystemExit('cpu-gate: placement parity revision changed during the gate')
+        parity.require(git, head, hint, merge_base)
+        record['placement_parity'] = 'verified on raptor' if parity.coordinator() else 'advisory, pending raptor check'
     verdict, text = publish(record, root)
     sys.stdout.write(text)
     log(f"verdict {verdict}: {root / 'cpu-gate.md'}")

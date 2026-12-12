@@ -27,10 +27,9 @@ Fail-closed guarantees:
   ``rollout-backups/``, ``kache/``, shared stores, or active ``evidence-pins.json``
   entries (both coordinator pins and host-local pins). Unreadable/malformed
   ``current/INPUTS.json`` fails closed (``LivenessError``).
-- ``pmul399-*`` is NOT blanket-excluded: it is protected through standard active
-  ``evidence-pins.json`` entries, active PeerSwarm jobs/leases, current/in-flight
-  SparkInfer revision or ``pmul_aot_inputs`` sha256 references, and the grace
-  window, so expired unreferenced packets can be reclaimed cleanly.
+- During placement migration both store generations and pmul399-* are read-only.
+  Only a code change can lift the freeze.
+  Also retain differently named builds matching sealed set revision or PMUL evidence.
 - In ``mode == "apply"``:
   - Appends and ``os.fsync()``s a ``gc.delete_intent`` JSONL row to
     ``<cache_root>/cache-gc-audit.jsonl`` BEFORE every container stop/rm and
@@ -83,7 +82,12 @@ SLEEP_INF_RE = re.compile(r'^(?:/(?:usr/)?bin/)?sleep\s+(?:infinity|inf)$')
 INIT_SHIM_COMMS = frozenset({'docker-init', 'tini', 'dumb-init'})
 HEX64_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 
-PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
+# #670: lift only after rollback closes and a two-host collector owns retirement.
+# Never trust a CLI flag, reviewed plan or remote payload to opt out of the freeze.
+PLACEMENT_MIGRATION_FREEZE = True
+PLACEMENT_STORES = ('placement-inputs', 'v4-placement-inputs')
+PLACEMENT_ROOTS = frozenset((*PLACEMENT_STORES, 'placement-groups', 'placement-sets'))
+PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs', *PLACEMENT_ROOTS})
 
 SHARED_CACHE_STORES = frozenset({
     'kache',
@@ -115,16 +119,14 @@ SHARED_CACHE_STORES = frozenset({
     'fidelity-publications',
     'console',
     'instances',
-    'placement-inputs',
-    'v4-placement-inputs',
+    *PLACEMENT_ROOTS,
     'rollout-backups',
 })
 
 PROTECTED_BUILD_STORES = frozenset({
     'compiler-cache',
     'codex-runs',
-    'placement-inputs',
-    'v4-placement-inputs',
+    *PLACEMENT_ROOTS,
     'wip',
     'wip-dev-image',
     'dev-cache-fallback',
@@ -136,7 +138,6 @@ PROTECTED_BUILD_STORES = frozenset({
 })
 
 HARD_PROTECTED_NAMES = frozenset({'rollout-backups', 'kache'})
-PLACEMENT_STORES = ('placement-inputs', 'v4-placement-inputs')
 PLACEMENT_LINK_DIRS = ('', 'by-key')
 TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
@@ -180,7 +181,7 @@ PIN_GRACE_DAYS = 7
 
 RECORDED_JSON_MAX_BYTES = 64 << 20
 RECORDED_JSON_MAX_DEPTH = 4
-PMUL_MANIFEST_NAMES = frozenset({'manifest.json', 'PROGRAMS.json'})
+PMUL_MANIFEST_NAMES = frozenset({'manifest.json', 'PROGRAMS.json', 'PROGRAMS.spark.json'})
 _HEX_TOKEN_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8,40}(?![0-9a-f])')
 
 _O_PATH = getattr(os, 'O_PATH', 0)
@@ -5631,6 +5632,10 @@ def _relative_candidate_parts(path: Path, root: Path, *, allow_multihost_roots: 
     parts = rel.parts
     if not parts or any(part in ('', '.', '..') for part in parts):
         raise PermissionError(f'invalid candidate path under cache root: {path}')
+    if len(parts) >= 2 and parts[0] == 'builds' and (
+        parts[1] in PLACEMENT_ROOTS or parts[1].startswith('pmul399-')
+    ):
+        raise PermissionError(f'hard_protected: {rel.as_posix()}')
     if allow_multihost_roots:
         if _has_hard_protected_component(parts):
             raise PermissionError(f'hard_protected: {rel.as_posix()}')
@@ -7504,6 +7509,7 @@ def plan(root, days: float, now: float, env: Environment):
     """Decide every single-host candidate: (to delete, kept with a reason)."""
     cutoff = now - days * 86400
     chosen, kept = [], []
+    revisions, evidence = _sealed_set_references(Path(root) / 'builds')
     for candidate in candidates(root):
         if any(inside(candidate.path, c.path) for c in chosen):
             continue
@@ -7516,6 +7522,8 @@ def plan(root, days: float, now: float, env: Environment):
         if not candidate.reason and candidate.newest >= cutoff:
             continue
         candidate.reason = candidate.reason or protection(candidate, env)
+        if not candidate.reason and candidate.path.parent == Path(root) / 'builds':
+            candidate.reason = _match_pmul_or_sparkinfer(candidate.path, revisions, evidence)
         (kept if candidate.reason else chosen).append(candidate)
     return chosen, kept
 
@@ -7573,7 +7581,13 @@ def collect(root, args, *, now_utc=None) -> int:
             log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
         report_pins(manifest, emit=log)
         active_pins = env.pins
-        chosen, kept = plan(root, args.days, now, env)
+        try:
+            chosen, kept = plan(root, args.days, now, env)
+        except LivenessError as error:
+            return abort_run(root, str(error), dry_run=args.dry_run, now_utc=start_dt)
+        usage = _frozen_usage(root, lambda message: log(f'WARNING: {message}'))
+        if usage:
+            log(usage)
         before = free_bytes(root)
         deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
         deleted_wip_paths: set[Path] = set()
@@ -7780,6 +7794,133 @@ def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> tupl
             if isinstance(sha, str) and len(sha) == 64 and all(c in '0123456789abcdefABCDEF' for c in sha):
                 shas.setdefault(sha.lower(), f'{label} pmul_aot_inputs.{key}')
     return revs, shas
+
+
+def _frozen_usage(cache_root: Path, warn) -> str:
+    """Report allocated bytes once per inode, without following links or mounts."""
+    builds = cache_root / 'builds'
+    seen = set()
+    allocated = 0
+
+    def failed(error):
+        raise error
+
+    try:
+        if not _is_real_dir(builds):
+            return ''
+        device = builds.stat().st_dev
+        for root in builds.iterdir():
+            if root.name not in PLACEMENT_ROOTS and not root.name.startswith('pmul399-'):
+                continue
+            info = root.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
+                continue
+            allocated += info.st_blocks * 512
+            for _, dirs, files, fd in os.fwalk(root, onerror=failed):
+                for name in dirs + files:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if info.st_dev != device:
+                        if name in dirs:
+                            dirs.remove(name)
+                        continue
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                        if info.st_ino in seen:
+                            continue
+                        seen.add(info.st_ino)
+                    allocated += info.st_blocks * 512
+        usage = shutil.disk_usage(cache_root)
+        free = usage.free / usage.total if usage.total else 0
+    except (OSError, RecursionError) as error:
+        warn(f'frozen placement usage unavailable: {error}')
+        return ''
+    summary = f'frozen placement + pmul399-* allocated={gib(allocated)} free={free:.1%}'
+    if allocated >= 150 << 30 or free < 0.10:
+        warn(f'{summary} (>=150 GiB or <10% free); review #670 rollback window')
+    return summary
+
+
+def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, str]]:
+    """Keep external evidence for *every* frozen set, including unpublished sets.
+
+    Read only identity fields. No receipt, reference or heartbeat can authorize
+    deletion of a placement tree during migration.
+    """
+    revisions: set[str] = set()
+    evidence: dict[str, str] = {}
+    store = builds / 'placement-sets'
+    sets = store / 'sets'
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate key')
+        return obj
+
+    def read_identity(entry, *, pending):
+        directory_fd = os.open(entry, _ROOT_OPEN_FLAGS | os.O_NOFOLLOW)
+        try:
+            fd = os.open('SET.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+        with os.fdopen(fd, 'rb') as stream:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > RECORDED_JSON_MAX_BYTES:
+                raise ValueError(f'invalid SET.json in {entry}')
+            data = json.load(stream, object_pairs_hook=unique)
+        if (not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1
+                or data.get('required_features') != [] or not re.fullmatch('[0-9a-f]{32}', data['set_xxh128'])
+                or (not pending and data['set_xxh128'] != entry.name)
+                or not re.fullmatch('[0-9a-f]{40}', data['revision'])):
+            raise ValueError(f'unknown set identity in {entry}')
+        revisions.add(data['revision'])
+        pmul = data['pmul_aot_inputs']
+        if not isinstance(pmul, dict) or (pmul and set(pmul) != {'sm120', 'sm121', 'worker_union'}):
+            raise ValueError(f'incomplete PMUL identity in {entry}')
+        for role, digest in pmul.items():
+            if not re.fullmatch('[0-9a-f]{64}', digest):
+                raise ValueError(f'bad PMUL digest in {entry}')
+            evidence.setdefault(digest, f'placement-sets/sets/{entry.name} pmul_aot_inputs.{role}')
+
+    try:
+        for directory in (builds, store, sets):
+            try:
+                mode = directory.lstat().st_mode
+            except FileNotFoundError:
+                if directory == sets and list(store.iterdir()):
+                    raise ValueError('missing sets directory')
+                return revisions, evidence
+            if not stat.S_ISDIR(mode):
+                raise ValueError(f'invalid directory {directory}')
+        # _install writes SET.json last, then renames .pending-* to its key.
+        # List sealed names afresh after staging so a concurrent rename cannot
+        # hide the set between enumeration and opening its marker.
+        pending = [entry for entry in sets.iterdir() if entry.name.startswith('.pending-')]
+        for entry in pending:
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f'invalid pending directory {entry}')
+            try:
+                read_identity(entry, pending=True)
+            except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError) as error:
+                # A writer can still be emitting bytes. Once decoded, staging
+                # must satisfy the same identity checks as a sealed set.
+                age = max(0, int(time.time() - info.st_mtime))
+                warn(f'incomplete pending placement set {entry} age={age}s: {error}')
+        for entry in sets.iterdir():
+            if entry.name.startswith('.pending-'):
+                continue
+            mode = entry.lstat().st_mode
+            if stat.S_ISREG(mode) and re.fullmatch(r'\.[0-9a-f]{32}\.lock', entry.name):
+                continue
+            if not stat.S_ISDIR(mode) or not re.fullmatch('[0-9a-f]{32}', entry.name):
+                raise ValueError(f'unsealed or unexpected set {entry}')
+            read_identity(entry, pending=False)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
+        raise LivenessError(f'cannot establish frozen placement references ({store}): {error}') from error
+    return revisions, evidence
 
 
 def _sealed_slot_commits(builds_dir: Path) -> dict[str, str]:
@@ -8109,8 +8250,9 @@ def _plan_host_filesystem(
 
     real_root = real(cache_root)
     builds_dir = real_root / 'builds'
-    host_sparkinfer_revs = set(active_sparkinfer_revs)
-    host_pmul_shas = dict(current_pmul_shas)
+    host_sparkinfer_revs, host_pmul_shas = _sealed_set_references(builds_dir, warnings.append)
+    host_sparkinfer_revs.update(active_sparkinfer_revs)
+    host_pmul_shas.update(current_pmul_shas)
     sealed_commits = _sealed_slot_commits(builds_dir) if _is_real_dir(builds_dir) else {}
 
     partial_block_reason = ''
@@ -8177,6 +8319,8 @@ def _plan_host_filesystem(
                 warnings.append(f'non_symlink_current:{current_link}')
                 placement_current[store_name] = {'symlink': str(current_link), 'valid': False}
 
+            if PLACEMENT_MIGRATION_FREEZE:
+                continue
             link_targets: dict[str, str] = {}
             for sub in PLACEMENT_LINK_DIRS:
                 ldir = store_dir / sub if sub else store_dir
@@ -9449,6 +9593,7 @@ def run_host_agent(payload: dict) -> dict:
             'partial_procs': partial_procs,
             'unreadable_user_procs': unknown_partial_procs,
             'placement_current_targets': placement_current,
+            'frozen_usage': _frozen_usage(cache_root, warnings.append),
             'protected_serving_containers': protected_serving,
             'warnings': warnings,
             'remote_script_scan_failures': remote_script_scan_failures,
@@ -10847,6 +10992,7 @@ def run_host_agent(payload: dict) -> dict:
             'partial_procs': partial_procs,
             'unreadable_user_procs': unknown_partial_procs,
             'placement_current_targets': placement_current,
+            'frozen_usage': _frozen_usage(cache_root, warnings.append),
             'protected_serving_containers': protected_serving,
             'warnings': warnings,
             'remote_script_scan_failures': remote_script_scan_failures,

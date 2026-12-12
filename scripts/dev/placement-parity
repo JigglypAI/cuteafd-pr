@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""CPU archive parity before Stage 2 cutover and on placement group or reader edits.
+
+On raptor run this exact command from the clean candidate checkout
+  peerswarm job run --name placement-parity --locks build --max-run 900 -- \
+    scripts/dev/placement-parity --head "$(git rev-parse HEAD)" --inputs /absolute/paths.json
+The paths JSON maps TMPDIR and CARGO_TARGET_DIR to private build cache paths,
+CUTEAFD_GROUP_TEST_{ALL,V4} to the baseline, CUTEAFD_GROUP_TEST_B<N>_{ALL,V4}
+to the candidate, and CUTEAFD_PMUL_AOT_ROOT and CUTEAFD_PMUL_SPARK_PROGRAMS
+to the retained packets. Use absolute paths. After the job succeeds, run
+scripts/dev/placement-parity --check on raptor before cutover. Only this
+coordinator and its CPU gate verify the local job and retained files.
+For a synced worker, --worker-hint emits advisory metadata only.
+
+After each publication, roll scripts/build/placement-parity-archives.json to
+the latest two reviewed batches on the same fork pin. Update the four original
+INPUTS.json SHA-256s, source-map selection keys, replay counts, fork, toolchain
+and PMUL identities together. A new pin needs two retained measurements before
+cutover. A reviewed successor may run historical staging checks only. For
+these, --head verifies the active source and projects the candidate code with
+archived fork, lock and jobs in TMPDIR. Use --check-staging to inspect that
+receipt. --check still requires two measurements on the active pin.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.lib.placement_groups import sources
+from scripts.lib.placement_groups.identity import canonical, parse
+from scripts.lib import placement_parity_receipt as parity
+
+PY_TEST = "scripts/tests/test_placement_groups.py::"
+ARCHIVE_TESTS = parity.ARCHIVE_TESTS
+RUST_TEST = parity.RUST_TEST
+
+
+def reader_pins(output, batches):
+    pins = {}
+    for line in output.splitlines():
+        if not line.startswith("Reader pins "):
+            continue
+        raw = line.removeprefix("Reader pins ")
+        doc = parse(raw.encode())
+        if not isinstance(doc, dict) or canonical(doc).decode() != raw:
+            raise ValueError("invalid reader pins")
+        batch = doc.get("batch")
+        if batch not in batches or batch in pins:
+            raise ValueError(f"unexpected or duplicate reader pins for Batch {batch}")
+        pins[batch] = raw
+    if set(pins) != set(batches):
+        raise ValueError(f"missing reader pins for batches {batches}")
+    return {f"CUTEAFD_GROUP_TEST_B{batch}": raw for batch, raw in pins.items()}
+
+
+def run(command, env):
+    cwd = env["CUTEAFD_GROUP_TEST_CHECKOUT"] if command[1:3] == ["-m", "pytest"] else ROOT
+    result = subprocess.run(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    return result.stdout
+
+
+def check_archive_pin(spec, lock):
+    if (spec["revision"], spec["source_tree_sha256"]) != (lock["revision"], lock["source_tree_sha256"]):
+        last = spec["batches"][-1]["batch"]
+        raise ValueError(f"archives predate pin {lock['revision']}. Refresh {parity.MANIFEST} from two "
+                         f"reviewed publications on this pin after batch {last}")
+    first, second = spec["batches"]
+    if spec["schema"] != 1 or not 0 < first["batch"] < second["batch"]:
+        raise ValueError("invalid placement archive pair")
+
+
+# Reviewed Batch 19 transition. Never infer compatibility from ancestry.
+ARCHIVE_COMMIT = "a49385a46fcbc39ea5685e7a0bc62d4c3ef8c889"
+ARCHIVE_JOBS = "7581c220b514d0567a1c9f7c2ac1eb0c6421adaaa57b20d54332cd90344554cf"
+SUCCESSOR = {
+    parity.MANIFEST: "dbbb9a9dadbe80206d0266e08866cdc17faf4613b0dcf4e5408ab5977a5f2c0c",
+    sources.LOCK: "dc6a3c9fd75571be65b10d240343b4d12b9862793984260c8baada10fa1fc2a0",
+    parity.JOBS: "1698594b593a94531af002d1f8ec5a19122097654fae061367cbfa593d756e4d",
+}
+
+
+def check_successor(engine):
+    for path, expected in SUCCESSOR.items():
+        entry = engine.files[path]
+        if entry.mode != "100644" or entry.sha256 != expected:
+            raise ValueError(f"unreviewed staging successor input {path}")
+
+
+def historical_checkout(head, destination):
+    # Verify the working fork as well as HEAD's committed blobs and gitlink.
+    check_successor(sources.snapshot(ROOT)["engine"])
+    candidate = sources.snapshot(ROOT, commit=head)["engine"]
+    check_successor(candidate)
+    archived = sources.snapshot(ROOT, commit=ARCHIVE_COMMIT)
+    inputs = archived["engine"].files
+    check_archive_pin(parity.archive_spec(), parse(inputs[sources.LOCK].data))
+    if inputs[parity.JOBS].sha256 != ARCHIVE_JOBS:
+        raise ValueError("wrong archive jobs")
+    files = dict(candidate.files)
+    for path in (sources.LOCK, parity.JOBS):
+        files[path] = inputs[path]
+    files.update({f"{sources.FORK}/{path}": entry for path, entry in archived["fork"].files.items()})
+    sources.Tree(files).project(destination)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="check this wave candidate on raptor")
+    mode.add_argument("--check-staging", action="store_true", help="verify archived staging evidence only")
+    mode.add_argument("--worker-hint", action="store_true", help="export an advisory hint after raptor verification")
+    mode.add_argument("--head", help="produce retained evidence for this exact job revision")
+    parser.add_argument("--inputs", type=Path, help="JSON of archive and build cache paths")
+    args = parser.parse_args()
+
+    def git(*cmd):
+        return subprocess.check_output(["git", *cmd], cwd=ROOT, text=True)
+
+    if not parity.coordinator():
+        raise ValueError("run this command on raptor")
+    head = git("rev-parse", "HEAD").strip()
+    spec = parity.archive_spec()
+    lock = parse((ROOT / sources.LOCK).read_bytes())
+    historical = lock["revision"] != spec["revision"]
+    if args.check or not historical:
+        check_archive_pin(spec, lock)
+    if args.head is None:
+        hint = parity.require(git, head)
+        print(hint if args.worker_hint else f"Verified archive replay for {head} on {spec['revision']}")
+        return
+    if head != args.head or not args.inputs or not args.inputs.is_absolute():
+        parser.error("require the checked-out HEAD and absolute inputs JSON")
+    paths = parse(args.inputs.read_bytes())
+    required = {"TMPDIR", "CARGO_TARGET_DIR", "CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS",
+                "CUTEAFD_GROUP_TEST_ALL", "CUTEAFD_GROUP_TEST_V4",
+                *(f"CUTEAFD_GROUP_TEST_B{parity.archive_batches()[1]}_{kind}" for kind in ("ALL", "V4"))}
+    if set(paths) != required or not all(Path(path).is_absolute() for path in paths.values()):
+        raise ValueError("expected exact parity inputs with absolute paths")
+    caches = parity.work_root().parent / "caches"
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
+               CARGO_HOME=str(caches / "cargo-home/x86_64"), CARGO_PROFILE_TEST_DEBUG="0", CARGO_BUILD_JOBS="10",
+               **paths)
+    run([sys.executable, "scripts/build/assert-build-filesystem.py", paths["TMPDIR"], paths["CARGO_TARGET_DIR"]], env)
+    python = str(caches / "gate-venv/bin/python")
+
+    def replay():
+        if not historical:
+            return verify(env, python)
+        with tempfile.TemporaryDirectory(dir=paths["TMPDIR"]) as tmp:
+            checkout = Path(tmp) / "checkout"
+            historical_checkout(head, checkout)
+            print(f"Historical staging only on {spec['revision']}. Active pin {lock['revision']} requires "
+                  "new measurements before cutover.", flush=True)
+            return verify(env, python, checkout)
+
+    parity.publish(git, head, replay)
+
+
+def verify(env, python=sys.executable, checkout=ROOT):
+    env.pop("PYTHONPATH", None)
+    env["CUTEAFD_GROUP_TEST_CHECKOUT"] = str(checkout)
+    batches = parity.archive_batches()
+    for name in ("PYTEST_ADDOPTS", *(f"CUTEAFD_GROUP_TEST_B{batch}" for batch in batches)):
+        env.pop(name, None)
+    with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as tmp:
+        report = Path(tmp) / "results.xml"
+        output = run([python, "-m", "pytest", "--junitxml", str(report), "-q", "-s", "-p", "no:cacheprovider",
+                      "--basetemp", str(Path(tmp) / "pytest"),
+                      *(PY_TEST + test for test in ARCHIVE_TESTS)], env)
+        pins = reader_pins(output, batches)
+        env.update(pins)
+        cases = ET.parse(report).findall(".//testcase")
+        if (sorted(case.get("name", "") for case in cases) != sorted(ARCHIVE_TESTS)
+                or any(case.find(tag) is not None for case in cases for tag in ("skipped", "error", "failure"))):
+            raise ValueError("both placement archive tests must pass")
+        result = run(["cargo", "test", "--config", "profile.test.package.cuteafd-loader.opt-level=0",
+                      "--manifest-path", "rust/Cargo.toml", "--locked", "--offline",
+                      "-p", "cuteafd-loader", "--lib", RUST_TEST, "--", "--ignored", "--format", "pretty",
+                      "--color", "never"], env)
+        for name in parity.RUST_CASES:
+            test = RUST_TEST + name
+            if result.splitlines().count(f"test {test} ... ok") != 1:
+                raise ValueError(f"missing successful test {test}")
+        first, second = (("Reader pins " + pins[f"CUTEAFD_GROUP_TEST_B{batch}"]).encode()
+                         for batch in batches)
+        return {"baseline.pin": first, "candidate.pin": second, "junit.xml": report.read_bytes(),
+                "rust.txt": result.encode()}
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"placement parity failed: {exc}")

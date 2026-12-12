@@ -882,3 +882,331 @@ def test_cas_requires_issue_merge_marker():
     del receipt['proof']['confirmed_issue']['pull_request']['merged_at']
     with pytest.raises(ValueError, match='missing CAS issue merge marker'):
         land.pr_proof.validate_receipt(receipt, 'demo/project', 19)
+
+
+@pytest.fixture
+def placement_world(world, tmp_path, monkeypatch):
+    """Three distinct checkouts. The landing coordinator stays on dev."""
+    import sqlite3
+
+    p = land.parity
+    manifest = world.work / p.MANIFEST
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes((ROOT / p.MANIFEST).read_bytes())
+    lock = world.work / p.LOCK
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_bytes((ROOT / p.LOCK).read_bytes())
+    git(world.work, 'add', p.MANIFEST, p.LOCK)
+    commit(world.work, 'placement')
+    world.head = commit(world.work, 'unrelated-tip')
+    world.pr['headRefOid'] = world.head
+    git(world.origin, 'fetch', '-q', str(world.work), '+HEAD:refs/pull/7/head')
+    seed_local_branch(world)
+    world.candidate = publish(world.local / 'placement-inputs', world.head, world.head)
+    producer = tmp_path / 'producer'
+    git(world.clone, 'worktree', 'add', '--detach', '-q', str(producer), world.head)
+    assert git(world.clone, 'rev-parse', 'HEAD') == world.base
+    work = tmp_path / 'state'
+    monkeypatch.setattr(p, 'work_root', lambda: work)
+    monkeypatch.setattr(p, 'coordinator', lambda: True)
+    (work / 'data').mkdir(parents=True)
+    db = sqlite3.connect(work / 'peerswarm.db')
+    db.execute("""CREATE TABLE jobs (id INTEGER PRIMARY KEY, command TEXT, unit_name TEXT,
+                  host TEXT, exec_mode TEXT, workdir TEXT, log_path TEXT, status TEXT, exit_code INTEGER,
+                  finished_at TEXT, cancel_requested INTEGER, terminate_requested INTEGER)""")
+    db.row_factory = sqlite3.Row
+    world.producer, world.db = producer, db
+    record_placement_job(world, world.base, 42)
+    yield world
+    db.close()
+
+
+def record_placement_job(world, base, job_id):
+    p, db = land.parity, world.db
+    log = f'data/test-{job_id}.log'
+    folder = (p.work_root() / log).with_suffix('.parity')
+    folder.mkdir()
+    command = f'scripts/dev/placement-parity --head {world.head} --inputs /archive.json'
+    db.execute("""INSERT INTO jobs VALUES (?, ?, ?, 'local', 'local', ?, ?, 'succeeded', 0, 'finished', 0, 0)""",
+               (job_id, command, f'test-{job_id}.service', str(world.producer), log))
+    db.commit()
+    row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+    cases = ''.join(f'<testcase name="{name}"/>' for name in p.ARCHIVE_TESTS)
+    rust = ''.join(f'test {p.RUST_TEST}{name} ... ok\n' for name in p.RUST_CASES)
+    pins = {name: ('Reader pins ' + json.dumps(ref)).encode()
+            for name, ref in zip(p.OUTPUTS[:2], p.archive_spec()['batches'], strict=True)}
+    outputs = {**pins, 'junit.xml': f'<testsuite>{cases}</testsuite>'.encode(), 'rust.txt': rust.encode()}
+    receipt = p.evidence(row, world.head, base, outputs, p.archive_spec(),
+                         json.loads((world.producer / p.LOCK).read_bytes()))
+    for name, data in outputs.items():
+        (folder / name).write_bytes(data)
+    (folder / 'receipt.json').write_bytes(receipt)
+    folder.with_suffix('.log').write_text(p.marker(receipt))
+    world.evidence = folder
+
+
+@pytest.mark.parametrize('mode', ['branch', 'pr'])
+def test_landing_verifies_candidate_in_separate_clean_worktree(placement_world, mode):
+    world = placement_world
+    assert (run_branch(world, no_pr=True) if mode == 'branch' else run(world)) == 0
+    assert link(world.local) == link(world.remote) == world.head
+
+
+@pytest.mark.parametrize('damage', ['host', 'missing', 'dirty', 'moved', 'different-repo', 'retry', 'scope', 'evidence'])
+def test_landing_refuses_before_staging(placement_world, monkeypatch, damage, capsys):
+    world = placement_world
+    if damage == 'host':
+        monkeypatch.setattr(land.parity, 'coordinator', lambda: False)
+    elif damage == 'missing':
+        git(world.clone, 'worktree', 'remove', str(world.producer))
+    elif damage == 'dirty':
+        (world.producer / 'unexpected').write_text('dirty')
+    elif damage == 'moved':
+        git(world.producer, 'checkout', '-q', '--detach', world.base)
+    elif damage == 'different-repo':
+        # Same path and same commit, different Git common directory.
+        git(world.clone, 'worktree', 'remove', str(world.producer))
+        git(world.work, 'clone', '-q', str(world.work), str(world.producer))
+        assert git(world.producer, 'rev-parse', 'HEAD') == world.head
+    elif damage == 'retry':
+        world.db.execute("UPDATE jobs SET status='running', exit_code=NULL")
+        world.db.commit()
+    elif damage == 'scope':
+        receipt = world.evidence / 'receipt.json'
+        modified = {**json.loads(receipt.read_bytes()), 'scope': 'cutover'}
+        data = json.dumps(modified, sort_keys=True, separators=(',', ':')).encode()
+        receipt.write_bytes(data)
+        world.evidence.with_suffix('.log').write_text(land.parity.marker(data))
+    else:
+        (world.evidence / 'receipt.json').unlink()
+    monkeypatch.setattr(land, 'stage', lambda *a: pytest.fail('staged before parity verification'))
+    assert run(world) == 2
+    assert run_branch(world, no_pr=True, dry_run=True) == 2
+    assert 'raptor' in capsys.readouterr().err
+    assert not world.merged and git(world.origin, 'rev-parse', 'dev') == world.base
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+@pytest.mark.parametrize('mode', ['branch', 'pr'])
+def test_landing_rechecks_after_staging(placement_world, monkeypatch, mode):
+    world = placement_world
+    stage = land.stage
+
+    def changed(*args):
+        stage(*args)
+        (world.evidence / 'rust.txt').write_text('changed')
+
+    monkeypatch.setattr(land, 'stage', changed)
+    assert (run_branch(world, no_pr=True) if mode == 'branch' else run(world)) == 2
+    assert not world.merged and git(world.origin, 'rev-parse', 'dev') == world.base
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+def test_placement_branch_lease_rejects_fast_forward_race_then_recovers(placement_world, monkeypatch, capsys):
+    world = placement_world
+    # The competing update is already an ancestor of the candidate. An ordinary
+    # fast-forward push would succeed, so only the exact base lease protects it.
+    advanced = git(world.clone, 'rev-parse', f'{world.head}~2')
+    assert git(world.clone, 'rev-parse', f'{advanced}^') == world.base
+    assert git(world.clone, 'remote', 'get-url', '--push', 'origin') == str(world.origin)
+    attempts = []
+    real_run = land.subprocess.run
+
+    def race(cmd, *args, **kwargs):
+        if cmd[:4] != ['git', '-C', str(world.clone), 'push']:
+            return real_run(cmd, *args, **kwargs)
+        expected = advanced if attempts else world.base
+        assert f'--force-with-lease=refs/heads/dev:{expected}' in cmd
+        if not attempts:
+            # Mutate the temporary bare origin after the final parity recheck.
+            git(world.origin, 'update-ref', 'refs/heads/dev', advanced, world.base)
+        result = real_run(cmd, *args, **kwargs)
+        attempts.append(result.returncode)
+        return result
+
+    monkeypatch.setattr(land.subprocess, 'run', race)
+    assert run_branch(world, no_pr=True) == 2
+    assert 'concurrently' in capsys.readouterr().err
+    assert len(attempts) == 1 and attempts[0] != 0
+    assert git(world.clone, 'rev-parse', 'origin/dev') == advanced
+    # The candidate HEAD has not changed. Its earlier receipt still belongs
+    # to the old base, so the next attempt must stop before another push.
+    assert run_branch(world, no_pr=True) == 2
+    assert 'placement parity missing or invalid' in capsys.readouterr().err
+    assert len(attempts) == 1 and git(world.origin, 'rev-parse', 'dev') == advanced
+    for builds in (world.local, world.remote):
+        assert link(builds) == 'a' * 40 and link(builds, 'v4-placement-inputs') == 'b' * 40
+
+    record_placement_job(world, advanced, 43)
+    assert run_branch(world, no_pr=True) == 0
+    assert len(attempts) == 2 and attempts[1] == 0
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head and link(builds, 'v4-placement-inputs') == 'b' * 40
+
+
+@pytest.mark.parametrize('failure', ['moved', 'missing', 'timeout', 'ambiguous'])
+def test_placement_pr_checks_remote_dev_before_merge(placement_world, monkeypatch, failure, capsys):
+    world = placement_world
+    real_git = land.git
+    stage = land.stage
+    staged = []
+
+    def stage_then_race(*args):
+        stage(*args)
+        staged.append(True)
+        if failure == 'moved':
+            git(world.origin, 'update-ref', 'refs/heads/dev', world.head)
+
+    def probe(*args, **kwargs):
+        if args[0] == 'ls-remote':
+            assert kwargs['timeout'] == 60
+            assert staged and args[1:] == ('--exit-code', '--refs', 'origin', 'refs/heads/dev')
+            if failure == 'missing':
+                raise land.Refused('ref missing')
+            if failure == 'timeout':
+                raise subprocess.TimeoutExpired('git', 1)
+            if failure == 'ambiguous':
+                return f'{world.base}\trefs/heads/dev\n{world.head}\trefs/heads/dev'
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(land, 'stage', stage_then_race)
+    monkeypatch.setattr(land, 'git', probe)
+    assert run(world) == 2
+    assert 'remote dev' in capsys.readouterr().err
+    assert staged and not world.merged and git(world.clone, 'rev-parse', 'origin/dev') == world.base
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+@pytest.mark.parametrize('contents', [None, b'{invalid'])
+def test_unrelated_landing_never_reads_local_parity_manifest(world, monkeypatch, contents):
+    # Import the module afresh to catch reads during land-pr startup as well.
+    original = Path.read_bytes
+    manifest = ROOT / land.parity.MANIFEST
+
+    def broken(path):
+        if path == manifest:
+            if contents is None:
+                raise FileNotFoundError(path)
+            return contents
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', broken)
+    spec = importlib.util.spec_from_file_location('fresh_parity', land.parity.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises((FileNotFoundError, json.JSONDecodeError)):
+        module.archive_spec()
+    monkeypatch.setattr(land, 'parity', module)
+    assert run(world) == 0
+
+
+def test_placement_landing_uses_only_candidate_manifest(placement_world, monkeypatch):
+    world = placement_world
+    monkeypatch.setattr(land.parity, 'archive_spec', lambda: pytest.fail('read coordinator manifest'))
+    assert run(world, dry_run=True) == 0
+    real_git = land.git
+
+    def invalid_candidate(*args):
+        if args == ('show', f'{world.head}:{land.parity.MANIFEST}'):
+            return '{invalid'
+        return real_git(*args)
+
+    monkeypatch.setattr(land, 'git', invalid_candidate)
+    assert run(world) == 2
+    assert not world.merged and git(world.origin, 'rev-parse', 'dev') == world.base
+
+
+def test_placement_lost_acknowledgements_recover_without_republishing(placement_world, capsys):
+    world = placement_world
+    v4 = publish(world.local / 'v4-placement-inputs', world.head, world.head)
+    options = dict(no_pr=True, v4_publication=world.head, v4_inputs_sha256=v4)
+
+    class DropAfterSuccess(FakeRemote):
+        interrupt = 'install'
+        copies = []
+
+        def copy(self, source, destination):
+            self.copies.append(source.parent.name)
+            super().copy(source, destination)
+
+        def run(self, argv, stdin):
+            reply = super().run(argv, stdin)
+            if argv[2] == self.interrupt:
+                assert reply.returncode == 0 and json.loads(reply.stdout)['ok'] is True
+                self.interrupt = None
+                return subprocess.CompletedProcess(argv, 255, reply.stdout, 'connection lost')
+            return reply
+
+    remote = DropAfterSuccess()
+    world.hosts[1].transport = remote
+    assert run_branch(world, **options) == 2
+    assert 'install failed (exit 255)' in capsys.readouterr().err
+    assert git(world.origin, 'rev-parse', 'dev') == world.base
+    assert sha256(world.remote / 'placement-inputs' / world.head / 'INPUTS.json') == world.candidate
+    assert remote.copies == ['placement-inputs']
+    for builds in (world.local, world.remote):
+        assert link(builds) == 'a' * 40 and link(builds, 'v4-placement-inputs') == 'b' * 40
+        assert not list(builds.glob('*/.*tmp-*'))
+
+    # Ready bytes cannot stand in for the reviewed parity receipt on retry.
+    (world.evidence / 'rust.txt').write_text('stale')
+    assert run_branch(world, **options) == 2
+    assert 'placement parity missing or invalid' in capsys.readouterr().err
+    assert git(world.origin, 'rev-parse', 'dev') == world.base
+    assert remote.copies == ['placement-inputs']
+
+    record_placement_job(world, world.base, 43)
+    remote.interrupt = 'flip'
+    assert run_branch(world, **options) == 3
+    err = capsys.readouterr().err
+    assert 'flip failed (exit 255)' in err and '--resume-promotion' in err
+    assert f'--v4-publication {world.head} --v4-inputs-sha256 {v4}' in err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    assert link(world.local, 'v4-placement-inputs') == world.head
+    assert link(world.remote, 'v4-placement-inputs') == 'b' * 40
+
+    # A resume must verify both installed publications before changing links.
+    staged = world.remote / 'v4-placement-inputs' / world.head / 'INPUTS.json'
+    original = staged.read_bytes()
+    staged.write_bytes(original + b' ')
+    assert run_branch(world, resume_promotion=True, **options) == 2
+    assert 'INPUTS.json sha256' in capsys.readouterr().err
+    assert link(world.remote, 'v4-placement-inputs') == 'b' * 40
+    staged.write_bytes(original)
+    for _ in range(2):
+        assert run_branch(world, resume_promotion=True, **options) == 0
+        assert git(world.origin, 'rev-parse', 'dev') == world.head
+        for builds in (world.local, world.remote):
+            for store, digest in [('placement-inputs', world.candidate), ('v4-placement-inputs', v4)]:
+                assert link(builds, store) == world.head
+                assert sha256(builds / store / 'current/INPUTS.json') == digest
+    assert remote.copies == ['placement-inputs', 'v4-placement-inputs']
+
+
+def test_placement_copy_timeout_preserves_original_failure(world, capsys):
+    class TimeoutRemote(FakeRemote):
+        def copy(self, source, destination):
+            super().copy(source, destination)
+            raise subprocess.TimeoutExpired('rsync', 7200)
+
+        def run(self, argv, stdin):
+            reply = super().run(argv, stdin)
+            if argv[2] == 'discard':
+                raise subprocess.TimeoutExpired('ssh', 1800)
+            return reply
+
+    world.hosts[1].transport = TimeoutRemote()
+    assert run(world) == 2
+    err = capsys.readouterr().err
+    assert 'rsync' in err and 'discard transport failed' in err
+    assert not world.merged and not list(world.remote.glob('*/.*tmp-*'))
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+@pytest.mark.parametrize('output', ['', 'truncated', 'null', '{}', '{"ok":"false"}'])
+def test_placement_transport_requires_unambiguous_status(world, monkeypatch, output):
+    remote = world.hosts[1]
+    monkeypatch.setattr(remote.transport, 'run', lambda *args: subprocess.CompletedProcess([], 0, output, ''))
+    with pytest.raises(land.Refused, match='maxq: install returned invalid'):
+        remote.op('install', 'staging', 'final')

@@ -3,6 +3,9 @@
 
   scripts/dev/prune-placement-inputs [--delete] [--keep-newest 10] [--root DIR]
 
+During the placement migration all generations are frozen. --delete does
+nothing until rollback closes and a dedicated collector takes over.
+
 Stores: ROOT/builds/placement-inputs and ROOT/builds/v4-placement-inputs. A
 publication is a real directory directly in a store that holds INPUTS.json;
 every other entry (staging, logs, expect files, caches) is left alone, and
@@ -292,6 +295,9 @@ def main(argv=None):
 
 def run(root, args, *, now_utc=None):
     start_dt = GC.utc_now(now_utc)
+    if GC.PLACEMENT_MIGRATION_FREEZE:
+        log('placement migration freeze: keeping all legacy and grouped publications')
+        return 0
     references, error = gather(root, now_utc=start_dt)
     gathered = time.time()
     if references is None:

@@ -1,4 +1,5 @@
 //! Published placement-input provenance and checksum validation.
+pub mod grouped;
 use serde_json::Value;
 use std::fs;
 

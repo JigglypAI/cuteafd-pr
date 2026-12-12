@@ -78,6 +78,8 @@ def names(publications):
 
 
 def run(cache, monkeypatch, *args, heads=None, mounts=None):
+    # Exercise legacy pruning separately, without exposing an override on the CLI.
+    monkeypatch.setattr(prune.GC, 'PLACEMENT_MIGRATION_FREEZE', False)
     monkeypatch.setattr(prune, 'open_pr_commits', lambda repository=prune.REPOSITORY: heads)
     monkeypatch.setattr(prune.GC, 'docker_mounts', lambda: mounts)
     monkeypatch.setattr(prune.GC, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
@@ -180,3 +182,11 @@ def test_truncated_pr_history_and_corrupt_pins_fail_closed(cache, monkeypatch):
     assert len([s for s in (sha(3), sha(4), sha(8)) if (store / s).is_dir()]) == 2
     mid_log = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
     assert len(mid_log) == 1 and 'ABORTED exit=2' in mid_log[0] and 'deleted=1/3' in mid_log[0]
+
+
+def test_migration_freezes_legacy_before_first_group_or_set(cache, monkeypatch, capsys):
+    monkeypatch.setattr(prune, 'gather', lambda *_a, **_kw: pytest.fail('pruning during freeze'))
+    before = set((cache / 'builds').rglob('*'))
+    assert prune.main(['--root', str(cache), '--keep-newest', '0', '--delete']) == 0
+    assert 'migration freeze' in capsys.readouterr().err
+    assert before == set((cache / 'builds').rglob('*'))

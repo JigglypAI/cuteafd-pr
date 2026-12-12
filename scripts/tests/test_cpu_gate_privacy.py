@@ -257,6 +257,7 @@ class Sandbox:
         self.root, self.repo, self.builds = root, root / 'repo', root / 'builds'
         self.folders = {'CUTEAFD_CACHE_ROOT': str(root / 'caches'), 'CUTEAFD_BUILD_ROOT': str(self.builds)}
         for relative in ('scripts/dev/cpu-gate', 'scripts/dev/gate-requirements.txt', 'scripts/lib/cuteafd_paths.py',
+                         'scripts/lib/placement_parity_receipt.py', 'scripts/lib/placement_groups/__init__.py',
                          'scripts/lib/gate_privacy.py', 'scripts/hw/peerswarm_resource.py',
                          'scripts/build/compiler-cache.sh', 'rust/.config/nextest.toml'):
             (self.repo / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +269,7 @@ class Sandbox:
             subject.write_text(text.replace(old, new))
         for stub in ('assert-build-filesystem.py', 'verify-sparkinfer-source.py'):
             _write(self.repo / 'scripts/build' / stub, '')
+        _write(self.repo / '.gitignore', '__pycache__/\n')
         _write(self.repo / 'peerswarm.toml', '')
         _write(self.repo / 'scripts/lib/placement_publications.py', PUBLICATIONS)
         _write(self.repo / 'pytest.ini', f'[pytest]\naddopts = {addopts}\n')
@@ -282,9 +284,13 @@ class Sandbox:
             (root / directory).mkdir(parents=True)
         (root / 'caches/gate-venv').symlink_to(sys.prefix)
         _write(root / 'peerswarm-fake', FAKE_PEERSWARM.replace('LIMIT', repr(limit)), 0o755)
-        for command in (['init', '-q'], ['add', '.'],
-                        ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'probe']):
+        commit = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm']
+        for command in (['init', '-q'], ['add', '.'], [*commit, 'probe'],
+                        ['update-ref', gate.parity.ORIGIN, 'HEAD'], [*commit, 'unrelated', '--allow-empty']):
             subprocess.run(['git', '-C', str(self.repo), *command], check=True, capture_output=True, env=self.settings({}))
+
+        self.merge_base = subprocess.check_output(
+            ['git', '-C', str(self.repo), 'merge-base', 'origin/dev', 'HEAD'], text=True).strip()
 
     def settings(self, extra):
         # The unprotected copies add no system folders, and the tool check would stop them.
@@ -296,6 +302,7 @@ class Sandbox:
     def run(self, *arguments, extra=FAKE_SETTINGS, jobs=2, planners=False):
         """Run the gate and collect every place its output can go."""
         command = [sys.executable, str(self.repo / 'scripts/dev/cpu-gate'), '--task', 't', '--jobs', str(jobs),
+                   '--placement-merge-base', self.merge_base,
                    *([] if planners else ['--skip-live-planners']), *arguments]
         done = subprocess.run(command, env=self.settings(extra), capture_output=True, timeout=240, cwd=self.repo)
         task = self.builds / 't'
@@ -349,6 +356,18 @@ def test_own_value():
 @pytest.mark.parametrize('value', [1, 2], ids=['plain', OWN + ' | `a` - b'])
 def test_case(value): assert value == 1
 '''
+
+
+def test_synced_worker_cli_preserves_raptor_base_across_clean_restart(tmp_path):
+    # Run the real gate parser and privacy restart as a worker with no remote
+    # tracking branch. The dispatcher supplied the merge base before sync.
+    worker = Sandbox(tmp_path, changes=(('import placement_parity_receipt as parity  # noqa: E402',
+                                        'import placement_parity_receipt as parity\nparity.coordinator = lambda: False'),))
+    subprocess.run(['git', '-C', str(worker.repo), 'update-ref', '-d', gate.parity.ORIGIN], check=True)
+    worker.run('--scripts', 'scripts/tests/test_probe.py::test_fine', jobs=1)
+    assert worker.code == 0 and worker.record['verdict'] == 'pass'
+    assert worker.record['suites'][0]['passed'] == 1
+    check_clean(worker)
 
 
 def test_failed_suite_private_vs_shared_output_canary(tmp_path):

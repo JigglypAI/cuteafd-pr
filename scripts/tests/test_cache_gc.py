@@ -1,6 +1,7 @@
 """scripts/dev/cache-gc: idle selection and the mount/process/lock safety rules."""
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -575,6 +576,7 @@ t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
 gc_mod.docker_mounts = lambda: []
 gc_mod.process_paths = lambda r, ignore_own_cmdline=False: ([], 0)
 gc_mod.held_lock_inodes = lambda: set()
+prune_mod.GC.PLACEMENT_MIGRATION_FREEZE = False  # exercise legacy grace logic
 prune_mod.open_pr_commits = lambda repository=prune_mod.REPOSITORY: {{}}
 prune_mod.GC.docker_mounts = lambda: []
 prune_mod.GC.process_paths = lambda r, ignore_own_cmdline=False: ([], 0)
@@ -1546,3 +1548,112 @@ def test_single_host_prune_empty_preserves_empty_dirs_inside_kept_wip_layouts(tm
     assert staging_tmp.is_dir()
     assert _release_wip_tree_digest(kept_mounted) == digest_mounted_before
     assert _release_wip_tree_digest(kept_recent) == digest_recent_before
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_migration_freeze_covers_subtrees_and_external_evidence(cache, tmp_path, pending):
+    builds = cache / 'builds'
+    for store in gc.PLACEMENT_ROOTS:
+        path = builds / store / 'head/tmp'
+        if store == 'placement-sets':
+            path = builds / store / 'staging/active'
+        make(path / 'data')
+        backdate(builds / store)
+        for multi in (False, True):
+            with pytest.raises(PermissionError, match='hard_protected'):
+                gc._relative_candidate_parts(path, cache, allow_multihost_roots=multi)
+
+    worker = make(builds / 'renamed/worker/PROGRAMS.json')
+    backdate(worker.parents[1])
+    key = 'd' * 32
+    metadata = make(builds / 'placement-sets/sets' / ('.pending-x' if pending else key) / 'SET.json')
+    metadata.write_text(json.dumps({
+        'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'f' * 40,
+        'pmul_aot_inputs': {
+            'sm120': 'a' * 64, 'sm121': 'b' * 64,
+            'worker_union': hashlib.sha256(worker.read_bytes()).hexdigest(),
+        },
+    }))
+    writer = make(metadata.parent.parent / f'.{key}.lock')
+    abandoned = metadata.parent.parent / '.pending-abandoned'
+    abandoned.mkdir()
+    make(metadata.parent.parent / '.pending-partial/SET.json')
+    backdate(builds / 'placement-sets')
+    result = run_script(cache, path=fake_docker(tmp_path, []))
+    assert '.pending-abandoned age=' in result.stderr
+    assert '.pending-partial age=' in result.stderr
+    assert 'frozen placement + pmul399-* allocated=' in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert not (builds / 'idle').exists()
+    assert writer.is_file() and abandoned.is_dir() and metadata.is_file() and worker.is_file()
+    for store in gc.PLACEMENT_ROOTS:
+        assert list((builds / store).rglob('data'))
+
+
+@pytest.mark.parametrize('content', [b'{}', b'{"schema":2}', b'{"schema":1,"schema":2}', None])
+@pytest.mark.parametrize('name', ['c' * 32, '.pending-x'])
+def test_unknown_set_evidence_aborts_before_sweeping(cache, tmp_path, content, name):
+    metadata = cache / 'builds/placement-sets/sets' / name / 'SET.json'
+    metadata.parent.mkdir(parents=True)
+    if content is None:
+        metadata.symlink_to(tmp_path / 'missing')
+    else:
+        metadata.write_bytes(content)
+    result = run_script(cache, path=fake_docker(tmp_path, []))
+    assert result.returncode == 2, result.stderr
+    assert 'frozen placement references' in result.stderr
+    assert metadata.parent.is_dir() and (cache / 'builds/idle').exists()
+
+
+@pytest.mark.parametrize('content', [b'', b'{"schema":', b'{"name":"\xe2'])
+def test_only_pending_marker_can_be_incomplete(cache, content):
+    builds = cache / 'builds'
+    pending = builds / 'placement-sets/sets/.pending-x'
+    make(pending / 'SET.json').write_bytes(content)
+    warnings = []
+    assert gc._sealed_set_references(builds, warnings.append) == (set(), {})
+    assert len(warnings) == 1 and '.pending-x age=' in warnings[0]
+    pending.rename(pending.with_name('a' * 32))
+    with pytest.raises(gc.LivenessError):
+        gc._sealed_set_references(builds)
+
+
+def test_pending_marker_requires_complete_pmul_identity(cache):
+    builds = cache / 'builds'
+    make(builds / 'placement-sets/sets/.pending-x/SET.json').write_text(json.dumps({
+        'schema': 1, 'required_features': [], 'set_xxh128': 'a' * 32, 'revision': 'f' * 40,
+        'pmul_aot_inputs': {'sm120': 'a' * 64},
+    }))
+    with pytest.raises(gc.LivenessError, match='incomplete PMUL identity'):
+        gc._sealed_set_references(builds)
+
+
+def test_pending_rename_before_open_rechecks_sealed_identity(cache, monkeypatch):
+    builds = cache / 'builds'
+    pending = builds / 'placement-sets/sets/.pending-x'
+    key = 'a' * 32
+    make(pending / 'SET.json').write_text(json.dumps({
+        'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'f' * 40,
+        'pmul_aot_inputs': {'sm120': 'a' * 64, 'sm121': 'b' * 64, 'worker_union': 'c' * 64},
+    }))
+    original = os.open
+
+    def publish(path, *args, **kwargs):
+        if path == pending:
+            pending.rename(pending.with_name(key))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', publish)
+    revisions, evidence = gc._sealed_set_references(builds)
+    assert revisions == {'f' * 40}
+    assert 'c' * 64 in evidence
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize('free', [9, 10])
+def test_frozen_usage_warns_below_ten_percent(cache, monkeypatch, free):
+    usage = gc.shutil.disk_usage(cache)
+    monkeypatch.setattr(gc.shutil, 'disk_usage', lambda _: usage._replace(total=100, free=free))
+    warnings = []
+    assert f'free={free}.0%' in gc._frozen_usage(cache, warnings.append)
+    assert bool(warnings) == (free < 10)

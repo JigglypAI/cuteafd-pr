@@ -913,10 +913,30 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
     assert all(e['actor'] == 'agy' for e in audit_events)
 
 
-def test_placement_current_staging_pmul_no_blanket_exclusion_and_hard_protections(cluster):
+def test_placement_migration_freezes_current_staging_pmul_and_both_generations(cluster):
     raptor_cache = cluster['raptor_cache']
     maxq_cache = cluster['remote_caches']['maxq']
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_p', cluster['tmp'] / 'dk_p.json', [])
+
+    shared = 'a' * 32
+    for root in (raptor_cache, maxq_cache):
+        group = root / 'builds/placement-groups/shared-core' / shared
+        _make_file(group / 'GROUP.json')
+        _backdate_tree(root / 'builds/placement-groups')
+    set_root = raptor_cache / 'builds/placement-sets'
+    for key in ('b' * 32, 'c' * 32):
+        metadata = {
+            'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'a' * 40,
+            'groups': [['shared-core', 'draft', shared, 'd' * 32]],
+            'pmul_aot_inputs': {},
+        }
+        _make_file(set_root / 'sets' / key / 'SET.json', content=json.dumps(metadata).encode())
+    (set_root / 'current').symlink_to('sets/' + 'c' * 32)
+    _make_file(set_root / 'refs/runs/active')
+    _make_file(set_root / 'transactions/incomplete.json')
+    _backdate_tree(set_root)
+    _make_file(maxq_cache / 'builds/fork-aaaaaaaa/artifact')
+    _backdate_tree(maxq_cache / 'builds/fork-aaaaaaaa')
 
     pmul_manifest_bytes = b'{"role":"sm121","version":1}\n'
     pmul_sha = hashlib.sha256(pmul_manifest_bytes).hexdigest()
@@ -1020,9 +1040,12 @@ def test_placement_current_staging_pmul_no_blanket_exclusion_and_hard_protection
         docker_bin=str(fake_dk),
     )
     assert ec_nopr == 0
+    human = mh.format_human_report(rep_nopr)
+    assert 'placement=frozen (#670)' in human and 'open_pr_check=' not in human
+    assert human.count('frozen placement + pmul399-* allocated=') >= 2
     raptor_nopr_rels = {c['rel'] for c in rep_nopr['hosts'][0]['candidates']}
     assert 'builds/placement-inputs/cand-batch1-old' not in raptor_nopr_rels
-    assert 'builds/placement-inputs/staging-cand-old' in raptor_nopr_rels
+    assert 'builds/placement-inputs/staging-cand-old' not in raptor_nopr_rels
 
     ec, _rep = mh.run_multihost_gc(
         cache_root=raptor_cache,
@@ -1055,16 +1078,23 @@ def test_placement_current_staging_pmul_no_blanket_exclusion_and_hard_protection
     assert (raptor_cache / 'builds/rollout-backups/backup3/data').exists()
     assert (raptor_cache / 'kache/x86_64/entry').exists()
 
-    assert not (raptor_cache / 'builds/pmul399-expired9').exists()
-    assert not (raptor_cache / 'builds/placement-inputs/staging-cand-old').exists()
-    assert not (raptor_cache / 'builds/v4-placement-inputs/staging-v4-old').exists()
-    assert not (raptor_cache / 'builds/placement-inputs/cand-batch1-old').exists()
-    assert not (raptor_cache / 'builds/v4-placement-inputs/cand-v4-old').exists()
+    for root in (raptor_cache, maxq_cache):
+        assert (root / 'builds/placement-groups/shared-core' / shared / 'GROUP.json').is_file()
+    assert (maxq_cache / 'builds/fork-aaaaaaaa/artifact').is_file()
+    assert (set_root / 'refs/runs/active').is_file()
+    assert (set_root / 'transactions/incomplete.json').is_file()
+    assert (set_root / 'current').is_symlink()
+    assert len(list(set_root.glob('sets/*/SET.json'))) == 2
+    assert (raptor_cache / 'builds/pmul399-expired9').exists()
+    assert (raptor_cache / 'builds/placement-inputs/staging-cand-old').exists()
+    assert (raptor_cache / 'builds/v4-placement-inputs/staging-v4-old').exists()
+    assert (raptor_cache / 'builds/placement-inputs/cand-batch1-old').exists()
+    assert (raptor_cache / 'builds/v4-placement-inputs/cand-v4-old').exists()
     assert not (raptor_cache / 'builds/dev-targets/old-hash').exists()
 
     assert (maxq_cache / 'builds/placement-inputs/cand-maxq-cur/INPUTS.json').exists()
     assert (maxq_cache / 'builds/wip-remote-pinned').exists()
-    assert not (maxq_cache / 'builds/placement-inputs/staging-cand-maxq-abandoned').exists()
+    assert (maxq_cache / 'builds/placement-inputs/staging-cand-maxq-abandoned').exists()
     assert not (maxq_cache / 'targets/old-cargo-target').exists()
     assert not (maxq_cache / 'tmp/old-tmp-dir').exists()
 

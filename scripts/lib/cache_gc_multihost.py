@@ -2087,12 +2087,9 @@ def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None
 
 
 def _collect_coordinator_placement_metadata(cache_root: Path) -> tuple[set[str], dict[str, str]]:
-    """Read coordinator current/INPUTS.json revisions & pmul sha256s (fail closed: I5)."""
-    revs: set[str] = set()
-    shas: dict[str, str] = {}
+    """Propagate frozen sets and legacy current revisions and PMUL evidence to each host."""
     builds_dir = cache_root / 'builds'
-    if not builds_dir.is_dir():
-        return revs, shas
+    revs, shas = host_agent._sealed_set_references(builds_dir)
     for store_name in host_agent.PLACEMENT_STORES:
         store_dir = builds_dir / store_name
         if not store_dir.exists() and not store_dir.is_symlink():
@@ -2979,10 +2976,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     )
     pins_active = report.get('coordinator_pins_active')
     pins_str = str(pins_active) if pins_active is not None else 'not inspected'
-    lines.append(
-        f"Coordinator pins: active={pins_str} | "
-        f"open_pr_check={'ok (' + str(report['open_pr_commits_count']) + ' commits)' if report['open_pr_commits_count'] is not None else 'UNAVAILABLE (placement publications fail-closed kept)'}"
-    )
+    lines.append(f"Coordinator pins: active={pins_str} | placement=frozen (#670)")
     scan_failures = liveness_info.get('script_scan_failures') or []
     if scan_failures:
         lines.append(
@@ -3041,6 +3035,8 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             names = ', '.join(f"{s['name']}({s['status']})" for s in serving[:8])
             more = f' (+{len(serving) - 8} more)' if len(serving) > 8 else ''
             lines.append(f"  protected serving containers ({len(serving)}): {names}{more}")
+        if h.get('frozen_usage'):
+            lines.append(f"  {h['frozen_usage']}")
         for w in (h.get('warnings') or []):
             lines.append(f"  WARNING: {w}")
 
@@ -3456,8 +3452,8 @@ def run_multihost_gc(
     if repo_si_rev:
         active_sparkinfer_revs.add(repo_si_rev)
 
-    if no_placement_prune:
-        open_pr_commits: dict[str, int] | None = {}
+    if host_agent.PLACEMENT_MIGRATION_FREEZE or no_placement_prune:
+        open_pr_commits: dict[str, int] | None = None
     else:
         loader = pr_commits_loader or query_open_pr_commits
         open_pr_commits = loader()
@@ -3570,7 +3566,7 @@ def run_multihost_gc(
             'now_utc': now_iso,
             'older_than_hours': older_than_hours,
             'keep_newest_placements': keep_newest_placements,
-            'no_placement_prune': no_placement_prune,
+            'no_placement_prune': host_agent.PLACEMENT_MIGRATION_FREEZE or no_placement_prune,
             'cache_root': host_cache_root,
             'work_gc_lock_path': str(inventory.state_dir / 'work' / 'gc.lock') if spec.is_local else None,
             'expected_cache_root': expected_cache_root,

@@ -21,7 +21,9 @@ any failure:
    in --branch mode: BRANCH resolves to HEAD (matching --sha if given), contains
    origin/dev, and has commits ahead of origin/dev (or equals origin/dev when
    --resume-promotion is passed to finish an interrupted promotion);
-2. HEAD's own placement-input fingerprints (fork pin, tree hash and export source
+2. changes to grouped placement pass the raptor job and retained evidence
+   checks for the fetched commit before staging and again before landing.
+   HEAD's own placement-input fingerprints (fork pin, tree hash and export source
    hashes, computed by HEAD's own exporter code from `git archive HEAD`) either
    equal the store's current publication or equal the named publication;
 3. each named publication is a real directory of its store, its engine_commit is
@@ -31,6 +33,9 @@ any failure:
 4. every --host (default maxq) holds the same publication with the same bytes:
    a missing one is rsynced into STORE/.NAME.tmp-*, verified, then renamed.
 
+Prefer branch mode for grouped placement changes. Its lease guards the base
+atomically. In PR mode land-pr checks remote dev immediately before the merge,
+but GitHub only pins the head, so keep the merge queue serialized.
 In PR mode it sends a synchronous GitHub merge request pinned to the head SHA and
 checks the merge commit's parents are exactly (old dev, SHA). In --branch mode
 it attempts a best-effort GitHub PR (unless --no-pr; any gh failure/offline
@@ -74,6 +79,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import github_pr_proof as pr_proof  # noqa: E402
+import placement_parity_receipt as parity  # noqa: E402
 REPOSITORY = 'tpurtell/cuteafd'
 BASE = 'dev'
 BUILDS = cuteafd_paths.builds_root(REPO)
@@ -170,8 +176,8 @@ def log(message):
     print(f'land-pr: {message}', file=sys.stderr, flush=True)
 
 
-def git(*args):
-    result = subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=True, timeout=600)
+def git(*args, timeout=600):
+    result = subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise Refused(f'git {" ".join(args[:2])} failed: {(result.stderr or result.stdout).strip()[-300:]}')
     return result.stdout.strip()
@@ -215,12 +221,21 @@ class Host:
 
     def op(self, *args):
         transport = self.transport
-        result = transport.run([transport.python, '-', *map(str, args)], OPS)
+        try:
+            result = transport.run([transport.python, '-', *map(str, args)], OPS)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Refused(f'{self.name}: {args[0]} transport failed: {error}') from None
+        # A dropped connection may deliver a success reply before reporting
+        # failure. Retry through stage/readback, never trust that reply alone.
+        if result.returncode:
+            raise Refused(f'{self.name}: {args[0]} failed (exit {result.returncode}): '
+                          f'{(result.stderr or result.stdout).strip()[-300:]}')
         try:
             reply = json.loads(result.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
-            raise Refused(f'{self.name}: {args[0]} failed (exit {result.returncode}): '
-                          f'{(result.stderr or result.stdout).strip()[-300:]}')
+            raise Refused(f'{self.name}: {args[0]} returned invalid JSON') from None
+        if not isinstance(reply, dict) or type(reply.get('ok')) is not bool:
+            raise Refused(f'{self.name}: {args[0]} returned invalid status')
         return reply
 
 
@@ -855,7 +870,10 @@ def stage(hosts, targets, dry_run):
             temporary = final.parent / f'.{target.name}.tmp-{uuid.uuid4().hex[:8]}'
             log(f'copying {STORES[target.kind]}/{target.name} to {host.name}:{temporary}')
             try:
-                host.transport.copy(local.store(target.kind) / target.name, temporary)
+                try:
+                    host.transport.copy(local.store(target.kind) / target.name, temporary)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise Refused(f'{host.name}: copy to {temporary} failed: {error}') from None
                 reply = verify_on(host, target, temporary)
                 if not reply['ok']:
                     raise Refused(f'{host.name}: copied {temporary} failed verification: {reply["error"]}')
@@ -863,7 +881,10 @@ def stage(hosts, targets, dry_run):
                 if not reply['ok']:
                     raise Refused(f'{host.name}: {reply["error"]}')
             except BaseException:
-                host.op('discard', temporary)
+                try:
+                    host.op('discard', temporary)
+                except Refused as error:
+                    log(f'warning: could not clean up {temporary}: {error}')
                 raise
 
 
@@ -954,12 +975,42 @@ def resume_command_hint(planned, args):
     return shlex.join(parts)
 
 
+def check_placement_parity(planned, *, before_pr_merge=False):
+    # Compare immutable commits, independent of the coordinator working tree.
+    # A promotion retry has no new commits and no remaining ref mutation.
+    if planned.resume_promotion or not git('diff', '--no-renames', '--name-only',
+                                           planned.base, planned.head, '--', *parity.PATHS):
+        return
+    if not parity.coordinator():
+        raise Refused('grouped placement changes must land on raptor')
+    if git('rev-parse', parity.ORIGIN) != planned.base:
+        raise Refused('origin/dev changed during placement parity verification')
+    try:
+        receipt = json.loads(parity.authoritative(git, planned.head))
+        if receipt['archive_revision'] != receipt['active_revision']:
+            log(f"Historical staging replay on {receipt['archive_revision']}. "
+                f"Cutover requires measurements on {receipt['active_revision']}.")
+    except parity.AUTHORITY_ERRORS:
+        raise Refused(f'placement parity missing or invalid for {planned.head}. '
+                      'Check the raptor job, retained outputs and clean producer worktree.') from None
+    if before_pr_merge:
+        ref = f'refs/heads/{BASE}'
+        try:
+            advertised = git('ls-remote', '--exit-code', '--refs', 'origin', ref, timeout=60)
+        except (Refused, OSError, subprocess.SubprocessError):
+            raise Refused(f'cannot verify remote {BASE} before placement PR merge') from None
+        if advertised != f'{planned.base}\t{ref}':
+            raise Refused(f'remote {BASE} no longer matches the verified placement base. '
+                          'Rebase, rerun raptor parity and prefer --branch for an atomic base check.')
+
+
 def land(args, hosts, fingerprints, view, merge_pr,
          create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None):
     pr_url = None
     pending_receipt = None
     try:
         planned = plan(args, hosts[0], fingerprints, view, cleanup_refs=cleanup_refs)
+        check_placement_parity(planned)
         for target in planned.targets:
             log(f'{STORES[target.kind]}: {target.name} ({"named" if target.named else "current, unchanged"}) '
                 f'INPUTS.json {target.inputs_sha256[:12]}')
@@ -1006,6 +1057,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
                 before = expected_pr_before_merge(number, planned)
                 if before is not None and planned.merge_id is not None:
                     record_pr_operation(number, planned.merge_id)
+                check_placement_parity(planned)
                 anchor = before_cas_push(number, before) if before is not None and before[2] is not None else None
                 dev = push_dev(planned)
                 if anchor is not None and planned.mutation is not None:
@@ -1017,6 +1069,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
             before = expected_pr_before_merge(planned.pr, planned)
             if before is not None and planned.merge_id is not None:
                 record_pr_operation(planned.pr, planned.merge_id)
+            check_placement_parity(planned, before_pr_merge=True)
             dev = merge(planned, merge_pr)
             if before is not None and before[2] is not None and planned.mutation is not None:
                 expected, before_issue, snapshot = before

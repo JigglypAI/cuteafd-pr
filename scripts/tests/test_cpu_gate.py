@@ -1,4 +1,5 @@
 """scripts/dev/cpu-gate: verdicts from parsed test summaries, never exit codes alone."""
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sqlite3
 import sys
 import time
 from types import SimpleNamespace
@@ -26,6 +28,8 @@ REAL_PLACEMENT_INPUTS = gate.placement_inputs
 @pytest.fixture(autouse=True)
 def matched_placement_inputs(monkeypatch):
     """Suites under test here are not about placement inputs; test_placement_* use the real resolver."""
+    # Exercise the coordinator path on every test host unless explicitly testing sync.
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: True)
     monkeypatch.setattr(gate, 'placement_inputs', lambda source, env, args: ({'stub': True}, None))
 
 
@@ -2098,6 +2102,8 @@ def test_compile_failure_never_acquires_cpu_gate_lease(tmp_path, monkeypatch, mo
 
     def fake_checked(cmd, **k):
         checked_cmds.append(cmd)
+        if 'for-each-ref' in cmd:
+            return 'refs/remotes/origin/dev'
         return 'a' * 40 if 'rev-parse' in cmd else ''
 
     monkeypatch.setattr(gate, 'checked', fake_checked)
@@ -2180,6 +2186,8 @@ def test_partial_bench_compile_failure_fails_phase_a_without_cpu_gate_lease(tmp_
 
     def fake_checked(cmd, **k):
         checked_cmds.append(cmd)
+        if 'for-each-ref' in cmd:
+            return 'refs/remotes/origin/dev'
         return 'a' * 40 if 'rev-parse' in cmd else ''
 
     monkeypatch.setattr(gate, 'checked', fake_checked)
@@ -2277,6 +2285,8 @@ def test_base_mode_builds_both_sides_in_phase_a_then_shares_one_cpu_gate_lease(t
         if 'worktree' in cmd:
             (tmp_path / 'base-src/rust').mkdir(parents=True, exist_ok=True)
             return ''
+        if 'for-each-ref' in cmd:
+            return 'refs/remotes/origin/dev'
         return 'b' * 40 if 'rev-parse' in cmd else ''
 
     monkeypatch.setattr(gate, 'checked', fake_checked)
@@ -2339,6 +2349,8 @@ def test_base_mode_base_phase_a_compile_failure_never_acquires_cpu_gate_lease(tm
         if 'worktree' in cmd:
             (tmp_path / 'base-src/rust').mkdir(parents=True, exist_ok=True)
             return ''
+        if 'for-each-ref' in cmd:
+            return 'refs/remotes/origin/dev'
         return 'c' * 40 if 'rev-parse' in cmd else ''
 
     monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
@@ -2397,6 +2409,8 @@ def test_run_gate_captures_started_timestamp_before_phase_a_and_phase_b(tmp_path
         events.append(('base_two_phase:end', clock['now']))
         return fake_side_record('a' * 40), fake_side_record('b' * 40)
 
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **kw: 'refs/remotes/origin/dev' if 'for-each-ref' in cmd
+                        else 'a' * 40 if 'rev-parse' in cmd else '')
     monkeypatch.setattr(gate.time, 'strftime', fake_strftime)
     monkeypatch.setattr(gate, 'gate', fake_gate)
     monkeypatch.setattr(gate, '_run_base_two_phase', fake_base_two_phase)
@@ -2553,6 +2567,8 @@ def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tm
 
     def fake_checked(cmd, **k):
         checked_cmds.append(cmd)
+        if 'for-each-ref' in cmd:
+            return 'refs/remotes/origin/dev'
         return 'a' * 40 if 'rev-parse' in cmd else ''
 
     monkeypatch.setattr(gate, 'checked', fake_checked)
@@ -3017,3 +3033,239 @@ def test_pytest_ids_collects_python_tests_with_repo_rootdir(tmp_path, monkeypatc
     assert target_id in cases
     names = gate.privacy.SourceNames([ROOT], cases=cases)
     assert names.identifier(target_id) == target_id
+
+
+@pytest.fixture
+def parity_checkout(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    source.mkdir()
+    builds = tmp_path / 'builds'
+    monkeypatch.setattr(gate, 'BUILDS', builds)
+
+    def git(*cmd):
+        return subprocess.check_output(['git', '-C', str(source), '-c', 'user.name=Test',
+                                        '-c', 'user.email=test@example.org', *cmd], text=True)
+
+    def commit(name):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('test')
+        git('add', name)
+        git('commit', '-qm', name)
+        return git('rev-parse', 'HEAD').strip()
+
+    git('init', '-q', '-b', 'dev')
+    manifest = source / gate.parity.MANIFEST
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes((ROOT / gate.parity.MANIFEST).read_bytes())
+    lock = source / gate.parity.LOCK
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_bytes((ROOT / gate.parity.LOCK).read_bytes())
+    git('add', gate.parity.MANIFEST, gate.parity.LOCK)
+    commit('README.md')
+    git('update-ref', 'refs/remotes/origin/dev', 'HEAD')
+    git('checkout', '-qb', 'task')
+    args = SimpleNamespace(source=source, base=None, task='test', skip_live_planners=False)
+    monkeypatch.setattr(gate, 'publish', lambda record, root: (record['verdict'], ''))
+    monkeypatch.setattr(gate, 'gate', lambda *a, **kw: dict(head=git('rev-parse', 'HEAD').strip(), status='pass'))
+    work = tmp_path / 'work'
+    (work / 'data').mkdir(parents=True)
+    monkeypatch.setattr(gate.parity, 'work_root', lambda: work)
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: True)
+    monkeypatch.setattr(gate.parity, 'ROOT', source)
+    monkeypatch.setenv('PEERSWARM_JOB_UNIT', 'test.service')
+    monkeypatch.setenv('PEERSWARM_JOB_ID', '42')
+    db = sqlite3.connect(work / 'peerswarm.db')
+    db.execute("""CREATE TABLE jobs (id INTEGER PRIMARY KEY, command TEXT, unit_name TEXT,
+                  host TEXT, exec_mode TEXT, workdir TEXT, log_path TEXT, status TEXT, exit_code INTEGER,
+                  finished_at TEXT, cancel_requested INTEGER, terminate_requested INTEGER)""")
+    yield args, git, commit, builds, db
+    db.close()
+
+
+def parity_job(checkout, *, during=lambda: None):
+    args, git, _, _, db = checkout
+    head = git('rev-parse', 'HEAD').strip()
+    command = f'scripts/dev/placement-parity --head {head} --inputs /archive.json'
+    db.execute("""INSERT INTO jobs VALUES (42, ?, 'test.service', 'local', 'local', ?, 'data/test.log',
+                  'running', NULL, NULL, 0, 0)""", (command, str(args.source)))
+    db.commit()
+
+    def outputs():
+        during()
+        p = gate.parity
+        pins = {name: ('Reader pins ' + json.dumps(row)).encode()
+                for name, row in zip(p.OUTPUTS[:2], p.archive_spec()['batches'], strict=True)}
+        cases = ''.join(f'<testcase name="{name}"/>' for name in p.ARCHIVE_TESTS)
+        rust = ''.join(f'test {p.RUST_TEST}{name} ... ok\n' for name in p.RUST_CASES)
+        return {**pins, 'junit.xml': f'<testsuite>{cases}</testsuite>'.encode(), 'rust.txt': rust.encode()}
+
+    log = gate.parity.work_root() / 'data/test.log'
+    with log.open('w') as stream, contextlib.redirect_stdout(stream):
+        gate.parity.publish(git, head, outputs)
+    db.execute("UPDATE jobs SET status='succeeded', exit_code=0, finished_at='finished'")
+    db.commit()
+    return log.with_suffix('.parity')
+
+
+@pytest.mark.parametrize('name', [
+    'scripts/lib/placement_groups/store.py', 'scripts/build/placement-offline.py',
+    'scripts/dev/placement-parity', 'rust/crates/cuteafd-loader/src/plan/inputs/grouped.rs',
+    'rust/crates/cuteafd-loader/src/plan/inputs/grouped/tests.rs', 'scripts/tests/test_kernel_records.py',
+])
+def test_parity_only_for_placement_deltas(parity_checkout, name):
+    args, git, commit, builds, db = parity_checkout
+    commit('unrelated')
+    assert gate.run_gate(args, builds) == 0
+    head = commit(name)
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+    parity_job(parity_checkout)
+    assert gate.run_gate(args, builds) == 0
+    commit('also-unrelated')
+    args.base = head
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+
+
+@pytest.mark.parametrize('column,value', [
+    ('status', 'failed'), ('status', 'running'), ('exit_code', 1), ('host', 'maxq'),
+    ('exec_mode', 'remote'), ('command', 'echo scripts/dev/placement-parity'),
+    ('unit_name', 'other.service'), ('id', 43), ('cancel_requested', 1), ('workdir', '/other'),
+])
+def test_raptor_rejects_advisory_without_matching_job(parity_checkout, column, value):
+    args, git, commit, builds, db = parity_checkout
+    head = commit('scripts/dev/placement-parity')
+    parity_job(parity_checkout)
+    args.placement_advisory = gate.parity.require(git, head)
+    db.execute(f'UPDATE jobs SET {column}=?', (value,))
+    db.commit()
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+
+
+@pytest.mark.parametrize('file', ['baseline.pin', 'candidate.pin', 'junit.xml', 'rust.txt', 'receipt.json', 'log'])
+def test_retained_files_and_log_checked_again_after_gate(parity_checkout, monkeypatch, file):
+    args, git, commit, builds, db = parity_checkout
+    head = commit('scripts/dev/placement-parity')
+    folder = parity_job(parity_checkout)
+    target = folder.with_suffix('.log') if file == 'log' else folder / file
+
+    def changed(*a, **kw):
+        target.write_bytes(b'')
+        return dict(head=head, status='pass')
+
+    monkeypatch.setattr(gate, 'gate', changed)
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+
+
+def test_parity_drift_during_job(parity_checkout):
+    args, git, commit, builds, db = parity_checkout
+    commit('scripts/dev/placement-parity')
+    with pytest.raises(ValueError, match='changed during'):
+        parity_job(parity_checkout, during=lambda: commit('changed'))
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+
+
+def test_parity_uses_origin_over_stale_local_dev(parity_checkout):
+    args, git, commit, builds, db = parity_checkout
+    landed = commit('scripts/build/placement-offline.py')
+    git('update-ref', 'refs/remotes/origin/dev', landed)
+    commit('unrelated')
+    assert gate.run_gate(args, builds) == 0
+
+
+def test_synced_worker_uses_raptor_base_even_with_stale_origin(parity_checkout, monkeypatch):
+    args, git, commit, builds, db = parity_checkout
+    stale = git('rev-parse', 'HEAD').strip()
+    landed = commit('scripts/build/placement-offline.py')
+    git('update-ref', gate.parity.ORIGIN, landed)
+    unrelated = commit('unrelated')
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: False)
+    git('update-ref', gate.parity.ORIGIN, stale)
+    with pytest.raises(SystemExit, match='computed on raptor'):
+        gate.run_gate(args, builds)
+    args.placement_merge_base = landed
+    assert gate.run_gate(args, builds) == 0
+    # A coverage change below an unrelated tip must still require the exact
+    # raptor receipt. Neither a newer --base nor a stale remote may mask it.
+    changed = commit('scripts/dev/placement-parity')
+    head = commit('unrelated-tip')
+    args.base = changed
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: True)
+    git('update-ref', gate.parity.ORIGIN, landed)
+    parity_job(parity_checkout)
+    args.base = None  # This fixture stubs a single-suite gate, not a baseline comparison.
+    args.placement_advisory = gate.parity.require(git, head)
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: False)
+    git('update-ref', gate.parity.ORIGIN, stale)
+    assert gate.run_gate(args, builds) == 0
+    args.placement_merge_base = unrelated
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+
+
+def test_authority_recomputes_merge_base_and_worker_is_advisory(parity_checkout, monkeypatch):
+    args, git, commit, builds, db = parity_checkout
+    base = git('rev-parse', 'HEAD').strip()
+    recent = commit('scripts/build/placement-jobs.json')
+    head = commit('unrelated')
+    folder = parity_job(parity_checkout)
+    hint = gate.parity.require(git, head)
+    receipt = json.loads((folder / 'receipt.json').read_bytes())
+    assert receipt['scope'] == 'archive-replay'
+    assert receipt['archive_revision'] == gate.parity.archive_spec()['revision']
+    assert receipt['active_revision'] == json.loads((ROOT / gate.parity.LOCK).read_bytes())['revision']
+    assert receipt['job_id'] == 42 and receipt['host'] == 'raptor' and receipt['merge_base'] == base
+    assert receipt['sha256'] == {f: gate.parity.digest((folder / f).read_bytes()) for f in gate.parity.OUTPUTS}
+    args.placement_merge_base = recent
+    with pytest.raises(SystemExit, match='differs from origin/dev'):
+        gate.run_gate(args, builds)
+    git('update-ref', '-d', 'refs/remotes/origin/dev')
+    args.placement_merge_base = base
+    with pytest.raises(SystemExit, match='missing origin/dev'):
+        gate.run_gate(args, builds)
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: False)
+    remote = builds.parent / 'remote'
+    monkeypatch.setattr(gate, 'BUILDS', remote)
+    args.placement_merge_base = head
+    with pytest.raises(SystemExit, match='full ancestor'):
+        gate.run_gate(args, remote)
+    args.placement_merge_base = base
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, remote)
+
+    for field in ('scope', 'active_revision', 'archive_revision'):
+        args.placement_advisory = base64.urlsafe_b64encode(json.dumps({**receipt, field: ''}).encode())
+        with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+            gate.run_gate(args, remote)
+    args.placement_advisory = hint
+    seen = []
+    monkeypatch.setattr(gate, 'publish', lambda record, root: (record['verdict'], seen.append(record) or ''))
+    assert gate.run_gate(args, remote) == 0
+    public = gate.publishable(dict(seen[0], suites=[], dirty=False))
+    assert public['placement_parity'] == 'advisory, pending raptor check'
+    assert 'advisory, pending raptor check' in gate.render(public)
+    commit('more')
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, remote)
+
+
+def test_parity_source_coverage():
+    from scripts.lib.placement_groups import assembly, queries, recipes, store
+
+    def watched(path):
+        return any(path == p or (p.endswith('/') and path.startswith(p)) for p in gate.parity.PATHS)
+
+    for path in (*assembly.PMUL_MODULES, recipes.JOBS, 'rust/Cargo.lock', 'scripts/build/export-placement-inputs.py',
+                 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py', gate.parity.MANIFEST):
+        assert watched(path)
+    for module in (*queries._implementation(), 'recipes.py', 'identity.py', 'normalizer.py', 'records.py'):
+        assert watched(str(store.MODULES / module))
+    for path in (ROOT / store.MODULES).glob('*.py'):
+        assert watched(str(path.relative_to(ROOT)))
+    assert not watched('third_party/sparkinfer.lock.json')
