@@ -215,6 +215,104 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                 self.assertEqual(git(fixture.super_repo, *shared).stdout.strip(),
                                  fixture.middle_url)
 
+    def test_relative_urls_resolve_like_git_submodule_init(self):
+        """resolve_url in both scripts records what `git submodule init` records."""
+        cases = [
+            ("https://example.com/org/super.git", "../lib.git"),
+            ("https://example.com/org/super.git/", "../lib.git"),
+            ("https://example.com/org/super.git", "./lib"),
+            ("https://example.com/org/super.git", "../../other/lib.git/"),
+            ("git@example.com:org/super.git", "../lib.git"),
+            ("example.com:super.git", "../lib.git"),
+            ("/srv/git/super.git", "../lib.git"),
+            ("../up/super.git", "../lib.git"),
+            ("up/super.git", "../lib.git"),
+            (None, "../lib.git"),
+            ("https://example.com/org/super.git", "https://example.com/abs/lib.git"),
+        ]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for script in (SCRIPT, SCRIPT.parents[1] / "build/wip-source-checkout.sh"):
+            text = script.read_text()
+            function = text[text.index("resolve_url() {"):]
+            function = function[:function.index("\n}\n") + 3]
+            for index, (remote, url) in enumerate(cases):
+                with self.subTest(script=script.name, remote=remote, url=url):
+                    repo = root / f"{script.name}-{index}"
+                    git(root, "init", "-q", "-b", "master", str(repo))
+                    git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+                    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+                    if remote is not None:
+                        git(repo, "remote", "add", "origin", remote)
+                    git(repo, "config", "-f", ".gitmodules", "submodule.lib.path", "lib")
+                    git(repo, "config", "-f", ".gitmodules", "submodule.lib.url", url)
+                    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},lib")
+                    git(repo, "submodule", "init", "-q", "lib")
+                    expected = git(repo, "config", "submodule.lib.url").stdout.strip()
+                    if not expected.startswith("/") and ":" not in expected:
+                        # Git keeps a relative remote's result relative to the
+                        # superproject; resolve_url spells out the same place.
+                        expected = os.path.normpath(repo / expected)
+                    result = subprocess.run(
+                        ["bash", "-c", function + 'resolve_url "$1" "$2"', "resolve",
+                         str(repo), url], cwd=root, text=True, capture_output=True,
+                        env={**os.environ, **HERMETIC})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
+    def test_relative_submodule_url_clones_from_the_resolved_upstream(self):
+        """A ../ URL in .gitmodules names a sibling of the superproject's remote."""
+        for mirrors in ("store", "off"):
+            with self.subTest(mirrors=mirrors):
+                fixture = self.fixture()
+                store = fixture.mirrors if mirrors == "store" else "off"
+                # The superproject's remote sits beside middle.git, so ../middle.git
+                # names it; the raw relative path from the caller's cwd does not.
+                git(fixture.super_repo, "remote", "add", "origin",
+                    str(fixture.root / "super-remote.git"))
+                git(fixture.super_repo, "config", "-f", ".gitmodules",
+                    "submodule.modules/sub.url", "../middle.git")
+                git(fixture.super_repo, "commit", "-qam", "relative submodule URL")
+                git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
+                shutil.rmtree(fixture.super_repo / ".git/modules/modules/sub")
+                elsewhere = fixture.root / "elsewhere"
+                elsewhere.mkdir()
+
+                env = {**os.environ, **HERMETIC, "CUTEAFD_GIT_MIRRORS": str(store)}
+                result = subprocess.run([str(SCRIPT), str(fixture.super_repo)], cwd=elsewhere,
+                                        text=True, capture_output=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                sub = fixture.super_repo / "modules/sub"
+                self.assertEqual(git(sub, "rev-parse", "HEAD").stdout.strip(),
+                                 fixture.middle_pin)
+                self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
+                                 fixture.middle_url)
+                self.assertEqual(git(sub / "inner", "rev-parse", "HEAD").stdout.strip(),
+                                 fixture.inner_pin)
+
+    def test_fallback_fetches_a_new_pin_from_the_upstream_not_a_stale_origin(self):
+        """`submodule update` fetches a checked-out submodule's missing pin from its
+        own origin; -c submodule.<name>.url does not reach that fetch."""
+        fixture = self.fixture()
+        self.assertEqual(run_script("off", fixture.super_repo).returncode, 0)
+        sub = fixture.super_repo / "modules/sub"
+        middle_work = fixture.root / "middle-work"
+        (middle_work / "middle.txt").write_text("middle v2\n")
+        git(middle_work, "commit", "-qam", "v2")
+        git(middle_work, "push", "-q", fixture.middle_url, "master")
+        new_pin = git(middle_work, "rev-parse", "HEAD").stdout.strip()
+        git(fixture.super_repo, "update-index", "--cacheinfo", f"160000,{new_pin},modules/sub")
+        git(fixture.super_repo, "commit", "-qm", "bump the submodule")
+        # Left behind by an older run: origin names a mirror that is gone.
+        git(sub, "remote", "set-url", "origin", str(fixture.root / "gone-mirror.git"))
+
+        result = run_script("off", fixture.super_repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git(sub, "rev-parse", "HEAD").stdout.strip(), new_pin)
+        self.assertEqual(git(sub, "remote", "get-url", "origin").stdout.strip(),
+                         fixture.middle_url)
+
     def test_default_worktree_is_the_checkout_containing_the_script(self):
         fixture = self.fixture()
         script = fixture.super_repo / "scripts/dev/submodule-init-local"

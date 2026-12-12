@@ -16,6 +16,47 @@ common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)"
 
 git -C "$repo" worktree add --detach "$dest" "$rev" >/dev/null
 
+# resolve_url REPO URL: URL as `git submodule init` would record it for REPO. A
+# ./ or ../ URL is taken relative to REPO's default remote (the current branch's
+# remote, else origin; REPO's own path when it has none), as git's relative_url()
+# does; any other URL comes back unchanged.
+resolve_url() {
+  local repo="$1" url="$2" branch remote base sep=/ relative=0
+  case "$url" in ./* | ../*) ;; *) printf '%s\n' "$url"; return 0 ;; esac
+  branch="$(git -C "$repo" symbolic-ref -q --short HEAD || true)"
+  remote=origin
+  if [ -n "$branch" ]; then
+    remote="$(git -C "$repo" config "branch.$branch.remote" || echo origin)"
+  fi
+  base="$(git -C "$repo" config "remote.$remote.url" || git -C "$repo" rev-parse --show-toplevel)"
+  base="${base%/}"
+  # Git's url_is_local_not_ssh: no ':' before the first '/' (scp-style host:path
+  # and scheme://host URLs are remote); a local path not starting with '/' is relative.
+  case "${base%%/*}" in
+    *:*) ;;
+    *) case "$base" in /*) ;; ./* | ../*) relative=1 ;; *) relative=1; base="./$base" ;; esac ;;
+  esac
+  while :; do
+    case "$url" in
+      ../*)
+        url="${url#../}"
+        if [[ "$base" == */* ]]; then base="${base%/*}"
+        elif [[ "$base" == *:* ]]; then base="${base%:*}"; sep=:
+        elif [ "$relative" -eq 0 ] && [ "$base" != . ]; then base=.
+        else echo "cannot strip one component off url '$base'" >&2; return 1
+        fi ;;
+      ./*) url="${url#./}" ;;
+      *) break ;;
+    esac
+  done
+  url="$base$sep${url%/}"
+  # A relative remote is relative to REPO's top level, not to the caller's cwd.
+  if [ "$relative" -eq 1 ]; then
+    url="$(cd "$(git -C "$repo" rev-parse --show-toplevel)" && realpath -m -- "$url")"
+  fi
+  printf '%s\n' "$url"
+}
+
 # submodule_from_local SUPER PATH MODULES_DIR: initialize PATH inside SUPER from
 # MODULES_DIR/PATH when that store holds the pinned commit, else from its URL.
 # The upstream URL comes from SUPER's own .gitmodules and goes on the command
@@ -32,7 +73,7 @@ submodule_from_local() {
   name="$(git -C "$super" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
     awk -v p="$path" '$2 == p {sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1; exit}')"
   [[ -n "$name" ]] || { echo "$path has no .gitmodules entry in $super" >&2; return 2; }
-  url="$(git -C "$super" config -f .gitmodules --get "submodule.$name.url")"
+  url="$(resolve_url "$super" "$(git -C "$super" config -f .gitmodules --get "submodule.$name.url")")"
   reference="$modules/$path"
   if [[ -d "$reference" ]] && git -C "$reference" cat-file -e "$pinned^{commit}" 2>/dev/null; then
     git -C "$super" -c protocol.file.allow=always -c "submodule.$name.url=$reference" \

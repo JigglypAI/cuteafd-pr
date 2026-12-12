@@ -78,16 +78,72 @@ mark_active() {
   fi
 }
 
-# local_urls REPO: set url_args to -c submodule.<name>.url=<url> for every
+# resolve_url REPO URL: URL as `git submodule init` would record it for REPO. A
+# ./ or ../ URL is taken relative to REPO's default remote (the current branch's
+# remote, else origin; REPO's own path when it has none), as git's relative_url()
+# does; any other URL comes back unchanged.
+resolve_url() {
+  local repo="$1" url="$2" branch remote base sep=/ relative=0
+  case "$url" in ./* | ../*) ;; *) printf '%s\n' "$url"; return 0 ;; esac
+  branch="$(git -C "$repo" symbolic-ref -q --short HEAD || true)"
+  remote=origin
+  if [ -n "$branch" ]; then
+    remote="$(git -C "$repo" config "branch.$branch.remote" || echo origin)"
+  fi
+  base="$(git -C "$repo" config "remote.$remote.url" || git -C "$repo" rev-parse --show-toplevel)"
+  base="${base%/}"
+  # Git's url_is_local_not_ssh: no ':' before the first '/' (scp-style host:path
+  # and scheme://host URLs are remote); a local path not starting with '/' is relative.
+  case "${base%%/*}" in
+    *:*) ;;
+    *) case "$base" in /*) ;; ./* | ../*) relative=1 ;; *) relative=1; base="./$base" ;; esac ;;
+  esac
+  while :; do
+    case "$url" in
+      ../*)
+        url="${url#../}"
+        if [[ "$base" == */* ]]; then base="${base%/*}"
+        elif [[ "$base" == *:* ]]; then base="${base%:*}"; sep=:
+        elif [ "$relative" -eq 0 ] && [ "$base" != . ]; then base=.
+        else echo "cannot strip one component off url '$base'" >&2; return 1
+        fi ;;
+      ./*) url="${url#./}" ;;
+      *) break ;;
+    esac
+  done
+  url="$base$sep${url%/}"
+  # A relative remote is relative to REPO's top level, not to the caller's cwd.
+  if [ "$relative" -eq 1 ]; then
+    url="$(cd "$(git -C "$repo" rev-parse --show-toplevel)" && realpath -m -- "$url")"
+  fi
+  printf '%s\n' "$url"
+}
+
+# upstream_url REPO NAME: submodule NAME's upstream from REPO's own .gitmodules,
+# with a relative URL resolved (resolve_url).
+upstream_url() {
+  resolve_url "$1" "$(git -C "$1" config -f .gitmodules --get "submodule.$2.url")"
+}
+
+# local_urls REPO: set url_args to -c submodule.<name>.url=<upstream> for every
 # submodule in REPO's .gitmodules.
 local_urls() {
-  local key url name
+  local key raw name
   url_args=()
-  while read -r key url; do
+  while read -r key raw; do
     name="${key#submodule.}"
     name="${name%.url}"
-    url_args+=(-c "submodule.$name.url=$url")
+    url_args+=(-c "submodule.$name.url=$(upstream_url "$1" "$name")")
   done < <(git -C "$1" config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null || true)
+}
+
+# set_origin SUBMODULE URL: point SUBMODULE's own origin (its per-checkout config,
+# not the shared one) at URL, writing only when it differs. `submodule update`
+# fetches a missing pin from this remote; -c submodule.<name>.url reaches clones only.
+set_origin() {
+  if [ "$(git -C "$1" config remote.origin.url 2>/dev/null)" != "$2" ]; then
+    git -C "$1" remote set-url origin "$2" 2>/dev/null || git -C "$1" remote add origin "$2"
+  fi
 }
 
 # ensure_mirror PATH URL PIN: leave a bare mirror of URL holding PIN, reusing the
@@ -113,7 +169,7 @@ init_repo() {
     name="${key#submodule.}"
     name="${name%.path}"
     full="$prefix$path"
-    url="$(git -C "$repo" config -f .gitmodules --get "submodule.$name.url")"
+    url="$(upstream_url "$repo" "$name")"
     pin="$(git -C "$repo" rev-parse "HEAD:$path")"
     if ! ensure_mirror "$full" "$url" "$pin"; then
       warn "no usable mirror for $full: leaving it to the upstream clone"
@@ -124,7 +180,7 @@ init_repo() {
       # An initialized submodule fetches the pin from its own origin, not from
       # the recorded URL, so point origin at the mirror too; restore_urls puts
       # the upstream back afterwards.
-      git -C "$repo/$path" remote set-url origin "$(mirror_path "$full")"
+      set_origin "$repo/$path" "$(mirror_path "$full")"
     fi
     # The mirror URL goes on the command line only (see local_urls). With the
     # URL set there the submodule counts as active, so --init records neither
@@ -137,7 +193,7 @@ init_repo() {
     # clone that just ran recorded the mirror there, and a failure later in the
     # walk must not leave it.
     if [ -e "$repo/$path/.git" ]; then
-      git -C "$repo/$path" remote set-url origin "$url"
+      set_origin "$repo/$path" "$url"
     fi
     init_repo "$repo/$path" "$full/"
   done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
@@ -151,11 +207,11 @@ restore_urls() {
   while read -r key path; do
     name="${key#submodule.}"
     name="${name%.path}"
-    url="$(git -C "$repo" config -f .gitmodules --get "submodule.$name.url")"
+    url="$(upstream_url "$repo" "$name")"
     # A checked-out submodule keeps a .git file; without it the path is empty (or
     # missing) and rev-parse would fall back to the superproject's repository.
     if [ -e "$repo/$path/.git" ]; then
-      git -C "$repo/$path" remote set-url origin "$url"
+      set_origin "$repo/$path" "$url"
       restore_urls "$repo/$path"
     fi
   done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
@@ -170,7 +226,13 @@ fallback_repo() {
   local_urls "$repo"
   while read -r key path; do
     name="${key#submodule.}"
-    mark_active "$repo" "${name%.path}"
+    name="${name%.path}"
+    mark_active "$repo" "$name"
+    # A submodule already checked out fetches a missing pin from its own origin,
+    # which may still name a mirror or an old upstream.
+    if [ -e "$repo/$path/.git" ]; then
+      set_origin "$repo/$path" "$(upstream_url "$repo" "$name")"
+    fi
   done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
   git -C "$repo" ${allow_args[@]+"${allow_args[@]}"} ${url_args[@]+"${url_args[@]}"} \
     submodule update --init
