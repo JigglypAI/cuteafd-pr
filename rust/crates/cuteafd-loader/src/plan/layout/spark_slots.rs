@@ -283,6 +283,119 @@ pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str
     Ok(bytes)
 }
 
+/// Fail-closed check of one SM121 Qwen4 MoE EXL3 capacity manifest (installed on disk
+/// beside `PROGRAMS.json` or sealed in `spark_slot_census.json`).
+pub(crate) fn validate_qwen4_moe_exl3_manifest(
+    manifest: &serde_json::Value,
+    codebook: crate::Exl3Codebook,
+    tiers: &[usize],
+    width: u32,
+    capacity: u32,
+    a8: bool,
+) -> anyhow::Result<()> {
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    anyhow::ensure!(
+        manifest["compute"] == serde_json::json!([12, 1])
+            && manifest["physical_sms"] == 48
+            && manifest["sms"] == 48
+            && manifest["capacity"] == u64::from(capacity)
+            && manifest["hidden"] == u64::from(geometry.hidden)
+            && manifest["intermediate"] == u64::from(width)
+            && manifest["experts"] == u64::from(geometry.experts)
+            && manifest["top_k"] == u64::from(geometry.topk)
+            && manifest["output_dtype"] == "bf16"
+            && manifest["bits"] == serde_json::json!(tiers)
+            && manifest.get("input_format").is_none_or(|v| v == "bf16")
+            && manifest.get("activation").is_none_or(|v| v == "silu")
+            && manifest.get("descriptor_rows").is_none_or(|v| v == 3)
+            && !manifest["row_addresses"].as_bool().unwrap_or(false),
+        "invalid Qwen4 MoE SM121 EXL3 manifest for {} width{width}/m{capacity}{}",
+        codebook.marker(),
+        if a8 { "-a8" } else { "" },
+    );
+    codebook.check_aot_manifest(manifest)?;
+    let recorded_a8 = crate::plan::fitq_prefill::manifest_a8(manifest)?;
+    anyhow::ensure!(
+        recorded_a8 == a8,
+        "Qwen4 MoE SM121 EXL3 manifest {} width{width}/m{capacity} activations ({}) differ from expected {}",
+        codebook.marker(),
+        if recorded_a8 { "a8" } else { "a16" },
+        if a8 { "a8" } else { "a16" },
+    );
+    Ok(())
+}
+
+/// Sealed SM121/48 capacity manifests for one Qwen4 MoE EXL3 Spark execution owner
+/// (`codebook`, `tiers`, `width`, bound `capacity`, and `fitq_prefill` policy).
+pub(crate) fn qwen4_moe_exl3_manifests(
+    codebook: crate::Exl3Codebook,
+    tiers: &[usize],
+    width: u32,
+    capacity: u32,
+    fitq_prefill: crate::plan::fitq_prefill::Policy,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let codebook_name = codebook.marker();
+    let row = exl3_census().iter().find(|row| {
+        row["family"] == "qwen4_moe"
+            && row["format"] == "exl3"
+            && row["codebook"] == codebook_name
+            && row["width"].as_u64() == Some(u64::from(width))
+            && !row["compact"].as_bool().unwrap_or(false)
+    }).with_context(|| format!(
+        "no SM121 EXL3 owner census for qwen4_moe {codebook_name} width{width}"
+    ))?;
+    let a16_rows = row["manifests"].as_array().context("Qwen4 MoE EXL3 census manifests absent")?;
+    let a8_rows = row.get("a8_manifests").and_then(serde_json::Value::as_array);
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::QWEN4_MOE)
+        .capacities(capacity as usize)?;
+    capacities.into_iter().map(|cap| {
+        let a8 = fitq_prefill.routed_a8(codebook, cap);
+        let pool = if a8 {
+            a8_rows.with_context(|| format!(
+                "Qwen4 MoE SM121 EXL3 census lacks FITQ WS A8 siblings for {codebook_name} width{width}; \
+                 set FITQ_PREFILL=exact"
+            ))?
+        } else {
+            a16_rows
+        };
+        let manifest = pool.iter()
+            .find(|m| m["capacity"].as_u64() == Some(u64::from(cap)))
+            .cloned()
+            .with_context(|| format!(
+                "Qwen4 MoE SM121 EXL3 census lacks {codebook_name} width{width}/m{cap}{}",
+                if a8 { "-a8" } else { "" }
+            ))?;
+        validate_qwen4_moe_exl3_manifest(&manifest, codebook, tiers, width, cap, a8)?;
+        Ok(manifest)
+    }).collect()
+}
+
+/// Exact device scratch, BF16 ingress I/O, and per-unit route staging for one
+/// Qwen4 MoE SM121 EXL3 execution owner from its validated capacity manifests.
+pub(crate) fn qwen4_moe_exl3_owner_bytes(
+    manifests: &[serde_json::Value],
+    extent: cuteafd_core::OwnerExtent,
+) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+    anyhow::ensure!(
+        capacities.last() == Some(&extent.compiled) && manifests.len() == capacities.len(),
+        "Qwen4 MoE EXL3 retained manifests differ from owner extent"
+    );
+    // BF16 ingress (`fp8_k32 = false`) with weighted-sum epilogue; no merged-wave
+    // segment program runs on Qwen4 MoE (`Exl3Worker::segments_directory_for_input`).
+    let scratch = crate::serving_capacity::exl3_workspace_bytes(manifests, false, Exl3Epilogue::Sum)?;
+    let hidden = u64::from(geometry.hidden);
+    let topk = u64::from(geometry.topk);
+    let io = u64::from(extent.capacity)
+        .checked_mul(hidden * 2 + topk * 8)
+        .context("Qwen4 MoE EXL3 owner I/O overflow")?;
+    let pinned_staging = u64::from(extent.staging_rows)
+        .checked_mul(topk * 8)
+        .context("Qwen4 MoE EXL3 route staging overflow")?;
+    Ok(cuteafd_core::OwnerBytes { scratch, io, pinned_staging })
+}
+
 /// One native NVFP4 owner on the shared FP8-family worker: the installed
 /// package's measured scratch at the compiled export (census), BF16 ingress
 /// I/O at the owner's capacity, and packed route staging per queued unit.
@@ -380,6 +493,12 @@ fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact
         // then each member's own partial epilogue.
         return compact_world.is_none() && geometry.hidden % 512 == 0
             && Exl3SegmentGeometry::qualified_partial(geometry, world, width as usize);
+    }
+    if geometry.exl3_bf16_input() {
+        // Non-FP32-reply BF16-ingress layouts (Qwen4 MoE) run ordinary scalar-row
+        // exports; `Exl3Worker::segments_directory_for_input` skips K32-wire and
+        // FITQ-decoded segment programs.
+        return false;
     }
     geometry.hidden % 512 == 0
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
@@ -1473,6 +1592,59 @@ mod tests {
             assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, world), None, "Muse TP{world}");
         }
         assert_eq!(exl3_segment_width(ExpertGeometry::ERGO, 4), None);
+        // Qwen4 MoE Spark ranks use BF16 ingress with BF16 replies; none merge waves.
+        for world in 1..=8 {
+            assert_eq!(exl3_segment_width(ExpertGeometry::QWEN4_MOE, world), None, "Qwen4 MoE TP{world}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_sm121_census_matches_live_gb10_ostrich_and_fitq_a8_a16() -> anyhow::Result<()> {
+        use crate::{plan::fitq_prefill::Policy, Exl3Codebook};
+        use cuteafd_core::{ExecutionOwner, OwnerExtent};
+        // Live GB10 #614 ostrich.log (MCG K4, TP2 width 256, 3 x 2752 prefill, 64 decode):
+        // decode scratch=12_874_412 + io=266_240; prefill scratch=164_866_116 + io=11_448_320;
+        // total device=189_455_088, pinned=4_096 + 528_384 = 532_480.
+        let decode = OwnerExtent { owner: ExecutionOwner::Decode(0), capacity: 64, compiled: 80,
+            staging_rows: 64, buffered_units: 1 };
+        let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752,
+            staging_rows: 2752, buffered_units: 3 };
+        let dec_m = qwen4_moe_exl3_manifests(Exl3Codebook::Mcg, &[4, 5], 256, decode.capacity, Policy::Exact)?;
+        let pref_m = qwen4_moe_exl3_manifests(Exl3Codebook::Mcg, &[4, 5], 256, prefill.capacity, Policy::Exact)?;
+        let dec_b = qwen4_moe_exl3_owner_bytes(&dec_m, decode)?;
+        let pref_b = qwen4_moe_exl3_owner_bytes(&pref_m, prefill)?;
+        assert_eq!((dec_b.scratch, dec_b.io, dec_b.pinned_staging), (12_874_412, 266_240, 4_096));
+        assert_eq!((pref_b.scratch, pref_b.io, pref_b.pinned_staging), (164_866_116, 11_448_320, 176_128));
+        assert_eq!(dec_b.scratch + dec_b.io + pref_b.scratch + pref_b.io, 189_455_088);
+        assert_eq!(dec_b.pinned_staging + 3 * pref_b.pinned_staging, 532_480);
+
+        // FITQ A16 carries SM121 arrive-finalize fused-sum workspace (larger than MCG), while
+        // FITQ_PREFILL=int8 loads the smaller A8 prefill siblings (decode stays A16).
+        for (width, mcg_2752, fitq_a16_2752, fitq_a8_2752) in [
+            (512u32, 198_682_692u64, 198_722_628u64, 54_186_804u64),
+            (256, 164_866_116, 164_971_076, 47_149_876),
+            (128, 147_957_828, 148_344_900, 43_807_540),
+        ] {
+            let mul1 = qwen4_moe_exl3_owner_bytes(
+                &qwen4_moe_exl3_manifests(Exl3Codebook::Mul1, &[4, 5], width, 2752, Policy::Int8)?, prefill)?;
+            assert_eq!(mul1.scratch, mcg_2752, "MUL1 width{width}");
+            let a16 = qwen4_moe_exl3_owner_bytes(
+                &qwen4_moe_exl3_manifests(Exl3Codebook::Fitq, &[4, 6], width, 2752, Policy::Exact)?, prefill)?;
+            let a8 = qwen4_moe_exl3_owner_bytes(
+                &qwen4_moe_exl3_manifests(Exl3Codebook::Fitq, &[4, 6], width, 2752, Policy::Int8)?, prefill)?;
+            assert_eq!(a16.scratch, fitq_a16_2752, "FITQ A16 width{width}");
+            assert_eq!(a8.scratch, fitq_a8_2752, "FITQ A8 width{width}");
+            // Decode stays A16 under both FITQ_PREFILL policies.
+            let dec_a16 = qwen4_moe_exl3_owner_bytes(
+                &qwen4_moe_exl3_manifests(Exl3Codebook::Fitq, &[4, 6], width, 64, Policy::Exact)?, decode)?;
+            let dec_a8 = qwen4_moe_exl3_owner_bytes(
+                &qwen4_moe_exl3_manifests(Exl3Codebook::Fitq, &[4, 6], width, 64, Policy::Int8)?, decode)?;
+            assert_eq!(dec_a16, dec_a8, "FITQ decode stays A16 width{width}");
+        }
+        // K2/K3 tiers never resolve to the K4 SM121 census.
+        assert!(qwen4_moe_exl3_manifests(Exl3Codebook::Fitq, &[2, 3], 256, 2752, Policy::Int8).is_err());
+        assert!(qwen4_moe_exl3_manifests(Exl3Codebook::Mcg, &[2, 3], 256, 2752, Policy::Exact).is_err());
         Ok(())
     }
 

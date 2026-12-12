@@ -409,14 +409,30 @@ impl Opened {
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
             let admission = if moe {
-                // Qwen4 MoE MC EXL3 Spark ranks (#614): the routed suffix of the selected view's
+                // Qwen4 MoE MC EXL3 Spark ranks (#614, #691): the routed suffix of the selected view's
                 // catalog on the exl3-qwen4moe Spark package (even worlds), BF16 rows in, owners at
-                // the coordinator's one bound capacity, bound to the probed worker sessions.
+                // the coordinator's one bound capacity, reconciled 1-to-1 against solver-priced Spark
+                // arenas/transport/execution owners and bound to the probed worker sessions.
                 let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
+                let spark = admitted.exl3_spark.as_ref()
+                    .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
+                ensure!(
+                    spark.len() == peers.len(),
+                    "Qwen4 MoE MC EXL3 Spark owner count ({}) differs from peer count ({})",
+                    spark.len(),
+                    peers.len()
+                );
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
                     &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
                         decode_rows)?, None)?;
+                let expected_assignments: Vec<_> = spark.iter()
+                    .map(|rank| (rank.resident_bytes, rank.io))
+                    .collect();
+                admission.verify_assignment_bytes(&expected_assignments)?;
+                let admission = admission.with_execution_owners(
+                    spark.iter().map(|rank| rank.workspace).collect(),
+                )?;
                 match &admitted.spark_sessions {
                     Some(sessions) => {
                         ensure!(sessions.len() == peers.len(), "Qwen4 MoE probed Spark session count ({}) differs \
@@ -808,6 +824,120 @@ mod tests {
             assert_eq!(layout.reduction_bytes, rows * 2048 * 2);
             assert!(layout.exchange_slot_bytes >= layout.bytes.max(layout.partial_bytes));
         }
+        Ok(())
+    }
+
+    /// #691: Qwen4 MoE MC EXL3 Spark admission reconciles solver-priced Spark arenas, transport
+    /// I/O, and SM121 execution owners 1-to-1 with `SparkAdmission` and live GB10 receipts
+    /// (verified against the measured #614 `ostrich.log` TP2 numbers) and fails closed on drift.
+    #[test]
+    fn qwen4_moe_exl3_spark_admission_reconciles_with_solver_and_live_ostrich_receipt() -> Result<()> {
+        use cuteafd_core::expert_geometry::{
+            ExpertGeometry, ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail,
+            SparkRuntimeInventory,
+        };
+        use cuteafd_loader::{
+            placement::{
+                families::qwen4::moe_plan::{Exl3Experts, MountMode},
+                SparkWorkingSet,
+            },
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill::Policy,
+                spark_executions::SparkBackend,
+                testing,
+            },
+        };
+        let snap = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(snap.path(), "mcg", 4);
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        std::fs::write(&manifest, b"{}")?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, Policy::Exact)?;
+        let spark = experts.spark.as_ref().expect("priced Spark owners");
+        let working = SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: (0..40).collect(),
+            spark_ranks: 2,
+            prefill_lanes: 1,
+        };
+        let backend = SparkBackend::for_catalog(&catalog)?;
+        let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
+        let admission = crate::shared::placement::SparkAdmission::plan_view(
+            &view,
+            ExpertGeometry::QWEN4_MOE,
+            Some(&catalog),
+            &working,
+            2,
+            model,
+            None,
+        )?;
+        let expected_assignments: Vec<_> = spark
+            .ranks
+            .iter()
+            .enumerate()
+            .map(|(rank, owner)| -> Result<_> {
+                Ok((u64::try_from(owner.arena(rank, 0)?.bytes())?, spark.io))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        admission.verify_assignment_bytes(&expected_assignments)?;
+        let execution_owners: Vec<_> = spark.ranks.iter().map(|rank| rank.workspace).collect();
+        let admission = admission.with_execution_owners(execution_owners)?;
+
+        // Live GB10 #614 ostrich.log measured TP2 numbers:
+        // resident_bytes = 8_388_608_000, workspace_bytes = 189_455_088, pinned_workspace_bytes = 532_480,
+        // mapped_ring_bytes = 183_468_032, host_exchange_bytes = 11_448_320, row_indices_bytes = 11_008.
+        let (_, assignments) = admission.admitted();
+        let make_reports = |workspace_bytes: u64, pinned_bytes: u64| -> Vec<ModelAdmissionResponse> {
+            assignments
+                .iter()
+                .map(|assignment| ModelAdmissionResponse {
+                    rank: assignment.rank,
+                    resident_bytes: assignment.resident_bytes,
+                    slices: assignment.slices.clone(),
+                    mapped_ring_bytes: assignment.io.mapped_rings,
+                    host_exchange_bytes: assignment.io.host_exchange,
+                    row_indices_bytes: assignment.io.row_indices,
+                    runtime: SparkRuntimeInventory {
+                        sample: RuntimeSample {
+                            device: 0,
+                            arch: "sm_121".into(),
+                            sms: 48,
+                            driver: "580.0".into(),
+                            total_bytes: 128 << 30,
+                            free_bytes: 116 << 30,
+                            context_bytes: 512 << 20,
+                            module_bytes: 0,
+                        },
+                        workspace_bytes,
+                        pinned_workspace_bytes: pinned_bytes,
+                        detail: SparkRuntimeDetail::default(),
+                    },
+                    remote_engram: Default::default(),
+                })
+                .collect()
+        };
+        assert_eq!(expected_assignments[0].0, 8_388_608_000);
+        assert_eq!(spark.ranks[0].workspace.device_bytes, 189_455_088);
+        assert_eq!(spark.ranks[0].workspace.pinned_bytes, 532_480);
+        assert_eq!(spark.io.mapped_rings, 183_468_032);
+        assert_eq!(spark.io.host_exchange, 11_448_320);
+        assert_eq!(spark.io.row_indices, 11_008);
+        assert_eq!(spark.io.endpoint_staging, 11_136);
+
+        // Exact match reconciles cleanly.
+        admission.reconcile_for_test(&make_reports(189_455_088, 532_480))?;
+        // 1-byte workspace or pinned drift fails closed.
+        assert!(admission.reconcile_for_test(&make_reports(189_455_089, 532_480)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(189_455_088, 532_481)).is_err());
+        // 1-byte assignment drift fails closed before worker selection.
+        let mut drifted = expected_assignments.clone();
+        drifted[1].0 += 1;
+        assert!(admission.verify_assignment_bytes(&drifted).is_err());
         Ok(())
     }
 }
