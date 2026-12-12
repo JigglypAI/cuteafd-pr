@@ -456,6 +456,48 @@ def test_nest_availability_unknown_listing_stays_unknown(tmp_path, monkeypatch):
     assert helper.problems([snapshot]) == []
 
 
+def test_nest_availability_unknown_files_do_not_hide_confirmed_findings(tmp_path, monkeypatch):
+    """#694 review #2501: an unknown file refuses beside the confirmed archive-only and stranded
+    files, never instead of them, so the operator still gets every replicate line."""
+    listing = _nest_ls(a__safetensors=(["eyrie"], 3 * _GIB), b__safetensors=(["newhost", "eyrie"], _GIB),
+                       c__safetensors=([], _GIB), d__safetensors=(["moa"], 2 * _GIB),
+                       e__safetensors=(["ostrich"], _GIB))
+    files = ("a.safetensors", "b.safetensors", "c.safetensors", "d.safetensors", "e.safetensors", "f.safetensors")
+    status = _nest_status({"moa": "data unavailable: peer 7 unreachable"}, newhost={"node": 14, "error": None})
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, status, listing, files)
+    found = helper.problems([snapshot])
+    assert len(found) == 4, found
+    assert found[0].startswith(f"1 file(s) (2.0 GiB) of {snapshot} are stored only on moa, which SparkNest cannot reach")
+    assert found[1].splitlines() == [
+        f"1 file(s) (3.0 GiB) of {snapshot} have no copy on a fabric host (a Spark or raptor), only on eyrie: "
+        "the load would read them at archive speed and miss the readiness deadline; give each a fabric copy, "
+        "then relaunch:",
+        f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 3.0 GiB"]
+    assert found[2].startswith(f"SparkNest availability of {snapshot} is unknown: `nest ls {snapshot}` did not "
+                               "list 1 walked file(s) (f.safetensors), so they may be held only by moa"), found[2]
+    assert found[3].startswith(f"SparkNest availability of {snapshot} is unknown: SparkNest does not say whether "
+                               "2 file(s) (b.safetensors, c.safetensors) have a copy on a fabric host"), found[3]
+    assert all("moa: data unavailable" in line for line in found[2:])
+    # A failed listing is reported beside another directory's confirmed findings too.
+    other = Path(snapshot).parent / "other"
+    other.mkdir()
+    (other / "g.safetensors").write_text("x")
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status())
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(["eyrie"], _GIB)))
+    # The listing of the other directory fails; the snapshot's still answers.
+    (tmp_path / "tools" / "nest").write_text("#!/usr/bin/env bash\n"
+                                             'case "$2:$3" in status:*) answer="$FAKE_NEST_STATUS" ;; *"/other") '
+                                             'echo "nest: peer 3 unreachable" >&2; exit 1 ;; *) answer="$FAKE_NEST_LS" ;; esac\n'
+                                             'printf "%s\\n" "$answer"\n')
+    (Path(snapshot) / "model.safetensors").write_text("x")
+    for name in files:
+        (Path(snapshot) / name).unlink()
+    found = helper.problems([snapshot, str(other)])
+    assert len(found) == 2, found
+    assert "nest replicate --hosts ostrich " + snapshot + "/model.safetensors" in found[0]
+    assert "is unknown: `nest ls " + str(other) + "` failed" in found[1] and "may have no copy on a fabric host" in found[1]
+
+
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
     helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
     helper.DEADLINE = time.monotonic() + 0.5

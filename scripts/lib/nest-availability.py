@@ -22,7 +22,8 @@ some file is held only by down hosts; some file is held only off the fabric
 (listed with its size and the `nest replicate` command that gives it a fabric
 copy); or availability is unknown for a snapshot on SparkNest (status or a
 listing failed, a listing omitted a file or named no holder, a holder's fabric
-membership is not reported, or the mount did not answer). Every step shares one
+membership is not reported, or the mount did not answer). Every finding is
+reported: an unknown file never hides the confirmed ones. Every step shares one
 deadline (CUTEAFD_NEST_CHECK_SECONDS, default 60): the directory walk runs in a
 daemon thread, so a hung mount cannot hang the launcher.
 """
@@ -172,11 +173,20 @@ def problems(directories: list[str]) -> list[str]:
         stranded = collections.defaultdict(lambda: [0, 0])
         off_fabric: list[tuple[str, int, set[str]]] = []
         undecided: list[str] = []
-        for directory, names in sorted(by_directory.items()):
+        # A file whose holders are unknown refuses too, but is reported beside the confirmed
+        # findings rather than instead of them, so the operator still gets every fix.
+        unknown: list[str] = []
+        pending = sorted(by_directory.items())
+        for index, (directory, names) in enumerate(pending):
             try:
                 listing = nest_json("ls", directory)
             except Unknown as error:
-                raise Unknown(f"{error}, so {len(names)} file(s) in {directory} {at_risk}") from None
+                unknown.append(f"{error}, so {len(names)} file(s) in {directory} {at_risk}")
+                unchecked = sum(len(rest) for _, rest in pending[index + 1:])
+                if unchecked and time.monotonic() >= DEADLINE:
+                    unknown.append(f"the check ran out of time, so {unchecked} more file(s) {at_risk}")
+                    break
+                continue
             listed = set()
             for entry in listing.get("entries", []):
                 name = entry.get("name")
@@ -200,19 +210,19 @@ def problems(directories: list[str]) -> list[str]:
             # A walked file the listing omits has no known holder: not available (#692).
             omitted = sorted(names - listed)
             if omitted:
-                raise Unknown(f"`nest ls {directory}` did not list {len(omitted)} walked file(s) "
-                              f"({', '.join(omitted[:3])}{', ...' if len(omitted) > 3 else ''}), "
-                              f"so they {at_risk}")
+                unknown.append(f"`nest ls {directory}` did not list {len(omitted)} walked file(s) "
+                               f"({', '.join(omitted[:3])}{', ...' if len(omitted) > 3 else ''}), "
+                               f"so they {at_risk}")
         if undecided:
             undecided.sort()
-            raise Unknown(f"SparkNest does not say whether {len(undecided)} file(s) "
-                          f"({', '.join(undecided[:3])}{', ...' if len(undecided) > 3 else ''}) "
-                          f"have a copy on a fabric host")
+            unknown.append(f"SparkNest does not say whether {len(undecided)} file(s) "
+                           f"({', '.join(undecided[:3])}{', ...' if len(undecided) > 3 else ''}) "
+                           f"have a copy on a fabric host")
     except Unknown as error:
         if not on_nest:
             return []
-        down_note = f" ({', '.join(f'{h}: {e}' for h, e in sorted(down.items()))})" if down else ""
-        return [f"SparkNest availability of {', '.join(on_nest)} is unknown: {error}{down_note}"]
+        stranded, off_fabric, unknown = {}, [], [str(error)]
+    down_note = f" ({', '.join(f'{h}: {e}' for h, e in sorted(down.items()))})" if down else ""
     found = [f"{count} file(s) ({size / 2**30:.1f} GiB) of {', '.join(on_nest)} are stored only on {hosts}, "
              f"which SparkNest cannot reach ({'; '.join(down[h] for h in hosts.split(','))}); wait for {hosts} "
              f"or copy them to a reachable host (nest replicate)"
@@ -229,6 +239,7 @@ def problems(directories: list[str]) -> list[str]:
              f"fabric host (a Spark or raptor), only on {', '.join(holders)}: the load would read them at "
              f"archive speed and miss the readiness deadline; {fix[0]}"]
             + fix[1:]))
+    found += [f"SparkNest availability of {', '.join(on_nest)} is unknown: {reason}{down_note}" for reason in unknown]
     return found
 
 
