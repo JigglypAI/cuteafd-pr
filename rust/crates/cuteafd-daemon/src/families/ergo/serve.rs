@@ -112,8 +112,9 @@ pub(crate) struct ServeArgs {
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`).
     /// `on` captures the shared ladder `[1, 4, 8, 16, 32, 48, 64]` (clamped at the
     /// decode width) with live kernels, failing closed on a missing `*_live`
-    /// program or symbol, a static FP8/trellis core or a straddled route; `auto`
-    /// and `off` keep the padded ladder until Ergo qualifies.
+    /// program or symbol, a static FP8/trellis core or a straddled route. `auto`
+    /// (qualified, #651) resolves like `on` up to 64 decode rows and keeps the
+    /// padded ladder instead of failing; `off` keeps the padded ladder.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Direct diagnostic daemon flag, not a release launcher option. Physical

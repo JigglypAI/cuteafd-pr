@@ -175,14 +175,18 @@ def test_static_core_twin_is_the_static_schedule_with_a_trailing_live_word(ergo,
         shared.compile_ergo_static_bf16_projection_live(4096, 8192, "fp8")
 
 
-def test_ergo_namespace_is_registered_opt_in_and_hashed_for_placement(ergo):
+def test_ergo_namespace_is_registered_default_and_hashed_for_placement(ergo):
     import live_programs
     assert "ergo" in live_programs.available_namespaces()
     assert live_programs.parse_live_rows_namespaces("glmf,ergo") == ("glmf", "ergo")
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/ergo.py") == text.count(
         "python/tools/aot/live_programs/glmf.py") >= 2
-    # Opt-in: the WIP default families are the qualified ones, without ergo, so default exports are unchanged.
+    # Default (#651): CMake and WIP builds export the Ergo twins, so unset/auto buckets an
+    # eligible Ergo launch. append_live_work adds them only to the SM120 Ergo coordinator
+    # export, so other families' and the Spark exports are unchanged.
     wip = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
     default = re.search(r'CUTEAFD_WIP_LIVE_ROW_FAMILIES-([a-z0-9_,]+)\}', wip)
-    assert default and "ergo" not in default.group(1).split(","), default
+    assert default and "ergo" in default.group(1).split(","), default
+    cmake = (ROOT / "native/CMakeLists.txt").read_text().split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0]
+    assert cmake.split(";") == default.group(1).split(",")
