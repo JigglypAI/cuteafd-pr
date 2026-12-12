@@ -529,10 +529,16 @@ impl<'a> Exl3Worker<'a> {
 
     pub(crate) fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
         format: Exl3InputFormat, prefill: super::execution::Exl3Prefill) -> Option<std::path::PathBuf> {
-        // Merged waves stage FP8 K32 wire rows: MCG/MUL1 programs read them in the
-        // core, FITQ programs read BF16 rows the worker decodes per member.
-        // BF16 units use their own ordinary scalar-row package, never requantize.
-        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue, prefill) }
+        // A row-addressed program serves its owner's ingress: FP8 K32 wire rows
+        // (read by MCG/MUL1 cores, or decoded per member for FITQ, #659), or BF16
+        // rows for FP32-reply families (#662). BF16 units of a wire or FITQ A8
+        // package use their own ordinary scalar-row exports, never requantize.
+        // An unreadable program stays selected, so loading it fails loudly.
+        if format == Exl3InputFormat::Bf16 && prefill.a8(cuteafd_core::spark_executions::SEGMENT_MAX_ROWS) {
+            return None;
+        }
+        Self::segments_directory(directory, epilogue, prefill).filter(|program|
+            Exl3Execution::segment_input_format(program).map_or(true, |ingress| ingress == format))
     }
 
     /// Device bytes a prefill owner's merged waves add (planner and worker
@@ -542,14 +548,15 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn wave_bytes(segments: Option<&Path>, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
         let (Some(directory), Some(rows), Some(staged)) = (segments, extent.segment_rows(), extent.staged_rows())
             else { return Ok(0) };
-        let (geometry, bf16_rows) = Exl3Execution::segment_program(directory)?;
+        let (geometry, ingress, decoded_bf16) = Exl3Execution::segment_program(directory)?;
         let arena = geometry.named_layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
-        // A FITQ program's BF16 plane holds the decoded members of the widest wave.
-        let decoded = if bf16_rows { rows as usize * Self::wire_row_bytes(Exl3InputFormat::Bf16) } else { 0 };
+        // A FITQ program's BF16 plane holds the decoded members of the widest wave;
+        // staged slices hold the worker's own ingress rows (K32 wire or BF16).
+        let decoded = if decoded_bf16 { rows as usize * Self::wire_row_bytes(Exl3InputFormat::Bf16) } else { 0 };
         Ok(usize::try_from(arena + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?
-            + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables + decoded)
+            + staged as usize * Self::wire_row_bytes(ingress) + tables + decoded)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
@@ -558,7 +565,16 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Ok(()) };
         let layout = &self.weights[0].layout;
-        if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
+        let geometry = cuteafd_core::expert_geometry();
+        if geometry.fp32_combined_reply() {
+            // FP32 replies merge only on qualified noncompact BF16-ingress layouts.
+            let qualified = layout.unit_map.is_none() && self.input_format == Exl3InputFormat::Bf16
+                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_fp32(
+                    geometry, layout.world, layout.intermediate);
+            ensure!(self.segments_directory.is_some() == qualified,
+                "FP32-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        } else if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
             let qualified = cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(
                 cuteafd_core::expert_geometry(), layout.world, layout.intermediate);
             ensure!(self.segments_directory.is_some() == qualified,
@@ -567,11 +583,15 @@ impl<'a> Exl3Worker<'a> {
         }
         let Some(directory) = self.segments_directory.clone() else { return Ok(()) };
         // SAFETY: the trusted package sits beside the worker's ordinary exports on this device.
-        let modules = unsafe { Exl3Modules::load(self.library, &directory, Exl3InputFormat::Fp8K32)? };
+        let modules = unsafe { Exl3Modules::load(self.library, &directory, self.input_format)? };
         // SAFETY: this worker serializes the segments program on its own stream.
-        self.segments = Some(unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
-            modules, rows as usize)? });
-        let row = Self::wire_row_bytes(Exl3InputFormat::Fp8K32);
+        let segments = unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
+            modules, rows as usize)? };
+        // A merged wave writes every member's reply rows at the singleton exports' precision.
+        ensure!(self.executions.iter().all(|execution| execution.output_element_bytes() == segments.output_element_bytes()),
+            "EXL3 segments reply precision differs from the singleton exports");
+        self.segments = Some(segments);
+        let row = Self::wire_row_bytes(self.input_format);
         let plane = DeviceAllocation::new(self.library, staged as usize * row,
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
         // EXL3 has no recipe floor: any prefill unit may join a wave.
@@ -607,18 +627,21 @@ impl<'a> Exl3Worker<'a> {
             &mut |wave| launch_exl3_wave(executions, segments, reduction, policy, stream, timing, timing_units, wave))
     }
 
-    /// Stage a mapped FP8 K32 prefill unit with a BF16 combined reply; other
-    /// replies run alone, counted by bypass reason.
+    /// Stage a mapped prefill unit whose ingress and combined reply match the
+    /// row-addressed program (FP8 K32 in, BF16 out; or BF16 in, FP32 out for
+    /// FP32-reply families); other replies run alone, counted by bypass reason.
     fn stage(&mut self, request: &BackboneRequest<'_>, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
         executor_id: u64) -> Result<bool> {
         use super::super::execution::waves::{Arrival, Bypass};
         let Some(waves) = &mut self.waves else { return Ok(false) };
         if request.partial_plan()?.is_some() { waves.bypass(request.rows(), Bypass::PartialReply); return Ok(false) }
-        if request.output_dtype() != ExpertV2Dtype::Bf16 {
+        let program = self.segments.as_ref().context("EXL3 wave staging without its row-addressed program")?;
+        let (reply, ingress) = Self::segment_dtypes(program.output_element_bytes(), self.input_format)?;
+        if request.output_dtype() != reply {
             waves.bypass(request.rows(), Bypass::CompressedReply);
             return Ok(false)
         }
-        if request.input_dtype() != ExpertV2Dtype::Fp8E4m3Ue8m0K32 {
+        if request.input_dtype() != ingress {
             waves.bypass(request.rows(), Bypass::Ingress);
             return Ok(false)
         }
@@ -628,6 +651,17 @@ impl<'a> Exl3Worker<'a> {
         let stream = self.stream.raw;
         waves.stage(Arrival { request, input, output, layer: self.layer, executor_id }, &mut self.pending,
             &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, reduction, policy, stream, timing, timing_units, wave))
+    }
+
+    /// The combined reply and ingress dtypes the prepared row-addressed
+    /// program writes and reads: BF16 sums from FP8 K32 wire rows, or native
+    /// FP32 sums from BF16 rows (FP32-reply families).
+    fn segment_dtypes(reply_bytes: usize, input: Exl3InputFormat) -> Result<(ExpertV2Dtype, ExpertV2Dtype)> {
+        Ok(match (reply_bytes, input) {
+            (2, Exl3InputFormat::Fp8K32) => (ExpertV2Dtype::Bf16, ExpertV2Dtype::Fp8E4m3Ue8m0K32),
+            (4, Exl3InputFormat::Bf16) => (ExpertV2Dtype::F32, ExpertV2Dtype::Bf16),
+            (bytes, _) => anyhow::bail!("unsupported EXL3 segments contract ({bytes}-byte replies)"),
+        })
     }
 
     /// Whether every request queued on this execution's stream has completed.

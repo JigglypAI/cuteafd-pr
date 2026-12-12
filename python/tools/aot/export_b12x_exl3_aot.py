@@ -386,9 +386,13 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         # with its singleton decoder, so the row-address program reads BF16 rows.
         if row_addresses:
             _pinned_sparkinfer.require_routed_fitq_segments()
-    if row_addresses and (not warp_specialized or capacity != 8192
-                          or output_dtype != 'bf16' or routing == 'direct'):
-        raise ValueError('row addresses require warp-specialized packed capacity 8192 and BF16 output')
+    # Row-addressed replies: BF16 sums, or native FP32 sums (ERNIE) from BF16
+    # ingress; the top-k sum writes either precision through the row addresses.
+    if row_addresses and (not warp_specialized or capacity != 8192 or routing == 'direct'
+                          or output_dtype not in ('bf16', 'fp32')
+                          or (output_dtype == 'fp32' and (wire_input or compact_weights or codebook == 'fitq'))):
+        raise ValueError('row addresses require warp-specialized packed capacity 8192 with BF16 output, '
+                         'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
     if len(bits) != 2 or len(set(bits)) != len(bits) or any(b not in range(2, 7) for b in bits):
