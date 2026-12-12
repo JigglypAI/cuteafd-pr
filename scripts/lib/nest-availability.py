@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
-"""Fail fast when a snapshot has files that only an unreachable SparkNest host holds.
+"""Fail fast when a snapshot has files that no reachable fabric host holds.
 
   nest-availability.py DIR...
 
 A checkpoint spread across the Sparks keeps some files on one host only. While
 that host is down, reading such a file through /mnt/sparknest blocks, so the
 launcher's CPU planner (which reads every safetensors header) hangs until its
-caller's timeout instead of naming the host (#682). This asks SparkNest which
-nodes it cannot reach (`nest status`) and, only when one is down, which hosts
-hold each file of the given snapshot directories (`nest ls`, one call per blob
-directory).
+caller's timeout instead of naming the host (#682). A file held only off the
+fabric (the eyrie or aviary archive, the scratch store, the 10 GbE hosts
+kakapo, cassowary and maxq) is read at archive speed (about 240 MB/s from
+eyrie), so the push load misses the coordinator's readiness deadline and the
+launch looks like a hang (#694). Every file needs a copy on a reachable fabric
+host: one `nest status` names as on the fabric (`offgrid` false), which are the
+Sparks and raptor. This asks SparkNest which nodes are down and which are on
+the fabric (`nest status`), and which hosts hold each file of the given
+snapshot directories (`nest ls`, one call per blob directory).
 
 Exit 0: the snapshots are not on SparkNest (or there is no `nest`), or every
-file has a copy on a reachable host. Exit 1, with the reason on stdout: some
-file is held only by down hosts, or availability is unknown for a snapshot on
-SparkNest (status or a listing failed, or the mount did not answer). Every step
-shares one deadline (CUTEAFD_NEST_CHECK_SECONDS, default 60): the directory walk
-runs in a daemon thread, so a hung mount cannot hang the launcher.
+file has a copy on a reachable fabric host. Exit 1, with the reason on stdout:
+some file is held only by down hosts; some file is held only off the fabric
+(listed with its size and the `nest replicate` command that gives it a fabric
+copy); or availability is unknown for a snapshot on SparkNest (status or a
+listing failed, a listing omitted a file or named no holder, a holder's fabric
+membership is not reported, or the mount did not answer). Every step shares one
+deadline (CUTEAFD_NEST_CHECK_SECONDS, default 60): the directory walk runs in a
+daemon thread, so a hung mount cannot hang the launcher.
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ import collections
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -113,6 +122,26 @@ def resolve(directories: list[str], mount: str) -> dict[str, str]:
     return files
 
 
+# A blob this small goes to the launching host (raptor): config, tokenizer and index files.
+SMALL_BYTES = 1 << 30
+
+
+def replicate_commands(blobs: list[tuple[str, int]], targets: list[str], local: str | None) -> list[str]:
+    """One `nest replicate` per blob: large ones spread evenly over the fabric hosts other than
+    the launching host, small ones to the launching host (as #665 placed Inkling MXFP8)."""
+    spread = [h for h in targets if h != local] or targets
+    load = dict.fromkeys(spread, 0)
+    commands = []
+    for path, size in sorted(blobs, key=lambda blob: (-blob[1], blob[0])):
+        if local in targets and size < SMALL_BYTES:
+            host = local
+        else:
+            host = min(spread, key=lambda h: (load[h], spread.index(h)))
+            load[host] += size
+        commands.append(f"nest replicate --hosts {host} {shlex.quote(path)}  # {size / 2**30:.1f} GiB")
+    return commands
+
+
 def problems(directories: list[str]) -> list[str]:
     if shutil.which("nest") is None:
         return []
@@ -126,44 +155,81 @@ def problems(directories: list[str]) -> list[str]:
         on_nest = [d for d in directories if under(d, mount)]
         if not on_nest:
             return []
-        down = {node["name"]: node["error"] for node in status.get("nodes", [])
-                if isinstance(node, dict) and node.get("error") and node.get("name")}
-        if not down:
-            return []
+        nodes = {node["name"]: node for node in status.get("nodes", [])
+                 if isinstance(node, dict) and node.get("name")}
+        down = {name: node["error"] for name, node in nodes.items() if node.get("error")}
+        # Only a node `nest status` reports as on the fabric counts; a holder it does not name
+        # is an archive store (scratch). A node without a boolean `offgrid` is unknown.
+        fabric = {name for name, node in nodes.items() if node.get("offgrid") is False}
+        unclassified = {name for name, node in nodes.items() if not isinstance(node.get("offgrid"), bool)}
+        local = next((name for name, node in nodes.items() if node.get("node") == status.get("me")), None)
+        at_risk = (f"may be held only by {', '.join(sorted(down))}" if down
+                   else "may have no copy on a fabric host")
         files = bounded(f"reading {', '.join(on_nest)} on {mount}", lambda: resolve(on_nest, mount))
         by_directory = collections.defaultdict(set)
         for real in files:
             by_directory[os.path.dirname(real)].add(os.path.basename(real))
         stranded = collections.defaultdict(lambda: [0, 0])
+        off_fabric: list[tuple[str, int, set[str]]] = []
+        undecided: list[str] = []
         for directory, names in sorted(by_directory.items()):
             try:
                 listing = nest_json("ls", directory)
             except Unknown as error:
-                raise Unknown(f"{error}, so {len(names)} file(s) in {directory} may be held only by "
-                              f"{', '.join(sorted(down))}") from None
+                raise Unknown(f"{error}, so {len(names)} file(s) in {directory} {at_risk}") from None
             listed = set()
             for entry in listing.get("entries", []):
-                listed.add(entry.get("name"))
+                name = entry.get("name")
+                listed.add(name)
+                if name not in names:
+                    continue
                 holders = {host_name(h) for h in entry.get("hosts") or []}
-                if entry.get("name") in names and holders and holders <= down.keys():
+                reachable = holders - down.keys()
+                if not holders:
+                    undecided.append(name)  # no known holder: not available (#692)
+                elif not reachable:
                     key = ",".join(sorted(holders))
                     stranded[key][0] += 1
                     stranded[key][1] += int(entry.get("size") or 0)
+                elif reachable & fabric:
+                    continue
+                elif reachable & unclassified:
+                    undecided.append(name)
+                else:
+                    off_fabric.append((os.path.join(directory, name), int(entry.get("size") or 0), reachable))
             # A walked file the listing omits has no known holder: not available (#692).
             omitted = sorted(names - listed)
             if omitted:
                 raise Unknown(f"`nest ls {directory}` did not list {len(omitted)} walked file(s) "
                               f"({', '.join(omitted[:3])}{', ...' if len(omitted) > 3 else ''}), "
-                              f"so they may be held only by {', '.join(sorted(down))}")
+                              f"so they {at_risk}")
+        if undecided:
+            undecided.sort()
+            raise Unknown(f"SparkNest does not say whether {len(undecided)} file(s) "
+                          f"({', '.join(undecided[:3])}{', ...' if len(undecided) > 3 else ''}) "
+                          f"have a copy on a fabric host")
     except Unknown as error:
         if not on_nest:
             return []
         down_note = f" ({', '.join(f'{h}: {e}' for h, e in sorted(down.items()))})" if down else ""
         return [f"SparkNest availability of {', '.join(on_nest)} is unknown: {error}{down_note}"]
-    return [f"{count} file(s) ({size / 2**30:.1f} GiB) of {', '.join(on_nest)} are stored only on {hosts}, "
-            f"which SparkNest cannot reach ({'; '.join(down[h] for h in hosts.split(','))}); wait for {hosts} "
-            f"or copy them to a reachable host (nest replicate)"
-            for hosts, (count, size) in sorted(stranded.items())]
+    found = [f"{count} file(s) ({size / 2**30:.1f} GiB) of {', '.join(on_nest)} are stored only on {hosts}, "
+             f"which SparkNest cannot reach ({'; '.join(down[h] for h in hosts.split(','))}); wait for {hosts} "
+             f"or copy them to a reachable host (nest replicate)"
+             for hosts, (count, size) in sorted(stranded.items())]
+    if off_fabric:
+        total = sum(size for _, size, _ in off_fabric)
+        holders = sorted(set().union(*(reachable for _, _, reachable in off_fabric)))
+        targets = sorted(fabric - down.keys(), key=lambda h: (h != local, nodes[h].get("node") or 0, h))
+        fix = (["give each a fabric copy, then relaunch:"]
+               + [f"  {line}" for line in replicate_commands([(p, s) for p, s, _ in off_fabric], targets, local)]
+               if targets else ["no fabric host is reachable to copy them to"])
+        found.append("\n".join(
+            [f"{len(off_fabric)} file(s) ({total / 2**30:.1f} GiB) of {', '.join(on_nest)} have no copy on a "
+             f"fabric host (a Spark or raptor), only on {', '.join(holders)}: the load would read them at "
+             f"archive speed and miss the readiness deadline; {fix[0]}"]
+            + fix[1:]))
+    return found
 
 
 def main() -> int:
