@@ -53,13 +53,45 @@ else
 fi
 degraded=$((1 - store_ready))
 
+# gitmodules_entries REPO KEY: set entry_names and entry_values to the name and
+# KEY (path or url) of every submodule in REPO's .gitmodules. No .gitmodules, or
+# none with KEY, is an empty list; a .gitmodules that cannot be read or parsed
+# fails. The enumeration's status is checked here, never lost in a process
+# substitution (review #2488). Callers declare both arrays local.
+gitmodules_entries() {
+  local repo="$1" key="$2" file="$1/.gitmodules" out status=0 line name
+  entry_names=()
+  entry_values=()
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    return 0
+  fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "$file is not a readable file" >&2
+    return 1
+  fi
+  # Exit 1 is "no matching key"; anything else (128 for a parse error) is a failure.
+  out="$(git -C "$repo" config -f .gitmodules --get-regexp "^submodule\\..*\\.$key\$")" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 0 ;;
+    *) echo "cannot read $file (git config exit $status)" >&2; return 1 ;;
+  esac
+  while IFS= read -r line; do
+    name="${line%% *}"
+    name="${name#submodule.}"
+    entry_names+=("${name%."$key"}")
+    entry_values+=("${line#* }")
+  done <<< "$out"
+}
+
 # Only a .gitmodules holding a local path needs the file transport allowed, and
 # -c reaches the clones nested under the update it is passed to.
 allow_args=()
-if git config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null |
-  awk '{print $2}' | grep -qE '^(/|\.\.?/|file://)'; then
-  allow_args=(-c protocol.file.allow=always)
-fi
+declare -a entry_names entry_values
+gitmodules_entries "$root" url || exit 1
+for url in ${entry_values[@]+"${entry_values[@]}"}; do
+  case "$url" in /* | ./* | ../* | file://*) allow_args=(-c protocol.file.allow=always) ;; esac
+done
 
 mirror_path() { printf '%s/%s.git\n' "$mirrors" "$(printf '%s' "$1" | tr '/' '-')"; }
 
@@ -149,16 +181,16 @@ upstream_url() {
 # local_urls REPO: set url_args to -c submodule.<name>.url=<upstream> for every
 # submodule in REPO's .gitmodules.
 local_urls() {
-  local key path name url
+  local name url
+  local -a entry_names entry_values
   url_args=()
   # Walk the paths, not the urls: a submodule with a path but no url must fail
   # here rather than be skipped.
-  while read -r key path; do
-    name="${key#submodule.}"
-    name="${name%.path}"
+  gitmodules_entries "$1" path || return 1
+  for name in ${entry_names[@]+"${entry_names[@]}"}; do
     url="$(upstream_url "$1" "$name")" || return 1
     url_args+=(-c "submodule.$name.url=$url")
-  done < <(git -C "$1" config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  done
 }
 
 # set_origin SUBMODULE URL: point SUBMODULE's own origin (its per-checkout config,
@@ -192,10 +224,12 @@ ensure_mirror() {
 # its mirror, then recurse. PREFIX is the path of REPO within the worktree (empty
 # for the worktree itself), which is what names a nested submodule's mirror.
 init_repo() {
-  local repo="$1" prefix="$2" key name path url pin full
-  while read -r key path; do
-    name="${key#submodule.}"
-    name="${name%.path}"
+  local repo="$1" prefix="$2" i name path url pin full
+  local -a entry_names entry_values
+  gitmodules_entries "$repo" path || return 1
+  for i in ${entry_names[@]+"${!entry_names[@]}"}; do
+    name="${entry_names[i]}"
+    path="${entry_values[i]}"
     full="$prefix$path"
     url="$(upstream_url "$repo" "$name")" || return 1
     pin="$(git -C "$repo" rev-parse "HEAD:$path")" || return 1
@@ -224,7 +258,7 @@ init_repo() {
       set_origin "$repo/$path" "$url" || return 1
     fi
     init_repo "$repo/$path" "$full/" || return 1
-  done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+  done
 }
 
 # restore_urls REPO: .gitmodules' upstream URL becomes the submodule's own origin
@@ -233,10 +267,12 @@ init_repo() {
 # A submodule whose url cannot be looked up keeps its origin, and the walk goes on
 # with the rest; the return status reports the miss.
 restore_urls() {
-  local repo="$1" key name path url status=0
-  while read -r key path; do
-    name="${key#submodule.}"
-    name="${name%.path}"
+  local repo="$1" i name path url status=0
+  local -a entry_names entry_values
+  gitmodules_entries "$repo" path || return 1
+  for i in ${entry_names[@]+"${!entry_names[@]}"}; do
+    name="${entry_names[i]}"
+    path="${entry_values[i]}"
     # A checked-out submodule keeps a .git file; without it the path is empty (or
     # missing) and rev-parse would fall back to the superproject's repository.
     if [ -e "$repo/$path/.git" ]; then
@@ -247,7 +283,7 @@ restore_urls() {
       fi
       restore_urls "$repo/$path" || status=1
     fi
-  done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$')
+  done
   return "$status"
 }
 
@@ -255,12 +291,13 @@ restore_urls() {
 # URLs, then of every checked-out submodule's submodules. Not --recursive: each
 # level passes its own URLs, so a name in one .gitmodules never reaches another.
 fallback_repo() {
-  local repo="$1" key path name url
-  local -a url_args
+  local repo="$1" i path name url
+  local -a url_args entry_names entry_values
   local_urls "$repo" || return 1
-  while read -r key path; do
-    name="${key#submodule.}"
-    name="${name%.path}"
+  gitmodules_entries "$repo" path || return 1
+  for i in ${entry_names[@]+"${!entry_names[@]}"}; do
+    name="${entry_names[i]}"
+    path="${entry_values[i]}"
     mark_active "$repo" "$name" || return 1
     # A submodule already checked out fetches a missing pin from its own origin,
     # which may still name a mirror or an old upstream.
@@ -268,14 +305,14 @@ fallback_repo() {
       url="$(upstream_url "$repo" "$name")" || return 1
       set_origin "$repo/$path" "$url" || return 1
     fi
-  done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  done
   git -C "$repo" ${allow_args[@]+"${allow_args[@]}"} ${url_args[@]+"${url_args[@]}"} \
     submodule update --init || return 1
-  while read -r key path; do
+  for path in ${entry_values[@]+"${entry_values[@]}"}; do
     if [ -e "$repo/$path/.git" ]; then
       fallback_repo "$repo/$path" || return 1
     fi
-  done < <(git -C "$repo" config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  done
 }
 
 # A failure or a signal partway through leaves the submodules walked so far, and
@@ -302,11 +339,14 @@ if [ "$degraded" -eq 1 ]; then
   [ "$store_ready" -eq 0 ] || warn "falling back to a plain submodule update"
   fallback_repo "$root" || exit 1
 fi
-restored=1
+# restored is set only once the walk has succeeded: a signal or a failed origin
+# write partway through leaves it 0, so the EXIT trap walks again and still
+# exits with the status that ended the run.
 if ! restore_urls "$root"; then
   warn "some submodule URLs could not be restored"
   exit 1
 fi
+restored=1
 
 # A leading '-', '+' or 'U' means uninitialized, wrong commit, or conflicted.
 unpinned="$(git submodule status --recursive | grep -E '^[-+U]' || true)"

@@ -67,6 +67,37 @@ resolve_url() {
   printf '%s\n' "$url"
 }
 
+# gitmodules_entries REPO KEY: set entry_names and entry_values to the name and
+# KEY (path or url) of every submodule in REPO's .gitmodules. No .gitmodules, or
+# none with KEY, is an empty list; a .gitmodules that cannot be read or parsed
+# fails. The enumeration's status is checked here, never lost in a process
+# substitution (review #2488). Callers declare both arrays local.
+gitmodules_entries() {
+  local repo="$1" key="$2" file="$1/.gitmodules" out status=0 line name
+  entry_names=()
+  entry_values=()
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    return 0
+  fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "$file is not a readable file" >&2
+    return 1
+  fi
+  # Exit 1 is "no matching key"; anything else (128 for a parse error) is a failure.
+  out="$(git -C "$repo" config -f .gitmodules --get-regexp "^submodule\\..*\\.$key\$")" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 0 ;;
+    *) echo "cannot read $file (git config exit $status)" >&2; return 1 ;;
+  esac
+  while IFS= read -r line; do
+    name="${line%% *}"
+    name="${name#submodule.}"
+    entry_names+=("${name%."$key"}")
+    entry_values+=("${line#* }")
+  done <<< "$out"
+}
+
 # submodule_from_local SUPER PATH MODULES_DIR: initialize PATH inside SUPER from
 # MODULES_DIR/PATH when that store holds the pinned commit, else from its URL.
 # The upstream URL comes from SUPER's own .gitmodules and goes on the command
@@ -77,11 +108,15 @@ resolve_url() {
 # submodule.<name>.active flag it would set (needed by `git submodule status`,
 # which wip-cards checks) is recorded only when missing and names no URL.
 submodule_from_local() {
-  local super="$1" path="$2" modules="$3" pinned name raw url reference
+  local super="$1" path="$2" modules="$3" pinned name raw url reference i
+  local -a entry_names entry_values
   pinned="$(git -C "$super" ls-tree HEAD -- "$path" | awk '$2 == "commit" {print $3}')"
   [[ -n "$pinned" ]] || { echo "$path is not a submodule of $super" >&2; return 2; }
-  name="$(git -C "$super" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
-    awk -v p="$path" '$2 == p {sub(/^submodule\./, "", $1); sub(/\.path$/, "", $1); print $1; exit}')"
+  gitmodules_entries "$super" path || return 2
+  name=
+  for i in ${entry_names[@]+"${!entry_names[@]}"}; do
+    if [[ "${entry_values[i]}" == "$path" ]]; then name="${entry_names[i]}"; break; fi
+  done
   [[ -n "$name" ]] || { echo "$path has no .gitmodules entry in $super" >&2; return 2; }
   # Separate steps: a lookup inside the argument of another substitution would
   # hide its failure, and an empty URL must stop the checkout.
@@ -107,9 +142,12 @@ submodule_from_local "$dest" third_party/sparkinfer "$common/modules"
 submodule_from_local "$dest" third_party/transformers "$common/modules"
 submodule_from_local "$dest" third_party/xgrammar "$common/modules"
 xgrammar_modules="$common/modules/third_party/xgrammar/modules"
-while read -r nested; do
+declare -a entry_names entry_values
+gitmodules_entries "$dest/third_party/xgrammar" path
+nested_paths=(${entry_values[@]+"${entry_values[@]}"})
+for nested in ${nested_paths[@]+"${nested_paths[@]}"}; do
   submodule_from_local "$dest/third_party/xgrammar" "$nested" "$xgrammar_modules"
-done < <(git -C "$dest/third_party/xgrammar" config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}')
+done
 
 for name in sparkinfer xgrammar transformers; do
   python3 "$dest/scripts/build/verify-$name-source.py" \

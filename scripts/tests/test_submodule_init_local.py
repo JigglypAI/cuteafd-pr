@@ -355,20 +355,23 @@ class SubmoduleInitLocalTest(unittest.TestCase):
         script = (SCRIPT.parents[1] / "build/wip-source-checkout.sh").read_text()
         functions = script[script.index("resolve_url() {"):script.index("\nsubmodule_from_local \"$dest\"")]
         expected = {"missing": "has no url in .gitmodules",
-                    "unresolvable": "cannot resolve the url of submodule modules/sub"}
+                    "unresolvable": "cannot resolve the url of submodule modules/sub",
+                    "malformed": "cannot read"}
         for how, message in expected.items():
             with self.subTest(how=how):
                 fixture = self.fixture()
-                if how == "missing":
+                git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
+                shutil.rmtree(fixture.super_repo / ".git/modules/modules/sub")
+                if how == "malformed":
+                    (fixture.super_repo / ".gitmodules").write_text(
+                        '[submodule "modules/sub"\n\tpath = modules/sub\n')
+                elif how == "missing":
                     git(fixture.super_repo, "config", "-f", ".gitmodules", "--unset",
                         "submodule.modules/sub.url")
                 else:
                     git(fixture.super_repo, "remote", "add", "origin", "super.git")
                     git(fixture.super_repo, "config", "-f", ".gitmodules",
                         "submodule.modules/sub.url", "../../middle.git")
-                git(fixture.super_repo, "commit", "-qam", f"{how} submodule url")
-                git(fixture.super_repo, "submodule", "deinit", "-f", "modules/sub")
-                shutil.rmtree(fixture.super_repo / ".git/modules/modules/sub")
                 env, log = git_call_log(fixture.root)
                 result = subprocess.run(
                     ["bash", "-c", "set -euo pipefail\n" + functions +
@@ -379,6 +382,58 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("submodule update", log.read_text())
                 self.assertFalse((fixture.super_repo / "modules/sub/.git").exists())
+
+    def test_unreadable_or_malformed_gitmodules_fails_instead_of_walking_nothing(self):
+        """A .gitmodules git cannot read or parse is an error, not an empty list;
+        only a missing file (or no submodules in it) is empty (review #2488)."""
+        cases = {"malformed": "cannot read", "unreadable": "is not a readable file"}
+        for how, message in cases.items():
+            for mirrors in ("store", "off"):
+                with self.subTest(how=how, mirrors=mirrors):
+                    fixture = self.fixture()
+                    store = fixture.mirrors if mirrors == "store" else "off"
+                    gitmodules = fixture.super_repo / ".gitmodules"
+                    if how == "malformed":
+                        gitmodules.write_text('[submodule "modules/sub"\n\tpath = modules/sub\n')
+                    else:
+                        gitmodules.chmod(0)
+                        self.addCleanup(gitmodules.chmod, 0o644)
+                    result = run_script(store, fixture.super_repo)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("at pins", result.stdout)
+
+    def test_an_interrupted_final_restore_is_retried_by_the_exit_trap(self):
+        """The final restore walk fails partway with a submodule pointed at a stale
+        mirror; the EXIT trap must walk again and still exit non-zero (review #2488)."""
+        fixture = self.fixture()
+        self.assertEqual(run_script("off", fixture.super_repo).returncode, 0)
+        sub = f"{fixture.super_repo}/modules/sub"
+        stale = str(fixture.root / "stale-mirror.git")
+        state = fixture.root / "shim-state"
+        state.mkdir()
+        shim = fixture.root / "shim"
+        shim.mkdir()
+        real = shutil.which("git")
+        # Fallback reads sub's origin once; the final restore walk reads it second.
+        # On that read the origin turns stale, and the first write back fails.
+        (shim / "git").write_text(f"""#!/bin/sh
+case "$*" in
+  "-C {sub} config remote.origin.url")
+    n=$(cat {state}/reads 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {state}/reads
+    if [ $n -eq 2 ]; then {real} -C {sub} remote set-url origin {stale}; fi ;;
+  "-C {sub} remote set-url origin {fixture.middle_url}")
+    if [ ! -e {state}/failed ]; then : > {state}/failed; exit 1; fi ;;
+esac
+exec {real} "$@"
+""")
+        (shim / "git").chmod(0o755)
+        result = run_script("off", fixture.super_repo,
+                            {"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((state / "failed").exists())
+        self.assertEqual(git(Path(sub), "remote", "get-url", "origin").stdout.strip(),
+                         fixture.middle_url)
 
     def test_default_worktree_is_the_checkout_containing_the_script(self):
         fixture = self.fixture()
