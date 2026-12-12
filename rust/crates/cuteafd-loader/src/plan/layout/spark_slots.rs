@@ -359,8 +359,9 @@ pub(crate) fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertG
 
 /// Mirror the packager for both recorded and derived owner sizes. A
 /// compact world shares one stored pitch even when live expert widths vary.
-/// FP32-reply (ERNIE) layouts merge only where qualified, keyed by the
-/// world: `world` is required for them and ignored otherwise.
+/// FP32-reply (ERNIE) and partial-reply (Muse) layouts merge only where
+/// qualified, keyed by the world: `world` is required for them and ignored
+/// otherwise.
 fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact_world: Option<usize>,
     world: usize) -> bool {
     use cuteafd_core::spark_executions::Exl3SegmentGeometry;
@@ -370,7 +371,14 @@ fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact
         return compact_world.is_none() && geometry.hidden % 512 == 0
             && Exl3SegmentGeometry::qualified_fp32(geometry, world, width as usize);
     }
-    !geometry.partial_replies() && geometry.hidden % 512 == 0
+    if geometry.partial_replies() {
+        // Per-expert partial replies merge only on their qualified noncompact
+        // layouts (`partial_segment_layouts`, Muse TP4): the row-addressed core,
+        // then each member's own partial epilogue.
+        return compact_world.is_none() && geometry.hidden % 512 == 0
+            && Exl3SegmentGeometry::qualified_partial(geometry, world, width as usize);
+    }
+    geometry.hidden % 512 == 0
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
@@ -438,10 +446,19 @@ pub(crate) fn muse_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
     let rows = u64::from(extent.capacity);
     let geometry = cuteafd_core::ExpertGeometry::MUSE_SPARK;
     let wire_routes = u64::from(geometry.hidden) * 33 / 32 + u64::from(geometry.topk) * 8;
-    // One device and one pinned set of three u32 maps per owner. The pinned maps
-    // are singleton storage, not per-unit staging: do not multiply by waves.
-    Ok(cuteafd_core::OwnerBytes { scratch: retained + rows * 24, io: rows * wire_routes,
-        pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 })
+    // One device set of three u32 row maps per owner; the pinned maps are per
+    // queued unit (each unit's upload reads its own until its fence).
+    let maps = rows * 12;
+    let mut bytes = cuteafd_core::OwnerBytes { scratch: retained + maps, io: rows * wire_routes,
+        pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 + maps };
+    // A qualified world's prefill owner merges waves: the row-addressed core,
+    // then each member's own partial epilogue (no weighted-sum owner).
+    if let Some(width) = exl3_segment_width(geometry, world) {
+        let waves = exl3_wave_bytes(geometry, width, extent).context("Muse merged-wave extent overflow")?;
+        bytes.io += waves.0;
+        bytes.pinned_staging += waves.1;
+    }
+    Ok(bytes)
 }
 
 /// Retained allocation witnesses of the widest installed ML4 slice in this
@@ -1280,14 +1297,28 @@ mod tests {
             (7, 20_058_796, 350_341_188), (8, 19_567_276, 333_432_900)] {
             for (capacity, compiled, retained) in [(64, 80, decode), (2752, 2752, prefill)] {
                 let owner = muse_owner_bytes(world, extent(capacity, compiled))?;
-                assert_eq!(owner.scratch, retained + u64::from(capacity) * 24, "TP{world} m{compiled}");
+                assert_eq!(owner.scratch, retained + u64::from(capacity) * 12, "TP{world} m{compiled}");
                 assert_eq!(owner.io, u64::from(capacity) * (4096 + 128 + 64));
-                assert_eq!(owner.pinned_staging, u64::from(capacity) * 64);
+                assert_eq!(owner.pinned_staging, u64::from(capacity) * (64 + 12));
             }
             let one = muse_owner_bytes(world, extent(2752, 2752))?;
             let three = muse_owner_bytes(world, cuteafd_core::OwnerExtent {
                 buffered_units: 3, ..extent(2752, 2752) })?;
-            assert_eq!(one, three, "buffering never multiplies retained arenas or row maps");
+            assert_eq!(one.scratch, three.scratch, "buffering never multiplies retained arenas or device row maps");
+            // Only the qualified TP4 prefill owner adds merged waves; per-unit pinned
+            // row maps multiply by buffered units through `pinned_staging`.
+            let waves = (world == 4).then(|| exl3_wave_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK, 1024, cuteafd_core::OwnerExtent {
+                buffered_units: 3, ..extent(2752, 2752) }).unwrap()).unwrap_or((0, 0));
+            assert_eq!((three.io - one.io, three.pinned_staging - one.pinned_staging), waves, "TP{world}");
+            // End to end (the planner/worker sum): device row maps once, pinned row
+            // maps once per queued unit, as PartialEpilogue::load(capacity, units) allocates.
+            let sum = |owner: cuteafd_core::OwnerBytes, units| cuteafd_core::expert_geometry::spark_owner_workspace_bytes(
+                [cuteafd_core::expert_geometry::SparkOwnerWorkspace { scratch_bytes: owner.scratch, io_bytes: owner.io,
+                    pinned_staging_bytes: owner.pinned_staging, buffered_units: units }]).unwrap();
+            let maps = 2752 * 12;
+            assert_eq!(sum(three, 3).pinned_bytes, 3 * (2752 * 64 + maps + waves.1), "TP{world} pinned maps per unit");
+            assert_eq!(sum(three, 3).device_bytes, prefill + maps + 2752 * (4096 + 128 + 64) + waves.0,
+                "TP{world} device maps once");
             for capacity in CENSUS_CAPACITIES {
                 let compiled = *cuteafd_core::Exl3RowPolicy::Nearest.capacities(capacity as usize)?.last().unwrap();
                 let owner = muse_owner_bytes(world, extent(capacity, compiled))?;
@@ -1315,7 +1346,7 @@ mod tests {
                 let retained = crate::serving_capacity::exl3_workspace_bytes(&manifests[..=retained_index], true,
                     Exl3Epilogue::PartialReplies)?;
                 assert_eq!(muse_owner_bytes(world, extent(capacity, compiled))?.scratch,
-                    retained + u64::from(capacity) * 24);
+                    retained + u64::from(capacity) * 12);
                 let without_wire = crate::serving_capacity::exl3_workspace_bytes(&manifests[..=retained_index], false,
                     Exl3Epilogue::PartialReplies)?;
                 let rows: u64 = capacities.iter().map(|&rows| u64::from(rows)).sum();
@@ -1391,9 +1422,13 @@ mod tests {
         let arena = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(2048, 1024, 10, 512)
             .layout(2752 * 2).unwrap().1 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES;
         assert_eq!((dev, pin), (arena + 2752 * 3 * 4096 + 2752 * 2 * (16 + 80), 2752 * 16));
-        // Muse Spark uses PartialReplies and never loads m8192-segments.
-        assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, 4), None);
-        assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, 8), None);
+        // Muse Spark replies per-expert partials: only its qualified TP4 layout
+        // merges (core, then each member's own epilogue); Ergo never does.
+        assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, 4), Some(1024));
+        for world in [2, 3, 6, 8] {
+            assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, world), None, "Muse TP{world}");
+        }
+        assert_eq!(exl3_segment_width(ExpertGeometry::ERGO, 4), None);
         Ok(())
     }
 

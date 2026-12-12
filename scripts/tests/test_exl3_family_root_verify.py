@@ -253,14 +253,21 @@ def test_segments_follow_shipping_spark_layouts_and_native_ingress(geometry):
     codebook = 'mul1' if geometry in tool.MUL1_ONLY_GEOMETRIES else 'mcg'
     for profile, width, *_ in tool.build_profiles('spark', geometry):
         options = tool.segment_export_options(geometry, 'spark', width, codebook=codebook)
+        world = tool.profile_world(profile)
         if geometry in tool.PARTIAL_REPLY_GEOMETRIES:
+            # Partial replies merge only on qualified (world, width) layouts: Muse TP4.
             assert options is None
+            qualified = tool.segment_export_options(geometry, 'spark', width, world=world, codebook=codebook)
+            assert (qualified is not None) == ((geometry, world, width) == ('muse', 4, 1024))
+            if qualified is not None:
+                assert qualified['row_addresses'] and qualified['warp_specialized'] and qualified['wire_input']
+                assert (qualified['tile'], qualified['route_block'], qualified['ws_input_stages']) == ((64, 256, 64, 256), 64, 3)
+                assert tool.segment_export_options(geometry, 'spark', width, world=world, compact=True) is None
             continue
         if geometry in tool.FP32_REPLY_GEOMETRIES:
             # FP32 replies merge only on qualified (world, width) layouts: ERNIE TP2,
             # reading BF16 ingress rows (never the K32 wire) and writing FP32 rows.
             assert options is None
-            world = tool.profile_world(profile)
             qualified = tool.segment_export_options(geometry, 'spark', width, world=world, codebook=codebook)
             assert (qualified is not None) == ((geometry, world, width) == ('ernie55f', 2, 1024))
             if qualified is not None:

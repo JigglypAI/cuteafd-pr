@@ -65,6 +65,10 @@ pub(crate) struct StagedUnit {
     /// With a decoded plane: the first plane row this member's input addresses
     /// name (the backend decodes its slice there before a merged launch).
     pub(crate) plane_row: usize,
+    /// The member's per-expert partial-reply regions; `output` is then its
+    /// whole partial payload, written by the backend's per-member epilogue
+    /// (never through the output-address table).
+    pub(crate) partial: Option<cuteafd_transport::PartialReplyPlan>,
 }
 
 /// A backend plane the row-address table names instead of the staged slices:
@@ -91,6 +95,27 @@ pub(crate) struct Wave<'w> {
     pub(crate) segmented: bool,
     pub(crate) input_dtype: ExpertV2Dtype,
     pub(crate) output_dtype: ExpertV2Dtype,
+}
+
+impl Wave<'_> {
+    /// Every member with its first wave row and row count: members occupy
+    /// contiguous wave rows in staging order.
+    pub(crate) fn member_rows(&self) -> impl Iterator<Item = (&StagedUnit, usize, usize)> + '_ {
+        self.members.iter().scan(0usize, |first, member| {
+            let rows = member.identity.2 as usize;
+            let start = *first;
+            *first += rows;
+            Some((member, start, rows))
+        })
+    }
+
+    /// One member's `topk` routes of a wave route table (ids or weights,
+    /// 4 bytes per route).
+    pub(crate) fn member_routes(table: CuteafdDeviceBuffer, first: usize, rows: usize, topk: usize)
+        -> Result<CuteafdDeviceBuffer> {
+        let at = |rows: usize| rows.checked_mul(topk).and_then(|n| n.checked_mul(4)).context("wave route extent overflow");
+        device_part(table, at(first)?, at(rows)?)
+    }
 }
 
 /// A staged request: the routed rows, their landed input and the reply rows.
@@ -143,10 +168,14 @@ pub(crate) enum Bypass {
     Ingress,
     /// Rows exceed one staged slice or the stride is not addressable.
     Extent,
-    /// Per-expert partial replies (the merged epilogue writes combined rows).
+    /// A reply mode this owner does not merge: partial replies on a backend
+    /// without a per-member partial epilogue, or a combined reply on a
+    /// partial-reply owner.
     PartialReply,
-    /// Combined replies at a precision the row-addressed program does not
-    /// write (compressed FP8/NVFP4, or BF16 vs native FP32).
+    /// Combined replies at a precision this owner does not merge (BF16 vs
+    /// native FP32, or compressed FP8/NVFP4 without a reply producer / merging
+    /// core; merged compressed members run the core once, then the singleton
+    /// unit's producer over their own rows).
     CompressedReply,
 }
 impl Bypass {
@@ -293,8 +322,9 @@ impl<'a> WaveStaging<'a> {
         let topk = self.topk;
         let mut first = 0;
         for unit in &self.staged {
-            ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype,
-                "staged units have different layers or dtypes");
+            ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype
+                && unit.partial.is_some() == first_unit.partial.is_some(),
+                "staged units have different layers, dtypes or reply modes");
             let count = unit.identity.2 as usize;
             // SAFETY: every member's slice and mapped reply stay retained until
             // its fence below; the tables are overwritten only in stream order.
@@ -355,8 +385,10 @@ impl<'a> WaveStaging<'a> {
             tracing::debug!(target: "cuteafd::spark_coalesce", rows, reason = "singleton_recipe", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
+        let partial = request.partial_plan()?;
         if self.staged.first().is_some_and(|unit| unit.layer != arrival.layer
-            || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype) {
+            || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype
+            || unit.partial.is_some() != partial.is_some()) {
             tracing::debug!(target: "cuteafd::spark_coalesce", reason = "different_layer", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
@@ -387,7 +419,7 @@ impl<'a> WaveStaging<'a> {
         ensure!(pending.reserve()? == slot, "staged slot reservation changed");
         self.staged.push(StagedUnit { slot, layer: arrival.layer, source_address: input.ptr as usize,
             identity: (request.request_id(), request.layer(), request.rows(), arrival.executor_id),
-            input: resident, output, input_dtype, output_dtype, plane_row });
+            input: resident, output, partial, input_dtype, output_dtype, plane_row });
         let copy = self.copy_stream.raw;
         // SAFETY: the reserved unit retains its mapped source, device slice and
         // event. The copy is host-triggered now, with no wait on future compute.
@@ -406,7 +438,7 @@ impl<'a> WaveStaging<'a> {
     }
 }
 
-fn singleton_boundary(rows: usize, minimum_rows: usize, merge_eligible: bool) -> bool {
+pub(super) fn singleton_boundary(rows: usize, minimum_rows: usize, merge_eligible: bool) -> bool {
     !merge_eligible || rows < minimum_rows
 }
 
@@ -416,6 +448,27 @@ fn staged_rows_after(staged: &[StagedUnit]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn members_take_contiguous_wave_rows_and_their_own_routes() {
+        use super::*;
+        let buffer = |ptr: usize, bytes| CuteafdDeviceBuffer { ptr: ptr as *mut c_void, bytes, device_id: 0, flags: 0 };
+        let unit = |slot, rows| StagedUnit { slot, layer: 3, identity: (slot as u64, 3, rows, 9), source_address: 0,
+            input: buffer(0x1000, 16), output: buffer(0x2000, 16), input_dtype: ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            output_dtype: ExpertV2Dtype::Nvfp4E2m1Fp8E4m3, partial: None, plane_row: 0 };
+        let members = [unit(2, 2487), unit(0, 4096), unit(1, 333)];
+        let ids = buffer(0x10_0000, 6916 * 6 * 4);
+        let wave = Wave { layer: 3, rows: 6916, members: &members, input: ids, output: ids, ids, weights: ids,
+            segmented: true, input_dtype: ExpertV2Dtype::Fp8E4m3Ue8m0K32, output_dtype: ExpertV2Dtype::Nvfp4E2m1Fp8E4m3 };
+        let spans = wave.member_rows().map(|(member, first, rows)| (member.slot, first, rows)).collect::<Vec<_>>();
+        assert_eq!(spans, [(2, 0, 2487), (0, 2487, 4096), (1, 6583, 333)]);
+        // topk 6: a member's routes start at any row, so only 8-byte offsets are guaranteed.
+        let routes = Wave::member_routes(ids, 2487, 4096, 6).unwrap();
+        assert_eq!((routes.ptr as usize - ids.ptr as usize, routes.bytes), (2487 * 24, 4096 * 24));
+        assert_eq!(Wave::member_routes(ids, 6583, 333, 6).unwrap().bytes, 333 * 24);
+        assert!(Wave::member_routes(ids, 6583, 334, 6).is_err());
+        assert!(Wave::member_routes(ids, usize::MAX / 8, 1, 6).is_err());
+    }
+
     #[test]
     fn failed_flush_is_terminal_before_any_upload_or_launch_can_repeat() {
         let source = include_str!("waves.rs");

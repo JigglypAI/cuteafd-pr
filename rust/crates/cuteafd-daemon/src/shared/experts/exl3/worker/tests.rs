@@ -460,15 +460,31 @@ fn merged_exl3_waves_publish_one_timing_span() {
 /// run alone through the same worker. FP8 K32 frames with BF16 replies, or
 /// for an FP32-reply family (ERNIE, #662) BF16 frames with native FP32
 /// replies. One Spark.
+///
+/// `CUTEAFD_EXL3_REPLY=fp8|nvfp4` (#667, a release native library) runs
+/// compressed replies: the segments core, then each member's own
+/// `expert_reply_exl3` producer over its FC2 rows; the singletons then also
+/// run unstaged, through the shipped singleton path.
 #[test]
-#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=a8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=a8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     use crate::shared::experts::layer::ExpertLayer;
     use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
         ExpertProtocolV2RequestView, ExpertProtocolV2RowDescriptor, ExpertProtocolV2RouteEntry,
-        ExpertV2SourceKind, ProtocolV2RequestDevicePayload};
+        ExpertV2SourceKind, ProtocolV2RequestDevicePayload, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
+        EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3};
     let catalog = cuteafd_loader::read_expert_catalog(Path::new(&std::env::var("CUTEAFD_EXL3_SNAPSHOT")?))?;
     let geometry = catalog.routed_experts().geometry()?;
+    let fp32 = geometry.fp32_combined_reply();
+    let (dtype, flag) = match std::env::var("CUTEAFD_EXL3_REPLY").as_deref() {
+        Err(_) if fp32 => (ExpertV2Dtype::F32, 0),
+        Ok("fp32") if fp32 => (ExpertV2Dtype::F32, 0),
+        Ok("bf16") | Err(_) => (ExpertV2Dtype::Bf16, 0),
+        Ok("fp8") if !fp32 => (ExpertV2Dtype::Fp8E4m3Ue8m0K32, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32),
+        Ok("nvfp4") if !fp32 => (ExpertV2Dtype::Nvfp4E2m1Fp8E4m3, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3),
+        Ok(other) => anyhow::bail!("CUTEAFD_EXL3_REPLY={other} is incompatible with fp32_combined_reply={fp32}"),
+    };
+    let compressed = matches!(dtype, ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3);
     cuteafd_core::set_expert_geometry(geometry)
         .map_err(|set| anyhow::anyhow!("process geometry already {set:?}; run this test alone"))?;
     // SAFETY: this opt-in test accepts only operator-selected trusted build artifacts.
@@ -501,7 +517,6 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
     // FP32-reply families stage BF16 ingress rows and write FP32 reply rows.
-    let fp32 = geometry.fp32_combined_reply();
     let format = if fp32 { Exl3InputFormat::Bf16 } else { Exl3InputFormat::Fp8K32 };
     let mut worker = Exl3Worker::with_modules(&library, weights, &directory, unit, usize::MAX,
         exports, Exl3Epilogue::Sum, None, format)?;
@@ -517,11 +532,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     ensure!(worker.segments.as_ref().unwrap().output_element_bytes() == if fp32 { 4 } else { 2 },
         "segments program replies at the wrong precision");
     worker.bind_layer(0)?;
+    ensure!(!compressed || worker.merges_compressed(dtype),
+        "this worker cannot merge {dtype:?} replies; CUTEAFD_NATIVE_LIB needs the release expert_reply_exl3 producers");
     let executor = worker.executor_id;
     let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
     let pitch = if fp32 { hidden * 2 } else { hidden + hidden / 32 };
-    let reply_row = geometry.reply_row_bytes().context("reply row bytes")?;
     let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
+    let reply_row = dtype.row_bytes(hidden)?;
     let rows = [unit, unit, 2487, 1900, 333];
     let mut frames = Vec::new();
     let mut replies = Vec::new();
@@ -560,7 +577,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             ids.iter().enumerate().map(|(route, &expert_id)| ExpertProtocolV2RouteEntry {
                 row_index: (route / topk) as u32, expert_id,
                 gate_weight: ((route % topk + 1 + index) as f32) / 32.0 }).collect(), wire)?;
-        owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16 | flag;
         let encoded = owned.encode()?;
         let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
         frame.bytes_mut().copy_from_slice(&encoded);
@@ -592,8 +609,17 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             Ok(bytes[prefix..end].to_vec())
         }).collect()
     };
+    // Compressed: the shipped singleton path (no staging) is the reference,
+    // and each staged lone member must reproduce it.
+    let staging = if compressed { Some(worker.waves.take()) } else { None };
     let singles = (0..rows.len()).map(|member| run(&[member], &mut worker).map(|mut out| out.remove(0)))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(staging) = staging {
+        worker.waves = staging;
+        for (member, shipped) in singles.iter().enumerate() {
+            ensure!(&run(&[member], &mut worker)?[0] == shipped, "staged lone member {member} differs from its shipped singleton");
+        }
+    }
     for single in &singles {
         ensure!(single.chunks_exact(2).any(|w| w != [0, 0]), "zero singleton reply");
         if fp32 {
@@ -608,7 +634,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             let different = merged[position].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
             ensure!(different == 0, "members {pair:?}: member {member} differs in {different} bytes from its singleton");
         }
-        eprintln!("EXL3 merged wave {:?} ({} rows): byte-identical to singletons", pair,
+        eprintln!("EXL3 {dtype:?} merged wave {:?} ({} rows): byte-identical to singletons", pair,
             pair.iter().map(|&m| rows[m]).sum::<u32>());
     }
     ensure!(worker.waves.as_ref().unwrap().merged - merged_before == 6, "every pair must flush as one merged launch");
@@ -616,12 +642,187 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let samples = std::fs::read_to_string(timing_dir.join(format!("expert-timing-oracle-rank{rank}.jsonl")))?;
     let samples = samples.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
     let published = samples.iter().map(|sample| sample["request_id"].as_u64().unwrap_or(u64::MAX)).collect::<Vec<_>>();
-    ensure!(published == [700, 701, 702, 703, 704, 700, 701, 702, 703, 700, 704],
-        "expected one timing span per singleton and per merged wave, got {published:?}");
+    let mut expected = if compressed { vec![700, 701, 702, 703, 704] } else { vec![] };
+    expected.extend([700, 701, 702, 703, 704, 700, 701, 702, 703, 700, 704]);
+    ensure!(published == expected, "expected one timing span per singleton and per merged wave, got {published:?}");
     ensure!(samples.iter().all(|sample| sample["compute_us"].as_f64().is_some_and(|us| us > 0.0)),
         "timing span without measured compute");
     std::fs::remove_dir_all(&timing_dir)?;
     eprintln!("EXL3 merged waves with expert timing: {} spans for 5 singletons + 6 waves", samples.len());
+    Ok(())
+}
+
+/// Muse partial replies (#663): units staged and flushed as one merged wave
+/// run the row-addressed core once, then each member's own partial epilogue
+/// into its own reply payload. Every member's payload must be byte-identical
+/// to that unit run alone through the shipped singleton path, for the full
+/// 8192-row wave in both orders, uneven members and mixed BF16/NVFP4/FP8
+/// regions. One Spark; run for the first and the last TP rank.
+#[test]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB, CUTEAFD_PROGRAMS (expert_partial_*), CUTEAFD_EXL3_SNAPSHOT (Muse), CUTEAFD_EXL3_LAYOUT (a qualified Muse Spark layout with m8192-segments), CUTEAFD_EXL3_WORLD, CUTEAFD_EXL3_LAYER, CUTEAFD_EXL3_RANK and CUTEAFD_EXL3_UNIT"]
+fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
+    use crate::shared::experts::layer::ExpertLayer;
+    use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RequestView, ExpertProtocolV2RowDescriptor,
+        ExpertProtocolV2RouteEntry, ExpertV2SourceKind, PartialReplyPlan, PartialWire, ProtocolV2RequestDevicePayload};
+    let catalog = cuteafd_loader::read_expert_catalog(Path::new(&std::env::var("CUTEAFD_EXL3_SNAPSHOT")?))?;
+    let geometry = catalog.routed_experts().geometry()?;
+    ensure!(geometry.partial_replies(), "this test serves a per-expert partial-reply checkpoint");
+    cuteafd_core::set_expert_geometry(geometry)
+        .map_err(|set| anyhow::anyhow!("process geometry already {set:?}; run this test alone"))?;
+    // SAFETY: this opt-in test accepts only operator-selected trusted build artifacts.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    library.cuda_set_device(0)?;
+    let programs = library.programs()?.with_manifest(Path::new(&std::env::var("CUTEAFD_PROGRAMS")?))?;
+    let directory = std::path::PathBuf::from(std::env::var("CUTEAFD_EXL3_LAYOUT")?);
+    let world: usize = std::env::var("CUTEAFD_EXL3_WORLD")?.parse()?;
+    let layer: usize = std::env::var("CUTEAFD_EXL3_LAYER")?.parse()?;
+    let rank: usize = std::env::var("CUTEAFD_EXL3_RANK")?.parse()?;
+    let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT")?.parse()?;
+    ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
+    ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::PartialReplies,
+        super::super::execution::Exl3Prefill::A16).is_some(),
+        "layout {} ships no m8192-segments program", directory.display());
+    let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
+        ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)?]);
+    let timing_dir = std::env::temp_dir().join(format!("exl3-partial-wave-timing-{}", std::process::id()));
+    std::fs::create_dir_all(&timing_dir)?;
+    std::env::set_var("CUTEAFD_EXPERT_TIMING", "1");
+    std::env::set_var("CUTEAFD_PROFILE_DIR", &timing_dir);
+    std::env::set_var("CUTEAFD_PROFILE_HOST", "oracle");
+    let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
+        capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
+    let mut worker = Exl3Worker::new(&library, weights, &directory, unit, usize::MAX,
+        Exl3Exports::default(), Exl3Epilogue::PartialReplies)?;
+    worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
+    // A qualified layout whose package lacks the program is refused, never silently singleton.
+    let program = worker.segments_directory.take();
+    let error = worker.prepare_waves(extent).expect_err("qualified partial layout without its segments program");
+    ensure!(error.to_string().contains("disagrees with admission"), "{error}");
+    worker.segments_directory = program;
+    worker.prepare_waves(extent)?;
+    ensure!(worker.waves.is_some() && worker.segments.is_some(), "prefill owner did not prepare merged waves");
+    worker.install_partial_epilogue(crate::shared::experts::exl3::partial::PartialEpilogue::load(&library, &programs, unit as usize, 3)?)?;
+    worker.bind_layer(0)?;
+    let executor = worker.executor_id;
+    let (hidden, topk, experts) = (geometry.hidden as usize, geometry.topk as usize, geometry.experts as usize);
+    let pitch = hidden + hidden / 32;
+    let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
+    // Members: two full units (one all wide, one a packed unit of short BF16
+    // sequences around a wide one), uneven FP8-wide members mixing all three
+    // regions, and a short all-BF16 member.
+    let rows = [unit, unit, 2487, 1900, 333];
+    let plans = rows.iter().enumerate().map(|(index, &count)| {
+        let count = count as usize;
+        let (wide, regions): (_, Vec<u8>) = match index {
+            0 => (PartialWire::Nvfp4, vec![1; count]),
+            1 => (PartialWire::Nvfp4, (0..count).map(|row| u8::from(row >= 40 && row + 64 < count)).collect()),
+            2 => (PartialWire::Fp8, vec![1; count]),
+            3 => (PartialWire::Fp8, (0..count).map(|row| if row < 33 { 0 } else if row < 533 { 2 } else { 1 }).collect()),
+            _ => (PartialWire::Nvfp4, vec![0; count]),
+        };
+        PartialReplyPlan { wide, regions }
+    }).collect::<Vec<_>>();
+    let mut frames = Vec::new();
+    let mut replies = Vec::new();
+    let mut payloads = Vec::new();
+    for (index, &count) in rows.iter().enumerate() {
+        let ids = (0..count as usize * topk).map(|route| {
+            let (row, slot) = (route / topk, route % topk);
+            if slot < 2 { slot as u32 } else {
+                (2 + (row * 13 + index * 29 + (slot - 2) * ((experts - 2) / topk).max(1)) % (experts - 2)) as u32 }
+        }).collect::<Vec<_>>();
+        let mut wire = vec![0u8; count as usize * pitch];
+        for (row, bytes) in wire.chunks_exact_mut(pitch).enumerate() {
+            for (column, value) in bytes[..hidden].iter_mut().enumerate() {
+                let code = ((row * 31 + column * 7 + index * 977) % 110) as u8 + 8;
+                *value = if (row + column) % 3 == 0 { code | 0x80 } else { code };
+            }
+            for (group, scale) in bytes[hidden..].iter_mut().enumerate() { *scale = 119 + ((row + group + index) % 8) as u8; }
+        }
+        let owned = ExpertProtocolV2Request::new(700 + index as u64, 17, layer as u32, geometry.hidden,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            (0..count).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row),
+                source_kind: ExpertV2SourceKind::Prefill, source_request_id: index as u64,
+                token_position: u64::from(row), route_offset: row * topk as u32, route_count: topk as u32 }).collect(),
+            ids.iter().enumerate().map(|(route, &expert_id)| ExpertProtocolV2RouteEntry {
+                row_index: (route / topk) as u32, expert_id,
+                gate_weight: ((route % topk + 1 + index) as f32) / 32.0 }).collect(), wire)?
+            .with_partial_replies(plans[index].clone())?;
+        let encoded = owned.encode()?;
+        let payload = BackboneRequest::parse(&encoded, unit)?.plane_bytes()?;
+        let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
+        frame.bytes_mut().copy_from_slice(&encoded);
+        frames.push(frame);
+        replies.push(HostAllocation::new(&library, prefix + payload + 64, crate::shared::memory::TEST)?);
+        payloads.push(payload);
+    }
+    let mut exchange = HostExpertExchange::new(unit)?;
+    let mut run = |members: &[usize], worker: &mut Exl3Worker<'_>| -> Result<Vec<Vec<u8>>> {
+        for &member in members {
+            replies[member].bytes_mut().fill(0xa5);
+            let view = ExpertProtocolV2RequestView::parse(frames[member].bytes())?;
+            let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
+            let alias = library.cuda_host_buffer_device_alias(frames[member].buffer)?;
+            let mapped = ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer { ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(), ..alias }, execution_lane: 0,
+                response_slot: Some(library.cuda_host_buffer_device_alias(replies[member].buffer)?) };
+            // SAFETY: every frame and reply outlives the drain below.
+            ensure!(unsafe { worker.execute_mapped_payload(&request, executor, &mut exchange, mapped)? }.is_some(),
+                "partial reply was not served into its mapped slot");
+        }
+        worker.flush_staged()?;
+        worker.synchronize()?;
+        while !worker.pending.is_empty() { ensure!(worker.unit_ready()?, "drained unit not ready"); worker.complete()?; }
+        members.iter().map(|&member| {
+            let end = prefix + payloads[member];
+            let bytes = replies[member].bytes();
+            ensure!(bytes[..prefix].iter().all(|&b| b == 0xa5) && bytes[end..].iter().all(|&b| b == 0xa5),
+                "reply guard overwritten");
+            Ok(bytes[prefix..end].to_vec())
+        }).collect()
+    };
+    // The shipped singleton path: without wave staging, every partial unit
+    // runs the ordinary core and epilogue on its own mapped frame.
+    let staging = worker.waves.take();
+    let singles = (0..rows.len()).map(|member| run(&[member], &mut worker).map(|mut out| out.remove(0)))
+        .collect::<Result<Vec<_>>>()?;
+    worker.waves = staging;
+    // A lone staged member flushes through the wave's singleton branch.
+    for member in 0..rows.len() {
+        ensure!(run(&[member], &mut worker)?[0] == singles[member], "staged lone member {member} differs");
+    }
+    for (member, single) in singles.iter().enumerate() {
+        // Region alignment padding stays 0xa5; every written record has data.
+        let layout = plans[member].layout(topk, hidden)?;
+        for region in 0..3 {
+            let bytes = &single[layout.offsets[region]..][..layout.bytes[region]];
+            ensure!(layout.bytes[region] == 0 || bytes.iter().any(|&b| b != 0 && b != 0xa5),
+                "member {member} region {region} has no singleton data");
+        }
+    }
+    let merged_before = worker.waves.as_ref().unwrap().merged;
+    let pairs = [[0usize, 1], [1, 0], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]];
+    for pair in pairs {
+        let merged = run(&pair, &mut worker)?;
+        for (position, &member) in pair.iter().enumerate() {
+            let different = merged[position].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
+            ensure!(different == 0, "members {pair:?}: member {member} differs in {different} bytes from its singleton");
+        }
+        eprintln!("EXL3 partial-reply merged wave {:?} ({} rows): byte-identical to singletons", pair,
+            pair.iter().map(|&m| rows[m]).sum::<u32>());
+    }
+    ensure!(worker.waves.as_ref().unwrap().merged - merged_before == pairs.len() as u64,
+        "every pair must flush as one merged launch");
+    drop(worker);
+    let samples = std::fs::read_to_string(timing_dir.join(format!("expert-timing-oracle-rank{rank}.jsonl")))?;
+    let samples = samples.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
+    let published = samples.iter().map(|sample| sample["request_id"].as_u64().unwrap_or(u64::MAX)).collect::<Vec<_>>();
+    ensure!(published == [700, 701, 702, 703, 704, 700, 701, 702, 703, 704, 700, 701, 701, 702, 703, 700, 704],
+        "expected one timing span per singleton and per merged wave, got {published:?}");
+    std::fs::remove_dir_all(&timing_dir)?;
+    eprintln!("EXL3 partial-reply merged waves: rank {rank}/{world}, unit {unit}, 5 singletons, 5 staged singletons + {} waves",
+        pairs.len());
     Ok(())
 }
 
@@ -750,6 +951,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             executor_id: 1,
             deferred: false,
             pending: crate::shared::experts::execution::timing::PendingUnits::new(&library, 1)?,
+            epilogue: Exl3Epilogue::PartialReplies,
             partial: None,
             reply_fused: None,
             weights: Rc::new(Vec::new()),
