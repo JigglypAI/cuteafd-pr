@@ -59,7 +59,7 @@ impl NativeLibrary {
     }
 }
 impl F32Add<'_> {
-    /// Whether the library exports the zero-waste [`Self::launch_live`] entry point.
+    /// Whether the library exports `cuteafd_cuda_residual_add_f32_live_async`.
     pub fn has_live(&self) -> bool { self.launch_live.is_some() }
 
     /// # Safety
