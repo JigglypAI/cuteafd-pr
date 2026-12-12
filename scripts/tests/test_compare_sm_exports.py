@@ -1537,6 +1537,144 @@ def test_spark_baseline_package_without_segmented_forms_keeps_its_own_segment_se
     assert all(max_rows == 16384 for max_rows, _, _ in segments), "baseline segments keep the baseline bound"
 
 
+def _mxfp8_geometry(**changes):
+    values = dict(weights="mxfp8", kind="mxfp8", hidden=4608, slice=384, experts=384, top_k=8, intermediate=2304,
+                  activation="situ", activations="a8", projection="bf16", swiglu_limit=0.0)
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def test_mxfp8_wire_streams_get_one_segment_program_without_reply_producer():
+    package = compare_sm.load_file("mxfp8_segment_policy", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    g = _mxfp8_geometry()
+    # One W8A8 program answers every form (the bridge falls back to "auto").
+    assert package.segmented_forms(g, True, True) == ("auto",)
+    assert package.segmented_forms(g, True, False) == ("auto",)
+    assert package.segmented_forms(g, False, True) == ()
+    assert package.segmented_forms(SimpleNamespace(weights="fp8"), True, True) == package.FORMS
+    assert not package.segment_replies("mxfp8")
+    assert all(package.segment_replies(w) for w in ("fp8", "mxfp4", "nvfp4", "bf16"))
+
+
+@pytest.mark.parametrize("build_kind", ["development", "release"])
+def test_spark_mxfp8_export_compares_one_segment_program_at_the_stream_scratch(tmp_path, monkeypatch, build_kind):
+    """The compared MXFP8 Spark set: singleton programs (and release reply producers), one
+    m-max segments program, no segmented reply producer, scratch from the stream regions."""
+    from contextlib import nullcontext
+
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", build_kind)
+    geometry = _mxfp8_geometry()
+    calls, scratch_calls = [], []
+
+    def compile_program(g, *, route, max_rows, wire, prefill, row_addresses=False, core_only=False):
+        calls.append((route, max_rows, prefill, row_addresses, core_only))
+        return SimpleNamespace(export_to_c=lambda *args: None)
+
+    def stream_scratch(g, route, rows, wire, prefill="auto", *args, max_rows=None, **kwargs):
+        scratch_calls.append((route, rows, wire, prefill, max_rows))
+        return 4096 if max_rows else 64
+
+    def refused(*args, **kwargs):
+        raise ValueError("invalid segmented stream extent")
+
+    module = SimpleNamespace(GEOMETRIES={"inkling2_mxfp8": geometry}, compile_fp8_moe_aot=compile_program,
+        fp8_moe_scratch_bytes=stream_scratch, fp8_moe_segment_scratch_bytes=refused,
+        prefill_forms=lambda *args: [], nvfp4_a4_fused=lambda: True)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd", SimpleNamespace(
+        exportable_compilation=nullcontext, validate_exported_header=lambda *args: {"argument_count": 13}))
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.fp8_moe", module)
+    package = compare_sm.load_file("package_fp8_moe_aot", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    monkeypatch.setattr(package, "layout_geometry", lambda base, layout: (6, base))
+    monkeypatch.setitem(sys.modules, "package_fp8_moe_aot", package)
+    compare_sm.export_routed(["--geometry", "inkling2_mxfp8", "--role", "spark", "--capacities", "4096"], tmp_path)
+    segments = [call for call in calls if call[3]]
+    assert segments == [("stream", package.SEGMENT_MAX_ROWS, "auto", True, False)]
+    singles = [call for call in calls if not call[3]]
+    assert [core for *_, core in singles] == ([False, True] if build_kind == "release" else [False])
+    records = json.loads((tmp_path / "routed.json").read_text())["programs"]
+    segment_record = next(r for r in records if r["name"].endswith("_segments"))
+    assert segment_record["scratch_bytes"] == 4096
+    assert ("stream", package.SEGMENT_MAX_ROWS, True, "auto", package.SEGMENT_MAX_ROWS) in scratch_calls
+
+
+def _compiled_bridge(tmp_path, package, programs, info):
+    """The generated bridge, built against stub CUDA and program headers (no device work)."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("needs a C++ compiler")
+    (tmp_path / "cuda_runtime.h").write_text(
+        "#pragma once\n#include <cstdint>\ntypedef int cudaError_t; typedef void* cudaLibrary_t;\n"
+        "enum { cudaSuccess = 0, cudaErrorInvalidValue = 1 };\n"
+        "inline cudaError_t cudaLibraryUnload(cudaLibrary_t) { return 0; }\n"
+        "inline cudaError_t cudaGetDevice(int* d) { *d = 0; return 0; }\n")
+    for p in programs:
+        (tmp_path / f"{p['stem']}.h").write_text(
+            "#pragma once\n#include <cstdint>\n"
+            f"inline void _mlir_cuteafd_{p['stem']}_cuda_init(void**) {{}}\n"
+            f"inline void _mlir_cuteafd_{p['stem']}_cuda_load_to_device(void**) {{}}\n"
+            f"inline void {p['entry']}(void**, int32_t) {{}}\n")
+    (tmp_path / "bridge.cc").write_text(package.bridge_source(programs, info))
+    library = tmp_path / "libbridge.so"
+    subprocess.run([compiler, "-std=c++17", "-shared", "-fPIC", "-I", str(tmp_path), "-o", str(library),
+                    str(tmp_path / "bridge.cc")], check=True)
+    import ctypes
+    return ctypes.CDLL(str(library))
+
+
+def test_bridge_ordinary_scratch_excludes_a_segment_program_at_the_same_capacity(tmp_path):
+    """A --capacities list holding the segment bound: the ordinary scratch query and the
+    manifest's capacity_scratch agree, both leaving the row-addressed program out."""
+    import ctypes
+
+    package = compare_sm.load_file("bridge_scratch_policy", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    bound = package.SEGMENT_MAX_ROWS
+    route = [{"end_rows": bound, "route_id": 3}]
+    grouping = {"contract": "exact_grouping", "segments": [{"end_rows": bound, "group_rows": 128}]}
+    programs = [dict(stem=f"p{i}", entry=f"entry{i}", capacity=bound, form="auto", scratch=scratch,
+                     segmented=segmented, minimum_rows=1 if segmented else 0, act_row_bytes=400,
+                     arithmetic_routes=route, weight_read_grouping=grouping)
+                for i, (scratch, segmented) in enumerate(((1 << 20, False), (1 << 30, True)))]
+    info = [6 << 8 | 1, 4608, 384, 384, 8, 2304, 6, 7, 0, 1, bound] + [0] * 7 + [0x3F800000, 0]
+    bridge = _compiled_bridge(tmp_path, package, programs, info)
+    value = ctypes.c_uint64()
+    assert bridge.cuteafd_fp8moe_scratch_bytes(ctypes.c_uint32(bound), ctypes.byref(value)) == 0
+    assert value.value == 1 << 20
+    assert package.capacity_scratch(programs) == [{"capacity": bound, "scratch_bytes": 1 << 20}]
+    # The segment query still sizes the merged program, with the MXFP8 route-weight plane.
+    assert bridge.cuteafd_fp8moe_segment_scratch_bytes(ctypes.c_uint32(5504), ctypes.byref(value)) == 0
+    assert value.value == 443_610_112
+
+
+def _fp8_package_dir(tmp_path, package, info):
+    root = tmp_path / "pkg"
+    (root / "tp6").mkdir(parents=True)
+    library = root / "tp6" / package.LIBRARY
+    library.write_bytes(b"library")
+    manifest = {"schema": package.SCHEMA, "role": "spark", "layouts": {"tp6": info},
+                "files": {f"tp6/{package.LIBRARY}": {"bytes": library.stat().st_size,
+                                                     "sha256": package.digest(library)}}}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return root
+
+
+def test_verify_holds_mxfp8_segments_to_one_stream_program_without_reply_producer(tmp_path):
+    package = compare_sm.load_file("mxfp8_segment_verify", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    info = {"tp": 6, "hidden": 4608, "slice": 384, "experts": 384, "top_k": 8, "intermediate": 2304,
+            "swiglu_limit": 0.0, "input": "wire", "weights": "mxfp8", "activation": "situ", "projection": "bf16",
+            "abi_version": package.ABI_VERSION, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
+            "capacities": [{"capacity": 4096, "scratch_bytes": 1}], "reply_producers": [],
+            "segments": [{"capacity": package.SEGMENT_MAX_ROWS, "form": "auto", "minimum_rows": 1,
+                          "act_row_bytes": 400}]}
+    package.verify(_fp8_package_dir(tmp_path / "ok", package, info))
+    for case, (change, message) in enumerate((
+            ({"segments": [dict(info["segments"][0], act_row_bytes=768)]}, "one W8A8 stream program"),
+            ({"segments": [dict(info["segments"][0], form=form) for form in package.FORMS]}, "one W8A8 stream program"),
+            ({"segments": [dict(info["segments"][0], capacity=4096)]}, "invalid row-addressed segment"),
+            ({"reply_producers": ["fp8moe_inkling2_mxfp8_w384_m8192_segments_core"]}, "no compressed-reply producer"))):
+        with pytest.raises(ValueError, match=message):
+            package.verify(_fp8_package_dir(tmp_path / f"case{case}", package, {**info, **change}))
+
+
 @pytest.mark.parametrize("role", ["spark", "coordinator"])
 @pytest.mark.parametrize("weights", ["nvfp4", "fp8", "mxfp4", "bf16"])
 @pytest.mark.parametrize("build_kind", ["development", "release"])
