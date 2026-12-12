@@ -273,7 +273,7 @@ def test_checkpoint_on_the_archive_only_refuses_naming_the_replicate_command(tmp
                                    extra_env={"STUB_NEST_JSON": str(fake)})
     assert result.returncode == 2, result.stderr
     assert "checkpoint unavailable: 1 file(s) (1.0 GiB) of " in result.stderr
-    assert "have no copy on a fabric host (a Spark or raptor), only on eyrie" in result.stderr
+    assert "have no reachable copy on a fabric host (a Spark or raptor), only on eyrie" in result.stderr
     assert re.search(r"\n  nest replicate --hosts h0 \S+/blobs/config-abc  # 1\.0 GiB\n", result.stderr), result.stderr
     assert not any("cuteafd plan" in line and "--deployment" in line for line in result.stderr.splitlines())
 
@@ -389,19 +389,39 @@ def test_nest_availability_archive_only_file_refuses_with_the_replicate_command(
     found = helper.problems([snapshot])
     assert len(found) == 1, found
     lines = found[0].splitlines()
-    assert lines[0].startswith(f"1 file(s) (15.0 GiB) of {snapshot} have no copy on a fabric host "
+    assert lines[0].startswith(f"1 file(s) (15.0 GiB) of {snapshot} have no reachable copy on a fabric host "
                                "(a Spark or raptor), only on eyrie: "), lines
     assert lines[1:] == [f"  nest replicate --hosts ostrich {snapshot}/model.safetensors  # 15.0 GiB"]
     # The 10 GbE hosts and archive stores do not count either.
     for holders in (["kakapo"], ["scratch"], ["kakapo", "eyrie (D2)"]):
         monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(holders, _GIB)))
-        assert "have no copy on a fabric host" in helper.problems([snapshot])[0], holders
-    # A fabric copy on a down host does not count: only eyrie is reachable.
-    monkeypatch.setenv("FAKE_NEST_STATUS", _DODO_DOWN)
-    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(model__safetensors=(["dodo", "eyrie"], _GIB)))
+        assert "have no reachable copy on a fabric host" in helper.problems([snapshot])[0], holders
+
+
+def test_nest_availability_down_fabric_holder_is_named_beside_the_archive_copy(tmp_path, monkeypatch):
+    """#694 review #2504: a file on a down Spark and the reachable eyrie archive still refuses
+    (no reachable fabric copy), and the message names the down Spark: bringing it back may
+    avoid replicating."""
+    listing = _nest_ls(a__safetensors=(["dodo", "eyrie"], 4 * _GIB), b__safetensors=(["eyrie"], 2 * _GIB),
+                       c__safetensors=(["dodo", "rhea"], _GIB))
+    files = ("a.safetensors", "b.safetensors", "c.safetensors")
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, listing, files)
     found = helper.problems([snapshot])
-    assert len(found) == 1 and "only on eyrie" in found[0], found
-    assert "--hosts dodo" not in found[0]
+    assert len(found) == 1, found
+    assert found[0].splitlines() == [
+        f"2 file(s) (6.0 GiB) of {snapshot} have no reachable copy on a fabric host (a Spark or raptor), only on "
+        "eyrie: the load would read them at archive speed and miss the readiness deadline. 1 of them also have a "
+        "copy on dodo, which SparkNest cannot reach: bringing dodo back avoids replicating those. Otherwise give "
+        "each a fabric copy, then relaunch:",
+        f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 4.0 GiB, also on unreachable dodo",
+        f"  nest replicate --hosts emu {snapshot}/b.safetensors  # 2.0 GiB"]
+    # With every host up, no down holder is named.
+    monkeypatch.setenv("FAKE_NEST_STATUS", _nest_status())
+    monkeypatch.setenv("FAKE_NEST_LS", _nest_ls(a__safetensors=(["eyrie"], 4 * _GIB)))
+    for name in files[1:]:
+        (Path(snapshot) / name).unlink()
+    found = helper.problems([snapshot])
+    assert len(found) == 1 and "cannot reach" not in found[0] and "unreachable" not in found[0], found
 
 
 def test_nest_availability_fabric_copies_pass(tmp_path, monkeypatch):
@@ -420,7 +440,7 @@ def test_nest_availability_mixed_checkpoint_lists_only_the_archive_only_files(tm
     found = helper.problems([snapshot])
     assert len(found) == 1, found
     lines = found[0].splitlines()
-    assert lines[0].startswith(f"4 file(s) (42.0 GiB) of {snapshot} have no copy on a fabric host "
+    assert lines[0].startswith(f"4 file(s) (42.0 GiB) of {snapshot} have no reachable copy on a fabric host "
                                "(a Spark or raptor), only on eyrie, scratch: "), lines
     # Large files spread over the Sparks, small ones go to the launching host (raptor).
     assert lines[1:] == [f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 20.0 GiB",
@@ -469,7 +489,7 @@ def test_nest_availability_unknown_files_do_not_hide_confirmed_findings(tmp_path
     assert len(found) == 4, found
     assert found[0].startswith(f"1 file(s) (2.0 GiB) of {snapshot} are stored only on moa, which SparkNest cannot reach")
     assert found[1].splitlines() == [
-        f"1 file(s) (3.0 GiB) of {snapshot} have no copy on a fabric host (a Spark or raptor), only on eyrie: "
+        f"1 file(s) (3.0 GiB) of {snapshot} have no reachable copy on a fabric host (a Spark or raptor), only on eyrie: "
         "the load would read them at archive speed and miss the readiness deadline; give each a fabric copy, "
         "then relaunch:",
         f"  nest replicate --hosts ostrich {snapshot}/a.safetensors  # 3.0 GiB"]

@@ -18,9 +18,9 @@ snapshot directories (`nest ls`, one call per blob directory).
 
 Exit 0: the snapshots are not on SparkNest (or there is no `nest`), or every
 file has a copy on a reachable fabric host. Exit 1, with the reason on stdout:
-some file is held only by down hosts; some file is held only off the fabric
-(listed with its size and the `nest replicate` command that gives it a fabric
-copy); or availability is unknown for a snapshot on SparkNest (status or a
+some file is held only by down hosts; some file has no reachable fabric copy,
+only off-fabric ones (listed with its size, any down fabric host that also
+holds it, and the `nest replicate` command that gives it a fabric copy); or availability is unknown for a snapshot on SparkNest (status or a
 listing failed, a listing omitted a file or named no holder, a holder's fabric
 membership is not reported, or the mount did not answer). Every finding is
 reported: an unknown file never hides the confirmed ones. Every step shares one
@@ -127,19 +127,20 @@ def resolve(directories: list[str], mount: str) -> dict[str, str]:
 SMALL_BYTES = 1 << 30
 
 
-def replicate_commands(blobs: list[tuple[str, int]], targets: list[str], local: str | None) -> list[str]:
-    """One `nest replicate` per blob: large ones spread evenly over the fabric hosts other than
-    the launching host, small ones to the launching host (as #665 placed Inkling MXFP8)."""
+def replicate_commands(blobs: list[tuple[str, int, str]], targets: list[str], local: str | None) -> list[str]:
+    """One `nest replicate` per (path, size, note) blob: large ones spread evenly over the fabric
+    hosts other than the launching host, small ones to the launching host (as #665 placed
+    Inkling MXFP8). The note follows the size."""
     spread = [h for h in targets if h != local] or targets
     load = dict.fromkeys(spread, 0)
     commands = []
-    for path, size in sorted(blobs, key=lambda blob: (-blob[1], blob[0])):
+    for path, size, note in sorted(blobs, key=lambda blob: (-blob[1], blob[0])):
         if local in targets and size < SMALL_BYTES:
             host = local
         else:
             host = min(spread, key=lambda h: (load[h], spread.index(h)))
             load[host] += size
-        commands.append(f"nest replicate --hosts {host} {shlex.quote(path)}  # {size / 2**30:.1f} GiB")
+        commands.append(f"nest replicate --hosts {host} {shlex.quote(path)}  # {size / 2**30:.1f} GiB{note}")
     return commands
 
 
@@ -171,7 +172,8 @@ def problems(directories: list[str]) -> list[str]:
         for real in files:
             by_directory[os.path.dirname(real)].add(os.path.basename(real))
         stranded = collections.defaultdict(lambda: [0, 0])
-        off_fabric: list[tuple[str, int, set[str]]] = []
+        # (path, size, reachable holders, down fabric holders)
+        off_fabric: list[tuple[str, int, set[str], set[str]]] = []
         undecided: list[str] = []
         # A file whose holders are unknown refuses too, but is reported beside the confirmed
         # findings rather than instead of them, so the operator still gets every fix.
@@ -206,7 +208,8 @@ def problems(directories: list[str]) -> list[str]:
                 elif reachable & unclassified:
                     undecided.append(name)
                 else:
-                    off_fabric.append((os.path.join(directory, name), int(entry.get("size") or 0), reachable))
+                    off_fabric.append((os.path.join(directory, name), int(entry.get("size") or 0), reachable,
+                                       holders & down.keys() & fabric))
             # A walked file the listing omits has no known holder: not available (#692).
             omitted = sorted(names - listed)
             if omitted:
@@ -228,16 +231,23 @@ def problems(directories: list[str]) -> list[str]:
              f"or copy them to a reachable host (nest replicate)"
              for hosts, (count, size) in sorted(stranded.items())]
     if off_fabric:
-        total = sum(size for _, size, _ in off_fabric)
-        holders = sorted(set().union(*(reachable for _, _, reachable in off_fabric)))
+        total = sum(size for _, size, _, _ in off_fabric)
+        holders = sorted(set().union(*(reachable for _, _, reachable, _ in off_fabric)))
+        # A copy on a down fabric host does not count, but bringing that host back may avoid
+        # replicating: name it.
+        parked = sorted(set().union(*(fabric_down for _, _, _, fabric_down in off_fabric)))
+        parked_note = (f". {sum(1 for *_, d in off_fabric if d)} of them also have a copy on {', '.join(parked)}, "
+                       f"which SparkNest cannot reach: bringing {', '.join(parked)} back avoids replicating those. "
+                       f"Otherwise" if parked else ";")
         targets = sorted(fabric - down.keys(), key=lambda h: (h != local, nodes[h].get("node") or 0, h))
+        blobs = [(p, s, f", also on unreachable {', '.join(sorted(d))}" if d else "") for p, s, _, d in off_fabric]
         fix = (["give each a fabric copy, then relaunch:"]
-               + [f"  {line}" for line in replicate_commands([(p, s) for p, s, _ in off_fabric], targets, local)]
+               + [f"  {line}" for line in replicate_commands(blobs, targets, local)]
                if targets else ["no fabric host is reachable to copy them to"])
         found.append("\n".join(
-            [f"{len(off_fabric)} file(s) ({total / 2**30:.1f} GiB) of {', '.join(on_nest)} have no copy on a "
-             f"fabric host (a Spark or raptor), only on {', '.join(holders)}: the load would read them at "
-             f"archive speed and miss the readiness deadline; {fix[0]}"]
+            [f"{len(off_fabric)} file(s) ({total / 2**30:.1f} GiB) of {', '.join(on_nest)} have no reachable copy "
+             f"on a fabric host (a Spark or raptor), only on {', '.join(holders)}: the load would read them at "
+             f"archive speed and miss the readiness deadline{parked_note} {fix[0]}"]
             + fix[1:]))
     found += [f"SparkNest availability of {', '.join(on_nest)} is unknown: {reason}{down_note}" for reason in unknown]
     return found
