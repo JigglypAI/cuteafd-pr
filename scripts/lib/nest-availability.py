@@ -127,7 +127,7 @@ def status_nodes(status: dict) -> dict[str, dict]:
     for node in nodes:
         name = node.get("name") if isinstance(node, dict) else None
         number = node.get("node") if isinstance(node, dict) else None
-        if (not isinstance(node, dict) or not isinstance(name, str) or not name or name in parsed
+        if (not isinstance(node, dict) or not isinstance(name, str) or not name or "\0" in name or name in parsed
                 or not (node.get("error") is None or isinstance(node["error"], str))
                 or not ("offgrid" not in node or isinstance(node["offgrid"], bool))
                 or not (number is None or isinstance(number, int) and not isinstance(number, bool))):
@@ -192,8 +192,9 @@ def problems(directories: list[str]) -> list[str]:
     try:
         status = nest_json("status")
         mountpoint = status.get("mountpoint")
-        if not (mountpoint is None or isinstance(mountpoint, str)):
-            raise Unknown(f"`nest status` returned a malformed mountpoint: {str(mountpoint)[:120]}")
+        # A NUL would make realpath raise ValueError rather than Unknown.
+        if not (mountpoint is None or isinstance(mountpoint, str) and "\0" not in mountpoint):
+            raise Unknown(f"`nest status` returned a malformed mountpoint: {mountpoint!r:.120}")
         mount = os.path.realpath(mountpoint or fallback)
         on_nest = [d for d in directories if under(d, mount)]
         if not on_nest:

@@ -563,7 +563,8 @@ def test_nest_availability_malformed_status_is_unknown(tmp_path, monkeypatch):
                       {"me": 1, "nodes": [{**good, "offgrid": "false"}]}, {"me": 1, "nodes": [{**good, "offgrid": 0}]},
                       {"me": 1, "nodes": [{**good, "offgrid": None}]}, {"me": 1, "nodes": [{**good, "error": 5}]},
                       {"me": 1, "nodes": [{**good, "node": "1"}]}, {"me": 1, "nodes": [{**good, "node": True}]},
-                      {**status, "mountpoint": 5}):
+                      {"me": 1, "nodes": [{**good, "name": "raptor\0"}]},
+                      {**status, "mountpoint": 5}, {**status, "mountpoint": "/mnt/sparknest\0"}):
         monkeypatch.setenv("FAKE_NEST_STATUS", json.dumps(malformed))
         found = helper.problems([snapshot])
         reason = "no nodes list" if not isinstance(malformed.get("nodes"), list) else "a malformed "
