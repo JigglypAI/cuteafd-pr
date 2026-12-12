@@ -228,8 +228,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if variant.get('activations', 'a16') != meta.get('activations', 'a16'):
             raise ValueError(f'EXL3 variant activations mismatch: {directory}')
         # FITQ WS A8 prefill (#490) is the `a8` sibling of a coordinator or Spark WS
-        # capacity, at the layout's own reply precision (its A16 twin's output dtype).
-        if a8 != (schedule == 'a8') or (a8 and (
+        # capacity, at the layout's own reply precision (its A16 twin's output dtype);
+        # a FITQ merged-wave program's A8 twin is `m8192-segments-a8` (#659).
+        if segments and a8 and (meta.get('codebook') != 'fitq'
+                                or meta.get('input_format', 'bf16') != 'bf16'
+                                or 'fc2_split_rows' not in (meta.get('fitq_ws_a8') or {})
+                                or not (meta.get('segment_geometry') or {}).get('fitq_a8')):
+            raise ValueError(f'EXL3 invalid FITQ merged-wave A8 contract: {directory}')
+        if (not segments and a8 != (schedule == 'a8')) or (a8 and (
                 manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
@@ -255,7 +261,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if (variant.get('decode_schedule') != meta.get('decode_schedule')
                 or (schedule is not None and not a8 and meta.get('decode_schedule') is None)
                 or directory.rsplit('/', 1)[-1] != f"m{meta['capacity']}"
-                + ('-segments' if segments else '' if schedule is None else f'-{schedule}')):
+                + (('-segments-a8' if a8 else '-segments') if segments
+                   else '' if schedule is None else f'-{schedule}')):
             raise ValueError(f'EXL3 variant decode schedule mismatch: {directory}')
         if variant.get('token_major_rotation', False) != meta.get('token_major_rotation', False):
             raise ValueError(f'EXL3 variant input rotation mismatch: {directory}')
@@ -404,9 +411,10 @@ GEOMETRIES = {
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # MC-FITQ routed experts (K4 t4 / K6 t6 tiers): the GLM 5.3 Flash and Qwen4 MoE
-# coordinator and Spark layouts. The kernels run A16 over resident per-expert
-# weights, so FITQ has no compact, wire-input or row-address export: Spark
-# packages carry the worlds that split the intermediate into whole H128 blocks evenly.
+# coordinator and Spark layouts. The kernels run over resident per-expert BF16-input
+# weights, so FITQ has no compact or wire-input export: Spark packages carry the worlds
+# that split the intermediate into whole H128 blocks evenly. Their merged-wave programs
+# (#659) read BF16 rows the worker decodes from each member's FP8 K32 wire rows.
 FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
 FITQ_BITS = [4, 6]
 # MC-FITQ SyAv routed experts (K2 t2 / K3 t3 tiers, #619): Qwen4 MoE only. They take the
@@ -419,6 +427,11 @@ FITQ_SYAV_BITS = [2, 3]
 def fitq_syav(codebook: str, bits) -> bool:
     """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
     return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
+
+
+# The shipping Spark prefill unit (8K at fixed depth 3): a FITQ merged-wave program
+# takes this capacity's tile and route block, which its members' singletons run.
+FITQ_SEGMENT_UNIT_ROWS = 2752
 
 
 def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = None) -> None:
@@ -1350,11 +1363,13 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
                            world: int | None = None, codebook: str = 'mcg') -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook)
-    if (codebook == 'fitq' or geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
+    if (geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
             or role != 'spark' or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
         return None
+    if codebook == 'fitq':
+        return fitq_segment_export_options(geometry, width, compact=compact)
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True,
                    row_addresses=True, route_block=64,
                    tile=(64, 256 if width % 256 == 0 else 128, 64, 256))
@@ -1375,6 +1390,40 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
     if (limit := swiglu_limit(geometry)) != 10.0:
         options['swiglu_limit'] = limit
     return options
+
+
+def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = False) -> dict | None:
+    """The A16 FITQ merged-wave program (#659) of a Spark layout, or None.
+
+    BF16 row-address input: FITQ has no wire-input loader, and the worker decodes
+    each member's FP8 K32 rows with the singleton decoder, so every merged row
+    reads the BF16 bits its singleton launch reads. The prefill unit's tile and
+    route block (the m2752 export) with dynamic tile claims, which the pinned
+    compiler forces for row-address FITQ: adjacent claims keep an expert's
+    weights in L2 across both members. Its `a8` twin is
+    `fitq_segment_a8_options`.
+    """
+    if compact or not _pinned_sparkinfer_module().supports_routed_fitq_segments():
+        return None
+    options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True, row_addresses=True,
+                   route_block=ws_route_block(geometry, 'spark', width, FITQ_SEGMENT_UNIT_ROWS),
+                   codebook='fitq', ws_dynamic_tiles=True)
+    if (tile := ws_tile(geometry, 'spark', width, FITQ_SEGMENT_UNIT_ROWS)) is not None:
+        options['tile'] = tile
+    if activation(geometry) != 'silu':
+        options['activation'] = activation(geometry)
+    if (limit := swiglu_limit(geometry)) != 10.0:
+        options['swiglu_limit'] = limit
+    return options
+
+
+def fitq_segment_a8_options(options: dict) -> dict | None:
+    """The `m8192-segments-a8` twin of a FITQ merged-wave program: the Spark `m<c>-a8`
+    sibling options (shared FC1 rotation, dynamic tiles), so a FITQ_PREFILL=int8
+    merged wave runs the arithmetic of its members' singleton A8 launches."""
+    if not fitq_ws_a8_export('spark', '', 'fitq', False, options):
+        return None
+    return fitq_ws_a8_options('spark', options)
 
 
 def package_capacities(geometry: str, requested: str) -> list[int]:
@@ -1526,6 +1575,9 @@ def build(args: argparse.Namespace) -> None:
             if segment_options is not None:
                 pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', segment_options,
                                 destinations, 'segments', None))
+                if codebook == 'fitq' and (a8 := fitq_segment_a8_options(segment_options)) is not None:
+                    pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', a8,
+                                    destinations, 'segments-a8', None))
         from _export_jobs import export_jobs
         jobs = min(export_jobs(), len(pending))
         print(f'EXL3 variants: {len(pending)} independent exports, {jobs} workers', flush=True)
@@ -1586,7 +1638,7 @@ def build(args: argparse.Namespace) -> None:
                     variant['input_format'] = meta['input_format']
                 if meta.get('row_addresses'):
                     variant['row_addresses'] = True
-                if schedule is not None and schedule != 'segments':
+                if schedule not in (None, 'segments', 'segments-a8'):
                     variant['schedule'] = schedule
                 if meta.get('activations', 'a16') != 'a16':
                     variant['activations'] = meta['activations']

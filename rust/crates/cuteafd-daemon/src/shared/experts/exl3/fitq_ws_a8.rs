@@ -36,6 +36,13 @@ pub(super) struct Contract {
     /// `gate_suh` (#622): binds only over uniform resident SUH tables.
     #[serde(default)]
     pub shared_fc1_rotation: bool,
+    /// Row-address (merged-wave) programs only (#659): above this many rows the
+    /// FC2 runs two token-range passes over per-half route tables, which the
+    /// worker never builds, so its merged waves stay at or below it. `0` means
+    /// the program never splits (the pinned `_fitq_ws_a8_fc2_passes` takes its one
+    /// merged pass `if not 0 < split_rows < m`), so it bounds no wave.
+    #[serde(default)]
+    pub fc2_split_rows: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +52,16 @@ pub(super) struct SumInput {
 }
 
 impl Contract {
+    /// Rows one merged wave of this program may hold: `None` when no row count
+    /// reaches the FC2 token-range split (a singleton contract, or `fc2_split_rows`
+    /// 0, which never splits), else the split point.
+    pub(super) fn merged_rows_cap(&self) -> Option<usize> {
+        match self.fc2_split_rows {
+            None | Some(0) => None,
+            Some(rows) => Some(rows as usize),
+        }
+    }
+
     /// The preconditions the native bind upholds: a zero-on-create workspace of
     /// exactly `workspace_words` int32 that only this execution owns, the
     /// fused (never retrofit) schedule, and a finalize input inside it.
@@ -276,7 +293,17 @@ mod tests {
         Contract { abi_version: ABI_VERSION, schedule: "fused".into(), accum_bits: 32, workspace_words: 4_195_712,
             tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
             sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
-            zero_initialized: true, exclusive_owner: true, prefill_only: true, shared_fc1_rotation: false }
+            zero_initialized: true, exclusive_owner: true, prefill_only: true, shared_fc1_rotation: false,
+            fc2_split_rows: None }
+    }
+
+    #[test]
+    fn only_a_nonzero_fc2_split_point_bounds_a_merged_wave() {
+        assert_eq!(contract().merged_rows_cap(), None, "a singleton program has no split");
+        // 0: the program's single FC2 pass covers every row count it compiles.
+        assert_eq!(Contract { fc2_split_rows: Some(0), ..contract() }.merged_rows_cap(), None);
+        assert_eq!(Contract { fc2_split_rows: Some(6144), ..contract() }.merged_rows_cap(), Some(6144));
+        assert_eq!(Contract { fc2_split_rows: Some(1), ..contract() }.merged_rows_cap(), Some(1));
     }
 
     #[test]
