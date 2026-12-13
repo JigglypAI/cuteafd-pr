@@ -1134,9 +1134,14 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             .context("SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar")?;
         let programs = programs.as_ref().context("reply-ref derivation needs the image's PROGRAMS.json")?;
         let started = std::time::Instant::now();
-        let (table, host) = {
+        // The derivation writes straight into the REMOTE_READ arena the coordinator reads.
+        let table_bytes = resident.len() * crate::shared::experts::exl3::reply_ref::DirectionTable::LAYER_BYTES;
+        let mut arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena(
+            cuteafd_core::remote_arena::RemoteArenaOwner::ReplyRef, table_bytes)?;
+        let table = {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("reply-ref/q");
-            crate::shared::experts::exl3::reply_ref::derive(programs, &library, resident, &sidecar, config.world)?
+            crate::shared::experts::exl3::reply_ref::derive(programs, &library, resident, &sidecar, config.world,
+                &mut arena.as_mut_slice()[..table_bytes])?
         };
         tracing::info!(rank = config.rank, seconds = started.elapsed().as_secs_f64(), "reply-ref derivation");
         // The coordinator reads the same bytes from a REMOTE_READ arena once at startup.
@@ -1145,9 +1150,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             &view, &codebook, config.rank, config.world, &table.layers)?;
         digest.rank_units_fingerprints = table.fingerprints.clone();
         digest.table_sha256 = table.sha256.clone();
-        let mut arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena(
-            cuteafd_core::remote_arena::RemoteArenaOwner::ReplyRef, host.len())?;
-        arena.as_mut_slice()[..host.len()].copy_from_slice(&host);
         Ok(Some((table, arena, digest)))
     })();
     let (directions, reply_ref_arena) = match derived {

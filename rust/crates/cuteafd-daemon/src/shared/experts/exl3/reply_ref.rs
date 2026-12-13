@@ -81,8 +81,8 @@ pub(crate) fn finish_layer(layer: usize, outputs: &mut [f32], exponents: &[i32],
 }
 
 /// A rank's derived directions: `[layers][256][8192]` BF16 on the device (`reply-ref/q`,
-/// the referenced writer's operand). [`derive`] also returns the same bytes on the host for
-/// the coordinator's one-shot read.
+/// the referenced writer's operand). [`derive`] also writes the same bytes into the caller's
+/// host buffer (the coordinator's one-shot REMOTE_READ arena).
 pub(crate) struct DirectionTable<'a> {
     pub device: DeviceAllocation<'a>,
     /// Served routed layer ids, in table order.
@@ -110,8 +110,10 @@ pub(crate) fn derive<'a>(
     weights: &[Exl3Weights<'a>],
     sidecar: &Sidecar,
     world: usize,
-) -> Result<(DirectionTable<'a>, Vec<u8>)> {
+    host: &mut [u8],
+) -> Result<DirectionTable<'a>> {
     ensure!(!weights.is_empty(), "reply-ref derivation needs resident layers");
+    ensure!(host.len() == weights.len() * DirectionTable::LAYER_BYTES, "reply-ref host table extent differs");
     let widths = widths(world)?;
     let stride = *widths.last().context("Ergo rank widths empty")?;
     let downs = widths.iter().map(|&w| Exl3Down::load(programs, w)).collect::<Result<Vec<_>>>()?;
@@ -125,7 +127,6 @@ pub(crate) fn derive<'a>(
     let extents = cuteafd_ffi::ergo::exl3_down_scratch_extents(stride, 1)?;
     let region = |i: usize| sub(scratch.buffer, offsets[i], extents[i]);
     let min_rows = sidecar.entry().min_rows;
-    let mut host = vec![0u8; weights.len() * DirectionTable::LAYER_BYTES];
     let mut layers = Vec::with_capacity(weights.len());
     let mut fingerprints = Vec::with_capacity(weights.len());
     let mut outputs = vec![0f32; EXPERTS * HIDDEN];
@@ -183,10 +184,10 @@ pub(crate) fn derive<'a>(
         fingerprints.push(fingerprint);
     }
     let device = DeviceAllocation::new(library, host.len(), Tag::workspace("reply-ref/q"))?;
-    library.copy_h2d(device.buffer, &host)?;
-    let sha256 = Sha256::digest(&host).iter().map(|b| format!("{b:02x}")).collect();
+    library.copy_h2d(device.buffer, host)?;
+    let sha256 = Sha256::digest(&*host).iter().map(|b| format!("{b:02x}")).collect();
     tracing::info!(layers = layers.len(), bytes = host.len(), %sha256, "reply-ref directions derived");
-    Ok((DirectionTable { device, layers, fingerprints, sha256 }, host))
+    Ok(DirectionTable { device, layers, fingerprints, sha256 })
 }
 
 fn bytemuck_f32(values: &[f32]) -> &[u8] {
