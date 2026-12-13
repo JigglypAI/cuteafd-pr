@@ -806,3 +806,25 @@ fn installed_mc_snapshots_plan_fp8_compact() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Only target routed experts select the t2p5/t3 package (review #2590): a 40-int16 tile in
+/// the native MTP layer's experts (a draft stage the expert catalog leaves out of the decoder
+/// tiers) leaves a t3 target on its K2/K3 package.
+#[test]
+fn mtp_experts_never_select_the_fitq_t2p5_package() {
+    use crate::formats::exl3_storage::trellis_width;
+    let header = |name: &str, bits: usize| crate::plan::checkpoint::CheckpointTensor {
+        shard: "model.safetensors".into(),
+        meta: crate::catalog::SafetensorsTensorMetadata { name: name.into(),
+            dtype: cuteafd_core::DType::from_safetensors("I16"), shape: vec![128, 32, trellis_width(bits)],
+            byte_offset: 0, byte_length: 0 },
+    };
+    let checkpoint = |target: usize, mtp: usize| Checkpoint { view: None, snapshot: "/model".into(),
+        config: serde_json::Value::Null, quantize_config: None, weight_map: Default::default(),
+        tensors: vec![header("model.language_model.layers.0.mlp.experts.0.down_proj.trellis", target),
+            header("mtp.layers.0.mlp.experts.0.down_proj.trellis", mtp)],
+        missing_shards: Vec::new(), shard_bytes: 0 };
+    assert!(!routed_fitq_t2p5(&checkpoint(3, FITQ_T2P5)));
+    assert!(routed_fitq_t2p5(&checkpoint(FITQ_T2P5, 4)));
+    assert!(!routed_fitq_t2p5(&checkpoint(3, 4)));
+}

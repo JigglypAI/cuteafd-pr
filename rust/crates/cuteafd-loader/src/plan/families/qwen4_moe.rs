@@ -180,12 +180,14 @@ struct Model {
     fitq_t2p5: bool,
 }
 
-/// Whether a routed-expert trellis header has FITQ t2p5's 40-int16 tile. Only a `.fitq`
-/// module takes that width (any other marker refuses it at operand detection).
+/// Whether a target routed-expert trellis header has FITQ t2p5's 40-int16 tile. Only a `.fitq`
+/// module takes that width (any other marker refuses it at operand detection). The native MTP
+/// layer's experts (`mtp.*`) are a draft stage the expert catalog leaves out of the decoder
+/// tiers, so they never select the package either (review #2590).
 fn routed_fitq_t2p5(checkpoint: &Checkpoint) -> bool {
     use crate::formats::exl3_storage::{trellis_width, FITQ_T2P5};
     checkpoint.tensors.iter().any(|tensor| tensor.meta.name.strip_suffix(".trellis")
-        .is_some_and(|stem| crate::formats::exl3_contract::routed(stem))
+        .is_some_and(|stem| !stem.starts_with("mtp.") && crate::formats::exl3_contract::routed(stem))
         && tensor.meta.shape.last() == Some(&trellis_width(FITQ_T2P5)))
 }
 
