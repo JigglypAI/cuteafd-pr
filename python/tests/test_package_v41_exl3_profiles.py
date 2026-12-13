@@ -1920,7 +1920,9 @@ class PackageProfileTests(unittest.TestCase):
                              {f'{p}/m{c}' for p in ('rtx-tp1', 'rtx-tp2') for c in capacities})
             for call in (c for c in calls if c.kwargs.get('activations') == 'a8'):
                 twin = next(c for c in calls if c.args[1:4] == call.args[1:4] and 'activations' not in c.kwargs)
-                self.assertEqual({k: v for k, v in call.kwargs.items() if k != 'activations'}, twin.kwargs)
+                # #750: one SUH and dynamic claims at the measured prefill capacities.
+                shared = dict(broadcast_suh=True, ws_dynamic_tiles=True) if call.args[3] >= 1024 else {}
+                self.assertEqual(call.kwargs, {**twin.kwargs, 'activations': 'a8', **shared})
             self.assertEqual(package.verify(out)['codebook'], 'fitq')
             for mutate in (lambda v: v.pop('activations'), lambda v: v.update(schedule='gb10'),
                            lambda v: v.update(activations='a16')):
@@ -2108,6 +2110,9 @@ class PackageProfileTests(unittest.TestCase):
                 expected = ({f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in prefill}
                             if codebook == 'fitq' else set())
                 self.assertEqual(a8, expected)
+                # #750: one SUH on one RTX at the measured capacities only.
+                self.assertEqual({(c.args[1], c.args[3]) for c in calls if c.kwargs.get('broadcast_suh')},
+                                 {(512, c) for c in prefill if c >= 1024} if codebook == 'fitq' else set())
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
     def test_qwen4moe_k23_coordinator_packages_take_ws_prefill_and_fitq_syav_a8_siblings(self):
