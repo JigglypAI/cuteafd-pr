@@ -25,7 +25,7 @@ STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)(?:-(?:fp8|n
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1",
+                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-exl3-k4-mc-fitq",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
@@ -82,6 +82,7 @@ CHECKPOINTS = {
         "quant_method": "exl3", "bits": 4.0, "core_bits": 6.0, "head_bits": 6.0, "mtp_bits": 4.0}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}},
+    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
     "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1": {**QWEN, "quantization_config": {"quant_method": "exl3"}},
@@ -810,11 +811,13 @@ ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+GLMF_FITQ = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ"
 # Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 # Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json). The
-# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237).
+# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237). The GLM Flash
+# FITQ K8 cards complete the #448 MCG/MUL1/FITQ set from the #674 card kit.
 POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
-           ("qwen4_moe", QWEN4_MOE_FP8)}
+           ("qwen4_moe", QWEN4_MOE_FP8), ("glm5_flash", GLMF_FITQ)}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -1355,8 +1358,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPARK_COUNT"] == ("5" if minimum else "6")
         assert values["RTX_GPUS"] == ("1" if minimum else "2")
         assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
-    elif name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
-        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
+    elif name.startswith(("glm53-flash-exl3-k4-mc-mul1-", "glm53-flash-exl3-k4-mc-fitq-")):
+        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-").replace("k4-mc-fitq-", "k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
     elif name.startswith(("glm53-exl3-k4-mc-", "step5-exl3-k4-mc-", "muse-spark-exl3-k4-mc-")):
@@ -1376,6 +1379,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         ("mistral-", "Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", "mistral_large4"),
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
+        ("glm53-flash-exl3-k4-mc-fitq-", "GLM-5.3-Flash-EXL3-K4-MC-FITQ",
+         "5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b", "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
         ("glm53-flash-", "GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "glm5_flash"),
