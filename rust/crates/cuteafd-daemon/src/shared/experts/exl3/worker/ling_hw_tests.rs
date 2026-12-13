@@ -42,7 +42,7 @@ fn ling_exl3_bank_worker_real_layers_match_oracle_and_are_batch_invariant() -> R
         let weights = Rc::new(ling_hw::LAYERS.iter().map(|&layer| Exl3Weights::load(&library, &catalog,
             ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)).collect::<Result<Vec<_>>>()?);
         let budget = library.cuda_allocatable_memory_info()?.0;
-        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, budget, None)?;
+        let mut worker = Exl3Worker::with_banks(&library, weights, banks, &store, STRIPE, budget, None)?;
         ensure!(worker.capacity == STRIPE, "Ling bank worker capacity {}", worker.capacity);
         let mut exchange = HostExpertExchange::new(STRIPE as u32)?;
         let poison = vec![0xffu8; STRIPE * ROW_BYTES];

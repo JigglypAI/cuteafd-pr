@@ -467,3 +467,17 @@ def test_ergo_grouped_census_row_matches_the_packaged_tp6_compact_cells(exl3_too
         assert tuple(m["tile"]) == cell["tile"]
         assert m["blocks_per_sm"] == cell["blocks_per_sm"]
         assert m["decode_schedule"] == cell["decode_schedule"]
+
+
+def test_wip_coordinator_keeps_an_empty_expert_list():
+    # An empty coordinator list is a decision (Spark-only exl3-ergo-k45-mul1), not an unset one.
+    import re
+    import subprocess
+    value, = re.findall(r'"CUTEAFD_WIP_EXPERT_FAMILIES=(\$\{CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES.*\})" \\\n',
+                        (ROOT / "wip.sh").read_text())
+    def resolve(**env):
+        return subprocess.run(["bash", "-c", f'printf %s "{value}"'], env=env, check=True,
+                              capture_output=True, text=True).stdout
+    spark = "ergo:exl3-k45-mul1"
+    assert resolve(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES="", CUTEAFD_WIP_EXPERT_FAMILIES=spark) == ""
+    assert resolve(CUTEAFD_WIP_EXPERT_FAMILIES=spark) == spark

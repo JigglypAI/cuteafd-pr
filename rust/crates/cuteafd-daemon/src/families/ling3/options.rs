@@ -10,12 +10,11 @@ use super::rope::{Rope, Yarn};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::{
     families::ling3::{cache::{self, KdaState}, Ling3Config},
-    plan::{decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting}, families::ling3::LING3, Family, PlanError},
-    serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillLimits, PrefillOverrides, PrefillPlan},
+    plan::{decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting}, families::ling3::{prefill_limits, LING3}, PlanError},
+    serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides, PrefillPlan},
 };
 
-/// Prefill units the Ling executor keeps in flight (the shared depth; four is refused).
-pub(crate) const MAX_WAVES: u64 = 3;
+pub(crate) use cuteafd_loader::plan::families::ling3::MAX_PREFILL_WAVES as MAX_WAVES;
 /// YaRN scaling factor of the long-context option (HF `rope_scaling.factor`).
 pub(crate) const YARN_FACTOR: u64 = 4;
 
@@ -55,7 +54,8 @@ pub(crate) struct Args {
     pub max_context: Option<usize>,
     #[arg(long, value_enum, default_value_t = RopeScaling::None)]
     pub rope_scaling: RopeScaling,
-    /// Prefill unit rows, at most 4096; unset follows the shared wave policy.
+    /// Prefill unit rows: 64 with Spark experts (their fixed m80 export), else at most 4096;
+    /// unset follows the shared wave policy.
     #[arg(long)]
     pub prefill_rows: Option<usize>,
     /// Prefill units in flight; unset follows the shared Spark depth policy.
@@ -142,11 +142,6 @@ impl Resolved {
     }
 }
 
-/// The executor's prefill capacities: the family's shared limits, at most three waves.
-pub(crate) fn prefill_limits() -> PrefillLimits {
-    PrefillLimits { max_waves: MAX_WAVES, ..Family::prefill_limits(&LING3) }
-}
-
 /// Resolve `args` against the checkpoint for `spark_ranks` Spark expert ranks.
 pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Result<Resolved, OptionError> {
     let mut devices = vec![args.device];
@@ -183,7 +178,7 @@ pub(crate) fn resolve(args: &Args, cfg: &Ling3Config, spark_ranks: usize) -> Res
     };
     rope.mscale().map_err(OptionError::RopeMscale)?;
     if args.prefix.prefix_partial == Toggle::On { return Err(OptionError::PartialPrefix); }
-    let prefill = prefill_shape(spark_ranks, prefill_limits(), PrefillOverrides {
+    let prefill = prefill_shape(spark_ranks, prefill_limits(spark_ranks), PrefillOverrides {
         unit_rows: args.prefill_rows.map(|rows| rows as u64),
         waves: args.prefill_waves.map(u64::from),
         span_rows: None,
@@ -310,13 +305,18 @@ pub(super) mod tests {
 
     #[test]
     fn prefill_shape_follows_the_shared_policy_with_three_waves_at_most() {
+        // Spark sends run the fixed m80 class banks: one 64-row page a unit.
         let r = resolve(&args(&[]), &config(), 6).unwrap();
-        assert_eq!((r.prefill.waves, r.prefill.unit_rows), (3, 2752));
-        let pinned = resolve(&args(&["--prefill-rows", "1024", "--prefill-waves", "2"]), &config(), 6).unwrap();
-        assert_eq!((pinned.prefill.waves, pinned.prefill.unit_rows, pinned.prefill.span_rows), (2, 1024, 2048));
-        assert!(matches!(resolve(&args(&["--prefill-rows", "1000"]), &config(), 6), Err(OptionError::Prefill(_))));
+        assert_eq!((r.prefill.waves, r.prefill.unit_rows, r.prefill.span_rows), (3, 64, 192));
+        let pinned = resolve(&args(&["--prefill-rows", "64", "--prefill-waves", "2"]), &config(), 6).unwrap();
+        assert_eq!((pinned.prefill.waves, pinned.prefill.unit_rows, pinned.prefill.span_rows), (2, 64, 128));
+        for rows in ["128", "1024", "1000"] {
+            assert!(matches!(resolve(&args(&["--prefill-rows", rows]), &config(), 6), Err(OptionError::Prefill(_))), "{rows}");
+        }
+        let local = resolved(&["--prefill-rows", "1024", "--prefill-waves", "2"]).unwrap();
+        assert_eq!((local.prefill.waves, local.prefill.unit_rows), (2, 1024));
         assert!(Cli::try_parse_from(["ling3", "--prefill-waves", "4"]).is_err());
-        assert_eq!(prefill_limits().max_waves, 3);
+        assert_eq!((prefill_limits(0).max_waves, prefill_limits(4).max_waves), (3, 3));
     }
 
     #[test]

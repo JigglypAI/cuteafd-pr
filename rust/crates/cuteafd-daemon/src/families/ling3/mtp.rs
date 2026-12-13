@@ -352,7 +352,11 @@ impl<'a> LingMtp<'a> {
         let device = pages.stream().device;
         let ws = Workspace::mtp(device, cfg, context, decode_rows, capture_rows)?;
         for (name, needed) in kernels.scratch_needs(cfg)? { ws.require_scratch(&name, needed)?; }
-        device.run(|| device.library.copy_h2d(ws.plane("inv_freq")?, inv_freq))?;
+        device.run(|| {
+            device.library.copy_h2d(ws.plane("inv_freq")?, inv_freq)?;
+            // SAFETY: the drafter's stream is live and idle on this device.
+            unsafe { ws.reserve_uploads(device.library, pages.stream().raw) }
+        })?;
         let nextn = weights.nextn(cfg)?;
         Ok(Self { pages, weights, nextn, kernels, eh_proj, ws, cfg: cfg.clone(), rope_mscale, context })
     }
@@ -378,9 +382,8 @@ impl<'a> LingMtp<'a> {
         let rows = tables.tokens.len();
         ensure!(rows == inputs.len() && rows <= self.ws.rows, "Ling MTP launch of {rows} rows");
         for (plane, data) in tables.encoded() {
-            let dst = view(self.ws.plane(plane)?, 0, data.len())?;
             // SAFETY: the drafter's own plane, ordered on its stream behind its previous readers.
-            unsafe { lib.copy_h2d_ordered(dst, &data, stream)? };
+            unsafe { self.ws.upload(lib, plane, &data, stream)? };
         }
         t.embedding.embed(&tables.tokens, self.ws.rows("tokens", 0, rows, 1, 4)?, 1,
             self.ws.rows("hidden", 0, rows, h, 2)?, stream)?;

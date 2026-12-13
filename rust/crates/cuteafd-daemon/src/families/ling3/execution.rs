@@ -413,7 +413,11 @@ impl<'a> LingExecution<'a> {
             let kda_scratch = workspace::kda_scratch(device, rank, &step, decode_rows, decode.kda.layout.scratch)?;
             let inv_freq = le_bytes(&resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
             device.run(|| {
-                for ws in std::iter::once(&decode_ws).chain(&units) { library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?; }
+                for ws in std::iter::once(&decode_ws).chain(&units) {
+                    library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?;
+                    // SAFETY: the lane stream is live and idle on this device.
+                    unsafe { ws.reserve_uploads(library, stream.raw)? };
+                }
                 Ok(())
             })?;
             ranks.push(Rank { stream, weights, decode, live, prefill, commit, kda, mla, decode_ws, units, kda_scratch });
@@ -602,11 +606,8 @@ impl<'a> Core<'a> {
         for (index, rank) in self.ranks.iter().enumerate() {
             let ws = self.workspace(index, scope)?;
             let s = rank.stream.raw;
-            let put = |plane: &'static str, data: &[u8]| -> Result<()> {
-                let dst = crate::shared::prefix::view(ws.plane(plane)?, 0, data.len())?;
-                // SAFETY: the plane is this workspace's, ordered on the lane stream behind its readers.
-                unsafe { lib.copy_h2d_ordered(dst, data, s) }
-            };
+            // SAFETY: the plane is this workspace's, ordered on the lane stream behind its readers.
+            let put = |plane: &'static str, data: &[u8]| unsafe { ws.upload(lib, plane, data, s) };
             rank.stream.device.run(|| {
                 for (plane, data) in &encoded { put(plane, data)?; }
                 if let Some(header) = &header { put("step_header", header.as_bytes())?; }
@@ -902,7 +903,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
             rank.stream.device.run(|| {
                 // SAFETY: the tables follow the verify on this stream; the pools are the bank's.
                 unsafe {
-                    lib.copy_h2d_ordered(dst, &data, s)?;
+                    rank.decode_ws.upload(lib, "kda.tables", &data, s)?;
                     commit.launch(batch, s)?;
                 }
                 Ok(())

@@ -1,23 +1,20 @@
 //! `serve-ling3`: Ling-3.2-flash text serving through the shared scheduler.
 //!
 //! The worker thread resolves the launch ([`options::resolve`]), checks it
-//! against what the execution runs ([`execution::check_launch`]) and then
-//! builds owners; readiness is forwarded only after every fallible step, and a
-//! startup error reaches the caller typed (`shared::serve::forward_initialization`).
-//!
-//! The routed-expert owners are the one missing seam: the Spark worker and RTX
-//! owners resolve each layer's SwiGLU class at load (L7c, #505), and their
-//! binding is not installed yet. Startup refuses there, naming it, before any
-//! device allocation. The command stays hidden until the engine serves.
-use super::{execution, options};
+//! against what the execution runs ([`execution::check_launch`]) and what
+//! startup wires ([`startup::check`]), and then builds owners ([`startup::serve`]);
+//! readiness is forwarded only after every fallible step, and a startup error
+//! reaches the caller typed (`shared::serve::forward_initialization`). The
+//! command stays hidden until the family is qualified.
+use super::{execution, options, startup};
 use crate::shared::{
     api::ApiArgs, loop_abort::LoopAbortArgs, prefill_share::DecodeShareArgs, prefix::PrefixArgs,
     token_io::SelectPlacement,
 };
 use anyhow::{Context, Result};
-use cuteafd_api::openai::{chat::ling3::LingEncoding, ModelEncoding, ModelProfile};
+use cuteafd_api::openai::{chat::ling3::LingEncoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_loader::{families::ling3::Ling3Config, placement::OnboardSetting, plan::PlanInput};
-use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
+use std::{net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ServeArgs {
@@ -35,7 +32,7 @@ pub(crate) struct ServeArgs {
     /// KV pool tokens; unset admits the shared pool target.
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// RTX expert layers: auto, all, or an exact N (onboarding is the default).
+    /// RTX expert layers: auto or 0 (every routed layer stays on the Sparks).
     #[arg(long, default_value = "auto")]
     pub rtx_expert_layers: OnboardSetting,
     #[arg(long, default_value = "127.0.0.1:8000")]
@@ -52,13 +49,6 @@ pub(crate) struct ServeArgs {
     pub api: ApiArgs,
     #[command(flatten)]
     pub console: crate::shared::console::ConsoleArgs,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ServeError {
-    #[error("Ling routed-expert owners are not installed: the Spark worker and RTX owners resolve each layer's \
-        SwiGLU class (unclamped on layers 4-63, limit 10 on 64-71) at load, which L7c (#505) binds")]
-    RoutedOwners,
 }
 
 /// The API profile from the checkpoint's own chat template and its EOS set.
@@ -79,12 +69,30 @@ fn launch(args: &ServeArgs, cfg: &Ling3Config) -> Result<(options::Resolved, Pre
     Ok((resolved, prefix))
 }
 
-/// Resolve and check the launch, then build the owners. Nothing allocates
-/// before every launch-time refusal has run.
-fn start(args: &ServeArgs, input: &PlanInput) -> Result<()> {
+/// Resolve and check the launch, then build the owners and serve. Nothing loads
+/// or allocates before every launch-time refusal has run.
+fn start(args: &ServeArgs, input: &PlanInput, eos: Vec<u32>, receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
+    stats: &Mutex<serde_json::Value>, initialized: impl FnOnce(usize) -> Result<()>) -> Result<()> {
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
-    let _launch = launch(args, &cfg)?;
-    Err(ServeError::RoutedOwners.into())
+    let (resolved, prefix) = launch(args, &cfg)?;
+    startup::check(&resolved, &startup::Layout { peers: &args.peers, onboard: args.rtx_expert_layers,
+        exl3: input.expert_catalog()?.exl3().is_some_and(|manifest| manifest.ling3().is_some()),
+        replies: cuteafd_core::spark_reply::requested() })?;
+    startup::serve(startup::Request { args, input, cfg: &cfg, resolved, prefix, eos, receive, stats }, initialized)
+}
+
+/// The live console's hardware and step layout.
+fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>) -> crate::shared::console::Layout {
+    use crate::shared::console::{self, Color, StepGroup};
+    let mut layout = console::Layout::new("ling3", model, args.snapshot.clone());
+    layout.hardware = console::hardware(1, args.peers.len(), false);
+    layout.lanes = 1;
+    layout.concurrency = usize::from(args.engine.max_sequences);
+    layout.eos = eos;
+    layout.steps = vec![StepGroup::new("Decode step", "host clock", &[("round.cycle", "step", Color::Target),
+        ("verify", "verify", Color::Target), ("emit", "emit", Color::Accepted), ("commit", "commit", Color::Target)]),
+        StepGroup::admission(false)];
+    layout
 }
 
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
@@ -92,24 +100,42 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         .context("Ling snapshot needs --model-id")?;
     let api = args.api.load()?;
     // The chat template and EOS set parse before the worker starts; the router binds them at readiness.
-    model_profile(&args.snapshot, model, &api)?;
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
-    let worker_args = args.clone();
+    let (profile, eos) = model_profile(&args.snapshot, model.clone(), &api)?;
+    let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
+        cuteafd_core::concurrency::queue_depth(u64::from(args.engine.max_sequences)) as usize);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<usize>>();
+    let (worker_args, worker_stats, worker_eos) = (args.clone(), Arc::clone(&stats), eos.clone());
     let worker = tokio::task::spawn_blocking(move || {
         let mut ready = Some(ready_tx);
         let result = (|| {
             cuteafd_bench::context::set_family("ling3");
             let input = PlanInput::open(&worker_args.snapshot)?;
-            start(&worker_args, &input)
+            start(&worker_args, &input, worker_eos, &mut receive, &worker_stats, |context| {
+                let _ = ready.take().context("Ling duplicate readiness")?.send(Ok(context));
+                Ok(())
+            })
         })();
         crate::shared::serve::forward_initialization(result, ready.is_some(), "Ling initialization failed",
             |error| ready.take().expect("pending readiness").send(Err(error)).map_err(|result| match result {
                 Err(error) => error,
-                Ok(()) => unreachable!("sent error"),
+                Ok(_) => unreachable!("sent error"),
             }))
     });
-    ready_rx.await.context("Ling worker exited before readiness")??;
-    worker.await.context("Ling worker panicked")?
+    let context = ready_rx.await.context("Ling worker exited before readiness")??;
+    let limits = args.engine.prefix.reserve.limits(context)?;
+    let hub = crate::shared::console::hub(args.console.console_text, || Ok(console_layout(&args, model, eos)));
+    let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
+        hub.clone(), profile);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    cuteafd_bench::ready(&listener);
+    crate::shared::memory_report::log("ready");
+    let mut worker = Some(worker);
+    tokio::select! {
+        served = crate::shared::api::serve_http(listener, api.app(router, hub), "ling3") => served?,
+        _ = crate::shared::api::watch_scheduler(&mut worker) => unreachable!(),
+    }
+    crate::shared::api::finish_scheduler(&mut worker, "ling3").await
 }
 
 #[cfg(test)]
@@ -134,18 +160,49 @@ mod tests {
     }
 
     #[test]
-    fn startup_refuses_at_the_routed_owner_seam_after_launch_checks() {
+    fn unwired_layouts_are_refused_by_name_before_startup() -> Result<()> {
+        use super::startup::{check, Layout, LayoutError};
+        use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+        let cfg = options::tests::config();
+        let peers: Vec<SocketAddr> = (1..=4).map(|rank| SocketAddr::from(([192, 0, 2, rank], 19441))).collect();
+        let resolve = |flags: &[&str]| -> Result<options::Resolved> {
+            let base = ["ling3", "--snapshot", "fixture", "--native-lib", "fixture.so"];
+            let cmd = Cmd::try_parse_from(base.iter().chain(flags))?;
+            Ok(options::resolve(&cmd.args.engine, &cfg, peers.len())?)
+        };
+        let wired = Layout { peers: &peers, onboard: OnboardSetting::Auto, exl3: true, replies: Default::default() };
+        let single = resolve(&[])?;
+        check(&single, &wired)?;
+        check(&single, &Layout { onboard: OnboardSetting::Layers(0), ..wired })?;
+        assert_eq!(check(&resolve(&["--split-device", "1"])?, &wired), Err(LayoutError::SplitDevice));
+        assert_eq!(check(&single, &Layout { peers: &[], ..wired }), Err(LayoutError::NoSparks));
+        let repeated = [peers[0], peers[1], peers[0]];
+        assert_eq!(check(&single, &Layout { peers: &repeated, ..wired }), Err(LayoutError::RepeatedPeer));
+        for onboard in [OnboardSetting::All, OnboardSetting::Layers(1)] {
+            assert_eq!(check(&single, &Layout { onboard, ..wired }), Err(LayoutError::Onboarding(onboard)));
+        }
+        assert_eq!(check(&single, &Layout { exl3: false, ..wired }), Err(LayoutError::Experts));
+        let wide = resolve(&["--decode-rows", "128", "--max-sequences", "32"])?;
+        assert_eq!(check(&wide, &wired), Err(LayoutError::DecodeRows(128)));
+        let compressed = SparkReplyFormats { prefill: Some(SparkReplyFormat::Nvfp4), decode: None };
+        assert_eq!(check(&single, &Layout { replies: compressed, ..wired }), Err(LayoutError::Replies));
+        Ok(())
+    }
+
+    #[test]
+    fn every_launch_refusal_runs_before_the_native_library_loads() {
         let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
-        let launch = source.split_once("fn launch(").unwrap().1.split_once("\n}\n").unwrap().0;
         let start = source.split_once("fn start(").unwrap().1.split_once("\n}\n").unwrap().0;
-        let resolve = launch.find("options::resolve(").unwrap();
-        let check = launch.find("execution::check_launch(").unwrap();
-        assert!(resolve < check, "the execution checks the resolved launch");
-        assert!(start.find("launch(args").unwrap() < start.find("ServeError::RoutedOwners").unwrap(),
-            "every launch refusal runs before the owner seam");
-        assert!(!start.contains("Allocation::new") && !start.contains("NativeLibrary::load"),
-            "nothing allocates before the routed owners exist");
-        assert!(ServeError::RoutedOwners.to_string().contains("#505"));
+        let at = |needle: &str| start.find(needle).unwrap_or_else(|| panic!("start lacks {needle}"));
+        assert!(at("launch(args") < at("startup::check(") && at("startup::check(") < at("startup::serve("));
+        assert!(!source.contains("NativeLibrary::load"), "only startup loads the library");
+        let startup = include_str!("startup.rs");
+        let body = startup.split_once("pub(super) fn serve(").unwrap().1;
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("startup lacks {needle}"));
+        let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "InventoryPhase::PreWeight", "place(",
+            "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
+            "release_load_staging(", "scheduler::schedule("];
+        assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");
     }
 
     #[test]

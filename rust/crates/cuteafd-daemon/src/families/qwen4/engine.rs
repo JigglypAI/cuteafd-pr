@@ -503,6 +503,15 @@ fn ngram_history(eos: u32, ngram_size: usize, tokens: &[u32]) -> NgramHistory {
     NgramHistory(history.split_off(history.len() - context))
 }
 
+/// Per-unit prefill row width (`prefill_shape.unit_rows` when unit prefill is active,
+/// otherwise the monolithic `prefill_rows`).
+pub(super) fn prefill_unit_rows_for(
+    prefill_rows: usize,
+    prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+) -> usize {
+    prefill_shape.map_or(prefill_rows, |shape| shape.unit_rows as usize)
+}
+
 /// Packed prefill limits. `packs` is the shared `qwen4::packs_prefill`
 /// predicate (host pricing and admission use the same one). One owner packs
 /// without residual hops; two MoE owners pack across their admitted hop link
@@ -1957,15 +1966,20 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        let allow_rotated_i4mr = cfg.architecture == Qwen4Architecture::Moe
+            && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                ranks.len(), 0, kv_format,
+            );
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, false,
+            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr,
         )
     }
 
-    /// Private BMS candidate constructor admitting rotated `i4mr` while keeping public
-    /// [`Self::new_placed_with_decode_rows`] fail-closed (`NeedsBmsRollout`) and keeping
-    /// `i8:i4mr`, native MTP, and `decode_rows > 64` refused everywhere. Compiled only with
+    /// Private BMS candidate constructor admitting rotated `i4mr` across all layouts while public
+    /// [`Self::new_placed_with_decode_rows`] restricts `i4mr` to `1×RTX 0-Spark` Qwen4 MoE
+    /// (`is_public_rht128_i4mr`) and keeps FlashNext, `2×RTX`, Spark `i4mr`, `i8:i4mr`, native
+    /// MTP, and `decode_rows > 64` refused everywhere. Compiled only with
     /// `--features bms-rht128-candidate`.
     #[cfg(feature = "bms-rht128-candidate")]
     #[allow(dead_code, clippy::too_many_arguments)]
@@ -2278,7 +2292,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Per-unit prefill row width (`prefill_shape.unit_rows` when unit prefill is active).
     pub(super) fn prefill_unit_rows(&self) -> usize {
-        self.prefill_shape.map_or(self.prefill_rows, |shape| shape.unit_rows as usize)
+        prefill_unit_rows_for(self.prefill_rows, self.prefill_shape)
     }
 
     /// Prefill pipeline depth in waves (`1` locally, `1..=4` with Sparks).
@@ -2362,6 +2376,16 @@ impl<'a> Qwen4Engine<'a> {
             if let Some(layers) = mtp.layers() {
                 ensure!(layers == [self.cfg.layers], "Qwen MTP expert layer IDs differ from model");
             }
+        }
+        if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
+            let sparks = experts.transport.len();
+            ensure!(
+                self.cfg.architecture == Qwen4Architecture::Moe
+                    && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                        self.gdn_banks.len(), sparks, self.kv_format,
+                    ),
+                "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1x RTX with local experts (0 Sparks)"
+            );
         }
         if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {

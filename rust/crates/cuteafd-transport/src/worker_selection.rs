@@ -511,6 +511,8 @@ pub enum ExpertGroupingSelector {
     Native { exports: cuteafd_core::spark_executions::ExpertExportCapacities },
     Exl3Nearest,
     Exl3GlmFlashK64,
+    /// One fixed compiled EXL3 export runs every live row count (Ling class banks).
+    Exl3Fixed { capacity: u32 },
     Fp8Nearest,
 }
 
@@ -635,6 +637,15 @@ impl InstalledExpertGrouping {
                     cuteafd_core::Exl3RowPolicy::Nearest
                 } else { cuteafd_core::Exl3RowPolicy::GlmFlashK64 };
                 policy.capacities(self.capacity)?.into_iter().map(|c| c as usize).collect()
+            }
+            ExpertGroupingSelector::Exl3Fixed { capacity } => {
+                ensure!(cuteafd_core::EXL3_CAPACITIES.contains(capacity) && *capacity as usize >= self.capacity,
+                    "fixed EXL3 export m{capacity} does not cover live capacity {}", self.capacity);
+                if let Some(model) = self.loaded.model() {
+                    ensure!(*capacity == model.compiled_capacity(),
+                        "installed fixed EXL3 export differs from ModelAdmission compiled capacity");
+                }
+                vec![*capacity as usize]
             }
         };
         ensure!(capacities == expected, "installed expert capacities disagree with launch selector");
@@ -3514,6 +3525,22 @@ mod tests {
         assert_eq!(nearest.group_rows(16).unwrap(), 16);
         assert!(InstalledExpertGrouping::new(loaded, 0, 16,
             ExpertGroupingSelector::Exl3Nearest, variants[..2].to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_fixed_exl3_export_reports_live_rows_below_its_compiled_capacity() {
+        let variant = |capacity| InstalledExpertVariant::from_queries(capacity, |_| Ok(64)).unwrap();
+        let fixed = |capacity| ExpertGroupingSelector::Exl3Fixed { capacity };
+        let loaded = WorkerSelection::new(identity(), &[13]).unwrap();
+        let report = InstalledExpertGrouping::new(loaded.clone(), 0, 64, fixed(80), vec![variant(80)]).unwrap();
+        for rows in [0, 1, 16, 64] { assert_eq!(report.group_rows(rows).unwrap(), 64); }
+        assert!(report.group_rows(65).is_err());
+        // A ladder, another export, rows past the export and an uncompiled capacity are refused.
+        for (rows, selector, variants) in [(64, fixed(80), vec![variant(16), variant(80)]),
+            (64, fixed(80), vec![variant(256)]), (81, fixed(80), vec![variant(80)]), (64, fixed(64), vec![variant(64)]),
+            (64, ExpertGroupingSelector::Exl3Nearest, vec![variant(80)])] {
+            assert!(InstalledExpertGrouping::new(loaded.clone(), 0, rows, selector, variants).is_err());
+        }
     }
 
     fn arithmetic_variant(capacity: usize, cutoff: usize) -> InstalledExpertVariant {

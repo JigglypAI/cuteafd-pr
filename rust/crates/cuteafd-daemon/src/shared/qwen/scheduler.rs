@@ -210,8 +210,10 @@ pub(crate) trait Backend<'a> {
         speculative: bool) -> Result<()>;
     /// Drop any unaccepted replay owned by this request before its storage is released.
     fn cancel(&self, _placement: &Self::Placement) -> Result<()> { Ok(()) }
-    /// The seal launch of a family whose KV is BMS pages (`i4m`, RFC #402); `None` (the default)
-    /// for every other cache, which leaves commits and verify windows exactly as they are.
+    /// Page boundaries constrain packing and verify windows even when the backend
+    /// seals accepted pages itself, as Inkling does.
+    fn bms_pages(&self) -> bool { self.bms_sealer().is_some() }
+    /// Only backends delegating accepted-page seals to the scheduler supply this.
     fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { None }
 }
 
@@ -773,9 +775,10 @@ mod readiness_tests {
             .collect::<Vec<_>>();
         // Teacher-forced rows, then decode-shaped cold prompt replay, both in page pieces.
         assert_eq!(calls, ["placement,chunk,", "&mutp.placement,chunk,"]);
+        assert!(source.contains("streamed_scoring, engine.bms_pages(), &mut placement"));
         let eager = source.split_once("\nfn score_appended").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(source.matches("engine.score_device(").count(), 1);
-        assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some())"));
+        assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_pages())"));
         assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appended(").unwrap());
         let round = source.split_once("\nasync fn decode_round").unwrap().1;
         assert!(!round.contains("score_device("), "live decode never runs eagerly");
@@ -1363,7 +1366,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let scored = probe::score(engine.library(), &job.probe, &tokens, from, geometry.prefill_rows,
                     engine.scoring_verify_capacity().min(geometry.decode_rows), probe::verify_rows(&job.probe),
-                    streamed_scoring, engine.bms_sealer().is_some(), &mut placement,
+                    streamed_scoring, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         if streamed_scoring {
@@ -1428,7 +1431,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.checked_packed_limits()?;
             let finished = round_packed(&mut prefills, limits, engine.packed_table_budget(), max_sequences,
-                engine.bms_sealer().is_some(), turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
+                engine.bms_pages(), turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
                 |group| {
                     if group.len() > 1 {
                         if let Err(error) = offer() {
@@ -1730,7 +1733,7 @@ fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, 
     pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
     let start = placement.len();
     let mut logits = None;
-    for piece in append_pieces(start..start + chunk.len(), engine.bms_sealer().is_some()) {
+    for piece in append_pieces(start..start + chunk.len(), engine.bms_pages()) {
         logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
         seal_appended(engine, placement, piece.start, pool.page_rows())?;
     }
@@ -1806,7 +1809,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     // Each sequence verifies its next token plus its drafts within the decode programs' rows.
     let room = geometry.decode_rows.saturating_sub(active.len());
     let per_sequence = engine.max_verify_rows_per_sequence();
-    let bms = engine.bms_sealer().is_some();
+    let bms = engine.bms_pages();
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
         draft_room(room, per_sequence)
             .min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len() - 1)

@@ -449,6 +449,62 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     let max = plan(2, 4, 64, Some(80));
     assert!(max.fits && max.sizing_admitted, "K4 max: {:?}", max.hints);
     assert!(plan(1, 3, 64, Some(80)).fits);
+
+    // The first served layout: every routed layer on four Sparks. Its workers open their class
+    // banks from the role kit, so the deployment names no generic package directory.
+    let mut options = cluster(1, 4);
+    options.vision = crate::plan::MediaMode::Off;
+    let layout = options.layout.as_mut().unwrap();
+    layout.native_mtp_layers = 0;
+    layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    let mut served = input.plan(&options).unwrap();
+    assert!(served.fits, "served: {:?}", served.hints);
+    let deployment = crate::plan::deployment::DeploymentOptions { rtx_gpus: 1, speculator: "off".into(),
+        peers: (0..4).map(|rank| format!("worker-{rank}:19441")).collect(), ..Default::default() };
+    let spec = serde_json::to_value(crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).unwrap()).unwrap();
+    assert_eq!(spec["spark_expert_world"], 4);
+    assert_eq!((&spec["prefill_unit_rows"], &spec["prefill_waves"]), (&json!(64), &json!(3)));
+    assert_eq!(spec["artifact_requirements"]["spark_packages"], json!({}));
+    assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
+    assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
+    // Layouts serve binds no owners for stay sizing-only.
+    use crate::plan::MediaMode::{Auto, Off};
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
+        let mut options = cluster(gpus, sparks);
+        options.vision = vision;
+        let layout = options.layout.as_mut().unwrap();
+        (layout.native_mtp_layers, layout.onboard) = (mtp, Some(crate::placement::OnboardSetting::Layers(onboard)));
+        let report = input.plan(&options).unwrap();
+        assert!(report.sizing_admitted && !report.wip_launchable(), "{gpus} RTX onboard {onboard} mtp {mtp} vision {vision:?}: {:?}", report.hints);
+    }
+    // Serve runs BF16 replies however they were asked for, and neither compressed replies nor BMS records.
+    use cuteafd_core::{spark_reply::{SparkReplyFormat, SparkReplyFormats}, MlaKvLayout};
+    let launchable = |replies, record| {
+        let mut options = cluster(1, 4);
+        options.vision = Off;
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        (layout.spark_reply_formats, layout.mla_kv) = (replies, record);
+        let report = input.plan(&options).unwrap();
+        assert!(report.sizing_admitted, "{replies:?} {record:?}: {:?}", report.hints);
+        report.wip_launchable()
+    };
+    let (bf16, compressed) = (Some(SparkReplyFormat::Bf16), Some(SparkReplyFormat::Fp8));
+    let formats = |prefill, decode| SparkReplyFormats { prefill, decode };
+    for replies in [formats(None, None), formats(bf16, None), formats(None, bf16), formats(bf16, bf16)] {
+        assert!(launchable(replies, MlaKvLayout::Fp8), "{replies:?}");
+    }
+    for replies in [formats(compressed, None), formats(None, compressed)] {
+        assert!(!launchable(replies, MlaKvLayout::Fp8), "{replies:?}");
+    }
+    for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+        assert!(!launchable(SparkReplyFormats::default(), record), "{record:?}");
+    }
+    // The official FP8 experts have no Spark backend.
+    served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
+    let refusal = crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
+    assert!(refusal.to_string().contains("EXL3 K4 class banks only"), "{refusal}");
 }
 
 // Review #1483 R1 findings, one named test each.

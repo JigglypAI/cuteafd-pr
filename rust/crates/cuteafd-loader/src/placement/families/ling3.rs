@@ -446,13 +446,18 @@ pub fn execution(cfg: &Ling3Config, inv: &Inventory, s: &Settings, solved: &p::R
     Ok(placement)
 }
 
-/// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress). The wire
-/// geometry is Ling's own (no shared `ExpertGeometry` constant until L7c).
+/// Ling's wire and process expert geometry. The activation is the unclamped class's: layers 64-71
+/// take their limit from the checkpoint's class banks, never from this value.
+pub fn geometry(cfg: &Ling3Config) -> cuteafd_core::ExpertGeometry {
+    cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
+        topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
+        activation: cuteafd_core::ExpertActivation::SiluUnclamped }
+}
+
+/// The Spark endpoint on GPU 0 at the admitted unit (BF16 ingress).
 pub fn spark_link(cfg: &Ling3Config, ranks: usize, s: &Settings) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
-    let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
-        topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
-        activation: cuteafd_core::ExpertActivation::SiluUnclamped };
+    let geometry = geometry(cfg);
     let rings = crate::plan::layout::spark_ring_geometry(1);
     Ok(vec![PreparedSparkLink::endpoint("ling3.spark", 0, SparkEndpointOwners { ranks, geometry,
         endpoint: cuteafd_core::SparkEndpoint { ring_depth: None,

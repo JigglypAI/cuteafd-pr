@@ -1,7 +1,7 @@
 //! Inkling adapter for the shared request scheduler; no family scheduling loop.
 use super::{cache::{InklingPrefix, Placement}, engine::Execution, prefill::HeadRows};
 use crate::shared::{prefix::{HostCopyEngine, PrefixArgs}, probe,
-    prefill_packing::{Limits, MemberOutcome}, prefill_pipeline::{sequence_units, Unit, UnitSegment},
+    prefill_packing::{Limits, MemberOutcome}, prefill_pipeline::{Unit, UnitSegment},
     qwen::scheduler::{self, Backend}, token_io::{DeviceLogits, TokenSelector}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
@@ -24,10 +24,10 @@ fn check_writable(placement: &Placement, rows: usize, context: usize, pool: &Ref
 /// One request's append units. A unit gets a head segment only when it holds
 /// a row `heads` asks for: the last unit for serving, and those reaching the
 /// scored suffix (1-based `first`) for streamed scoring.
-fn append_units(start: usize, rows: usize, unit_rows: usize, waves: usize, layers: usize,
+fn append_units(bms: bool, start: usize, rows: usize, unit_rows: usize, waves: usize, layers: usize,
     heads: Option<HeadRows>) -> Result<Vec<Unit>> {
     let end = start+rows;
-    let mut units = sequence_units(rows, unit_rows, waves, layers)?;
+    let mut units = crate::shared::bms_seal::call_units(bms, start, rows, unit_rows, waves, layers)?;
     for unit in &mut units {
         unit.rows = unit.rows.start+start..unit.rows.end+start;
         let head = match heads {
@@ -139,7 +139,7 @@ impl<'a> InklingBackend<'a> {
         callback: &mut dyn FnMut(usize, usize, DeviceLogits) -> Result<()>) -> Result<()> {
         self.check(placement, tokens, pool)?;
         let start = placement.len;
-        let units = append_units(start, tokens.len(), self.unit_rows, self.waves,
+        let units = append_units(self.bms_pages(), start, tokens.len(), self.unit_rows, self.waves,
             self.execution.borrow().cfg.layers, heads)?;
         let mut next = [placement.clone()];
         self.execution.borrow_mut().prefill(&mut next, &[tokens], &units, 1, heads.unwrap_or(HeadRows::All), callback)?;
@@ -211,6 +211,7 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
             slots: self.concurrency, prefill_rows: self.unit_rows*self.waves,
             decode_rows: self.execution.borrow().requests.decode.layout.rows }
     }
+    fn bms_pages(&self) -> bool { self.execution.borrow().requests.cache.bms().is_some() }
     fn scoring_verify_capacity(&self) -> usize {
         let execution = self.execution.borrow();
         scoring_verify_capacity(execution.requests.decode.layout.rows, &execution.cfg)
@@ -461,6 +462,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_scoring_preserves_every_logit_and_seals_only_completed_pages() -> Result<()> {
+        use crate::families::inkling2::bms::{CallSchedule, commit_list};
+        use crate::shared::probe::{paged_steps, score_plan, ScorePath};
+        let check = |tokens: std::ops::Range<usize>, start| {
+            let unit = Unit { index: 0, sequence: 0, rows: tokens, layers: 0..64, slot: 0,
+                barrier: false, segments: vec![] };
+            CallSchedule::new(&[unit], true, &[start])
+        };
+        // Published Small legacy and a00 windows, then both sides of the first page edge.
+        for (from, len) in [(71, 583), (1591, 2103), (63, 129), (64, 130), (65, 131)]
+            .into_iter().chain((64..128).map(|start| (start, start + 512))) {
+            let plan = || score_plan(len, from, 64, 64, None, ScorePath::Decode, true);
+            assert_eq!(paged_steps(plan()?, false), plan()?, "i8 preserves the original chunks");
+            let pages = (0..len.div_ceil(64) as u32).rev().collect::<Vec<_>>();
+            let mut seals = Vec::new();
+            let mut positions = Vec::new();
+            let mut frontier = 0;
+            for step in paged_steps(plan()?, true) {
+                assert_eq!(step.tokens.start, frontier);
+                positions.extend(step.position..step.position + step.logit_rows);
+                if step.path == ScorePath::Decode {
+                    check(step.tokens.clone(), frontier)?;
+                    assert_eq!(step.logit_rows, step.tokens.len());
+                    seals.extend(commit_list(0, &pages, frontier, step.tokens.end)?.iter().map(|seal| seal.unit));
+                }
+                frontier = step.tokens.end;
+            }
+            assert_eq!(frontier, len - 1);
+            assert_eq!(positions, (from..len).collect::<Vec<_>>());
+            assert_eq!(seals, pages[from / 64..frontier / 64]);
+            let prefill = score_plan(len, from, 64, 64, None, ScorePath::Prefill, true)?;
+            let mut scored = Vec::new();
+            for step in paged_steps(prefill, true) {
+                let first = step.tokens.end - step.logit_rows + 1;
+                let units = append_units(true, step.tokens.start, step.tokens.len(), 64, 1, 48,
+                    (step.logit_rows > 0).then_some(HeadRows::FromPosition(first)))?;
+                CallSchedule::new(&units, false, &[step.tokens.start])?;
+                for unit in units {
+                    let segment = &unit.segments[0];
+                    if segment.head {
+                        scored.extend(first.max(segment.tokens.start + 1)..=segment.tokens.end);
+                    }
+                }
+            }
+            assert_eq!(scored, (from..len).collect::<Vec<_>>());
+        }
+        let unpaged = append_units(false, 71, 64, 64, 1, 48, Some(HeadRows::All))?;
+        assert!(CallSchedule::new(&unpaged, false, &[71]).is_err());
+        assert!(check(71..135, 71).err().unwrap().to_string().contains("verify crosses page"));
+        assert!(check(128..135, 127).is_err());
+        assert!(commit_list(0, &[7, 9, 4], 71, 135).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn wide_decode_rows_chunks_inkling_scoring_within_swa_ring_allowance() -> Result<()> {
         use crate::shared::probe::{score_plan, ScorePath};
         let cfg = cuteafd_loader::families::inkling2::Inkling2Config {
@@ -504,16 +560,16 @@ mod tests {
     fn serving_prefill_projects_one_head_span_per_member_not_every_64_rows() -> Result<()> {
         for (start, rows, unit_rows, waves) in [(0, 8192, 4096, 2), (0, 8192, 2048, 4), (37, 8191, 4096, 2),
             (0, 100, 4096, 2), (5000, 3000, 4096, 3), (0, 65, 256, 1)] {
-            let serving = append_units(start, rows, unit_rows, waves, 1, Some(HeadRows::MemberLast))?;
+            let serving = append_units(false, start, rows, unit_rows, waves, 1, Some(HeadRows::MemberLast))?;
             assert_eq!(projections(&serving, HeadRows::MemberLast)?, 1, "{rows} rows from {start}");
             assert_eq!(serving.iter().filter(|unit| unit.segments[0].head).count(), 1);
             let last = serving.last().unwrap();
             assert!(last.segments[0].head && last.rows.end == start+rows);
             // The old shape: every unit a head segment, every row projected.
-            let every = append_units(start, rows, unit_rows, waves, 1, Some(HeadRows::All))?;
+            let every = append_units(false, start, rows, unit_rows, waves, 1, Some(HeadRows::All))?;
             assert_eq!(projections(&every, HeadRows::All)?,
                 every.iter().map(|unit| unit.rows.len().div_ceil(64)).sum::<usize>());
-            let none = append_units(start, rows, unit_rows, waves, 1, None)?;
+            let none = append_units(false, start, rows, unit_rows, waves, 1, None)?;
             assert_eq!(projections(&none, HeadRows::MemberLast)?, 0);
         }
         // Packed prefill: three members in one unit, one projection each, even
@@ -528,10 +584,10 @@ mod tests {
         assert_eq!(projections(std::slice::from_ref(&unit), HeadRows::MemberLast)?, 2);
         assert_eq!(spans.len(), 3000usize.div_ceil(64));
         // Streamed scoring projects the spans reaching the scored suffix only.
-        let scoring = append_units(0, 8192, 4096, 2, 1, Some(HeadRows::FromPosition(8192-99)))?;
+        let scoring = append_units(false, 0, 8192, 4096, 2, 1, Some(HeadRows::FromPosition(8192-99)))?;
         assert_eq!(scoring.iter().filter(|unit| unit.segments[0].head).count(), 1);
         assert_eq!(projections(&scoring, HeadRows::FromPosition(8192-99))?, 2);
-        let scoring = append_units(0, 8192, 4096, 2, 1, Some(HeadRows::FromPosition(4000)))?;
+        let scoring = append_units(false, 0, 8192, 4096, 2, 1, Some(HeadRows::FromPosition(4000)))?;
         assert_eq!(projections(&scoring, HeadRows::FromPosition(4000))?, 8192/64-3999/64);
         Ok(())
     }

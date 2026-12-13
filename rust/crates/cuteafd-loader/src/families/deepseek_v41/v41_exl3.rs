@@ -259,6 +259,9 @@ pub struct V41Exl3Manifest {
 }
 
 impl V41Exl3Manifest {
+    /// The bound Ling config: its ranks load class banks, not one package ladder.
+    pub fn ling3(&self) -> Option<&crate::families::ling3::Ling3Config> { self.ling3.as_ref() }
+
     pub fn codebook(&self) -> crate::formats::exl3_storage::Exl3Codebook {
         self.codebook
     }

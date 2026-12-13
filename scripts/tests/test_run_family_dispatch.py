@@ -1456,6 +1456,26 @@ if "--resolve-settings-only" in args:
             if decode_rows.isdigit() and int(decode_rows) > 64:
                 print(f"Error: unsupported --decode-rows={decode_rows} for qwen3_5 (supported up to 64)", file=sys.stderr)
                 sys.exit(1)
+        if model_type == "qwen4_moe" and named.get("GQA_KV_CACHE") == "i4mr":
+            rtx_gpus = int(named.get("RTX_GPUS", "1"))
+            spark_count = int(named.get("SPARK_COUNT", "0")) if named.get("SPARK_COUNT", "").isdigit() else 0
+            has_sparks = spark_count > 0 or bool(named.get("SPARK_HOSTS", "").strip()) or named.get("VISION") == "spark"
+            if rtx_gpus != 1 or has_sparks:
+                print("Error: GQA KV cache i4mr is a BMS page format (Design B i4m) that no family serves in this build yet", file=sys.stderr)
+                sys.exit(2)
+            if drafter == "mtp":
+                print("Error: Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", file=sys.stderr)
+                sys.exit(2)
+            if drafter == "dflash2":
+                print("Error: Qwen4 MoE BMS KV cache refuses external DFlash2; set SPECULATOR=off", file=sys.stderr)
+                sys.exit(2)
+            decode_rows = named.get("DECODE_ROWS", "")
+            if decode_rows.isdigit() and int(decode_rows) > 64:
+                print(f"Error: unsupported --decode-rows={decode_rows} for qwen4_moe (supported up to 64)", file=sys.stderr)
+                sys.exit(1)
+            if named.get("DECODE_GRAPH_BUCKETS") == "on":
+                print("Error: Qwen4 BMS live decode is unqualified", file=sys.stderr)
+                sys.exit(2)
         if model_type == "minimax_m3_vl" and named.get("GQA_KV_CACHE") in ("i4m", "i8:i4m", "i4mr"):
             decode_rows = named.get("DECODE_ROWS", "")
             if decode_rows.isdigit() and int(decode_rows) > 64:
@@ -3555,6 +3575,70 @@ def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message
     assert "serve-lfm3 --snapshot" not in result.stderr
 
 
+LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
+LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
+
+
+def _ling_launch(tmp_path, extra=""):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
+    return _family_launch_result(tmp_path, config, LING_MODEL, LING_KEYS + extra, extra_args=("--wip", "ling-test"))
+
+
+def test_ling_dispatches_with_every_routed_layer_on_the_sparks(tmp_path):
+    result = _ling_launch(tmp_path, "PREFILL_ROWS=64\nPREFILL_WAVES=3\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    for flag, value in {"--mla-kv-cache": "fp8", "--rtx-expert-layers": "0", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert "--speculator off" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
+    assert _kv_flag(serve, "--peers").count(",") == 3
+    assert "--decode-graphs true" in serve and "--prefix-partial off" in serve
+    # serve-ling3 has no such options.
+    for flag in ("--embedding-placement", "--attention-precision", "--core-view", "--split-device", "--prefill-packing"):
+        assert flag not in serve, flag
+    assert sum("cuteafd expertd-native" in line for line in lines) == 4
+
+
+def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
+    result = _ling_launch(tmp_path, "MLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
+                          "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=0\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
+    assert result.returncode == 0, result.stderr
+    assert "DRAFT_POLICY and DRAFT_LENGTH are ignored" in result.stderr
+    assert "--draft-policy" not in result.stderr.split("serve-ling3 --snapshot")[-1]
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
+                  "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
+        assert token in serve and token in plan, token
+
+
+@pytest.mark.parametrize("extra,message", [
+    ("SPARK_COUNT=0\n", "Ling needs 1–8 Spark ranks"),
+    ("EXPERT_BACKEND=local\n", "conflicts with exact SPARK_COUNT"),
+    ("RTX_GPUS=2\n", "Ling serves from one coordinator GPU"),
+    ("RTX_EXPERT_LAYERS=4\n", "Ling serves every routed layer from the Sparks"),
+    ("ATTENTION_PLACEMENT=context\n", "Ling serves from one RTX with heads attention"),
+    ("ATTENTION_PRECISION=fp8\n", "Ling has no FP8 attention tier"),
+    ("MLA_KV_CACHE=i4m\n", "is not a ling3 KV cache format"),
+    ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),
+    ("DECODE_LANES=2\n", "Ling supports one decode lane"),
+    ("SPECULATOR=mtp\n", "SPECULATOR=mtp does not apply to ling3"),
+    ("VISION=spark\n", "Ling has no bundled media execution owner"),
+    ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
+    ("PREFIX_PARTIAL=on\n", "Ling requires exact prefix frontiers"),
+    ("PREFILL_WAVES=4\n", "Ling PREFILL_WAVES must be 1 to 3"),
+    ("CORE_VIEW=k8-compact\n", "CORE_VIEW=k8-compact is unsupported for ling3"),
+    ("PREFILL_PACKING=exact\n", "PREFILL_PACKING is unsupported for ling3"),
+])
+def test_ling_launch_refuses_unsupported_settings(tmp_path, extra, message):
+    result = _ling_launch(tmp_path, extra)
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-ling3 --snapshot" not in result.stderr
+
+
 ERGO_FIXTURE_CONFIG = {
     "model_type": "ergo",
     "architectures": ["ErgoForCausalLM"],
@@ -3663,28 +3747,6 @@ def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tm
         assert [word for word in launch.replace("\\", "").split() if "_REPLY_TRANSFORM=" in word] == expected, launch
 
 
-@pytest.mark.parametrize("backend", [None, "rank", "grouped"])
-def test_ergo_spark_backend_reaches_the_deployment_plan_and_every_process(tmp_path, backend):
-    # The planner sizes and admits the launch: without the key it plans TP6 as grouped (the
-    # default), and refuses i6 and the transforms that a rank launch serves (#573).
-    keys = "RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM=off\n" + (f"ERGO_SPARK_EXL3={backend}\n" if backend else "")
-    result = _ergo_launch(tmp_path, keys)
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert _kv_flag(plan, "--spark-reply-transform") == "off"
-    if backend is None:
-        assert "--ergo-spark-exl3" not in plan
-    else:
-        assert _kv_flag(plan, "--ergo-spark-exl3") == backend
-    workers = [line for line in lines if "cuteafd expertd-native" in line]
-    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
-    assert len(workers) == 6
-    expected = [f"CUTEAFD_ERGO_SPARK_EXL3={backend}"] if backend else []
-    for launch in [serve, *workers]:
-        assert [word for word in launch.replace("\\", "").split() if "ERGO_SPARK_EXL3=" in word] == expected, launch
-
-
 def test_spark_reply_transform_mean_is_ergo_only(tmp_path):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     result = _family_launch_result(tmp_path, config, "test/mimo",
@@ -3700,6 +3762,38 @@ def test_spark_reply_transform_refuses_svd_and_unknown_values_before_launch(tmp_
     message = "must be off, mean or svd" if transform == "on" else "reply-transform kernels are not bound"
     assert message in result.stderr, result.stderr
     assert "docker run" not in result.stderr
+
+
+@pytest.mark.parametrize("key,value,plan_flag,serve,worker", [
+    ("ERGO_SPARK_EXL3", "rank", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=rank", True),
+    ("ERGO_SPARK_EXL3", "grouped", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=grouped", True),
+    ("ERGO_EXPERT_ACTIVATIONS", "a4", "--ergo-expert-activations", "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=a4", True),
+    ("DRAFT_KV_CACHE", "bf16", "--draft-kv-cache", "--draft-kv-cache bf16", False),
+    ("DRAFT_KV_CACHE", "i8", "--draft-kv-cache", "--draft-kv-cache i8", False),
+])
+def test_ergo_memory_and_placement_keys_reach_the_deployment_plan(tmp_path, key, value, plan_flag, serve, worker):
+    # The plan sizes and admits the launch, so it needs every key that changes the memory or
+    # the backend of the server and the workers. It has no config fallback for these.
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\n{key}={value}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.replace("\\", "").splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, plan_flag) == value
+    assert serve in next(line for line in lines if "serve-ergo --snapshot" in line)
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    assert len(workers) == 6 and all((serve in line) == worker for line in workers)
+
+
+@pytest.mark.parametrize("speculator", ["dspark", "off"])
+def test_ergo_plan_defaults_match_the_server(tmp_path, speculator):
+    result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\nSPECULATOR={speculator}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
+    assert "--ergo-" not in plan and "CUTEAFD_ERGO_" not in serve
+    draft_kv = "fp8" if speculator == "dspark" else None
+    assert _kv_flag(plan, "--draft-kv-cache") == _kv_flag(serve, "--draft-kv-cache") == draft_kv
 
 
 @pytest.mark.parametrize("rtx", [1, 2])
@@ -4342,16 +4436,52 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
 
 
 @pytest.mark.parametrize("family,setting", [
-    ("qwen4_moe", "i4mr"),
+    ("qwen4", "i4mr"),
+    ("qwen4", "i8:i4mr"),
     ("qwen4_moe", "i8:i4mr"),
     ("qwen3_5", "i8:i4mr"),
 ])
 def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, family, setting):
-    config = _qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG
-    model = "Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B"
+    config = SPLIT_CONFIGS["qwen4"] if family == "qwen4" else (_qwen4_moe_config() if family == "qwen4_moe" else DENSE_CONFIG)
+    model = "Qwen/Qwen3.8-Flash-Next" if family == "qwen4" else ("Qwen/Qwen4-35B-A3B-FP8" if family == "qwen4_moe" else "Qwen/Qwen3.5-9B")
     result = _family_launch_result(tmp_path, config, model, f"SPARK_COUNT=0\nSPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2
     assert f"GQA_KV_CACHE={setting} is not a {family} KV cache format" in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("setting", ["i4mr", "i4mr:i4mr"])
+def test_qwen4_moe_1rtx_rotated_i4mr_reaches_plan_and_serve(tmp_path, setting):
+    """#493: 1×RTX 0-Spark Qwen4 MoE accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr),
+    validates via settings-only P3-D preflight, and forwards `--gqa-kv-cache i4mr` to plan and serve."""
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nGQA_KV_CACHE={setting}\n"
+    result = _family_launch_result(tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys)
+    assert result.returncode == 0, result.stderr
+    assert "cuteafd-p3d-kv-check.config" in result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan, "--gqa-kv-cache") == "i4mr"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i4mr"
+
+
+@pytest.mark.parametrize("label,extra_keys,expected_err", [
+    ("2rtx", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", "BMS page format"),
+    ("coord_pair", "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", "BMS page format"),
+    ("spark1", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=off\n", "BMS page format"),
+    ("mtp", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=mtp\n", "refuses native MTP"),
+    ("dflash2", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", "refuses external DFlash2"),
+    ("decode_rows_128", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nDECODE_ROWS=128\n", "supported up to 64"),
+    ("buckets_on", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nDECODE_GRAPH_BUCKETS=on\n", "live decode is unqualified"),
+])
+def test_qwen4_moe_i4mr_refuses_out_of_scope_tuples_at_p3d_preflight(tmp_path, label, extra_keys, expected_err):
+    result = _family_launch_result(
+        tmp_path / label,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        f"VISION=off\nGQA_KV_CACHE=i4mr\n{extra_keys}",
+    )
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert expected_err in result.stderr, (label, result.stderr)
     assert "docker run -d" not in result.stderr
 
 

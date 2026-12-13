@@ -171,6 +171,13 @@ impl<'a> DeploymentSpec<'a> {
                     // ergo_exl3) from the sealed union PROGRAMS.json; they read no
                     // fp8/ or exl3/ package directory.
                     if family == "ergo" { continue; }
+                    // Ling workers open their class banks from the sealed role kit
+                    // (ling3/spark/kit.json); only the EXL3 K4 banks have a Spark backend.
+                    if family == "ling3" {
+                        ensure!(package == super::families::ling3::PACKAGE_EXL3,
+                            "Ling Spark workers serve the EXL3 K4 class banks only, not {package}");
+                        continue;
+                    }
                     // Unit-lookup ranks bind programs from the sealed ProgramKit the
                     // placement adapter attested; they read no fp8/ package directory.
                     let recipe = match super::experts::spark_package_recipe(package, intermediate, topology.tp)? {

@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, HostLayout, Item, ItemLifetime, MemoryLayout};
 
 use super::Model;
-use crate::families::ling3::{cache::{self, KdaLayout, KdaState}, weights};
+use crate::families::ling3::{cache::{self, KdaLayout, KdaState}, weights, Ling3Config};
 use crate::placement::{self, families::ling3 as recipe, planner as p, AttentionPlacement};
 use crate::plan::{layout::LayoutOptions, ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
 use crate::serving_capacity::WeightArenaLayout;
@@ -19,18 +19,22 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
 
 /// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
 pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize) -> Result<recipe::Inventory> {
-    let checkpoint = input.checkpoint();
+    header_inventory(model.cfg(), input.checkpoint(), model.has_mtp(), gpus, sparks)
+}
+
+/// [`inventory`] from a checkpoint's headers alone (plan and serve); `mtp` adds the NextN drafter.
+pub fn header_inventory(cfg: &Ling3Config, checkpoint: &crate::plan::Checkpoint, mtp: bool, gpus: usize, sparks: usize)
+    -> Result<recipe::Inventory> {
     ensure!(checkpoint.missing_shards.is_empty(),
         "Ling owners are header-exact: {} shards are not readable (first {})", checkpoint.missing_shards.len(),
         checkpoint.missing_shards[0]);
-    let cfg = model.cfg();
     let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint.tensors.iter()
         .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length)).collect();
     // The runtime's own arena: fused MLA/KDA operands and the kv_b head split included.
     let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
         weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
         .collect::<Result<Vec<_>>>()?;
-    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, model.has_mtp())?;
+    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, mtp)?;
     let mtp = match next {
         // The runtime's own NextN arena (fused like a target MLA layer), whole on the head GPU.
         Some(experts) => Some((WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
@@ -78,7 +82,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
     }
-    let limits = crate::plan::Family::prefill_limits(&super::LING3);
+    let limits = super::prefill_limits(sparks);
     let prefill = crate::plan::layout::resolve_prefill(input, report, opts, sparks, limits)?;
     report.prefill_reserve_rows = Some(prefill.span_rows);
     let shape = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
@@ -173,8 +177,13 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     report.spark_rank_share = if routed_bytes == 0 { 0.0 } else { widest as f64 / routed_bytes as f64 };
     report.solved_spark_expert_layers = Some(inv.routed[onboarded..].iter().map(|l| l.layer as u32)
         .filter(|_| sparks > 0).collect());
-    // Sizing only: a fit is a memory result; the descriptor stays Planned.
+    // A fit is a memory result; the descriptor stays Planned, so a release launch stays refused.
     report.sizing_admitted = report.fits && report.placement_supported;
+    // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
+    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.mtp && !settings.vision
+        && decode_rows <= cache::DECODE_ROWS && !settings.replies.can_compress() && !settings.record.is_bms()
+        && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
+    report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![
         format!("Ling-3.2-flash shared contract (#502 L6): {gpus} RTX ({}), {sparks} Spark ranks; pool {} tokens; \
             C{slots} KDA slots + {marks} device marks ({} each); DECODE_ROWS {decode_rows}; MLA_KV_CACHE {}; \
@@ -186,7 +195,8 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
         "Provisional owners (labelled, estimated): KDA/MLA/FFN/MTP step workspaces, decode graphs, Spark execution and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
-        "Sizing only: Ling-3.2-flash is Planned until its kernels (#503-#505) and engine (#506) land.".into(),
+        if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
+            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no MTP or vision (#506)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

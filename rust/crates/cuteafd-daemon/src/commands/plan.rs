@@ -975,7 +975,7 @@ const DRAFT_KV_CACHE: &str = "DRAFT_KV_CACHE";
 fn kv_cache_keys(family: &str) -> &'static [&'static str] {
     match family {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
-        "hy4" => &[MLA_KV_CACHE],
+        "hy4" | "ling3" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
@@ -1022,6 +1022,25 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
 }
 
 /// [`resolve_kv_config`] with the K2 switches given.
+fn effective_rtx_sparks(args: &PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> (usize, usize) {
+    let effective_rtx = if args.explicit_settings.contains("rtx") {
+        args.rtx
+    } else {
+        cfg.get("RTX_GPUS").filter(|v| !v.is_empty() && *v != "auto")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(args.rtx)
+    };
+    let effective_sparks = if args.explicit_settings.contains("spark_ranks") {
+        args.spark_ranks.unwrap_or(0)
+    } else {
+        cfg.get("SPARK_COUNT").filter(|v| !v.is_empty() && *v != "auto")
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(args.spark_ranks)
+            .unwrap_or(0)
+    };
+    (effective_rtx, effective_sparks)
+}
+
 fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>,
     serving: K2Serving) -> Result<()> {
     use cuteafd_core::{KvPrecision, PhysicalKvLayout};
@@ -1046,17 +1065,20 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             this key selects (its KV cache keys: {})",
             if keys.is_empty() { "none".to_string() } else { keys.join(", ") });
     }
-    let effective_rtx = if args.explicit_settings.contains("rtx") {
-        args.rtx
-    } else {
-        cfg.get("RTX_GPUS").filter(|v| !v.is_empty() && *v != "auto")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(args.rtx)
-    };
+    let (effective_rtx, effective_sparks) = effective_rtx_sparks(args, cfg);
+    let has_spark_hosts = cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
     let dense_qwen_public_i4mr = family == "qwen3_5"
         && effective_rtx == 1
         && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
-    let p3d_set = if dense_qwen_public_i4mr {
+    let qwen4_moe_public_i4mr = family == "qwen4_moe"
+        && !has_spark_hosts
+        && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+            effective_rtx,
+            effective_sparks,
+            cuteafd_core::GqaRowServingLayout::I4mr,
+        )
+        && set.gqa == Some(cuteafd_core::GqaKvFormat::uniform(KvPrecision::I4mr));
+    let p3d_set = if dense_qwen_public_i4mr || qwen4_moe_public_i4mr {
         cuteafd_core::KvFormatSet { gqa: None, ..set }
     } else {
         set
@@ -1103,6 +1125,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 let layout = set.mla_with_bms(kv.mla)?;
                 kv.mla = if layout.is_bms() && serving.hy4 { layout.hy4()? } else { layout.k2_int_with(family, serving.hy4)? };
             }
+            // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
+            "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -1125,7 +1149,13 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.hy4_flash = formats;
             }
             "lfm3" => kv.lfm3 = cuteafd_loader::families::lfm3::cache::KvFormats::resolve(set.gqa, set.swa)?,
-            "qwen4" | "qwen4_moe" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms).transpose()?.unwrap_or(kv.qwen),
+            "qwen4" | "qwen4_moe" => {
+                kv.qwen = if qwen4_moe_public_i4mr {
+                    cuteafd_core::GqaRowServingLayout::I4mr
+                } else {
+                    set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms).transpose()?.unwrap_or(kv.qwen)
+                };
+            }
             "qwen3_5" => {
                 kv.dense_qwen = if dense_qwen_public_i4mr {
                     cuteafd_core::GqaRowServingLayout::I4mr
@@ -1568,6 +1598,25 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
+    }
+    if family == "qwen4_moe" && args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
+        let (effective_rtx, effective_sparks) = effective_rtx_sparks(&args, &cfg);
+        let has_sparks = effective_sparks > 0
+            || cfg.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty());
+        if has_sparks
+            || !cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                effective_rtx, 0, args.kv.qwen,
+            )
+        {
+            cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv.qwen, None)?;
+        }
+        if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
+            anyhow::bail!("unsupported --decode-rows={rows} for qwen4_moe (supported up to 64)");
+        }
+        let buckets_on = args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On
+            || (!args.explicit_settings.contains("decode_graph_buckets")
+                && cfg.get("DECODE_GRAPH_BUCKETS").is_some_and(|v| v == "on"));
+        anyhow::ensure!(!buckets_on, "Qwen4 BMS live decode is unqualified");
     }
     if family == "minimax_m3" {
         crate::families::minimax_m3::validate_bms_decode_rows(
@@ -2246,6 +2295,16 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                 args.native_mtp_layers = depth;
             }
         }
+    }
+    if family == "qwen4_moe" && args.kv.qwen == cuteafd_core::GqaRowServingLayout::I4mr {
+        anyhow::ensure!(
+            args.speculator != "mtp",
+            "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off"
+        );
+        anyhow::ensure!(
+            args.speculator != "dflash2",
+            "Qwen4 MoE BMS KV cache refuses external DFlash2; set SPECULATOR=off"
+        );
     }
     if family == "qwen3_5" && args.speculator == "mtp" {
         anyhow::ensure!(
@@ -7738,11 +7797,31 @@ mod tests {
                 &format!("{label} i8:i4mr"),
             );
         }
-        for family in ["qwen4", "qwen4_moe", "lfm3", "inkling2", "inkling2_mini"] {
+        for family in ["qwen4", "lfm3", "inkling2", "inkling2_mini"] {
             for rotated in ["i4mr", "i8:i4mr"] {
                 let err = resolved_kv(family, &[("GQA_KV_CACHE", rotated), ("RTX_GPUS", "1")]).unwrap_err();
                 assert_needs_bms_rollout(err, &format!("{family} {rotated}"));
             }
+        }
+        // #493: 1xRTX 0-Spark Qwen4-MoE promotes uniform i4mr publicly while keeping i8:i4mr,
+        // 2xRTX, and Spark topologies refused (note `resolved_kv` defaults to 6 Sparks unless
+        // `SPARK_COUNT=0` is set).
+        assert_eq!(
+            resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")]).unwrap().qwen,
+            GqaRowServingLayout::I4mr,
+        );
+        assert_eq!(
+            resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", "i4mr:i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")]).unwrap().qwen,
+            GqaRowServingLayout::I4mr,
+        );
+        for (label, extra) in [
+            ("qwen4_moe i8:i4mr", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0")][..]),
+            ("qwen4_moe 2xRTX i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "2"), ("SPARK_COUNT", "0")][..]),
+            ("qwen4_moe default-6-sparks i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1")][..]),
+            ("qwen4_moe spark1 i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "1")][..]),
+            ("qwen4_moe spark_hosts i4mr", &[("GQA_KV_CACHE", "i4mr"), ("RTX_GPUS", "1"), ("SPARK_COUNT", "0"), ("SPARK_HOSTS", "ostrich")][..]),
+        ] {
+            assert_needs_bms_rollout(resolved_kv("qwen4_moe", extra).unwrap_err(), label);
         }
         assert_needs_bms_rollout(
             resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "i8:i4mr"), ("RTX_GPUS", "1")]).unwrap_err(),
@@ -7798,6 +7877,85 @@ mod tests {
                 assert!(format!("{err:#}").contains("DRAFT_KV_CACHE") || format!("{err:#}").contains(draft), "{label}: {err:#}");
             }
         }
+    }
+
+    #[test]
+    fn qwen4_moe_1rtx_i4mr_public_promotion_and_fail_closed_matrix() {
+        use clap::Parser;
+        use cuteafd_core::KvFormatError;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+        )
+        .unwrap();
+
+        let run_settings_only = |extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
+            let cfg_dir = (!cfg_lines.is_empty()).then(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                std::fs::write(tmp.path().join("launch.config"), cfg_lines.join("\n") + "\n").unwrap();
+                tmp
+            });
+            let mut argv = vec![
+                "cuteafd".to_string(), "plan".to_string(),
+                dir.path().to_str().unwrap().to_string(),
+                "--resolve-settings-only".to_string(),
+            ];
+            if let Some(ref d) = cfg_dir {
+                argv.push("--config".into());
+                argv.push(d.path().join("launch.config").to_str().unwrap().into());
+            }
+            argv.extend(extra.iter().map(|s| (*s).to_string()));
+            let cli = crate::cli::Cli::try_parse_from(&argv).map_err(anyhow::Error::from)?;
+            let crate::cli::Commands::Plan(mut plan_args) = cli.command else { panic!("plan") };
+            if extra.iter().any(|&a| a == "--rtx") {
+                plan_args.explicit_settings.insert("rtx".into());
+            }
+            if extra.iter().any(|&a| a == "--decode-rows") {
+                plan_args.explicit_settings.insert("decode_rows".into());
+            }
+            if extra.iter().any(|&a| a == "--decode-graph-buckets") {
+                plan_args.explicit_settings.insert("decode_graph_buckets".into());
+            }
+            run_plan_with_host(plan_args)
+        };
+
+        let assert_needs_bms_rollout = |err: anyhow::Error, context: &str| {
+            let has_typed = err.chain().any(|cause| {
+                matches!(cause.downcast_ref::<KvFormatError>(), Some(KvFormatError::NeedsBmsRollout { .. }))
+            });
+            assert!(has_typed, "{context}: expected NeedsBmsRollout, got {err:#}");
+        };
+
+        // Positive: 1xRTX 0-Spark qwen4_moe i4mr and i4mr:i4mr, DECODE_ROWS<=64, SPECULATOR=off (including VISION=spark, matching i4m).
+        run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"]).unwrap();
+        run_settings_only(
+            &["--speculator", "off"],
+            &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"],
+        ).unwrap();
+        run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"]).unwrap();
+
+        // Negative: 2xRTX, Sparks, Spark hosts, and i8:i4mr fail closed.
+        for (label, extra, cfg) in [
+            ("2xRTX cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2"][..]),
+            ("2xRTX cli", &["--rtx", "2", "--speculator", "off"][..], &["GQA_KV_CACHE=i4mr"][..]),
+            ("spark1 cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
+            ("spark_hosts cfg", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
+            ("i8:i4mr", &["--speculator", "off"][..], &["GQA_KV_CACHE=i8:i4mr", "RTX_GPUS=1"][..]),
+        ] {
+            assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);
+        }
+
+        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, external DFlash2.
+        let wide = run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
+        assert!(format!("{wide:#}").contains("supported up to 64"), "{wide:#}");
+        let buckets = run_settings_only(&["--speculator", "off"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "DECODE_GRAPH_BUCKETS=on"]).unwrap_err();
+        assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{buckets:#}");
+        let mtp = run_settings_only(&["--speculator", "mtp"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err();
+        assert!(format!("{mtp:#}").contains("refuses native MTP"), "{mtp:#}");
+        let dflash = run_settings_only(&["--speculator", "dflash2"], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1"]).unwrap_err();
+        assert!(format!("{dflash:#}").contains("refuses external DFlash2"), "{dflash:#}");
     }
 
     #[test]
