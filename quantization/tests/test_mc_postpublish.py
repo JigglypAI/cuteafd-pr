@@ -1,4 +1,5 @@
 """Post-publish transfer never copies or downloads checkpoint payloads."""
+import errno
 import hashlib
 import json
 import os
@@ -559,6 +560,7 @@ def test_scratch_cleanup_refuses_a_hash_receipt_with_a_failed_loader(scratch_pac
 def fuse_package(scratch_package, monkeypatch):
     """Keep real stage hard links, with distinct inodes for the simulated mount."""
     p = scratch_package
+    monkeypatch.setattr(post, "local_sparknest_node", lambda: 7)
     p.backing = {}
     for name in ('.gitattributes', p.target.name):
         blob = (p.snapshot / name).resolve()
@@ -574,7 +576,7 @@ def fuse_package(scratch_package, monkeypatch):
             p.object = obj
         blob.write_bytes(payload)
         md = obj.stat()
-        p.backing[name] = dict(file_id=blob.stat().st_ino, generation=1, size=md.st_size,
+        p.backing[name] = dict(node=7, file_id=blob.stat().st_ino, generation=1, size=md.st_size,
                                st_dev=md.st_dev, st_ino=md.st_ino, st_nlink=md.st_nlink)
 
     def getxattr(path, attr):
@@ -598,7 +600,7 @@ def test_scratch_cleanup_uses_live_backing_and_retains_shared_blob(fuse_package,
     assert p.object.stat().st_nlink == p.backing[p.target.name]['st_nlink'] - 1
 
 
-@pytest.mark.parametrize('key,value', [('file_id', 0), ('generation', 0), ('generation', True),
+@pytest.mark.parametrize('key,value', [('node', 8), ('node', True), ('file_id', 0), ('generation', 0), ('generation', True),
                                        ('size', 1), ('st_dev', 0), ('st_ino', 0), ('st_nlink', 2),
                                        ('st_nlink', None)])
 def test_scratch_cleanup_rejects_invalid_backing(fuse_package, key, value):
@@ -616,7 +618,7 @@ def test_scratch_cleanup_requires_trusted_live_mount(fuse_package, monkeypatch, 
         monkeypatch.setattr(post, 'trusted_sparknest_mount', lambda fd: False)
     elif case == 'missing':
         def missing(*args):
-            raise OSError('not supported')
+            raise OSError(errno.ENODATA, 'no local copy')
         monkeypatch.setattr(post.os, 'getxattr', missing)
     elif case == 'malformed':
         monkeypatch.setattr(post.os, 'getxattr', lambda *args: b'{')
@@ -673,3 +675,32 @@ def test_snapshot_cannot_depend_on_package_directory(fuse_package):
     with pytest.raises(ValueError, match='snapshot does not retain'):
         post.cleanup(**p.inputs, apply=True)
     assert p.source.exists() and not p.inputs['receipt_path'].exists()
+
+
+@pytest.mark.parametrize('node', [7, 8, True, None])
+def test_local_sparknest_node(monkeypatch, node):
+    status = dict(me=node, mountpoint='/mnt/sparknest', nodes=[dict(node=7, name='raptor')])
+    monkeypatch.setattr(post.socket, 'gethostname', lambda: 'raptor')
+    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=json.dumps(status)))
+    if node == 7:
+        assert post.local_sparknest_node() == 7
+    else:
+        with pytest.raises(ValueError, match='local SparkNest node'):
+            post.local_sparknest_node()
+
+
+def test_backing_requires_node(fuse_package):
+    p = fuse_package
+    del p.backing[p.target.name]['node']
+    with pytest.raises(ValueError, match='backing'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists()
+
+
+def test_recheck_local_node_after_intent(fuse_package, monkeypatch):
+    p = fuse_package
+    nodes = iter([7, 7, 8])
+    monkeypatch.setattr(post, 'local_sparknest_node', lambda: next(nodes))
+    with pytest.raises(ValueError, match='backing'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
