@@ -651,6 +651,10 @@ impl<'w, 'a> Worker<'w, 'a> {
                 && rows <= self.extent.staging_rows as usize,
             "Ergo MXFP4 request exceeds sealed owner extent"
         );
+        ensure!(
+            !request.partial_reference(),
+            "Ergo MXFP4 does not support referenced partial replies"
+        );
         self.reply.validate_wire(
             &request
                 .partial_plan()?
@@ -1238,6 +1242,59 @@ mod tests {
         assert_eq!(launches[1].ptrs[7], slot5.buffer.ptr as usize + PREFIX);
         assert!(worker.complete()?.is_some());
         assert!(worker.complete()?.is_some());
+
+        // 5. Referenced partial replies (PARTIAL_REFERENCE) are refused before staging or launch.
+        fixture.record_program_launches(&library)?;
+        let ref_rows = 4;
+        let ref_descriptors = (0..ref_rows)
+            .map(|r| ExpertProtocolV2RowDescriptor {
+                row_id: r as u64,
+                source_request_id: 16,
+                token_position: r as u64,
+                source_kind: ExpertV2SourceKind::Prefill,
+                route_offset: (r * TOPK) as u32,
+                route_count: TOPK as u32,
+            })
+            .collect();
+        let mut ref_routes = Vec::with_capacity(ref_rows * TOPK);
+        for r in 0..ref_rows {
+            for k in 0..TOPK {
+                ref_routes.push(ExpertProtocolV2RouteEntry {
+                    row_index: r as u32,
+                    expert_id: route_id(192, r, k) as u32,
+                    gate_weight: 0.125,
+                });
+            }
+        }
+        let raw_ref = ExpertProtocolV2Request::new_bytes(
+            16,
+            1,
+            1,
+            HIDDEN as u32,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            ref_descriptors,
+            ref_routes,
+            vec![0u8; ref_rows * in_row_stride].into(),
+        )?
+        .with_partial_replies(reply_policy.wire(ref_rows)?)?
+        .with_partial_reference()?
+        .encode()?;
+        let (in_ref, slot_ref) = alloc_slot(ref_rows * 2)?;
+        let req_ref = BackboneRequest::parse(&raw_ref, 64)?;
+        // SAFETY: test allocations remain live across the rejected call.
+        let err = unsafe {
+            worker.execute_mapped_request(&req_ref, 7, &mut exchange, slot_ref.buffer, Some(in_ref.buffer))
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("referenced partial replies"),
+            "unexpected error for referenced partial reply: {err:#}"
+        );
+        assert!(!worker.has_staged(), "rejected referenced request must not stage");
+        assert!(
+            fixture.program_launches(&library)?.is_empty(),
+            "rejected referenced request must not launch"
+        );
         Ok(())
     }
 }
