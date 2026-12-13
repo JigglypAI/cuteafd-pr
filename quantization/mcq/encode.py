@@ -147,14 +147,6 @@ def run_on_slot(slot, function, *arguments):
     return worker.submit(function, *arguments)
 
 
-def wait_slot(handle):
-    done, box = handle
-    done.wait()
-    if "error" in box:
-        raise box["error"]
-    return box.get("result")
-
-
 def _two_streams(weights, device, reserve=0):
     """Two encodes at once only when the device holds two of the largest beside the ``reserve`` bytes the
     caller allocates meanwhile; otherwise serial."""

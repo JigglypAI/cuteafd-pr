@@ -998,13 +998,14 @@ class Adapter:
 
     def routes(self, module, context):
         """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax."""
-        # Computed in the recording forward (``_route``); each record's are dropped once yielded.
-        routes = context.state.pop("routes")
+        # Computed in the recording forward (``_route``); ``_recorded`` appends a record's routes and its MoE
+        # input together, so both are in corpus order. Each record's routes are dropped once yielded.
+        routes, inputs = context.state.pop("routes"), context.state["mlp"]
+        if len(routes) != len(inputs.index):
+            raise ValueError(f"{len(routes)} recorded routes for {len(inputs.index)} MoE inputs")
         routes.reverse()
-        for _, record in context.state["mlp"].records("normalized", device=context.device):
+        for _, record in inputs.records("normalized", device=context.device):
             yield record["normalized"].reshape(-1, self.width), *routes.pop()
-        if routes:
-            raise ValueError("more recorded routes than MoE inputs")
 
     def expert_math(self, module, context):
         c = self.config

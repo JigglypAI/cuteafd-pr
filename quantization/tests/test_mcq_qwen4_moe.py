@@ -38,6 +38,7 @@ else:
     import copy
     import hashlib
     import shutil
+    from types import SimpleNamespace
 
     import torch
     import torch.nn.functional as F
@@ -452,6 +453,13 @@ else:
             with adapter._recorder(layer) as record:
                 seen = record(with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
         assert seen.keys() == {"attention", "normalized", "routes"}
+
+    @pytest.mark.parametrize("recorded", [1, 3])
+    def test_routes_refuse_a_count_that_differs_from_the_stored_inputs(adapter, recorded):
+        store = SimpleNamespace(index=[{}, {}], records=lambda *keys, device: pytest.fail("nothing is read"))
+        context = SimpleNamespace(state=dict(routes=[()] * recorded, mlp=store), device=torch.device("cpu"))
+        with pytest.raises(ValueError, match=f"{recorded} recorded routes for 2 MoE inputs"):
+            next(adapter.routes(None, context))
 
     def test_gathered_ple_rows_look_up_what_the_full_table_does(adapter, snapshot, tmp_path):
         from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
