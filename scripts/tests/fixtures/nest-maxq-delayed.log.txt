@@ -1,0 +1,4 @@
+2026-12-12T04:21:59.983617+00:00 maxq sparknestd[2761221]: 2026-12-12T04:18:41.836160Z  WARN nest_data::local: not serving: could not confirm with the cluster within the lease
+2026-12-12T04:21:59.983617+00:00 maxq sparknestd[2761221]: 2026-12-12T04:21:59.979763Z  WARN nest_data::local: serving again: the cluster confirmed this host's lease after_ms=198143
+2026-12-12T07:29:35.858269+00:00 maxq sparknestd[2761221]: 2026-12-12T07:29:35.858188Z  WARN nest_data::local: not serving: could not confirm with the cluster within the lease
+2026-12-12T07:29:36.781390+00:00 maxq sparknestd[2761221]: 2026-12-12T07:29:36.781313Z  WARN nest_data::local: serving again: the cluster confirmed this host's lease after_ms=13057
