@@ -21,8 +21,8 @@ file has a copy on a reachable fabric host. Exit 1, with the reason on stdout:
 some file is held only by down hosts; some file has no reachable fabric copy,
 only off-fabric ones (listed with its size, any down fabric host that also
 holds it, and the `nest replicate` command that gives it a fabric copy); or availability is unknown for a snapshot on SparkNest (status or a
-listing failed, a listing omitted a file or named no holder, a holder's fabric
-membership is not reported, or the mount did not answer). Every finding is
+listing failed or was malformed, a listing omitted a file or named no holder, a
+holder's fabric membership is not reported, or the mount did not answer). Every finding is
 reported: an unknown file never hides the confirmed ones. Every step shares one
 deadline (CUTEAFD_NEST_CHECK_SECONDS, default 60): the directory walk runs in a
 daemon thread, so a hung mount cannot hang the launcher.
@@ -116,6 +116,26 @@ def listing_entries(directory: str, listing: dict) -> list[tuple[str, set[str], 
     return parsed
 
 
+def status_nodes(status: dict) -> dict[str, dict]:
+    """Each node of a `nest status --json` answer by name, checked whole like `listing_entries`: a
+    malformed node list makes the whole check unknown, never misread or raised past the caller. A
+    node may omit `offgrid` (its fabric membership is then unreported); a present one is a bool."""
+    nodes = status.get("nodes")
+    if not isinstance(nodes, list):
+        raise Unknown("`nest status` returned no nodes list")
+    parsed: dict[str, dict] = {}
+    for node in nodes:
+        name = node.get("name") if isinstance(node, dict) else None
+        number = node.get("node") if isinstance(node, dict) else None
+        if (not isinstance(node, dict) or not isinstance(name, str) or not name or "\0" in name or name in parsed
+                or not (node.get("error") is None or isinstance(node["error"], str))
+                or not ("offgrid" not in node or isinstance(node["offgrid"], bool))
+                or not (number is None or isinstance(number, int) and not isinstance(number, bool))):
+            raise Unknown(f"`nest status` returned a malformed node: {str(node)[:120]}")
+        parsed[name] = node
+    return parsed
+
+
 def host_name(holder: str) -> str:
     """A holder is a host or one of its extra disk stores ("raptor (D3)")."""
     return re.sub(r"\s*\(.*\)$", "", holder)
@@ -171,15 +191,18 @@ def problems(directories: list[str]) -> list[str]:
     down: dict[str, str] = {}
     try:
         status = nest_json("status")
-        mount = os.path.realpath(status.get("mountpoint") or fallback)
+        mountpoint = status.get("mountpoint")
+        # A NUL would make realpath raise ValueError rather than Unknown.
+        if not (mountpoint is None or isinstance(mountpoint, str) and "\0" not in mountpoint):
+            raise Unknown(f"`nest status` returned a malformed mountpoint: {mountpoint!r:.120}")
+        mount = os.path.realpath(mountpoint or fallback)
         on_nest = [d for d in directories if under(d, mount)]
         if not on_nest:
             return []
-        nodes = {node["name"]: node for node in status.get("nodes", [])
-                 if isinstance(node, dict) and node.get("name")}
+        nodes = status_nodes(status)
         down = {name: node["error"] for name, node in nodes.items() if node.get("error")}
         # Only a node `nest status` reports as on the fabric counts; a holder it does not name
-        # is an archive store (scratch). A node without a boolean `offgrid` is unknown.
+        # is an archive store (scratch). A node without `offgrid` is unknown.
         fabric = {name for name, node in nodes.items() if node.get("offgrid") is False}
         unclassified = {name for name, node in nodes.items() if not isinstance(node.get("offgrid"), bool)}
         local = next((name for name, node in nodes.items() if node.get("node") == status.get("me")), None)

@@ -71,9 +71,12 @@ resolve_url() {
 # KEY (path or url) of every submodule in REPO's .gitmodules. No .gitmodules, or
 # none with KEY, is an empty list; a .gitmodules that cannot be read or parsed
 # fails. The enumeration's status is checked here, never lost in a process
-# substitution (review #2488). Callers declare both arrays local.
+# substitution (review #2488): wait collects it. git config -z ends each entry
+# with NUL and puts a newline between key and value, so a value holding an
+# escaped newline, or a name holding a space, stays one entry (review #2489).
+# Callers declare both arrays local.
 gitmodules_entries() {
-  local repo="$1" key="$2" file="$1/.gitmodules" out status=0 line name
+  local repo="$1" key="$2" file="$1/.gitmodules" status=0 record name value
   entry_names=()
   entry_values=()
   if [ ! -e "$file" ] && [ ! -L "$file" ]; then
@@ -83,19 +86,22 @@ gitmodules_entries() {
     echo "$file is not a readable file" >&2
     return 1
   fi
-  # Exit 1 is "no matching key"; anything else (128 for a parse error) is a failure.
-  out="$(git -C "$repo" config -f .gitmodules --get-regexp "^submodule\\..*\\.$key\$")" || status=$?
-  case "$status" in
-    0) ;;
-    1) return 0 ;;
-    *) echo "cannot read $file (git config exit $status)" >&2; return 1 ;;
-  esac
-  while IFS= read -r line; do
-    name="${line%% *}"
+  while IFS= read -r -d '' record; do
+    name="${record%%$'\n'*}"
+    value=
+    [[ "$record" != *$'\n'* ]] || value="${record#*$'\n'}"
     name="${name#submodule.}"
     entry_names+=("${name%."$key"}")
-    entry_values+=("${line#* }")
-  done <<< "$out"
+    entry_values+=("$value")
+  done < <(git -C "$repo" config -z -f .gitmodules --get-regexp "^submodule\\..*\\.$key\$")
+  wait "$!" || status=$?
+  # Exit 1 is "no matching key"; anything else (128 for a parse error) is a failure.
+  case "$status" in
+    0) ;;
+    1) entry_names=(); entry_values=(); return 0 ;;
+    *) entry_names=(); entry_values=()
+       echo "cannot read $file (git config exit $status)" >&2; return 1 ;;
+  esac
 }
 
 # submodule_from_local SUPER PATH MODULES_DIR: initialize PATH inside SUPER from

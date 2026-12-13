@@ -403,6 +403,39 @@ class SubmoduleInitLocalTest(unittest.TestCase):
                     self.assertIn(message, result.stderr)
                     self.assertNotIn("at pins", result.stdout)
 
+    def test_gitmodules_entries_keep_escaped_newlines_and_spaces_in_one_entry(self):
+        """A value holding an escaped newline (here one that reads like a second url line)
+        or a name holding a space stays one entry; a valueless key is an empty value, and
+        a key no submodule has is an empty list (review #2489)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        (repo / ".gitmodules").write_text(
+            '[submodule "a"]\n\tpath = one\n\turl = "/srv/x\\nsubmodule.b.url /srv/forged"\n'
+            '[submodule "with space"]\n\tpath = two words\n\turl = /srv/y\n'
+            '[submodule "c"]\n\tpath = three\n\turl\n')
+        expected = {
+            "url": [("a", "/srv/x\nsubmodule.b.url /srv/forged"), ("with space", "/srv/y"), ("c", "")],
+            "path": [("a", "one"), ("with space", "two words"), ("c", "three")],
+            "branch": [],
+        }
+        for script in (SCRIPT, SCRIPT.parents[1] / "build/wip-source-checkout.sh"):
+            text = script.read_text()
+            function = text[text.index("gitmodules_entries() {"):]
+            function = function[:function.index("\n}\n") + 3]
+            for key, entries in expected.items():
+                with self.subTest(script=script.name, key=key):
+                    result = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + function +
+                         'gitmodules_entries "$1" "$2"\n'
+                         'for i in ${entry_names[@]+"${!entry_names[@]}"}; do\n'
+                         '  printf "%s\\0%s\\0" "${entry_names[i]}" "${entry_values[i]}"\n'
+                         'done', "entries", str(repo), key],
+                        text=True, capture_output=True, env={**os.environ, **HERMETIC})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    fields = result.stdout.split("\0")[:-1]
+                    self.assertEqual(list(zip(fields[::2], fields[1::2])), entries)
+
     def test_an_interrupted_final_restore_is_retried_by_the_exit_trap(self):
         """The final restore walk fails partway with a submodule pointed at a stale
         mirror; the EXIT trap must walk again and still exit non-zero (review #2488)."""

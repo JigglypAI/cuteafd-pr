@@ -546,6 +546,39 @@ def test_nest_availability_malformed_listing_is_unknown_for_its_directory(tmp_pa
     assert len(helper.problems([snapshot, str(other)])) == 1
 
 
+def test_nest_availability_malformed_status_is_unknown(tmp_path, monkeypatch):
+    """#699 (review #2508): `nest status` nodes of the wrong shape make the whole check unknown,
+    never a crash or a misread host map, even when every file has a fabric copy."""
+    listing = _nest_ls(model__safetensors=(["moa"], _GIB))
+    helper, snapshot = _nest_helper(tmp_path, monkeypatch, _nest_status(), listing)
+    assert helper.problems([snapshot]) == []
+    status = json.loads(_nest_status())
+    good = status["nodes"][0]
+    for malformed in ({"me": 1}, {"me": 1, "nodes": None}, {"me": 1, "nodes": {"raptor": good}},
+                      {"me": 1, "nodes": [1]}, {"me": 1, "nodes": [["raptor", False]]},
+                      {"me": 1, "nodes": [{**good, "name": None}]}, {"me": 1, "nodes": [{**good, "name": 5}]},
+                      {"me": 1, "nodes": [{**good, "name": ""}]},
+                      {"me": 1, "nodes": [{k: v for k, v in good.items() if k != "name"}]},
+                      {"me": 1, "nodes": [good, {**good, "offgrid": True}]},
+                      {"me": 1, "nodes": [{**good, "offgrid": "false"}]}, {"me": 1, "nodes": [{**good, "offgrid": 0}]},
+                      {"me": 1, "nodes": [{**good, "offgrid": None}]}, {"me": 1, "nodes": [{**good, "error": 5}]},
+                      {"me": 1, "nodes": [{**good, "node": "1"}]}, {"me": 1, "nodes": [{**good, "node": True}]},
+                      {"me": 1, "nodes": [{**good, "name": "raptor\0"}]},
+                      {**status, "mountpoint": 5}, {**status, "mountpoint": "/mnt/sparknest\0"}):
+        monkeypatch.setenv("FAKE_NEST_STATUS", json.dumps(malformed))
+        found = helper.problems([snapshot])
+        reason = "no nodes list" if not isinstance(malformed.get("nodes"), list) else "a malformed "
+        assert len(found) == 1, (malformed, found)
+        assert found[0].startswith(f"SparkNest availability of {snapshot} is unknown: `nest status` returned "
+                                   + reason), (malformed, found)
+    # The node list's optional fields may be absent; an empty list is well formed too.
+    bare = [{"name": node["name"]} for node in status["nodes"]]
+    monkeypatch.setenv("FAKE_NEST_STATUS", json.dumps({"me": 1, "nodes": bare}))
+    assert "SparkNest does not say whether 1 file(s) (model.safetensors)" in helper.problems([snapshot])[0]
+    monkeypatch.setenv("FAKE_NEST_STATUS", json.dumps({"me": 1, "nodes": []}))
+    assert "SparkNest does not say whether" not in helper.problems([snapshot])[0]
+
+
 def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeypatch):
     helper, snapshot = _nest_helper(tmp_path, monkeypatch, _DODO_DOWN, "fail")
     helper.DEADLINE = time.monotonic() + 0.5
