@@ -706,6 +706,8 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
     const ROWS: usize = 5;
     const WORLD: usize = 6;
     const LAYER: usize = 63;
+    // The backend with every writer; TP6 serves from grouped unless it is pinned.
+    cuteafd_core::set_ergo_spark_exl3_mode(cuteafd_core::ErgoSparkExl3Mode::Rank).map_err(anyhow::Error::msg)?;
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
         .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
     let fixture = Fixture::build_for_tests()?;
