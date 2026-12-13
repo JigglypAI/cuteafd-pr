@@ -91,7 +91,7 @@ pub fn checkpoint_ling_bank_recipe(
     ling_bank_recipe(&cfg, format, rtx, spark)
 }
 
-fn ling_bank_recipe(
+pub(crate) fn ling_bank_recipe(
     cfg: &Ling3Config,
     format: LingRoutedFormat,
     rtx: LingHome<'_>,

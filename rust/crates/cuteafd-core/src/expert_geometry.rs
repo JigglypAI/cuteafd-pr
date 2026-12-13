@@ -359,6 +359,10 @@ pub enum ExpertActivation {
     Situ4_25,
     /// Ungated squared ReLU (`Relu2`, two-projection `up` -> `down`).
     Relu2,
+    /// Ling `once0-v1`: unclamped FP32 SiLU/product rounded once (`SiluFp32Once`).
+    SiluFp32Once,
+    /// Ling `post10-v1`: post-SiLU clamp 10 in FP32 (`SiluPostClampFp32Product { limit: 10.0 }`).
+    SiluPostClamp10,
 }
 
 impl ExpertActivation {
@@ -441,6 +445,20 @@ impl ExpertGeometry {
     /// Ergo (`ergo`): 64 layers (layer 0 dense, layers 1..63 routed), 256 experts top-8,
     /// intermediate 4096, two-projection ReLU^2, per-expert output RMS norm before weights.
     pub const ERGO: Self = Self { hidden: 8192, experts: 256, topk: 8, intermediate: 4096, layers: 64, activation: ExpertActivation::Relu2 };
+
+    /// Ling-3.2-flash routed geometry for one decode activation class:
+    /// `once0-v1` (FP32-once SiLU, layers before 64) or `post10-v1` (post-SiLU
+    /// FP32 clamp 10). Ling has two classes in one checkpoint, so it is never
+    /// in [`Self::FAMILIES`] nor inferred from dimensions; callers pass this
+    /// geometry explicitly to Ling package validation. Other tags are refused.
+    pub fn ling3(class: &str) -> Result<Self, &'static str> {
+        let activation = match class {
+            "once0-v1" => ExpertActivation::SiluFp32Once,
+            "post10-v1" => ExpertActivation::SiluPostClamp10,
+            _ => return Err("Ling routed geometry requires class once0-v1 or post10-v1"),
+        };
+        Ok(Self { hidden: 4096, experts: 512, topk: 8, intermediate: 1280, layers: 72, activation })
+    }
 
     /// Construct a geometry from legacy 5-tuple wire dimensions (such as
     /// `WorkerIdentity`'s fixed `[u32; 5]` field, where the checkpoint digest
@@ -621,7 +639,9 @@ impl ExpertGeometry {
         match self.activation {
             ExpertActivation::SiluClamp10 => Some(10.0),
             ExpertActivation::SiluPostClamp7 | ExpertActivation::SwigluOai7 => Some(7.0),
-            ExpertActivation::SiluUnclamped | ExpertActivation::Situ4_25 | ExpertActivation::Relu2 => None,
+            ExpertActivation::SiluPostClamp10 => Some(10.0),
+            ExpertActivation::SiluUnclamped | ExpertActivation::Situ4_25 | ExpertActivation::Relu2
+                | ExpertActivation::SiluFp32Once => None,
         }
     }
 
@@ -634,6 +654,8 @@ impl ExpertGeometry {
             ExpertActivation::SwigluOai7 => crate::FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 },
             ExpertActivation::Situ4_25 => crate::FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) },
             ExpertActivation::Relu2 => crate::FfnActivation::Relu2,
+            ExpertActivation::SiluFp32Once => crate::FfnActivation::SiluFp32Once,
+            ExpertActivation::SiluPostClamp10 => crate::FfnActivation::SiluPostClampFp32Product { limit: 10.0 },
         }
     }
 
@@ -1214,6 +1236,29 @@ mod tests {
         assert_eq!(ExpertGeometry::from_wire_dims(8192, 256, 8, 4096, 64), ExpertGeometry::ERGO);
         assert_eq!(ExpertGeometry::from_wire_dims(2048, 256, 8, 512, 40), ExpertGeometry::QWEN4_MOE);
         assert_eq!(ExpertGeometry::ERGO.partial_reply_bound(1), Some(8 * 8192 * 2));
+    }
+
+    #[test]
+    fn ling_geometry_is_keyed_by_class_never_by_dimensions() {
+        use super::{ExpertActivation, ExpertGeometry};
+        use crate::FfnActivation;
+        let once = ExpertGeometry::ling3("once0-v1").unwrap();
+        let post = ExpertGeometry::ling3("post10-v1").unwrap();
+        assert_eq!((once.hidden, once.experts, once.topk, once.intermediate), (4096, 512, 8, 1280));
+        assert_eq!(once.activation(), FfnActivation::SiluFp32Once);
+        assert_eq!(once.swiglu_limit(), None);
+        assert_eq!(post.activation(), FfnActivation::SiluPostClampFp32Product { limit: 10.0 });
+        assert_eq!(post.swiglu_limit(), Some(10.0));
+        assert!(!once.same_shape(&post));
+        for bad in ["", "once0", "post10", "silu_bf16_product", "post7-v1", "ONCE0-V1"] {
+            assert!(ExpertGeometry::ling3(bad).is_err(), "{bad}");
+        }
+        // Not a family and not an alias of the clamp-10 pre-SiLU families.
+        for g in [once, post] {
+            assert_eq!(g.family(), None);
+            assert_ne!(g.activation, ExpertActivation::SiluClamp10);
+            assert!(ExpertGeometry::FAMILIES.iter().all(|(f, _)| !g.same_shape(f)));
+        }
     }
 
     #[test]

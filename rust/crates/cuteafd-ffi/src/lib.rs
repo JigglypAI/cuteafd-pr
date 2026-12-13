@@ -39,6 +39,7 @@ pub use families::deepseek_v41::v41_fp8::{V41Fp8Info, V41Fp8Kernel, V41SharedSwi
 pub use families::deepseek_v41::v41_fp8_plan::{V41Fp8Plan, V41Fp8PlanInfo};
 pub use shared::v41_exl3::{exl3_shard_widths, V41Exl3Info, V41Exl3Kernel, V41Exl3Routes};
 pub use shared::ling_class_attestation::verify_ling_decode_info;
+pub use shared::sealed_library::SealedLibrary;
 pub use shared::v41_exl3_wire::V41Exl3Wire;
 pub use shared::v41_experts::{
     V41ExpertReduction, V41ExpertInfo, V41ExpertInputQuantizer, V41ExpertKernel, V41ExpertLaunchArgs, V41ExpertPacker, V41ExpertPointer, V41ExpertOutputKind,
