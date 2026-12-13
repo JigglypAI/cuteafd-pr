@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Prepare an offline placement collector update for review.
 
-Capture each host with inventory --checkout ROOT > HOST.inventory. Pass
+Capture each host with inventory --checkout ROOT > HOST.inventory.
+Inventory uses only the standard library and Git. On older hosts stream
+this reviewed script into python3 -IB - inventory --checkout ROOT. Pass
 the directory of trusted observations and a full target commit to pack.
 The tar contains ROLLOUT.json and one copy of each changed collector file
 under files/. Prefer a coordinated clean checkout update to applying files.
@@ -9,6 +11,7 @@ Verify regenerates the tar byte for byte without extracting it. Neither an
 inventory nor a verified package can replace fresh seed readiness reports.
 """
 import argparse
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -18,13 +21,16 @@ import subprocess
 import sys
 import tarfile
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-from scripts.lib.placement_groups import preflight as gate
+ROOT = Path(__file__).resolve().parent.parent.parent
 
 COLLECTOR = "scripts/lib/placement_groups/preflight.py"
 PATHS = "scripts/lib/cuteafd_paths.py"
-FILES = sorted([*gate.GC_FILES, COLLECTOR, PATHS])
+# The observed checkout may predate the manifest pin. Never import its
+# collector to decide which files to observe. The packer checks this list
+# against the reviewed collector before accepting any host observations.
+FILES = sorted([COLLECTOR, PATHS, "scripts/build/placement-parity-archives.json",
+                "scripts/dev/cache-gc", "scripts/dev/prune-placement-inputs",
+                "scripts/lib/cache_gc_host_agent.py", "scripts/lib/cache_gc_multihost.py"])
 CONFIG = "peerswarm.toml"
 
 
@@ -33,17 +39,22 @@ def git(root, *args):
 
 
 def inventory(root):
+    if Path(git(root, "rev-parse", "--show-toplevel").decode().rstrip("\n")) != root:
+        raise ValueError("inventory requires the checkout root")
     head = git(root, "rev-parse", "HEAD")
     files = {}
     for name in [*FILES, CONFIG]:
         path = root / name
-        gate.require(path.resolve(strict=True) == path, f"indirect path {path}")
-        files[name] = gate.file_sha(path)
-    gate.require(git(root, "rev-parse", "HEAD") == head, "checkout changed during inspection")
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"indirect or non-file path {path}")
+        with path.open("rb") as stream:
+            files[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if git(root, "rev-parse", "HEAD") != head:
+        raise ValueError("checkout changed during inspection")
     return dict(host=socket.gethostname().split(".")[0], head=head.decode().strip(), files=files)
 
 
-def snapshot(root, commit):
+def snapshot(root, commit, gate):
     gate.require(re.fullmatch("[0-9a-f]{40}", commit), "expected full commit")
     gate.require(git(root, "cat-file", "-t", commit) == b"commit\n", f"expected commit {commit}")
     data = {}
@@ -59,8 +70,11 @@ def snapshot(root, commit):
 
 
 def package(root, target, directory):
-    data, modes, expected = snapshot(root, target)
+    from scripts.lib.placement_groups import preflight as gate
+
+    data, modes, expected = snapshot(root, target, gate)
     pins = {**gate.GC_FILES, COLLECTOR: gate.file_sha(Path(gate.__file__)), PATHS: gate.file_sha(ROOT / PATHS)}
+    gate.require(sorted(pins) == FILES, "inventory differs from reviewed file list")
     gate.require(all(expected[k] == v for k, v in pins.items()), "target differs from reviewed collector")
     hosts = gate.required_hosts()
     paths = sorted(directory.glob("*.inventory"))
@@ -74,7 +88,7 @@ def package(root, target, directory):
         gate.require(row["host"] == host, f"wrong inventory for {host}")
         head = row["head"]
         if head not in baselines:
-            _, old_modes, old = snapshot(root, head)
+            _, old_modes, old = snapshot(root, head, gate)
             baselines[head] = (old_modes, old)
         old_modes, old = baselines[head]
         files = row["files"]
@@ -112,14 +126,17 @@ def main():
         if args.action == "inventory":
             print(json.dumps(inventory(args.checkout.absolute()), sort_keys=True))
             return
+        sys.path.insert(0, str(ROOT))
         raw, manifest = package(ROOT, args.target, args.inventories)
         if args.action == "pack":
             with args.archive.open("xb") as stream:
                 stream.write(raw)
         else:
-            gate.require(args.archive.read_bytes() == raw, "rollout package differs from reviewed inputs")
+            if args.archive.read_bytes() != raw:
+                raise ValueError("rollout package differs from reviewed inputs")
         updates = sorted(h for h, plan in manifest["hosts"].items() if plan["update"])
-        print(json.dumps(dict(target=args.target, sha256=gate.digest(raw), updates=updates, seed_ready=False)))
+        print(json.dumps(dict(target=args.target, sha256=hashlib.sha256(raw).hexdigest(),
+                              updates=updates, seed_ready=False)))
     except (OSError, ValueError, TypeError, LookupError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 

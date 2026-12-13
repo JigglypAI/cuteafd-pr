@@ -10,6 +10,8 @@ import tarfile
 
 import pytest
 
+from scripts.lib.placement_groups import preflight as gate
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("rollout", ROOT / "scripts/build/placement-collector-rollout.py")
 rollout = importlib.util.module_from_spec(SPEC)
@@ -23,7 +25,7 @@ def fleet(tmp_path, monkeypatch):
     observed.mkdir()
     repo.mkdir()
     monkeypatch.setattr(rollout, "ROOT", repo)
-    monkeypatch.setattr(rollout.gate, "required_hosts", lambda: {"raptor", "moa"})
+    monkeypatch.setattr(gate, "required_hosts", lambda: {"raptor", "moa"})
 
     def git(*args):
         subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
@@ -58,7 +60,7 @@ def test_reproducible_minimal_delta_preserves_local_settings(fleet):
     assert not plan["seed_ready"]
     assert plan["hosts"]["raptor"]["update"] == []
     assert plan["hosts"]["moa"]["update"] == [rollout.COLLECTOR]
-    assert plan["hosts"]["raptor"]["preserve_config_sha256"] == rollout.gate.file_sha(fleet[0] / rollout.CONFIG)
+    assert plan["hosts"]["raptor"]["preserve_config_sha256"] == gate.file_sha(fleet[0] / rollout.CONFIG)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         name = "files/" + rollout.COLLECTOR
         assert archive.getnames() == ["ROLLOUT.json", name]
@@ -76,7 +78,7 @@ def test_unverified_inputs_never_produce_delta(fleet, failure):
     elif failure == "host":
         row["host"] = "raptor"
     elif failure == "drift":
-        row["files"][rollout.COLLECTOR] = rollout.gate.file_sha(ROOT / rollout.COLLECTOR)
+        row["files"][rollout.COLLECTOR] = gate.file_sha(ROOT / rollout.COLLECTOR)
     elif failure == "extra":
         path = directory / "unknown.inventory"
     elif failure == "target":
@@ -107,3 +109,15 @@ def test_verify_rejects_trailing_payload_and_pack_refuses_overwrite(fleet, monke
             invoke(action)
         assert error.value.code == 2
         assert archive.read_bytes().endswith(b"unexpected payload")
+
+
+def test_streamed_inventory_works_without_importing_the_host_collector(fleet, tmp_path):
+    repo, _, _ = fleet
+    collector = repo / rollout.COLLECTOR
+    collector.write_text('raise AssertionError("old collector executed")')
+    result = subprocess.run(
+        [sys.executable, "-IB", "-", "inventory", "--checkout", repo],
+        input=Path(rollout.__file__).read_bytes(), cwd=tmp_path, capture_output=True, check=True)
+    observed = json.loads(result.stdout)
+    assert observed["files"][rollout.COLLECTOR] == gate.file_sha(collector)
+    assert observed["files"][gate.PARITY_MANIFEST] == gate.file_sha(repo / gate.PARITY_MANIFEST)
