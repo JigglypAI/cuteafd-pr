@@ -141,19 +141,25 @@ top-1 bar and miss the KL bar. The two MXFP4 cards also miss the 96%
 confident top-1 limit (95.6% min, 95.2% max). The numbers are published as the
 quants' measured quality:
 
-| Card | KL | Top-1 | C1 code | C16 | 8K prefill | 32K prefill |
-| --- | --- | --- | --- | --- | --- | --- |
-| `ergo-mxfp4-min` | 0.089 | 94.0% | 42.2 | 82.3 | 838 | 869 |
-| `ergo-mxfp4-max` | 0.095 | 93.6% | 43.3 | 82.6 | 869 | 865 |
-| `ergo-mc-k8-compact-min` | 0.060 | 94.5% | 48.6 | 93.7 | 985 | 1,012 |
-| `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 871 |
+| Card | KL | Top-1 | C1 code | C16 | 8K prefill | Prefill median (range) | 32K prefill |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ergo-mxfp4-min` | 0.089 | 94.0% | 42.2 | 82.3 | 838 | 835 (763 to 946) | 869 |
+| `ergo-mxfp4-max` | 0.095 | 93.6% | 43.3 | 82.6 | 869 | 831 (808 to 870) | 865 |
+| `ergo-mc-k8-compact-min` | 0.060 | 94.5% | 48.6 | 93.7 | 985 | 851 (816 to 1,216) | 1,012 |
+| `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 860 (840 to 879) | 871 |
 
-Speeds are tok/s from one launch per card. Prefill on
-`ergo-mc-k8-compact-min` varies from run to run: its 17 uncached prompts of 8K
-tokens or more ran at 816 to 1,216 tok/s with a median of 851, and the 8K and
-32K figures above are two of the four fast runs. The same prompts on
-`ergo-mc-k8-compact-max` ran at 840 to 879, median 860. Every card restores
-the prefix cache exactly and passes the speculation lossless set 10/10.
+Speeds are tok/s from one launch per card. The median and range cover the 17
+uncached prompts of 8K tokens or more in that launch. The 985 and 1,012 on
+`ergo-mc-k8-compact-min` are fast runs, not a faster layout: the same 8K prompt
+also ran at 841 there. Why some runs are faster is not known.
+
+The EXL3 C1 difference comes from the drafts, not the layout. The two layouts
+write different text, and on the code prompt min commits 3.81 tokens per draft
+cycle against 3.17 on max. Max has the shorter cycle (72 against 78 ms) and is
+faster with drafts off (27.1 against 25.8 tok/s).
+
+Every card restores the prefix cache exactly and passes the speculation
+lossless set 10/10.
 
 See [Amazon Ergo](../options.md#amazon-ergo) for accepted launch keys and
 defaults.

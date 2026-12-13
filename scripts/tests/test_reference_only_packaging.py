@@ -1,6 +1,7 @@
 """Reference-only publication storage and privacy contracts, without hardware."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -12,30 +13,66 @@ packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 
 
-def test_policy_tripwires_do_not_newly_fail_current_cards():
-    import json
-    import re
-    policy = packager.POLICY_EXPECT
-    assert policy == dict(top1_min=.90, kl_max=.06,
-                          tripwires=dict(confident_top1_min=.96, top3_min=.97,
-                                         confident_drop_margin=.01, top3_drop_margin=.005))
-    reports = {Path(name).parent / 'report.json' for name in re.findall(
-        r'benchmarks/[^"\s]+/card\.svg', (ROOT / 'README.md').read_text())}
-    assert reports
-    checked = 0
-    for name in reports:
-        report = json.loads((ROOT / name).read_text())
-        for check in report.get('baseline', {}).get('quality', {}).get('checks', []):
-            if check.get('id') != 'fidelity':
-                continue
-            metrics = check['metrics']
-            generated = metrics.get('verdict', {}).get('generated', metrics)
-            if generated.get('confident_top1') is None or generated.get('top3_contained') is None:
-                continue
-            assert generated['confident_top1'] >= policy['tripwires']['confident_top1_min'], name
-            assert generated['top3_contained'] >= policy['tripwires']['top3_min'], name
-            checked += 1
-    assert checked == len(reports)
+def missed_limits(check):
+    """Each limit this fidelity check's numbers miss: the verdict's reason and the published label."""
+    verdict = check['metrics']['verdict']
+    generated, tripwires = verdict['generated'], packager.POLICY_EXPECT['tripwires']
+    missed = {}
+    if generated['kl'] > verdict['kl_max']:
+        missed['generated KL above'] = f"KL {generated['kl']:.4f} over {verdict['kl_max']:g}"
+    for reason, label, value, limit in (
+            ('generated top-1 below', 'top-1', generated['top1'], verdict['top1_min']),
+            ('confident top-1 below', 'confident top-1', generated['confident_top1'],
+             max(tripwires['confident_top1_min'], verdict['confident_top1_min'])),
+            ('top-3 below', 'top-3', generated['top3_contained'], max(tripwires['top3_min'], verdict['top3_min']))):
+        if value < limit:
+            missed[reason] = f'{label} {100 * value:.2f}% under {100 * limit:g}%'
+    return missed
+
+
+def unnamed_limits(check, texts):
+    """Missed limits that the report's verdict or one of the published texts leaves out."""
+    reasons = '; '.join(check['metrics']['verdict']['reasons'])
+    return [reason for reason, label in missed_limits(check).items()
+            if not texts or reason not in reasons
+            or any(not re.search(rf'(?<!confident ){re.escape(label)}', text) for text in texts)]
+
+
+def published_cards():
+    """Each README card with its fidelity check and the texts that must name a missed limit."""
+    cells = {}
+    for cell in re.findall(r'<td\b.*?</td>', (ROOT / 'README.md').read_text(), re.S):
+        for card in set(re.findall(r'(benchmarks/[^"\s]+)/card\.svg', cell)):
+            cells.setdefault(card, []).append(cell)
+    for card, texts in cells.items():
+        report = json.loads((ROOT / card / 'report.json').read_text())
+        check, = [c for c in report['baseline']['quality']['checks'] if c['id'] == 'fidelity']
+        if check['status'] == 'fail':  # images of superseded informational cards stay as published
+            texts = texts + [(ROOT / card / name).read_text() for name in ('card.svg', 'report.svg')]
+        yield card, check, texts
+
+
+def test_published_cards_meet_or_name_every_limit():
+    assert packager.POLICY_EXPECT == dict(top1_min=.90, kl_max=.06,
+                                          tripwires=dict(confident_top1_min=.96, top3_min=.97,
+                                                         confident_drop_margin=.01, top3_drop_margin=.005))
+    cards = list(published_cards())
+    assert cards
+    assert {card: unnamed for card, check, texts in cards if (unnamed := unnamed_limits(check, texts))} == {}
+
+
+def test_a_missed_limit_left_out_of_any_place_is_caught():
+    card, check, texts = next(c for c in published_cards() if c[0].endswith('-ergo-mxfp4-max'))
+    missed = missed_limits(check)
+    assert list(missed) == ['generated KL above', 'confident top-1 below']
+    assert unnamed_limits(check, texts) == [] and len(texts) == 3  # README cell, card.svg, report.svg
+    for reason, label in missed.items():
+        for i, text in enumerate(texts):
+            assert unnamed_limits(check, [*texts[:i], text.replace(label, ''), *texts[i + 1:]]) == [reason]
+        silent = json.loads(json.dumps(check))
+        silent['metrics']['verdict']['reasons'] = [r for r in check['metrics']['verdict']['reasons'] if reason not in r]
+        assert unnamed_limits(silent, texts) == [reason]
+    assert unnamed_limits(check, []) == list(missed)
 
 
 def test_golden_runtime_producer_passes_packager_validator(tmp_path, monkeypatch):

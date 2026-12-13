@@ -65,7 +65,9 @@ pub fn report_svg(report: &Report) -> String {
     let rows = super::layout::pack(&ids, w - 40.0, gap);
     let heights: Vec<f64> = rows.iter().map(|row| row.iter()
         .map(|cell| view.framed_height(cell.width, &cell.id)).fold(0.0, f64::max)).collect();
-    let banner = if t.scary || report.no_fit_reason().is_some() { 52.0 } else { 0.0 };
+    let failure = report.baseline.as_ref().map(bodies::quality_line).unwrap_or_default();
+    let banner = if report.no_fit_reason().is_some() { 52.0 }
+        else if t.scary { bodies::failure_banner_height(w - 40.0, &failure) } else { 0.0 };
     let fabric_header = crate::fabric::header(&report.fabric);
     let header = if fabric_header.is_some() { 142.0 } else { 124.0 };
     let mut caveats = crate::fabric::caveats(&report.fabric);
@@ -108,8 +110,7 @@ pub fn report_svg(report: &Report) -> String {
             &fit(&format!("Doesn't fit: {reason}"), 13.0, w - 68.0));
         y += 52.0;
     } else if t.scary {
-        let detail = r.baseline.as_ref().map(bodies::quality_line).unwrap_or_default();
-        y += bodies::failure_banner(&mut doc, &t, 20.0, y, w - 40.0, &detail);
+        y += bodies::failure_banner(&mut doc, &t, 20.0, y, w - 40.0, &failure);
     }
     for (row, height) in rows.iter().zip(&heights) {
         for cell in row {

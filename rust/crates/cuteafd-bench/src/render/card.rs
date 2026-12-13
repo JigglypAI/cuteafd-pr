@@ -76,6 +76,12 @@ fn header_lines(r: &Report, width: f64) -> Vec<(f64, String)> {
             let label = crate::fidelity::ScoringPolicy::precision_label_for_verdicts(&verdicts, &precision);
             rows.push((12.0, label));
         }
+        // The badge shows only KL and top-1, so every missed limit is named here.
+        let missed = check.missed_limits();
+        if !missed.is_empty() {
+            let gate = if check.status == crate::report::CheckStatus::Info { " (informational)" } else { "" };
+            rows.push((15.0, format!("Missed limits{gate}: {}", missed.join("; "))));
+        }
     }
     rows.into_iter().flat_map(|(size, text)|
         bodies::wrap(&text, size, width).into_iter().map(move |line| (size, line))).collect()

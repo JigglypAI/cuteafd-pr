@@ -1142,6 +1142,27 @@ impl Check {
         self.metrics.insert(name.into(), value.into());
     }
 
+    /// Every limit the recorded fidelity verdict missed, short enough for a card:
+    /// `KL 0.0885 over 0.05`. A reason that is no numeric limit keeps its words.
+    pub fn missed_limits(&self) -> Vec<String> {
+        let Some(verdict) = self.metrics.get("verdict") else { return Vec::new() };
+        let numbers = |name: &str, limit: &str| Some((verdict["generated"][name].as_f64()?, verdict[limit].as_f64()?));
+        let share = |label: &str, name: &str, limit: &str| numbers(name, limit)
+            .map(|(got, min)| format!("{label} {:.2}% under {}%", got * 100.0, (min * 1000.0).round() / 10.0));
+        verdict["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|reason| {
+            let short = if reason.starts_with("generated KL above") {
+                numbers("kl", "kl_max").map(|(got, max)| format!("KL {got:.4} over {max}"))
+            } else if reason.starts_with("generated top-1 below") {
+                share("top-1", "top1", "top1_min")
+            } else if reason.starts_with("confident top-1 below") {
+                share("confident top-1", "confident_top1", "confident_top1_min")
+            } else if reason.starts_with("top-3 below") {
+                share("top-3", "top3_contained", "top3_min")
+            } else { None };
+            short.unwrap_or_else(|| reason.to_owned())
+        }).collect()
+    }
+
     /// The summary and, when the check is informational, the reason it is not
     /// gated: `KL 0.039 · top-1 93.7% (info: calibrated W4A4)`.
     pub fn detail(&self) -> String {

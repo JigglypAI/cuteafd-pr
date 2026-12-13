@@ -511,16 +511,28 @@ pub fn watermark(doc: &mut Doc, theme: &Theme) {
     doc.end();
 }
 
+fn failure_lines(width: f64, detail: &str) -> Vec<String> {
+    wrap(detail, 11.0, width - 300.0)
+}
+
+/// The failure banner's height: one line, and more when its detail wraps.
+pub fn failure_banner_height(width: f64, detail: &str) -> f64 {
+    52.0 + 14.0 * failure_lines(width, detail).len().saturating_sub(1) as f64
+}
+
 /// The FIDELITY FAILURE banner (scary mode only); returns its height.
 pub fn failure_banner(doc: &mut Doc, theme: &Theme, x: f64, y: f64, width: f64, detail: &str) -> f64 {
     if !theme.scary {
         return 0.0;
     }
-    doc.rect_attrs(x, y, width, 44.0, 8.0, r#"fill="url(#hazard)""#);
-    doc.rect(x + 10.0, y + 7.0, width - 20.0, 30.0, 5.0, "#140405");
+    let height = failure_banner_height(width, detail);
+    doc.rect_attrs(x, y, width, height - 8.0, 8.0, r#"fill="url(#hazard)""#);
+    doc.rect(x + 10.0, y + 7.0, width - 20.0, height - 22.0, 5.0, "#140405");
     doc.text(x + 22.0, y + 27.0, Font::new(15.0, theme.bad).bold().spacing(3.0), "⚠ FIDELITY FAILURE");
-    doc.text(x + width - 22.0, y + 27.0, Font::new(11.0, theme.warn).anchor(Anchor::End), &fit(detail, 11.0, width - 300.0));
-    52.0
+    for (i, line) in failure_lines(width, detail).iter().enumerate() {
+        doc.text(x + width - 22.0, y + 27.0 + 14.0 * i as f64, Font::new(11.0, theme.warn).anchor(Anchor::End), line);
+    }
+    height
 }
 
 /// A glitching title: the text with offset red and cyan ghosts (scary mode).
@@ -553,9 +565,12 @@ pub fn failed(report: &Report, id: &str) -> bool {
     id == "baseline" && report.quality_failed()
 }
 
-/// The check list of a baseline as a short one-line summary.
+/// The check list of a baseline as a one-line summary; a failed check names every limit it missed.
 pub fn quality_line(baseline: &Baseline) -> String {
-    let failed: Vec<&str> = baseline.quality.checks.iter().filter(|c| c.status == CheckStatus::Fail)
-        .map(|c| c.title.as_str()).collect();
+    let failed: Vec<String> = baseline.quality.checks.iter().filter(|c| c.status == CheckStatus::Fail)
+        .map(|c| match c.missed_limits() {
+            missed if missed.is_empty() => c.title.clone(),
+            missed => format!("{} ({})", c.title, missed.join("; ")),
+        }).collect();
     if failed.is_empty() { baseline.quality.badge() } else { format!("failed: {}", failed.join(", ")) }
 }
