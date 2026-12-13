@@ -125,6 +125,11 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
             ("ernie55_flash", cfg.first_dense, Some(cfg.layers - 1))
         }
+        // Ling: dense prefix (layers 0-3), then routed layers 4..=71; the NextN layer stays off the Sparks.
+        "bailing_moe_v3_vl" => {
+            let cfg = crate::families::ling3::Ling3Config::from_hf(config)?;
+            ("ling3", cfg.first_dense, Some(cfg.layers - 1))
+        }
         // LFM3: dense RTX-only hybrid (short conv + full/sliding GQA); no routed Spark layers.
         "lfm3" => {
             let layers = lfm3_layers(text_config(config))?;

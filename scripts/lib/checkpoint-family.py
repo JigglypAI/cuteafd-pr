@@ -46,6 +46,7 @@ FAMILIES = {
     "hy_v4_vl": "hy4",
     "ernie5_5_moe": "ernie55_flash",
     "lfm3": "lfm3",
+    "bailing_moe_v3_vl": "ling3",
 }
 
 
@@ -105,7 +106,7 @@ def describe(config: dict) -> tuple[str, str, int, int]:
     first, last = 0, -1
     if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
                   "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash",
-                  "lfm3"):
+                  "lfm3", "ling3"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -137,6 +138,14 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         first = text.get("first_k_dense_replace")
         if type(first) is not int or not 0 <= first < layers:
             raise SystemExit("ERNIE requires a dense prefix followed by routed layers")
+        last = layers - 1
+    elif family == "ling3":
+        # Dense prefix (layers 0-3), then every layer routed; the NextN layer stays off the Sparks.
+        if text.get("model_type") != "bailing_hybrid":
+            raise SystemExit("ling3 needs text_config.model_type bailing_hybrid")
+        first = text.get("first_k_dense_replace")
+        if type(first) is not int or not 0 <= first < layers:
+            raise SystemExit("ling3 needs integer 0 <= first_k_dense_replace < num_hidden_layers")
         last = layers - 1
     elif family == "kimi_k3":
         # Dense prefix first_k_dense_replace (layer 0), then every layer routed.
@@ -241,7 +250,7 @@ def routed_layers(config: dict) -> int | None:
     if family == "glm5_flash":
         # Reuse the runtime-equivalent pattern checks, including agreement.
         describe(config)
-    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "qwen4_moe"):
+    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "qwen4_moe", "ling3"):
         _, _, first, last = describe(config)
         return last - first + 1
     dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False},

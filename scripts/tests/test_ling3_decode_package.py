@@ -231,3 +231,53 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
     with pytest.raises(BeforeNativeSetup):
         export(tmp_path, **fitq)
     assert called == ["fitq"]
+
+
+def _script(path, name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_spark_kit_builds_every_bank_its_world_can_hold():
+    """A slot's kit covers each whole-block width of the world in both classes, and only the
+    Spark EXL3 format; the widths are LayerShard's floor and ceiling of ten 128-row blocks."""
+    kit = _script("scripts/build/package-ling3-decode-kit.py", "_ling3_decode_kit")
+    for world, widths in {1: [1280], 2: [640], 4: [256, 384], 5: [256], 6: [128, 256], 8: [128, 256]}.items():
+        banks = kit.spark_banks(world)
+        assert [(b.width, b.activation_class) for b in banks] == [(w, c) for w in widths for c in ling.CLASSES]
+        assert all((b.format, b.role, b.world) == ("exl3-k45-mul1", "spark", world) for b in banks)
+    with pytest.raises(SystemExit):
+        kit.spark_banks(9)
+
+
+def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit():
+    sys.path.insert(0, str(ROOT / "scripts/lib"))
+    import wip_aot_scopes
+    card = dict(family="ling3", name="", config=None)
+    scopes = lambda sparks: wip_aot_scopes.family_scopes([card], lambda _: dict(SPARK_COUNT=str(sparks), RTX_GPUS="1"))
+    assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
+    assert "CUTEAFD_WIP_LING3_SPARK_WORLD" not in scopes(0)
+    assert scopes(4)["CUTEAFD_WIP_LING3_AOT"] == scopes(0)["CUTEAFD_WIP_LING3_AOT"] == "ON"
+    build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert '[[ "$role" == expert ]] || ling3_spark_world=""' in build
+    assert "native_items+=(ling3)" in build and "find ling3 -type f" in build
+    assert "file ling3/spark/kit.json" in (ROOT / "scripts/build/wip-native-store.sh").read_text()
+    assert 'cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"' in (
+        ROOT / "scripts/build/finalize-wip-slot.sh").read_text()
+    wip = (ROOT / "wip.sh").read_text()
+    assert "-e 'CUTEAFD_WIP_LING3_SPARK_WORLD=$CUTEAFD_WIP_LING3_SPARK_WORLD'" in wip
+    assert "printf 'CUTEAFD_WIP_LING3_SPARK_WORLD=%s" in wip
+
+
+def test_the_launch_family_table_names_ling():
+    """The one table the launcher, the scope helper's --family choices and the slot seal read."""
+    table = _script("scripts/lib/checkpoint-family.py", "_checkpoint_family")
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
+    assert table.describe(config) == ("ling3", "bailing_moe_v3_vl", 4, 71)
+    assert table.routed_layers(config) == 68
+    config["text_config"]["first_k_dense_replace"] = 72
+    with pytest.raises(SystemExit):
+        table.describe(config)

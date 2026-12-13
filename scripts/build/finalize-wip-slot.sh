@@ -126,6 +126,9 @@ fi
 if [[ -d "$build_output/qwen4moe" ]]; then
   cp -a "$build_output/qwen4moe" "$incoming/workspace/.cuteafd-wip/qwen4moe"
 fi
+if [[ -d "$build_output/ling3" ]]; then
+  cp -a "$build_output/ling3" "$incoming/workspace/.cuteafd-wip/ling3"
+fi
 if [[ -d "$build_output/exl3" ]]; then
   mkdir -p "$incoming/workspace/.cuteafd-wip"
   cp -a "$build_output/exl3" "$incoming/workspace/.cuteafd-wip/exl3"

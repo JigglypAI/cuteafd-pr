@@ -725,9 +725,11 @@ def family_scopes(cards, config_reader):
                 raise ValueError('LFM3 is RTX-only and has no Spark layout')
             env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
         if family == 'ling3':
-            # Coordinator programs only: the routed class banks are a separate kit
-            # (share/ling3/<role>/kit.json), not a generic expert family package.
+            # The coordinator's programs, and on the Sparks the routed class banks of this
+            # world (share/ling3/spark/kit.json), not a generic expert family package.
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
+            if count:
+                env['CUTEAFD_WIP_LING3_SPARK_WORLD'] = str(count)
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -966,9 +968,7 @@ def config_family(values):
     if config is not None:
         # Build-scope recognition alone must not add ERNIE to the launcher's
         # runtime dispatch table. The E3 target runtime is still pending.
-        # The same holds for Ling until its launcher entry lands (#517).
         detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
-                    else 'ling3' if config.get('model_type') == 'bailing_moe_v3_vl'
                     else checkpoint_family.describe(config)[0])
         require_mapping(detected)
         if declared and declared != detected:

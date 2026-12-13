@@ -114,6 +114,10 @@ lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
 case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
 ling3_aot="${CUTEAFD_WIP_LING3_AOT:-OFF}"
 case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING3_AOT must be ON or OFF, got: $ling3_aot" >&2; exit 2 ;; esac
+# Ling's Spark class banks (scripts/build/package-ling3-decode-kit.py) for this many ranks.
+ling3_spark_world="${CUTEAFD_WIP_LING3_SPARK_WORLD:-}"
+[[ "$ling3_spark_world" =~ ^[1-8]?$ ]] || { echo "CUTEAFD_WIP_LING3_SPARK_WORLD must be 1 to 8, got: $ling3_spark_world" >&2; exit 2; }
+[[ "$role" == expert ]] || ling3_spark_world=""
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
@@ -252,6 +256,7 @@ native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
+[[ -z "$ling3_spark_world" ]] || native_items+=(ling3)
 source "$source_dir/scripts/build/wip-native-store.sh"
 wip_native_key() {
   {
@@ -326,7 +331,7 @@ native_started=$SECONDS
 # The output holds exactly this build's native files: no package from an earlier
 # build's scopes survives into the slot.
 for item in "${native_items[@]}"; do rm -rf "${output_dir:?}/$item"; done
-rm -rf "${output_dir:?}/qwen4moe"
+rm -rf "${output_dir:?}/qwen4moe" "${output_dir:?}/ling3"
 if ((native_hit)); then
   echo "WIP native outputs: reusing $native_entry (no CMake, no export)"
   # Only native files are restored: the daemon and its provenance come from Cargo.
@@ -573,6 +578,10 @@ if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
     --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
     --kit "$output_dir/qwen4moe"
 fi
+if [[ -n "$ling3_spark_world" ]] && ((${native_hit:-0} == 0)); then
+  python3 "$source_dir/scripts/build/package-ling3-decode-kit.py" --world "$ling3_spark_world" \
+    --work "$build_dir/ling3-kit" --output "$output_dir/ling3"
+fi
 # Publish this build's native outputs for the next build with the same key.
 if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] && ! grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then
   echo "PMUL object selection produced no native PMUL program inventory" >&2
@@ -637,8 +646,11 @@ fi
   [[ ! -f PROGRAMS.spark.json ]] || pmul_files+=(PROGRAMS.spark.json)
   qwen4_moe_kit_files=()
   [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
+  ling3_kit_files=()
+  [[ ! -d ling3 ]] || mapfile -t ling3_kit_files < <(find ling3 -type f | LC_ALL=C sort)
   sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json ${pmul_files[@]+"${pmul_files[@]}"} \
     $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
+    ${ling3_kit_files[@]+"${ling3_kit_files[@]}"} \
     ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS
   sha256sum -c ARTIFACT_SHA256SUMS
 )
