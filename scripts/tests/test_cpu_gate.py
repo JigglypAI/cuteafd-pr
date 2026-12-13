@@ -3302,10 +3302,11 @@ def test_maxq_job_counters_keep_available_numeric_fields(tmp_path, monkeypatch):
     group.mkdir()
     (group / 'cpu.stat').write_text('usage_usec 180\nuser_usec 120\n')
     (group / 'memory.current').write_text('8192\n')
+    (group / 'cpu.pressure').write_text('some total=413 avg10=1.20\n')
     (group / 'io.pressure').write_text('some avg10=1.20 total=372\nfull avg10=0.01 total=9\n')
     (group / 'memory.pressure').write_text('some avg10=1.20 total=malformed\n')
     assert gate.gate_counters() == dict(inode=group.stat().st_ino, cpu_us=180,
-                                        memory_bytes=8192, io_wait_us=372)
+                                        memory_bytes=8192, cpu_wait_us=413, io_wait_us=372)
 
 
 @pytest.mark.parametrize('node,filename,logged', [
@@ -3333,3 +3334,26 @@ def test_resource_edges_survive_missing_cgroup_and_failed_command(
                for r in records)
     assert records[0]['monotonic_us'] <= records[1]['monotonic_us']
     assert all(r['utc_us'] > 0 for r in records)
+
+
+def test_resource_logging_error_preserves_child_exit_and_spawn_exception(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate.platform, 'node', lambda: 'maxq')
+    monkeypatch.setattr(gate, 'SELF_CGROUP', tmp_path / 'absent')
+    calls = []
+
+    def closed(message):
+        calls.append(json.loads(message.removeprefix('resource '))['edge'])
+        raise ValueError('closed stream')
+
+    monkeypatch.setattr(gate, 'log', closed)
+    assert gate.run_logged(['false'], tmp_path / 'cargo-build.log', {}, tmp_path, 10)[0] == 1
+    with pytest.raises(FileNotFoundError):
+        gate.run_logged([str(tmp_path / 'missing')], tmp_path / 'cargo-test.log', {}, tmp_path, 10)
+    assert calls == ['begin', 'end', 'begin', 'end']
+
+
+def test_stopped_gate_emits_no_resource_edges(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(gate.platform, 'node', lambda: 'maxq')
+    monkeypatch.setattr(gate.STOPPING, 'is_set', lambda: True)
+    assert gate.run_logged(['true'], tmp_path / 'pytest.log', {}, tmp_path, 10)[0] == 130
+    assert not capsys.readouterr().err

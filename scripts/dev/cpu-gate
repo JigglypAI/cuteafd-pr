@@ -684,7 +684,8 @@ def pin_changes(source):
     return sorted(moved)
 
 
-# Use fixed labels only. Other private log names may contain test IDs.
+# Only fixed host phases. Benchmark and slow-test log names include private IDs,
+# and Docker runs the MCQ suite outside the job cgroup.
 RESOURCE_PHASES = frozenset({
     'cargo-fetch', 'cargo-build', 'cargo-test-inventory', 'nextest-cargo-metadata',
     'nextest-binaries-metadata', 'cargo-test', 'cargo-doc', 'pytest', 'pytest-collect',
@@ -711,9 +712,9 @@ def gate_counters():
     for name, file, pattern in (
         ('cpu_us', 'cpu.stat', r'^usage_usec ([0-9]+)$'),
         ('memory_bytes', 'memory.current', r'^([0-9]+)$'),
-        ('cpu_wait_us', 'cpu.pressure', r'^some .* total=([0-9]+)$'),
-        ('io_wait_us', 'io.pressure', r'^some .* total=([0-9]+)$'),
-        ('memory_wait_us', 'memory.pressure', r'^some .* total=([0-9]+)$'),
+        ('cpu_wait_us', 'cpu.pressure', r'^some (?:[^\n]* )?total=([0-9]+)(?= |$)'),
+        ('io_wait_us', 'io.pressure', r'^some (?:[^\n]* )?total=([0-9]+)(?= |$)'),
+        ('memory_wait_us', 'memory.pressure', r'^some (?:[^\n]* )?total=([0-9]+)(?= |$)'),
     ):
         try:
             match = re.search(pattern, (group / file).read_text(), re.MULTILINE)
@@ -730,8 +731,8 @@ def log_gate_phase(phase, edge):
         sample = dict(run=RUN_ID, phase=phase, edge=edge, utc_us=time.time_ns() // 1000,
                       monotonic_us=time.monotonic_ns() // 1000, job=gate_counters())
         log('resource ' + json.dumps(sample, separators=(',', ':')))
-    except OSError:
-        pass  # Best-effort diagnostics must not affect the verdict.
+    except Exception:
+        pass  # Keep the verdict or original exception even when stderr is closed.
 
 
 def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None):
@@ -747,6 +748,8 @@ def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None
             phase = Path(log_path).stem
             if phase in RESOURCE_PHASES:
                 log_gate_phase(phase, 'begin')
+                # Include launch and teardown. End runs after reaping the child tree,
+                # before the private logs close. The gate owns the enclosing job cgroup.
                 stack.callback(log_gate_phase, phase, 'end')
         # Own session: an interrupt or timeout stops the whole tree (rustc, test binaries, xdist workers).
         process = subprocess.Popen(
