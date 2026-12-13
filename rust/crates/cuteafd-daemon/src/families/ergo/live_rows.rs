@@ -17,8 +17,9 @@
 //! [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] rule: an eager exact-row
 //! launch at the live count after the last bucketed section.
 //!
-//! Not zero-waste yet (the probe reports them ineligible, so `on` fails closed
-//! and `auto` keeps the padded ladder): the static FP8 core (fp8-compact view;
+//! Qualified (#651): unset and `auto` bucket every eligible lane of at most
+//! [`AUTO_MAX_ROWS`] decode rows. Not zero-waste yet (the probe reports them
+//! ineligible, so `on` fails closed and `auto` keeps the padded ladder): the static FP8 core (fp8-compact view;
 //! sparkinfer's `Fp8Projection` prefill route takes no `live_rows_ptr`) and the
 //! static trellis core (MC K6/K8 views; `trellis_linear_static` has no live
 //! route, nor does the K-split F32 meet).
@@ -36,20 +37,27 @@ use std::cell::Cell;
 /// Family name the shared resolver logs and errors with.
 pub(crate) const FAMILY: &str = "ergo";
 
-/// Whether Ergo bucketed decode graphs have cleared bitwise `spec == decode`,
-/// fidelity, graph VRAM and ABBA qualification. Until then the default `auto`
-/// keeps Ergo's padded ladder; only an explicit `on` captures live buckets.
-pub(crate) const QUALIFIED: bool = false;
+/// Ergo bucketed decode graphs cleared bitwise `spec == decode`, bitwise off/on
+/// output parity, the measured graph reserve (#450) and ABBA on the MXFP4 min
+/// card (#651), so the default `auto` resolves like `on` and falls back to the
+/// padded ladder instead of failing.
+pub(crate) const QUALIFIED: bool = true;
+
+/// Widest decode lane `auto` buckets: qualification ran at `DECODE_ROWS=64`.
+/// Wider lanes keep the padded ladder under `auto`; explicit `on` admits them.
+pub(crate) const AUTO_MAX_ROWS: usize = 64;
 
 /// Head, greedy and sampling stay outside the bucketed graphs at exact rows.
 pub(crate) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
     BucketedTailCapturePolicy::ExactRowOutsideGraph;
 
-/// The mode Ergo resolves: `auto` on an unqualified family stays off.
-pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
+/// Why `auto` keeps the padded ladder before probing anything: an unqualified
+/// family or a lane wider than [`AUTO_MAX_ROWS`]. `None` resolves the request.
+pub(crate) fn auto_fallback(requested: DecodeGraphBuckets, qualified: bool, max_rows: usize) -> Option<BucketReason> {
     match requested {
-        DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
-        mode => mode,
+        DecodeGraphBuckets::Auto if !qualified => Some(BucketReason::FamilyUnqualified),
+        DecodeGraphBuckets::Auto if max_rows > AUTO_MAX_ROWS => Some(BucketReason::UnsupportedShape),
+        _ => None,
     }
 }
 
@@ -78,16 +86,17 @@ pub(crate) fn route_thresholds(has_exl3: bool) -> Vec<ProjectionThreshold> {
 /// Resolves `--decode-graph-buckets` through the shared resolver on the banks'
 /// [`DecodeGraphState`]. `on` fails closed on `--decode-graphs false`, a zero
 /// graph reserve on every rank, an ineligible core, a missing `*_live` program
-/// or symbol and a straddled route; `auto` stays off until [`QUALIFIED`]. Off
-/// and unqualified `auto` return before `requirements` probes anything.
+/// or symbol and a straddled route; `auto` resolves like `on` on a [`QUALIFIED`]
+/// family up to [`AUTO_MAX_ROWS`] but keeps the padded ladder instead of failing.
+/// Off and a pre-probe `auto` fallback return before `requirements` probes anything.
 pub(crate) fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into<DecodeGraphState>,
     max_rows: usize, has_exl3: bool, requirements: impl FnOnce() -> LiveDecodeRequirements) -> Result<bool> {
-    let mode = effective_mode(requested, qualified);
-    if mode != requested {
-        tracing::info!(family = FAMILY, ?requested, "decode graph buckets: auto keeps the padded ladder until Ergo qualifies");
+    let fallback = auto_fallback(requested, qualified, max_rows);
+    if let Some(reason) = fallback {
+        tracing::info!(family = FAMILY, ?requested, max_rows, reason = reason.detail(), "decode graph buckets: auto keeps the padded ladder");
     }
     let active = resolve_decode_graph_buckets_with_preflight(FAMILY, requested, graphs, &ladder(max_rows),
-        (mode != requested).then_some(BucketReason::FamilyUnqualified), requirements,
+        fallback, requirements,
         |buckets| check_bucket_thresholds(buckets, &route_thresholds(has_exl3)))?;
     if active { TAIL_CAPTURE_POLICY.validate("ergo head/greedy/sampling", None)?; }
     Ok(active)
@@ -125,32 +134,39 @@ mod tests {
     fn ready() -> LiveDecodeRequirements { LiveDecodeRequirements::checked(Vec::new(), Vec::new()) }
 
     #[test]
-    fn auto_stays_off_until_qualified_and_off_never_probes() {
+    fn qualified_auto_buckets_to_64_rows_and_off_never_probes() {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
-        assert!(!QUALIFIED);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
-        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+        assert!(QUALIFIED);
+        assert_eq!(auto_fallback(DecodeGraphBuckets::Auto, false, 64), Some(BucketReason::FamilyUnqualified));
+        assert_eq!(auto_fallback(DecodeGraphBuckets::Auto, true, 64), None);
+        assert_eq!(auto_fallback(DecodeGraphBuckets::Auto, true, 65), Some(BucketReason::UnsupportedShape));
+        assert_eq!(auto_fallback(DecodeGraphBuckets::On, false, 128), None);
+        assert_eq!(auto_fallback(DecodeGraphBuckets::Off, true, 64), None);
+        for max_rows in [64, 128] {
+            let probed = Cell::new(false);
+            let watch = || { probed.set(true); ready() };
+            assert!(!resolve(DecodeGraphBuckets::Auto, false, true, max_rows, true, watch).unwrap());
+            assert!(!probed.get(), "unqualified auto never probes or captures buckets");
+        }
+        // Qualified auto above 64 rows keeps the padded ladder without probing; `on` admits it.
         let probed = Cell::new(false);
         let watch = || { probed.set(true); ready() };
-        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, true, watch).unwrap());
-        assert!(!probed.get(), "unqualified auto never probes or captures buckets");
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 128, false, watch).unwrap());
+        assert!(!probed.get(), "wide auto never probes or captures buckets");
         let probed = Cell::new(false);
         let watch = || { probed.set(true); ready() };
         assert!(!resolve(DecodeGraphBuckets::Off, true, true, 64, true, watch).unwrap());
         assert!(!probed.get(), "off never probes");
         // Neither probes on any graph state: no twin is looked up, let alone loaded.
         for graphs in [DecodeGraphState::Captured, DecodeGraphState::NoReserve, DecodeGraphState::Off] {
-            for mode in [DecodeGraphBuckets::Auto, DecodeGraphBuckets::Off] {
-                assert!(!resolve(mode, QUALIFIED, graphs, 64, true, || panic!("{mode:?} probed")).unwrap());
-            }
+            assert!(!resolve(DecodeGraphBuckets::Off, QUALIFIED, graphs, 64, true, || panic!("off probed")).unwrap());
+            assert!(!resolve(DecodeGraphBuckets::Auto, false, graphs, 64, true, || panic!("auto probed")).unwrap());
         }
-        // A qualified auto and an explicit on admit both views at every decode width.
+        // The default (qualified auto) and an explicit on admit both views up to 64 rows.
         for max_rows in [1, 4, 24, 32, 64] {
             for exl3 in [false, true] {
                 assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, max_rows, exl3, ready).unwrap());
-                assert!(resolve(DecodeGraphBuckets::Auto, true, true, max_rows, exl3, ready).unwrap());
+                assert!(resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, max_rows, exl3, ready).unwrap());
             }
         }
         assert!(!TAIL_CAPTURE_POLICY.captures_in_bucketed_graph());
@@ -160,12 +176,12 @@ mod tests {
     fn on_fails_closed_and_auto_falls_back() {
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, false, 64, true, ready).unwrap_err().to_string();
         assert!(error.contains("--decode-graphs true") && error.contains(FAMILY), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, false, 64, true, ready).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, false, 64, true, ready).unwrap());
         // A zero reserve on every rank runs decode eagerly: `on` fails closed, `auto` stays exact.
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, DecodeGraphState::NoReserve, 64, true, ready)
             .unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE") && error.contains(FAMILY), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, DecodeGraphState::NoReserve, 64, true, ready).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, DecodeGraphState::NoReserve, 64, true, ready).unwrap());
         // The banks' state is the effective one: zero on every rank is no reserve.
         use cuteafd_loader::placement::graph_reserve::disabled;
         assert_eq!(DecodeGraphState::effective(true, [disabled(0), disabled(1)]), DecodeGraphState::NoReserve);
@@ -174,16 +190,16 @@ mod tests {
             vec!["ergo_attention_norm_pre_live".into(), "cuteafd_ergo_router_select_live".into()]);
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, true, missing).unwrap_err().to_string();
         assert!(error.contains("ergo_attention_norm_pre_live") && error.contains("cuteafd_ergo_router_select_live"), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, true, missing).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, true, missing).unwrap());
         let ineligible = || LiveDecodeRequirements::ineligible("static FP8 core");
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 64, false, ineligible).unwrap_err().to_string();
         assert!(error.contains("static FP8 core"), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 64, false, ineligible).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 64, false, ineligible).unwrap());
         // Rows above the ladder: a wider admitted EXL3 lane would jump 64 -> 96
         // across the 80-row nearest-capacity edge.
         let error = resolve(DecodeGraphBuckets::On, QUALIFIED, true, 128, true, ready).unwrap_err().to_string();
         assert!(error.contains("ergo.exl3") && error.contains("80"), "{error}");
-        assert!(!resolve(DecodeGraphBuckets::Auto, true, true, 128, true, ready).unwrap());
+        assert!(!resolve(DecodeGraphBuckets::Auto, QUALIFIED, true, 128, true, ready).unwrap());
         assert!(resolve(DecodeGraphBuckets::On, QUALIFIED, true, 128, false, ready).unwrap());
     }
 

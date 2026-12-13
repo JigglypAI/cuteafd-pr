@@ -3595,9 +3595,10 @@ def _ergo_launch(tmp_path: Path, keys: str, *, drafter: bool = True, **kwargs) -
     ("on", "on", None),
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
 ])
-def test_ergo_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
-    # Ergo is wired but not qualified: `on` reaches serve-ergo, where the shared resolver
-    # fails closed on anything missing; unset and auto keep its padded ladder.
+def test_ergo_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, graphs, buckets, expect_err):
+    # Ergo is qualified (#651): unset leaves serve-ergo's `auto` default, which buckets an
+    # eligible launch; `on` reaches serve-ergo, where the shared resolver fails closed on
+    # anything missing.
     keys = f"RTX_GPUS=2\nSPARK_COUNT=6\nDECODE_GRAPHS={graphs}\n"
     if buckets is not None:
         keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"

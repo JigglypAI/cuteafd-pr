@@ -440,11 +440,13 @@ impl<'r, 'a> Mounted<'r, 'a> {
     }
     /// Resolves `--decode-graph-buckets` for this mounted lane at startup,
     /// before the prewarm, through the shared resolver on the banks' graph
-    /// state. Unset, `auto` (until Ergo qualifies) and `off` return before
+    /// state. `off` and `auto` above `live_rows::AUTO_MAX_ROWS` return before
     /// probing: no `*_live` module loads, the banks keep the padded ladder and
-    /// every launch is dev's exact-row one. Only a resolved `on` binds the
-    /// twins on each owner's device and switches the banks to the zero-waste
-    /// ladder (`live_rows::ladder`, keyed by `graphs::bucket_rows`).
+    /// every launch is the exact-row one; `auto` on an ineligible core or a
+    /// missing twin falls back the same way after the probe. Only a resolved
+    /// unset/`auto`/`on` binds the twins on each owner's device and switches the
+    /// banks to the zero-waste ladder (`live_rows::ladder`, keyed by
+    /// `graphs::bucket_rows`).
     pub(crate) fn resolve_live_rows(
         &mut self,
         mode: crate::shared::decode_graph::DecodeGraphBuckets,
