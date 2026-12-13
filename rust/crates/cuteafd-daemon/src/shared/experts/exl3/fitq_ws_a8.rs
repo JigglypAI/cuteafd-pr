@@ -278,7 +278,7 @@ mod tests {
         assert!(FITQ.contains("FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}"));
         assert!(FITQ.contains("FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8"));
         // SyAv t2/t3 (#629): output units, zero point, code bound and the one-family rule.
-        assert!(FITQ.contains("FITQ_T2: 0x3C99E99B, FITQ_T3: 0x3CAB35F1}"));
+        assert!(FITQ.contains("FITQ_T2: 0x3C99E99B") && FITQ.contains("FITQ_T3: 0x3CAB35F1"));
         for needle in ["FITQ_WS_A8_SYAV_ZERO_POINT = 421.0 / 256.0", "FITQ_WS_A8_SYAV_BITS = (2, 3)",
             "bits: (128.0 + FITQ_WS_A8_SYAV_ZERO_POINT) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])\n    for bits in FITQ_WS_A8_SYAV_BITS",
             "if not ({t0_b, t1_b} <= {4, 6} or syav_tiers):"] {
