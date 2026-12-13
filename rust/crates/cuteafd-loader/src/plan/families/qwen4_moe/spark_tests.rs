@@ -281,8 +281,15 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
     let pkg_root = manifest.parent().unwrap().join("exl3/exl3-qwen4moe-k45");
     for rank in 0..2 {
         let rank_dir = pkg_root.join(format!("tp2-rank{rank}"));
-        let manifests = crate::plan::layout::spark_slots::qwen4_moe_exl3_manifests(
-            crate::Exl3Codebook::Mcg, &[4, 5], 256, 2752, Policy::Exact)?;
+        let manifests = crate::plan::layout::spark_slots::recorded_exl3_manifests(
+            "qwen4_moe",
+            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+            256,
+            false,
+            crate::Exl3Codebook::Mcg,
+            2752,
+            Policy::Exact,
+        )?;
         for m in manifests {
             let cap = m["capacity"].as_u64().unwrap();
             let cap_dir = rank_dir.join(format!("m{cap}"));

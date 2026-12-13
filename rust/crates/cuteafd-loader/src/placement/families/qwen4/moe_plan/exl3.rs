@@ -166,72 +166,6 @@ fn owner_label(owner: cuteafd_core::ExecutionOwner) -> String {
     }
 }
 
-/// Locate an installed `exl3-qwen4moe-*/tp<world>-rank<rank>` directory beside `manifest`, if
-/// present (coordinator x86_64 images normally ship only `rtx-tp{1,2}`).
-fn installed_spark_package(
-    catalog: &crate::OfficialV41Catalog,
-    manifest: Option<&std::path::Path>,
-    world: usize,
-    rank: usize,
-) -> Result<Option<std::path::PathBuf>> {
-    let exl3 = catalog.exl3().context("Qwen4 MoE EXL3 Spark package needs EXL3 headers")?;
-    let stem = exl3.package_name("qwen4moe");
-    let layout = format!("tp{world}-rank{rank}");
-    let lib = crate::placement::inventory::image_lib(manifest);
-    let parent = manifest
-        .unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"))
-        .parent()
-        .context("program manifest directory")?;
-    let found = [parent.join("exl3"), lib.join("exl3")]
-        .into_iter()
-        .map(|root| root.join(&stem).join(&layout))
-        .find(|dir| dir.is_dir());
-    Ok(found)
-}
-
-/// Read SM121 capacity manifests for one Spark execution owner: directly from an installed
-/// `tp<world>-rank<rank>` package beside `manifest` when present, else from the sealed SM121
-/// census (`spark_slots::qwen4_moe_exl3_manifests`). Both paths enforce the identical
-/// fail-closed SM121/geometry/codebook/tiers/activations contract.
-fn spark_owner_manifests(
-    installed: Option<&std::path::Path>,
-    codebook: crate::Exl3Codebook,
-    tiers: &[usize],
-    width: u32,
-    capacity: u32,
-    fitq_prefill: crate::plan::fitq_prefill::Policy,
-) -> Result<Vec<serde_json::Value>> {
-    use crate::plan::layout::spark_slots;
-    let Some(root) = installed else {
-        return spark_slots::qwen4_moe_exl3_manifests(codebook, tiers, width, capacity, fitq_prefill);
-    };
-    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::QWEN4_MOE)
-        .capacities(capacity as usize)?;
-    capacities
-        .into_iter()
-        .map(|cap| -> Result<serde_json::Value> {
-            let a8 = fitq_prefill.routed_a8(codebook, cap);
-            let path = root.join(fitq_prefill.routed_export(codebook, cap)).join("v41_exl3.json");
-            let value: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&path).with_context(|| {
-                    format!(
-                        "read {}{}",
-                        path.display(),
-                        if a8 {
-                            " (FITQ_PREFILL=int8 needs the FITQ WS A8 export; FITQ_PREFILL=exact keeps A16)"
-                        } else {
-                            ""
-                        }
-                    )
-                })?,
-            )?;
-            spark_slots::validate_qwen4_moe_exl3_manifest(&value, codebook, tiers, width, cap, a8)
-                .with_context(|| path.display().to_string())?;
-            Ok(value)
-        })
-        .collect()
-}
-
 impl Exl3Experts {
     /// The owners `gpus` coordinators hold for any onboarded prefix of `layers` routed layers of
     /// `catalog`'s EXL3 experts, sized from the package installed beside `manifest` (PROGRAMS.json).
@@ -418,20 +352,18 @@ impl Exl3Experts {
                     push_validation_bytes,
                 });
             }
-            let installed = installed_spark_package(catalog, manifest, sparks, rank)?;
             let mut owners = Vec::new();
             let workspace = executions
                 .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
-                    let manifests = spark_owner_manifests(
-                        installed.as_deref(),
-                        self.codebook,
-                        &self.tiers,
-                        width,
-                        extent.capacity,
+                    let bytes = crate::plan::layout::spark_slots::catalog_owner_bytes_with(
+                        catalog,
+                        "qwen4_moe",
+                        &probe_working,
+                        rank,
+                        extent,
                         spark_fitq_prefill,
+                        manifest,
                     )?;
-                    let bytes =
-                        crate::plan::layout::spark_slots::qwen4_moe_exl3_owner_bytes(&manifests, extent)?;
                     let route_staging_bytes = bytes
                         .pinned_staging
                         .checked_mul(u64::from(extent.buffered_units))

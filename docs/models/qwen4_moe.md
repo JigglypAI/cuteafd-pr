@@ -149,7 +149,10 @@ and 2 RTX + 4 Sparks
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
-DFlash2 drafter is not qualified with Spark experts. The K2/K3 quants below
+DFlash2 drafter is not qualified with Spark experts. Spark outputs are not
+byte-exact with RTX-only (TP1 FP32 whole-expert combine vs multi-rank BF16
+partial replies), and generated-row Spark fidelity qualification (#614, #691) is
+still in progress. The K2/K3 quants below
 stay RTX-only: their packages have no Spark layouts yet (#630), and the planner
 and the WIP build scope refuse Spark ranks for them by name.
 
