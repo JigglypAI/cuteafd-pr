@@ -86,18 +86,23 @@ impl KvCacheAllocator {
         &self.config
     }
 
+    fn check_capacity(&self, tokens: usize) -> Result<(), CuteafdError> {
+        let available_tokens = self.config.max_tokens.saturating_sub(self.resident_tokens());
+        if tokens > available_tokens {
+            return Err(CuteafdError::KvCapacityExceeded {
+                requested_tokens: tokens,
+                available_tokens,
+            });
+        }
+        Ok(())
+    }
+
     pub fn reserve(
         &mut self,
         sequence_id: impl Into<String>,
         tokens: usize,
     ) -> Result<u64, CuteafdError> {
-        let resident_tokens = self.resident_tokens();
-        if resident_tokens + tokens > self.config.max_tokens {
-            return Err(CuteafdError::KvCapacityExceeded {
-                requested_tokens: tokens,
-                available_tokens: self.config.max_tokens.saturating_sub(resident_tokens),
-            });
-        }
+        self.check_capacity(tokens)?;
         let id = self.next_id;
         self.next_id += 1;
         self.reservations.insert(
@@ -113,8 +118,14 @@ impl KvCacheAllocator {
         Ok(id)
     }
 
-
     pub fn resume(&mut self, id: u64) -> Result<(), CuteafdError> {
+        // Active and paused reservations already count toward resident tokens.
+        if let Some(reservation) = self
+            .reservation(id)
+            .filter(|reservation| reservation.state == KvReservationState::Released)
+        {
+            self.check_capacity(reservation.tokens)?;
+        }
         self.transition(id, KvReservationState::Active)
     }
 

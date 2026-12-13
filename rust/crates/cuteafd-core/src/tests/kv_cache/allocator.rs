@@ -293,3 +293,48 @@ fn kv_cache_capacity_is_enforced() {
         }
     ));
 }
+
+#[test]
+fn kv_cache_resume_enforces_capacity() {
+    let mut allocator = KvCacheAllocator::new(KvCacheConfig::glm52_phase0(10));
+    let first = allocator.reserve("seq-a", 10).unwrap();
+    allocator.release(first).unwrap();
+    let second = allocator.reserve("seq-b", 7).unwrap();
+    let before = allocator.snapshot();
+
+    let err = allocator.resume(first).unwrap_err();
+    assert!(matches!(
+        err,
+        CuteafdError::KvCapacityExceeded {
+            requested_tokens: 10,
+            available_tokens: 3
+        }
+    ));
+    assert_eq!(allocator.snapshot(), before);
+    assert_eq!(
+        allocator.reservation(first).unwrap().state,
+        KvReservationState::Released
+    );
+
+    allocator.release(second).unwrap();
+    allocator.resume(first).unwrap();
+    allocator.resume(first).unwrap();
+    assert_eq!(allocator.resident_tokens(), 10);
+    assert_eq!(
+        allocator.reservation(first).unwrap().state,
+        KvReservationState::Active
+    );
+}
+
+#[test]
+fn kv_cache_rejects_overflowing_reservation() {
+    let mut allocator = KvCacheAllocator::new(KvCacheConfig::glm52_phase0(4));
+    allocator.reserve("seq-a", 1).unwrap();
+    assert!(matches!(
+        allocator.reserve("seq-b", usize::MAX),
+        Err(CuteafdError::KvCapacityExceeded {
+            requested_tokens: usize::MAX,
+            available_tokens: 3
+        })
+    ));
+}
