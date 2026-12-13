@@ -119,6 +119,7 @@ def _exl3_reply_reference(max_rows):
     from b12x.integration.cuteafd.ergo_exl3_down import compile_ergo_exl3_down_aot
     from b12x.integration.cuteafd.ergo_exl3_rank import (
         WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_partial_ref_aot,
+        compile_ergo_exl3_rot_partial_aot,
     )
 
     entries = [("partial_i6", "ergo_exl3_partial", {"max_rows": max_rows, "format": "i6"},
@@ -128,6 +129,9 @@ def _exl3_reply_reference(max_rows):
     entries += [(f"down_{width}", "ergo_exl3_down", {"max_rows": EXL3_DOWN_MAX_ROWS, "width": width},
                  partial(compile_ergo_exl3_down_aot, width=width, max_rows=EXL3_DOWN_MAX_ROWS))
                 for width in WIDTHS]
+    entries.append(("rot_partial_i6", "ergo_exl3_rot_partial",
+                    {"max_rows": max_rows, "format": "i6", "fc2_dtype": "bf16"},
+                    partial(compile_ergo_exl3_rot_partial_aot, format="i6", fc2_dtype="bf16")))
     return entries
 
 

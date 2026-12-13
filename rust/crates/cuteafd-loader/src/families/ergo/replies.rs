@@ -219,9 +219,6 @@ impl ErgoPartialPolicy {
         }
         let grouped = inputs.experts == NativeSparkFormat::Exl3
             && inputs.spark_exl3 == cuteafd_core::ErgoSparkExl3Mode::Grouped;
-        if grouped && (prefill == PartialFormat::I6 || decode == PartialFormat::I6) {
-            return Err(Refusal::GroupedReplies);
-        }
         let plain = ErgoPhases::plain(prefill, decode);
         match inputs.transform {
             Transform::Off => return Ok(plain),
@@ -369,25 +366,19 @@ mod tests {
         }
     }
 
-    /// The grouped EXL3 backend writes plain bf16, nvfp4, fp8 and i8 only: i6 in either phase
-    /// and every transform are refused before a byte of weights is read. MXFP4 ignores the key.
     #[test]
-    fn grouped_exl3_refuses_i6_and_every_transform() {
+    fn grouped_exl3_matches_plain_rank_formats_and_refuses_transforms() {
         use cuteafd_core::{spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}, ErgoSparkExl3Mode::{Grouped, Rank}};
         use SparkReplyFormat::*;
         let at = |prefill, decode, transform, spark_exl3, experts| ErgoPartialPolicy::resolve(ReplyInputs {
             formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar: true, spark_exl3 });
         let exl3 = NativeSparkFormat::Exl3;
-        for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
-            for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
+        for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
+            for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
                 assert_eq!(at(prefill, decode, T::Off, Grouped, exl3), at(prefill, decode, T::Off, Rank, exl3));
                 assert_eq!(at(prefill, decode, T::Mean, Grouped, exl3), Err(R::GroupedReplies));
                 assert_eq!(at(prefill, decode, T::Svd, Grouped, exl3), Err(R::KernelsNotBound));
             }
-        }
-        for transform in [T::Off, T::Mean, T::Svd] {
-            assert_eq!(at(Some(I6), None, transform, Grouped, exl3), Err(R::GroupedReplies));
-            assert_eq!(at(None, Some(I6), transform, Grouped, exl3), Err(R::GroupedReplies));
         }
         assert!(at(Some(I8), None, T::Mean, Rank, exl3).unwrap().reference());
         let mxfp4 = NativeSparkFormat::Mxfp4;

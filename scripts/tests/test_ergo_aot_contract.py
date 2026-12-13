@@ -120,12 +120,14 @@ def test_attention_and_exl3_worklists(monkeypatch):
             exl3_entries = programs("ergo_exl3", sm, cap)
             exl3 = {label: fn() for label, _, _, fn in exl3_entries}
             # The RFC #573 PR5 writers and down programs are Spark-only and follow every existing entry.
-            added = 3 + len(widths) if sm == 121 else 0
+            added = 4 + len(widths) if sm == 121 else 0
             assert len(exl3) == (18 if sm == 120 else 16) + added
-            assert all(not (label.endswith("_ref") or label.startswith("down_") or label == "partial_i6")
+            assert all(not (label.endswith("_ref") or label.startswith("down_") or label.endswith("partial_i6"))
                        for label, *_ in exl3_entries[:len(exl3_entries) - added])
             ops = {label: (op, params) for label, op, params, _ in exl3_entries}
             if sm == 121:
+                assert exl3["rot_partial_i6"] == ("compile_ergo_exl3_rot_partial_aot", dict(format="i6", fc2_dtype="bf16"))
+                assert ops["rot_partial_i6"] == ("ergo_exl3_rot_partial", {"max_rows": cap, "format": "i6", "fc2_dtype": "bf16"})
                 assert exl3["partial_i6"] == ("compile_ergo_exl3_partial_aot", dict(format="i6"))
                 for fmt in ("i8", "i6"):
                     assert exl3[f"partial_{fmt}_ref"] == ("compile_ergo_exl3_partial_ref_aot", dict(format=fmt))
@@ -231,6 +233,15 @@ def _exl3_abi(p):
         assert g["address_table_order"] == ["up_trellis","up_suh","up_svh","down_trellis","down_suh","down_svh"]
         assert set(p["scratch_bytes_at_capacity"]) == {name for name,_ in ptrs[3:-1]}
         scalars = ["rows","cta_limit"]
+    elif op == "ergo_exl3_rot_partial":
+        ptrs = [("fc2","bfloat16"), ("svh","float16"), ("ids","int32"), ("expert_map","int32"),
+                ("row_map","uint32"), ("out","bfloat16" if g["format"] == "bf16" else "uint8"),
+                ("nonfinite_flag","uint32")]
+        scalars = ["region_rows", "rows", "local_experts", "experts"]
+        assert g["rotated"] and g["check_nonfinite"] and g["fc2_dtype"] == "bf16"
+        assert g["width"] == 8192 and g["topk"] == 8 and g["max_region_rows"] >= p["capacity_rows"]
+        if g["format"] == "i6":
+            assert g["row_bytes"] == 6416 and p["pointers"][5]["shape"] == "[region_rows,8,6416]"
     elif op in ("ergo_exl3_partial", "ergo_exl3_partial_ref"):
         reference = op == "ergo_exl3_partial_ref"
         ptrs = [("fc2","float32"), ("svh","float16"), ("ids","int32"), ("expert_map","int32"),
@@ -268,11 +279,11 @@ def test_exported_abi():
         pytest.skip("set ERGO_AOT_MANIFEST to a CPU-exported union manifest")
     manifest = json.loads(Path(path).read_text())
     # ergo_tp (SM120): 4 combines + the RFC #573 PR5 i6 combine, i8/i6 referenced combines and gather.
-    # ergo_exl3: 6 ranks, gather/scatter, 4 + 4 partials; SM121 adds the PR5 i6 partial, i8/i6
+    # ergo_exl3: 6 ranks, gather/scatter, 4 + 4 partials; SM121 adds rank and grouped i6 partials, i8/i6
     # referenced partials and 6 down projections.
     sm120 = manifest["capability"] == [12, 0]
     counts = {"ergo_tp": 8, "ergo_mxfp4": 2 * 6 if sm120 else 3 * 9,
-              "ergo_attention": 33, "ergo_exl3": 16 if sm120 else 25}
+              "ergo_attention": 33, "ergo_exl3": 16 if sm120 else 26}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
         producers={"ergo_attention_expert_input_quant","ergo_attention_rope_s128_plain"}

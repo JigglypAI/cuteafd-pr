@@ -282,7 +282,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
 /// resolver as serve-ergo and the workers: `mean` on EXL3 i8 prefill admits with the
 /// package's `reply_ref` entry and charges each Spark its directions; without the entry,
 /// or with a BF16 prefill, it refuses with the resolver's refusal. The grouped EXL3 backend
-/// refuses `mean` and `i6`. The backend is process-global, so each runs in its own process.
+/// accepts plain `i6` and refuses `mean`. The backend is process-global, so each runs in its own process.
 #[test]
 fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
@@ -330,7 +330,10 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
         refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
         for i6 in [SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 },
             SparkReplyFormats { decode: Some(SparkReplyFormat::I6), ..i8 }] {
-            refused(&plan(i6, SparkReplyTransform::Off), ReplyTransformRefusal::GroupedReplies);
+            let plain = plan(i6, SparkReplyTransform::Off);
+            assert!(plain.fits && plain.placement_supported, "{:?}", plain.hints);
+            assert_eq!(reply_q(&plain), reply_q(&off));
+            refused(&plan(i6, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
         }
         return;
     }

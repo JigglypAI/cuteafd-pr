@@ -2565,7 +2565,7 @@ pub struct Exl3RotPartialBatch {
     pub nonfinite_flag: Buffer,
 }
 
-/// Bound 7-pointer checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8}`
+/// Bound 7-pointer checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8,i6}`
 /// program consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
 /// unweighted partial replies plus a device `u32` non-finite completion flag.
 pub struct Exl3RotPartial<'a> {
@@ -3911,13 +3911,14 @@ mod tests {
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 20)?;
         library.cuda_set_device(0)?;
-        let entries: Vec<_> = PartialFormat::ALL.into_iter().map(&make_entry).collect();
+        let formats = [PartialFormat::ALL.as_slice(), &[PartialFormat::I6]].concat();
+        let entries: Vec<_> = formats.iter().copied().map(&make_entry).collect();
         fixture.register_programs(&library, &entries)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({
             "programs": entries
         }))?;
-        Exl3RotPartial::validate_exports(&programs, &PartialFormat::ALL)?;
-        for format in PartialFormat::ALL {
+        Exl3RotPartial::validate_exports(&programs, &formats)?;
+        for format in formats {
             let bound = Exl3RotPartial::load(&programs, format)?;
             assert_eq!(bound.format(), format);
             assert_eq!(bound.max_region_rows(), 4096);

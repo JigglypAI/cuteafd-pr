@@ -5,7 +5,7 @@
 //! `svh`, as the sum's own helper) into the region its row descriptor names.
 //!
 //! - **Muse**: 6-pointer `expert_partial_{bf16,nvfp4,fp8}` consuming FP16 FC2.
-//! - **Ergo Spark grouped**: 7-pointer fail-closed `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8}`
+//! - **Ergo Spark grouped**: 7-pointer fail-closed `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8,i6}`
 //!   consuming rotated BF16 FC2, with a stream-ordered device `u32` `nonfinite_flag`
 //!   reset before each unit and stream-ordered D2H readback into a per-FIFO-slot
 //!   pinned host status word checked strictly after the unit's GPU fence completes
@@ -750,7 +750,14 @@ mod tests {
     }
 
     #[test]
-    fn ergo_checked_epilogue_prevalidates_wire_refuses_i6_and_ref_and_fails_closed_per_slot() -> Result<()> {
+    fn ergo_checked_epilogue_prevalidates_wire_and_fails_closed_per_slot() -> Result<()> {
+        for format in [PartialFormat::I8, PartialFormat::I6] {
+            check_ergo_epilogue(format)?;
+        }
+        Ok(())
+    }
+
+    fn check_ergo_epilogue(format: PartialFormat) -> Result<()> {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
         use cuteafd_ffi::ergo::{Exl3RotPartial, PartialFormat, EXPERTS, HIDDEN, TOPK};
         use cuteafd_core::spark_reply::SparkReplyTransform;
@@ -802,7 +809,7 @@ mod tests {
         fixture.configure_device_flags(&library, 0)?;
         fixture.immediate_copies(&library)?;
         library.cuda_set_device(0)?;
-        let entries: Vec<_> = PartialFormat::ALL.into_iter().map(|f| make_entry(f, 64)).collect();
+        let entries: Vec<_> = PartialFormat::ALL.into_iter().chain([PartialFormat::I6]).map(|f| make_entry(f, 64)).collect();
         fixture.register_programs(&library, &entries)?;
         for index in 0..entries.len() {
             fixture.register_reply(&library, index as u32, 7, b'p')?;
@@ -812,21 +819,22 @@ mod tests {
             "programs": entries
         }))?;
 
-        let resolve = |transform| ErgoPartialPolicy::resolve(ReplyInputs {
+        let resolve = |transform, spark_exl3| ErgoPartialPolicy::resolve(ReplyInputs {
             formats: SparkReplyFormats {
-                prefill: Some(SparkReplyFormat::I8),
+                prefill: Some(if format == PartialFormat::I6 { SparkReplyFormat::I6 } else { SparkReplyFormat::I8 }),
                 decode: Some(SparkReplyFormat::Bf16),
             },
             transform,
             experts: NativeSparkFormat::Exl3,
             sidecar: true,
-            spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+            spark_exl3,
         });
-        let policy = resolve(SparkReplyTransform::Off)?;
+        use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
+        let policy = resolve(SparkReplyTransform::Off, Grouped)?;
         let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);
         let prefill_reply = crate::families::ergo::operators::Reply::spark(policy, true);
         // No referenced writer is bound to this epilogue: a referenced phase fails closed at load.
-        let referenced = crate::families::ergo::operators::Reply::spark(resolve(SparkReplyTransform::Mean)?, true);
+        let referenced = crate::families::ergo::operators::Reply::spark(resolve(SparkReplyTransform::Mean, Rank)?, true);
         assert!(PartialEpilogue::load_ergo(&library, &programs, 16, 1, referenced).is_err());
 
         // Exceeding compiled max_region_rows refuses at load time.
@@ -863,13 +871,13 @@ mod tests {
         let stream = library.cuda_stream_create()?;
         assert!(epilogue.initialize_identity(stream).is_err());
 
-        // Pre-launch validation refuses I6, partial_reference (#573), wrong fc2_dtype, wrong phase format, and >capacity.
+        // Pre-launch validation refuses a mismatched integer format, partial_reference (#573), wrong fc2_dtype, wrong phase format, and >capacity.
         let valid_plan = prefill_reply.wire(4)?;
         epilogue.validate_request_before_launch(&valid_plan, 4, false, PartialFc2Dtype::Bf16)?;
         assert!(epilogue.validate_request_before_launch(&valid_plan, 4, true, PartialFc2Dtype::Bf16).is_err());
         assert!(epilogue.validate_request_before_launch(&valid_plan, 4, false, PartialFc2Dtype::Fp16).is_err());
         assert!(epilogue.validate_request_before_launch(
-            &PartialReplyPlan { wide: PartialWire::I6, regions: vec![1; 4] },
+            &PartialReplyPlan { wide: if format == PartialFormat::I6 { PartialWire::I8 } else { PartialWire::I6 }, regions: vec![1; 4] },
             4, false, PartialFc2Dtype::Bf16,
         ).is_err());
         assert!(epilogue.validate_request_before_launch(&decode_reply.wire(4)?, 4, false, PartialFc2Dtype::Bf16).is_err());
@@ -882,7 +890,7 @@ mod tests {
         let svh = crate::shared::memory::DeviceAllocation::new(&library, EXPERTS * HIDDEN * 2, crate::shared::memory::Tag::workspace("test/svh"))?;
         let ids = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * 4, crate::shared::memory::Tag::workspace("test/ids"))?;
         let expert_map = crate::shared::memory::DeviceAllocation::new(&library, EXPERTS * 4, crate::shared::memory::Tag::workspace("test/emap"))?;
-        let out = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * PartialFormat::I8.row_bytes(), crate::shared::memory::Tag::workspace("test/out"))?;
+        let out = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * format.row_bytes(), crate::shared::memory::Tag::workspace("test/out"))?;
         let sources = super::super::execution::PartialSources {
             fc2: fc2.buffer,
             fc2_dtype: PartialFc2Dtype::Bf16,

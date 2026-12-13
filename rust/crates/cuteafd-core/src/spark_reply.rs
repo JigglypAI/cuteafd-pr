@@ -159,8 +159,7 @@ pub enum ReplyTransformRefusal {
     PhaseFormat,
     /// `i6` replies on MXFP4 experts: the tiled epilogue has no row maximum.
     I6ExpertsUnsupported,
-    /// `ERGO_SPARK_EXL3=grouped`: its checked rotated epilogue has no `i6` and no
-    /// referenced writer.
+    /// `ERGO_SPARK_EXL3=grouped`: its checked rotated epilogue has no referenced writer.
     GroupedReplies,
     /// An unknown sidecar schema.
     UnknownSchema,
@@ -183,7 +182,7 @@ impl fmt::Display for ReplyTransformRefusal {
             Self::ExpertsUnsupported => "SPARK_REPLY_TRANSFORM has no MXFP4 tiled-expert writer; serve EXL3 experts or leave it off",
             Self::PhaseFormat => "SPARK_REPLY_TRANSFORM applies to EXL3 i6 or i8 prefill replies; set SPARK_PREFILL_REPLY_FORMAT=i6 or i8, or leave it off",
             Self::I6ExpertsUnsupported => "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i6 needs EXL3 experts: the MXFP4 tiled epilogue has no row maximum",
-            Self::GroupedReplies => "ERGO_SPARK_EXL3=grouped has no i6 reply writer and no SPARK_REPLY_TRANSFORM writer; set ERGO_SPARK_EXL3=rank, or use bf16, nvfp4, fp8 or i8 replies with SPARK_REPLY_TRANSFORM=off",
+            Self::GroupedReplies => "ERGO_SPARK_EXL3=grouped has no referenced reply writer; set ERGO_SPARK_EXL3=rank or SPARK_REPLY_TRANSFORM=off",
             Self::UnknownSchema => "SPARK_REPLY_TRANSFORM refused: unknown reply_ref sidecar schema",
             Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs a verified, immutable, content-addressed weight identity for this snapshot",
             Self::SidecarDigest => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar payload, metadata or shape differs from the manifest's reply_ref",

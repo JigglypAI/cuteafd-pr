@@ -605,9 +605,9 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
         ReplyRow { package: Package::Mxfp4, prefill: None, decode: None, transform: T::Mean, sidecar: false, grouped: false, refusal: Some(R::ExpertsUnsupported) },
         ReplyRow { package: Package::Mxfp4, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, grouped: false, refusal: Some(R::I6ExpertsUnsupported) },
         ReplyRow { package: Package::Mxfp4, prefill: None, decode: Some(I6), transform: T::Off, sidecar: false, grouped: false, refusal: Some(R::I6ExpertsUnsupported) },
-        // ERGO_SPARK_EXL3=grouped has neither an i6 nor a referenced writer.
+        // ERGO_SPARK_EXL3=grouped accepts plain i6 in both phases, but has no referenced writer.
         ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Mean, sidecar: true, grouped: true, refusal: Some(R::GroupedReplies) },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, grouped: true, refusal: Some(R::GroupedReplies) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: Some(I6), transform: T::Off, sidecar: false, grouped: true, refusal: None },
     ];
     let Ok(index) = std::env::var(ROW) else {
         let test = std::thread::current().name().context("test name")?.to_owned();
