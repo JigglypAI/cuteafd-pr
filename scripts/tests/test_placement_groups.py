@@ -356,7 +356,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
             if scope == "all":
                 rows = [{"name": p["name"], "labels": p["labels"]} for p in inputs["programs"]]
                 original = normalizer.payload({"manifest": {**inputs, "programs": []}, "programs": rows})
-                assert hashlib.sha256(original).hexdigest() == "1d7035a587c454982efecb18b11d3c61b6cb12a70ee61799771ce2fa57982900"
+                assert hashlib.sha256(original).hexdigest() == "c6e832797bc8dd89c27254cd8f2f7d8e26e25940b7a046d99e622ac4b6721358"
                 dense = catalog.dense_recipe(*_dense())
             native[scope] = inputs
             catalogs[scope] = offline.catalog_digest(inputs)
@@ -409,7 +409,7 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
                 assert records.labels_xxh128(row["labels"]) == group.job.labels_xxh128
             else:
                 assert identity.key("package-labels", group.job.recipe_xxh128) == group.job.labels_xxh128
-    assert labels == 8237
+    assert labels == 8573
     assert {g.job.owner for g in groups} == set(catalog.FAMILIES)
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]

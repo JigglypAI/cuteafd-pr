@@ -12,7 +12,7 @@ from scripts.lib.placement_groups import discovery, identity, queries, recipes, 
 from scripts.tests.test_placement_groups import generic_job, pair
 
 ROOT = Path(__file__).resolve().parents[2]
-B17 = "6621d8053cda9a22a425110be95a9bd93c6379c1"
+B19 = "ea4934d9671e8fb1b22f49f8bfc56db1735b8c37"
 CONTRACT = "b12x/integration/cuteafd/pmul_contract.py"
 ENTRY = ["engine", "recipes/job.py", "recipe", []]
 SEARCH = [["engine", "local"], ["fork", "lib"]]
@@ -257,10 +257,10 @@ def test_reviewed_seed_compiler_lock():
     assert toolchain.host_identity(ROOT, lock, "development") == "a3eb3c57a009ba96b2a01bece06b0b27"
 
 
-def test_batch17_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch):
+def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch):
     paths = [os.getenv("CUTEAFD_GROUP_TEST_" + name) for name in ("ALL", "V4", "TOOLCHAIN")]
     if not all(paths):
-        pytest.skip("needs the two archived B17 publications and measured CPU image")
+        pytest.skip("needs the two archived B19 publications and measured CPU image")
     archive, v4, measurement = map(Path, paths)
     lock = identity.parse(measurement.read_bytes())
     toolchain_id = toolchain.host_identity(ROOT, lock, "development")
@@ -285,20 +285,20 @@ def test_batch17_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
     monkeypatch.setattr(toolchain, "measure", lambda *_: altered)
     with pytest.raises(ValueError, match="differs"):
         toolchain.attest(ROOT, lock, "development", image)
-    trees = sources.snapshot(ROOT, B17)
+    trees = sources.snapshot(ROOT, B19)
     pin = identity.parse(trees["engine"].files[sources.LOCK].data)
     with pytest.raises(ValueError, match="source lock"):
         sources._validate_fork(trees["fork"], {**pin, "source_tree_sha256": "c" * 64})
     reads, contexts, labels = {}, 0, 0
     for directory, checksum in [
-        (archive, "200ef81a4df5cac293dae1554e5a0631a294c9569b01bc9c9497d17aa4f72c89"),
-        (v4, "5c6b05b4e8b31f45ca40a1139025e39aa7494ca08bcd2ad29cc11385cd663576"),
+        (archive, "0b270b8e3598b030875495bf3c4e614c8f68ca6f510d08e13f0c646d66ad5884"),
+        (v4, "02c88f9c7caad8bbe1359672e617b17497456deb6d023c9d8912c9935d5b4e78"),
     ]:
         data = (directory / "INPUTS.json").read_bytes()
         assert hashlib.sha256(data).hexdigest() == checksum
         publication = json.loads(data)
         del data
-        assert publication["engine_commit"] == B17
+        assert publication["engine_commit"] == B19
         section = "all" if directory == archive else "v4"
         assert selection.hashes(trees["engine"])[section] == publication["selection_sources_sha256"]
         if section == "all" and os.getenv("CUTEAFD_PMUL_AOT_ROOT") and os.getenv("CUTEAFD_PMUL_SPARK_PROGRAMS"):
@@ -323,7 +323,7 @@ def test_batch17_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
             for path, digest in record["source_reads_sha256"].items():
                 assert reads.setdefault(path, digest) == digest
         del publication
-    assert (len(reads), contexts, labels) == (462, 34, 8237)
+    assert (len(reads), contexts, labels) == (464, 37, 8573)
     # Historical per-object reads are independent evidence, not complete phase declarations.
     files = queries.from_reads(reads)
     before, _ = queries.evaluate(trees, files)
@@ -352,7 +352,7 @@ def test_batch17_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
     trees["engine"].files[lfm3] = sources.File("100644", trees["engine"].files[lfm3].data + b"\n")
     assert queries.evaluate(trees, recipe)[0] != catalog_before
     assert queries.evaluate(trees, files)[0] == before
-    print(f"B17 contexts={contexts} labels={labels} reads={len(reads)} PMUL={len(actual)} toolchain={toolchain_id}")
+    print(f"B19 contexts={contexts} labels={labels} reads={len(reads)} PMUL={len(actual)} toolchain={toolchain_id}")
 
 
 def test_group_dispatch_uses_local_recipe_and_source_results(pair, tmp_path):
@@ -422,7 +422,7 @@ def recipe():
         discovery.run(trees, tmp_path, ENTRY, SEARCH, expected=declaration)
 
 
-def test_b17_offline_catalog_before_dispatch(tmp_path, monkeypatch):
+def test_b19_offline_catalog_before_dispatch(tmp_path, monkeypatch):
     """Construct the catalog in the verified CPU image with all AOT factories uncalled."""
     destination = os.getenv("CUTEAFD_GROUP_TEST_CATALOG")
     if not destination:
@@ -445,7 +445,7 @@ def test_b17_offline_catalog_before_dispatch(tmp_path, monkeypatch):
     args = catalog_args("all")
     projected = recipes.catalog_only(exporter, args, torch.cuda.get_device_properties(0))
     raw = (json.dumps(recipes.legacy_projection(projected), indent=2) + "\n").encode()
-    assert hashlib.sha256(raw).hexdigest() == "1d7035a587c454982efecb18b11d3c61b6cb12a70ee61799771ce2fa57982900"
+    assert hashlib.sha256(raw).hexdigest() == "c6e832797bc8dd89c27254cd8f2f7d8e26e25940b7a046d99e622ac4b6721358"
     assert not torch.cuda.is_initialized()
     assert not list(tmp_path.rglob("*.o")) and not list(tmp_path.rglob("*.h"))
     assert projected["sparkinfer_revision"] == _pinned_sparkinfer.LOCK_DATA["revision"]
