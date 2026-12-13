@@ -33,6 +33,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hub_lfs
+from mc_postpublish import package_fence
 
 IGNORE_PATTERNS = (".cache/**", "*.partial", ".*.partial", "*-receipt.json")
 COMMIT_MESSAGE = "Publish MCQ package"
@@ -153,10 +154,16 @@ def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
 
 def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
     """Create the repository if needed, upload every batch, verify on the Hub, write the receipt."""
+    output = Path(output).resolve(strict=True)
+    with package_fence(output.parent):
+        return _publish(output, repo, baseline, root, private, options, api, ignore)
+
+
+def _publish(output, repo, baseline, root, private, options, api, ignore):
     from hub_requirements import use_http_lfs
     use_http_lfs()  # HF_HUB_DISABLE_XET=1 before the SDK is imported or used.
     options = options or hub_lfs.UploadOptions()
-    output, root = Path(output).resolve(strict=True), Path(root).resolve()
+    root = Path(root).resolve()
     if root == output or output in root.parents:
         raise ValueError("the run root must lie outside the package")
     verification = require_verified(root, output, baseline, ignore)
@@ -194,8 +201,9 @@ def main(args):
     if not MIN_BATCH_FILES <= options.batch_files <= MAX_BATCH_FILES:
         raise ValueError(f"publish batches hold {MIN_BATCH_FILES} to {MAX_BATCH_FILES} files")
     if args.dry_run:
-        verification = require_verified(args.root, args.output, args.baseline)
-        summary = plan(args.output, args.baseline, options)[0]
+        with package_fence(Path(args.output).resolve().parent):
+            verification = require_verified(args.root, args.output, args.baseline)
+            summary = plan(args.output, args.baseline, options)[0]
         return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, verification=verification,
                     **summary)
     receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)

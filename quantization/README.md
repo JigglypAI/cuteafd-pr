@@ -150,7 +150,9 @@ Publishing needs a complete package verification (held-out bars, format and sour
    ```
 5. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
 6. Place with a `nest plan`.
-7. Clean up only with authorization that covers these paths (the brief's, or the coordinator's for this run) and only with the complete proof: the stage, import and verify receipts, the packet and the audit, and a fresh `mc_postpublish.py check-dependencies` receipt for the roots. `cleanup --dry-run` first; `cleanup --apply` is the explicit authorization mode and refuses without those inputs (`mc_postpublish.py:727-736`). Nothing is deleted by hand, and nothing before the SparkNest verify has passed. Keep receipts, logs and `per-module-errors.csv`.
+7. Clean up only with authorization that covers these paths (the brief's, or the coordinator's for this run) and only with the complete proof: the stage, import and verify receipts, the packet and the audit, and a fresh `mc_postpublish.py check-dependencies` receipt for the roots. `cleanup --dry-run` first; `cleanup --apply` is the explicit authorization mode and refuses without those inputs. Nothing is deleted by hand, and nothing before the SparkNest verify has passed. Keep receipts, logs and `per-module-errors.csv`.
+
+Scratch cleanup takes an exclusive advisory lock on the package's parent directory through the final receipt. MCQ run, verify, publish and stage share this lock and refuse concurrent cleanup. Before cleanup, stop older tools and external writers that do not participate in this protocol. Keep the package and its parent at stable paths visible to every participant on the same filesystem.
 
 ## Output file layout (every quant)
 
