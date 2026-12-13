@@ -704,3 +704,67 @@ def test_recheck_local_node_after_intent(fuse_package, monkeypatch):
     with pytest.raises(ValueError, match='backing'):
         post.cleanup(**p.inputs, apply=True)
     assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
+
+
+@pytest.mark.parametrize('flat', [False, True])
+@pytest.mark.parametrize('command', ['run', 'verify'])
+def test_mcq_fences_cleanup_during_package_access(scratch_package, monkeypatch, flat, command):
+    from mcq import cli
+
+    p = scratch_package
+    recipe = SimpleNamespace(output=p.root if flat else p.root.parent)
+
+    def active(*args):
+        for mode in ('dry_run', 'apply'):
+            with pytest.raises(ValueError, match='MCQ package directory busy'):
+                post.cleanup(**p.inputs, **{mode: True})
+        assert p.source.exists() and not p.inputs['receipt_path'].exists()
+        raise RuntimeError('stop before GPU work')
+
+    monkeypatch.setattr(cli, '_' + command, active)
+    with pytest.raises(RuntimeError, match='stop before GPU work'):
+        getattr(cli, command)(recipe, p.run, device='cpu')
+    # An exception releases the lock.
+    result = post.cleanup(**p.inputs, dry_run=True)
+    assert result['producer_fence'] == dict(directory=str(p.run), mode='exclusive-flock')
+
+
+def test_scratch_cleanup_fences_new_producers_until_receipt(scratch_package, monkeypatch):
+    from mcq import cli, publish
+
+    p = scratch_package
+    real_json = post.atomic_json
+    statuses = []
+
+    def during_cleanup(path, row):
+        statuses.append(row['status'])
+        for output in (p.root, p.root.parent):
+            with pytest.raises(ValueError, match='MCQ package directory busy'):
+                cli.run(SimpleNamespace(output=output), p.run, device='cpu')
+        if p.root.exists():
+            with pytest.raises(ValueError, match='MCQ package directory busy'):
+                publish.publish(p.root, None, None, p.run)
+            with pytest.raises(ValueError, match='MCQ package directory busy'):
+                post.stage(p.root, None, None, None, None, None)
+        real_json(path, row)
+
+    monkeypatch.setattr(post, 'atomic_json', during_cleanup)
+    post.cleanup(**p.inputs, apply=True)
+    assert statuses == ['cleanup-started', 'owned-intermediates-removed']
+    assert not p.root.exists()
+
+
+def test_scratch_cleanup_refuses_replaced_locked_parent(scratch_package, monkeypatch):
+    p = scratch_package
+    real_json = post.atomic_json
+
+    def swap(path, row):
+        real_json(path, row)
+        moved = p.run.rename(p.run.with_name('old'))
+        p.run.mkdir()
+        (moved / p.root.name).rename(p.root)
+
+    monkeypatch.setattr(post, 'atomic_json', swap)
+    with pytest.raises(ValueError, match='MCQ package directory replaced'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists()

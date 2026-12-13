@@ -47,6 +47,41 @@ def fleet(tmp_path, monkeypatch):
     return policy, collect_fleet(policy, monkeypatch)
 
 
+def test_parity_manifest_bound_to_replay_and_every_checkout(fleet):
+    from scripts.lib.placement_parity_receipt import MANIFEST
+
+    policy, reports = fleet
+    expected = gate.file_sha(ROOT / MANIFEST)
+    for report in reports:
+        for files in report['checkouts'].values():
+            assert files[MANIFEST] == expected
+    gate.verify(policy, ATTEMPT, reports)
+
+
+def test_missing_deployed_manifest_blocks_collection(fleet, tmp_path):
+    policy, _ = fleet
+    (tmp_path / 'old' / gate.PARITY_MANIFEST).unlink()
+    with pytest.raises(FileNotFoundError, match='placement-parity-archives'):
+        gate.collect(policy, ATTEMPT)
+
+
+def test_matching_fleet_with_stale_pin_cannot_seed(fleet, monkeypatch):
+    policy, reports = fleet
+    stale = '1' * 64
+    monkeypatch.setitem(gate.GC_FILES, gate.PARITY_MANIFEST, stale)
+    for report in reports:
+        for files in report['checkouts'].values():
+            files[gate.PARITY_MANIFEST] = stale
+    with pytest.raises(ValueError, match='differs from the replay manifest'):
+        gate.verify(policy, ATTEMPT, reports)
+
+
+def test_manifest_is_not_a_gc_launcher():
+    rule = dict(binary='/bin/peerswarm', checkouts=['/old'])
+    with pytest.raises(ValueError, match='unapproved'):
+        gate.inspect_commands({'crontab': f'@daily python3 /old/{gate.PARITY_MANIFEST}'}, rule)
+
+
 def test_offline_cli(fleet, tmp_path, monkeypatch, capsys):
     policy, reports = fleet
     paths = []
@@ -713,6 +748,7 @@ def test_grouped_submission_verifies_each_attempt(seed_inputs, monkeypatch):
 
 @pytest.mark.parametrize('change', [
     'policy', 'missing', 'feature', 'checkout', 'schedule', 'recorded', 'offline', 'preview', 'duplicate-key',
+    'missing-manifest', 'wrong-manifest',
 ])
 def test_grouped_submission_reopens_evidence_before_side_effects(seed_inputs, change):
     from scripts.lib.placement_seed import check_seed_gc, dispatch_grouped_seed
@@ -732,6 +768,11 @@ def test_grouped_submission_reopens_evidence_before_side_effects(seed_inputs, ch
             report['compat']['features'].clear()
         elif change == 'checkout':
             report['checkouts'].clear()
+        elif change in ('missing-manifest', 'wrong-manifest'):
+            files = next(iter(report['checkouts'].values()))
+            del files[gate.PARITY_MANIFEST]
+            if change == 'wrong-manifest':
+                files[gate.PARITY_MANIFEST] = '0' * 64
         elif change == 'schedule':
             report['schedules_sha256'] = '0' * 64
         elif change == 'preview':

@@ -8,6 +8,8 @@ parent and destination Hub OIDs and sizes must agree before linking.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -22,6 +24,33 @@ import tempfile
 import time
 import tomllib
 from typing import NamedTuple
+
+
+@contextmanager
+def package_fence(directory, *, cleanup=False):
+    """Lock the surviving package parent, including across package creation/removal.
+
+    Use the directory inode itself so bind mounts and path aliases agree, and
+    there is no lock file to replace, publish or delete. Never queue a stale
+    cleanup behind an active run (or a resume behind cleanup).
+    """
+    directory = Path(directory)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if cleanup else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f'MCQ package directory busy: {directory}') from error
+        identity = os.fstat(fd)
+
+        def check():
+            if not os.path.samestat(identity, directory.lstat()):
+                raise ValueError(f'MCQ package directory replaced: {directory}')
+
+        check()
+        yield check
+    finally:
+        os.close(fd)
 
 
 def sha256_file(path):
@@ -89,7 +118,13 @@ def verified_inputs(packet_path, audit_path):
 
 def stage(package, destination, packet_path, audit_path, attributes, receipt_path, sources=None, inherited=None):
     """Preflight every file before creating any link; no EXDEV copy fallback."""
-    package, destination = Path(package).resolve(), Path(destination).absolute()
+    package = Path(package).resolve()
+    with package_fence(package.parent):
+        return _stage(package, destination, packet_path, audit_path, attributes, receipt_path, sources, inherited)
+
+
+def _stage(package, destination, packet_path, audit_path, attributes, receipt_path, sources, inherited):
+    destination = Path(destination).absolute()
     receipt_path = Path(receipt_path).absolute()
     packet, audit = verified_inputs(packet_path, audit_path)
     if contained(destination, package) or contained(package, destination) or contained(receipt_path, destination):
@@ -620,13 +655,13 @@ def published_link(blob, entry, source_state, local_node):
     return PublishedLink(target, visible, backing)
 
 
-def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protected, dependency_receipt,
-                            stage_receipt, import_receipt, packet, audit, *, dry_run):
+def _scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protected, dependency_receipt,
+                            stage_receipt, import_receipt, packet, audit, *, dry_run, check_fence):
     """Only unlink the precise published MCQ package, never a whole scratch run.
 
     Proof receipts must remain outside it. Exact inventory and surviving
     SparkNest inode identity are checked afresh; duplicate-content blobs backed
-    by a different inode are not sufficient. Caller must also fence producers
+    by a different inode are not sufficient. Caller must also fence legacy and external producers
     and supply all their dependency roots/scripts, as for build-root cleanup.
     """
     proofs = {}
@@ -716,6 +751,7 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
             raise ValueError('cleanup would remove the last package inode link')
 
     def recheck():
+        check_fence()
         local_node.cache_clear()
         if regular_inventory(root) != files or regular_inventory(snapshot, snapshot=True) != published:
             raise ValueError('scratch inventory changed during cleanup preflight')
@@ -741,17 +777,20 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
         protected=list(map(str, protected)), verified_package_files=len(files),
         sparknest_backing={n: w['link'].backing for n, w in witnessed.items() if w['link'].backing is not None},
         processes_with_inaccessible_proc_entries=inaccessible,
-        process_check_note='Visible /proc checks only; caller must fence all producers and protect dependencies.',
+        producer_fence=dict(directory=str(root.parent), mode='exclusive-flock'),
+        process_check_note='Visible /proc checks only; caller must fence legacy and external producers and protect dependencies.',
         logical_unlinked_bytes=sum(witnessed[n]['state'][2] for n in files),
         retained_hardlink_payload_bytes=sum(witnessed[names[0]]['state'][2] for names in inodes.values()),
         removed_last_link_intermediate_bytes=0,
         byte_accounting_note='Hard-linked package bytes remain in SparkNest; this is not disk reclamation.', free_before=before)
+    check_fence()
     atomic_json(receipt_path, intent)
     if dry_run:
         return intent
     # Recheck after the durable intent. No readiness-to-delete assertion is
     # carried forward from an earlier dry run. Producers must stay fenced.
     intent['processes_with_inaccessible_proc_entries'] = recheck()
+    check_fence()
     shutil.rmtree(root)
     intent.update(status='owned-intermediates-removed', free_after=shutil.disk_usage(scratch).free)
     intent['observed_free_delta_bytes'] = intent['free_after'] - before
@@ -793,8 +832,10 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt, 
     if scratch_mode:
         if len(roots) != 1 or not (dry_run or apply):
             raise ValueError('scratch cleanup needs one registered package root and --dry-run or explicit --apply')
-        return scratch_package_cleanup(roots[0], scratch, verify_receipt, receipt_path, protected, dependency_receipt,
-                                       stage_receipt, import_receipt, packet, audit, dry_run=dry_run)
+        with package_fence(roots[0].parent, cleanup=True) as check_fence:
+            return _scratch_package_cleanup(roots[0], scratch, verify_receipt, receipt_path, protected,
+                                            dependency_receipt, stage_receipt, import_receipt, packet, audit,
+                                            dry_run=dry_run, check_fence=check_fence)
     if any(p is not None for p in (stage_receipt, import_receipt, packet, audit)):
         raise ValueError('scratch package receipts are not applicable to build-root cleanup')
     check_dependency_receipt(roots, dependency_receipt)

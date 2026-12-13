@@ -56,12 +56,16 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
                                 '/bin', '/sbin', '/lib')))
 # Freeze and parity archive collectors (#670). Compare deployed bytes, including
 # uncommitted changes, even on hosts without a Git checkout.
-GC_FILES = {
+GC_SCRIPTS = {
     'scripts/dev/cache-gc': '0504bd00d6755332819c3fd92f206ab2b162ea1f1c3536fd3eae25f9a4e3a1a9',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
     'scripts/lib/cache_gc_multihost.py': '791dcbe265772b2e10b425ede76829f3db284c65dcf5288f8dbd80120ba665b6',
     'scripts/lib/cache_gc_host_agent.py': '000f2024e21f6205ebcdd9be7a2be73925cc428dbff507990775c8d22700edb9',
 }
+
+# Roll this pin with the archive pair. The manifest is data, never a launcher.
+PARITY_MANIFEST = 'scripts/build/placement-parity-archives.json'
+GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '3df3cde2b330ba11f57293ce6ff606e29bb3b1c562acda896d1a2166da34c143'}
 
 
 def require(ok, message):
@@ -534,7 +538,7 @@ def inspect_exempt(sources, pins, targets, protected):
 
 def inspect_commands(sources, rule):
     """Resolve a small static launcher grammar. Never run scheduler code."""
-    scripts = {str(Path(root) / name) for root in rule['checkouts'] for name in GC_FILES}
+    scripts = {str(Path(root) / name) for root in rule['checkouts'] for name in GC_SCRIPTS}
     wrappers = {name for name in rule.get('extra_sources', ()) if not account_crontab(name)}
     pins = rule.get('non_gc_sha256', {})
     require(pins.keys() <= sources.keys() - wrappers - {'--user', '--system'},
@@ -668,6 +672,10 @@ def collect(policy, attempt):
 
 def verify(policy, attempt, reports):
     fleet = fleet_context(policy, attempt)
+    # Reject a stale pin even when every deployed collector agrees with it.
+    manifest = Path(__file__).resolve().parents[3] / PARITY_MANIFEST
+    require(manifest.resolve(strict=True) == manifest and file_sha(manifest) == GC_FILES[PARITY_MANIFEST],
+            'preflight parity pin differs from the replay manifest')
     remaining = set(policy)
     now = int(time.time())
     for report in reports:
