@@ -87,7 +87,10 @@ impl KvCacheAllocator {
     }
 
     fn check_capacity(&self, tokens: usize) -> Result<(), CuteafdError> {
-        let available_tokens = self.config.max_tokens.saturating_sub(self.resident_tokens());
+        let available_tokens = self
+            .config
+            .capacity_tokens()
+            .saturating_sub(self.resident_tokens());
         if tokens > available_tokens {
             return Err(CuteafdError::KvCapacityExceeded {
                 requested_tokens: tokens,
