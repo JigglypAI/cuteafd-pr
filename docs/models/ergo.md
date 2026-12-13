@@ -3,8 +3,9 @@
 Amazon Ergo (`ergo`) runs from two checkpoints:
 
 - the vendor MXFP4 release `Amazon-FMR/Ergo` (pinned revision
-  `746d7568105afa62f08e88f7632cef007897e1be`), served as published: W4A4
-  MXFP4 routed experts and FP8 KV;
+  `746d7568105afa62f08e88f7632cef007897e1be`), served as published: MXFP4
+  routed experts with 8-bit activations (W4A8, `ERGO_EXPERT_ACTIVATIONS=a8`;
+  `a4` opts in to W4A4) and FP8 KV;
 - `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (pinned revision
   `d3406adb334406347a1360670d5501c3f89fb84d`), EXL3 K4 MUL1 routed experts
   (W4A16) with four multi-core dense views (`original`, `k8-compact`,
@@ -29,7 +30,8 @@ vocabulary head program), 1,048,576-token maximum context:
   expert (`I=8192`), with an F32 per-expert output norm.
 - **Spark experts:** tensor-parallel intermediate slices with per-expert
   partial replies combined on the coordinator. MXFP4 supports Spark
-  TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8.
+  TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8, with the grouped backend
+  (`ERGO_SPARK_EXL3=grouped`) by default at TP6.
 - **Reply bytes:** the per-expert norm runs on the coordinator, so a Spark
   cannot sum its eight routed experts: each of the 63 MoE layers returns
   `ranks x 8` records of 8192 values per token. In BF16 (16,384 bytes a
@@ -132,13 +134,49 @@ EXL3-K4-MC.
 ## Quality
 
 Fidelity is the shared generated-row verdict against the sealed BF16 Ergo
-reference. Measured numbers are the quants' real quality under the W4A4
-rule: the eager serving witnesses scored generated top-1 0.927 / compact KL
-0.096 (MXFP4) and 0.951 / 0.058 (EXL3-K4-MC, `original`) on the Quick tier,
-both under the MXFP4 mid-tier bar. A CPU emulation of the engine arithmetic
-reproduces the long-window error, and MXFP4 weight-only with BF16
-activations still scores KL 0.098, so most of the gap is the quantized
-weights.
+reference (Quick tier: 2,204 generated rows, KL bar 0.05, top-1 bar 93%). The
+v9 cards (2026-12-13, default settings: W4A8 MXFP4, grouped EXL3 Spark
+experts, `i8` prefill and `bf16` decode replies, FP8 KV, dSpark) pass the
+top-1 bar and miss the KL bar. The two MXFP4 cards (95.6% min, 95.2% max) and
+the EXL3 `original` view (95.9%) also miss the 96% confident top-1 limit. The
+numbers are published as the quants' measured quality:
+
+| Card | KL | Top-1 | C1 code | C16 | 8K prefill | Prefill median (range) | 32K prefill |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ergo-mxfp4-min` | 0.089 | 94.0% | 42.2 | 82.3 | 838 | 835 (763 to 946) | 869 |
+| `ergo-mxfp4-max` | 0.095 | 93.6% | 43.3 | 82.6 | 869 | 831 (808 to 870) | 865 |
+| `ergo-mc-k8-compact-min` | 0.060 | 94.5% | 48.6 | 93.7 | 985 | 851 (816 to 1,216) | 1,012 |
+| `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 860 (840 to 879) | 871 |
+| `ergo-mc-original-max` | 0.063 | 94.8% | 43.5 | 92.5 | 860 | 852 (828 to 861) | 855 |
+| `ergo-mc-k6-compact-max` | 0.060 | 95.0% | 46.4 | 99.3 | 868 | 867 (836 to 882) | 868 |
+| `ergo-mc-fp8-compact-max` | 0.060 | 94.9% | 44.0 | 92.3 | 882 | 864 (851 to 882) | 873 |
+
+Speeds are tok/s from one launch per card. The median and range cover the 17
+uncached prompts of 8K tokens or more in that launch. The 985 and 1,012 on
+`ergo-mc-k8-compact-min` are fast runs, not a faster layout: the same 8K prompt
+also ran at 841 there. Why some runs are faster is not known.
+
+The EXL3 C1 difference comes from the drafts, not the layout. The two layouts
+write different text, and on the code prompt min commits 3.81 tokens per draft
+cycle against 3.17 on max. Max has the shorter cycle (72 against 78 ms) and is
+faster with drafts off (27.1 against 25.8 tok/s).
+
+The four core views measure the same quality to within 0.007 KL, so the KL
+miss comes mainly from the shared routed experts. They differ in speed
+with drafts off: `k6-compact` 28.0, `k8-compact` 27.1, `original` 26.5 and
+`fp8-compact` 22.8 tok/s at C1. `fp8-compact` takes about 44 ms per step
+against 35 to 38 ms for the others, in both of its launches.
+
+Every card passes the speculation lossless set 10/10, and every row compared
+after a prefix-cache restore is byte-identical. On `original` the prompt-end
+reply gave one row to compare instead of two, so its cache check reads as
+information, not as a pass.
+
+The `Drafter` line on these cards was corrected after the runs. They first
+printed `none`, because the Ergo server does not yet report its drafter to the
+benchmark, although dSpark was loaded and drafting. The corrected line (GPU and
+planned bytes, including draft K/V) comes from each launch's own log. No
+measured number changed.
 
 See [Amazon Ergo](../options.md#amazon-ergo) for accepted launch keys and
 defaults.
@@ -148,3 +186,4 @@ defaults.
 | Release | Date | Changes | Basic eval |
 | --- | --- | --- | --- |
 | v9 | pending | WIP launch through `./run.sh` and the gate kit cards | pending |
+| dev | 2026-12-13 | First Ergo cards: vendor MXFP4 (W4A8) and EXL3-K4-MC `k8-compact`, each on 1 and 2 RTX + 6 Sparks, and the other three EXL3 core views on 2 RTX + 6 Sparks. All seven miss the Quick KL bar; MXFP4 and the `original` view also miss the confident top-1 limit (see [Quality](#quality)). | <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" width="360" alt="Ergo (mxfp4-g32) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" width="360" alt="Ergo (mxfp4-g32) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (original) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (k6-compact) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (fp8-compact) (2× RTX)"></a> |

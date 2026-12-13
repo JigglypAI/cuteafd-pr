@@ -966,7 +966,7 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
     assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
 
 
-def test_ergo_gate_cards_match_the_pending_matrix_rows():
+def test_ergo_gate_cards_match_the_matrix_rows():
     # TJ 2026-12-13 (#719): vendor MXFP4 min and max; EXL3-K4-MC K8 min and max;
     # the core-view comparison on the EXL3-K4-MC max layout.
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
@@ -1002,15 +1002,17 @@ def test_ergo_gate_cards_match_the_pending_matrix_rows():
         assert {k: v for k, v in entry["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")} == base
     rows = {row["checkpoint"]: row for row in published["cells"] if row["family"] == "ergo"}
     assert set(rows) == {ERGO_MXFP4, ERGO_MC}
-    assert all(rows[ERGO_MXFP4][column]["status"] == "pending" for column in ("1rtx", "2rtx"))
-    assert all(rows[ERGO_MC][column]["status"] == "pending" for column in ("1rtx", "2rtx"))
-    for checkpoint, row in rows.items():
-        for column in ("1rtx", "2rtx"):
-            if row[column]["status"] == "pending":
-                assert any(row[column]["reason"].startswith(f"Pending v9 WIP card {name} ")
-                           and len(entries[name]["gpus"]) == int(column[0]) for name in entries)
+    cards = {(ERGO_MXFP4, "1rtx"): "ergo-mxfp4-min", (ERGO_MXFP4, "2rtx"): "ergo-mxfp4-max",
+             (ERGO_MC, "1rtx"): "ergo-mc-k8-compact-min", (ERGO_MC, "2rtx"): "ergo-mc-k8-compact-max"}
+    for (checkpoint, column), name in cards.items():
+        cell = rows[checkpoint][column]
+        assert cell["status"] == "current" and cell["report"].endswith(f"-{column}-6spark-{name}")
+        assert (ROOT / cell["report"] / "report.json").is_file()
+        assert len(entries[name]["gpus"]) == int(column[0])
     study, = [study for study in published["mc_views"] if study["family"] == "ergo"]
     assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
+    for view, report in study["views"].items():
+        assert report.endswith(f"-2rtx-6spark-ergo-mc-{view}-max") and (ROOT / report / "report.json").is_file()
 
 
 def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():

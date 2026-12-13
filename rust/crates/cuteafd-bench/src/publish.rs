@@ -819,12 +819,21 @@ pub fn select<'a>(placed: &'a [Placed], matrix: &Matrix) -> Result<Vec<Row<'a>>>
 }
 
 // A failed quality gate stays visible under its card; a passing one is on the card.
+// An informational check is no gate, but its card still names the limits it missed.
 fn quality_note(p: &Placed) -> String {
-    match p.report.baseline.as_ref() {
-        Some(b) if b.quality.status == CheckStatus::Fail =>
-            format!("<br><sub>⚠ <b>FAILED</b> {}</sub>", crate::render::svg::escape(&crate::render::bodies::quality_line(b))),
-        _ => String::new(),
+    let Some(b) = p.report.baseline.as_ref() else { return String::new() };
+    let escape = crate::render::svg::escape;
+    let mut note = String::new();
+    if b.quality.status == CheckStatus::Fail {
+        note.push_str(&format!("<br><sub>⚠ <b>FAILED</b> {}</sub>", escape(&crate::render::bodies::quality_line(b))));
     }
+    for check in b.quality.checks.iter().filter(|c| c.status == CheckStatus::Info) {
+        let missed = check.missed_limits();
+        if !missed.is_empty() {
+            note.push_str(&format!("<br><sub>{}, informational: {}</sub>", escape(&check.title), escape(&missed.join("; "))));
+        }
+    }
+    note
 }
 
 // Publication notes are report data; escape text and restrict links to archived reports.
@@ -1229,6 +1238,13 @@ pub fn publish(root: &Path, dirs: &[PathBuf], matrix_path: &Path) -> Result<(Pat
     for row in &rows {
         for cell in &row.cells {
             if let Resolved::Card(p) = cell {
+                rerender(&root.join(&p.dir), &p.report)?;
+            }
+        }
+    }
+    for entry in &matrix.mc_views {
+        for dir in entry.views.ordered().into_iter().filter_map(|(_, dir)| dir) {
+            if let Some(p) = placed.iter().find(|p| p.dir == dir) {
                 rerender(&root.join(&p.dir), &p.report)?;
             }
         }
@@ -2423,6 +2439,42 @@ mod tests {
         let readme = std::fs::read_to_string(readme).unwrap();
         assert!(readme.contains("<b>FAIL: not recommended.</b> KL &gt; 0.04 on a calibrated quant."), "{readme}");
         assert!(readme.contains("⚠ <b>FAILED</b> failed: Logit fidelity"), "{readme}");
+    }
+
+    #[test]
+    fn the_readme_cell_the_card_and_the_report_name_every_missed_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, _) = published_qwen_repo(root.path(), "W4A16_NVFP4", "", false);
+        let mut report: Report = serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        let quality = &mut report.baseline.as_mut().unwrap().quality;
+        quality.checks.iter_mut().find(|c| c.id == "fidelity").unwrap().set("verdict", serde_json::json!({
+            "generated": {"kl": 0.0953, "top1": 0.9256, "confident_top1": 0.9517, "top3_contained": 0.9612},
+            "kl_max": 0.05, "top1_min": 0.93, "confident_top1_min": 0.96, "top3_min": 0.97,
+            "reasons": ["generated top-1 below 3 to <6 bpw tier bar 0.93", "generated KL above 3 to <6 bpw tier bar 0.05",
+                "confident top-1 below calibrated tripwire", "top-3 below calibrated tripwire"]}));
+        let named = "top-1 92.56% under 93%; KL 0.0953 over 0.05; confident top-1 95.17% under 96%; top-3 96.12% under 97%";
+        // All four stay uncut: on the card, and in the report's banner, which wraps.
+        assert!(crate::render::card::card_svg(&report).contains(&format!("Missed limits: {named}</text>")));
+        let image = crate::render::report::report_svg(&report);
+        let banner: Vec<_> = image.split("failed: Logit fidelity").nth(1).unwrap().split("</text>").take(2)
+            .map(|node| node.rsplit('>').next().unwrap()).collect();
+        assert_eq!(banner.join(" ").trim(), format!("({named})"));
+        let failed = quality_note(&Placed { dir: dir.clone(), report: report.clone() });
+        assert!(failed.contains(&format!("<b>FAILED</b> failed: Logit fidelity ({named})")), "{failed}");
+        let quality = &mut report.baseline.as_mut().unwrap().quality;
+        quality.checks.iter_mut().find(|c| c.id == "fidelity").unwrap().status = CheckStatus::Info;
+        quality.settle();
+        // The longer label wraps to a second header row; nothing is cut.
+        let card = crate::render::card::card_svg(&report);
+        assert!(card.contains("Missed limits (informational): top-1 92.56% under 93%;") && card.contains("under 97%</text>"), "{card}");
+        // No failure banner, so the report image names them in its quality panel.
+        let image = crate::render::report::report_svg(&report);
+        assert!(!image.contains("FIDELITY FAILURE"));
+        let panel: Vec<_> = image.split("Missed limits (informational):").nth(1).unwrap().split("</text>").take(3)
+            .map(|node| node.rsplit('>').next().unwrap()).collect();
+        assert!(panel.join(" ").trim().starts_with(named), "{panel:?}");
+        let info = quality_note(&Placed { dir, report });
+        assert_eq!(info, format!("<br><sub>Logit fidelity, informational: {named}</sub>"));
     }
 
     #[test]
