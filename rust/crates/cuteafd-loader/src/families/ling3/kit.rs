@@ -435,5 +435,7 @@ fn verify_installed(bank: &LingBank, fork: &str, tree: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 #[cfg(test)]
 mod tests;

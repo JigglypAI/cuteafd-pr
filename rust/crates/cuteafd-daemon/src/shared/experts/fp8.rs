@@ -422,6 +422,11 @@ impl<'a> Fp8Layer<'a> {
         Ok(Self { layer, slice: Self::loaded_slice(tensors, layer, tp, rank, slicing)?, regions })
     }
 
+    /// Device bytes of this layer's resident planes (views of the owner arena).
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.regions.iter().flatten().map(|region| region.buffer.bytes).sum()
+    }
+
     /// Exact ungated weight and scale planes with their byte extents and device identity.
     pub(crate) fn up_down_planes(&self) -> Result<[cuteafd_ffi::CuteafdDeviceBuffer; 4]> {
         let [up, up_scale, down, down_scale] = self.regions.as_slice() else {
@@ -432,7 +437,7 @@ impl<'a> Fp8Layer<'a> {
         Ok([plane(up)?, plane(up_scale)?, plane(down)?, plane(down_scale)?])
     }
 
-    fn pointers(&self) -> [*mut c_void; 6] {
+    pub(crate) fn pointers(&self) -> [*mut c_void; 6] {
         let ptr = |slot: usize| {
             self.regions[slot]
                 .as_ref()

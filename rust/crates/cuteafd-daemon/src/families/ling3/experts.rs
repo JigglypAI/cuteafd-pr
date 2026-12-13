@@ -33,6 +33,18 @@ pub(crate) enum ExpertsError {
     Wire,
     #[error("Ling routed layer {0} has neither an RTX-onboarded owner nor a Spark link")]
     Unowned(usize),
+    #[error("Ling Spark class banks run the fixed m{SPARK_ROWS} decode export; a {0}-row send is refused before \
+        staging")]
+    SparkRows(usize),
+}
+
+/// Rows of one Spark send: the fixed m80 EXL3 decode brick, never a capacity ladder.
+pub(crate) const SPARK_ROWS: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
+
+/// `[first, first + n)` launches of at most `chunk` rows, in order, covering `rows`.
+fn chunks(rows: usize, chunk: usize) -> impl Iterator<Item = (usize, usize)> {
+    let chunk = chunk.min(rows).max(1);
+    (0..rows).step_by(chunk).map(move |first| (first, chunk.min(rows - first)))
 }
 
 /// A sent Spark wave and the rows it lands into.
@@ -109,11 +121,9 @@ impl<'a> RoutedExperts<'a> {
         let rtx = self.rtx.as_mut().context("Ling has no RTX expert owner")?;
         let owner = &mut rtx.owner;
         ensure!(owner.device() == delta.device_id, "Ling RTX experts are not on the routed GPU");
-        let chunk = owner.decode_chunk_rows().min(rows).max(1);
         let view = |buffer: Buffer, first: usize, n: usize, stride: usize|
             crate::shared::prefix::view(buffer, first * stride, n * stride);
-        for first in (0..rows).step_by(chunk) {
-            let n = chunk.min(rows - first);
+        for (first, n) in chunks(rows, owner.decode_chunk_rows()) {
             let routes = Routes { ids: view(ids, first, n, ids.bytes / rows)?.ptr,
                 weights: view(weights, first, n, weights.bytes / rows)?.ptr };
             // SAFETY: the caller's contract; the owner's previous output use completed in stream order.
@@ -146,6 +156,7 @@ impl<'a> RoutedExperts<'a> {
     /// `input`, `ids` and `weights` hold `rows` rows written on `stream` (read there in order).
     pub(crate) unsafe fn send(&mut self, layer: usize, rows: usize, kind: ExpertV2SourceKind, input: Buffer,
         (ids, weights): (Buffer, Buffer), stream: *mut c_void) -> Result<Wave> {
+        ensure!((1..=SPARK_ROWS).contains(&rows), ExpertsError::SparkRows(rows));
         let spark = self.spark.as_mut().context("Ling has no Spark link")?;
         let sequence = spark.sequence.checked_add(1).context("Ling Spark request sequence overflow")?;
         let (hidden, topk, experts, version) = (spark.hidden, spark.topk, spark.experts, spark.placement_version);
@@ -199,6 +210,22 @@ mod tests {
     fn routes(rows: usize, topk: usize, expert: u32) -> Vec<ExpertProtocolV2RouteEntry> {
         (0..rows * topk).map(|i| ExpertProtocolV2RouteEntry { row_index: (i / topk) as u32, expert_id: expert,
             gate_weight: 0.25 }).collect()
+    }
+
+    #[test]
+    fn local_rows_split_at_the_owner_brick_without_empty_or_reordered_launches() {
+        let split = |rows, chunk| chunks(rows, chunk).collect::<Vec<_>>();
+        assert_eq!(split(1, 64), [(0, 1)]);
+        assert_eq!(split(64, 64), [(0, 64)]);
+        assert_eq!(split(65, 64), [(0, 64), (64, 1)]);
+        assert_eq!(split(128, 64), [(0, 64), (64, 64)]);
+        assert_eq!(split(129, 64), [(0, 64), (64, 64), (128, 1)]);
+        // Owners without a decode brick take the whole batch in one launch.
+        assert_eq!(split(4096, usize::MAX), [(0, 4096)]);
+        assert_eq!(split(80, 80), [(0, 80)]);
+        assert_eq!(split(81, 80), [(0, 80), (80, 1)]);
+        assert_eq!(SPARK_ROWS, 80);
+        assert!(ExpertsError::SparkRows(81).to_string().contains("m80"));
     }
 
     #[test]
