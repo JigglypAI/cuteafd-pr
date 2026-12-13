@@ -48,7 +48,7 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3', ergo='ERGO')
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ergo='ERGO')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
@@ -724,6 +724,10 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('LFM3 is RTX-only and has no Spark layout')
             env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
+        if family == 'ling3':
+            # Coordinator programs only: the routed class banks are a separate kit
+            # (share/ling3/<role>/kit.json), not a generic expert family package.
+            env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -962,7 +966,9 @@ def config_family(values):
     if config is not None:
         # Build-scope recognition alone must not add ERNIE to the launcher's
         # runtime dispatch table. The E3 target runtime is still pending.
+        # The same holds for Ling until its launcher entry lands (#517).
         detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
+                    else 'ling3' if config.get('model_type') == 'bailing_moe_v3_vl'
                     else checkpoint_family.describe(config)[0])
         require_mapping(detected)
         if declared and declared != detected:
@@ -1349,6 +1355,9 @@ def check_programs(family, path, role='coordinator', *,
                          f'twins other than exactly the hy4/hy4f live-rows namespace set')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
+    if family == 'ling3' and not any(isinstance(p, dict) and p.get('family') == 'ling3' for p in programs):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the Ling-3.2-flash programs; '
+                         'enable CUTEAFD_WIP_LING3_AOT=ON and rebuild')
     if family == 'ergo':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present
