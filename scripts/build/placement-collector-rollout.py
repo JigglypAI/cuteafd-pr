@@ -9,6 +9,11 @@ The tar contains ROLLOUT.json and one copy of each changed collector file
 under files/. Prefer a coordinated clean checkout update to applying files.
 Verify regenerates the tar byte for byte without extracting it. Neither an
 inventory nor a verified package can replace fresh seed readiness reports.
+
+For a rollout during a placement transition, pass --current-builds BUILDS
+to both pack and verify on the coordinator. This binds both current links
+and INPUTS.json digests to the target SparkInfer pin. Recheck immediately
+before rollout. This observation does not lock or change the stores.
 """
 import argparse
 import hashlib
@@ -69,7 +74,49 @@ def snapshot(root, commit, gate):
     return data, modes, {name: gate.digest(raw) for name, raw in data.items()}
 
 
-def package(root, target, directory):
+def current_pair(root, target, builds, gate):
+    from scripts.lib.placement_publications import STORES, recorded_fingerprint
+
+    lock = gate.load(git(root, "show", target + ":third_party/sparkinfer.lock.json"))
+    gate.require(re.fullmatch("[0-9a-f]{40}", lock["revision"])
+                 and re.fullmatch("[0-9a-f]{64}", lock["source_tree_sha256"]), "invalid target lock")
+    stores = [builds.resolve(strict=True) / name for name in STORES.values()]
+    observed = {}
+    for store in stores:
+        link = store / "current"
+        pointer = link.lstat()
+        dest = link.readlink()
+        publication = link.parent / dest
+        gate.require(publication.resolve(strict=True) == publication and publication.parent == store,
+                     f"indirect or external publication in {store}")
+        inputs = publication / "INPUTS.json"
+        gate.require(inputs.resolve(strict=True) == inputs and inputs.is_file(), f"invalid publication in {store}")
+        observed[store] = (dest, inputs, pointer, inputs.stat())
+
+    result = {}
+    for store, (dest, inputs, pointer, _) in observed.items():
+        fp = recorded_fingerprint(inputs.parent)
+        gate.require(fp and fp["sparkinfer_revision"] == lock["revision"]
+                     and fp["source_tree_sha256"] == lock["source_tree_sha256"]
+                     and re.fullmatch("[0-9a-f]{40}", fp["engine_commit"] or ""),
+                     f"{store.name}: current publication differs from target lock or lacks engine commit")
+        result[store.name] = dict(link=str(dest), link_ctime_ns=pointer.st_ctime_ns,
+                                  engine_commit=fp["engine_commit"],
+                                  inputs_sha256=gate.file_sha(inputs))
+    gate.require(len({row["engine_commit"] for row in result.values()}) == 1, "mixed current engine commits")
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    for store, (dest, inputs, pointer, before) in observed.items():
+        link = store / "current"
+        gate.require(link.readlink() == dest and identity(link.lstat()) == identity(pointer)
+                     and inputs.resolve(strict=True) == inputs and identity(inputs.stat()) == identity(before),
+                     f"{store.name}: current changed during inspection")
+    return dict(revision=lock["revision"], source_tree_sha256=lock["source_tree_sha256"], stores=result)
+
+
+def package(root, target, directory, builds=None):
     from scripts.lib.placement_groups import preflight as gate
 
     data, modes, expected = snapshot(root, target, gate)
@@ -99,6 +146,8 @@ def package(root, target, directory):
         payload.update(changed)
     manifest = dict(schema=1, target=target, seed_ready=False, hosts=plans, files=expected,
                     modes=modes, baselines={head: files for head, (_, files) in baselines.items()})
+    if builds is not None:
+        manifest["current"] = current_pair(root, target, builds, gate)
     raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
@@ -120,6 +169,7 @@ def main():
         command = commands.add_parser(action)
         command.add_argument("--target", required=True)
         command.add_argument("--inventories", type=Path, required=True)
+        command.add_argument("--current-builds", type=Path, help="bind the coordinator's current publication pair")
         command.add_argument("archive", type=Path)
     args = parser.parse_args()
     try:
@@ -127,7 +177,7 @@ def main():
             print(json.dumps(inventory(args.checkout.absolute()), sort_keys=True))
             return
         sys.path.insert(0, str(ROOT))
-        raw, manifest = package(ROOT, args.target, args.inventories)
+        raw, manifest = package(ROOT, args.target, args.inventories, args.current_builds)
         if args.action == "pack":
             with args.archive.open("xb") as stream:
                 stream.write(raw)

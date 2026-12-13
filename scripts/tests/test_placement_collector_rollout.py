@@ -38,7 +38,7 @@ def fleet(tmp_path, monkeypatch):
         return row["head"]
 
     git("init")
-    for name in [*rollout.FILES, rollout.CONFIG]:
+    for name in [*rollout.FILES, rollout.CONFIG, "third_party/sparkinfer.lock.json"]:
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / name, repo / name)
     with (repo / rollout.COLLECTOR).open("a") as stream:
@@ -121,3 +121,66 @@ def test_streamed_inventory_works_without_importing_the_host_collector(fleet, tm
     observed = json.loads(result.stdout)
     assert observed["files"][rollout.COLLECTOR] == gate.file_sha(collector)
     assert observed["files"][gate.PARITY_MANIFEST] == gate.file_sha(repo / gate.PARITY_MANIFEST)
+
+
+@pytest.fixture
+def current(fleet, tmp_path):
+    from scripts.lib.placement_publications import STORES, checkout_fingerprints
+
+    builds = tmp_path / "builds"
+    fingerprints = checkout_fingerprints(ROOT)
+    for role, name in STORES.items():
+        store = builds / name
+        publication = store / "published"
+        publication.mkdir(parents=True)
+        metadata = dict(fingerprints[role], engine_commit=fleet[1])
+        (publication / "INPUTS.json").write_text(json.dumps(metadata))
+        (store / "current").symlink_to(publication.name)
+    return builds
+
+
+def test_bound_rollout_rejects_a_moved_pointer_even_with_identical_bytes(fleet, current, monkeypatch, tmp_path):
+    _, target, directory = fleet
+    archive = tmp_path / "bound.tar"
+    args = ["--target", target, "--inventories", str(directory), str(archive)]
+    bound = ["--current-builds", str(current), *args]
+
+    def invoke(action, argv):
+        monkeypatch.setattr(sys, "argv", ["collector", action, *argv])
+        rollout.main()
+
+    invoke("pack", bound)
+    invoke("verify", bound)
+    with pytest.raises(SystemExit):
+        invoke("verify", args)
+    link = current / "v4-placement-inputs/current"
+    shutil.copytree(link.resolve(), link.parent / "successor")
+    link.unlink()
+    link.symlink_to("successor")
+    with pytest.raises(SystemExit):
+        invoke("verify", bound)
+
+
+@pytest.mark.parametrize("field", ["engine_commit", "sparkinfer_revision", "source_tree_sha256"])
+def test_mixed_current_pair_fails_closed(fleet, current, field):
+    path = current / "placement-inputs/current/INPUTS.json"
+    metadata = json.loads(path.read_bytes())
+    metadata[field] = gate.digest(path.read_bytes())[:len(metadata[field])]
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="target lock|mixed current"):
+        rollout.package(*fleet, current)
+
+
+def test_recheck_first_store_when_second_is_hashed(fleet, current, monkeypatch):
+    first = current / "placement-inputs/current"
+    original = gate.file_sha
+
+    def digest(path):
+        if path.name == "INPUTS.json" and "v4-placement-inputs" in path.parts:
+            first.unlink()
+            first.symlink_to("successor")
+        return original(path)
+
+    monkeypatch.setattr(gate, "file_sha", digest)
+    with pytest.raises(ValueError, match="changed during inspection"):
+        rollout.package(*fleet, current)
