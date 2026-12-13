@@ -553,3 +553,123 @@ def test_scratch_cleanup_refuses_a_hash_receipt_with_a_failed_loader(scratch_pac
     with pytest.raises(ValueError, match='verified imported snapshot required'):
         post.cleanup(**dict(p.inputs, verify_receipt=forged), dry_run=True)
     assert p.source.exists()
+
+
+@pytest.fixture
+def fuse_package(scratch_package, monkeypatch):
+    """Keep real stage hard links, with distinct inodes for the simulated mount."""
+    p = scratch_package
+    p.backing = {}
+    for name in ('.gitattributes', p.target.name):
+        blob = (p.snapshot / name).resolve()
+        payload = blob.read_bytes()
+        obj = p.run / ('retained-' + name)
+        blob.rename(obj)
+        if name == p.target.name:
+            xet = 'c' * 64
+            shared = post.SPARKNEST_HUB / 'blobs' / xet[:2] / xet
+            shared.parent.mkdir(parents=True)
+            blob.symlink_to(Path('../../blobs') / xet[:2] / xet)
+            blob = shared
+            p.object = obj
+        blob.write_bytes(payload)
+        md = obj.stat()
+        p.backing[name] = dict(file_id=blob.stat().st_ino, generation=1, size=md.st_size,
+                               st_dev=md.st_dev, st_ino=md.st_ino, st_nlink=md.st_nlink)
+
+    def getxattr(path, attr):
+        assert attr == 'user.sparknest.backing'
+        name = next(k for k in p.backing if (p.snapshot / k).samefile(path))
+        return json.dumps(p.backing[name]).encode()
+
+    monkeypatch.setattr(post.os, 'getxattr', getxattr)
+    monkeypatch.setattr(post, 'trusted_sparknest_mount', lambda fd: True)
+    return p
+
+
+def test_scratch_cleanup_uses_live_backing_and_retains_shared_blob(fuse_package, tmp_path):
+    p = fuse_package
+    assert not p.target.samefile(p.source) and p.object.samefile(p.source)
+    dry = post.cleanup(**p.inputs, dry_run=True)
+    assert dry['sparknest_backing'] == p.backing and p.source.exists()
+    result = post.cleanup(**dict(p.inputs, receipt_path=tmp_path / 'apply.json'), apply=True)
+    assert result['sparknest_backing'] == p.backing and not p.root.exists()
+    assert p.object.read_bytes() == p.target.read_bytes() == b'checkpoint bytes'
+    assert p.object.stat().st_nlink == p.backing[p.target.name]['st_nlink'] - 1
+
+
+@pytest.mark.parametrize('key,value', [('file_id', 0), ('generation', 0), ('generation', True),
+                                       ('size', 1), ('st_dev', 0), ('st_ino', 0), ('st_nlink', 2),
+                                       ('st_nlink', None)])
+def test_scratch_cleanup_rejects_invalid_backing(fuse_package, key, value):
+    p = fuse_package
+    p.backing[p.target.name][key] = value
+    with pytest.raises(ValueError, match='backing|hard link'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.root.exists() and not p.inputs['receipt_path'].exists()
+
+
+@pytest.mark.parametrize('case', ['ordinary-mount', 'missing', 'malformed', 'escaped', 'open'])
+def test_scratch_cleanup_requires_trusted_live_mount(fuse_package, monkeypatch, case):
+    p = fuse_package
+    if case == 'ordinary-mount':
+        monkeypatch.setattr(post, 'trusted_sparknest_mount', lambda fd: False)
+    elif case == 'missing':
+        def missing(*args):
+            raise OSError('not supported')
+        monkeypatch.setattr(post.os, 'getxattr', missing)
+    elif case == 'malformed':
+        monkeypatch.setattr(post.os, 'getxattr', lambda *args: b'{')
+    elif case == 'escaped':
+        blob = p.snapshot.parent.parent / 'blobs' / post.sha256_file(p.source)
+        alias = p.run / 'outside'
+        os.link(blob.resolve(), alias)
+        blob.unlink()
+        blob.symlink_to(alias)
+    elif case == 'open':
+        with p.target.open('rb'), pytest.raises(ValueError, match='still holds package inode'):
+            post.cleanup(**p.inputs, apply=True)
+        assert p.root.exists() and not p.inputs['receipt_path'].exists()
+        return
+    with pytest.raises(ValueError, match='backing|shared blob'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.root.exists() and not p.inputs['receipt_path'].exists()
+
+
+def test_scratch_apply_rechecks_generation_after_intent(fuse_package, monkeypatch):
+    p = fuse_package
+    write = post.atomic_json
+
+    def replace_generation(path, value):
+        write(path, value)
+        p.backing[p.target.name]['generation'] += 1
+
+    monkeypatch.setattr(post, 'atomic_json', replace_generation)
+    with pytest.raises(ValueError, match='inode changed'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
+
+
+@pytest.mark.parametrize('mount,accepted', [
+    ('100 1 0:10 / /mnt/sparknest rw shared:9 - fuse.sparknest sparknest rw', True),
+    ('101 1 0:10 / /mnt/sparknest rw - fuse.sparknest sparknest rw', False),
+    ('100 1 0:10 / /mnt/sparknest rw - ext4 sparknest rw', False),
+    ('100 1 0:10 / /mnt/sparknest rw - fuse.sparknest other rw', False),
+    ('100 1 0:10 / /mnt/sparknest/sub rw - fuse.sparknest sparknest rw', False),
+    ('100 1 0:10 /sub /mnt/sparknest rw - fuse.sparknest sparknest rw', False),
+])
+def test_backing_mount_must_match_descriptor(monkeypatch, mount, accepted):
+    proc = {Path('/proc/self/fdinfo/42'): 'pos: 0\nmnt_id:\t100\n', Path('/proc/self/mountinfo'): mount}
+    monkeypatch.setattr(Path, 'read_text', lambda path: proc[path])
+    assert post.trusted_sparknest_mount(42) is accepted
+
+
+def test_snapshot_cannot_depend_on_package_directory(fuse_package):
+    p = fuse_package
+    blob = p.target.resolve()
+    p.target.unlink()
+    p.target.symlink_to(p.root / '..' / os.path.relpath(blob, p.run))
+    assert p.target.samefile(blob)
+    with pytest.raises(ValueError, match='snapshot does not retain'):
+        post.cleanup(**p.inputs, apply=True)
+    assert p.source.exists() and not p.inputs['receipt_path'].exists()
