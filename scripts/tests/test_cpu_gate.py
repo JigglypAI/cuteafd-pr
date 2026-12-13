@@ -3209,6 +3209,24 @@ def test_synced_worker_uses_raptor_base_even_with_stale_origin(parity_checkout, 
         gate.run_gate(args, builds)
 
 
+def test_landed_placement_tip_requires_proof_on_both_hosts(parity_checkout, monkeypatch):
+    args, git, commit, builds, _ = parity_checkout
+    head = commit('scripts/dev/placement-parity')
+    git('update-ref', gate.parity.ORIGIN, head)
+    args.placement_merge_base = head
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+    parity_job(parity_checkout)
+    assert gate.run_gate(args, builds) == 0
+    hint = gate.parity.require(git, head)
+    git('update-ref', '-d', gate.parity.ORIGIN)
+    monkeypatch.setattr(gate.parity, 'coordinator', lambda: False)
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, builds)
+    args.placement_advisory = hint
+    assert gate.run_gate(args, builds) == 0
+
+
 def test_authority_recomputes_merge_base_and_worker_is_advisory(parity_checkout, monkeypatch):
     args, git, commit, builds, db = parity_checkout
     base = git('rev-parse', 'HEAD').strip()
@@ -3232,9 +3250,14 @@ def test_authority_recomputes_merge_base_and_worker_is_advisory(parity_checkout,
     monkeypatch.setattr(gate.parity, 'coordinator', lambda: False)
     remote = builds.parent / 'remote'
     monkeypatch.setattr(gate, 'BUILDS', remote)
-    args.placement_merge_base = head
+    args.placement_merge_base = head[:12]
     with pytest.raises(SystemExit, match='full ancestor'):
         gate.run_gate(args, remote)
+    args.placement_merge_base = head
+    args.placement_advisory = hint
+    with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
+        gate.run_gate(args, remote)
+    args.placement_advisory = None
     args.placement_merge_base = base
     with pytest.raises(SystemExit, match='run scripts/dev/placement-parity'):
         gate.run_gate(args, remote)

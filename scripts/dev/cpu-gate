@@ -8,7 +8,7 @@ every synced worker gate, including unrelated changes, fetch origin/dev on
 raptor and append the following to scripts/dev/cpu-gate before dispatching
 peerswarm job run --host maxq --sync. Sync leaves worker origin/dev stale.
   --placement-merge-base "$(git merge-base origin/dev HEAD)"
-For placement changes also append
+For placement changes or a synced HEAD equal to the merge base also append
   --placement-advisory "$(scripts/dev/placement-parity --worker-hint)"
 A worker checks consistency only. land-pr verifies parity on raptor before
 staging and before changing the integration branch. Keep the producer checkout

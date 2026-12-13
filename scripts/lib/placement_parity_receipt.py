@@ -55,11 +55,15 @@ def relevant(git, head, base, merge_base=None):
             raise SystemExit('cpu-gate: missing origin/dev on raptor')
     elif not merge_base:
         raise SystemExit('cpu-gate: synced workers require --placement-merge-base computed on raptor')
-    if merge_base and (merge_base == head or not re.fullmatch('[0-9a-f]{40}', merge_base)
+    if merge_base and (not re.fullmatch('[0-9a-f]{40}', merge_base)
                        or git('merge-base', merge_base, head).strip() != merge_base):
         raise SystemExit('cpu-gate: expected a full ancestor SHA for --placement-merge-base')
     if local and merge_base and origin_base(git, head) != merge_base:
         raise SystemExit('cpu-gate: placement merge base differs from origin/dev')
+    # A synced worker cannot distinguish a landed tip from a supplied
+    # empty range masking earlier placement commits. Require proof for both.
+    if not local and merge_base == head:
+        return True
     if git('status', '--porcelain', '--untracked-files=all', '--', *PATHS):
         return True
     if git('diff-tree', '--root', '-m', '-r', '--no-commit-id', '--name-only', '--no-renames', head, '--', *PATHS):
