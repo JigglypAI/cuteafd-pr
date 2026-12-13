@@ -338,3 +338,52 @@ fn kv_cache_rejects_overflowing_reservation() {
         })
     ));
 }
+
+#[test]
+fn kv_cache_rejects_byte_overflow_before_reserving() {
+    let config = KvCacheConfig::glm52_phase0(usize::MAX);
+    let limit = usize::MAX / config.bytes_per_token();
+    let mut allocator = KvCacheAllocator::new(config);
+    assert!(matches!(
+        allocator.reserve("oversized", limit + 1),
+        Err(CuteafdError::KvCapacityExceeded {
+            requested_tokens,
+            available_tokens,
+        }) if requested_tokens == limit + 1 && available_tokens == limit
+    ));
+    let id = allocator.reserve("fits", limit).unwrap();
+    assert_eq!(id, 1);
+    let snapshot = allocator.snapshot();
+    assert_eq!(snapshot.capacity_bytes, limit * snapshot.bytes_per_token);
+    assert_eq!(snapshot.resident_bytes, snapshot.capacity_bytes);
+    assert_eq!(
+        allocator.reservation(id).unwrap().bytes,
+        snapshot.resident_bytes
+    );
+}
+
+#[test]
+fn kv_cache_bounds_total_resident_bytes_on_reserve_and_resume() {
+    let config = KvCacheConfig::glm52_phase0(usize::MAX);
+    let limit = usize::MAX / config.bytes_per_token();
+    let mut allocator = KvCacheAllocator::new(config);
+    let first = allocator.reserve("first", 1).unwrap();
+    allocator.release(first).unwrap();
+    let full = allocator.reserve("full", limit).unwrap();
+    let before = allocator.snapshot();
+    for result in [
+        allocator.reserve("extra", 1).map(|_| ()),
+        allocator.resume(first),
+    ] {
+        assert!(matches!(
+            result,
+            Err(CuteafdError::KvCapacityExceeded {
+                requested_tokens: 1,
+                available_tokens: 0,
+            })
+        ));
+    }
+    assert_eq!(allocator.snapshot(), before);
+    allocator.release(full).unwrap();
+    allocator.resume(first).unwrap();
+}

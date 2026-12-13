@@ -232,7 +232,16 @@ impl KvCacheConfig {
         }
     }
 
+    // Bound the entire resident set so both individual and aggregate byte
+    // counts fit in usize. Zero-byte tokens have only the configured limit.
+    pub(super) fn capacity_tokens(&self) -> usize {
+        let byte_limit = usize::MAX
+            .checked_div(self.bytes_per_token())
+            .unwrap_or(usize::MAX);
+        self.max_tokens.min(byte_limit)
+    }
+
     pub fn capacity_bytes(&self) -> usize {
-        self.bytes_per_token() * self.max_tokens
+        self.bytes_per_token() * self.capacity_tokens()
     }
 }
