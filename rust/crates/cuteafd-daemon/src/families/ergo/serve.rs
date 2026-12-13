@@ -359,8 +359,7 @@ pub(super) fn admit_spark(
 ) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
     let is_exl3 = catalog.exl3().is_some();
-    let exl3_mode = cuteafd_core::ergo_spark_exl3_mode();
-    exl3_mode.validate_ergo(is_exl3, peers.len())?;
+    let exl3_mode = cuteafd_core::resolve_ergo_spark_exl3_mode(is_exl3, peers.len())?;
     let geometry = ExpertGeometry::ERGO;
     let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len(), intake_home)?;
     let spec = prepared.geometry();
@@ -453,10 +452,11 @@ pub(super) fn link_spark_for_backend<'a>(
         },
         prepared,
     )?;
+    let exl3_mode = cuteafd_core::resolve_ergo_spark_exl3_mode(is_exl3, peers.len())?;
     link.set_expect_installed_grouping(geometry.publishes_installed_grouping_for(
         is_exl3,
         peers.len(),
-        cuteafd_core::ergo_spark_exl3_mode(),
+        exl3_mode,
     ))?;
     link.enable_terminal_ownership(Arc::clone(library))?;
     let mut shape = SparkSessionShape::for_geometry(

@@ -53,6 +53,11 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
   set(CUTEAFD_EXL3_FAMILY_TAG "${CMAKE_MATCH_2}")
   set(CUTEAFD_EXL3_CODEBOOK_SUFFIX "${CMAKE_MATCH_3}")
+  # Ergo coordinator local EXL3 uses union PROGRAMS.json (ergo_exl3_grouped);
+  # exl3-ergo-k45-mul1 is a Spark-only package (#574).
+  if(CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator")
+    continue()
+  endif()
   if((CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ernie55f" OR CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo") AND NOT CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     message(FATAL_ERROR "EXL3 expert family ${entry} requires -mul1 (${CUTEAFD_EXL3_GEOMETRY} ships MUL1 only)")
   endif()

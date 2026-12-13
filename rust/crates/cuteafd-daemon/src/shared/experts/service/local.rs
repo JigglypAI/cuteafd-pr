@@ -1351,12 +1351,17 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         &executions[owners.decode.len()],
         super::backend::Execution::ErgoExl3(_) | super::backend::Execution::ErgoMxfp4(_)
     );
+    let ergo_mode = if geometry.family() == Some("ergo") {
+        cuteafd_core::resolve_ergo_spark_exl3_mode(is_exl3, config.world)?
+    } else {
+        cuteafd_core::ErgoSparkExl3Mode::Rank
+    };
     ensure!(
         expected_grouping
             == geometry.publishes_installed_grouping_for(
                 is_exl3,
                 config.world,
-                cuteafd_core::ergo_spark_exl3_mode(),
+                ergo_mode,
             ),
         "worker execution's installed grouping contract disagrees with admitted Spark backend"
     );

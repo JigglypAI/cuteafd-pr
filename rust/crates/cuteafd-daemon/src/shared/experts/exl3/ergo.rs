@@ -913,7 +913,12 @@ mod tests {
         let layer = V41Exl3Layer::Backbone(1);
         for world in [1, 2, 4, 6, 8] {
             for rank in 0..world {
-                let layout = manifest.balanced_residency(layer, world, rank)?;
+                let layout = manifest.balanced_residency_with_mode(
+                    layer,
+                    world,
+                    rank,
+                    cuteafd_core::ErgoSparkExl3Mode::Rank,
+                )?;
                 assert_eq!(layout.codebook, Exl3Codebook::Mul1);
                 assert_eq!(layout.tiers, [4]);
                 assert_eq!(layout.projection_counts, [[0, EXPERTS, EXPERTS]]);
@@ -947,7 +952,12 @@ mod tests {
             }
         }
 
-        let mut layout = manifest.balanced_residency(layer, 6, 0)?;
+        let mut layout = manifest.balanced_residency_with_mode(
+            layer,
+            6,
+            0,
+            cuteafd_core::ErgoSparkExl3Mode::Rank,
+        )?;
         let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
             bind_plane_geometry(layout, |_, _, _| Ok(())).is_err()
         };

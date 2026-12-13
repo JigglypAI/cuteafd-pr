@@ -238,8 +238,9 @@ def derive(repo, matrix, scope='all', environ=None):
                 continue  # Dense-only / local-only families have no Spark package.
             format = 'exl3' if kind.startswith('exl3-k') else kind
             formats = (format, 'nvfp4a4') if format == 'nvfp4' and family != 'step5' else (format,)
+            worlds = [6] if family == 'ergo' and format == 'exl3' else packages.package_worlds(family, format)
             counts.update(f'{family}:{alias}={world}' for alias in formats
-                          for world in packages.package_worlds(family, format))
+                          for world in worlds)
         result[PREFIX + 'EXPERT_FAMILIES'] = ';'.join(sorted(experts))
         result[PREFIX + 'GENERIC_SPARK_COUNTS'] = ';'.join(sorted(counts))
         result[PREFIX + 'SPARK_TP_ROLES'] = ';'.join(sorted(tokens(

@@ -1854,7 +1854,12 @@ fn check_ergo_native_rank_packing_jobs(
     for (_, input) in mc_views {
         let catalog = input.expert_catalog()?;
         for world in [1, 2, 4, 6, 8] {
-            let plan = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(1), world, 0)?;
+            let plan = catalog.exl3_spark_residency_with_mode(
+                V41Exl3Layer::Backbone(1),
+                world,
+                0,
+                cuteafd_core::ErgoSparkExl3Mode::Rank,
+            )?;
             assert!(plan.ergo_unit_major);
             let jobs = plan.packing_jobs()?;
             assert_eq!(jobs.len(), 512);
@@ -1873,6 +1878,10 @@ fn check_ergo_native_rank_packing_jobs(
                 assert_eq!(spans.last().unwrap().1, plan.buffers[buffer].bytes);
             }
         }
+        // Default TP6 selects Grouped (ordinary K16/N16, zero packing jobs/scratch).
+        let grouped = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(1), 6, 0)?;
+        assert!(grouped.ergo_spark_grouped && !grouped.ergo_unit_major);
+        assert!(grouped.packing_jobs()?.is_empty() && grouped.packing_scratch_bytes() == 0);
     }
     Ok(())
 }
