@@ -145,30 +145,46 @@ mod retirement_tests {
         }
     }
 
-    #[test]
-    fn family_loops_retire_after_prompt_retention_and_publish_before_idle_receive() {
-        for (family, source) in [
-            ("glm5", include_str!("../families/glm5/serve.rs")),
-            ("glm5_flash", include_str!("../families/glm5_flash/serve.rs")),
-            ("mimo_v2", include_str!("../families/mimo_v2/serve.rs")),
-            ("deepseek_v4", include_str!("../families/deepseek_v4/serve.rs")),
-        ] {
-            let schedule = source.split_once("\nfn schedule(").unwrap().1.split_once("\nasync fn decode_round(").unwrap().0;
-            let first = schedule.split_once("let emitted = request.emit(").unwrap().1
-                .split_once("prefills.settle(").unwrap().0;
-            let mut remaining = first;
-            for stage in ["request.ticket.first(", "retain_prompt(", "if crate::shared::serve::retire_first(emitted,",
-                "request.generated, &mut requests, &mut generated_total)", "release(", "} else {", "active.push(request)"] {
-                remaining = remaining.split_once(stage).unwrap_or_else(|| panic!("{family} missing {stage}")).1;
-            }
-            assert!(!first.contains("request.job.events.send("), "{family} duplicate failure");
-            assert_eq!(schedule.matches("serve::retire(&mut request.ticket, request.generated,").count(), 2, "{family}");
-            assert!(!schedule.contains("requests += 1"), "{family} duplicated counter");
-            let idle = schedule.split_once("AdmissionPoll::Empty").unwrap().1.split_once("time_idle_wait(").unwrap().0;
-            assert!(idle.contains("stats, requests, generated_total,"), "{family} stale idle counts");
-            let publish = source.split_once("\nfn publish(").unwrap().1.split_once("\n}").unwrap().0;
-            assert!(publish.contains("first_request(&FIRST, requests,"), "{family} missing capture");
+    fn check_retirement_sites(family: &str, source: &str) {
+        let schedule = source.split_once("\nfn schedule(").unwrap().1.split_once("\nasync fn decode_round(").unwrap().0;
+        let first = schedule.split_once("let emitted = request.emit(").unwrap().1
+            .split_once("prefills.settle(").unwrap().0;
+        let mut remaining = first;
+        for stage in ["request.ticket.first(", "retain_prompt(", "if crate::shared::serve::retire_first(emitted,",
+            "request.generated, &mut requests, &mut generated_total)", "release(", "} else {", "active.push(request)"] {
+            remaining = remaining.split_once(stage).unwrap_or_else(|| panic!("{family} missing {stage}")).1;
         }
+        assert!(!first.contains("request.job.events.send("), "{family} duplicate failure");
+        assert_eq!(schedule.matches("serve::retire(&mut request.ticket, request.generated,").count(), 2, "{family}");
+        assert!(!schedule.contains("requests += 1"), "{family} duplicated counter");
+        let idle = schedule.split_once("AdmissionPoll::Empty").unwrap().1.split_once("time_idle_wait(").unwrap().0;
+        assert!(idle.contains("stats, requests, generated_total,"), "{family} stale idle counts");
+        let publish = source.split_once("\nfn publish(").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(publish.contains("first_request(&FIRST, requests,"), "{family} missing capture");
+    }
+
+    #[test]
+    fn glm5_retires_first_token_before_idle_receive() {
+        check_retirement_sites("glm5", include_str!("../families/glm5/serve.rs"));
+    }
+
+    #[test]
+    fn glm5_flash_retires_first_token_before_idle_receive() {
+        check_retirement_sites("glm5_flash", include_str!("../families/glm5_flash/serve.rs"));
+    }
+
+    #[test]
+    fn mimo_v2_retires_first_token_before_idle_receive() {
+        check_retirement_sites("mimo_v2", include_str!("../families/mimo_v2/serve.rs"));
+    }
+
+    #[test]
+    fn deepseek_v4_retires_first_token_before_idle_receive() {
+        check_retirement_sites("deepseek_v4", include_str!("../families/deepseek_v4/serve.rs"));
+    }
+
+    #[test]
+    fn qwen_calls_first_token_handler_at_admission() {
         let qwen = include_str!("qwen/scheduler.rs").split_once("\npub(crate) fn schedule").unwrap().1;
         assert!(qwen.contains("if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total)"));
     }
