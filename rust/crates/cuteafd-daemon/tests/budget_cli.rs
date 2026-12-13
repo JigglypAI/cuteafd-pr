@@ -1351,12 +1351,13 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
             assert!(!packages.is_empty() || !local_only.is_empty(), "{entry_name}: missing routed recipe");
             for package in &packages {
                 // Local-only coordinators need no Spark TP1 package, but their IDs
-                // must parse against a registered Spark world.
+                // must parse against a registered Spark world (fixed-width or unit-lookup).
                 let world = if *ranks == 0 {
-                    *cuteafd_loader::plan::experts::spark_worlds(package, moe.intermediate).first()
+                    cuteafd_loader::plan::experts::TRANSPORT_WORLDS.into_iter()
+                        .find(|&world| cuteafd_loader::plan::experts::spark_package_recipe(package, moe.intermediate, world).is_ok())
                         .unwrap_or_else(|| panic!("{entry_name}: unrecognized recipe {package}"))
                 } else { *ranks };
-                cuteafd_loader::plan::experts::spark_recipe(package, moe.intermediate, world)
+                cuteafd_loader::plan::experts::spark_package_recipe(package, moe.intermediate, world)
                     .unwrap_or_else(|error| panic!("{entry_name}: {package}: {error}"));
             }
         }
