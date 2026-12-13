@@ -1020,6 +1020,16 @@ def test_offline_commands_fail_closed(tmp_path, pair):
     _offline("assemble", [*args[:-1], "f" * 32], error="set key mismatch")
     _offline("assemble", args[1:], error="expected fields")
     assert not (root / "placement-sets").exists()
+    # Even if every independent pin is supplied, archive envelopes have
+    # no production declarations and must stop before touching the target.
+    target = tmp_path / "seed"
+    seed = subprocess.run([ROOT / "scripts/dev/placement-seed", *args[1:],
+                           "--head", "0" * 40, "--destination", target, "--journal", target,
+                           "--policy", target, "--policy-sha256", "0" * 64, "--attempt", "0" * 32,
+                           "--pmul-root", target, "--pmul-worker", target, "--receipt-xxh128", "0" * 32,
+                           "--declarations-xxh128", "0" * 32, "--receipts-xxh128", "0" * 32, target],
+                          capture_output=True, text=True, timeout=30)
+    assert seed.returncode == 2 and "expected fields" in seed.stderr and not target.exists()
     report = _offline("assemble", args)
     assert report["set_xxh128"] == args[-1] and report["receipt_budget"] == 5 * 1024**2
     _offline("verify", args, "--receipt-xxh128", "0" * 32, error="modified SET.json")

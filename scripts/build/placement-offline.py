@@ -255,14 +255,7 @@ def plan_set(args):
                 set_xxh128=expected_set, declarations_xxh128=args.declarations_xxh128)
 
 
-def run(args):
-    if args.action == "declare":
-        return declare(args)
-    if args.action == "reuse":
-        return reuse(args)
-    if args.action == "plan":
-        return plan_set(args)
-    root = args.stage / "placement-offline"
+def bind_plan(args):
     plan = parse(args.plan.read_bytes())
     if args.recorded:
         if args.declarations_xxh128 is not None or args.receipts_xxh128 is not None:
@@ -286,6 +279,18 @@ def run(args):
             raise ValueError("offline set key mismatch")
         return selection, groups
 
+    return checked
+
+
+def run(args):
+    if args.action == "declare":
+        return declare(args)
+    if args.action == "reuse":
+        return reuse(args)
+    if args.action == "plan":
+        return plan_set(args)
+    root = args.stage / "placement-offline"
+    checked = bind_plan(args)
     selection, groups = checked()
     copied = {}
     if args.action == "replicate":

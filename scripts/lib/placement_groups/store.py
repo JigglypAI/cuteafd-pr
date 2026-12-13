@@ -437,9 +437,12 @@ def read(root, selection, groups, receipt_xxh128, *, checkout=CHECKOUT):
     return _snapshot(directory, header, hexdigest(receipt_xxh128), size)
 
 
-def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHECKOUT, before_seal=None):
+def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHECKOUT, before_seal=None,
+            expected_receipt=None):
     header = _set_header(selection, groups, checkout)
     identity = header["set_xxh128"]
+    if expected_receipt is not None and not verify:
+        raise ValueError("expected set receipt requires verified assembly")
     parent = _parent(root, "placement-sets", "sets", create=True)
     fragments, size = _load_groups(root, groups)
     def build():
@@ -449,10 +452,32 @@ def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHE
         if _implementation("assembler", checkout) != header["assembler_xxh128"]:
             raise ValueError("placement assembler changed during publication")
         _check_views(files, selection.pmul_aot_inputs)
-        if size + len(canonical(dict(**header, files=_inventory(files), empty=sorted(set(empty))))) > BUDGET:
+        raw = canonical(dict(**header, files=_inventory(files), empty=sorted(set(empty))))
+        if expected_receipt is not None and xxh128(raw) != hexdigest(expected_receipt):
+            raise ValueError("assembled set differs from the pinned receipt")
+        if size + len(raw) > BUDGET:
             raise ValueError("placement receipts exceed 5 MiB")
         return _install(parent / identity, "SET.json", header, files, empty)
     return _locked(parent, identity, lambda digest: _snapshot(parent / identity, header, digest, size), build, verify)
+
+
+def _transfer(root, destination, parts, identity, marker, expected, digest, validate=None):
+    parent = _parent(destination, *parts, create=True)
+
+    def build():
+        directory = _parent(root, *parts) / identity
+        raw, files = _read(directory, marker, expected, digest)
+        if validate is not None:
+            validate()
+        return _install(parent / identity, marker, expected, files, parse(raw)["empty"])
+
+    def check(installed):
+        if installed is None and validate is not None:
+            validate()
+        _read(parent / identity, marker, expected, digest)
+        return installed is not None
+
+    return _locked(parent, identity, check, build, False)
 
 
 def replicate(root, destination, selection, groups, receipt_xxh128, *, checkout=CHECKOUT, before_seal=None):
@@ -475,28 +500,10 @@ def replicate(root, destination, selection, groups, receipt_xxh128, *, checkout=
         raise ValueError("placement assembler changed during replication")
     _parent(destination.parent, destination.name, create=True)
 
-    def transfer(parts, identity, marker, expected, digest, validate=None):
-        parent = _parent(destination, *parts, create=True)
-
-        def build():
-            directory = _parent(root, *parts) / identity
-            raw, files = _read(directory, marker, expected, digest)
-            if validate is not None:
-                validate()
-            return _install(parent / identity, marker, expected, files, parse(raw)["empty"])
-
-        def check(installed):
-            if installed is None and validate is not None:
-                validate()
-            _read(parent / identity, marker, expected, digest)
-            return installed is not None
-
-        return _locked(parent, identity, check, build, False)
-
     copied = 0
     for group in groups:
         job = group.job
-        copied += transfer(("placement-groups", job.owner), job.identity(), "GROUP.json",
+        copied += _transfer(root, destination, ("placement-groups", job.owner), job.identity(), "GROUP.json",
                            _group_header(job), group.receipt_xxh128)
 
     def validate_set():
@@ -508,7 +515,7 @@ def replicate(root, destination, selection, groups, receipt_xxh128, *, checkout=
             raise ValueError("placement assembler changed during replication")
         _load_groups(destination, groups)
 
-    installed = transfer(("placement-sets", "sets"), source.directory.name, "SET.json", header,
+    installed = _transfer(root, destination, ("placement-sets", "sets"), source.directory.name, "SET.json", header,
                          receipt_xxh128, validate_set)
     snapshot = read(destination, selection, groups, receipt_xxh128, checkout=checkout)
     return snapshot, dict(groups_copied=copied, set_copied=installed)

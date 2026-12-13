@@ -517,3 +517,64 @@ def test_producer_recompares_unpinned_winner_after_crash(mixed, pair, seed_input
 
     journal.produce_journaled(*args, directory=directory, worker=generate, resume=True)
     assert calls == [first, last]
+
+
+def test_seed_reassembles_pinned_groups_after_interrupted_handoff(tmp_path, pair, seed_inputs):
+    from scripts.lib.placement_journal import seed_journaled
+    from scripts.tests.test_placement_groups import _produce
+
+    selection, workers = pair
+    source = tmp_path / "stage/placement-offline"
+    source.mkdir(parents=True)
+    groups = _produce(source, workers)
+    verified = store.publish(source, selection, groups)
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    args = (tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs)
+    checks = []
+
+    def validate():
+        checks.append(True)
+        if len(checks) == 2:
+            raise ValueError("lost active pin")
+
+    def seed(resume):
+        return seed_journaled(*args, directory=directory, packets=None, revalidate=validate, resume=resume)
+
+    with pytest.raises(ValueError, match="lost active pin"):
+        seed(False)
+    sets = tmp_path / "placement-sets/sets"
+    assert not (sets / verified.directory.name).exists()
+    assert len(list(sets.glob(".pending-recovery-*"))) == 1
+    assert len(list((tmp_path / "placement-groups").glob("*/*/GROUP.json"))) == len(groups)
+    result = seed(True)
+    assert result.files == verified.files and result.receipt_xxh128 == verified.receipt_xxh128
+    assert len(checks) == 4
+    assert not list(sets.glob(".pending-recovery-*"))
+    assert not os.path.lexists(sets.parent / "current")
+    assert seed(True) == result
+
+
+def test_seed_rejects_reassembly_drift_before_exposing_set(tmp_path, pair, seed_inputs, monkeypatch):
+    from scripts.lib.placement_journal import seed_journaled
+    from scripts.tests.test_placement_groups import _produce
+
+    selection, workers = pair
+    source = tmp_path / "stage/placement-offline"
+    source.mkdir(parents=True)
+    groups = _produce(source, workers)
+    verified = store.publish(source, selection, groups)
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    assemble = store.assembly.assemble
+
+    def changed(*args):
+        files, empty = assemble(*args)
+        files["all/share/PROGRAMS.json"] += b"\n"
+        return files, empty
+
+    monkeypatch.setattr(store.assembly, "assemble", changed)
+    with pytest.raises(ValueError, match="differs from the pinned receipt"):
+        seed_journaled(tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs,
+                       directory=directory, packets=None, revalidate=lambda: None)
+    assert not (tmp_path / "placement-sets/sets" / verified.directory.name).exists()

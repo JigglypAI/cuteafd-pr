@@ -1,0 +1,104 @@
+{
+  "binaries": {
+    "nvcc": {
+      "sha256": "02afd6a20bd29fae33bf278fa847a4e9711db25afec4a1bf648be81a3b210af0",
+      "version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
+    },
+    "nvdisasm": {
+      "sha256": "69b72119d112b04b76af340cad187f3f1bced1f425e62cac4b664c4e3699d363",
+      "version": "nvdisasm: NVIDIA (R) CUDA disassembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:09:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
+    },
+    "ptxas": {
+      "sha256": "a0212ca1a74ca4877e8d063baa1dd0b075fcd255fb6ab9e8a6bf98a276a2d6e8",
+      "version": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Thu_Mar_19_11:12:51_PM_PDT_2026\nCuda compilation tools, release 13.2, V13.2.78\nBuild cuda_13.2.r13.2/compiler.37668154_0"
+    }
+  },
+  "build_kind": "development",
+  "compiler_flags": {
+    "CC": "",
+    "CUDACXX": "",
+    "CUDA_HOME": "/usr/local/cuda",
+    "CUDA_PATH": "",
+    "CUDA_TOOLKIT_PATH": "",
+    "CUTE_DSL_ARCH": "",
+    "CUTLASS_DSL_VERSION": "4.4.2",
+    "CXX": "",
+    "NVCC_APPEND_FLAGS": "",
+    "NVCC_PREPEND_FLAGS": ""
+  },
+  "cuda_version": "13.2",
+  "dpkg_sha256": "bad148ed30c1b1e6706f32f932b9b36ba921d46205dd5e833041b552244ac60c",
+  "libraries_sha256": "86d6cca519b7f89a82f9fa2d6b3c6f6e00e5c7128c99f854613983c85f909d7e",
+  "python": {
+    "absent": 33,
+    "distributions": 244,
+    "exceptions_sha256": "ed7ed95fb664a5ecc24f714320213b0357ea56c47c3a47adbe73769f1589b264",
+    "files": 62827,
+    "installed_sha256": "9738a9207f8902b912a86ee9d9cf12e7ae3403643260d59f81b31fa02348eb99",
+    "modified": 7,
+    "no_RECORD": 5,
+    "records_sha256": "efb4d38fc6c10efaba3fe3e84fea400b99155622e1d8ca26b9bcc379cd065757",
+    "unhashed": 239
+  },
+  "python_abi": "cpython-312-x86_64-linux-gnu",
+  "python_version": "3.12.3",
+  "schema": 1,
+  "source": {
+    "arch": "amd64",
+    "base": "nvcr.io/nvidia/pytorch:26.05-py3@sha256:ca73b4795f0d3ae27e9cd81b1b1f1b7fc6c0a129f7d51a359d2326e95af48a3d",
+    "dev_toolchain": "a12f7fb43b0c6859",
+    "inputs_sha256": {
+      "docker/Dockerfile.dev": "fee81756348e9214d83bd14bf2e6d21cfe6d3a5151a8db236de66af91038e2a6",
+      "docker/entrypoint.sh": "3fd18cc8f77d77cdda0c40e2c2a3bab6e99dfe625e58286e196244729f53bcef",
+      "scripts/build/dev-toolchain.py": "506b0c4e3ad4d10dc72151138e032c26f6f232908ff3f0f0feab825da7b2e0f2",
+      "scripts/build/install-dev-cache-tools.sh": "0054723c263d7229704e961fd5deb92e30632f0c68ac1c2ae0b2ea8348ef2fc1",
+      "scripts/build/install-nsys.sh": "582a51e20bab7b115600a8331107266325ad53b81711e21da76319e843a8d71b"
+    }
+  },
+  "targets": [
+    {
+      "l2_bytes": 100663296,
+      "sm": 120,
+      "sms": 170
+    },
+    {
+      "l2_bytes": 134217728,
+      "sm": 120,
+      "sms": 188
+    }
+  ],
+  "versions": {
+    "cuda-bindings": "13.2.0",
+    "cuda-python": "13.2.0",
+    "nvidia-cutlass-dsl": "4.8.1",
+    "nvidia-cutlass-dsl-libs-base": "4.8.1",
+    "nvidia-cutlass-dsl-libs-core": "4.8.1",
+    "nvidia-cutlass-dsl-libs-cu12": "4.8.1",
+    "nvidia-cutlass-dsl-libs-cu13": "4.8.1",
+    "torch": "2.12.0a0+5aff3928d8.nv26.5.50603568",
+    "triton": "3.7.0+gitb4e20bb.nv26.5"
+  },
+  "worker_environment": {
+    "B12X_COMPILE_DISK_CACHE": "0",
+    "B12X_COMPILE_MEMORY_CACHE": "0",
+    "CUDA_HOME": "/usr/local/cuda",
+    "CUDA_VISIBLE_DEVICES": "",
+    "CUTEAFD_BUILD_KIND": "development",
+    "CUTEAFD_EXPORT_CACHE": "<scratch>/export",
+    "CUTEAFD_EXPORT_HC_LAGGED": "1",
+    "CUTEAFD_EXPORT_NARROW_AOT": "1",
+    "CUTEAFD_SOURCE_ROOT": "<engine>",
+    "CUTEAFD_SPARKINFER_LOCK_FILE": "<engine>/third_party/sparkinfer.lock.json",
+    "CUTEAFD_SPARKINFER_SOURCE_DIR": "<fork>",
+    "CUTLASS_DSL_VERSION": "4.4.2",
+    "HOME": "<scratch>",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "PATH": "/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONHASHSEED": "0",
+    "TMPDIR": "<scratch>",
+    "TRITON_CACHE_DIR": "<scratch>/triton",
+    "TRITON_DISABLE_LINE_INFO": "1"
+  }
+}

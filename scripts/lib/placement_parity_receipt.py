@@ -22,6 +22,9 @@ LOCK = 'third_party/sparkinfer.lock.json'
 MANIFEST = 'scripts/build/placement-parity-archives.json'
 PATHS = (
     'scripts/lib/placement_groups/', 'scripts/build/placement-offline.py',
+    'scripts/build/placement-toolchain.lock.json', 'scripts/tests/test_placement_discovery.py',
+    'scripts/dev/placement-seed', 'scripts/lib/placement_journal.py', 'scripts/lib/placement_seed.py',
+    'scripts/tests/test_placement_journal.py', 'scripts/tests/test_placement_seed_dispatch.py',
     'scripts/dev/placement-parity', 'scripts/lib/placement_parity_receipt.py',
     'scripts/tests/test_kernel_records.py', 'scripts/tests/test_placement_groups.py', 'scripts/tests/test_placement_parity.py',
     'rust/crates/cuteafd-loader/src/plan/inputs/grouped.rs',

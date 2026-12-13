@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Seed immutable development groups from an independently verified placement-offline stage.
+
+Run on raptor at the clean parity-tested HEAD. Supply the plan, four pins
+from review, retained PMUL packets and fresh trusted fleet observations.
+Use a new private journal directory per attempt, then --resume with the
+same inputs after interruption. This command never writes a current link.
+"""
+import argparse
+from contextlib import redirect_stdout
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.lib import placement_journal, placement_parity_receipt as parity
+from scripts.lib.placement_groups import selection as selectors, toolchain
+from scripts.lib.placement_groups.identity import canonical, hexdigest, parse
+
+
+def run(args):
+    # Only the declared-plan reader accepts this envelope. A recorded replay
+    # lacks both the dependency closure and the compiler lock.
+    args.recorded = False
+    checked = runpy.run_path(str(ROOT / "scripts/build/placement-offline.py"))["bind_plan"](args)
+    selection, groups = checked()
+    packets = (args.pmul_root, args.pmul_worker)
+
+    def revalidate():
+        if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT).strip() != args.head:
+            raise ValueError("wrong placement seed checkout")
+        subprocess.run([ROOT / "scripts/dev/placement-parity", "--check"], cwd=ROOT, check=True,
+                       stdout=sys.stderr)
+        lock = parse((ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
+        compiler = toolchain.host_identity(ROOT, lock, "development")
+        if any(group.job.toolchain_xxh128 != compiler for group in groups):
+            raise ValueError("placement seed compiler differs from the reviewed toolchain lock")
+        if checked() != (selection, groups):
+            raise ValueError("placement seed inputs changed")
+        if (selectors.pmul(*packets) != selection.pmul_aot_inputs
+                or selection.pmul_aot_inputs != parity.archive_spec()["pmul"]):
+            raise ValueError("placement seed requires the reviewed PMUL packets")
+
+    snapshot = placement_journal.seed_journaled(
+        args.destination, args.stage / "placement-offline", selection, groups, hexdigest(args.receipt_xxh128),
+        args.policy, args.policy_sha256, args.attempt, args.reports, directory=args.journal,
+        packets=packets, revalidate=revalidate, resume=args.resume)
+    return dict(head=args.head, groups=len(groups), views=len(snapshot.files),
+                set_xxh128=snapshot.directory.name, receipt_xxh128=snapshot.receipt_xxh128,
+                receipt_bytes=snapshot.receipt_bytes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option in ("head", "declarations-xxh128", "receipts-xxh128", "set-xxh128", "receipt-xxh128",
+                   "policy-sha256", "attempt"):
+        parser.add_argument("--" + option, required=True)
+    for option in ("stage", "destination", "plan", "pmul-root", "pmul-worker", "journal", "policy"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("reports", type=Path, nargs="+")
+    try:
+        args = parser.parse_args()
+        with redirect_stdout(sys.stderr):
+            result = run(args)
+    except (OSError, RuntimeError, LookupError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+    print(canonical(result).decode())
+
+
+if __name__ == "__main__":
+    main()

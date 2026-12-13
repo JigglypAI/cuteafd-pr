@@ -198,8 +198,37 @@ def produce_journaled(root, jobs, receipts, policy_path, policy_sha256, attempt,
                 directory, resume, verify_skips, worker=worker, packets=packets)
 
 
+def seed_journaled(root, source, selection, groups, receipt, policy_path, policy_sha256, attempt, report_paths,
+                   *, directory, packets, revalidate, resume=False):
+    """Import pinned development groups and independently assemble the paired set.
+
+    The caller binds reviewed declarations, PMUL and active parity before
+    submission and again under the set lock. No unpinned or release builds.
+    """
+    groups = tuple(groups)
+    if any(group.job.build_kind != "development" for group in groups):
+        raise ValueError("seeding a release requires verified rebuilds")
+    if (source.name != "placement-offline" or source.resolve(strict=True) != source.absolute()
+            or root.resolve(strict=True) != root.absolute()
+            or directory.resolve(strict=True).is_relative_to(source.absolute())
+            or any(path.is_relative_to(root.absolute() / name)
+                   for path in (source.absolute(), directory.resolve(strict=True))
+                   for name in ("placement-groups", "placement-sets"))
+            or root.absolute().is_relative_to(source.absolute())):
+        raise ValueError("expected separate real source and destination stores")
+    revalidate()
+    snapshot = store.read(source, selection, groups, receipt)
+    if snapshot.receipt_bytes > store.BUDGET:
+        raise ValueError("placement receipts exceed 5 MiB")
+    pins = {group.job.identity(): group.receipt_xxh128 for group in groups}
+    return _run(root, [group.job for group in groups], pins, policy_path, policy_sha256, attempt,
+                report_paths, selection, directory, resume, False, packets=packets,
+                source=source, receipt=receipt, revalidate=revalidate)
+
+
 def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths, selection,
-         directory, resume, verify_skips, *, submit=None, worker=None, packets=None):
+         directory, resume, verify_skips, *, submit=None, worker=None, packets=None,
+         source=None, receipt=None, revalidate=None):
     jobs = tuple(jobs)
     by_id = {job.identity(): job for job in jobs}
     pins = dict(receipts)
@@ -215,7 +244,10 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
                    root=str(root.resolve(strict=True)), jobs=list(by_id), pins=pins,
                    verify_skips=verify_skips, policy_sha256=policy_sha256,
                    fleet=preflight.fleet_context(preflight.load(raw), attempt))
-    if worker is not None:
+    producer = worker is not None or source is not None
+    if source is not None:
+        context["expected_receipt"] = hexdigest(receipt)
+    if producer:
         context["assembler_xxh128"] = store._implementation("assembler", store.CHECKOUT)
     report_paths = tuple(report_paths)
 
@@ -224,9 +256,12 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
             raise ValueError("changed placement selection")
         check_seed_gc(policy_path, policy_sha256, attempt, report_paths)
 
-    def generate(job):
+    def admitted():
         _recovery(root, context)
         check()  # Waiting for the build lease can outlive the admission check.
+
+    def generate(job):
+        admitted()
         return worker(job)
 
     with _writer(directory) as (path, fd):
@@ -245,7 +280,7 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
         # comparisons still require a fresh, guarded submission.
         reusable = _validate(root, by_id, completed, pins, verify_skips=verify_skips)
         if published is not None:
-            if worker is None or completed.keys() != by_id.keys():
+            if not producer or completed.keys() != by_id.keys():
                 raise ValueError("incomplete placement handoff")
             groups = [store.Group(job, completed[job.identity()]) for job in jobs]
             return _handoff(root, context, selection, groups, published, fd)
@@ -260,7 +295,13 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
             key = job.identity()
             # Compare even a winner that appeared after planning an unpinned miss.
             compare = verify or key not in pins
-            if worker is None:
+            if source is not None:
+                if compare:
+                    raise ValueError("cannot substitute a seed for a required rebuild")
+                digest = pins[key]
+                store._transfer(source, root, ("placement-groups", job.owner), key, "GROUP.json",
+                                store._group_header(job), digest, admitted)
+            elif worker is None:
                 digest = submit(job, verify=compare)
             else:
                 digest = store.produce(root, job, generate, verify=compare).receipt_xxh128
@@ -276,19 +317,22 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
             completed[key] = pins[key]
         _validate(root, by_id, completed, pins)
         _checkpoint(path, fd, context, completed)
-        if worker is None:
+        if not producer:
             return completed
 
         groups = [store.Group(job, completed[job.identity()]) for job in jobs]
 
         def before_seal():
+            if revalidate is not None:
+                revalidate()
             check()
             if store._implementation("assembler", store.CHECKOUT) != context["assembler_xxh128"]:
                 raise ValueError("changed placement assembler")
             _recovery(root, context)
 
         check()
-        snapshot = store.publish(root, selection, groups, packets=packets, verify=True, before_seal=before_seal)
+        snapshot = store.publish(root, selection, groups, packets=packets, verify=True, before_seal=before_seal,
+                                 expected_receipt=receipt)
         published = snapshot.receipt_xxh128
         _checkpoint(path, fd, context, completed, published)
         return _handoff(root, context, selection, groups, published, fd)
@@ -297,6 +341,8 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
 def _handoff(root, context, selection, groups, published, fd):
     # Verify both views and all group payloads from disk. Repeating this after
     # interruption is safe on either side of the recovery marker rename.
+    if published != context.get("expected_receipt", published):
+        raise ValueError("unexpected seed receipt")
     snapshot = store.read(root, selection, groups, published)
     if snapshot.receipt_bytes > store.BUDGET:
         raise ValueError("placement receipts exceed 5 MiB")

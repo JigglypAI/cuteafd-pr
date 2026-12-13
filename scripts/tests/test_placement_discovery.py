@@ -252,6 +252,11 @@ def test_orchestration_cannot_authorize_worker_closure():
             queries.closure(_trees(), dict(catalog=bad, sm170=bad, sm188=bad))
 
 
+def test_reviewed_seed_compiler_lock():
+    lock = identity.parse((ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
+    assert toolchain.host_identity(ROOT, lock, "development") == "a3eb3c57a009ba96b2a01bece06b0b27"
+
+
 def test_batch17_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch):
     paths = [os.getenv("CUTEAFD_GROUP_TEST_" + name) for name in ("ALL", "V4", "TOOLCHAIN")]
     if not all(paths):
