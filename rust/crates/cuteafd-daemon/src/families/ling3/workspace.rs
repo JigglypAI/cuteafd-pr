@@ -11,7 +11,7 @@
 use super::state::owner;
 use crate::shared::memory::{device::{Allocation, Device}, Tag};
 use anyhow::{Context, Result};
-use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader::families::ling3::{cache::{align, KdaLayout, KdaState}, workspace::{mtp_bytes, Phase, RankStep},
     Ling3Config};
 use std::collections::BTreeMap;
@@ -25,6 +25,10 @@ pub(crate) enum WorkspaceError {
     #[error("Ling {owner} rows {first}+{rows} exceed its {capacity}-row planes")]
     Rows { owner: &'static str, first: usize, rows: usize, capacity: usize },
 }
+
+/// The planes the host writes during a step, where the owner has them.
+const UPLOADS: [&str; 10] = ["tokens", "kda.slots", "kda.first", "mla.slots", "positions", "page_table", "seqlens",
+    "cu_seqlens", "kda.tables", "step_header"];
 
 /// Offsets of every plane (`(name, offset, bytes)`), each 256-aligned, and the total.
 pub(crate) fn carve(step: &RankStep<'_>, phase: Phase, rows: usize) -> Result<(Vec<(&'static str, usize, usize)>, usize)> {
@@ -87,6 +91,30 @@ impl<'a> Workspace<'a> {
 
     pub(crate) fn plane(&self, plane: &'static str) -> Result<Buffer> {
         Ok(*self.planes.get(plane).ok_or(WorkspaceError::Plane { owner: self.owner, plane })?)
+    }
+
+    /// Reserve the pinned staging of every host-written plane at its whole extent on `stream`,
+    /// before readiness: staging never grows, so the first step must not size it.
+    ///
+    /// # Safety
+    /// `stream` is live on this workspace's device, which is current.
+    pub(crate) unsafe fn reserve_uploads(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
+        for plane in UPLOADS.iter().filter_map(|plane| self.planes.get(plane)) {
+            // SAFETY: the plane is this allocation's; nothing is queued on it yet.
+            unsafe { library.reserve_h2d_ordered(*plane, stream)? };
+        }
+        Ok(())
+    }
+
+    /// Upload `data` to the start of a reserved `plane`, ordered on `stream`.
+    ///
+    /// # Safety
+    /// As [`NativeLibrary::copy_h2d_reserved`]: every reader of the plane is ordered on `stream`.
+    pub(crate) unsafe fn upload(&self, library: &NativeLibrary, plane: &'static str, data: &[u8],
+        stream: *mut std::ffi::c_void) -> Result<()> {
+        // SAFETY: forwarded; the plane is live for this workspace's lifetime.
+        unsafe { library.copy_h2d_reserved(self.plane(plane)?, data, stream) }
+            .with_context(|| format!("Ling {} upload of {plane}", self.owner))
     }
 
     /// Rows `first..first + rows` of a `[capacity, width]` plane of `element`-byte values.
@@ -187,6 +215,39 @@ mod tests {
             assert!(stage >= rows * 2 * cfg.hidden * 2);
         }
         Ok(())
+    }
+
+    /// The first serve died here: its 32-row prompt sized the staging and a 35-row prompt was refused.
+    #[test]
+    fn uploads_take_every_width_after_a_shorter_first_one() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 64 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let cfg = cfg();
+        let s = step(&cfg, 1, true);
+        let stream = 1usize as *mut std::ffi::c_void;
+        for (name, phase) in [("decode", Phase::Decode), ("unit.0", Phase::Prefill)] {
+            let ws = Workspace::allocate(device, 0, name, &s, phase, 64)?;
+            // SAFETY: CPU fixture with a synthetic stream; every copy completes at once.
+            let put = |plane, data: &[u8]| unsafe { ws.upload(&library, plane, data, stream) };
+            assert!(put("tokens", &[1; 4]).is_err(), "an unreserved plane never allocates inside a step");
+            // SAFETY: as above.
+            unsafe { ws.reserve_uploads(&library, stream)? };
+            for plane in UPLOADS.into_iter().filter(|plane| ws.planes.contains_key(plane)) {
+                let extent = ws.plane(plane)?.bytes;
+                for bytes in [extent / 2, (extent / 2 + 4).min(extent), 4, extent] {
+                    let data: Vec<u8> = (0..bytes).map(|i| (i * 7 + bytes) as u8).collect();
+                    put(plane, &data)?;
+                    let mut read = vec![0; bytes];
+                    library.copy_d2h_quiescent(&mut read, crate::shared::prefix::view(ws.plane(plane)?, 0, bytes)?)?;
+                    assert_eq!(read, data, "{name} {plane} {bytes}");
+                }
+                assert!(put(plane, &vec![0; extent + 4]).is_err(), "{name} {plane}");
+            }
+        }
+        fixture.finish_ordered_uploads(&library)
     }
 
     /// Each sub-step's stage carve fits the charged stage plane (the widest sub-step).
