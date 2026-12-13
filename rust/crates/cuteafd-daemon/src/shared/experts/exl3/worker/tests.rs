@@ -439,6 +439,47 @@ fn deferred_exl3_requests_publish_their_timing_at_completion() {
     assert!(backend.contains("Self::Exl3(execution) => execution.complete(),"));
 }
 
+/// The route dump captures a request before any path can return: a merged or
+/// deferred unit returns from `execute` long before its GPU work completes, and
+/// serving runs nothing else (#750: a whole capture run wrote an empty file).
+#[test]
+fn route_dump_captures_merged_and_deferred_units_and_survives_a_kill() -> Result<()> {
+    use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
+        ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2SourceKind};
+    let source = include_str!("../worker.rs");
+    let execute = &source[source.find("    fn execute(\n").unwrap()..];
+    let capture = execute.find("RouteDump::capture(&mut self.route_dump, request, Self::topk());").unwrap();
+    for exit in ["if self.stage(request, input, output, executor_id)? { return Ok(()) }",
+        "if self.deferred && destination.is_some() {"] {
+        assert!(capture < execute.find(exit).unwrap(), "the dump misses units that leave at {exit}");
+    }
+    let geometry = cuteafd_core::expert_geometry();
+    let (topk, rows) = (geometry.topk, 3u32);
+    let id = |route: u32| (route * 5 + 1) % geometry.experts;
+    let mut request = ExpertProtocolV2Request::new(9, 17, 21, geometry.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: u64::from(row), source_kind: ExpertV2SourceKind::Prefill,
+            source_request_id: 1, token_position: u64::from(row), route_offset: row * topk, route_count: topk }).collect(),
+        (0..rows * topk).map(|route| ExpertProtocolV2RouteEntry { row_index: route / topk, expert_id: id(route),
+            gate_weight: (route + 1) as f32 / 64.0 }).collect(),
+        vec![0u8; rows as usize * (geometry.hidden + geometry.hidden / 32) as usize])?;
+    request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+    let encoded = request.encode()?;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("routes.1.bin");
+    let mut dump = Some(RouteDump::open(&path, 1)?);
+    RouteDump::capture(&mut dump, &BackboneRequest::parse(&encoded, rows)?, topk as usize);
+    RouteDump::capture(&mut dump, &BackboneRequest::parse(&encoded, rows)?, topk as usize);
+    // Read while the writer is still open, as after a killed container: one call, complete.
+    let words: Vec<u32> = std::fs::read(&path)?.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let routes = (rows * topk) as usize;
+    assert_eq!(words.len(), 4 + 2 * routes);
+    assert_eq!(words[..4], [RouteDump::MAGIC, 21, rows, topk]);
+    assert_eq!(words[4..4 + routes], (0..rows * topk).map(id).collect::<Vec<_>>());
+    assert_eq!(words[4 + routes..], (0..rows * topk).map(|route| ((route + 1) as f32 / 64.0).to_bits()).collect::<Vec<_>>());
+    drop(dump);
+    Ok(())
+}
+
 /// A merged wave records one worker timing span for all its members: only the
 /// first member publishes it, so later members never read unrecorded events.
 #[test]
@@ -628,7 +669,10 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         }
     }
     let merged_before = worker.waves.as_ref().unwrap().merged;
-    for pair in [[0usize, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]] {
+    let pairs = [[0usize, 1], [1, 2], [2, 3], [3, 0], [0, 4], [4, 2]];
+    let dump = timing_dir.join("routes.bin");
+    worker.route_dump = Some(RouteDump::open(&dump, 200)?);
+    for pair in pairs {
         let merged = run(&pair, &mut worker)?;
         for (position, &member) in pair.iter().enumerate() {
             let different = merged[position].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
@@ -638,6 +682,16 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
             pair.iter().map(|&m| rows[m]).sum::<u32>());
     }
     ensure!(worker.waves.as_ref().unwrap().merged - merged_before == 6, "every pair must flush as one merged launch");
+    // Read before the worker (and its writer) drops: every merged, deferred member is on disk.
+    let words = std::fs::read(&dump)?.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+    let (mut at, mut dumped) = (0, Vec::new());
+    while at < words.len() {
+        ensure!(words[at] == RouteDump::MAGIC && words[at + 1] as usize == layer && words[at + 3] as usize == topk, "route dump record");
+        dumped.push(words[at + 2]);
+        at += 4 + 2 * words[at + 2] as usize * topk;
+    }
+    ensure!(at == words.len() && dumped == pairs.iter().flatten().map(|&m| rows[m]).collect::<Vec<_>>(),
+        "the route dump missed merged or deferred units: {dumped:?}");
     drop(worker);
     let samples = std::fs::read_to_string(timing_dir.join(format!("expert-timing-oracle-rank{rank}.jsonl")))?;
     let samples = samples.lines().map(serde_json::from_str::<serde_json::Value>).collect::<Result<Vec<_>, _>>()?;
