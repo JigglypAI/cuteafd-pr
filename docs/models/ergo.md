@@ -161,6 +161,12 @@ faster with drafts off (27.1 against 25.8 tok/s).
 Every card restores the prefix cache exactly and passes the speculation
 lossless set 10/10.
 
+The `Drafter` line on these cards was corrected after the runs. They first
+printed `none`, because the Ergo server does not yet report its drafter to the
+benchmark, although dSpark was loaded and drafting. The corrected line (GPU and
+planned bytes, including draft K/V) comes from each launch's own log. No
+measured number changed.
+
 See [Amazon Ergo](../options.md#amazon-ergo) for accepted launch keys and
 defaults.
 
