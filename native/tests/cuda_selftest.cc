@@ -3451,12 +3451,15 @@ void test_cuda_graph_programmatic_edges_and_diagnostic_recovery() {
   require_cuda(cudaMemcpy(actual.data(), output.ptr, 2 * bytes, cudaMemcpyDeviceToHost), "programmatic results");
   if (!std::all_of(actual.begin(), actual.end(), [](uint16_t value) { return value == 0; })) std::abort();
   require_cuda(cudaGraphExecDestroy(exec), "programmatic exec destroy");
-  // Exercise the production capture wrapper against the annotated source graph.
+  // The production wrapper declines graphs of two nodes or fewer. Extend the
+  // chain after the programmatic edge without changing the diagnostic above.
+  cudaGraphNode_t tail = nullptr;
+  require_cuda(cudaGraphAddEmptyNode(&tail, graph, &to, 1), "programmatic tail");
   require_cuda(cudaStreamBeginCaptureToGraph(stream, graph, nullptr, nullptr, 0,
       cudaStreamCaptureModeThreadLocal), "programmatic recapture");
   void* retained = nullptr;
   require_status(cuteafd_cuda_graph_end_capture_topology(stream, &retained, &nodes, &width, &spans), "programmatic topology wrapper");
-  if (nodes != 2 || width != 1 || spans != 0 || !retained) std::abort();
+  if (nodes != 3 || width != 1 || spans != 0 || !retained) std::abort();
   require_status(cuteafd_cuda_graph_launch(retained, stream), "programmatic retained launch");
   require_cuda(cudaStreamSynchronize(stream), "programmatic retained completion");
   require_status(cuteafd_cuda_graph_exec_destroy(retained), "programmatic retained destroy");
