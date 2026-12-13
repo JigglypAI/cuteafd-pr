@@ -67,3 +67,41 @@ def test_invalid_stage_or_inverted_wall_clock(value):
     row["progress_write"]["file_sync_ns"] = value
     with pytest.raises(ValueError, match="line 1"):
         mcq.report(LEASE, [json.dumps(row)])
+
+
+# First group before and after restart in the MCQ CPU resume test.
+RESUME = (FIXTURES / "nest-mcq-pre-group.jsonl").read_text().splitlines()
+
+
+def test_pre_group_never_bridges_restart():
+    spans = []
+    first, resumed = mcq.groups(RESUME, pre_groups=spans)
+    before, after = spans
+    assert before["after_seal"] and not after["after_seal"]
+    assert before["event_ns"] == first["started_ns"]
+    assert after["event_ns"] == resumed["started_ns"]
+    assert mcq.compare(spans, first["event_ns"], after["started_ns"], mcq.PRE_GROUP) == []
+    assert mcq.compare(spans, first["started_ns"], first["event_ns"], mcq.PRE_GROUP) == []
+    result = mcq.report(LEASE[:1], RESUME)
+    assert result["pre_groups"] == 2
+    assert result["outages"][0]["pre_group_overlaps"] is None
+
+
+@pytest.mark.parametrize("changes", [{"transition_ns": 1}, {"after_seal": 0}, {"load_ns": False},
+                                     {"capture_ns": -1}, {"routes_ns": 0.1}, {"prepare_ns": 10**10}])
+def test_invalid_pre_group_timing(changes):
+    row = json.loads(RESUME[1])
+    row["pre_group"].update(changes)
+    with pytest.raises(ValueError, match="line 1"):
+        mcq.report(LEASE, [json.dumps(row)])
+
+
+@pytest.mark.parametrize("field", ["done", "progress_write"])
+def test_pre_group_requires_first_write(field):
+    row = json.loads(RESUME[0])
+    if field == "done":
+        row[field] = 2
+    else:
+        del row[field]
+    with pytest.raises(ValueError, match="line 1"):
+        mcq.report(LEASE, [json.dumps(row)])

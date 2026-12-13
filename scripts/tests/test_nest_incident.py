@@ -328,3 +328,28 @@ def test_boundary_write_preserves_stage_order_after_sorted_json(setup, tmp_path)
     assert hit["stage_overlap_ns"]["cleanup_ns"] == [hit["stages"]["cleanup_ns"]] * 2
     assert hit["pressure"]["excluded"] == "insufficient_samples"
     assert report["gate_summary"]["outages_with_paired_deltas"] == 1
+
+
+def test_capture_pre_group_span_separately(setup, tmp_path):
+    save, _, _ = setup
+    row = json.loads((FIXTURES / "nest-mcq-pre-group.jsonl").read_text().splitlines()[0])
+    # Align the retained CPU example to test a boundary inside capture.
+    shift = START.timestamp() - 0.02 - row["pre_group"]["started_at"]
+    row["time"] += shift
+    row["progress_write"]["started_at"] += shift
+    row["pre_group"]["started_at"] += shift
+    row["pre_group"]["path"] = "private path"
+    journal = tmp_path / "events.jsonl"
+    journal.write_text(json.dumps(row))
+    bundle = save(mcq=journal)
+    assert "private path" not in (bundle / "evidence.json").read_text()
+    report = incident.replay(bundle, 5000)
+    assert report["mcq_summary"]["pre_groups"] == 1
+    event, = report["outages"]
+    write, = event["mcq"]["timed_overlaps"]
+    hit, = event["mcq"]["pre_group_overlaps"]
+    assert hit["event_ns"] == write["started_ns"]
+    assert hit["stage_overlap_ns"]["load_ns"] == [0, 0]
+    assert 0 < hit["stage_overlap_ns"]["capture_ns"][0] < hit["stages"]["capture_ns"]
+    assert hit["stage_overlap_ns"]["first_group_ns"] == [hit["stages"]["first_group_ns"]] * 2
+    assert hit["pressure"]["excluded"] == "insufficient_samples"

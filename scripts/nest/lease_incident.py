@@ -20,10 +20,11 @@ and the timeline/ rotation directory from one CPU gate. Replay requires
 both windows to fit within one complete phase of the recorded job.
 Optionally include a finished maxq MCQ events.jsonl from the same period.
 Only group identifiers, seal ordinals, line numbers and timings are saved. Replay
-attaches nearest completions and timed write overlaps to each lapse. Null
-means unavailable. Empty means no observed overlap among recorded writes.
+attaches nearest completions, timed write overlaps and (when recorded)
+separate pre_group overlaps to each lapse. Null
+means unavailable. Empty means no observed overlap among recorded spans.
 Host PSI uses only whole sample intervals inside both the lapse and every
-possible placement of the write. It is descriptive, independent of job
+possible placement of the span. It is descriptive, independent of job
 accounting, and cannot assign pressure to the writer. No lease or control
 verdict changes when a journal is supplied.
 Coordinator timestamps include waiting and supervision. They can flag
@@ -149,12 +150,15 @@ def capture(args):
     if args.mcq_events:
         with args.mcq_events.open() as stream:
             seals = []
-            rows = list(mcq.groups(stream, seals=seals))
+            pre_groups = []
+            rows = list(mcq.groups(stream, seals=seals, pre_groups=pre_groups))
         for row in rows:
             if (not isinstance(row["unit"], str) or not re.fullmatch(r"layer-[0-9]+", row["unit"])
                     or type(row["done"]) is not int or row["done"] < 1):
                 raise ValueError(f"invalid MCQ group identity at line {row['line']}")
         evidence["mcq"] = {"groups": rows, "seals": seals}
+        if pre_groups:
+            evidence["mcq"]["pre_groups"] = pre_groups
     (directory / "evidence.json").write_text(json.dumps(evidence, sort_keys=True))
     (directory / "manifest.json").write_text(json.dumps(fingerprints(directory), sort_keys=True))
 
@@ -292,11 +296,12 @@ def write_pressure(hit, start, end, timeline):
 def correlate_writes(report, journal, timeline_path):
     timeline = None
     rows = journal["groups"]
-    report["mcq_summary"] = {"groups": len(rows), "untimed_groups": sum("started_ns" not in row for row in rows)}
+    pre_groups = journal.get("pre_groups", [])
+    report["mcq_summary"] = mcq.summary(rows, pre_groups)
     for event in report["outages"]:
         start = timestamp(event["start"])
         end = timestamp(event["end"]) if event["end"] else None
-        event["mcq"] = mcq.match(rows, start, end, event)
+        event["mcq"] = mcq.match(rows, start, end, event, pre_groups)
         if end and "truncated" not in event:
             # Bracket pre-group work without inferring that a particular
             # phase ran continuously or that the writer caused a lapse.
@@ -307,7 +312,9 @@ def correlate_writes(report, journal, timeline_path):
             event["mcq"]["next_timed_group"] = min(
                 (row for row in rows if row.get("started_ns", -1) >= right),
                 key=lambda row: row["started_ns"], default=None)
-        for hit in event["mcq"]["timed_overlaps"] or ():
+        writes = event["mcq"]["timed_overlaps"] or []
+        preparatory = event["mcq"].get("pre_group_overlaps") or []
+        for hit in writes + preparatory:
             if abs(event.get("tracing_start_minus_estimate_ms", 0)) > 1000:
                 hit["pressure"] = {"excluded": "uncertain_outage_start"}
             else:
