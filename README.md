@@ -124,8 +124,8 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <table>
 <tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>
 <tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
-<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX + 6× Spark</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity</sub></td>
 <td width="20%" valign="top">pending</td>
 <td width="20%" valign="top">pending</td>
 <td width="20%" valign="top">pending</td>
@@ -267,14 +267,14 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top">n/a<br><sub>TP1 only (1x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>Amazon-FMR/Ergo</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mxfp4-min (vendor MXFP4, 1x RTX + 6 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mxfp4-max (vendor MXFP4, 2x RTX + 6 Sparks)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>Amazon-FMR/Ergo</sub><br><sub>mxfp4-g32</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" alt="Amazon-FMR/Ergo on 1× RTX PRO 6000 @ gpu-powerd 425 W + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" alt="Amazon-FMR/Ergo on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mc-k8-compact-min (K8 compact, 1x RTX + 6 Sparks)</sub></td>
-<td width="27%" valign="top">pending<br><sub>Pending v9 WIP card ergo-mc-k8-compact-max (K8 compact, 2x RTX + 6 Sparks)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–540) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (410–435) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity</sub></td>
 </tr>
 </table>
 

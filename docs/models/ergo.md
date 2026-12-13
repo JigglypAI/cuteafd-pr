@@ -134,13 +134,26 @@ EXL3-K4-MC.
 ## Quality
 
 Fidelity is the shared generated-row verdict against the sealed BF16 Ergo
-reference. Measured numbers are the quants' real quality under the W4A4
-rule: the eager serving witnesses scored generated top-1 0.927 / compact KL
-0.096 (MXFP4) and 0.951 / 0.058 (EXL3-K4-MC, `original`) on the Quick tier,
-both under the MXFP4 mid-tier bar. A CPU emulation of the engine arithmetic
-reproduces the long-window error, and MXFP4 weight-only with BF16
-activations still scores KL 0.098, so most of the gap is the quantized
-weights.
+reference (Quick tier: 2,204 generated rows, KL bar 0.05, top-1 bar 93%). The
+v9 cards (2026-12-13, default settings: W4A8 MXFP4, grouped EXL3 Spark
+experts, `i8` prefill and `bf16` decode replies, FP8 KV, dSpark) pass the
+top-1 bar and miss the KL bar. The two MXFP4 cards also miss the 96%
+confident top-1 limit (95.6% min, 95.2% max). The numbers are published as the
+quants' measured quality:
+
+| Card | KL | Top-1 | C1 code | C16 | 8K prefill | 32K prefill |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ergo-mxfp4-min` | 0.089 | 94.0% | 42.2 | 82.3 | 838 | 869 |
+| `ergo-mxfp4-max` | 0.095 | 93.6% | 43.3 | 82.6 | 869 | 865 |
+| `ergo-mc-k8-compact-min` | 0.060 | 94.5% | 48.6 | 93.7 | 985 | 1,012 |
+| `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 871 |
+
+Speeds are tok/s from one launch per card. Prefill on
+`ergo-mc-k8-compact-min` varies from run to run: its 17 uncached prompts of 8K
+tokens or more ran at 816 to 1,216 tok/s with a median of 851, and the 8K and
+32K figures above are two of the four fast runs. The same prompts on
+`ergo-mc-k8-compact-max` ran at 840 to 879, median 860. Every card restores
+the prefix cache exactly and passes the speculation lossless set 10/10.
 
 See [Amazon Ergo](../options.md#amazon-ergo) for accepted launch keys and
 defaults.
@@ -150,3 +163,4 @@ defaults.
 | Release | Date | Changes | Basic eval |
 | --- | --- | --- | --- |
 | v9 | pending | WIP launch through `./run.sh` and the gate kit cards | pending |
+| dev | 2026-12-13 | First Ergo cards: vendor MXFP4 (W4A8) and EXL3-K4-MC `k8-compact`, each on 1 and 2 RTX + 6 Sparks. All four miss the Quick KL bar and MXFP4 also misses the confident top-1 limit (see [Quality](#quality)). | <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" width="360" alt="Ergo (mxfp4-g32) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" width="360" alt="Ergo (mxfp4-g32) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
