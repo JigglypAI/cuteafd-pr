@@ -39,6 +39,12 @@ pub(crate) const fn staging_bytes(waves: usize, ranks: usize) -> usize {
     waves * EXPERTS * ranks * HIDDEN * 2
 }
 
+/// The host table index of routed `layer` (the Spark-served suffix starts at `first_served`).
+fn table_layer(layer: usize, first_served: usize, layers: usize) -> Result<usize> {
+    layer.checked_sub(first_served).filter(|&i| i < layers)
+        .with_context(|| format!("layer {layer} is not Spark-served in the reply-ref table"))
+}
+
 pub(crate) struct ReplyRefCombine<'a> {
     device: Device<'a>,
     gather: ReplyRefGather<'a>,
@@ -142,8 +148,8 @@ impl<'a> ReplyRefCombine<'a> {
     /// `ids` stays unmodified until the lane's combine of this unit (the next RouteQuant into it
     /// is ordered after that combine).
     pub(crate) unsafe fn gather(&mut self, slot: usize, ids: Buffer, live: usize, layer: usize) -> Result<()> {
-        let index = layer.checked_sub(self.first_served).filter(|&i| i < self.layers)
-            .with_context(|| format!("layer {layer} is not Spark-served in the reply-ref table"))?;
+        let index = table_layer(layer, self.first_served, self.layers)?;
+        ensure!(live > 0, "reply-ref gather needs live rows");
         let staging = self.slot_view(slot)?;
         let library = self.device.library;
         let side = self.side.raw;
@@ -196,5 +202,15 @@ mod tests {
         assert_eq!(staging_bytes(3, 6), 72 << 20);
         assert_eq!(staging_bytes(3, 4), 48 << 20);
         assert_eq!(staging_bytes(3, 8), 96 << 20);
+    }
+
+    #[test]
+    fn table_layers_are_the_spark_served_suffix() {
+        // Ergo: layer 0 dense, 1..=onboarded on the RTX, the rest Spark-served.
+        assert_eq!(table_layer(1, 1, 63).unwrap(), 0);
+        assert_eq!(table_layer(63, 1, 63).unwrap(), 62);
+        assert_eq!(table_layer(9, 9, 55).unwrap(), 0);
+        assert!(table_layer(8, 9, 55).is_err(), "an onboarded layer has no directions");
+        assert!(table_layer(64, 9, 55).is_err());
     }
 }
