@@ -76,6 +76,14 @@ fn exact_count(reply: &Value) -> Result<u64> {
     reply["input_tokens"].as_u64().context("count endpoint omitted input_tokens")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ChatMode {
+    Normal,
+    Cold,
+    Diagnostic,
+    AdmissionReceipt,
+}
+
 impl Client {
     pub fn new(base: &str, token: Option<String>, cancel: Arc<AtomicBool>) -> Self {
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10))
@@ -366,7 +374,7 @@ impl Client {
                     .context("remote benchmark probe response");
             }
         }
-        self.chat_inner(body, probe, false, false)
+        self.chat_inner(body, probe, ChatMode::Normal)
     }
 
     /// A streamed cold chat completion (no prefix-cache lookup or retention) on
@@ -376,16 +384,23 @@ impl Client {
     /// same streaming measurement path.
     pub fn chat_cold(&self, body: Value) -> Result<Chat> {
         if self.local_probes {
-            return self.chat_inner(body, Some(ProbeSpec { cold: true, ..Default::default() }), false, false);
+            return self.chat_inner(body, Some(ProbeSpec { cold: true, ..Default::default() }), ChatMode::Normal);
         }
-        self.chat_inner(body, None, false, true)
+        self.chat_inner(body, None, ChatMode::Cold)
     }
 
     pub(crate) fn chat_diagnostic(&self, body: Value) -> Result<Chat> {
-        self.chat_inner(body, None, true, false)
+        self.chat_inner(body, None, ChatMode::Diagnostic)
     }
 
-    fn chat_inner(&self, mut body: Value, probe: Option<ProbeSpec>, capture_choices: bool, cold_header: bool) -> Result<Chat> {
+    /// Observe admission without changing cache or speculation policy. A remote
+    /// probe would use the serialized probe endpoint and invalidate concurrency.
+    pub(crate) fn chat_with_receipt(&self, body: Value) -> Result<Chat> {
+        anyhow::ensure!(self.local_probes, "admission receipts need the in-server client");
+        self.chat_inner(body, Some(ProbeSpec::default()), ChatMode::AdmissionReceipt)
+    }
+
+    fn chat_inner(&self, mut body: Value, probe: Option<ProbeSpec>, mode: ChatMode) -> Result<Chat> {
         self.check()?;
         crate::request::validate(&self.configuration, &body)?;
         body["model"] = json!(self.model);
@@ -396,7 +411,7 @@ impl Client {
         if let Some(token) = &self.token {
             request = request.set(BENCH_HEADER, token);
         }
-        if cold_header {
+        if mode == ChatMode::Cold {
             request = request.set(COLD_HEADER, "1");
         }
         let registered = probe.map(|spec| probe::registry().register(spec));
@@ -421,7 +436,14 @@ impl Client {
         let (mut first, mut last, mut reasoning_end) = (None::<f64>, None::<f64>, None::<f64>);
         let mut finish_reason = None;
         let mut tool_calls: Vec<Value> = Vec::new();
-        for line in BufReader::new(response.into_reader()).lines() {
+        let receipt = mode == ChatMode::AdmissionReceipt;
+        if receipt {
+            anyhow::ensure!(response.status() == 200 && response.content_type() == "text/event-stream",
+                "expected HTTP 200 event stream for admission receipt");
+        }
+        let mut lines = BufReader::new(response.into_reader()).lines();
+        let mut done = false;
+        while let Some(line) = lines.next() {
             if self.cancelled() {
                 // Dropping the reader closes the connection: the server stops this request.
                 return Err(Cancelled.into());
@@ -429,6 +451,13 @@ impl Client {
             let line = line.context("reading the event stream")?;
             let Some(data) = line.strip_prefix("data: ") else { continue };
             if data == "[DONE]" {
+                if receipt {
+                    anyhow::ensure!(lines.next().transpose()?.as_deref() == Some(""), "partial DONE event");
+                    for remaining in lines.by_ref() {
+                        anyhow::ensure!(remaining?.trim().is_empty(), "unexpected event after DONE");
+                    }
+                }
+                done = true;
                 break;
             }
             let at = started.elapsed().as_secs_f64();
@@ -440,7 +469,7 @@ impl Client {
                 chat.usage = usage.clone();
             }
             let Some(choice) = event["choices"].get(0) else { continue };
-            if capture_choices { chat.raw_choices.push(choice.clone()); }
+            if mode == ChatMode::Diagnostic { chat.raw_choices.push(choice.clone()); }
             let delta = &choice["delta"];
             let mut produced = false;
             if let Some(text) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
@@ -470,6 +499,7 @@ impl Client {
                 last.get_or_insert(at);
             }
         }
+        anyhow::ensure!(!receipt || done, "event stream ended before DONE");
         let total = started.elapsed().as_secs_f64();
         let usage = &chat.usage;
         let number = |v: &Value| v.as_u64().unwrap_or(0);

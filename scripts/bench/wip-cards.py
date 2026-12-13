@@ -3592,7 +3592,8 @@ def summarize_job(job, exit_code):
         window = outcome.get('matched_panel_window')
         if job['entry'].get('matched_panel_window'):
             try:
-                measured, untimed = measured_prompt_hashes(text, window, report)
+                measured, untimed = measured_prompt_hashes(
+                    text, window, report, require_receipts=c64_receipts(job['entry']))
                 hashes = [h for wave in measured for h in wave]
                 row['measured_prompt_waves'] = measured
                 row['matched_panel_window'] = window
@@ -3777,7 +3778,33 @@ def matched_quick_quality_skip(control, candidate):
             'common_prompt_token_hashes': common}
 
 
-def measured_prompt_hashes(text, window, report):
+def c64_receipts(card):
+    return 'c64_receipts' in card.get('panel_config', {}).get('concurrency', {})
+
+
+def check_c64_receipts(point, warm, timed):
+    receipts = point['receipts']
+    if not isinstance(receipts, dict):
+        raise ValueError('missing C64 admission receipts')
+    rejects = receipts['http_queue_rejects']
+    if len(rejects) != 3 or len(set(rejects)) != 1 or type(rejects[0]) is not int:
+        raise ValueError('C64 HTTP queue counter changed')
+    if point['graph']['zero_captures'] is not True or point['warmup_graph']['available'] is not True:
+        raise ValueError('C64 graph intervals missing or timed captures observed')
+    if len(set(warm + timed)) != 128:
+        raise ValueError('duplicate C64 admissions')
+    for phase, logged in [('warmup', warm), ('timed', timed)]:
+        rows = receipts[phase]
+        if (not isinstance(rows, list) or len(rows) != 64
+                or any(row['stream'] != i or row['status'] != 200 for i, row in enumerate(rows))):
+            raise ValueError(f'incomplete C64 {phase} receipts')
+        ordered = [row['prompt_token_hash'] for row in rows]
+        if sorted(ordered) != sorted(logged):
+            raise ValueError(f'C64 {phase} admissions disagree with coordinator')
+    return ordered
+
+
+def measured_prompt_hashes(text, window, report, *, require_receipts=False):
     """Legacy servers lack per-request phase tags. The host brackets the run;
     the two measured panel protocols provide exact counts and order within it.
     Fail closed if a panel, an admission, or its timestamp is missing."""
@@ -3798,6 +3825,7 @@ def measured_prompt_hashes(text, window, report):
             raise ValueError('missing coordinator timestamp time zone')
         (inside if lo <= stamp.timestamp() <= hi else untimed).append(match[1])
     phases = []
+    receipts = {}
     for panel in report['panels']:
         name = panel['id']
         if name not in SCOPED_PANELS:
@@ -3818,14 +3846,22 @@ def measured_prompt_hashes(text, window, report):
                     if (type(c) is not int or c not in (1, 2, 4, 8, 16, 32, 64)
                             or point.get('errors') != 0 or point.get('prompts') != version or point.get('phase')):
                         raise ValueError('concurrency point is not a successful versioned distinct closed batch')
+                    if require_receipts or 'receipts' in point:
+                        if c != 64 or 'receipts' not in point:
+                            raise ValueError('expected only C64 points with receipts')
+                        receipts[len(phases)] = point
                     phases.append((c, c))
     if not phases or any(n <= 0 for _, n in phases) or sum(a + b for a, b in phases) != len(inside):
         raise ValueError(f'expected {sum(a + b for a, b in phases)} panel admissions, got {len(inside)}')
     measured, start = [], 0
-    for warm, timed in phases:
-        untimed.extend(inside[start:start + warm])
+    if require_receipts and not receipts:
+        raise ValueError('missing requested C64 panel')
+    for i, (warm, timed) in enumerate(phases):
+        prime = inside[start:start + warm]
+        untimed.extend(prime)
         start += warm
-        measured.append(sorted(inside[start:start + timed]))
+        wave = inside[start:start + timed]
+        measured.append(check_c64_receipts(receipts[i], prime, wave) if i in receipts else sorted(wave))
         start += timed
     return measured, untimed
 
@@ -6870,6 +6906,12 @@ def main():
         job['binary'] = resolve_binary(args.binary, arms[job['arm']], args.dry_run)
         if arm_env.get(job['arm']):
             job['arm_env'] = arm_env[job['arm']]
+        if c64_receipts(job['entry']):
+            if (job['entry']['panel_config']['concurrency'] != {'c64_receipts': True}
+                    or job['entry']['profile'] != 'panels:concurrency'
+                    or not scoped_panel_window(job['entry']) or not (args.matched_prompts or args.nonce_seed)):
+                parser.error('C64 receipts require only --panels concurrency with '
+                             '--matched-prompts or --nonce-seed and no external sweeps')
         if (args.matched_prompts or args.nonce_seed is not None) and scoped_panel_window(job['entry']):
             job['entry']['matched_panel_window'] = True
             save(Path(job['state']) / 'matrix.json', dict(build='wip-cards', entries=[job['entry']]))

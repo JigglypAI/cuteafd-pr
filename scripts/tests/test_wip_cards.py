@@ -675,6 +675,34 @@ def test_scoped_concurrency_matches_only_timed_versioned_wave(width, version):
         cards.measured_prompt_hashes(log, window, report)
 
 
+def test_c64_receipts_bind_both_phases_to_streams_and_coordinator():
+    hashes = [f'{i:016x}' for i in range(128)]
+    log = '\n'.join(f'2026-12-01T00:00:00Z matched benchmark prompt prompt_token_hash={h}'
+                    for h in hashes)
+    window = dict(prelude_path='server-v1', start_unix_s=1796083199, end_unix_s=1796083201)
+    point = dict(c=64, errors=0, prompts='distinct-v2',
+                 graph=dict(zero_captures=True), warmup_graph=dict(available=True))
+    report = dict(panels=[dict(id='concurrency', status='done', passes=[dict(points=[point])])])
+
+    def measure():
+        return cards.measured_prompt_hashes(log, window, report, require_receipts=True)
+
+    with pytest.raises(ValueError, match='with receipts'):
+        measure()
+    point['receipts'] = dict(http_queue_rejects=[5, 5, 5])
+    for phase, wave in [('warmup', hashes[:64]), ('timed', hashes[64:])]:
+        point['receipts'][phase] = [dict(stream=i, status=200, prompt_token_hash=h)
+                                    for i, h in enumerate(reversed(wave))]
+    assert measure() == ([hashes[64:][::-1]], hashes[:64])
+    point['graph']['zero_captures'] = False
+    with pytest.raises(ValueError, match='timed captures'):
+        measure()
+    point['graph']['zero_captures'] = True
+    point['receipts']['warmup'][0]['prompt_token_hash'] = hashes[64]
+    with pytest.raises(ValueError, match='warmup admissions'):
+        measure()
+
+
 # #550: CPU-only budget contracts. These are synthetic scheduling receipts,
 # not numerical model fixtures or performance/qualification evidence.
 def _budget_job(**entry):

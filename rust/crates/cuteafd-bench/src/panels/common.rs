@@ -102,7 +102,7 @@ fn send(client: &Client, bodies: Vec<(Value, Option<ProbeSpec>)>) -> Vec<Result<
     spawn_wave(client, bodies, |client, (body, probe)| client.chat(body, probe))
 }
 
-fn spawn_wave<T: Send>(
+pub(super) fn spawn_wave<T: Send>(
     client: &Client,
     items: Vec<T>,
     call: impl Fn(&Client, T) -> Result<Chat> + Sync,

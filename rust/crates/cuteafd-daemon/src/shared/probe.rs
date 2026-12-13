@@ -6,7 +6,7 @@
 use super::bms_seal::append_pieces;
 use super::token_io::DeviceLogits;
 use anyhow::Result;
-use cuteafd_api::openai::probe::Probe;
+use cuteafd_api::openai::probe::{prompt_token_hash, Probe};
 use cuteafd_ffi::NativeLibrary;
 use std::sync::Arc;
 
@@ -393,12 +393,6 @@ pub(crate) fn decode_row(library: &NativeLibrary, probe: &ProbeRef, logits: &Dev
         Ok(host) => p.row(position, &host),
         Err(error) => p.fail(format!("decode row: {error:#}")),
     }
-}
-
-fn prompt_token_hash(ids: &[u32]) -> u64 {
-    ids.iter().flat_map(|id| id.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// The evidence line for one admission. A prompt that re-renders model output
