@@ -1,18 +1,27 @@
-//! MC EXL3 routed experts on the `QwenMoe` recipe (#610): an MC quant's K4 routed experts
-//! run the shared EXL3 whole (1 RTX) and TP2 (2 RTX) executor the Qwen engine already uses
-//! for Qwen 3.8 Flash Next, from the installed `exl3-qwen4moe-*` package beside
-//! PROGRAMS.json. Every coordinator rank owns one packed weight arena over its whole layers
-//! or TP2 halves of the onboarded prefix and the package's workspace with its FP32 routed
-//! output, priced from the same manifests (`FITQ_PREFILL=int8` sizes a FITQ checkpoint's
-//! `m<capacity>-a8` prefill exports, t4/t6 and SyAv t2/t3 alike) and headers the executor
-//! binds. With Spark ranks (#614) the layers past the prefix run on the Spark workers,
-//! admitted by the shared Spark admission at startup, as GLM Flash and Flash Next do; the
-//! recipe charges only the coordinator's owners.
+//! MC EXL3 routed experts on the `QwenMoe` recipe (#610, #614, #691): an MC quant's K4
+//! routed experts run the shared EXL3 whole (1 RTX) and TP2 (2 RTX) executor on the
+//! coordinators' onboarded prefix and, with Spark ranks at an even world (1, 2 or 4; no
+//! compact storage), the shared EXL3 Spark worker on the remaining routed suffix.
+//!
+//! Coordinator ranks price one packed weight arena over `0..prefix` and the `rtx-tp{1,2}`
+//! package workspace with its FP32 routed output. Spark ranks price, over `prefix..layers`,
+//! one packed weight arena per rank (`PackedWeightRegions` / `WeightArenaLayout`), arena
+//! driver overhead, load-phase mount or push staging (`Phase::Load`), decode + prefill
+//! execution owners (`scratch`, BF16 ingress I/O, and per-unit route staging, sized from
+//! installed `tp<world>-rank<r>` SM121 manifests when present beside `PROGRAMS.json` or the
+//! sealed SM121 census, including `m<c>-a8` siblings under `FITQ_PREFILL=int8`), and worker
+//! RDMA transport (`SparkWorkingSet::rank_endpoints_io`).
 use super::super::experts::ExpertCandidate;
-use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Lifetime, Location,
-    ResolvedPlan};
+use super::{MountMode, PUSH_RING_STAGING_BYTES};
+use crate::placement::inventory::SparkLoadInventory;
+use crate::placement::planner::{
+    Activation, Allocation, ByteCurve, Component, ComponentKind, Contract, Device, Domain,
+    DriverPageTableModel, Lifetime, Location, Phase, ResolvedPlan,
+};
+use crate::placement::{SparkIoBytes, SparkWorkingSet};
 use crate::serving_capacity::WeightArenaLayout;
 use anyhow::{ensure, Context as _, Result};
+use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
 use cuteafd_core::memory_layout::{Category, MemoryKind};
 
 /// One coordinator rank's EXL3 routed owners: each routed layer's packed region and the
@@ -28,58 +37,371 @@ pub struct Exl3Rank {
 impl Exl3Rank {
     /// The packed weight arena of the onboarded `prefix` (layers `0..prefix`).
     pub fn arena(&self, rank: usize, prefix: usize) -> Result<WeightArenaLayout> {
-        ensure!((1..=self.regions.len()).contains(&prefix), "Qwen4 MoE EXL3 prefix {prefix} outside 1..={}",
-            self.regions.len());
+        ensure!(
+            (1..=self.regions.len()).contains(&prefix),
+            "Qwen4 MoE EXL3 prefix {prefix} outside 1..={}",
+            self.regions.len()
+        );
         let regions = self.regions[..prefix].to_vec();
-        WeightArenaLayout::new(crate::serving_capacity::expert_weight_arena_id("exl3", rank as i32, &regions)?, regions)
+        WeightArenaLayout::new(
+            crate::serving_capacity::expert_weight_arena_id("exl3", rank as i32, &regions)?,
+            regions,
+        )
     }
 }
 
-/// The EXL3 routed owners of every coordinator rank at one bound row capacity.
+/// One Spark rank's per-layer EXL3 arena extent and load-phase staging facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3SparkLayer {
+    pub name: String,
+    pub arena_bytes: usize,
+    pub mount_pinned_bytes: u64,
+    pub mount_read_scratch_bytes: u64,
+    pub push_validation_bytes: u64,
+}
+
+/// One Spark execution owner (`decode` or `prefill`) priced from SM121 manifests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3SparkOwner {
+    pub label: String,
+    pub scratch_bytes: u64,
+    pub io_bytes: u64,
+    /// Total pinned route staging across all buffered units of this owner.
+    pub route_staging_bytes: u64,
+}
+
+/// One Spark rank's EXL3 routed owners over the checkpoint's routed layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3SparkRank {
+    pub width: u32,
+    pub layers: Vec<Exl3SparkLayer>,
+    pub owners: Vec<Exl3SparkOwner>,
+    pub workspace: SparkWorkspaceBytes,
+}
+
+impl Exl3SparkRank {
+    /// Packed weight arena of the Spark suffix `prefix..layers`, identical to
+    /// `SparkAssignment::resident_from_catalog` (`PackedWeightRegions`).
+    pub fn arena(&self, rank: usize, prefix: usize) -> Result<WeightArenaLayout> {
+        ensure!(
+            prefix < self.layers.len(),
+            "Qwen4 MoE EXL3 Spark suffix {prefix}..{} is empty",
+            self.layers.len()
+        );
+        let regions: Vec<(String, usize)> = self.layers[prefix..]
+            .iter()
+            .map(|layer| (layer.name.clone(), layer.arena_bytes))
+            .collect();
+        WeightArenaLayout::new(format!("qwen4moe:exl3.spark{rank}.weights"), regions)
+    }
+
+    fn mount_staging(&self, prefix: usize) -> (u64, u64) {
+        self.layers[prefix..].iter().fold((0u64, 0u64), |(pinned, scratch), layer| {
+            (pinned.max(layer.mount_pinned_bytes), scratch.max(layer.mount_read_scratch_bytes))
+        })
+    }
+
+    fn push_validation(&self, prefix: usize) -> Result<u64> {
+        self.layers[prefix..].iter().try_fold(0u64, |sum, layer| {
+            sum.checked_add(layer.push_validation_bytes)
+                .context("Qwen4 MoE EXL3 Spark push validation overflow")
+        })
+    }
+}
+
+/// Priced Spark-side EXL3 routed owners across all ranks of an even Spark world (`1, 2, 4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3Spark {
+    pub prefill_rows: usize,
+    pub prefill_waves: usize,
+    pub decode_rows: usize,
+    pub mount_mode: MountMode,
+    pub fitq_prefill: crate::plan::fitq_prefill::Policy,
+    pub io: SparkIoBytes,
+    pub ranks: Vec<Exl3SparkRank>,
+}
+
+/// One admitted Spark rank's EXL3 routed owners extracted fail-closed from `ResolvedPlan`,
+/// reconciled 1-to-1 against `SparkAdmission` and live `ModelAdmissionResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedSparkExl3 {
+    pub rank: usize,
+    pub arena_id: String,
+    pub resident_bytes: u64,
+    pub layers: Vec<usize>,
+    pub workspace: SparkWorkspaceBytes,
+    pub io: SparkIoBytes,
+    pub driver_overhead_bytes: u64,
+    pub load_staging_bytes: u64,
+}
+
+/// The EXL3 routed owners of every coordinator rank (and optional Spark world) at one
+/// bound row capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: crate::Exl3Codebook,
     /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/t6 or t2/t3):
     /// with the codebook they name the exl3-qwen4moe package ([`Self::package`]).
     pub tiers: Vec<usize>,
-    /// The routed prefill policy the experts run: the requested one when the installed package
-    /// ships A8 prefill programs, else exact (`rtx_onboard::exl3_routed_prefill`).
+    /// The routed prefill policy the coordinator experts run: the requested one when the
+    /// installed package ships A8 prefill programs, else exact (`rtx_onboard::exl3_routed_prefill`).
     pub fitq_prefill: crate::plan::fitq_prefill::Policy,
     /// The bound capacity: `max(prefill unit rows, decode rows)`.
     pub rows: usize,
     pub layers: usize,
     pub ranks: Vec<Exl3Rank>,
+    /// Priced Spark-side EXL3 owners when `sparks > 0`; `None` for RTX-only layouts.
+    pub spark: Option<Exl3Spark>,
+}
+
+fn spark_location(rank: usize) -> Location {
+    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+}
+
+fn owner_label(owner: cuteafd_core::ExecutionOwner) -> String {
+    match owner {
+        cuteafd_core::ExecutionOwner::Decode(0) => "decode".into(),
+        cuteafd_core::ExecutionOwner::Decode(lane) => format!("decode{lane}"),
+        cuteafd_core::ExecutionOwner::Prefill => "prefill".into(),
+    }
 }
 
 impl Exl3Experts {
     /// The owners `gpus` coordinators hold for any onboarded prefix of `layers` routed layers of
     /// `catalog`'s EXL3 experts, sized from the package installed beside `manifest` (PROGRAMS.json).
-    pub fn read(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, layers: usize,
-        gpus: usize, rows: usize, fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<Self> {
+    pub fn read(
+        catalog: &crate::OfficialV41Catalog,
+        manifest: Option<&std::path::Path>,
+        layers: usize,
+        gpus: usize,
+        rows: usize,
+        fitq_prefill: crate::plan::fitq_prefill::Policy,
+    ) -> Result<Self> {
         let exl3 = catalog.exl3().context("Qwen4 MoE MC routed experts need EXL3 headers")?;
         let shape = catalog.routed_experts();
-        ensure!(shape.geometry()?.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
-            "Qwen4 MoE EXL3 experts must have the qwen4moe routed geometry");
-        ensure!((1..=2).contains(&gpus) && layers > 0 && shape.first_layer == 0 && layers <= shape.layers,
-            "Qwen4 MoE EXL3 experts need 1 or 2 RTX ranks over the routed prefix");
-        let fitq_prefill = crate::placement::rtx_onboard::exl3_routed_prefill(catalog, manifest, gpus, fitq_prefill)?;
-        let ranks = (0..gpus).map(|rank| -> Result<Exl3Rank> {
-            let regions = (0..layers).map(|layer| -> Result<(String, usize)> {
-                let name = if gpus == 1 { format!("BackboneFull {{ layer: {layer} }}.0") }
-                    else { format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0") };
-                Ok((name, exl3.residency(crate::V41Exl3Layer::Backbone(layer), gpus, rank)?.device_arena_layout()?.1))
-            }).collect::<Result<Vec<_>>>()?;
-            let workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest, rows as u64, gpus,
-                fitq_prefill)?;
-            Ok(Exl3Rank { regions, workspace })
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(Self { codebook: exl3.codebook(), tiers: exl3.decoder_tiers().to_vec(), fitq_prefill, rows, layers, ranks })
+        ensure!(
+            shape.geometry()?.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
+            "Qwen4 MoE EXL3 experts must have the qwen4moe routed geometry"
+        );
+        ensure!(
+            (1..=2).contains(&gpus) && layers > 0 && shape.first_layer == 0 && layers <= shape.layers,
+            "Qwen4 MoE EXL3 experts need 1 or 2 RTX ranks over the routed prefix"
+        );
+        let fitq_prefill = crate::placement::rtx_onboard::exl3_routed_prefill(
+            catalog,
+            manifest,
+            gpus,
+            fitq_prefill,
+        )?;
+        let ranks = (0..gpus)
+            .map(|rank| -> Result<Exl3Rank> {
+                let regions = (0..layers)
+                    .map(|layer| -> Result<(String, usize)> {
+                        let name = if gpus == 1 {
+                            format!("BackboneFull {{ layer: {layer} }}.0")
+                        } else {
+                            format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0")
+                        };
+                        Ok((
+                            name,
+                            exl3.residency(crate::V41Exl3Layer::Backbone(layer), gpus, rank)?
+                                .device_arena_layout()?
+                                .1,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let workspace = crate::placement::rtx_onboard::exl3_workspace(
+                    catalog,
+                    manifest,
+                    rows as u64,
+                    gpus,
+                    fitq_prefill,
+                )?;
+                Ok(Exl3Rank { regions, workspace })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            codebook: exl3.codebook(),
+            tiers: exl3.decoder_tiers().to_vec(),
+            fitq_prefill,
+            rows,
+            layers,
+            ranks,
+            spark: None,
+        })
+    }
+
+    /// Price Spark-side EXL3 routed owners across `sparks` GB10 ranks at an even world (1, 2 or 4).
+    /// When `sparks == 0`, leaves Spark owners unset. Refuses K2/K3 packages (#630) and uneven
+    /// worlds (TP3) by name via `spark_serving_recipe`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sparks(
+        mut self,
+        catalog: &crate::OfficialV41Catalog,
+        manifest: Option<&std::path::Path>,
+        sparks: usize,
+        prefill_rows: usize,
+        prefill_waves: usize,
+        decode_rows: usize,
+        mount_mode: MountMode,
+        requested_fitq_prefill: crate::plan::fitq_prefill::Policy,
+    ) -> Result<Self> {
+        if sparks == 0 {
+            self.spark = None;
+            return Ok(self);
+        }
+        let shape = catalog.routed_experts();
+        let geometry = shape.geometry()?;
+        ensure!(
+            geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE),
+            "Qwen4 MoE EXL3 Spark experts must have the qwen4moe routed geometry"
+        );
+        let package = self.package();
+        let recipe = crate::plan::experts::spark_serving_recipe(&package, shape.intermediate, sparks)
+            .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
+        ensure!(
+            recipe.stored_widths.len() == sparks
+                && recipe.rule == cuteafd_core::tp_units::UnitRule::Contiguous,
+            "Qwen4 MoE MC Spark experts require even contiguous worlds"
+        );
+        let bound_rows = prefill_rows.max(decode_rows);
+        ensure!(
+            bound_rows == self.rows,
+            "Qwen4 MoE EXL3 Spark bound rows ({bound_rows}) differ from coordinator rows ({})",
+            self.rows
+        );
+        let spark_fitq_prefill = if self.codebook == crate::Exl3Codebook::Fitq
+            && requested_fitq_prefill.routed()
+        {
+            crate::plan::fitq_prefill::Policy::Int8
+        } else {
+            crate::plan::fitq_prefill::Policy::Exact
+        };
+        let backend = crate::plan::spark_executions::SparkBackend::Exl3(
+            cuteafd_core::Exl3RowPolicy::for_geometry(geometry),
+        );
+        let executions = crate::plan::spark_executions::admit_family(
+            "qwen4_moe",
+            &backend.exports(),
+            Some(u32::try_from(decode_rows)?),
+            u64::try_from(bound_rows)?,
+            u64::try_from(prefill_waves)?,
+        )?;
+        let endpoint = cuteafd_core::SparkEndpoint {
+            ring_depth: None,
+            capacity: u32::try_from(bound_rows)?,
+            ingress: cuteafd_core::SparkIngress::Bf16,
+            partial_reply_bytes: None,
+        };
+        let rings = crate::plan::layout::spark_ring_geometry(1);
+        let core_rings = cuteafd_core::SparkRings {
+            max_frame_bytes: rings.max_frame_bytes,
+            depth: rings.depth,
+            slot_bytes: rings.slot_bytes,
+            alignment: rings.alignment,
+        };
+        let probe_working = SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: vec![0],
+            spark_ranks: sparks,
+            prefill_lanes: 1,
+        };
+        let io = probe_working.rank_endpoints_io(0, geometry, &[endpoint], core_rings)?;
+
+        let mut spark_ranks = Vec::with_capacity(sparks);
+        for rank in 0..sparks {
+            let width = u32::try_from(
+                *recipe
+                    .stored_widths
+                    .get(rank)
+                    .context("Qwen4 MoE EXL3 Spark rank outside recipe")?,
+            )?;
+            let mut layer_entries = Vec::with_capacity(self.layers);
+            for layer in 0..self.layers {
+                let plan = catalog.exl3_spark_residency(
+                    crate::V41Exl3Layer::Backbone(layer),
+                    sparks,
+                    rank,
+                )?;
+                ensure!(
+                    plan.intermediate == width as usize && plan.unit_map.is_none(),
+                    "Qwen4 MoE EXL3 Spark layer {layer} rank {rank} residency width ({}) differs from TP{sparks} width {width}",
+                    plan.intermediate
+                );
+                let arena_bytes = plan.device_arena_layout()?.1;
+                let load = SparkLoadInventory::exl3(catalog, std::slice::from_ref(&plan))?;
+                let marker_count = plan
+                    .loads
+                    .iter()
+                    .filter_map(|job| plan.trellis_marker(job).transpose())
+                    .collect::<Result<Vec<_>>>()?
+                    .len();
+                let push_validation_bytes = u64::try_from(marker_count)?
+                    .checked_mul(4)
+                    .context("Qwen4 MoE EXL3 Spark validation bytes overflow")?;
+                let name = if sparks == 1 {
+                    format!("BackboneFull {{ layer: {layer} }}.0")
+                } else {
+                    format!("BackboneTp{sparks} {{ layer: {layer}, rank: {rank} }}.0")
+                };
+                layer_entries.push(Exl3SparkLayer {
+                    name,
+                    arena_bytes,
+                    mount_pinned_bytes: load.pinned_staging_bytes(),
+                    mount_read_scratch_bytes: load.host_read_scratch_bytes(),
+                    push_validation_bytes,
+                });
+            }
+            let mut owners = Vec::new();
+            let workspace = executions
+                .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
+                    let bytes = crate::plan::layout::spark_slots::catalog_owner_bytes_with(
+                        catalog,
+                        "qwen4_moe",
+                        &probe_working,
+                        rank,
+                        extent,
+                        spark_fitq_prefill,
+                        manifest,
+                    )?;
+                    let route_staging_bytes = bytes
+                        .pinned_staging
+                        .checked_mul(u64::from(extent.buffered_units))
+                        .context("Qwen4 MoE EXL3 Spark route staging overflow")?;
+                    owners.push(Exl3SparkOwner {
+                        label: owner_label(extent.owner),
+                        scratch_bytes: bytes.scratch,
+                        io_bytes: bytes.io,
+                        route_staging_bytes,
+                    });
+                    Ok(bytes)
+                })?
+                .context("Qwen4 MoE EXL3 Spark workspace overflow")?;
+            spark_ranks.push(Exl3SparkRank {
+                width,
+                layers: layer_entries,
+                owners,
+                workspace,
+            });
+        }
+        self.spark = Some(Exl3Spark {
+            prefill_rows,
+            prefill_waves,
+            decode_rows,
+            mount_mode,
+            fitq_prefill: spark_fitq_prefill,
+            io,
+            ranks: spark_ranks,
+        });
+        Ok(self)
     }
 
     /// The routed package these experts run, as the planner names it (`qwen4moe:exl3-k<tiers>[-mul1|-fitq]`):
     /// the codebook and the routed width together, so K2/K3 never resolve to a K4 package.
     pub fn package(&self) -> String {
-        self.codebook.package_name("qwen4moe", &self.tiers).replacen("exl3-qwen4moe-", "qwen4moe:exl3-", 1)
+        self.codebook
+            .package_name("qwen4moe", &self.tiers)
+            .replacen("exl3-qwen4moe-", "qwen4moe:exl3-", 1)
     }
 
     fn workspace_id(rank: usize, name: &str) -> String {
@@ -87,50 +409,222 @@ impl Exl3Experts {
     }
 
     fn workspace_allocations(&self, rank: usize) -> Vec<Allocation> {
-        self.ranks[rank].workspace.iter().map(|(name, bytes)| Allocation::buffer(Self::workspace_id(rank, name),
-            Location::coordinator(rank as u8), *bytes, Lifetime::RESIDENT, Category::Experts,
-            "EXL3 routed workspace")).collect()
+        self.ranks[rank]
+            .workspace
+            .iter()
+            .map(|(name, bytes)| {
+                Allocation::buffer(
+                    Self::workspace_id(rank, name),
+                    Location::coordinator(rank as u8),
+                    *bytes,
+                    Lifetime::RESIDENT,
+                    Category::Experts,
+                    "EXL3 routed workspace",
+                )
+            })
+            .collect()
     }
 
-    /// The weight arena of the onboarded `prefix`, the workspace planes and their SM120 request
-    /// tails of every rank; an all-Spark prefix (0) holds no coordinator routed owner.
+    /// Coordinator owners for `0..prefix` (with SM120 request tails) and Spark-rank owners
+    /// for `prefix..layers` (weight arena, driver overhead, Load-phase mount/push staging,
+    /// decode + prefill execution owners, and RDMA/exchange transport).
     pub(super) fn extend(&self, c: &mut Contract, act: &Activation, prefix: usize) -> Result<()> {
-        if prefix == 0 {
+        let maximum = c.maximum_pages;
+        if prefix > 0 {
+            let mut owners = Vec::new();
+            for (rank, owner) in self.ranks.iter().enumerate() {
+                owners.extend(crate::placement::planner::weight_arena_components(
+                    &owner.arena(rank, prefix)?,
+                    Location::coordinator(rank as u8),
+                    Lifetime::RESIDENT,
+                    maximum,
+                    MemoryKind::Experts,
+                )?);
+                owners.extend(self.workspace_allocations(rank).into_iter().map(|allocation| {
+                    let bytes = allocation.bytes;
+                    Component::allocation(allocation, ByteCurve::fixed(bytes, maximum), false, maximum)
+                }));
+            }
+            crate::placement::planner::fixed_request_tails(&mut owners, maximum, &[])?;
+            for mut owner in owners {
+                owner.activation = act.clone();
+                c.components.push(owner);
+            }
+        }
+
+        let Some(spark) = &self.spark else {
+            return Ok(());
+        };
+        if prefix >= self.layers {
             return Ok(());
         }
-        let maximum = c.maximum_pages;
-        let mut owners = Vec::new();
-        for (rank, owner) in self.ranks.iter().enumerate() {
-            owners.extend(crate::placement::planner::weight_arena_components(&owner.arena(rank, prefix)?,
-                Location::coordinator(rank as u8), Lifetime::RESIDENT, maximum, MemoryKind::Experts)?);
-            owners.extend(self.workspace_allocations(rank).into_iter().map(|allocation| {
-                let bytes = allocation.bytes;
-                Component::allocation(allocation, ByteCurve::fixed(bytes, maximum), false, maximum)
-            }));
-        }
-        crate::placement::planner::fixed_request_tails(&mut owners, maximum, &[])?;
-        for mut owner in owners {
-            owner.activation = act.clone();
-            c.components.push(owner);
+        let load_life = Lifetime { first: Phase::Load, last: Phase::Load };
+        for (rank, owner) in spark.ranks.iter().enumerate() {
+            let location = spark_location(rank);
+            let arena = owner.arena(rank, prefix)?;
+            let arena_bytes = u64::try_from(arena.bytes())?;
+            let push_alloc = |c: &mut Contract,
+                              id: String,
+                              group: &str,
+                              category: Category,
+                              lifetime: Lifetime,
+                              bytes: u64| {
+                if bytes == 0 {
+                    return;
+                }
+                let alloc = Allocation::buffer(id, location, bytes, lifetime, category, group);
+                let mut comp =
+                    Component::allocation(alloc, ByteCurve::fixed(bytes, maximum), false, maximum);
+                comp.activation = act.clone();
+                c.components.push(comp);
+            };
+            // 1. Packed EXL3 weight arena (`Lifetime::RESIDENT`, Load..Growth).
+            push_alloc(
+                c,
+                arena.id().to_owned(),
+                "weight arena",
+                Category::Experts,
+                Lifetime::RESIDENT,
+                arena_bytes,
+            );
+            // 2. Arena driver page tables (`Lifetime::RESIDENT`, `Sm121Arena` 48 B / 4 KiB page,
+            // matching worker `spark_runtime_headroom` and preventing duplicate legacy rows in
+            // `charge_spark_runtime`).
+            if arena_bytes > 0 {
+                c.components.push(Component {
+                    activation: act.clone(),
+                    bytes: ByteCurve::fixed(arena_bytes, maximum),
+                    kind: ComponentKind::DriverPageTables {
+                        model: DriverPageTableModel::Sm121Arena,
+                        location,
+                        lifetime: Lifetime::RESIDENT,
+                        backing: arena.id().to_owned(),
+                    },
+                });
+            }
+            // 3. Load-phase staging (`Phase::Load` only; retired before serving).
+            match spark.mount_mode {
+                MountMode::DirectMount => {
+                    let (pinned, read_scratch) = owner.mount_staging(prefix);
+                    push_alloc(
+                        c,
+                        format!("qwen4moe:exl3.mount.target.spark{rank}.pinned"),
+                        "EXL3 Spark mount pinned staging",
+                        Category::Staging,
+                        load_life,
+                        pinned,
+                    );
+                    push_alloc(
+                        c,
+                        format!("qwen4moe:exl3.mount.target.spark{rank}.read_scratch"),
+                        "EXL3 Spark mount read scratch",
+                        Category::Staging,
+                        load_life,
+                        read_scratch,
+                    );
+                }
+                MountMode::PushGroup => {
+                    let validation = owner.push_validation(prefix)?;
+                    push_alloc(
+                        c,
+                        format!("qwen4moe:exl3.push.target.spark{rank}.ring"),
+                        "expert push receive ring",
+                        Category::Staging,
+                        load_life,
+                        PUSH_RING_STAGING_BYTES,
+                    );
+                    push_alloc(
+                        c,
+                        format!("qwen4moe:exl3.push.target.spark{rank}.validation"),
+                        "expert push validation",
+                        Category::Staging,
+                        load_life,
+                        validation,
+                    );
+                }
+            }
+            // 4. Serving execution owners (`Lifetime::TARGET`, PostTargetKv..Growth).
+            for slot in &owner.owners {
+                push_alloc(
+                    c,
+                    format!("qwen4moe:exl3.spark{rank}.{}.scratch", slot.label),
+                    "EXL3 Spark execution workspace",
+                    Category::Workspace,
+                    Lifetime::TARGET,
+                    slot.scratch_bytes,
+                );
+                push_alloc(
+                    c,
+                    format!("qwen4moe:exl3.spark{rank}.{}.io", slot.label),
+                    "EXL3 Spark execution I/O",
+                    Category::Transport,
+                    Lifetime::TARGET,
+                    slot.io_bytes,
+                );
+                push_alloc(
+                    c,
+                    format!("qwen4moe:exl3.spark{rank}.{}.route_staging", slot.label),
+                    "EXL3 Spark route staging",
+                    Category::Staging,
+                    Lifetime::TARGET,
+                    slot.route_staging_bytes,
+                );
+            }
+            // 5. Serving worker transport (`Lifetime::TARGET`, PostTargetKv..Growth).
+            for (suffix, group, bytes) in [
+                ("rdma-rings", "EXL3 Spark RDMA rings", spark.io.mapped_rings),
+                ("host-exchange", "EXL3 Spark host exchange", spark.io.host_exchange),
+                ("row-indices", "EXL3 Spark row indices", spark.io.row_indices),
+                ("endpoint-staging", "EXL3 Spark endpoint staging", spark.io.endpoint_staging),
+            ] {
+                push_alloc(
+                    c,
+                    format!("qwen4moe:exl3.spark{rank}.{suffix}"),
+                    group,
+                    Category::Transport,
+                    Lifetime::TARGET,
+                    bytes,
+                );
+            }
         }
         Ok(())
     }
 
-    /// Fail-closed: the solve charged exactly the admitted prefix's arenas and workspace planes,
-    /// once each. Returns the admitted candidate the runtime binds (its backend budget per rank
-    /// is the arena plus the package workspace, as the shared executor admits them); an
-    /// all-Spark prefix admits no coordinator routed owner.
+    /// Fail-closed: the solve charged exactly the admitted prefix's coordinator arenas and
+    /// workspace planes, once each. Returns the admitted candidate the runtime binds (its
+    /// backend budget per rank is the arena plus the package workspace, as the shared executor
+    /// admits them); an all-Spark prefix admits no coordinator routed owner.
     pub(super) fn admitted(&self, solved: &ResolvedPlan, prefix: usize) -> Result<ExpertCandidate> {
-        ensure!(prefix <= self.layers, "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers", self.layers);
+        ensure!(
+            prefix <= self.layers,
+            "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers",
+            self.layers
+        );
         if prefix == 0 {
-            return Ok(ExpertCandidate { layers: Vec::new(), arenas: Vec::new(), workspace: Vec::new(),
-                backend_bytes: vec![0; self.ranks.len()] });
+            return Ok(ExpertCandidate {
+                layers: Vec::new(),
+                arenas: Vec::new(),
+                workspace: Vec::new(),
+                backend_bytes: vec![0; self.ranks.len()],
+            });
         }
         let unique = |id: &str, location: Location| -> Result<u64> {
-            let owners: Vec<_> = solved.facts.allocations.iter().filter(|a| a.view.is_none() && a.id == id
-                && a.location == location && a.lifetime == Lifetime::RESIDENT).collect();
-            ensure!(owners.len() == 1, "Qwen4 MoE solved ledger expected 1 owner for {id} at {location:?}, found {}",
-                owners.len());
+            let owners: Vec<_> = solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| {
+                    a.view.is_none()
+                        && a.id == id
+                        && a.location == location
+                        && a.lifetime == Lifetime::RESIDENT
+                })
+                .collect();
+            ensure!(
+                owners.len() == 1,
+                "Qwen4 MoE solved ledger expected 1 owner for {id} at {location:?}, found {}",
+                owners.len()
+            );
             Ok(owners[0].bytes)
         };
         let mut arenas = Vec::with_capacity(self.ranks.len());
@@ -139,18 +633,246 @@ impl Exl3Experts {
         for (rank, owner) in self.ranks.iter().enumerate() {
             let location = Location::coordinator(rank as u8);
             let arena = owner.arena(rank, prefix)?;
-            ensure!(unique(arena.id(), location)? == arena.bytes() as u64,
-                "Qwen4 MoE EXL3 arena {} differs from its admitted backing", arena.id());
+            ensure!(
+                unique(arena.id(), location)? == arena.bytes() as u64,
+                "Qwen4 MoE EXL3 arena {} differs from its admitted backing",
+                arena.id()
+            );
             let mut bytes = arena.bytes() as u64;
             for allocation in self.workspace_allocations(rank) {
-                ensure!(unique(&allocation.id, location)? == allocation.bytes,
-                    "Qwen4 MoE EXL3 workspace {} differs from its admitted owner", allocation.id);
-                bytes = bytes.checked_add(allocation.bytes).context("Qwen4 MoE EXL3 backend overflow")?;
+                ensure!(
+                    unique(&allocation.id, location)? == allocation.bytes,
+                    "Qwen4 MoE EXL3 workspace {} differs from its admitted owner",
+                    allocation.id
+                );
+                bytes = bytes
+                    .checked_add(allocation.bytes)
+                    .context("Qwen4 MoE EXL3 backend overflow")?;
                 workspace.push(allocation);
             }
             backend_bytes.push(bytes);
             arenas.push((rank, arena));
         }
-        Ok(ExpertCandidate { layers: (0..prefix).collect(), arenas, workspace, backend_bytes })
+        Ok(ExpertCandidate {
+            layers: (0..prefix).collect(),
+            arenas,
+            workspace,
+            backend_bytes,
+        })
+    }
+
+    /// Fail-closed: verify every Spark rank's EXL3 weight arena, driver overhead, load staging,
+    /// execution owners (`decode` + `prefill`), and worker transport against `solved.facts`.
+    pub(super) fn admitted_spark(
+        &self,
+        solved: &ResolvedPlan,
+        prefix: usize,
+    ) -> Result<Vec<AdmittedSparkExl3>> {
+        ensure!(
+            prefix <= self.layers,
+            "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers",
+            self.layers
+        );
+        let Some(spark) = &self.spark else {
+            return Ok(Vec::new());
+        };
+        if prefix == self.layers {
+            let leaked = solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| {
+                    a.view.is_none()
+                        && matches!(a.location.device, Device::Spark(_))
+                        && a.id.starts_with("qwen4moe:exl3.")
+                })
+                .count();
+            let leaked_tables = solved
+                .facts
+                .driver_page_tables
+                .iter()
+                .filter(|m| {
+                    matches!(m.location.device, Device::Spark(_))
+                        && m.backing.starts_with("qwen4moe:exl3.")
+                })
+                .count();
+            ensure!(
+                leaked == 0 && leaked_tables == 0,
+                "Qwen4 MoE EXL3 fully-onboarded ledger unexpectedly retains {leaked} Spark owners and {leaked_tables} driver page tables"
+            );
+            return Ok(Vec::new());
+        }
+        let find_unique = |id: &str, location: Location, lifetime: Lifetime| -> Result<u64> {
+            let matches: Vec<_> = solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| {
+                    a.view.is_none() && a.id == id && a.location == location && a.lifetime == lifetime
+                })
+                .collect();
+            ensure!(
+                matches.len() == 1,
+                "Qwen4 MoE solved ledger expected 1 Spark EXL3 owner for {id} at {location:?}/{lifetime:?}, found {}",
+                matches.len()
+            );
+            Ok(matches[0].bytes)
+        };
+        let load_life = Lifetime { first: Phase::Load, last: Phase::Load };
+        let mut admitted = Vec::with_capacity(spark.ranks.len());
+        for (rank, owner) in spark.ranks.iter().enumerate() {
+            let location = spark_location(rank);
+            let arena = owner.arena(rank, prefix)?;
+            let expected_resident = u64::try_from(arena.bytes())?;
+            let resident_bytes = find_unique(arena.id(), location, Lifetime::RESIDENT)?;
+            ensure!(
+                resident_bytes == expected_resident,
+                "Qwen4 MoE EXL3 Spark rank {rank} arena bytes ({resident_bytes}) differ from {expected_resident}"
+            );
+            let expected_overhead =
+                cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(expected_resident);
+            if expected_resident > 0 {
+                let tables: Vec<_> = solved
+                    .facts
+                    .driver_page_tables
+                    .iter()
+                    .filter(|m| {
+                        m.location == location
+                            && m.lifetime == Lifetime::RESIDENT
+                            && m.model == DriverPageTableModel::Sm121Arena
+                            && m.backing == arena.id()
+                    })
+                    .collect();
+                ensure!(
+                    tables.len() == 1
+                        && tables[0].mapped_bytes == expected_resident
+                        && tables[0].bytes() == expected_overhead,
+                    "Qwen4 MoE EXL3 Spark rank {rank} driver page tables differ from admitted ledger"
+                );
+            }
+            let load_staging_bytes = match spark.mount_mode {
+                MountMode::DirectMount => {
+                    let (expected_pinned, expected_scratch) = owner.mount_staging(prefix);
+                    let pinned = if expected_pinned > 0 {
+                        find_unique(
+                            &format!("qwen4moe:exl3.mount.target.spark{rank}.pinned"),
+                            location,
+                            load_life,
+                        )?
+                    } else {
+                        0
+                    };
+                    let scratch = if expected_scratch > 0 {
+                        find_unique(
+                            &format!("qwen4moe:exl3.mount.target.spark{rank}.read_scratch"),
+                            location,
+                            load_life,
+                        )?
+                    } else {
+                        0
+                    };
+                    ensure!(
+                        pinned == expected_pinned && scratch == expected_scratch,
+                        "Qwen4 MoE EXL3 Spark rank {rank} mount staging differs from admission"
+                    );
+                    pinned
+                        .checked_add(scratch)
+                        .context("Qwen4 MoE EXL3 Spark mount staging overflow")?
+                }
+                MountMode::PushGroup => {
+                    let expected_validation = owner.push_validation(prefix)?;
+                    let ring = find_unique(
+                        &format!("qwen4moe:exl3.push.target.spark{rank}.ring"),
+                        location,
+                        load_life,
+                    )?;
+                    let validation = if expected_validation > 0 {
+                        find_unique(
+                            &format!("qwen4moe:exl3.push.target.spark{rank}.validation"),
+                            location,
+                            load_life,
+                        )?
+                    } else {
+                        0
+                    };
+                    ensure!(
+                        ring == PUSH_RING_STAGING_BYTES && validation == expected_validation,
+                        "Qwen4 MoE EXL3 Spark rank {rank} push staging differs from admission"
+                    );
+                    ring.checked_add(validation)
+                        .context("Qwen4 MoE EXL3 Spark push staging overflow")?
+                }
+            };
+            let mut device_bytes = 0u64;
+            let mut pinned_bytes = 0u64;
+            for slot in &owner.owners {
+                let scratch = find_unique(
+                    &format!("qwen4moe:exl3.spark{rank}.{}.scratch", slot.label),
+                    location,
+                    Lifetime::TARGET,
+                )?;
+                let io = find_unique(
+                    &format!("qwen4moe:exl3.spark{rank}.{}.io", slot.label),
+                    location,
+                    Lifetime::TARGET,
+                )?;
+                let staging = find_unique(
+                    &format!("qwen4moe:exl3.spark{rank}.{}.route_staging", slot.label),
+                    location,
+                    Lifetime::TARGET,
+                )?;
+                ensure!(
+                    scratch == slot.scratch_bytes
+                        && io == slot.io_bytes
+                        && staging == slot.route_staging_bytes,
+                    "Qwen4 MoE EXL3 Spark rank {rank} {} owner differs from admission",
+                    slot.label
+                );
+                device_bytes = device_bytes
+                    .checked_add(scratch)
+                    .and_then(|sum| sum.checked_add(io))
+                    .context("Qwen4 MoE EXL3 Spark workspace overflow")?;
+                pinned_bytes = pinned_bytes
+                    .checked_add(staging)
+                    .context("Qwen4 MoE EXL3 Spark route staging overflow")?;
+            }
+            ensure!(
+                device_bytes == owner.workspace.device_bytes
+                    && pinned_bytes == owner.workspace.pinned_bytes,
+                "Qwen4 MoE EXL3 Spark rank {rank} admitted execution owners ({device_bytes}, {pinned_bytes}) differ from priced ({}, {})",
+                owner.workspace.device_bytes,
+                owner.workspace.pinned_bytes
+            );
+            for (suffix, expected) in [
+                ("rdma-rings", spark.io.mapped_rings),
+                ("host-exchange", spark.io.host_exchange),
+                ("row-indices", spark.io.row_indices),
+                ("endpoint-staging", spark.io.endpoint_staging),
+            ] {
+                if expected == 0 {
+                    continue;
+                }
+                let actual = find_unique(
+                    &format!("qwen4moe:exl3.spark{rank}.{suffix}"),
+                    location,
+                    Lifetime::TARGET,
+                )?;
+                ensure!(
+                    actual == expected,
+                    "Qwen4 MoE EXL3 Spark rank {rank} {suffix} ({actual}) differs from {expected}"
+                );
+            }
+            admitted.push(AdmittedSparkExl3 {
+                rank,
+                arena_id: arena.id().to_owned(),
+                resident_bytes,
+                layers: (prefix..self.layers).collect(),
+                workspace: owner.workspace,
+                io: spark.io,
+                driver_overhead_bytes: expected_overhead,
+                load_staging_bytes,
+            });
+        }
+        Ok(admitted)
     }
 }

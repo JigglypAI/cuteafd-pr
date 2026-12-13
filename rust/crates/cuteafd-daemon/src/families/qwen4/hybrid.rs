@@ -409,14 +409,18 @@ impl Opened {
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
             let admission = if moe {
-                // Qwen4 MoE MC EXL3 Spark ranks (#614): the routed suffix of the selected view's
+                // Qwen4 MoE MC EXL3 Spark ranks (#614, #691): the routed suffix of the selected view's
                 // catalog on the exl3-qwen4moe Spark package (even worlds), BF16 rows in, owners at
-                // the coordinator's one bound capacity, bound to the probed worker sessions.
+                // the coordinator's one bound capacity, reconciled 1-to-1 against solver-priced Spark
+                // arenas/transport/execution owners and bound to the probed worker sessions.
                 let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
+                let spark = admitted.exl3_spark.as_ref()
+                    .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
                     &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
                         decode_rows)?, None)?;
+                let admission = bind_qwen4_moe_exl3_spark_admission(admission, spark, &working.spark_layers)?;
                 match &admitted.spark_sessions {
                     Some(sessions) => {
                         ensure!(sessions.len() == peers.len(), "Qwen4 MoE probed Spark session count ({}) differs \
@@ -620,6 +624,27 @@ fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader::serving_capaci
     shape.map_or(args.prefill_rows, |shape| shape.unit_rows as usize).max(engine::DECODE_ROWS)
 }
 
+fn bind_qwen4_moe_exl3_spark_admission(
+    admission: crate::shared::placement::SparkAdmission,
+    spark: &[cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedSparkExl3],
+    spark_layers: &[usize],
+) -> Result<crate::shared::placement::SparkAdmission> {
+    for (idx, rank) in spark.iter().enumerate() {
+        ensure!(
+            rank.rank == idx && rank.layers == spark_layers,
+            "Qwen4 MoE MC EXL3 Spark rank {idx} layers ({:?}) differ from admitted working set ({:?})",
+            rank.layers,
+            spark_layers
+        );
+    }
+    let expected_assignments: Vec<_> = spark
+        .iter()
+        .map(|rank| (rank.resident_bytes, rank.io))
+        .collect();
+    admission.verify_assignment_bytes(&expected_assignments)?;
+    admission.with_execution_owners(spark.iter().map(|rank| rank.workspace).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +833,176 @@ mod tests {
             assert_eq!(layout.reduction_bytes, rows * 2048 * 2);
             assert!(layout.exchange_slot_bytes >= layout.bytes.max(layout.partial_bytes));
         }
+        Ok(())
+    }
+
+    /// #691: Qwen4 MoE MC EXL3 Spark admission reconciles solver-priced Spark arenas, transport
+    /// I/O, and SM121 execution owners 1-to-1 with `SparkAdmission` and live GB10 receipts
+    /// (verified against the measured #614 `ostrich.log` TP2 numbers) and fails closed on drift.
+    #[test]
+    fn qwen4_moe_exl3_spark_admission_reconciles_with_solver_and_live_ostrich_receipt() -> Result<()> {
+        use cuteafd_core::expert_geometry::{
+            ExpertGeometry, ModelAdmissionResponse, RoutedSparkSlice, RuntimeSample, SparkRuntimeDetail,
+            SparkRuntimeInventory, SparkSlice,
+        };
+        use cuteafd_loader::{
+            placement::{
+                families::qwen4::moe_plan::{AdmittedSparkExl3, Exl3Experts, MountMode},
+                SparkWorkingSet,
+            },
+            plan::{
+                checkpoint::{CheckpointView, CoreView},
+                fitq_prefill::Policy,
+                spark_executions::SparkBackend,
+                testing,
+            },
+        };
+        let snap = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(snap.path(), "mcg", 4);
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        std::fs::write(&manifest, b"{}")?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, Policy::Exact)?;
+        let spark = experts.spark.as_ref().expect("priced Spark owners");
+        let spark_layers: Vec<usize> = (0..40).collect();
+        let working = SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: spark_layers.clone(),
+            spark_ranks: 2,
+            prefill_lanes: 1,
+        };
+        let backend = SparkBackend::for_catalog(&catalog)?;
+        let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
+        let make_admission = || -> Result<crate::shared::placement::SparkAdmission> {
+            crate::shared::placement::SparkAdmission::plan_view(
+                &view,
+                ExpertGeometry::QWEN4_MOE,
+                Some(&catalog),
+                &working,
+                2,
+                model.clone(),
+                None,
+            )
+        };
+        let admitted_ranks: Vec<AdmittedSparkExl3> = spark
+            .ranks
+            .iter()
+            .enumerate()
+            .map(|(rank, owner)| -> Result<_> {
+                let arena = owner.arena(rank, 0)?;
+                let resident_bytes = u64::try_from(arena.bytes())?;
+                Ok(AdmittedSparkExl3 {
+                    rank,
+                    arena_id: arena.id().to_owned(),
+                    layers: spark_layers.clone(),
+                    resident_bytes,
+                    driver_overhead_bytes: cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(
+                        resident_bytes,
+                    ),
+                    load_staging_bytes: 0,
+                    workspace: owner.workspace,
+                    io: spark.io,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let admission = bind_qwen4_moe_exl3_spark_admission(make_admission()?, &admitted_ranks, &spark_layers)?;
+
+        // Shifted equal-length layer range (same resident_bytes) must fail closed before selection.
+        let mut shifted = admitted_ranks.clone();
+        shifted[0].layers = (1..41).collect();
+        assert!(
+            bind_qwen4_moe_exl3_spark_admission(make_admission()?, &shifted, &spark_layers).is_err(),
+            "shifted equal-length layer range must fail closed"
+        );
+        // 1-byte resident drift must fail closed before selection.
+        let mut drifted = admitted_ranks.clone();
+        drifted[1].resident_bytes += 1;
+        assert!(bind_qwen4_moe_exl3_spark_admission(make_admission()?, &drifted, &spark_layers).is_err());
+
+        // Literal live GB10 #614 coordinator.log/ostrich.log TP2 receipt fields (zero circular
+        // copies from `admission.admitted()`):
+        const LIVE_RESIDENT_BYTES: u64 = 8_388_608_000;
+        const LIVE_WORKSPACE_BYTES: u64 = 189_455_088;
+        const LIVE_PINNED_BYTES: u64 = 532_480;
+        const LIVE_MAPPED_RINGS: u64 = 183_468_032;
+        const LIVE_HOST_EXCHANGE: u64 = 11_448_320;
+        const LIVE_ROW_INDICES: u64 = 11_008;
+        const LIVE_ENDPOINT_STAGING: u64 = 11_136;
+        assert_eq!(admitted_ranks[0].resident_bytes, LIVE_RESIDENT_BYTES);
+        assert_eq!(admitted_ranks[0].workspace.device_bytes, LIVE_WORKSPACE_BYTES);
+        assert_eq!(admitted_ranks[0].workspace.pinned_bytes, LIVE_PINNED_BYTES);
+        assert_eq!(spark.io.mapped_rings, LIVE_MAPPED_RINGS);
+        assert_eq!(spark.io.host_exchange, LIVE_HOST_EXCHANGE);
+        assert_eq!(spark.io.row_indices, LIVE_ROW_INDICES);
+        assert_eq!(spark.io.endpoint_staging, LIVE_ENDPOINT_STAGING);
+
+        let make_live_reports = |resident_bytes: u64, workspace_bytes: u64, pinned_bytes: u64| -> Vec<ModelAdmissionResponse> {
+            (0..2u32)
+                .map(|rank| ModelAdmissionResponse {
+                    rank,
+                    resident_bytes,
+                    slices: (0..40u32)
+                        .map(|layer| {
+                            RoutedSparkSlice::Legacy(SparkSlice {
+                                unit_map: None,
+                                layer,
+                                first: rank * 256,
+                                width: 256,
+                                stored_width: 256,
+                                tiers: vec![4, 5],
+                                projection_counts: vec![[256, 256, 256], [0, 0, 0]],
+                            })
+                        })
+                        .collect(),
+                    mapped_ring_bytes: LIVE_MAPPED_RINGS,
+                    host_exchange_bytes: LIVE_HOST_EXCHANGE,
+                    row_indices_bytes: LIVE_ROW_INDICES,
+                    runtime: SparkRuntimeInventory {
+                        sample: RuntimeSample {
+                            device: 0,
+                            arch: "sm_121".into(),
+                            sms: 48,
+                            driver: "13.0".into(),
+                            total_bytes: 130_594_156_544,
+                            free_bytes: 116_069_015_552,
+                            context_bytes: 8_090_367_248,
+                            module_bytes: 0,
+                        },
+                        workspace_bytes,
+                        pinned_workspace_bytes: pinned_bytes,
+                        detail: SparkRuntimeDetail::default(),
+                    },
+                    remote_engram: Default::default(),
+                })
+                .collect()
+        };
+
+        // Exact literal GB10 receipt reconciles cleanly.
+        admission.reconcile_for_test(&make_live_reports(
+            LIVE_RESIDENT_BYTES,
+            LIVE_WORKSPACE_BYTES,
+            LIVE_PINNED_BYTES,
+        ))?;
+        // 1-byte resident, workspace, or pinned drift fails closed.
+        assert!(admission.reconcile_for_test(&make_live_reports(
+            LIVE_RESIDENT_BYTES + 1,
+            LIVE_WORKSPACE_BYTES,
+            LIVE_PINNED_BYTES,
+        )).is_err());
+        assert!(admission.reconcile_for_test(&make_live_reports(
+            LIVE_RESIDENT_BYTES,
+            LIVE_WORKSPACE_BYTES + 1,
+            LIVE_PINNED_BYTES,
+        )).is_err());
+        assert!(admission.reconcile_for_test(&make_live_reports(
+            LIVE_RESIDENT_BYTES,
+            LIVE_WORKSPACE_BYTES,
+            LIVE_PINNED_BYTES + 1,
+        )).is_err());
         Ok(())
     }
 }

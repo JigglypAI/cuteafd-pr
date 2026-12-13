@@ -205,6 +205,19 @@ pub(crate) fn native_catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, fa
 pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &str,
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    catalog_owner_bytes_with(catalog, family, working, rank, extent,
+        crate::plan::fitq_prefill::Policy::default(), None)
+}
+
+/// Shared catalog-owner dispatch with explicit `fitq_prefill` policy and optional
+/// `PROGRAMS.json` manifest path. When an installed `tp<world>-rank<rank>` EXL3
+/// package exists beside `manifest`, reads and validates its capacity manifests via
+/// [`crate::placement::rtx_onboard::routed_capacity_manifest`]; otherwise reads and
+/// validates the sealed SM121 census row matching `(family, codebook, width, compact)`.
+pub(crate) fn catalog_owner_bytes_with(catalog: &crate::OfficialV41Catalog, family: &str,
+    working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
+    fitq_prefill: crate::plan::fitq_prefill::Policy, manifest: Option<&std::path::Path>)
+    -> anyhow::Result<cuteafd_core::OwnerBytes> {
     if catalog.exlr8_codec() == Some(crate::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         return crate::families::kimi_k3::spark::pmul_owner_bytes(extent, pmul_unit_limit(working, rank)?);
     }
@@ -222,7 +235,7 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     let package_family = match family {
         "glm5" => "glm", "glm5_flash" => "glmf", "kimi_k3" | "kimi_k31" => "kimik3",
         "muse_spark" => "muse", "mistral_large4" => "ml4", "deepseek_v4" => "dsv4p",
-        "hy4_flash" => "hy4f", "ernie55_flash" => "ernie55f",
+        "hy4_flash" => "hy4f", "ernie55_flash" => "ernie55f", "qwen4_moe" => "qwen4moe",
         other => other,
     };
     let exl3 = catalog.exl3().context("EXL3 worker needs its catalog")?;
@@ -232,9 +245,23 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     let recipe = super::super::experts::spark_recipe(
         &format!("{package_family}:exl3-k{tiers}{}", exl3.codebook().package_suffix()),
         geometry.intermediate as usize, working.spark_ranks)?;
-    let width = *recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?;
+    let width: u32 = (*recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?).try_into()?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
-    recorded_exl3_owner_bytes(rows, family, geometry, width.try_into()?, working.spark_ranks, compact, extent)
+    let codebook = exl3.codebook();
+    let decoder_tiers = exl3.decoder_tiers();
+    let layout = format!("tp{}-rank{rank}", working.spark_ranks);
+    if let Some(root) = crate::placement::rtx_onboard::exl3_layout_package(catalog, manifest, &layout)? {
+        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+        anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
+        let manifests = capacities.iter().map(|&cap|
+            crate::placement::rtx_onboard::routed_capacity_manifest(&root, codebook, cap, fitq_prefill)
+        ).collect::<anyhow::Result<Vec<_>>>()?;
+        validate_exl3_owner_manifests(&manifests, geometry, width, compact, Some(codebook),
+            Some(decoder_tiers), &capacities, fitq_prefill)?;
+        return exl3_owner_bytes_from_manifests(&manifests, geometry, width, working.spark_ranks, compact, extent);
+    }
+    recorded_exl3_owner_bytes_for(rows, family, geometry, width, working.spark_ranks, compact,
+        Some(codebook), Some(decoder_tiers), fitq_prefill, extent)
 }
 
 pub(crate) fn exl3_census() -> &'static [serde_json::Value] {
@@ -243,34 +270,127 @@ pub(crate) fn exl3_census() -> &'static [serde_json::Value] {
         .expect("bundled Spark owner census is valid JSON"))
 }
 
-pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
-    geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool, extent: cuteafd_core::OwnerExtent)
-    -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    let row = rows.iter().find(|row| row["family"] == family && row["format"] == "exl3"
-        && row["width"].as_u64() == Some(u64::from(width))
-        && row["compact"].as_bool().unwrap_or(false) == compact)
-        .with_context(|| format!("no EXL3 owner census for {family} width{width} compact={compact}"))?;
-    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
-    anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
-    let recorded = row["manifests"].as_array().context("EXL3 census manifests absent")?;
-    let manifests = capacities.iter().map(|&capacity| recorded.iter()
-        .find(|manifest| manifest["capacity"].as_u64() == Some(u64::from(capacity)))
-        .cloned().with_context(|| format!("EXL3 census lacks width{width}/m{capacity}")))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    anyhow::ensure!(manifests.iter().all(|manifest| manifest["hidden"].as_u64() == Some(u64::from(geometry.hidden))
-        && manifest["experts"].as_u64() == Some(u64::from(geometry.experts))
-        && manifest["top_k"].as_u64() == Some(u64::from(geometry.topk))), "EXL3 census/checkpoint geometry mismatch");
-    let fp32_reply = geometry.fp32_combined_reply();
-    if fp32_reply {
+fn select_recorded_exl3_manifests(
+    rows: &[serde_json::Value],
+    family: &str,
+    geometry: cuteafd_core::ExpertGeometry,
+    width: u32,
+    compact: bool,
+    codebook: Option<crate::Exl3Codebook>,
+    capacities: &[u32],
+    fitq_prefill: crate::plan::fitq_prefill::Policy,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let matches_shape = |row: &&serde_json::Value| {
+        row["family"] == family
+            && row["format"] == "exl3"
+            && row["width"].as_u64() == Some(u64::from(width))
+            && row["compact"].as_bool().unwrap_or(false) == compact
+    };
+    let keyed_by_codebook = rows.iter().filter(matches_shape).any(|row| row.get("codebook").is_some());
+    let row = if keyed_by_codebook {
+        let cb = codebook.with_context(|| format!(
+            "EXL3 owner census for {family} width{width} compact={compact} requires an explicit codebook"
+        ))?;
+        rows.iter().find(|row| matches_shape(row) && row["codebook"] == cb.marker())
+            .with_context(|| format!(
+                "no EXL3 owner census for {family} {} width{width} compact={compact}",
+                cb.marker()
+            ))?
+    } else {
+        rows.iter().find(matches_shape)
+            .with_context(|| format!("no EXL3 owner census for {family} width{width} compact={compact}"))?
+    };
+    let a16_pool = row["manifests"].as_array().context("EXL3 census manifests absent")?;
+    let a8_pool = row.get("a8_manifests").and_then(serde_json::Value::as_array);
+    capacities.iter().map(|&capacity| {
+        let a8 = codebook.is_some_and(|cb| fitq_prefill.routed_a8(cb, capacity));
+        let pool = if a8 {
+            a8_pool.with_context(|| format!(
+                "EXL3 census lacks FITQ WS A8 siblings for {family} width{width}; set FITQ_PREFILL=exact"
+            ))?
+        } else {
+            a16_pool
+        };
+        pool.iter()
+            .find(|manifest| manifest["capacity"].as_u64() == Some(u64::from(capacity)))
+            .cloned()
+            .with_context(|| format!(
+                "EXL3 census lacks {family} width{width}/m{capacity}{}",
+                if a8 { "-a8" } else { "" }
+            ))
+    }).collect()
+}
+
+fn validate_exl3_owner_manifests(
+    manifests: &[serde_json::Value],
+    geometry: cuteafd_core::ExpertGeometry,
+    width: u32,
+    compact: bool,
+    codebook: Option<crate::Exl3Codebook>,
+    tiers: Option<&[usize]>,
+    capacities: &[u32],
+    fitq_prefill: crate::plan::fitq_prefill::Policy,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(manifests.len() == capacities.len(), "EXL3 retained manifests differ from owner extent");
+    anyhow::ensure!(
+        manifests.iter().zip(capacities).all(|(m, &cap)| {
+            m["capacity"].as_u64() == Some(u64::from(cap))
+                && m["hidden"].as_u64() == Some(u64::from(geometry.hidden))
+                && m["experts"].as_u64() == Some(u64::from(geometry.experts))
+                && m["top_k"].as_u64() == Some(u64::from(geometry.topk))
+        }),
+        "EXL3 census/checkpoint geometry mismatch"
+    );
+    if geometry.fp32_combined_reply() {
         anyhow::ensure!(manifests.iter().all(|m| m["compute"] == serde_json::json!([12, 1])
             && m["physical_sms"] == 48 && m["sms"] == 48 && m["intermediate"] == width
             && m["activation"] == "situ" && m["output_dtype"] == "fp32" && m["codebook"] == "mul1"
             && m["bits"] == serde_json::json!([4, 5]) && m.get("input_format").is_none_or(|v| v == "bf16")
             && (m["descriptor_rows"] == 7) == compact), "invalid ERNIE SM121 census");
+    } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE) {
+        for (m, &cap) in manifests.iter().zip(capacities) {
+            anyhow::ensure!(
+                m["compute"] == serde_json::json!([12, 1])
+                    && m["physical_sms"] == 48
+                    && m["sms"] == 48
+                    && m["intermediate"] == u64::from(width)
+                    && m["output_dtype"] == "bf16"
+                    && m.get("input_format").is_none_or(|v| v == "bf16")
+                    && m.get("activation").is_none_or(|v| v == "silu")
+                    && m.get("descriptor_rows").is_none_or(|v| v == 3)
+                    && !m["row_addresses"].as_bool().unwrap_or(false)
+                    && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
+                "invalid Qwen4 MoE SM121 EXL3 manifest for width{width}/m{cap}"
+            );
+            if let Some(cb) = codebook {
+                cb.check_aot_manifest(m)?;
+                let expected_a8 = fitq_prefill.routed_a8(cb, cap);
+                let recorded_a8 = crate::plan::fitq_prefill::manifest_a8(m)?;
+                anyhow::ensure!(
+                    recorded_a8 == expected_a8,
+                    "Qwen4 MoE SM121 EXL3 manifest {} width{width}/m{cap} activations ({}) differ from expected {}",
+                    cb.marker(),
+                    if recorded_a8 { "a8" } else { "a16" },
+                    if expected_a8 { "a8" } else { "a16" },
+                );
+            }
+        }
     }
-    let scratch = crate::serving_capacity::exl3_workspace_bytes(&manifests, !fp32_reply, Exl3Epilogue::Sum)?;
+    Ok(())
+}
+
+fn exl3_owner_bytes_from_manifests(
+    manifests: &[serde_json::Value],
+    geometry: cuteafd_core::ExpertGeometry,
+    width: u32,
+    world: usize,
+    compact: bool,
+    extent: cuteafd_core::OwnerExtent,
+) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let bf16_input = geometry.exl3_bf16_input();
+    let scratch = crate::serving_capacity::exl3_workspace_bytes(manifests, !bf16_input, Exl3Epilogue::Sum)?;
     let hidden = u64::from(geometry.hidden);
-    let input_row = if fp32_reply { hidden * 2 } else { hidden * 33 / 32 };
+    let input_row = if bf16_input { hidden * 2 } else { hidden * 33 / 32 };
     let io = u64::from(extent.capacity).checked_mul(input_row
         + u64::from(geometry.topk) * 8).context("EXL3 owner I/O overflow")?;
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io,
@@ -281,6 +401,43 @@ pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str
         bytes.pinned_staging += waves.1;
     }
     Ok(bytes)
+}
+
+pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
+    geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool, extent: cuteafd_core::OwnerExtent)
+    -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    recorded_exl3_owner_bytes_for(rows, family, geometry, width, world, compact,
+        None, None, crate::plan::fitq_prefill::Policy::Exact, extent)
+}
+
+pub(crate) fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: &str,
+    geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool,
+    codebook: Option<crate::Exl3Codebook>, tiers: Option<&[usize]>,
+    fitq_prefill: crate::plan::fitq_prefill::Policy, extent: cuteafd_core::OwnerExtent)
+    -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+    anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
+    let manifests = select_recorded_exl3_manifests(
+        rows, family, geometry, width, compact, codebook, &capacities, fitq_prefill,
+    )?;
+    validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
+    exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)
+}
+
+#[cfg(test)]
+pub(crate) fn recorded_exl3_manifests(
+    family: &str,
+    geometry: cuteafd_core::ExpertGeometry,
+    width: u32,
+    compact: bool,
+    codebook: crate::Exl3Codebook,
+    capacity: u32,
+    fitq_prefill: crate::plan::fitq_prefill::Policy,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(capacity as usize)?;
+    select_recorded_exl3_manifests(
+        exl3_census(), family, geometry, width, compact, Some(codebook), &capacities, fitq_prefill,
+    )
 }
 
 /// One native NVFP4 owner on the shared FP8-family worker: the installed
@@ -380,6 +537,12 @@ fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, compact
         // then each member's own partial epilogue.
         return compact_world.is_none() && geometry.hidden % 512 == 0
             && Exl3SegmentGeometry::qualified_partial(geometry, world, width as usize);
+    }
+    if geometry.exl3_bf16_input() {
+        // Non-FP32-reply BF16-ingress layouts (Qwen4 MoE) run ordinary scalar-row
+        // exports; `Exl3Worker::segments_directory_for_input` skips K32-wire and
+        // FITQ-decoded segment programs.
+        return false;
     }
     geometry.hidden % 512 == 0
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
@@ -1473,6 +1636,78 @@ mod tests {
             assert_eq!(exl3_segment_width(ExpertGeometry::MUSE_SPARK, world), None, "Muse TP{world}");
         }
         assert_eq!(exl3_segment_width(ExpertGeometry::ERGO, 4), None);
+        // Qwen4 MoE Spark ranks use BF16 ingress with BF16 replies; none merge waves.
+        for world in 1..=8 {
+            assert_eq!(exl3_segment_width(ExpertGeometry::QWEN4_MOE, world), None, "Qwen4 MoE TP{world}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
+        use crate::{plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy, testing}, Exl3Codebook};
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        // Live GB10 #614 ostrich.log (MCG K4, TP2 width 256, 3 x 2752 prefill, 64 decode):
+        // decode scratch=12_874_412 + io=266_240; prefill scratch=164_866_116 + io=11_448_320;
+        // total device=189_455_088, pinned=4_096 + 528_384 = 532_480.
+        let decode = OwnerExtent { owner: ExecutionOwner::Decode(0), capacity: 64, compiled: 80,
+            staging_rows: 64, buffered_units: 1 };
+        let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752,
+            staging_rows: 2752, buffered_units: 3 };
+        let rows = exl3_census();
+        let geom = ExpertGeometry::QWEN4_MOE;
+
+        // Shared `recorded_exl3_owner_bytes` without a codebook fails closed on codebook-keyed families.
+        assert!(recorded_exl3_owner_bytes(rows, "qwen4_moe", geom, 256, 2, false, prefill).is_err());
+
+        let dec_b = recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Policy::Exact, decode)?;
+        let pref_b = recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Policy::Exact, prefill)?;
+        assert_eq!((dec_b.scratch, dec_b.io, dec_b.pinned_staging), (12_874_412, 266_240, 4_096));
+        assert_eq!((pref_b.scratch, pref_b.io, pref_b.pinned_staging), (164_866_116, 11_448_320, 176_128));
+        assert_eq!(dec_b.scratch + dec_b.io + pref_b.scratch + pref_b.io, 189_455_088);
+        assert_eq!(dec_b.pinned_staging + 3 * pref_b.pinned_staging, 532_480);
+
+        // Shared `catalog_owner_bytes` and `catalog_owner_bytes_with` resolve the exact codebook row,
+        // BF16 ingress (io = capacity * (2*hidden + 8*topk)), and FITQ A8 vs A16 policy per world.
+        let expected_io_2752 = 2752u64 * (2 * 2048 + 8 * 8);
+        let expected_io_64 = 64u64 * (2 * 2048 + 8 * 8);
+        for (codebook, scratch_by_world, a8_by_world) in [
+            ("mcg", [(1usize, 198_682_692u64), (2, 164_866_116), (4, 147_957_828)],
+                [(1usize, 198_682_692u64), (2, 164_866_116), (4, 147_957_828)]),
+            ("mul1", [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)],
+                [(1, 198_682_692), (2, 164_866_116), (4, 147_957_828)]),
+            ("fitq", [(1, 198_722_628), (2, 164_971_076), (4, 148_344_900)],
+                [(1, 54_186_804), (2, 47_149_876), (4, 43_807_540)]),
+        ] {
+            let snap = tempfile::tempdir()?;
+            testing::write_qwen4_moe_mc_snapshot(snap.path(), codebook, 4);
+            let catalog = crate::read_expert_catalog_view(&CheckpointView::select(snap.path(), CoreView::Original)?)?;
+            for ((world, exact_scratch), (_, int8_scratch)) in scratch_by_world.into_iter().zip(a8_by_world) {
+                let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![0],
+                    spark_ranks: world, prefill_lanes: 1 };
+                // Default `catalog_owner_bytes` uses Policy::default() (Int8 for FITQ, A16 for MCG/MUL1).
+                let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
+                assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
+                    "{codebook} TP{world} default");
+                let exact_pref = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
+                    Policy::Exact, None)?;
+                assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
+                    "{codebook} TP{world} exact");
+                // Decode stays A16 under both policies with BF16 ingress I/O.
+                let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
+                let dec_exact = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
+                    Policy::Exact, None)?;
+                assert_eq!(dec_default, dec_exact, "{codebook} TP{world} decode");
+                assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
+            }
+        }
+        // K2/K3 tiers never resolve to the K4 SM121 census.
+        assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Fitq), Some(&[2, 3]), Policy::Int8, prefill).is_err());
+        assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
+            Some(Exl3Codebook::Mcg), Some(&[2, 3]), Policy::Exact, prefill).is_err());
         Ok(())
     }
 

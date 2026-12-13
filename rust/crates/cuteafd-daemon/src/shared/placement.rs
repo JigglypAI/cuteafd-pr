@@ -214,6 +214,48 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// Fail-closed check that `SparkAdmission`'s planned per-rank resident weight arenas and
+    /// transport I/O match the solver's admitted Spark owners before talking to the workers.
+    pub(crate) fn verify_assignment_bytes(
+        &self,
+        expected: &[(u64, cuteafd_loader::placement::SparkIoBytes)],
+    ) -> Result<()> {
+        ensure!(
+            expected.len() == self.assignments.len(),
+            "Spark admitted rank count ({}) differs from assignments ({})",
+            expected.len(),
+            self.assignments.len()
+        );
+        for (assignment, &(resident_bytes, io)) in self.assignments.iter().zip(expected) {
+            ensure!(
+                assignment.resident_bytes == resident_bytes
+                    && assignment.io.mapped_rings == io.mapped_rings
+                    && assignment.io.host_exchange == io.host_exchange
+                    && assignment.io.row_indices == io.row_indices
+                    && assignment.io.endpoint_staging == io.endpoint_staging,
+                "Spark rank {} planned assignment (resident={}, rings={}, exchange={}, row_indices={}, staging={}) \
+                 differs from solver admission (resident={}, rings={}, exchange={}, row_indices={}, staging={})",
+                assignment.rank,
+                assignment.resident_bytes,
+                assignment.io.mapped_rings,
+                assignment.io.host_exchange,
+                assignment.io.row_indices,
+                assignment.io.endpoint_staging,
+                resident_bytes,
+                io.mapped_rings,
+                io.host_exchange,
+                io.row_indices,
+                io.endpoint_staging,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconcile_for_test(&self, reports: &[ModelAdmissionResponse]) -> Result<()> {
+        self.reconcile(reports)
+    }
+
     pub(crate) fn with_expected_worker_sessions(mut self, sessions: Vec<u64>) -> Result<Self> {
         self.selection = self.selection.with_expected_worker_sessions(sessions)?;
         Ok(self)
