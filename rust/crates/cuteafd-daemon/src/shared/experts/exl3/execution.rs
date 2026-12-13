@@ -786,13 +786,16 @@ impl<'a> Exl3Workspace<'a> {
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
-    /// Same-capacity class banks over one arena planned from `shared` (one of
-    /// the banks): the shared scratch once, plus each bank's private storage.
+    /// Same-capacity class banks over one arena planned from `shared` (the
+    /// banks' widest shared buffers): that scratch once, plus each bank's
+    /// private storage.
     pub(crate) fn plan_banks(shared: &serde_json::Value, banks: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        let arena = Self::layout(std::slice::from_ref(shared), epilogue)?.values().map(|(bytes, _)| bytes).sum::<usize>();
-        banks.iter().try_fold(arena, |total, bank| {
-            let private = Self::plan_manifests(std::slice::from_ref(bank), format, epilogue)?.checked_sub(arena)
+        let scratch = |manifest: &serde_json::Value| -> Result<usize> {
+            Ok(Self::layout(std::slice::from_ref(manifest), epilogue)?.values().map(|(bytes, _)| bytes).sum())
+        };
+        banks.iter().try_fold(scratch(shared)?, |total, bank| {
+            let private = Self::plan_manifests(std::slice::from_ref(bank), format, epilogue)?.checked_sub(scratch(bank)?)
                 .context("EXL3 bank plan is smaller than its shared arena")?;
             total.checked_add(private).context("EXL3 bank workspace overflow")
         })

@@ -59,6 +59,19 @@ pub(crate) fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> R
     Ok(())
 }
 
+/// Each rank's Ling class banks when `tp` Sparks host `layers`; `None` for every
+/// other checkpoint. Only the EXL3 K4 quant has a Spark backend: official FP8
+/// Ling experts stay refused by the generic package recipe.
+pub(crate) fn ling_spark_banks(catalog: &OfficialV41Catalog, tp: usize, layers: &[usize])
+    -> Result<Option<Vec<cuteafd_loader::plan::experts::LingRankBanks>>> {
+    use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
+        plan::experts::{ling_bank_recipe, LingHome}};
+    let Some(cfg) = catalog.exl3().and_then(|manifest| manifest.ling3()) else { return Ok(None) };
+    let recipe = ling_bank_recipe(cfg, LingRoutedFormat::Exl3K45Mul1, LingHome::default(),
+        LingHome { world: tp, layers })?;
+    Ok(Some(recipe.ranks(LingRoutedRole::Spark).to_vec()))
+}
+
 pub(crate) fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[usize]) -> Result<()> {
     require_wire(world, catalog)?;
     if catalog.exlr8_codec().is_some() {
@@ -69,6 +82,7 @@ pub(crate) fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, lay
         return Ok(());
     }
     let tp = world.topology().tp() as usize;
+    if ling_spark_banks(catalog, tp, layers)?.is_some() { return Ok(()); }
     let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
         cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
     cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, layers)?;

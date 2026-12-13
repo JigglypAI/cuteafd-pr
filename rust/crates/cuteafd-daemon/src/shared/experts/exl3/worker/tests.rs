@@ -1125,13 +1125,39 @@ fn ling_banks_select_by_layer_at_fixed_m80_and_refuse_wider_sends() -> Result<()
 }
 
 #[test]
-fn ling_class_banks_share_one_workspace_only_when_their_buffers_match() -> Result<()> {
-    let manifest = |capacity: u64, bytes: u64, activation: &str| serde_json::json!({"capacity": capacity,
-        "activation": activation, "buffers": {"output": {"bytes": bytes, "dtype": "torch.bfloat16",
-            "allocation": "output", "zero_on_create": false}}});
-    let banks = [manifest(80, 655360, "silu"), manifest(80, 655360, "silu_post_clamp")];
-    assert_eq!(Exl3Worker::bank_workspace(&banks)?, &banks[0]);
-    for other in [manifest(80, 655361, "silu_post_clamp"), manifest(64, 655360, "silu_post_clamp")] {
+fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> {
+    // The TP4 m80 exports: FC1 planes scale with the bank's width, the output does not.
+    let manifest = |width: u64, activation: &str| serde_json::json!({"capacity": 80, "activation": activation,
+        "hidden": 4096, "trellis_lut": {"bytes": 1024}, "buffers": {
+            "output": {"bytes": 655360, "dtype": "torch.bfloat16", "allocation": "output", "zero_on_create": false},
+            "fc1": {"bytes": 640 * width * 4, "dtype": "torch.float16", "allocation": "fc1", "zero_on_create": false},
+            "workspace": {"bytes": 776, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}}});
+    let same = [manifest(256, "silu"), manifest(256, "silu_post_clamp")];
+    assert_eq!(Exl3Worker::bank_workspace(&same)?, same[0]);
+    let banks = [manifest(256, "silu"), manifest(256, "silu_post_clamp"), manifest(384, "silu"),
+        manifest(384, "silu_post_clamp")];
+    let shared = Exl3Worker::bank_workspace(&banks)?;
+    assert_eq!(shared["buffers"], banks[2]["buffers"]);
+    // The arena counts once at the widest width; every bank keeps its zeroed counters and LUT.
+    let plan = |banks: &[serde_json::Value]| -> Result<usize> {
+        Exl3Workspace::plan_banks(&Exl3Worker::bank_workspace(banks)?, banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)
+    };
+    let (arena, private) = (655360 + 640 * 384 * 4, 776 + 1024);
+    assert_eq!(plan(&banks)?, arena + 4 * private);
+    let reversed: Vec<_> = banks.iter().rev().cloned().collect();
+    assert_eq!(plan(&reversed)?, plan(&banks)?);
+    let changed = |name: &str, key: &str, value: serde_json::Value| {
+        let mut other = banks[1].clone();
+        other["buffers"][name][key] = value;
+        other
+    };
+    let mut capacity = banks[1].clone();
+    capacity["capacity"] = 64.into();
+    let mut extra = banks[1].clone();
+    extra["buffers"]["fc3"] = extra["buffers"]["fc1"].clone();
+    for other in [changed("fc1", "dtype", "torch.bfloat16".into()), changed("fc1", "allocation", "output".into()),
+        changed("workspace", "zero_on_create", false.into()), changed("fc1", "bytes", serde_json::Value::Null),
+        capacity, extra] {
         assert!(Exl3Worker::bank_workspace(&[banks[0].clone(), other]).is_err());
     }
     assert!(Exl3Worker::bank_workspace(&[]).is_err());

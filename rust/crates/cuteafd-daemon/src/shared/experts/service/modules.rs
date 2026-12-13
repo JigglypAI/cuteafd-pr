@@ -2,13 +2,16 @@
 use cuteafd_loader::plan::checkpoint::Exlr8Codec;
 use super::*;
 use crate::shared::experts::{
-    exl3::{execution::{Exl3Epilogue, Exl3Modules}, worker::Exl3Worker},
+    exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
     fp8::{self, Fp8Modules},
+    ling_banks::LingBankStore,
 };
+use cuteafd_loader::{families::ling3::routed::LingRoutedRole, plan::experts::LingRankBanks};
 
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
     Exl3(Option<Vec<Exl3Modules<'a>>>),
+    LingExl3(LingModules<'a>),
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
     ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
     Fp8(Option<Vec<Fp8Group>>),
@@ -17,6 +20,31 @@ pub(super) enum WarmModules<'a> {
     /// Qwen4 MoE warms nothing: its rank programs bind from the linked role table.
     Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
 }
+/// One Ling rank's authenticated class banks and their warmed modules, in
+/// `banks.required()` order; the first execution slot takes the modules.
+pub(super) struct LingModules<'a> {
+    pub store: LingBankStore,
+    pub banks: LingRankBanks,
+    pub modules: Option<Vec<Exl3Modules<'a>>>,
+}
+
+impl<'a> LingModules<'a> {
+    fn load(library: &'a NativeLibrary, config: &NativeExpertServiceConfig, banks: LingRankBanks) -> Result<Self> {
+        ensure!(config.exl3_aot_dir.is_none(), "Ling experts load from the role kit beside PROGRAMS.json, not --exl3-aot-dir");
+        ensure!(!cuteafd_core::spark_reply::requested().can_compress(), "Ling Spark class banks reply BF16 sums only");
+        let format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+        ensure!(format == Exl3InputFormat::Bf16, "Ling Spark class banks read BF16 rows only");
+        let manifest = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
+        let store = LingBankStore::open(&manifest, LingRoutedRole::Spark, &banks)?;
+        let modules = banks.required().iter().map(|&key| {
+            // SAFETY: the store authenticated this bank; no arenas or weights are allocated.
+            unsafe { Exl3Modules::load_sealed(library, store.exl3(key)?, format) }
+        }).collect::<Result<Vec<_>>>()?;
+        tracing::info!(rank = config.rank, banks = ?banks.required(), "Ling Spark class banks warmed");
+        Ok(Self { store, banks, modules: Some(modules) })
+    }
+}
+
 /// Code and immutable preflight for one homogeneous native group. The module
 /// phase validates every package before warming any of them or loading weights.
 pub(super) struct Fp8Group {
@@ -176,6 +204,11 @@ impl<'a> WarmModules<'a> {
             )?;
             return Ok(Self::ErgoMxfp4(programs));
         }
+        if let Some(banks) = crate::shared::spark_topology::ling_spark_banks(catalog, config.world,
+            &config.resident_layers(catalog.routed_experts().layers)?)? {
+            let banks = banks.into_iter().nth(config.rank).context("Ling bank table has no such rank")?;
+            return Ok(Self::LingExl3(LingModules::load(library, config, banks)?));
+        }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
         if partial_replies {
             let programs = programs.context("partial Spark replies require a program table")?;
@@ -280,6 +313,10 @@ impl<'a> WarmModules<'a> {
     pub(super) fn qwen4moe(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::Qwen4Moe(programs) => Ok(*programs),
             _ => anyhow::bail!("Qwen4 MoE module owner/backend mismatch") }
+    }
+    pub(super) fn ling_exl3(&mut self) -> Result<&mut LingModules<'a>> {
+        match self { Self::LingExl3(modules) => Ok(modules),
+            _ => anyhow::bail!("Ling EXL3 module owner/backend mismatch") }
     }
     pub(super) fn take_fp8(&mut self) -> Result<Vec<Fp8Group>> {
         match self {

@@ -314,6 +314,11 @@ impl<'a> Weights<'a> {
                 Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
                     modules.ergo_exl3()?, library, weights, config.world, extent, remaining)?)
             }
+            Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ling_slice.is_some()) => {
+                let ling = modules.ling_exl3()?;
+                Execution::Exl3(Exl3Worker::with_banks(library, weights.clone(), &ling.banks, &ling.store,
+                    remaining, ling.modules.take())?)
+            }
             Self::Exl3(weights) => {
                 let execution = Exl3Worker::with_modules(
                     library,
@@ -934,11 +939,20 @@ pub(super) fn load_exl3<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig,
+    modules: &super::modules::WarmModules<'a>,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
     let ergo_grouped = super::modules::is_ergo_spark_grouped(catalog, config.world)?;
-    let workspace = if ergo && !ergo_grouped {
+    let workspace = if let super::modules::WarmModules::LingExl3(ling) = modules {
+        // Every owner runs the same fixed m80 banks; no capacity ladder or merged waves.
+        let device = Exl3Worker::plan_banks(&ling.banks, &ling.store, config.world)?.budget;
+        spark_execution_workspace(config, |_, _, staging_rows, _| {
+            let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
+                .context("EXL3 route staging overflow")?;
+            Ok((device, 0, staging))
+        })?
+    } else if ergo && !ergo_grouped {
         // The warmup already validated every required source-locked program.
         // Use the identical placement physical owner census, including the
         // entire F32 route plane.

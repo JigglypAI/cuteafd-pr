@@ -329,7 +329,7 @@ fn load_weights<'a>(
             modules.pmul1x()?.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)?, push),
         None => (),
     }
-    if catalog.exl3().is_some() { return backend::load_exl3(library, catalog, config, push); }
+    if catalog.exl3().is_some() { return backend::load_exl3(library, catalog, config, modules, push); }
     if ergo_mxfp4::is_checkpoint(catalog)? { return ergo_mxfp4::load(library, catalog, config, push); }
     if catalog.fp8().is_some() { return backend::load_fp8(library, catalog, config, modules.take_fp8()?, push); }
     log_spark_memory_if_enabled(library, config, "worker startup", None, None);
