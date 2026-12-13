@@ -12,6 +12,7 @@ pub(crate) mod ready;
 pub(crate) mod weights;
 pub(crate) mod core;
 pub(crate) mod execution;
+pub(crate) mod reply_ref;
 pub(crate) mod golden;
 pub(crate) mod serve;
 pub(crate) mod local;
