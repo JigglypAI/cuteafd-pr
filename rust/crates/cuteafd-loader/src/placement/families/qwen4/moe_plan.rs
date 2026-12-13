@@ -4279,7 +4279,8 @@ pub(crate) mod tests {
                     let live = model.selected_programs(&s, &expert, &core, rank)?;
                     assert_eq!(live.names.iter().filter(|n| !n.ends_with("_live")).collect::<Vec<_>>(),
                         exact.names.iter().collect::<Vec<_>>());
-                    assert_eq!(live.names.iter().filter(|n| n.ends_with("_live")).count(), 11);
+                    assert_eq!(live.names.iter().filter(|n| n.ends_with("_live")).count(), 12);
+                    assert!(live.names.iter().any(|name| name == "qwen4moe_hc_normed_live"));
                     assert!(live.names.contains(&format!("qwen4moe_sparse_gqa{}_m64_live", layout.program_suffix())));
                     assert!(live.names.iter().all(|n| !n.ends_with("_m128_live")));
                     eprintln!("rtx={rtx} rank={rank} layout={layout:?} exact={} live={} exact_code={} live_code={}",
