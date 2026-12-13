@@ -4,6 +4,8 @@ The CLI reports readiness only. A grouped seed runner must call
 dispatch_grouped_seed at each actual submission, after waiting for admission.
 Neither a successful preview nor an earlier submission authorizes another.
 """
+from functools import partial
+
 from .placement_groups import preflight
 
 
@@ -30,3 +32,32 @@ def dispatch_grouped_seed(policy_path, policy_sha256, attempt, report_paths, *, 
     """
     check_seed_gc(policy_path, policy_sha256, attempt, report_paths)
     return submit()
+
+
+def dispatch_rebuilds(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths,
+                      *, submit, verify_skips=False):
+    """Submit one synchronous operation per miss or required comparison.
+
+    Call only after admission. The injected operation must immediately submit
+    one job, honoring verify under the build lease, without internal retries.
+    Re-enter here on retry to replan from disk. No live submitter is provided.
+    """
+    from .placement_groups import store
+
+    jobs = tuple(jobs)
+    reports = tuple(report_paths)
+    plan = store.plan_reuse(root, jobs, receipts, verify_skips=verify_skips)
+    decisions = plan["decisions"]
+    if len({row["job_xxh128"] for row in decisions}) != len(jobs):
+        raise ValueError("duplicate placement group")
+    if any(row["action"] not in {"reuse", "build", "verify"} for row in decisions):
+        raise ValueError("blocked placement group")
+
+    submitted = {}
+    for job, row in zip(jobs, decisions, strict=True):
+        if row["action"] != "reuse":
+            submitted[row["job_xxh128"]] = dispatch_grouped_seed(
+                policy_path, policy_sha256, attempt, reports,
+                submit=partial(submit, job, verify=row["action"] == "verify"),
+            )
+    return submitted

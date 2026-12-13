@@ -2,6 +2,8 @@
 
 Run on each host under the GC account, then verify centrally, immediately
 before seeding. Use a fresh random 32-hex attempt ID shared across hosts.
+Run this same file with the same full policy and peerswarm.toml fleet on
+every host. A policy edit requires collecting a new complete report set.
 
     python3 preflight.py collect POLICY ATTEMPT > HOST.json
     python3 preflight.py verify POLICY ATTEMPT HOST.json ...
@@ -47,6 +49,8 @@ import sys
 import time
 import tomllib
 
+REPORT_SCHEMA = 7
+MAX_AGE = 300
 FEATURE = 'gc_placement_freeze_v1'
 PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libexec',
                                 '/bin', '/sbin', '/lib')))
@@ -613,10 +617,27 @@ def check_binary(compat, host):
             f'{host}: missing installed GC protection')
 
 
+def fleet_context(policy, attempt):
+    hosts = required_hosts()
+    require(type(policy) is dict and set(policy) == hosts, 'policy does not cover configured fleet')
+    require(type(attempt) is str and re.fullmatch('[0-9a-f]{32}', attempt), 'invalid attempt')
+    for rule in policy.values():
+        check_policy(rule)
+    # Bind the producer version and *all* host rules. Matching one host's
+    # rule alone would allow mixing observations from different audits.
+    return fingerprint(dict(collector=file_sha(Path(__file__)), policy=policy, attempt=attempt))
+
+
+def observation_context(fleet, host, started):
+    # Consistency check only. Reports still require trusted transport.
+    return fingerprint(dict(fleet=fleet, host=host, started=started))
+
+
 def collect(policy, attempt):
+    fleet = fleet_context(policy, attempt)
     host = socket.gethostname().split('.')[0]
+    require(host in policy, f'unexpected collector host {host}')
     rule = policy[host]
-    check_policy(rule)
     started = int(time.time())
     binary = Path(rule['binary'])
     installed = shutil.which('peerswarm')
@@ -626,6 +647,8 @@ def collect(policy, attempt):
     compat = load(run(str(binary), 'worker-compat', '--json', '--require-feature', FEATURE))
     check_binary(compat, host)
     sources = schedules(rule['extra_sources'], rule['non_gc_sha256'])
+    required = {'crontab', '--user', '--system', *rule['extra_sources']}
+    require(required <= sources.keys(), f'{host}: missing scheduler sources')
     inspect_commands(sources, rule)
     checkouts = {}
     for root in rule['checkouts']:
@@ -637,27 +660,26 @@ def collect(policy, attempt):
         require(files == GC_FILES, f'unprotected GC checkout {root}')
         checkouts[root] = files
     require(file_sha(binary) == sha, 'installed peerswarm changed during inspection')
-    return dict(schema=6, non_gc_count=len(rule['non_gc_sha256']), host=host, attempt=attempt,
-                started=started, policy=fingerprint(rule),
+    require(0 <= int(time.time()) - started <= MAX_AGE, f'{host}: stale collection')
+    return dict(schema=REPORT_SCHEMA, non_gc_count=len(rule['non_gc_sha256']), host=host, attempt=attempt,
+                started=started, context=observation_context(fleet, host, started),
                 sha256=sha, compat=compat, checkouts=checkouts, schedules_sha256=fingerprint(sources))
 
 
 def verify(policy, attempt, reports):
-    hosts = required_hosts()
-    require(type(policy) is dict and set(policy) == hosts, 'policy does not cover configured fleet')
-    require(re.fullmatch('[0-9a-f]{32}', attempt), 'invalid attempt')
-    remaining = hosts.copy()
+    fleet = fleet_context(policy, attempt)
+    remaining = set(policy)
     now = int(time.time())
     for report in reports:
         host = report['host']
         require(host in remaining, f'duplicate or unexpected host {host}')
         remaining.remove(host)
         rule = policy[host]
-        check_policy(rule)
-        require(type(report['schema']) is int and report['schema'] == 6
+        require(type(report['schema']) is int and report['schema'] == REPORT_SCHEMA
                 and type(report['non_gc_count']) is int and report['non_gc_count'] == len(rule['non_gc_sha256'])
-                and report['policy'] == fingerprint(rule) and report['attempt'] == attempt
-                and type(report['started']) is int and 0 <= now - report['started'] <= 300,
+                and report['attempt'] == attempt
+                and type(report['started']) is int and 0 <= now - report['started'] <= MAX_AGE
+                and report['context'] == observation_context(fleet, host, report['started']),
                 f'{host}: stale or mismatched observation')
         require(report['sha256'] == rule['sha256'], f'{host}: unapproved installed peerswarm')
         check_binary(report['compat'], host)

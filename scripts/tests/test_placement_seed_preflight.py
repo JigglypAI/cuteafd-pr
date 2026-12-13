@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,14 @@ from scripts.lib.placement_groups import preflight as gate
 
 ROOT = Path(__file__).resolve().parents[2]
 ATTEMPT = 'c' * 32
+
+
+def collect_fleet(policy, monkeypatch):
+    reports = []
+    for host in policy:
+        monkeypatch.setattr(gate.socket, 'gethostname', lambda host=host: host)
+        reports.append(gate.collect(policy, ATTEMPT))
+    return reports
 
 
 @pytest.fixture
@@ -21,7 +30,7 @@ def fleet(tmp_path, monkeypatch):
     for name in gate.GC_FILES:
         (checkout / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, checkout / name)
-    sources = {'crontab': f'@daily {binary} gc --apply\n@weekly {checkout}/scripts/dev/cache-gc'}
+    sources = {'--user': '', '--system': '', 'crontab': f'@daily {binary} gc --apply\n@weekly {checkout}/scripts/dev/cache-gc'}
     rule = dict(binary=str(binary), sha256=gate.file_sha(binary), checkouts=[str(checkout)],
                 extra_sources=[], non_gc_sha256={}, non_gc_targets={}, schedules_sha256=gate.fingerprint(sources))
     policy = {host: deepcopy(rule) for host in gate.required_hosts()}
@@ -33,13 +42,9 @@ def fleet(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gate, 'run', probe)
     monkeypatch.setattr(gate, 'schedules', lambda extra, pins: sources)
-    monkeypatch.setattr(gate.shutil, 'which', lambda _: str(binary))
+    monkeypatch.setattr(gate, 'shutil', SimpleNamespace(which=lambda _: str(binary)))
     monkeypatch.setattr(gate.time, 'time', lambda: 1000)
-    reports = []
-    for host in policy:
-        monkeypatch.setattr(gate.socket, 'gethostname', lambda host=host: host)
-        reports.append(gate.collect(policy, ATTEMPT))
-    return policy, reports
+    return policy, collect_fleet(policy, monkeypatch)
 
 
 def test_offline_cli(fleet, tmp_path, monkeypatch, capsys):
@@ -145,14 +150,17 @@ def test_nested_scheduled_launchers(fleet, tmp_path, monkeypatch):
     script = tmp_path / 'old/scripts/dev/cache-gc'
     inner.write_text(f'#!/usr/bin/env bash\nexec /usr/bin/env MODE=daily python3 "{script}" --dry-run\n')
     sources = {
+        '--user': '', '--system': '',
         '--system/daily.timer/job.service': f"[Service]\nExecStart=-/bin/sh -c 'exec {outer}'",
         'crontab': f'30 4 * * 6 /usr/bin/env bash {outer}',
         str(outer): outer.read_text(), str(inner): inner.read_text(),
     }
-    monkeypatch.setattr(gate, 'schedules', lambda extra, pins: sources)
-    rule = policy[reports[-1]['host']]
+    original = gate.schedules
+    host = reports[-1]['host']
+    monkeypatch.setattr(gate, 'schedules', lambda *args: sources if gate.socket.gethostname() == host else original(*args))
+    rule = policy[host]
     rule.update(extra_sources=[str(outer), str(inner)], schedules_sha256=gate.fingerprint(sources))
-    reports[-1] = gate.collect(policy, ATTEMPT)
+    reports = collect_fleet(policy, monkeypatch)
     gate.verify(policy, ATTEMPT, reports)
     sources[str(inner)] += '# drift\n'
     reports[-1] = gate.collect(policy, ATTEMPT)
@@ -194,7 +202,7 @@ def test_missing_or_indirect_scheduler_source(tmp_path, monkeypatch):
         gate.schedules([path], etc=tmp_path)
 
 
-@pytest.mark.parametrize('schema', [1, 2, 3, 4, 5])
+@pytest.mark.parametrize('schema', [1, 2, 3, 4, 5, 6])
 def test_reject_previous_collector(fleet, schema):
     policy, reports = fleet
     reports[-1]['schema'] = schema
@@ -217,19 +225,21 @@ def test_unresolved_scheduler_context(origin, config):
 def test_reviewed_stock_schedules(fleet, monkeypatch):
     monkeypatch.setattr(gate, 'package_file', lambda path: str(path) == '/usr/lib/apt/apt.systemd.daily')
     policy, reports = fleet
-    rule = policy[reports[-1]['host']]
+    host = reports[-1]['host']
+    rule = policy[host]
     stock = {
         '/etc/crontab': '17 * * * * root cd / && run-parts --report /etc/cron.hourly\n',
         '--system/apt-daily.timer/apt-daily.service':
             '[Unit]\nWants=network-online.target\n[Service]\nExecStart=/usr/lib/apt/apt.systemd.daily update\n',
     }
-    sources = {**stock, 'crontab': f"@daily {rule['binary']} gc --plan"}
-    monkeypatch.setattr(gate, 'schedules', lambda extra, pins: sources)
+    sources = {**stock, '--user': '', '--system': '', 'crontab': f"@daily {rule['binary']} gc --plan"}
+    original = gate.schedules
+    monkeypatch.setattr(gate, 'schedules', lambda *args: sources if gate.socket.gethostname() == host else original(*args))
     rule['schedules_sha256'] = gate.fingerprint(sources)
     with pytest.raises(ValueError, match='unresolved'):
         gate.collect(policy, ATTEMPT)
     rule['non_gc_sha256'] = {origin: gate.digest(text.encode()) for origin, text in stock.items()}
-    reports[-1] = gate.collect(policy, ATTEMPT)
+    reports = collect_fleet(policy, monkeypatch)
     gate.verify(policy, ATTEMPT, reports)
     assert reports[-1]['non_gc_count'] == len(stock)
     reports[-1]['non_gc_count'] = 0
@@ -594,16 +604,15 @@ N=$(($N + 1))
 
 
 @pytest.fixture
-def readiness_cli(fleet, tmp_path):
-    # Exercise the actual isolated entry point. The parent uses a frozen
-    # collector clock, so rebase observations onto the subprocess clock.
+def readiness_cli(fleet, tmp_path, monkeypatch):
+    # Produce fresh reports for the isolated CLI with its real wall clock.
     from datetime import datetime, timezone
     import subprocess
 
-    policy, reports = fleet
+    policy, _ = fleet
     now = int(datetime.now(timezone.utc).timestamp())
-    for report in reports:
-        report['started'] = now
+    monkeypatch.setattr(gate.time, 'time', lambda: now)
+    reports = collect_fleet(policy, monkeypatch)
     policy_path = tmp_path / 'policy.json'
     policy_path.write_text(json.dumps(policy))
     approved = gate.file_sha(policy_path)
@@ -745,3 +754,94 @@ def test_failed_submission_never_retries_without_rechecking(seed_inputs):
         dispatch_grouped_seed(*seed_inputs, submit=fail)
     with pytest.raises(FileNotFoundError):
         dispatch_grouped_seed(*seed_inputs, submit=lambda: pytest.fail('unexpected retry'))
+
+
+@pytest.mark.parametrize('failure', ['partial-policy', 'unexpected-host', 'invalid-attempt'])
+def test_producer_validates_fleet_before_probing(fleet, monkeypatch, failure):
+    policy, reports = fleet
+    attempt = ATTEMPT
+    monkeypatch.setattr(gate.shutil, 'which', lambda _: pytest.fail('unexpected installed binary lookup'))
+    if failure == 'partial-policy':
+        del policy[reports[0]['host']]
+    elif failure == 'unexpected-host':
+        monkeypatch.setattr(gate.socket, 'gethostname', lambda: 'unconfigured')
+    else:
+        attempt = 'not-an-attempt'
+    with pytest.raises(ValueError, match='configured fleet|collector host|invalid attempt'):
+        gate.collect(policy, attempt)
+
+
+@pytest.mark.parametrize('missing', ['crontab', '--system', '--user', '/opt/maintenance'])
+def test_producer_rejects_partial_inventory_even_if_digest_matches(fleet, monkeypatch, missing):
+    policy, reports = fleet
+    sources = {'crontab': '', '--system': '', '--user': '', '/opt/maintenance': '#!/bin/sh\ntrue'}
+    del sources[missing]
+    policy[reports[-1]['host']].update(extra_sources=['/opt/maintenance'], schedules_sha256=gate.fingerprint(sources))
+    monkeypatch.setattr(gate, 'schedules', lambda *args: sources)
+    with pytest.raises(ValueError, match='missing scheduler sources'):
+        gate.collect(policy, ATTEMPT)
+
+
+@pytest.mark.parametrize('finish', [999, 1301])
+def test_producer_refuses_expired_observation(fleet, monkeypatch, finish):
+    clock = iter([1000, finish])
+    monkeypatch.setattr(gate.time, 'time', lambda: next(clock))
+    with pytest.raises(ValueError, match='stale collection'):
+        gate.collect(fleet[0], ATTEMPT)
+
+
+def test_collect_cli_to_dispatch(fleet, tmp_path, monkeypatch, capsys):
+    from scripts.lib.placement_seed import dispatch_grouped_seed
+
+    policy, _ = fleet
+    source = tmp_path / 'policy.json'
+    source.write_text(json.dumps(policy))
+    paths = []
+    for host in sorted(policy):
+        monkeypatch.setattr(gate.socket, 'gethostname', lambda: host)
+        monkeypatch.setattr(sys, 'argv', ['preflight', 'collect', str(source), ATTEMPT])
+        gate.main()
+        path = tmp_path / f'{host}.json'
+        path.write_text(capsys.readouterr().out)
+        paths.append(path)
+    calls = []
+    inputs = source, gate.file_sha(source), ATTEMPT, paths
+    dispatch_grouped_seed(*inputs, submit=lambda: calls.append('complete'))
+    paths[-1].write_bytes(paths[0].read_bytes())
+    with pytest.raises(ValueError, match='duplicate'):
+        dispatch_grouped_seed(*inputs, submit=lambda: calls.append('duplicate'))
+    paths[-1].unlink()
+    with pytest.raises(FileNotFoundError):
+        dispatch_grouped_seed(*inputs, submit=lambda: calls.append('missing'))
+    assert calls == ['complete']
+
+
+@pytest.mark.parametrize('change', ['other-rule', 'rename', 'retime', 'reattempt', 'producer'])
+def test_report_context_cannot_be_transplanted(seed_inputs, monkeypatch, tmp_path, change):
+    from scripts.lib.placement_seed import dispatch_grouped_seed
+
+    policy_path, sha, attempt, paths = seed_inputs
+    report = gate.load(paths[-1].read_bytes())
+    if change == 'other-rule':
+        # Same local rule and attempt, but collected under a different fleet policy.
+        policy = gate.load(policy_path.read_bytes())
+        policy[paths[0].stem]['sha256'] = 'f' * 64
+        report = gate.collect(policy, attempt)
+    elif change == 'rename':
+        report = gate.load(paths[0].read_bytes())
+        report['host'] = paths[-1].stem
+    elif change == 'retime':
+        report['started'] -= 1
+    elif change == 'reattempt':
+        report = gate.collect(gate.load(policy_path.read_bytes()), 'a' * 32)
+        report['attempt'] = attempt
+    else:
+        producer = tmp_path / 'different-collector.py'
+        producer.write_bytes(Path(gate.__file__).read_bytes() + b'\n')
+        with monkeypatch.context() as patch:
+            patch.setattr(gate, '__file__', str(producer))
+            patch.setattr(gate, 'required_hosts', lambda: {p.stem for p in paths})
+            report = gate.collect(gate.load(policy_path.read_bytes()), attempt)
+    paths[-1].write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='mismatched observation'):
+        dispatch_grouped_seed(policy_path, sha, attempt, paths, submit=lambda: pytest.fail('unexpected submission'))
