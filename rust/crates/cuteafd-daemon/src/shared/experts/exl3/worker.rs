@@ -94,10 +94,23 @@ impl RouteDump {
         for weight in weights {
             self.writer.write_all(&weight.to_le_bytes())?;
         }
-        if self.remaining == 0 {
-            self.writer.flush()?;
-        }
+        // A stopped worker container is killed without dropping this writer.
+        self.writer.flush()?;
         Ok(())
+    }
+
+    /// Records `request`'s routes before the worker merges, defers or runs it, so
+    /// every path a unit can take is captured, in request order. A debug capture
+    /// never fails a request: an error ends the capture.
+    fn capture(dump: &mut Option<Self>, request: &BackboneRequest<'_>, topk: usize) {
+        let Some(writer) = dump.as_mut().filter(|writer| writer.remaining > 0) else { return };
+        let routes = request.rows() as usize * topk;
+        let (mut ids, mut weights) = (vec![0i32; routes], vec![0f32; routes]);
+        if let Err(error) = request.copy_routes_into(&mut ids, &mut weights)
+            .and_then(|()| writer.record(request.layer(), request.rows(), topk as u32, &ids, &weights)) {
+            tracing::warn!(%error, "EXL3 route dump stopped");
+            *dump = None;
+        }
     }
 }
 
@@ -1126,6 +1139,7 @@ impl<'a> Exl3Worker<'a> {
             ensure!(request.output_dtype() == ExpertV2Dtype::Bf16 && request.partial_plan()?.is_none(),
                 Exl3BankError::Reply(request.output_dtype()));
         }
+        RouteDump::capture(&mut self.route_dump, request, Self::topk());
         if self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
                 if self.stage(request, input, output, executor_id)? { return Ok(()) }
@@ -1337,19 +1351,6 @@ impl<'a> Exl3Worker<'a> {
                 upload_us=uploaded_us, enqueue_us=enqueued_us-uploaded_us,
                 wait_us=completed_us-enqueued_us, gpu_us, total_us=started.elapsed().as_micros() as u64,
                 "EXL3 worker execution");
-        }
-        if self.route_dump.is_some() {
-            let (layer, rows, topk) = (request.layer(), request.rows(), Self::topk() as u32);
-            let mut dump = self.route_dump.take();
-            let (ids, weights) = self.staged_view(slot, routes);
-            if let Some(writer) = &mut dump {
-                if let Err(error) = writer.record(layer, rows, topk, ids, weights) {
-                    // A debug capture never fails a request: stop capturing.
-                    tracing::warn!(%error, "EXL3 route dump stopped");
-                    dump = None;
-                }
-            }
-            self.route_dump = dump;
         }
         Ok(())
     }
