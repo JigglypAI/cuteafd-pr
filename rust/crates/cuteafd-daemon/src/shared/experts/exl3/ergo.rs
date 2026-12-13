@@ -359,7 +359,8 @@ pub(crate) struct ErgoRank<'a> {
     kernels: Vec<Exl3Rank<'a>>,
     gather: Exl3Route<'a>,
     scatter: Exl3Route<'a>,
-    partials: Vec<(PartialFormat, Exl3Partial<'a>)>,
+    /// One writer per admitted `(format, reference)` phase wire.
+    partials: Vec<Exl3Partial<'a>>,
     wire: Option<V41Exl3Wire<'a>>,
     scratch: Vec<DeviceAllocation<'a>>,
     route_tables: DeviceAllocation<'a>,
@@ -378,7 +379,7 @@ impl<'a> ErgoRank<'a> {
         programs: &'a Programs<'a>,
         world: usize,
         capacity: usize,
-        formats: &[PartialFormat],
+        formats: &[(PartialFormat, bool)],
     ) -> Result<()> {
         let native = cuteafd_loader::families::ergo::NativeSparkFormat::Exl3;
         ensure!(native.supports(world), "{}", native.refusal(world));
@@ -397,9 +398,9 @@ impl<'a> ErgoRank<'a> {
         for kind in [Exl3RouteKind::Gather, Exl3RouteKind::Scatter] {
             Exl3Route::load(programs, kind, exported(kind.program_name())?)?;
         }
-        for &format in formats {
-            let name = Exl3Partial::program_name(format, false)?;
-            Exl3Partial::load(programs, format, false, exported(&name)?)?;
+        for &(format, reference) in formats {
+            let name = Exl3Partial::program_name(format, reference)?;
+            Exl3Partial::load(programs, format, reference, exported(&name)?)?;
         }
         Ok(())
     }
@@ -410,7 +411,7 @@ impl<'a> ErgoRank<'a> {
         world: usize,
         capacity: usize,
         ingress: SparkIngress,
-        formats: &[PartialFormat],
+        formats: &[(PartialFormat, bool)],
         cta_limit: usize,
         budget: usize,
     ) -> Result<Self> {
@@ -452,13 +453,13 @@ impl<'a> ErgoRank<'a> {
             Exl3RouteKind::Scatter,
             read_capacity(Exl3RouteKind::Scatter.program_name())?,
         )?;
-        let mut partials = Vec::new();
-        for &format in formats {
-            if partials.iter().any(|(f, _)| *f == format) {
+        let mut partials: Vec<Exl3Partial<'a>> = Vec::new();
+        for &(format, reference) in formats {
+            if partials.iter().any(|p| (p.format(), p.reference()) == (format, reference)) {
                 continue;
             }
-            let compiled = read_capacity(&Exl3Partial::program_name(format, false)?)?;
-            partials.push((format, Exl3Partial::load(programs, format, false, compiled)?));
+            let compiled = read_capacity(&Exl3Partial::program_name(format, reference)?)?;
+            partials.push(Exl3Partial::load(programs, format, reference, compiled)?);
         }
         let largest = *widths.last().context("Ergo rank widths empty")?;
         let extents = exl3_rank_scratch_extents(largest, capacity)?;
@@ -571,9 +572,15 @@ impl<'a> ErgoRank<'a> {
         input: Buffer,
         output: Buffer,
         format: PartialFormat,
+        q: Option<Buffer>,
         stream: *mut c_void,
     ) -> Result<()> {
         let rows = groups.rows();
+        let partial = self
+            .partials
+            .iter()
+            .find(|p| (p.format(), p.reference()) == (format, q.is_some()))
+            .context("Ergo reply wire not admitted")?;
         ensure!(
             layer.weights.layout.world == self.world && rows <= self.capacity,
             "Ergo rank layer/world/live extent mismatch"
@@ -585,14 +592,9 @@ impl<'a> ErgoRank<'a> {
                     output.flags,
                     0 | cuteafd_ffi::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST
                 )
-                && output.bytes >= rows * TOPK * format.row_bytes(),
+                && output.bytes >= rows * TOPK * partial.record_bytes(),
             "Ergo rank output/input device/extent contract violated"
         );
-        let partial = self
-            .partials
-            .iter()
-            .find(|(f, _)| *f == format)
-            .context("Ergo reply format not admitted")?;
         let x = if let Some(wire) = &self.wire {
             let bytes = rows * HIDDEN * 33 / 32;
             ensure!(
@@ -697,7 +699,7 @@ impl<'a> ErgoRank<'a> {
         // Restored F32 rank output: Exl3Partial's rotated=false program writes
         // only the selected phase's unweighted wire records. No double rotation.
         unsafe {
-            partial.1.launch(
+            partial.launch(
                 &Exl3PartialBatch {
                     region_rows: rows,
                     rows,
@@ -707,7 +709,7 @@ impl<'a> ErgoRank<'a> {
                     ids,
                     expert_map: layer.expert_map,
                     row_map,
-                    q: None,
+                    q,
                     out: output,
                 },
                 stream,
@@ -731,6 +733,9 @@ pub(crate) struct SparkWorker<'w, 'a> {
     extent: cuteafd_core::OwnerExtent,
     reply: crate::families::ergo::operators::Reply,
     format: PartialFormat,
+    /// Per resident layer, its `[256][8192]` BF16 directions when this phase is referenced.
+    directions: Option<Vec<Buffer>>,
+    _table: Option<&'w super::reply_ref::DirectionTable<'a>>,
 }
 
 impl<'w, 'a> SparkWorker<'w, 'a> {
@@ -739,6 +744,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         library: &'a NativeLibrary,
         weights: &'w [Exl3Weights<'a>],
         phases: cuteafd_loader::families::ergo::replies::ErgoPhases,
+        table: Option<&'w super::reply_ref::DirectionTable<'a>>,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
         admitted: usize,
@@ -750,13 +756,27 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
         let reply = crate::families::ergo::operators::Reply::spark(phases, prefill);
         let format = reply.native_format()?;
+        // A referenced phase sends every record against its layer's derived directions; the
+        // table covers exactly the resident layers, in order (contract C5: no table, no reference).
+        let directions = if reply.reference() {
+            ensure!(
+                cuteafd_core::ergo_spark_exl3_mode() == cuteafd_core::ErgoSparkExl3Mode::Rank,
+                "SPARK_REPLY_TRANSFORM=mean needs ERGO_SPARK_EXL3_MODE=rank (the grouped epilogue has no referenced writer)"
+            );
+            let table = table.context("a referenced Ergo phase needs this rank's derived directions")?;
+            ensure!(table.layers.len() == weights.len(), "reply-ref table covers {} layers, {} resident",
+                table.layers.len(), weights.len());
+            Some((0..weights.len()).map(|i| table.layer(i)).collect::<Result<Vec<_>>>()?)
+        } else {
+            None
+        };
         let rank = ErgoRank::load(
             programs,
             library,
             world,
             extent.capacity as usize,
             SparkIngress::Fp8K32,
-            &[format],
+            &[(format, reply.reference())],
             library
                 .sm_count()?
                 .checked_mul(4)
@@ -789,6 +809,8 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             extent,
             reply,
             format,
+            directions,
+            _table: table,
         })
     }
 
@@ -885,6 +907,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
                         input,
                         output,
                         self.format,
+                        self.directions.as_ref().map(|q| q[self.layer]),
                         self.stream.raw,
                     )
                 })

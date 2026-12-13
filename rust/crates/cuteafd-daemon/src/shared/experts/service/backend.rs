@@ -249,8 +249,9 @@ impl<'a> Weights<'a> {
                 .filter(|width| experts.iter().all(|group| group.module.info().slice == *width)),
         }
     }
-    pub(super) fn execution(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execution<'s>(
+        &'s self,
         library: &'a NativeLibrary,
         config: &NativeExpertServiceConfig,
         compiled: u32,
@@ -258,7 +259,8 @@ impl<'a> Weights<'a> {
         remaining: usize,
         modules: &mut super::modules::WarmModules<'a>,
         epilogue: Exl3Epilogue,
-    ) -> Result<Execution<'_, 'a>> {
+        directions: Option<&'s super::super::exl3::reply_ref::DirectionTable<'a>>,
+    ) -> Result<Execution<'s, 'a>> {
         let staged = match self { Self::Full(weights) => weights.first().is_some_and(|weight| !weight.is_nvfp4()),
             Self::Exlr8(_) | Self::Qwen4Moe(_) => true, _ => false };
         let remaining = if staged {
@@ -312,7 +314,8 @@ impl<'a> Weights<'a> {
             }
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ergo_unit_major) => {
                 Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
-                    modules.ergo_exl3()?, library, weights, config.ergo_replies()?, config.world, extent, remaining)?)
+                    modules.ergo_exl3()?, library, weights, config.ergo_replies()?, directions, config.world, extent,
+                    remaining)?)
             }
             Self::Exl3(weights) => {
                 let execution = Exl3Worker::with_modules(

@@ -1121,6 +1121,37 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let released = library.release_sync_h2d_staging()?;
     tracing::info!(released_bytes = released, "released load-time pinned upload staging");
     census.sample("before_retained_arenas", Some(&library))?;
+    // RFC #573: a referenced phase derives this rank's reply directions once, after the down
+    // weights are resident and before any execution owner, from the package's sidecar.
+    let derived = (|| -> Result<_> {
+        let (super::backend::Weights::Exl3(resident), Some(phases)) = (&weights, config.ergo_replies) else {
+            return Ok(None);
+        };
+        if !phases.reference() {
+            return Ok(None);
+        }
+        let sidecar = cuteafd_loader::families::ergo::reply_ref::Sidecar::open_view(&view)?
+            .context("SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar")?;
+        let programs = programs.as_ref().context("reply-ref derivation needs the image's PROGRAMS.json")?;
+        let started = std::time::Instant::now();
+        let table = {
+            let _memory_scope = cuteafd_ffi::memory_ledger::scope("reply-ref/q");
+            crate::shared::experts::exl3::reply_ref::derive(programs, &library, resident, &sidecar, config.world)?
+        };
+        tracing::info!(rank = config.rank, seconds = started.elapsed().as_secs_f64(), "reply-ref derivation");
+        Ok(Some(table))
+    })();
+    let directions = match derived {
+        Ok(directions) => directions,
+        Err(error) => {
+            let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+            return Err(error);
+        }
+    };
+    // The resident table is charged against the admitted Spark budget (`reply-ref/q`).
+    let remaining = remaining.checked_sub(directions.as_ref().map_or(0, |table| table.host.len()))
+        .context("reply-ref directions exceed the admitted Spark budget")?;
+    census.sample("after_reply_ref_directions", Some(&library))?;
     let owners = config.model_admission.as_ref().context("Spark execution owners require model admission")?
         .executions.clone();
     owners.validate()?;
@@ -1145,7 +1176,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let _memory_scope = cuteafd_ffi::memory_ledger::scope(
                     if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
                 weights.execution(&library, &owner_config, extent.compiled, extent, budget, &mut modules,
-                    epilogue)?
+                    epilogue, directions.as_ref())?
             };
             execution.defer(usize::from(extent.buffered_units), extent.staging_rows as usize, extent.owner)?;
             execution.prepare_waves(extent)?;

@@ -157,8 +157,17 @@ impl<'a> WarmModules<'a> {
                     }).collect::<Result<Vec<_>>>()?;
                 return Ok(Self::Exl3(Some(modules)));
             }
+            let wires = [phases.prefill, phases.decode].map(|wire| -> Result<_> {
+                Ok((cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into())?, wire.reference))
+            }).into_iter().collect::<Result<Vec<_>>>()?;
             crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
-                config.capacity as usize, &formats)?;
+                config.capacity as usize, &wires)?;
+            if phases.reference() {
+                // The startup derivation's down programs, one per rank width.
+                for width in crate::shared::experts::exl3::ergo::widths(config.world)? {
+                    cuteafd_ffi::ergo::Exl3Down::load(programs, width)?;
+                }
+            }
             return Ok(Self::ErgoExl3(programs));
         }
         if super::ergo_mxfp4::is_checkpoint(catalog)? {
