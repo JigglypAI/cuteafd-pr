@@ -310,6 +310,7 @@ MERGE_INSTALLED_PLANNERS = (
     'plan::families::ling3::tests::installed_ling3_k4_package_min_and_max_layouts',
     # The pinned Ergo EXL3 K4 MC revision's reply-ref sidecar (#573).
     'plan::checkpoint::mc::family_tests::installed_ergo_mc_reply_ref_sidecar_at_pinned_revision',
+    'families::ergo::reply_ref::installed_tests::installed_ergo_sidecar_opens_dense_and_content_addressed',
 )
 INSTALLED_INPUT_TESTS = (
     *MERGE_INSTALLED_PLANNERS,

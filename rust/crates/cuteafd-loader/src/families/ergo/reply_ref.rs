@@ -1,0 +1,279 @@
+//! The reply-reference sidecar reader and the Spark rank's slice of it (RFC #573 section 3).
+//!
+//! A Spark rank derives its canonical directions `q_r = bf16(normalize(W_r m_h[U_r]))` at
+//! startup from the package's sidecar means and its own resident down weights. This module
+//! owns the checkpoint side of that: opening the sidecar against the manifest's `reply_ref`
+//! entry (payload sha256, metadata and geometry; refusals `SidecarDigest`, `UnknownSchema`,
+//! `SourceMismatch`), reading one layer's means and row counts, cutting a rank's input
+//! `m_h[U_r]` in ascending source-column order, and the content-addressed identity of the
+//! down weights the directions come from (`IdentityUnverified`).
+use crate::plan::checkpoint::{mc::ReplyRef, CheckpointView};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::spark_reply::ReplyTransformRefusal as Refusal;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+/// The identity mode of a verified, immutable snapshot (RFC #573 R3 section 6).
+pub const IDENTITY_CONTENT_ADDRESSED: &str = "content-addressed";
+
+#[derive(Debug, Clone)]
+struct Extent {
+    offset: u64,
+    bytes: u64,
+}
+
+/// An opened, verified sidecar.
+#[derive(Debug)]
+pub struct Sidecar {
+    path: PathBuf,
+    entry: ReplyRef,
+    data_start: u64,
+    tensors: BTreeMap<String, Extent>,
+}
+
+/// One routed layer's source down-input means `[experts, intermediate]` and natural row
+/// counts `[experts]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerMeans {
+    pub experts: usize,
+    pub intermediate: usize,
+    pub mean: Vec<f32>,
+    pub rows: Vec<i32>,
+}
+
+fn refuse(refusal: Refusal, detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(refusal).context(detail.to_string())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Sidecar {
+    /// Opens the view's sidecar. `Ok(None)` when the manifest has no `reply_ref` entry.
+    pub fn open_view(view: &CheckpointView) -> Result<Option<Self>> {
+        view.reply_ref().map(|entry| Self::open(view.snapshot(), entry)).transpose()
+    }
+
+    /// Opens and verifies `snapshot/entry.file`: the whole payload's sha256 against the
+    /// manifest, the `__metadata__` schema and source, and every covered layer's two
+    /// tensors at their exact dtype and shape.
+    pub fn open(snapshot: &Path, entry: &ReplyRef) -> Result<Self> {
+        let path = snapshot.join(&entry.file);
+        let mut file = File::open(&path).with_context(|| format!("opening reply_ref sidecar {}", path.display()))?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).with_context(|| format!("hashing {}", path.display()))?;
+        let digest = hex(&hash.finalize());
+        if digest != entry.sha256 {
+            return Err(refuse(Refusal::SidecarDigest,
+                format!("reply_ref sidecar sha256 {digest} differs from the manifest's {}", entry.sha256)));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut size = [0u8; 8];
+        file.read_exact(&mut size)?;
+        let header_bytes = u64::from_le_bytes(size);
+        ensure!(header_bytes <= 64 << 20, "reply_ref sidecar header of {header_bytes} B is implausible");
+        let mut header = vec![0u8; header_bytes as usize];
+        file.read_exact(&mut header)?;
+        let header: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&header).context("decoding the reply_ref sidecar header")?;
+        let metadata = header.get("__metadata__").and_then(|v| v.as_object())
+            .ok_or_else(|| refuse(Refusal::UnknownSchema, "reply_ref sidecar has no __metadata__"))?;
+        let field = |name: &str| metadata.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+        if field("schema") != entry.schema {
+            return Err(refuse(Refusal::UnknownSchema, format!("reply_ref sidecar schema {:?}", field("schema"))));
+        }
+        if field("source_repo") != entry.source.repo || field("source_revision") != entry.source.revision {
+            return Err(refuse(Refusal::SourceMismatch, format!("reply_ref sidecar source {}@{}",
+                field("source_repo"), field("source_revision"))));
+        }
+        let data_start = 8 + header_bytes;
+        let file_bytes = file.metadata()?.len();
+        let mut tensors = BTreeMap::new();
+        for &layer in &entry.layers {
+            let (mean, rows) = ReplyRef::tensor_names(layer);
+            for (name, dtype, shape) in [(mean, "F32", vec![entry.experts, entry.intermediate]),
+                (rows, "I32", vec![entry.experts])] {
+                let tensor = header.get(&name).ok_or_else(|| refuse(Refusal::SidecarDigest,
+                    format!("reply_ref sidecar lacks {name}")))?;
+                let actual_shape: Vec<usize> = serde_json::from_value(tensor["shape"].clone()).unwrap_or_default();
+                let offsets: Vec<u64> = serde_json::from_value(tensor["data_offsets"].clone()).unwrap_or_default();
+                let bytes = shape.iter().product::<usize>() as u64 * 4;
+                if tensor["dtype"] != dtype || actual_shape != shape || offsets.len() != 2
+                    || offsets[1].checked_sub(offsets[0]) != Some(bytes) || data_start + offsets[1] > file_bytes {
+                    return Err(refuse(Refusal::SidecarDigest, format!("reply_ref sidecar tensor {name} differs from \
+                        {dtype} {shape:?} (dtype {}, shape {actual_shape:?}, offsets {offsets:?})", tensor["dtype"])));
+                }
+                tensors.insert(name, Extent { offset: offsets[0], bytes });
+            }
+        }
+        Ok(Self { path, entry: entry.clone(), data_start, tensors })
+    }
+
+    pub fn entry(&self) -> &ReplyRef { &self.entry }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>> {
+        let extent = self.tensors.get(name).with_context(|| format!("reply_ref sidecar has no {name}"))?;
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.data_start + extent.offset))?;
+        let mut bytes = vec![0u8; extent.bytes as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// One covered layer's means and row counts.
+    pub fn layer(&self, layer: usize) -> Result<LayerMeans> {
+        ensure!(self.entry.covers(layer), "reply_ref sidecar does not cover layer {layer}");
+        let (mean, rows) = ReplyRef::tensor_names(layer);
+        let words = |bytes: Vec<u8>| bytes.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect::<Vec<_>>();
+        Ok(LayerMeans {
+            experts: self.entry.experts,
+            intermediate: self.entry.intermediate,
+            mean: words(self.read(&mean)?).into_iter().map(f32::from_le_bytes).collect(),
+            rows: words(self.read(&rows)?).into_iter().map(i32::from_le_bytes).collect(),
+        })
+    }
+}
+
+impl LayerMeans {
+    /// The rank's input `m_h[U_r]` for `expert`: the source columns of every owned unit
+    /// (`units`, unit indices of `unit_columns` columns, ascending), or the whole row when
+    /// the rank owns the expert outright (`None`).
+    pub fn rank_input(&self, expert: usize, units: Option<&[usize]>, unit_columns: usize) -> Result<Vec<f32>> {
+        ensure!(expert < self.experts, "reply_ref expert {expert} outside {}", self.experts);
+        let row = &self.mean[expert * self.intermediate..(expert + 1) * self.intermediate];
+        let Some(units) = units else { return Ok(row.to_vec()) };
+        ensure!(unit_columns > 0 && units.windows(2).all(|w| w[0] < w[1]), "reply_ref rank units must ascend");
+        let mut out = Vec::with_capacity(units.len() * unit_columns);
+        for &unit in units {
+            let columns = unit * unit_columns..(unit + 1) * unit_columns;
+            ensure!(columns.end <= self.intermediate, "reply_ref unit {unit} outside the intermediate width");
+            out.extend_from_slice(&row[columns]);
+        }
+        Ok(out)
+    }
+
+    /// Experts with fewer natural rows than `min_rows` (they need the weights-only fallback).
+    pub fn sparse(&self, min_rows: u32) -> Vec<usize> {
+        self.rows.iter().enumerate().filter(|(_, &r)| r < min_rows as i32).map(|(e, _)| e).collect()
+    }
+}
+
+/// The content-addressed identity of the expert shards holding `layers`' routed down
+/// projections: each shard must resolve, through the snapshot's symlink, to a blob named by
+/// its 64-hex LFS sha256 oid (the HF and SparkNest cache layout). The digest binds the view
+/// fingerprint, the snapshot revision directory name, the EXL3 codebook and every
+/// `(shard, oid)` in name order. A local or mutable snapshot raises `IdentityUnverified`.
+pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) -> Result<String> {
+    let weights = view.weight_map().ok_or_else(|| refuse(Refusal::IdentityUnverified, "the view has no weight index"))?;
+    let mut shards = std::collections::BTreeSet::new();
+    for &layer in layers {
+        let prefix = format!("layers.{layer}.feed_forward.experts.");
+        let down: Vec<&String> = weights.iter()
+            .filter(|(name, _)| name.strip_prefix(&prefix).is_some_and(|rest| rest.contains(".down_proj.")))
+            .map(|(_, shard)| shard).collect();
+        ensure!(!down.is_empty(), "layer {layer} has no routed down projection in the view index");
+        shards.extend(down.into_iter().cloned());
+    }
+    let snapshot = view.snapshot();
+    let revision = snapshot.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let mut hash = Sha256::new();
+    for part in ["cuteafd-reply-ref-weight-identity-v1", view.fingerprint(), revision, codebook] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    for shard in &shards {
+        let target = std::fs::read_link(snapshot.join(shard)).map_err(|e| refuse(Refusal::IdentityUnverified,
+            format!("{shard} is not a content-addressed snapshot link: {e}")))?;
+        let oid = target.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(refuse(Refusal::IdentityUnverified, format!("{shard} links to {target:?}, not a sha256 blob")));
+        }
+        for part in [shard.as_str(), oid] {
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer_means() -> LayerMeans {
+        LayerMeans { experts: 2, intermediate: 8, mean: (0..16).map(|v| v as f32).collect(), rows: vec![9, 3] }
+    }
+
+    #[test]
+    fn rank_input_takes_owned_units_in_source_column_order() -> Result<()> {
+        let means = layer_means();
+        assert_eq!(means.rank_input(1, None, 2)?, (8..16).map(|v| v as f32).collect::<Vec<_>>());
+        assert_eq!(means.rank_input(1, Some(&[0, 3]), 2)?, vec![8.0, 9.0, 14.0, 15.0]);
+        assert!(means.rank_input(1, Some(&[3, 0]), 2).is_err());
+        assert!(means.rank_input(1, Some(&[4]), 2).is_err());
+        assert!(means.rank_input(2, None, 2).is_err());
+        assert_eq!(means.sparse(8), vec![1]);
+        Ok(())
+    }
+
+    /// Linearity of the unit split: concatenating every rank's input over a world recovers
+    /// the full mean row for each expert exactly once.
+    #[test]
+    fn rank_inputs_partition_each_expert_row() -> Result<()> {
+        use cuteafd_core::tp_units::{RankUnits, UnitRule};
+        let intermediate = 4096;
+        let means = LayerMeans { experts: 4, intermediate, mean: (0..4 * intermediate).map(|v| v as f32).collect(), rows: vec![8; 4] };
+        for world in [1, 2, 4, 6, 7, 8] {
+            for layer in [1, 2, 63] {
+                let mut seen = vec![0u8; 4 * intermediate];
+                for rank in 0..world {
+                    let units = RankUnits::new(UnitRule::Rotated, 4, intermediate, 128, layer, world, rank).unwrap();
+                    for expert in 0..4 {
+                        for v in means.rank_input(expert, Some(&units.experts[expert]), 128)? {
+                            seen[v as usize] += 1;
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|&n| n == 1), "TP{world} layer {layer}");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod installed_tests {
+    use super::*;
+    use crate::plan::checkpoint::CoreView;
+
+    /// The pinned Ergo EXL3 K4 MC sidecar opens against its manifest on every view, every
+    /// expert of every layer has at least `min_rows` natural rows (so this cut's mean path
+    /// never needs the weights-only fallback), and the expert shards are content-addressed.
+    #[test]
+    fn installed_ergo_sidecar_opens_dense_and_content_addressed() -> Result<()> {
+        const REVISION: &str = "d3406adb334406347a1360670d5501c3f89fb84d";
+        let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").context("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")?;
+        let snapshot = crate::model_cache_dir(Path::new(&home), "wrldsuksgo2mars/Ergo-EXL3-K4-MC")
+            .join("snapshots").join(REVISION);
+        let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+        let sidecar = Sidecar::open_view(&view)?.context("no reply_ref")?;
+        let min_rows = sidecar.entry().min_rows;
+        for layer in [1, 19, 32, 63] {
+            let means = sidecar.layer(layer)?;
+            assert_eq!((means.mean.len(), means.rows.len()), (256 * 4096, 256));
+            assert!(means.sparse(min_rows).is_empty(), "layer {layer}");
+            assert!(means.mean.iter().all(|v| v.is_finite()));
+        }
+        let layers: Vec<usize> = (1..=63).collect();
+        let identity = weight_identity(&view, &layers, "mul1")?;
+        assert_eq!(identity, weight_identity(&view, &layers, "mul1")?);
+        assert_ne!(identity, weight_identity(&view, &layers[1..], "mul1")?);
+        Ok(())
+    }
+}
