@@ -95,7 +95,8 @@ def test_units_modules_and_roles_follow_the_config(adapter):
     prefix = "model.language_model.layers.5."
     assert adapter.role(prefix + "eh_proj.weight") == "native" and adapter.role(prefix + "enorm.weight") == "native"
     assert adapter.role(prefix + "self_attn.o_proj.weight") == "core"
-    assert adapter.role(prefix + "mlp.experts.3.up_proj.weight") == "expert"
+    assert adapter.role(prefix + "mlp.experts.3.up_proj.weight") == "drafter"
+    assert all(m.expert and m.drafter and m.bits == (4,) for m in mtp[7:])
     assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
     assert adapter.role("lm_head.weight") == "core" and adapter.role("model.language_model.norm.weight") == "native"
     assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
@@ -120,7 +121,8 @@ def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_b
 
 def test_audit_assigns_every_tensor_and_refuses_an_unknown_one(snapshot, tmp_path):
     report = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts()).audit()
-    assert report["tensors"]["expert"] == 3 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 1
+    assert report["tensors"]["drafter"] == 3 * tiny.EXPERTS
+    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["tensors"]["core"] == 6 * 7 + 1
     assert sum(report["tensors"].values()) == len(sourcing.SnapshotSource(snapshot).inventory())
     from safetensors.torch import save_file
     for name, message in (("model.language_model.layers.2.self_attn.surprise.weight", "differ from the vendor module"),

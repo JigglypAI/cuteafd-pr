@@ -29,8 +29,9 @@ is the smallest runnable one. Rules that every adapter keeps:
   target's last decoder output), and the drafter unit pairs it with the next
   token's embedding as the vendor drafting step does. Its routed experts are
   ``Module(..., expert=True, drafter=True)`` in ``modules`` and ``expert_groups``
-  like a target layer's; the ``drafter`` source tensors are in its core read unit
-  (written to ``original`` from there) and read again as expert groups. A plain
+  like a target layer's. Keep fused source stacks in the core read unit and
+  read slices again as expert groups. For separate source projections, set
+  ``keep_original=True`` on their expert groups to write them in one pass. A plain
   recipe has no compact view: there the drafter stays ``native``.
 - A plain recipe (``core_widths=()``) has no core modules: every non-expert
   tensor is ``native``, an FP8 core keeping its block scales. A routed expert's

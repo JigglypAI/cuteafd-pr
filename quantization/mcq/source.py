@@ -152,6 +152,7 @@ class ReadUnit:
     extents: tuple[Extent, ...]
     layer: str = ""
     native: bool = False
+    keep_original: bool = False  # Copy this expert group into original before fitting it.
 
     @property
     def nbytes(self):
@@ -183,7 +184,7 @@ def split_unit(unit, max_bytes):
     parts.append(current)
     if len(parts) == 1:
         return [unit]
-    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer, unit.native)
+    return [ReadUnit(f"{unit.id}/{index}", tuple(part), unit.layer, unit.native, unit.keep_original)
             for index, part in enumerate(parts)]
 
 

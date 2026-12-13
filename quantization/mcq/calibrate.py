@@ -575,10 +575,14 @@ class CausalPass:
                 journal.event("group", unit=unit, done=done, progress_write=timing)
                 self._hook("group", unit=unit, done=done)
 
+            def original(lease):
+                for output in self.outputs:
+                    output.sink.original(unit, lease)
+
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress)
+                                progress=progress, original=original)
             journal.progress(phase="replay")
             combined = reducer.finish()
         edge = journal.next_edge(unit)

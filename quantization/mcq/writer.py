@@ -178,7 +178,8 @@ class Plan:
                 entries.append(Entry("shared", name, dtype, tuple(tensor.shape), _nbytes(dtype, tensor.shape), unit))
                 native.append(name)
             reads = adapter.read_plan(unit)
-            for extent in (extent for read in reads if read is reads[0] or read.native for extent in read.extents):
+            for extent in (extent for read in reads if read is reads[0] or read.native or read.keep_original
+                           for extent in read.extents):
                 if extent.name in seen:
                     continue      # read again for its arithmetic; written once, by its first unit
                 seen.add(extent.name)

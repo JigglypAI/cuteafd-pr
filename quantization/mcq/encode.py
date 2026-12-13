@@ -368,12 +368,13 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace):
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None):
+               witness=False, progress=None, stop=None, original=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
     ``spec.group_size`` experts). The dispatcher takes each lease and the worker
-    releases it once its weights are on the device. ``commit(group, results)``
+    releases it once its weights are on the device. For a group marked ``keep_original``,
+    ``original(lease)`` writes its native bytes before dispatch. ``commit(group, results)``
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
     the committer then replays the group's source experts into ``reducer``. With no codecs
     nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
@@ -521,6 +522,14 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 if lease is not None:
                     lease.release()
                 break
+            # Keep per-expert drafter sources in dispatch order, before a worker can release
+            # the lease. Packed writes on the committer use separate files.
+            if original is not None and unit.keep_original:
+                try:
+                    original(lease)
+                except BaseException:
+                    lease.release()
+                    raise
             handles.append(run_on_slot(slot, fit, slot, index, lease))
     except BaseException as error:
         failure.append(error)

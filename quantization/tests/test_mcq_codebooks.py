@@ -226,7 +226,11 @@ def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
             declaration = json.loads((directory / config).read_text())["quantization_config"]
             assert {key: declaration[key] for key in ("codebook", "codebook_multiplier")
                     if key in declaration} == declared[codebook]
-            storage = json.loads((directory / quantize).read_text())["tensor_storage"]
+            metadata = json.loads((directory / quantize).read_text())
+            storage = metadata["tensor_storage"]
+            draft = "model.language_model.layers.5.mlp.experts.0.gate_proj"
+            assert (draft in storage) == (view != "original")
+            assert (draft + ".weight" in metadata["retained_native_tensors"]) == (view == "original")
             expert = storage["model.language_model.layers.4.mlp.experts.0.gate_proj"]
             assert {key: expert[key] for key in ("codebook", "mcg_multiplier", "mul1_multiplier")
                     if key in expert} == dict(mcg=dict(mcg_multiplier=0xCBAC1FED),
@@ -262,7 +266,7 @@ def test_native_bytes_are_shared_and_packed_bytes_differ(triple, snapshot):
     # Every packed projection differs between codebooks, at every width; each stores its own marker.
     for module in plans["mul1"][1].modules.values():
         for bits in module.bits:
-            kind = "shared" if module.expert else writer.VIEW_BITS[bits]
+            kind = writer.packed_kind(module, bits)
             trellis = {stored_bytes(output / NAMES[codebook], plan, plan.entries[kind, module.name + ".trellis"])
                        for codebook, (_, plan) in plans.items()}
             assert len(trellis) == 3, (module.name, bits)

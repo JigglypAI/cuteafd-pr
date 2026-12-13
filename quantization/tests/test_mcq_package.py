@@ -77,7 +77,7 @@ def test_plan_keeps_whole_layers_per_file_and_never_mixes_stacks(snapshot):
     for filename in plan.files:
         by_stack.setdefault(plan.stacks[filename], []).append(filename)
     assert set(by_stack) == {"native", "experts", "original", "k8-compact", "k6-compact"}
-    assert len(by_stack["experts"]) == 3 and len(by_stack["original"]) > 1      # several files, several layers each
+    assert len(by_stack["experts"]) == 2 and len(by_stack["original"]) > 1      # several files, several layers each
     names = {filename: [name for (_, name), entry in plan.entries.items() if entry.file == filename]
              for filename in plan.files}
     file_layout.require_layout(names, {(filename, name): plan.stacks[filename]
@@ -123,10 +123,9 @@ def test_package_files_are_safetensors_with_native_bytes_and_planned_packed_tens
         if name in native:
             assert adapter.role(name) != "expert" and tensor.dtype == native[name].dtype
             assert torch.equal(tensor.view(torch.uint8), native[name].view(torch.uint8))     # byte for byte
-    # The original stack holds exactly the native core weights; no routed expert is stored natively.
+    # Original holds native core weights and the drafter experts.
     original = [name for kind, name in plan.entries if kind == "original"]
-    assert sorted(original) == sorted(m.source for m in plan.modules.values() if not m.expert)
-    assert not any(name.endswith(".weight") and ".mlp.experts." in name for _, name in plan.entries)
+    assert sorted(original) == sorted(m.source for m in plan.modules.values() if not m.expert or m.drafter)
     # A packed module read back reconstructs as the codec's serialized reconstruction.
     module = plan.modules["model.language_model.layers.3.mlp.experts.5.down_proj"]
     packed = {suffix: seen[plan.entries["shared", f"{module.name}.{suffix}"].file, f"{module.name}.{suffix}"]
@@ -136,16 +135,15 @@ def test_package_files_are_safetensors_with_native_bytes_and_planned_packed_tens
     assert torch.isfinite(restored).all() and restored.abs().sum() > 0
 
 
-# The GLM Flash MUL1 writer's view declarations for the tiny inventory (recorded before it was deleted
-# in #451): SHA-256 of each view's ``quantization_config`` and of its quantize file with the run's
+# GLM Flash MUL1 with dual-view MTP experts (#725). SHA-256 of each view's ``quantization_config`` and of its quantize file with the run's
 # provenance taken out. Everything else in a view's config.json is the source config.
 MUL1_VIEWS = {
     "original": ("15b9064fd841fd0b656d8d43cc16496637b0ad8b4f4f5fac45a05a1ec13e303d",
-                 "3959d783d27aacb5b9d0eb3ce1f239408e198e743b2def48cf8028dc32f27d41"),
+                 "cc285722c8d92ee8c8bcd354bc8c67266cfdc7d34a980641d106baf4f40f57fc"),
     "k8-compact": ("97b61110c38913e07bf3b16b6e8dd864d3e57c61bd2e5b023c5000e3ed9d5c89",
-                   "96d7ef02cbc2d40f6cf52ade75fab21da07d21f47a80da5c67e0470d577ff49e"),
+                   "8a86de97d1e662678482594062393a3dc038c2e502f39a110aa3bb6d4522c9d3"),
     "k6-compact": ("85b665e8e46379ea2552497f31ec58771df1329c2b57eff39f08b3ab2653bfc0",
-                   "aca4d636e87a5d8bf834c8cf0d2e45b67e9fa68a55d0c0c0883b12536281ea92"),
+                   "f00fc5162f8f5c4ab048a6cf701e532a995762df51af527928be6d44b2efd170"),
 }
 
 
@@ -179,7 +177,6 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
     assert manifest["source"] == dict(repo="test/glm5-flash-tiny", revision=snapshot.name)
     assert file_layout.require_snapshot_layout(output)["stacks"] == [
         "experts", "k6-compact", "k8-compact", "native", "original"]
-    # The same declarations the replaced GLM Flash MUL1 writer produced for this inventory.
     # Each package's provenance is the run's with its own codebook.
     provenance = dict(json.loads((root / "run.json").read_text())["provenance"], codebook="mul1", expert_bits=4)
     source = json.loads((snapshot / "config.json").read_text())
@@ -201,8 +198,12 @@ def test_metadata_matches_the_mul1_recipe_and_the_manifest_validates(reference, 
     assert mtp + "self_attn.o_proj.weight" in maps["original"] and mtp + "self_attn.o_proj.trellis" not in maps["original"]
     for view in ("k8-compact", "k6-compact"):
         assert mtp + "self_attn.o_proj.trellis" in maps[view] and mtp + "self_attn.o_proj.weight" not in maps[view]
-    assert all(mtp + "eh_proj.weight" in maps[view] and mtp + "mlp.experts.0.up_proj.trellis" in maps[view]
-               for view in plan.views)
+    assert all(mtp + "eh_proj.weight" in weights for weights in maps.values())
+    for module in (m for m in adapter.modules("layer-05") if m.drafter):
+        packed = module.name + ".trellis"
+        assert module.source in maps["original"] and packed not in maps["original"]
+        assert maps["k8-compact"][packed] == maps["k6-compact"][packed]
+        assert all(module.source not in maps[view] for view in ("k8-compact", "k6-compact"))
     # Per-module errors cover every encode once; assets are the source's.
     rows = (output / "per-module-errors.csv").read_text().splitlines()
     assert len(rows) == 1 + sum(len(m.bits) for m in plan.modules.values())
@@ -255,8 +256,9 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
     units = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).units()
     assert frontier["units"] == units[:units.index(unit)]
     # The kill left the open layer's bytes past the committed lengths, and no package metadata.
-    experts = next(name for name in frontier["files"] if name.startswith(f"{NAME}/experts-"))
-    assert (tmp_path / "output" / experts).stat().st_size > frontier["files"][experts]
+    for stack in ("original", "k8-compact"):
+        filename = next(name for name in frontier["files"] if name.startswith(f"{NAME}/{stack}-"))
+        assert (tmp_path / "output" / filename).stat().st_size > frontier["files"][filename]
     assert not (tmp_path / "output" / NAME / "cuteafd-mc.json").exists() and not (tmp_path / "root/run.json").exists()
     resumed = subprocess.run(command, capture_output=True, env=environment)
     assert resumed.returncode == 0, resumed.stderr.decode()
@@ -592,7 +594,8 @@ def test_command_line_reads_one_recipe_and_prints_one_json_result(reference, sna
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, reference[2].parent)
     cli.main(["audit", "--recipe", str(recipe), "--root", str(reference[1])])
     report = json.loads(capsys.readouterr().out)
-    assert report["tensors"]["expert"] == 3 * 3 * tiny.EXPERTS and report["output_bytes"] == sum(
+    assert report["tensors"]["drafter"] == 3 * tiny.EXPERTS
+    assert report["tensors"]["expert"] == 2 * 3 * tiny.EXPERTS and report["output_bytes"] == sum(
         path.stat().st_size for path in reference[2].glob("*.safetensors") if path.name != SIDECAR)
     cli.main(["verify", "--recipe", str(recipe), "--root", str(reference[1]), "--device", "cpu"])
     assert json.loads(capsys.readouterr().out)["status"] == "loader-pending"

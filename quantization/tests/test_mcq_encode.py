@@ -499,6 +499,21 @@ def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
                           workers=1, commit=None, reducer=None, device="cpu")
 
 
+def test_a_failed_drafter_source_write_releases_the_lease_before_dispatch():
+    bank, math, tensors, spec, units = routed_layer()
+    units[0].keep_original = True
+    leases = Leases(tensors)
+
+    def failed_write(lease):
+        assert not leases.released
+        raise OSError("original shard full")
+
+    with pytest.raises(OSError, match="original shard full"):
+        encode.fit_groups(bank, spec, math, units, leases, codecs=(), contract=None,
+                          workers=2, commit=None, reducer=None, device="cpu", original=failed_write)
+    assert leases.taken == leases.released == [units[0].id]
+
+
 def test_a_failed_group_releases_its_lease_behind_the_queued_h2d_copies(monkeypatch):
     """Copies queued before the failure may still read the buffer: the release carries their event."""
     bank, math, tensors, spec, units = routed_layer()
