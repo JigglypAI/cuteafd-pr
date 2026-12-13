@@ -10,12 +10,12 @@
 //! unchanged; TP2 (`fp8moe.rs`) and paired onboarding stay closed for Ling.
 use super::native::RankCompletion;
 use super::{resident_index, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard};
-use crate::shared::experts::{fp8::{self, Fp8Layer}, ling_banks::{self, BankPackage, LingBankStore}};
+use crate::shared::experts::{fp8::{self, Fp8Layer}, ling_banks::{self, Fp8Bank, LingBankStore}};
 use crate::shared::memory::{device::{Allocation, Device, DeviceOwner, Event}, receipts::Inventory,
     weight_arena::DeviceWeightArena, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::LingFixed64;
-use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, FP8_MOE_POINTERS};
+use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeModule, FP8_MOE_POINTERS};
 use cuteafd_loader::{families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
     formats::fp8_experts::{Fp8ExpertTensors, Slicing}, plan::experts::LingRankBanks,
     serving_capacity::{fp8moe_tp2_workspace, WeightArenaLayout}};
@@ -59,7 +59,7 @@ pub(crate) fn bindings(banks: &LingRankBanks) -> Result<(Vec<usize>, Vec<usize>)
     for (layer, binding) in banks.layers() {
         let (slice, key) = (binding.slice, binding.key);
         ensure!(slice.layer == layer && (slice.world, slice.rank, slice.first, slice.width)
-                == (1, 0, 0, ling_banks::INTERMEDIATE)
+                == (1, 0, 0, slice.class.expert_geometry().intermediate as usize)
             && (key.role(), key.format(), key.world(), key.width(), key.class())
                 == (LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 1, slice.width, slice.class)
             && banks.required().get(binding.bank_index) == Some(&key),
@@ -120,34 +120,35 @@ pub(crate) struct LingWhole<'a> {
 
 #[allow(dead_code)]
 impl<'a> LingWhole<'a> {
-    /// The rank's banks from the installed store, checked against the bank
+    /// The rank's banks from its authenticated kit, checked against the bank
     /// table and every owned layer before any device allocation.
-    pub(crate) fn load(device: Device<'a>, tensors: &Fp8ExpertTensors, store: &LingBankStore,
+    ///
+    /// # Safety
+    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
+    pub(crate) unsafe fn load(device: Device<'a>, tensors: &Fp8ExpertTensors, store: &LingBankStore,
         banks: &LingRankBanks, budget: usize) -> Result<Self> {
         let (layers, selected) = bindings(banks)?;
-        let packages = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
-        let metadata = packages.iter().map(BankPackage::fp8_metadata).collect::<Result<Vec<_>>>()?;
-        ling_banks::verify_fp8_banks(banks.required(), &metadata.iter().map(|m| &m.info).collect::<Vec<_>>(),
-            LingRoutedRole::Rtx)?;
+        let kit = banks.required().iter().map(|&key| store.fp8(key)).collect::<Result<Vec<_>>>()?;
+        // SAFETY: forwarded trusted-kit contract; opening creates no CUDA state.
+        let packages = kit.iter().map(|bank| unsafe { Fp8Bank::open(bank) }).collect::<Result<Vec<_>>>()?;
+        ling_banks::verify_fp8_banks(banks.required(),
+            &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
         let tensors = tensors.for_coordinator();
-        let (_, slicing) = fp8::exact_layout(packages[0].directory(), &tensors, 1, 0);
-        Self::bind(device, &tensors, layers, selected, &packages, &metadata, slicing, budget)
+        let (_, slicing) = fp8::exact_layout(kit[0].directory(), &tensors, 1, 0);
+        Self::bind(device, &tensors, layers, selected, packages, slicing, budget)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn bind(device: Device<'a>, tensors: &Fp8ExpertTensors, layers: Vec<usize>, banks: Vec<usize>,
-        packages: &[BankPackage], metadata: &[Fp8MoeMetadata], slicing: Slicing, budget: usize) -> Result<Self> {
-        ensure!(packages.len() == metadata.len(), "Ling FP8 bank metadata count differs from packages");
-        let infos = metadata.iter().map(|m| (&m.info, m.scratch_layout().collect())).collect::<Vec<_>>();
+        packages: Vec<Fp8Bank>, slicing: Slicing, budget: usize) -> Result<Self> {
+        let infos = packages.iter().map(|package| (&package.metadata().info,
+            package.metadata().scratch_layout().collect())).collect::<Vec<_>>();
         let plan = plan(device.id, tensors, &layers, &banks, &infos, slicing)?;
         crate::shared::experts::weight_layout::admit(&plan.arena, 0, plan.workspace_bytes, budget)?;
         let completion = RankCompletion::new(Event::new(device)?);
         // Code before weights, as the module census orders it.
-        let modules = device.own(|| packages.iter().zip(metadata).map(|(package, metadata)| {
+        let modules = device.own(|| packages.into_iter().map(|package| {
             // SAFETY: trusted bank code on this current device; the owner drains before drop.
-            let module = unsafe { package.fp8_module()? };
-            ensure!(module.info() == &metadata.info, "Ling FP8 bank changed between admission and load");
-            Ok(module)
+            unsafe { package.module() }
         }).collect::<Result<Vec<_>>>())?;
         let weights = device.own(|| {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
@@ -252,6 +253,7 @@ impl RtxExpertLayer for LingWhole<'_> {
 mod tests {
     use super::*;
     use crate::shared::experts::ling_banks::tests::all_layers;
+    use cuteafd_ffi::fp8_moe::Fp8MoeMetadata;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader::families::ling3::routed::LingRoutedClass;
 
@@ -276,7 +278,7 @@ mod tests {
     /// Two fake class packages over one mixed fixture checkpoint: layer 1 FP8,
     /// layer 2 BF16, each package serving exactly its own layer.
     struct Packages { owner: Fixture, library: cuteafd_ffi::NativeLibrary, _second: (Fixture, cuteafd_ffi::NativeLibrary),
-        packages: Vec<BankPackage>, metadata: Vec<Fp8MoeMetadata> }
+        directories: Vec<std::path::PathBuf>, metadata: Vec<Fp8MoeMetadata> }
 
     fn packages() -> Result<Packages> {
         let words = |format: u32, scratch_capacities: [u32; 2]| [7 | format << 8 | 1 << 16 | 1 << 24, 128, 1024, 64,
@@ -287,15 +289,25 @@ mod tests {
         owner.strict_device_free(&library, true)?;
         let second = Fixture::build_for_tests()?;
         let second_library = second.load()?;
-        let mut packages = Vec::new();
+        let mut directories = Vec::new();
         for (fixture, handle, format, scratch) in [(&owner, &library, 1, [256u64, 4096]),
             (&second, &second_library, 5, [512, 8192])] {
             std::fs::hard_link(fixture.module_path(), fixture.directory().join("libcuteafd_fp8moe.so"))?;
             fixture.configure_fp8(handle, &words(format, [1, ROWS as u32]), &[scratch[0], scratch[1], 0, 0, 0, 0, 0, 0])?;
-            packages.push(BankPackage::Directory(fixture.directory().to_path_buf()));
+            directories.push(fixture.directory().to_path_buf());
         }
-        let metadata = packages.iter().map(BankPackage::fp8_metadata).collect::<Result<Vec<_>>>()?;
-        Ok(Packages { owner, library, _second: (second, second_library), packages, metadata })
+        // SAFETY: the fixture DSOs implement the static package ABI.
+        let metadata = directories.iter().map(|directory| Ok(unsafe { Fp8Bank::directory(directory) }?.metadata().clone()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Packages { owner, library, _second: (second, second_library), directories, metadata })
+    }
+
+    impl Packages {
+        /// Fresh bank images (each bind consumes them).
+        fn banks(&self) -> Result<Vec<Fp8Bank>> {
+            // SAFETY: the fixture DSOs implement the static package ABI.
+            self.directories.iter().map(|directory| unsafe { Fp8Bank::directory(directory) }).collect()
+        }
     }
 
     #[test]
@@ -310,8 +322,7 @@ mod tests {
         let before = fixture.owner.events()?.matches('D').count();
         // Each package serves only its own layer format; swapped banks allocate nothing.
         for banks in [vec![1, 0], vec![0, 0]] {
-            assert!(LingWhole::bind(device, &tensors, vec![1, 2], banks, &fixture.packages, &fixture.metadata,
-                slicing, 1 << 30).is_err());
+            assert!(LingWhole::bind(device, &tensors, vec![1, 2], banks, fixture.banks()?, slicing, 1 << 30).is_err());
         }
         assert_eq!(fixture.owner.events()?.matches('D').count(), before);
         let layouts = fixture.metadata.iter().map(|m| m.scratch_layout().collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -325,8 +336,7 @@ mod tests {
             let error = plan(1, &tensors, &[1, 2], &banks, &packages, slicing).unwrap_err();
             assert_eq!(matches!(error.downcast_ref(), Some(LingWholeError::UnusedBank { .. })), unused, "{error:#}");
         }
-        let mut whole = LingWhole::bind(device, &tensors, vec![1, 2], vec![0, 1], &fixture.packages,
-            &fixture.metadata, slicing, 1 << 30)?;
+        let mut whole = LingWhole::bind(device, &tensors, vec![1, 2], vec![0, 1], fixture.banks()?, slicing, 1 << 30)?;
         assert_eq!(fixture.owner.events()?.matches('D').count() - before, 3, "arena, scratch and output once each");
         assert_eq!((whole.bank(1)?, whole.bank(2)?), (0, 1));
         assert!(whole.bank(0).is_err());

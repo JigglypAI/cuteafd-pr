@@ -475,7 +475,7 @@ impl<'a> Exl3Worker<'a> {
     fn ling_window(layout: &cuteafd_loader::V41Exl3Residency, layer: usize) -> Result<()> {
         let detail = |what: &str| Exl3BankError::Slice { layer, detail: format!("{what}: {layout:?}") };
         let slice = layout.ling_slice.ok_or_else(|| detail("no explicit slice"))?;
-        let shard = cuteafd_core::tp_units::LayerShard::new(crate::shared::experts::ling_banks::INTERMEDIATE, 128,
+        let shard = cuteafd_core::tp_units::LayerShard::new(slice.class.expert_geometry().intermediate as usize, 128,
             layer, slice.world, slice.rank).map_err(|_| detail("no layer shard"))?;
         ensure!(slice.layer == layer && (slice.world, slice.rank) == (layout.world, layout.rank)
             && (slice.first, slice.width) == (shard.first, shard.width)
@@ -558,39 +558,48 @@ impl<'a> Exl3Worker<'a> {
         available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
         use crate::shared::experts::ling_banks;
         const CAPACITY: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
-        let geometry = cuteafd_core::expert_geometry();
-        ensure!((geometry.hidden as usize, geometry.experts as usize, geometry.topk as usize)
-            == (ling_banks::HIDDEN, ling_banks::EXPERTS, ling_banks::TOPK),
-            "Ling EXL3 class banks need the process Ling expert geometry, not {geometry:?}");
         let layer_ids = Self::resident_layers_for(weights.iter().map(|weight| &weight.layout), true)?;
         let groups = Self::bank_groups(banks, &weights, &layer_ids)?;
         let world = weights[0].layout.world;
-        let packages = banks.required().iter().map(|&key| store.exl3(key, CAPACITY)).collect::<Result<Vec<_>>>()?;
-        let bound = packages.iter().map(|package| ling_banks::exl3_bank_key(&package.exl3_manifest()?, world, CAPACITY))
+        let exports = banks.required().iter().map(|&key| store.exl3(key)).collect::<Result<Vec<_>>>()?;
+        // Staging and replies are sized by the process geometry: every bank must share its shape.
+        let process = cuteafd_core::expert_geometry();
+        for export in &exports {
+            let bank = export.geometry();
+            ensure!((bank.hidden, bank.experts, bank.topk) == (process.hidden, process.experts, process.topk),
+                "Ling EXL3 bank {:?} geometry {bank:?} differs from the process expert geometry {process:?}",
+                export.key());
+        }
+        let manifests = exports.iter().map(|export| ling_banks::exl3_manifest(export)).collect::<Result<Vec<_>>>()?;
+        let bound = manifests.iter().map(|manifest| ling_banks::exl3_bank_key(manifest, world, CAPACITY))
             .collect::<Result<Vec<_>>>()?;
         banks.verify_bound(&bound)?;
         let selection = Exl3Banks::new(CAPACITY, layer_ids.len(), &groups)?;
-        let directories = packages.iter().map(|package| package.directory().to_path_buf()).collect::<Vec<_>>();
         let (epilogue, input_format) = (Exl3Epilogue::Sum, Exl3InputFormat::Bf16);
-        let budget = Exl3Workspace::plan(&directories, input_format, epilogue)?
+        let budget = Exl3Workspace::plan_manifests(&manifests, input_format, epilogue)?
             .checked_add(CAPACITY * (Self::wire_row_bytes(input_format) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
-        let arena = Exl3Workspace::new(library, &directories, epilogue)?;
+        let arena = Exl3Workspace::with_manifests(library, &manifests, epilogue)?;
         let mut modules = modules.map(Vec::into_iter);
         if let Some(modules) = &modules {
-            ensure!(modules.len() == packages.len(), "Ling EXL3 warmed bank count mismatch");
+            ensure!(modules.len() == exports.len(), "Ling EXL3 warmed bank count mismatch");
         }
-        let mut executions = Vec::with_capacity(packages.len());
-        for ((package, key), members) in packages.iter().zip(banks.required()).zip(groups) {
+        let mut executions = Vec::with_capacity(exports.len());
+        for ((export, key), members) in exports.iter().zip(banks.required()).zip(groups) {
             let module = match modules.as_mut() {
-                Some(modules) => modules.next().context("missing warmed Ling EXL3 bank")?,
-                // SAFETY: trusted bank code on the current owner device.
-                None => unsafe { Exl3Modules::load(library, package.directory(), input_format)? },
+                Some(modules) => {
+                    let module = modules.next().context("missing warmed Ling EXL3 bank")?;
+                    ensure!(module.sealed_export() == Some(export.directory()),
+                        "warmed Ling EXL3 module for {key:?} was not loaded from its authenticated bank");
+                    module
+                }
+                // SAFETY: trusted kit bank code on the current owner device.
+                None => unsafe { Exl3Modules::load_sealed(library, *export, input_format)? },
             };
             // SAFETY: this worker serializes every bank execution sharing the arena.
             let execution = unsafe { Exl3Execution::with_bank(library, weights.clone(), members, module,
-                ling_banks::exl3_class_activation(key.class()), arena.clone())? };
+                arena.clone())? };
             ensure!(execution.capacity() == CAPACITY && execution.output_element_bytes() == 2,
                 "Ling EXL3 bank {key:?} is not the fixed m{CAPACITY} BF16-output decode export");
             executions.push(execution);

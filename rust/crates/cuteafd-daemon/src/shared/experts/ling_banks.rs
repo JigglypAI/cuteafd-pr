@@ -1,19 +1,19 @@
-//! Ling routed class banks: which immutable native package serves a bank key
-//! and what that package must implement. [`BankPackage`] is the only place an
-//! owner opens bank code or reads bank metadata; today packages come from an
-//! installed tree (`<root>/<LingBankKey::directory()>`), and the authenticated
-//! role kit replaces that variant without touching the owners.
+//! Ling routed class banks: which authenticated native package serves a bank
+//! key and what that package must implement. Banks come only from the role
+//! kit ([`LingKit`]): DSOs are loaded through [`LingBank::open_library`] (the
+//! sealed image the class query checked is the one that executes) and every
+//! manifest or asset byte comes from [`LingBank::read_verified`].
+use super::exl3::execution::Exl3SealedExport;
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::fp8_moe::{Fp8MoeActivation, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, Fp8MoeWeights};
-use cuteafd_loader::families::ling3::routed::{LingBankKey, LingLayerSlice, LingRoutedClass, LingRoutedFormat,
-    LingRoutedRole};
-use std::path::{Path, PathBuf};
+use cuteafd_core::ExpertGeometry;
+use cuteafd_ffi::{fp8_moe::{Fp8MoeActivation, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, Fp8MoeWeights},
+    SealedLibrary};
+use cuteafd_loader::{families::ling3::{kit::{LingBank, LingKit}, routed::{LingBankKey, LingRoutedClass,
+    LingRoutedFormat, LingRoutedRole}}, plan::experts::LingRankBanks};
+use std::path::Path;
 
-/// Fixed official package dimensions (`checkpoint_ling_bank_recipe` admits only these).
-pub(crate) const HIDDEN: usize = 4096;
-pub(crate) const EXPERTS: usize = 512;
-pub(crate) const TOPK: usize = 8;
-pub(crate) const INTERMEDIATE: usize = 1280;
+/// The EXL3 export manifest every Ling bank installs.
+const EXL3_MANIFEST: &str = "v41_exl3.json";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LingBankError {
@@ -31,66 +31,111 @@ pub(crate) enum LingBankError {
     Geometry { format: LingRoutedFormat, detail: String },
 }
 
-/// Installed Ling class packages.
-#[derive(Debug, Clone)]
+/// One rank's authenticated class banks.
+#[derive(Debug)]
 pub(crate) struct LingBankStore {
-    root: PathBuf,
+    kit: LingKit,
 }
 
+#[allow(dead_code)]
 impl LingBankStore {
-    pub(crate) fn new(root: impl Into<PathBuf>) -> Self { Self { root: root.into() } }
+    /// Open the role kit beside `manifest` (`PROGRAMS.json`) for one rank's
+    /// bank table; only the banks it requires are authenticated.
+    pub(crate) fn open(manifest: &Path, role: LingRoutedRole, banks: &LingRankBanks) -> Result<Self> {
+        Ok(Self { kit: LingKit::open(manifest, role, banks)? })
+    }
 
-    pub(crate) fn fp8(&self, key: LingBankKey) -> Result<BankPackage> {
+    pub(crate) fn kit(&self) -> &LingKit { &self.kit }
+
+    pub(crate) fn fp8(&self, key: LingBankKey) -> Result<&LingBank> {
         ensure!(key.format() == LingRoutedFormat::Fp8, LingBankError::Format(key));
-        Ok(BankPackage::Directory(self.root.join(key.directory())))
+        self.kit.bank(key)
     }
 
-    /// The bank's fixed-capacity decode export (`m<capacity>`); no capacity ladder.
-    pub(crate) fn exl3(&self, key: LingBankKey, capacity: usize) -> Result<BankPackage> {
+    /// The bank's fixed m80 decode export; no capacity ladder.
+    pub(crate) fn exl3(&self, key: LingBankKey) -> Result<&LingBank> {
         ensure!(key.format() == LingRoutedFormat::Exl3K45Mul1, LingBankError::Format(key));
-        Ok(BankPackage::Directory(self.root.join(key.directory()).join(format!("m{capacity}"))))
+        self.kit.bank(key)
     }
 }
 
-/// One bank's immutable package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BankPackage {
-    Directory(PathBuf),
+/// One FP8 bank's native image, opened once: static metadata comes from the
+/// same image the module later executes.
+pub(crate) struct Fp8Bank {
+    image: Fp8Image,
+    metadata: Fp8MoeMetadata,
 }
 
-impl BankPackage {
-    /// Where the package's manifests and assets are read.
-    pub(crate) fn directory(&self) -> &Path {
-        match self { Self::Directory(directory) => directory }
-    }
+enum Fp8Image {
+    Sealed(SealedLibrary),
+    /// Test fixtures configure an already loaded fake DSO by path.
+    #[cfg(test)]
+    Directory(std::path::PathBuf),
+}
 
-    /// Static FP8 ABI metadata; never creates CUDA state.
-    pub(crate) fn fp8_metadata(&self) -> Result<Fp8MoeMetadata> {
-        match self {
-            // SAFETY: Ling bank packages are trusted generated native code.
-            Self::Directory(directory) => unsafe { Fp8MoeMetadata::read(directory) }
-                .with_context(|| format!("Ling FP8 bank {}", directory.display())),
-        }
+impl Fp8Bank {
+    /// Authenticate and load the bank's main DSO (its class words checked on
+    /// that image), then read its static ABI. Creates no CUDA state.
+    ///
+    /// # Safety
+    /// As [`LingBank::open_library`]: the kit is bound to trusted provenance.
+    pub(crate) unsafe fn open(bank: &LingBank) -> Result<Self> {
+        ensure!(bank.key().format() == LingRoutedFormat::Fp8, LingBankError::Format(bank.key()));
+        // SAFETY: forwarded trusted-kit contract.
+        let library = unsafe { bank.open_library(bank.library())? };
+        // SAFETY: the authenticated image implements the static package ABI.
+        let metadata = unsafe { Fp8MoeMetadata::from_sealed_library(&library) }
+            .with_context(|| format!("Ling FP8 bank {}", bank.directory().display()))?;
+        Ok(Self { image: Fp8Image::Sealed(library), metadata })
     }
 
     /// # Safety
-    /// As `Fp8MoeModule::load`: the owner's device is current and every stream
-    /// using the module drains before it drops.
-    pub(crate) unsafe fn fp8_module(&self) -> Result<Fp8MoeModule> {
-        match self {
-            // SAFETY: forwarded caller contract.
-            Self::Directory(directory) => unsafe { Fp8MoeModule::load(directory) }
-                .with_context(|| format!("Ling FP8 bank {}", directory.display())),
-        }
+    /// As `Fp8MoeMetadata::read`.
+    #[cfg(test)]
+    pub(crate) unsafe fn directory(directory: &Path) -> Result<Self> {
+        // SAFETY: forwarded caller contract.
+        let metadata = unsafe { Fp8MoeMetadata::read(directory)? };
+        Ok(Self { image: Fp8Image::Directory(directory.to_path_buf()), metadata })
     }
 
-    /// The installed EXL3 export manifest.
-    #[allow(dead_code)]
-    pub(crate) fn exl3_manifest(&self) -> Result<serde_json::Value> {
-        let directory = self.directory();
-        Ok(serde_json::from_slice(&super::exl3::read_export_manifest_bytes(directory, None)
-            .with_context(|| format!("Ling EXL3 bank {}", directory.display()))?)?)
+    pub(crate) fn metadata(&self) -> &Fp8MoeMetadata { &self.metadata }
+
+    /// Create the module on the image its metadata came from.
+    ///
+    /// # Safety
+    /// As `Fp8MoeModule::load`: the owner's device is current and every stream
+    /// using the module drains before it drops.
+    pub(crate) unsafe fn module(self) -> Result<Fp8MoeModule> {
+        let module = match self.image {
+            // SAFETY: forwarded caller contract.
+            Fp8Image::Sealed(library) => unsafe { Fp8MoeModule::from_sealed_library(library)? },
+            #[cfg(test)]
+            // SAFETY: forwarded caller contract.
+            Fp8Image::Directory(directory) => unsafe { Fp8MoeModule::load(&directory)? },
+        };
+        ensure!(module.info() == &self.metadata.info, "Ling FP8 bank changed between admission and load");
+        Ok(module)
     }
+}
+
+impl Exl3SealedExport for LingBank {
+    fn label(&self) -> &Path { self.directory() }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>> { self.read_verified(name) }
+
+    unsafe fn open(&self, name: &str) -> Result<SealedLibrary> {
+        // SAFETY: forwarded trusted-kit contract.
+        unsafe { self.open_library(name) }
+    }
+
+    fn geometry(&self) -> ExpertGeometry { LingBank::geometry(self) }
+}
+
+/// A bank's EXL3 export manifest, parsed from its authenticated bytes.
+pub(crate) fn exl3_manifest(bank: &LingBank) -> Result<serde_json::Value> {
+    ensure!(bank.key().format() == LingRoutedFormat::Exl3K45Mul1, LingBankError::Format(bank.key()));
+    serde_json::from_slice(&bank.read_verified(EXL3_MANIFEST)?)
+        .with_context(|| format!("Ling EXL3 bank {}", bank.directory().display()))
 }
 
 /// The bank an installed FP8 package actually implements, from its static ABI
@@ -101,11 +146,13 @@ pub(crate) fn fp8_bank_key(info: &Fp8MoeInfo, role: LingRoutedRole) -> Result<Li
         (Fp8MoeActivation::SiluPostClampFp32Product, limit) if limit == 10.0 => LingRoutedClass::Post10,
         (activation, limit) => return Err(LingBankError::Fp8Class { activation, limit }.into()),
     };
-    ensure!((info.hidden, info.experts, info.topk, info.intermediate) == (HIDDEN, EXPERTS, TOPK, INTERMEDIATE)
+    let geometry = class.expert_geometry();
+    ensure!((info.hidden, info.experts, info.topk, info.intermediate) == (geometry.hidden as usize,
+            geometry.experts as usize, geometry.topk as usize, geometry.intermediate as usize)
         && info.weights == Fp8MoeWeights::Fp8 && !info.nvfp4_input
         && info.swiglu_alpha == 1.0 && info.swiglu_beta == 0.0,
         LingBankError::Geometry { format: LingRoutedFormat::Fp8, detail: format!("{info:?}") });
-    Ok(bank_key(info.tp, info.slice, class, role, LingRoutedFormat::Fp8))
+    LingBankKey::from_parts(role, LingRoutedFormat::Fp8, info.tp, info.slice, class)
 }
 
 /// Check the opened packages against the rank's required bank table before
@@ -126,15 +173,6 @@ pub(crate) fn verify_fp8_banks(required: &[LingBankKey], infos: &[&Fp8MoeInfo], 
     Ok(())
 }
 
-/// The EXL3 activation name and limit a class export must record: once0 runs
-/// the plain `silu` W4A16 epilogue, post10 `silu_post_clamp` at 10.
-pub(crate) fn exl3_class_activation(class: LingRoutedClass) -> (&'static str, Option<f32>) {
-    match class {
-        LingRoutedClass::Once0 => ("silu", None),
-        LingRoutedClass::Post10 => ("silu_post_clamp", Some(10.0)),
-    }
-}
-
 /// The bank an installed EXL3 decode export implements, from its manifest.
 /// `world` comes from the installed layout: EXL3 manifests record width only.
 pub(crate) fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity: usize) -> Result<LingBankKey> {
@@ -147,8 +185,10 @@ pub(crate) fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity
             activation: activation.map(str::to_owned), limit }.into()),
     };
     let field = |name: &str| manifest.get(name).and_then(|value| value.as_u64()).map(|value| value as usize);
+    let expected = class.expert_geometry();
     let geometry = (field("hidden"), field("experts"), field("top_k"), field("capacity"));
-    ensure!(geometry == (Some(HIDDEN), Some(EXPERTS), Some(TOPK), Some(capacity))
+    ensure!(geometry == (Some(expected.hidden as usize), Some(expected.experts as usize),
+            Some(expected.topk as usize), Some(capacity))
         && manifest.get("decode_capacity").and_then(|value| value.as_bool()) == Some(true)
         && matches!(manifest.get("input_format").and_then(|value| value.as_str()), None | Some("bf16"))
         && manifest.get("output_dtype").and_then(|value| value.as_str()) == Some("bf16")
@@ -156,12 +196,7 @@ pub(crate) fn exl3_bank_key(manifest: &serde_json::Value, world: usize, capacity
         LingBankError::Geometry { format: LingRoutedFormat::Exl3K45Mul1,
             detail: format!("{geometry:?} (fixed m{capacity} BF16 decode export required)") });
     let width = field("intermediate").context("Ling EXL3 export lacks its width")?;
-    Ok(bank_key(world, width, class, LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1))
-}
-
-fn bank_key(world: usize, width: usize, class: LingRoutedClass, role: LingRoutedRole, format: LingRoutedFormat)
-    -> LingBankKey {
-    LingBankKey::new(LingLayerSlice { layer: 0, world, rank: 0, first: 0, width, class }, role, format)
+    LingBankKey::from_parts(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, world, width, class)
 }
 
 #[cfg(test)]
@@ -193,7 +228,9 @@ pub(crate) mod tests {
             LingRoutedClass::Once0 => (Fp8MoeActivation::SiluFp32Once, 0.0),
             LingRoutedClass::Post10 => (Fp8MoeActivation::SiluPostClampFp32Product, 10.0),
         };
-        Fp8MoeInfo { hidden: HIDDEN, slice, experts: EXPERTS, topk: TOPK, intermediate: INTERMEDIATE, tp,
+        let geometry = class.expert_geometry();
+        Fp8MoeInfo { hidden: geometry.hidden as usize, slice, experts: geometry.experts as usize,
+            topk: geometry.topk as usize, intermediate: geometry.intermediate as usize, tp,
             wire_input: false, nvfp4_input: false, swiglu_limit: limit, swiglu_alpha: 1.0, swiglu_beta: 0.0,
             activation, projection: Fp8MoeProjection::Bf16, capacities: vec![1, 64],
             weights: Fp8MoeWeights::Fp8, scale_convention: Fp8MoeScaleConvention::Multiplier }
@@ -235,9 +272,14 @@ pub(crate) mod tests {
             Some(LingBankError::Geometry { .. })));
     }
 
-    pub(crate) fn exl3_manifest(class: LingRoutedClass, width: usize) -> serde_json::Value {
-        let (activation, limit) = exl3_class_activation(class);
-        serde_json::json!({"hidden": HIDDEN, "experts": EXPERTS, "top_k": TOPK, "capacity": 80,
+    /// The fields of a fixed m80 class export manifest the bank key binds.
+    pub(crate) fn export_manifest(class: LingRoutedClass, width: usize) -> serde_json::Value {
+        let geometry = class.expert_geometry();
+        let (activation, limit) = match class {
+            LingRoutedClass::Once0 => ("silu", None),
+            LingRoutedClass::Post10 => ("silu_post_clamp", Some(10.0)),
+        };
+        serde_json::json!({"hidden": geometry.hidden, "experts": geometry.experts, "top_k": geometry.topk, "capacity": 80,
             "decode_capacity": true, "input_format": "bf16", "output_dtype": "bf16", "intermediate": width,
             "activation": activation, "swiglu_limit": limit})
     }
@@ -247,32 +289,101 @@ pub(crate) mod tests {
         use LingRoutedClass::{Once0, Post10};
         let banks = all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, 6);
         let keys = banks.required().iter().map(|key| exl3_bank_key(
-            &exl3_manifest(key.class(), key.width()), 6, 80).unwrap()).collect::<Vec<_>>();
+            &export_manifest(key.class(), key.width()), 6, 80).unwrap()).collect::<Vec<_>>();
         assert_eq!(keys, banks.required());
-        assert_eq!(exl3_bank_key(&exl3_manifest(Once0, 256), 6, 80).unwrap().class(), Once0);
-        assert_eq!(exl3_bank_key(&exl3_manifest(Post10, 256), 6, 80).unwrap().class(), Post10);
+        assert_eq!(exl3_bank_key(&export_manifest(Once0, 256), 6, 80).unwrap().class(), Once0);
+        assert_eq!(exl3_bank_key(&export_manifest(Post10, 256), 6, 80).unwrap().class(), Post10);
         // once0 must not carry a limit; post10 must; neither may be pre-clamp or a ladder export.
         for (key, value) in [("swiglu_limit", serde_json::json!(10.0)), ("activation", serde_json::json!("silu_clamp")),
             ("capacity", serde_json::json!(128)), ("decode_capacity", serde_json::json!(false)),
             ("input_format", serde_json::json!("fp8_e4m3_ue8m0_k32")), ("output_dtype", serde_json::json!("fp32")),
             ("row_addresses", serde_json::json!(true)), ("hidden", serde_json::json!(5120))] {
-            let mut manifest = exl3_manifest(Once0, 256);
+            let mut manifest = export_manifest(Once0, 256);
             manifest[key] = value;
             assert!(exl3_bank_key(&manifest, 6, 80).is_err(), "{key}");
         }
-        let mut unlimited = exl3_manifest(Post10, 256);
+        let mut unlimited = export_manifest(Post10, 256);
         unlimited["swiglu_limit"] = serde_json::Value::Null;
         assert!(exl3_bank_key(&unlimited, 6, 80).is_err());
     }
 
+    /// One role kit written by the loader's fixture writer beside a
+    /// `PROGRAMS.json`, holding every bank `banks` requires. EXL3 banks carry
+    /// a parseable m80 export manifest; every other file is placeholder bytes.
+    pub(crate) struct Kit { _root: tempfile::TempDir, pub(crate) manifest: std::path::PathBuf }
+
+    pub(crate) fn write_kit(role: LingRoutedRole, banks: &LingRankBanks) -> Kit {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("PROGRAMS.json");
+        let content = |key: LingBankKey, name: &str| (name == EXL3_MANIFEST)
+            .then(|| serde_json::to_vec(&export_manifest(key.class(), key.width())).unwrap());
+        cuteafd_loader::families::ling3::kit::fixture::write_role_kit(&manifest, role,
+            &banks.required().iter().copied().collect(), &content);
+        Kit { _root: root, manifest }
+    }
+
     #[test]
-    fn stores_refuse_the_other_format_and_name_fixed_capacity_exports() {
-        let fp8 = all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 1).required()[0];
-        let exl3 = all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, 1).required()[0];
-        let store = LingBankStore::new("/opt/ling");
-        assert_eq!(store.fp8(fp8).unwrap().directory(), Path::new("/opt/ling/fp8-ling3/rtx/tp1-w1280-once0-v1"));
-        assert_eq!(store.exl3(exl3, 80).unwrap().directory(),
-            Path::new("/opt/ling/exl3-ling3-k45-mul1/spark/tp1-w1280-once0-v1/m80"));
-        assert!(store.fp8(exl3).is_err() && store.exl3(fp8, 80).is_err());
+    fn rtx_fp8_kit_selects_once0_through_63_and_post10_from_64() {
+        use LingRoutedClass::{Once0, Post10};
+        let banks = all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 1);
+        let kit = write_kit(LingRoutedRole::Rtx, &banks);
+        let store = LingBankStore::open(&kit.manifest, LingRoutedRole::Rtx, &banks).unwrap();
+        assert_eq!(banks.required().len(), 2);
+        for (layer, class) in [(4, Once0), (63, Once0), (64, Post10), (71, Post10)] {
+            let key = banks.layer(layer).unwrap().key;
+            let bank = store.fp8(key).unwrap();
+            assert_eq!((bank.key(), key.class()), (key, class), "{layer}");
+            assert_eq!(bank.geometry(), class.expert_geometry());
+            assert_eq!(bank.library(), "libcuteafd_fp8moe.so");
+            assert!(bank.directory().ends_with(key.artifact_directory()));
+            assert!(matches!(store.exl3(key).unwrap_err().downcast_ref(), Some(LingBankError::Format(_))));
+            assert!(exl3_manifest(bank).is_err(), "an FP8 bank has no EXL3 export");
+        }
+        // A key this rank does not require was never authenticated.
+        let half = LingBankKey::from_parts(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 2, 640, Once0).unwrap();
+        assert!(store.fp8(half).is_err());
+        // The wrong role's kit does not open for this table.
+        assert!(LingBankStore::open(&kit.manifest, LingRoutedRole::Spark, &banks).is_err());
+        // DSO bytes substituted after the kit opened are refused before any dlopen.
+        let bank = store.fp8(banks.required()[1]).unwrap();
+        std::fs::write(bank.directory().join(bank.library()), b"substituted").unwrap();
+        // SAFETY: the substituted bytes fail authentication before loading.
+        let error = unsafe { Fp8Bank::open(bank) }.err().unwrap();
+        let chain = format!("{error:#}");
+        assert!(chain.contains("SHA256") && !chain.contains("load sealed"), "{chain}");
+    }
+
+    #[test]
+    fn spark_exl3_kit_binds_each_class_bank_from_its_verified_m80_manifest() {
+        use LingRoutedClass::{Once0, Post10};
+        let banks = all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, 6);
+        let kit = write_kit(LingRoutedRole::Spark, &banks);
+        let store = LingBankStore::open(&kit.manifest, LingRoutedRole::Spark, &banks).unwrap();
+        let bound = banks.required().iter().map(|&key| {
+            let bank = store.exl3(key).unwrap();
+            assert!(bank.directory().ends_with(format!("{}/m80", key.directory())));
+            assert_eq!(Exl3SealedExport::geometry(bank), key.class().expert_geometry());
+            assert!(matches!(store.fp8(key).unwrap_err().downcast_ref(), Some(LingBankError::Format(_))));
+            exl3_bank_key(&exl3_manifest(bank).unwrap(), 6, 80).unwrap()
+        }).collect::<Vec<_>>();
+        banks.verify_bound(&bound).unwrap();
+        for (layer, class) in [(63, Once0), (64, Post10)] {
+            let key = banks.layer(layer).unwrap().key;
+            assert_eq!(store.exl3(key).unwrap().geometry(), class.expert_geometry(), "{layer}");
+        }
+        // Every asset an EXL3 module parses is served as authenticated bytes.
+        let bank = store.exl3(banks.required()[0]).unwrap();
+        for name in ["v41_exl3.json", "trellis_lut.bin", "routes/v41_exl3_routes.json"] {
+            assert_eq!(Exl3SealedExport::read(bank, name).unwrap(), std::fs::read(bank.directory().join(name)).unwrap());
+        }
+        assert!(Exl3SealedExport::read(bank, "unlisted.json").is_err());
+        // A manifest substituted after the kit opened is never parsed.
+        std::fs::write(bank.directory().join(EXL3_MANIFEST),
+            serde_json::to_vec(&export_manifest(Post10, bank.key().width())).unwrap()).unwrap();
+        assert!(exl3_manifest(bank).is_err());
+        // SAFETY: the substituted routes image fails authentication before loading.
+        std::fs::write(bank.directory().join("routes/libv41_exl3_routes.so"), b"substituted").unwrap();
+        let error = unsafe { Exl3SealedExport::open(bank, "routes/libv41_exl3_routes.so") }.err().unwrap();
+        assert!(format!("{error:#}").contains("SHA256"), "{error:#}");
     }
 }

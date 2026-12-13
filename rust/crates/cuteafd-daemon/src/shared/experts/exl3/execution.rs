@@ -386,9 +386,6 @@ struct SegmentRegion {
     offset: u64,
 }
 
-/// An explicitly selected class bank's exporter activation name and limit.
-pub(crate) type Exl3ClassActivation = (&'static str, Option<f32>);
-
 /// The exporter's activation name for a family's expert arithmetic.
 fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static str> {
     Ok(match activation {
@@ -397,7 +394,8 @@ fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static s
         cuteafd_core::FfnActivation::Situ { .. } => "situ",
         cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
         cuteafd_core::FfnActivation::Relu2 => "relu2",
-        cuteafd_core::FfnActivation::SiluFp32Once => anyhow::bail!("per-layer EXL3 activation bank is not yet installed"),
+        // Ling once0-v1 banks: the plain W4A16 SiLU epilogue, no limit.
+        cuteafd_core::FfnActivation::SiluFp32Once => "silu",
     })
 }
 
@@ -613,13 +611,6 @@ impl Manifest {
     }
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
-        self.validate_residency_for(layout, geometry, None)
-    }
-
-    /// `class` overrides the process geometry's activation name and limit for
-    /// one explicitly selected class bank (Ling); absent, the geometry decides.
-    fn validate_residency_for(&self, layout: &cuteafd_loader::V41Exl3Residency,
-        geometry: cuteafd_core::ExpertGeometry, class: Option<Exl3ClassActivation>) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         self.validate_native_contract()?;
         let fc2_dtype = self.fc2_dtype()?;
@@ -680,11 +671,10 @@ impl Manifest {
         ensure!(self.hidden == geometry.hidden as usize
                 && self.intermediate == layout.intermediate
                 && self.experts == layout.experts && self.bits == layout.tiers
-                && self.swiglu_limit == class.map_or(geometry.swiglu_limit(), |class| class.1),
+                && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
-        let activation = match class { Some(class) => class.0, None => exl3_activation(geometry.activation())? };
-        ensure!(self.activation.as_deref().unwrap_or("silu") == activation,
-            "EXL3 export activation {:?} differs from the checkpoint's {activation:?}", self.activation);
+        ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation())?,
+            "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
         if !self.is_gated() {
             ensure!(
                 layout.buffers.iter().all(|buffer| buffer.name != "gate_suh")
@@ -740,12 +730,14 @@ impl<'a> Exl3Workspace<'a> {
     pub(crate) fn bytes(&self) -> usize {
         self.allocations.values().map(|allocation| allocation.buffer.bytes).sum()
     }
-    fn layout(directories: &[PathBuf], epilogue: Exl3Epilogue) -> Result<BTreeMap<String, (usize, String)>> {
-        let manifests = directories.iter().map(|directory| -> Result<serde_json::Value> {
+    fn manifests(directories: &[PathBuf]) -> Result<Vec<serde_json::Value>> {
+        directories.iter().map(|directory| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?)
-        }).collect::<Result<Vec<_>>>()?;
+        }).collect()
+    }
+    fn layout(manifests: &[serde_json::Value], epilogue: Exl3Epilogue) -> Result<BTreeMap<String, (usize, String)>> {
         let physical = cuteafd_loader::serving_capacity::Exl3WorkspaceLayout::from_manifests(
-            &manifests, false, epilogue)?;
+            manifests, false, epilogue)?;
         let layout = physical.owners.into_iter().filter_map(|owner| {
             owner.name.strip_prefix("shared.").map(|name| {
                 Ok((name.to_owned(), (usize::try_from(owner.bytes)?, owner.dtype.clone())))
@@ -756,18 +748,27 @@ impl<'a> Exl3Workspace<'a> {
     /// Total allocation payload for all specializations sharing one lane arena.
     pub(crate) fn plan(directories: &[PathBuf], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        let manifests = directories.iter().map(|directory| -> Result<serde_json::Value> {
-            Ok(serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?)
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(usize::try_from(cuteafd_loader::serving_capacity::exl3_workspace_bytes(&manifests,
+        Self::plan_manifests(&Self::manifests(directories)?, format, epilogue)
+    }
+
+    /// [`Self::plan`] over manifests already read (authenticated bank bytes).
+    pub(crate) fn plan_manifests(manifests: &[serde_json::Value], format: Exl3InputFormat,
+        epilogue: Exl3Epilogue) -> Result<usize> {
+        Ok(usize::try_from(cuteafd_loader::serving_capacity::exl3_workspace_bytes(manifests,
             format == Exl3InputFormat::Fp8K32, epilogue)?)?)
     }
 
     pub(crate) fn new(library: &'a NativeLibrary, directories: &[PathBuf],
         epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
+        Self::with_manifests(library, &Self::manifests(directories)?, epilogue)
+    }
+
+    /// [`Self::new`] over manifests already read (authenticated bank bytes).
+    pub(crate) fn with_manifests(library: &'a NativeLibrary, manifests: &[serde_json::Value],
+        epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
         let mut allocations = BTreeMap::new();
         let mut dtypes = BTreeMap::new();
-        for (name, (bytes, dtype)) in Self::layout(directories, epilogue)? {
+        for (name, (bytes, dtype)) in Self::layout(manifests, epilogue)? {
             allocations.insert(name.clone(), DeviceAllocation::new(library, bytes, Tag::workspace("experts/exl3-shared-scratch"))?);
             dtypes.insert(name, dtype);
         }
@@ -1009,6 +1010,9 @@ pub(crate) struct Exl3Modules<'a> {
 }
 struct LoadedModules<'a> {
     directory: PathBuf,
+    /// Sealed exports: the explicit geometry native info and residency are
+    /// validated against, and the authenticated trellis LUT bytes.
+    sealed: Option<(cuteafd_core::ExpertGeometry, Vec<u8>)>,
     meta: Manifest,
     format: Exl3InputFormat,
     kernel: V41Exl3Kernel,
@@ -1020,6 +1024,32 @@ pub(crate) struct Exl3ModulePaths {
     pub routes: Option<PathBuf>,
 }
 
+/// An export whose files were authenticated against trusted provenance (a
+/// Ling role kit bank): every byte parsed comes from [`Self::read`] and every
+/// native image from [`Self::open`]; nothing is reopened by path.
+pub(crate) trait Exl3SealedExport {
+    /// The installed directory, for diagnostics only; never read.
+    fn label(&self) -> &Path;
+    /// Authenticated bytes of one listed file.
+    fn read(&self, name: &str) -> Result<Vec<u8>>;
+    /// # Safety
+    /// Loads trusted native code (see `cuteafd_ffi::SealedLibrary::open`).
+    unsafe fn open(&self, name: &str) -> Result<cuteafd_ffi::SealedLibrary>;
+    /// The explicit routed geometry this export implements (never the
+    /// process-global selection).
+    fn geometry(&self) -> cuteafd_core::ExpertGeometry;
+}
+
+/// Where a module's native images and route manifest come from.
+enum ModuleSource<'s> {
+    Paths(Exl3ModulePaths),
+    Sealed(&'s dyn Exl3SealedExport),
+}
+
+const EXL3_CORE_LIBRARY: &str = "libcuteafd_exl3.so";
+const EXL3_ROUTES_LIBRARY: &str = "libv41_exl3_routes.so";
+const EXL3_MANIFEST: &str = "v41_exl3.json";
+
 impl<'a> Exl3Modules<'a> {
     /// # Safety
     /// The directory contains trusted native code for the current CUDA device.
@@ -1028,12 +1058,31 @@ impl<'a> Exl3Modules<'a> {
     ) -> Result<Self> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         let paths = Exl3ModulePaths {
-            core: directory.join("libcuteafd_exl3.so"),
+            core: directory.join(EXL3_CORE_LIBRARY),
             routes: meta.route_preparation.as_ref().map(|route| directory.join(&route.manifest)
-                .parent().unwrap().join("libv41_exl3_routes.so")),
+                .parent().unwrap().join(EXL3_ROUTES_LIBRARY)),
         };
         // SAFETY: same trusted-package contract, with its installed library paths.
-        unsafe { Self::load_manifest(library, directory, format, paths, meta) }
+        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta) }
+    }
+
+    /// The authenticated export these modules were loaded from, if sealed.
+    pub(crate) fn sealed_export(&self) -> Option<&Path> {
+        self.owner.sealed.as_ref().map(|_| self.owner.directory.as_path())
+    }
+
+    /// An authenticated export: the manifest, trellis LUT and route manifest
+    /// are parsed from verified bytes, and the core and route modules run the
+    /// sealed images, validated against the export's explicit geometry.
+    ///
+    /// # Safety
+    /// As [`Self::load`], for the export's trusted native images.
+    pub(crate) unsafe fn load_sealed(library: &'a NativeLibrary, export: &dyn Exl3SealedExport,
+        format: Exl3InputFormat) -> Result<Self> {
+        let meta: Manifest = serde_json::from_slice(&export.read(EXL3_MANIFEST)?)
+            .with_context(|| format!("EXL3 export {}", export.label().display()))?;
+        // SAFETY: forwarded trusted-export contract.
+        unsafe { Self::load_manifest(library, export.label(), format, ModuleSource::Sealed(export), meta) }
     }
 
     /// # Safety
@@ -1043,11 +1092,11 @@ impl<'a> Exl3Modules<'a> {
         format: Exl3InputFormat, paths: Exl3ModulePaths) -> Result<Self> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         // SAFETY: caller supplies the trusted module ABI; only parsing is factored out.
-        unsafe { Self::load_manifest(library, directory, format, paths, meta) }
+        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta) }
     }
 
     unsafe fn load_manifest(library: &'a NativeLibrary, directory: &Path,
-        format: Exl3InputFormat, paths: Exl3ModulePaths, meta: Manifest) -> Result<Self> {
+        format: Exl3InputFormat, source: ModuleSource<'_>, meta: Manifest) -> Result<Self> {
         let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
         let owner = device.own(|| {
             meta.group_rows()?;
@@ -1065,8 +1114,19 @@ impl<'a> Exl3Modules<'a> {
             );
 
             meta.validate_native_contract()?;
+            let sealed = match &source {
+                ModuleSource::Paths(_) => None,
+                ModuleSource::Sealed(export) => {
+                    let lut = export.read(&meta.trellis_lut.file)?;
+                    Some((export.geometry(), lut))
+                }
+            };
             // SAFETY: the caller trusts this native package; the device owner scopes destruction.
-            let kernel = unsafe { V41Exl3Kernel::load(&paths.core)? };
+            let kernel = unsafe { match &source {
+                ModuleSource::Paths(paths) => V41Exl3Kernel::load(&paths.core)?,
+                ModuleSource::Sealed(export) =>
+                    V41Exl3Kernel::from_sealed_library(export.open(EXL3_CORE_LIBRARY)?, export.geometry())?,
+            } };
             let info = kernel.info();
             ensure!(kernel.fused_sum() == meta.fused_sum()?,
                 "EXL3 binary/manifest disagree on the fused top-k sum");
@@ -1104,17 +1164,27 @@ impl<'a> Exl3Modules<'a> {
 
             let routes = if meta.direct { None } else {
                 let route = meta.route_preparation.as_ref().context("missing EXL3 packed route export")?;
-                let path = directory.join(&route.manifest);
-                let bytes = std::fs::read(&path)?;
+                let bytes = match &source {
+                    ModuleSource::Paths(_) => std::fs::read(directory.join(&route.manifest))?,
+                    ModuleSource::Sealed(export) => export.read(&route.manifest)?,
+                };
                 ensure!(format!("{:x}", Sha256::digest(&bytes)) == route.sha256,
                     "EXL3 route export hash mismatch");
                 // SAFETY: the caller trusts this package and its referenced route library.
-                Some(unsafe { V41Exl3Routes::load(paths.routes.as_ref().context("missing EXL3 route module path")?)? })
+                Some(unsafe { match &source {
+                    ModuleSource::Paths(paths) =>
+                        V41Exl3Routes::load(paths.routes.as_ref().context("missing EXL3 route module path")?)?,
+                    ModuleSource::Sealed(export) => {
+                        let name = Path::new(&route.manifest).parent().context("EXL3 route manifest directory")?
+                            .join(EXL3_ROUTES_LIBRARY);
+                        V41Exl3Routes::from_sealed_library(export.open(name.to_str().context("EXL3 route library name")?)?)?
+                    }
+                } })
             };
             let wire = if format == Exl3InputFormat::Fp8K32 && !core_reads_wire {
                 Some(library.v41_exl3_wire()?)
             } else { None };
-            Ok(LoadedModules { directory: directory.to_owned(), meta, format, kernel, routes, wire })
+            Ok(LoadedModules { directory: directory.to_owned(), sealed, meta, format, kernel, routes, wire })
         })?;
         Ok(Self { owner })
     }
@@ -1282,18 +1352,19 @@ impl<'a> Exl3Execution<'a> {
         unsafe { Self::bind(library, weights, None, modules, epilogue, Scratch::Owned(shared)) }
     }
 
-    /// One class bank over `members` (ascending indices into `weights`): its
-    /// launches address those layers by their position in `members`. The
-    /// export must implement `class`, not the process geometry's activation.
+    /// One sealed class bank over `members` (ascending indices into
+    /// `weights`): its launches address those layers by their position in
+    /// `members`, validated against the bank's own geometry (its activation
+    /// class), not the process-global selection.
     ///
     /// # Safety
     /// As `with_modules`; every bank sharing the workspace serializes.
     pub(crate) unsafe fn with_bank(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
-        members: Vec<usize>, modules: Exl3Modules<'a>, class: Exl3ClassActivation,
-        shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
+        members: Vec<usize>, modules: Exl3Modules<'a>, shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 class banks bind fixed decode exports only");
+        ensure!(modules.owner.sealed.is_some(), "EXL3 class banks bind authenticated exports only");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, Some((members, class)), modules, Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, Some(members), modules, Exl3Epilogue::Sum,
             Scratch::Owned(Some(shared))) }
     }
 
@@ -1322,7 +1393,7 @@ impl<'a> Exl3Execution<'a> {
     unsafe fn bind(
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
-        bank: Option<(Vec<usize>, Exl3ClassActivation)>,
+        bank: Option<Vec<usize>>,
         modules: Exl3Modules<'a>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
@@ -1359,19 +1430,20 @@ impl<'a> Exl3Execution<'a> {
         ensure!(!fused_sum || matches!(scratch, Scratch::Owned(_)),
             "EXL3 fused top-k sum exports bind only an owned token-sum execution");
         let device = library.cuda_get_device()?;
-        let (members, class) = match bank {
-            Some((members, class)) => {
+        let members = match bank {
+            Some(members) => {
                 ensure!(!members.is_empty() && members.windows(2).all(|pair| pair[0] < pair[1])
                     && members.last().is_some_and(|&last| last < weights.len()),
                     "EXL3 class bank members must be ascending resident layers");
-                (members, Some(class))
+                members
             }
-            None => ((0..weights.len()).collect(), None),
+            None => (0..weights.len()).collect(),
         };
+        let geometry = modules.owner.sealed.as_ref().map_or_else(cuteafd_core::expert_geometry, |sealed| sealed.0);
         let bound = || members.iter().map(|&index| &weights[index]);
         let lead = &weights[members[0]];
         for weight in bound() {
-            meta.validate_residency_for(&weight.layout, cuteafd_core::expert_geometry(), class)?;
+            meta.validate_residency(&weight.layout, geometry)?;
             ensure!(
                 weight.layout.world == lead.layout.world
                     && weight.layout.rank == lead.layout.rank
@@ -1448,7 +1520,10 @@ impl<'a> Exl3Execution<'a> {
             buffer.bytes = spec.bytes;
             pointers.insert(name.clone(), buffer);
         }
-        let lut = std::fs::read(directory.join(&meta.trellis_lut.file))?;
+        let lut = match &modules.owner.sealed {
+            Some((_, lut)) => std::borrow::Cow::Borrowed(lut.as_slice()),
+            None => std::borrow::Cow::Owned(std::fs::read(directory.join(&meta.trellis_lut.file))?),
+        };
         ensure!(
             lut.len() == meta.trellis_lut.bytes
                 && format!("{:x}", Sha256::digest(&lut)) == meta.trellis_lut.sha256,
@@ -2352,8 +2427,8 @@ mod tests {
             std::fs::write(directory.join("v41_exl3.json"), manifest(capacity, capacity * 64))?;
         }
         let directories = vec![root.path().join("m1"), root.path().join("m16")];
-        let sum = Exl3Workspace::layout(&directories, Exl3Epilogue::Sum)?;
-        let partial = Exl3Workspace::layout(&directories, Exl3Epilogue::PartialReplies)?;
+        let sum = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3Epilogue::Sum)?;
+        let partial = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3Epilogue::PartialReplies)?;
         assert_eq!(sum.get("output").map(|entry| entry.0), Some(16 * 64));
         assert!(!partial.contains_key("output"));
         assert_eq!(sum.get("scratch"), partial.get("scratch"));
@@ -2615,8 +2690,10 @@ mod tests {
     fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
         use cuteafd_loader::families::ling3::routed::LingLayerSlice;
         let cfg = crate::shared::experts::ling_banks::tests::official();
-        let geometry = cuteafd_core::ExpertGeometry { hidden: 4096, experts: 512, topk: 8, intermediate: 1280,
-            layers: 72, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
+        let once0 = cuteafd_core::ExpertGeometry::ling3("once0-v1").unwrap();
+        let post10 = cuteafd_core::ExpertGeometry::ling3("post10-v1").unwrap();
+        // The pre-SiLU clamp-10 contract a process-global geometry could carry.
+        let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
         let layout = |layer: usize| {
             let slice = LingLayerSlice::new(&cfg, layer, 2, 0).unwrap();
             cuteafd_loader::V41Exl3Residency { layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
@@ -2636,17 +2713,16 @@ mod tests {
             }))?)
         };
         let (once, post) = (manifest("silu", None)?, manifest("silu_post_clamp", Some(10.0))?);
-        let (once0, post10) = (("silu", None), ("silu_post_clamp", Some(10.0)));
-        once.validate_residency_for(&layout(63), geometry, Some(once0))?;
-        post.validate_residency_for(&layout(64), geometry, Some(post10))?;
-        // Swapped classes and the process geometry's plain SiLU contract refuse post10.
-        assert!(once.validate_residency_for(&layout(63), geometry, Some(post10)).is_err());
-        assert!(post.validate_residency_for(&layout(64), geometry, Some(once0)).is_err());
-        assert!(post.validate_residency(&layout(64), geometry).is_err());
+        once.validate_residency(&layout(63), once0)?;
+        post.validate_residency(&layout(64), post10)?;
+        // Swapped classes and a plain-SiLU geometry refuse post10.
+        assert!(once.validate_residency(&layout(63), post10).is_err());
+        assert!(post.validate_residency(&layout(64), once0).is_err());
+        assert!(post.validate_residency(&layout(64), plain).is_err());
         // A width alias (TP4's narrower window) is refused by the bank's export width.
         let mut narrow = layout(63);
         narrow.intermediate = 384;
-        assert!(once.validate_residency_for(&narrow, geometry, Some(once0)).is_err());
+        assert!(once.validate_residency(&narrow, once0).is_err());
         Ok(())
     }
 
