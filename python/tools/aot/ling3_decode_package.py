@@ -2,7 +2,9 @@
 
 Only physical m80 EXL3 and m64 FP8 decode are described here. Prefill and
 core/reply/segment producers are separate qualification work, not inferred
-from this receipt. The worklist lists aliases, not claims of binary dedup.
+from these receipts. The worklist lists aliases, not claims of binary dedup.
+Linked banks are sealed by seal_link_receipt; publish_kit then emits the
+role kit (ling3/<role>/kit.json) the Rust reader authenticates.
 """
 from __future__ import annotations
 
@@ -15,9 +17,6 @@ import re
 import shutil
 import tempfile
 
-SCHEMA = "cuteafd.ling3-decode-class.v1"
-RECEIPT_DIR = "LING-RECEIPT"
-RECEIPT = "LING-CLASS.json"
 CLASSES = ("once0-v1", "post10-v1")
 FORMATS = ("exl3-k45-mul1", "fp8")
 ROLES = ("spark", "rtx")
@@ -312,70 +311,8 @@ def _hash(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def seal_receipt(identity: LingDecodeIdentity, directory: Path, *, fork_revision: str,
-                 program_records: Path, core_object: Path, record_key: str,
-                 export_manifest: Path):
-    """Finalize after link by checking actual core object against kernel-records.
-
-    The caller must supply the export identity emitted by the opted-in compiler
-    adapter, the actual kernel-records capture, and the installed library.
-    The trusted external receipt digest is published only after qualification.
-    """
-    export_bytes = export_manifest.read_bytes()
-    emitted = json.loads(export_bytes)
-    validate_export_descriptor(identity, emitted)
-    if emitted.get("sparkinfer_revision") != fork_revision:
-        raise ValueError("Ling exported revision differs from requested identity")
-    if not re.fullmatch(r"[0-9a-f]{40}", fork_revision):
-        raise ValueError("missing exact fork revision")
-    records_bytes = program_records.read_bytes()
-    records = json.loads(records_bytes)
-    record = records[record_key]
-    object_hash = digest(core_object)
-    label = "v41_exl3_core" if identity.format == FORMATS[0] else "fp8moe_ling3_decode"
-    if core_object.name != label + ".o" or Path(record_key).name != core_object.name:
-        raise ValueError("Ling receipt must name the actual core object")
-    if not any(entry.get("label") == label and entry.get("object_sha256") == object_hash
-               for entry in emitted.get("objects", [])):
-        raise ValueError("Ling emitted manifest does not bind actual core object")
-    cubins = record.get("cubin_sha256")
-    inputs = record.get("compile_inputs")
-    if (record.get("object_sha256") != object_hash or not isinstance(cubins, list)
-            or not cubins or not all(_hash(v) for v in cubins)
-            or not _hash(record.get("compile_key")) or not _hash(record.get("abi_sha256"))
-            or not isinstance(inputs, dict) or inputs.get("target") != identity.compute
-            or inputs.get("abi_sha256") != record["abi_sha256"]
-            or hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != record["compile_key"]
-            or digest(core_object.with_suffix(".h")) != record["abi_sha256"]):
-        raise ValueError("Ling kernel-records receipt does not attest actual core object")
-    library = directory / identity.library
-    library_bytes = library.read_bytes()
-    if not library_bytes:
-        raise ValueError("missing linked Ling library")
-    receipt = dict(schema=SCHEMA, identity=identity.identity(), fork_revision=fork_revision,
-                   native_words=identity.native_words(), library=identity.library,
-                   library_sha256=hashlib.sha256(library_bytes).hexdigest(),
-                   records_sha256=hashlib.sha256(records_bytes).hexdigest(),
-                   export_manifest_sha256=hashlib.sha256(export_bytes).hexdigest(), record_key=record_key, object_sha256=object_hash, cubin_sha256=cubins,
-                   compile_key=record["compile_key"], abi_sha256=record["abi_sha256"])
-    # Publish one complete envelope. The existing linked library remains
-    # outside this directory; its exact digest is verified before any query.
-    # Nonempty committed envelopes cannot be overwritten by directory rename.
-    target = directory / RECEIPT_DIR
-    if target.exists():
-        raise FileExistsError(target)
-    with tempfile.TemporaryDirectory(prefix=".ling-receipt-", dir=directory) as temporary:
-        stage = Path(temporary) / RECEIPT_DIR
-        stage.mkdir()
-        (stage / "LING-EXPORT.json").write_bytes(export_bytes)
-        (stage / "LING-PROGRAMS.json").write_bytes(records_bytes)
-        (stage / RECEIPT).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
-        os.rename(stage, target)
-    return receipt
-
-
-# Stage B source-only closure. This separate envelope is not the V1 runtime
-# receipt above: it must never enable loading, admission or publication.
+# Stage B source-only closure. The linked envelope alone never enables
+# loading, admission or publication; only a role kit built from it does.
 LINK_RECEIPT_DIR = "LING-LINK-RECEIPT"
 LINK_RECEIPT = "LING-LINKED-CLASS.json"
 
@@ -548,7 +485,7 @@ def seal_link_receipt(payload, package_root: Path, args, plan):
     """Bind full captures and linked bytes after an explicitly authorized link.
 
     This validates actual embedded images and files, not execution/correctness,
-    and neither writes the legacy class receipt nor confers runtime authority.
+    and confers no runtime authority until publish_kit lists the bank.
     """
     from collections import Counter
     from package_exl3_aot import verify_object_target
@@ -576,7 +513,7 @@ def seal_link_receipt(payload, package_root: Path, args, plan):
         if actual != expected:
             raise ValueError(f"Ling linked CUDA images differ from capture: {name}")
         files[name] = _sha_bytes(blob)
-    receipt = dict(schema="cuteafd.ling3-linked-capture.v1", identity=identity.identity(),
+    receipt = dict(schema=LINKED_CAPTURE_SCHEMA, identity=identity.identity(),
                    fork_revision=info["revision"], source_tree_sha256=info["tree"],
                    native_words=identity.native_words(), native_execution_verified=False,
                    files=files, raw_files=info["raw_hashes"], context_sha256=plan["context_sha256"],
@@ -591,3 +528,129 @@ def seal_link_receipt(payload, package_root: Path, args, plan):
         (stage / LINK_RECEIPT).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         os.rename(stage, target)
     return receipt
+
+
+# Role kit: the manifest the Rust reader (cuteafd-loader families/ling3/kit.rs)
+# authenticates. Keyed by fork, tree, role and bank key, never by rank.
+KIT_SCHEMA = "cuteafd.ling3-kit.v1"
+KIT_FILE = "kit.json"
+LINKED_CAPTURE_SCHEMA = "cuteafd.ling3-linked-capture.v1"
+LINK_CONTEXT = "LING-CONTEXT.json"
+LINK_RECORDS = "LING-PROGRAMS.json"
+ENVELOPE = tuple(f"{LINK_RECEIPT_DIR}/{name}" for name in (LINK_RECEIPT, LINK_CONTEXT, LINK_RECORDS))
+
+
+def bank_files(identity: LingDecodeIdentity):
+    """Every file one installed bank directory holds, exactly."""
+    files = {identity.library, *ENVELOPE}
+    if identity.format == FORMATS[0]:
+        files |= {"v41_exl3.json", "routes/libv41_exl3_routes.so", "routes/v41_exl3_routes.json", "trellis_lut.bin"}
+    else:
+        files.add("ling-fp8-export.json")
+    return files
+
+
+def kit_entry(identity: LingDecodeIdentity, files):
+    return dict(key=dict(format=identity.format, role=identity.role, world=identity.world,
+                         width=identity.width, activation_class=identity.activation_class),
+                directory=identity.artifact_directory, identity=identity.identity(),
+                native_words=identity.native_words(), files=dict(sorted(files.items())))
+
+
+def kit_document(role: str, fork_revision: str, source_tree_sha256: str, entries):
+    if role not in ROLES or not re.fullmatch(r"[0-9a-f]{40}", fork_revision) or not _hash(source_tree_sha256):
+        raise ValueError("Ling kit requires a role and exact fork and tree identity")
+    banks = sorted(entries, key=lambda entry: entry["directory"])
+    if len({entry["directory"] for entry in banks}) != len(banks):
+        raise ValueError("Ling kit lists a bank twice")
+    return dict(schema=KIT_SCHEMA, role=role, fork_revision=fork_revision,
+                source_tree_sha256=source_tree_sha256, banks=banks)
+
+
+def kit_digest(kit):
+    """Same canonical digest as the Rust reader's canonical_sha256."""
+    return _stable_hash(kit)
+
+
+def _installed_files(directory: Path):
+    files = set()
+    for path in directory.rglob("*"):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"Ling bank holds a symlink or special file: {path}")
+        if path.is_file():
+            files.add(path.relative_to(directory).as_posix())
+    return files
+
+
+def _sealed_bank_files(root: Path, identity: LingDecodeIdentity, revision: str, tree: str):
+    """The files table of one sealed bank, checked against its linked receipt."""
+    directory = root / identity.artifact_directory
+    if directory.resolve() != directory or not directory.is_dir():
+        raise ValueError(f"Ling bank is missing or not a private directory: {identity.artifact_directory}")
+    if identity.format == FORMATS[0] and [p.name for p in directory.parent.iterdir()] != ["m80"]:
+        raise ValueError(f"Ling EXL3 bank holds more than its m80 export: {identity.directory}")
+    installed = _installed_files(directory)
+    receipt_bytes = _capture_bytes(directory, ENVELOPE[0])
+    receipt = json.loads(receipt_bytes)
+    if (receipt.get("schema") != LINKED_CAPTURE_SCHEMA or receipt.get("identity") != identity.identity()
+            or receipt.get("native_words") != identity.native_words()
+            or receipt.get("fork_revision") != revision or receipt.get("source_tree_sha256") != tree):
+        raise ValueError(f"Ling linked receipt has another class, fork or tree: {identity.artifact_directory}")
+    linked = receipt.get("files")
+    if not isinstance(linked, dict) or set(linked) | set(ENVELOPE) != bank_files(identity) or set(ENVELOPE) & set(linked):
+        raise ValueError(f"Ling linked receipt does not list the exact bank files: {identity.artifact_directory}")
+    if installed != bank_files(identity):
+        raise ValueError(f"Ling bank has missing or unlisted files: {identity.artifact_directory}: "
+                         f"missing {sorted(bank_files(identity) - installed)}, unlisted {sorted(installed - bank_files(identity))}")
+    files = {name: _sha_bytes(_capture_bytes(directory, name)) for name in sorted(installed)}
+    if (any(files[name] != sha for name, sha in linked.items())
+            or files[ENVELOPE[1]] != receipt.get("context_sha256")
+            or files[ENVELOPE[2]] != receipt.get("records_sha256")):
+        raise ValueError(f"Ling installed bytes differ from the linked receipt: {identity.artifact_directory}")
+    records = json.loads(_capture_bytes(directory, ENVELOPE[2]))
+    if not isinstance(records, dict) or sorted(records) != receipt.get("objects"):
+        raise ValueError(f"Ling linked receipt objects differ from its records: {identity.artifact_directory}")
+    return files
+
+
+def publish_kit(role: str, package_root: Path, identities):
+    """Emit ling3/<role>/kit.json for exactly these sealed banks, once.
+
+    package_root is the private ling3 root seal_link_receipt installed into.
+    Every listed bank must be sealed at the pinned fork and tree, and every
+    installed bank directory of this role must be listed. The kit is staged
+    and linked into place, so an existing kit is never overwritten.
+    """
+    if role not in ROLES:
+        raise ValueError("unknown Ling kit role")
+    root = candidate_root(Path(package_root))
+    identities = list(identities)
+    if (not identities or len(set(identities)) != len(identities)
+            or any(not isinstance(i, LingDecodeIdentity) or i.role != role for i in identities)):
+        raise ValueError("Ling kit requires distinct banks of its own role")
+    lock = json.loads((Path(__file__).resolve().parents[3] / "third_party/sparkinfer.lock.json").read_text())
+    revision, tree = lock["revision"], lock["source_tree_sha256"]
+    listed = {i.directory for i in identities}
+    for fmt_root in ("exl3-ling3-k45-mul1", "fp8-ling3"):
+        base = root / fmt_root / role
+        if base.is_dir():
+            unlisted = sorted(f"{fmt_root}/{role}/{p.name}" for p in base.iterdir()
+                              if f"{fmt_root}/{role}/{p.name}" not in listed)
+            if unlisted:
+                raise ValueError(f"Ling kit omits installed banks: {unlisted}")
+    kit = kit_document(role, revision, tree,
+                       [kit_entry(i, _sealed_bank_files(root, i, revision, tree)) for i in identities])
+    target = root / role / KIT_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        raise FileExistsError(target)
+    with tempfile.NamedTemporaryFile("w", dir=target.parent, prefix=".kit-", suffix=".json", delete=False) as stage:
+        stage.write(json.dumps(kit, sort_keys=True, indent=2) + "\n")
+        stage.flush()
+        os.fchmod(stage.fileno(), 0o644)
+        os.fsync(stage.fileno())
+    try:
+        os.link(stage.name, target)  # atomic, and refuses an existing kit
+    finally:
+        os.unlink(stage.name)
+    return kit, kit_digest(kit)
