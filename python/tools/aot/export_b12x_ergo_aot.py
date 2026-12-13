@@ -144,8 +144,20 @@ def programs(family, capability, max_rows):
     worlds, input_format = ((1, 2), "bf16") if capability == 120 else ((4, 6), "fp8")
     widths = sorted({w for world in worlds for w in exact_widths(4096, world, 32)})
     sets = (("", "a4", compile_ergo_mxfp4_partials_aot), ("a8_", "a8", compile_ergo_mxfp4_a8_partials_aot))
-    return [(f"{prefix}{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
-             {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format,
-              "activations": activations},
-             partial(compile, slice_width=width, input_format=input_format, format=format, max_rows=max_rows))
-            for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS[capability]]
+    entries = [(f"{prefix}{input_format}_w{width}_partials_{format}", "ergo_mxfp4_partials",
+                {"max_rows": max_rows, "slice": width, "input_format": input_format, "partial_format": format,
+                 "activations": activations},
+                partial(compile, slice_width=width, input_format=input_format, format=format, max_rows=max_rows))
+               for prefix, activations, compile in sets for width in widths for format in MXFP4_FORMATS[capability]]
+    if capability == 121:
+        # Capacity-8192 row-addressed A8 segments for merged Spark prefill waves (#709: 2x2752 = 5504..8192).
+        seg_rows = 8192
+        entries.extend(
+            (f"a8_{input_format}_w{width}_partials_{format}_segments", "ergo_mxfp4_partials",
+             {"max_rows": seg_rows, "slice": width, "input_format": input_format, "partial_format": format,
+              "activations": "a8", "row_addresses": True},
+             partial(compile_ergo_mxfp4_a8_partials_aot, slice_width=width, input_format=input_format,
+                     format=format, max_rows=seg_rows, row_addresses=True))
+            for width in widths for format in MXFP4_FORMATS[capability]
+        )
+    return entries

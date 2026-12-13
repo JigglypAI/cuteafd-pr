@@ -65,9 +65,11 @@ pub(crate) struct StagedUnit {
     /// With a decoded plane: the first plane row this member's input addresses
     /// name (the backend decodes its slice there before a merged launch).
     pub(crate) plane_row: usize,
-    /// The member's per-expert partial-reply regions; `output` is then its
-    /// whole partial payload, written by the backend's per-member epilogue
-    /// (never through the output-address table).
+    /// The member's per-expert partial-reply regions; `output` is its whole
+    /// partial payload. Backends with a row-addressed partial epilogue (Ergo
+    /// MXFP4) write directly through `Wave::output` (populated per region row),
+    /// while multi-region backends (Muse, Ergo EXL3) run per-member partial
+    /// epilogues over `member.output`.
     pub(crate) partial: Option<cuteafd_transport::PartialReplyPlan>,
 }
 
@@ -185,6 +187,59 @@ impl Bypass {
     }
 }
 
+fn partial_output_row_addresses(
+    plan: &cuteafd_transport::PartialReplyPlan,
+    base: usize,
+    output_bytes: usize,
+    topk: usize,
+    hidden: usize,
+    reference: bool,
+) -> Result<Vec<u64>> {
+    ensure!(
+        !reference,
+        "merged-wave partial replies do not support PARTIAL_REFERENCE trailers"
+    );
+    let layout = plan.layout_with(topk, hidden, false)?;
+    ensure!(output_bytes >= layout.total, "staged mapped row extent is too small");
+    let records = cuteafd_transport::partial_region_records(
+        plan.wide, plan.used_regions(), hidden, false,
+    )?;
+    let mut cursor = layout.offsets;
+    let mut addresses = Vec::with_capacity(plan.regions.len());
+    for &region in &plan.regions {
+        let region = region as usize;
+        let offset = cursor[region];
+        let stride = topk.checked_mul(records[region]).context("partial row stride overflow")?;
+        cursor[region] = offset.checked_add(stride).context("partial row cursor overflow")?;
+        let address = base.checked_add(offset).context("output row address overflow")?;
+        ensure!(address % 16 == 0, "staged partial output row address must be 16-byte aligned");
+        addresses.push(address as u64);
+    }
+    Ok(addresses)
+}
+
+fn output_row_addresses(
+    request: &BackboneRequest<'_>,
+    partial: Option<&cuteafd_transport::PartialReplyPlan>,
+    output: CuteafdDeviceBuffer,
+    rows: usize,
+    topk: usize,
+) -> Result<Vec<u64>> {
+    let base = output.ptr as usize;
+    if let Some(plan) = partial {
+        let hidden = cuteafd_core::expert_geometry().hidden as usize;
+        return partial_output_row_addresses(plan, base, output.bytes, topk, hidden, request.partial_reference());
+    }
+    let output_stride = request.output_row_bytes()? as usize;
+    ensure!(output.bytes >= rows * output_stride, "staged mapped row extent is too small");
+    let mut addresses = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let address = base.checked_add(row * output_stride).context("output row address overflow")?;
+        addresses.push(address as u64);
+    }
+    Ok(addresses)
+}
+
 fn device_part(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
     ensure!(offset.checked_add(bytes).is_some_and(|end| end <= buffer.bytes), "wave staging device extent overflow");
     Ok(CuteafdDeviceBuffer { ptr: buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes, ..buffer })
@@ -269,6 +324,16 @@ impl<'a> WaveStaging<'a> {
         self.descriptors.iter().map(|allocation| allocation.buffer.bytes).sum()
     }
 
+    #[cfg(test)]
+    pub(crate) fn device_tables(&self) -> [CuteafdDeviceBuffer; 4] {
+        [
+            self.device[0].buffer,
+            self.device[1].buffer,
+            self.device[2].buffer,
+            self.device[3].buffer,
+        ]
+    }
+
     pub(crate) fn has_staged(&self) -> bool { !self.staged.is_empty() }
 
     /// Record a prefill unit the backend runs alone without staging.
@@ -323,7 +388,7 @@ impl<'a> WaveStaging<'a> {
         let mut first = 0;
         for unit in &self.staged {
             ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype
-                && unit.partial.is_some() == first_unit.partial.is_some(),
+                && unit.partial.as_ref().map(|p| p.wide) == first_unit.partial.as_ref().map(|p| p.wide),
                 "staged units have different layers, dtypes or reply modes");
             let count = unit.identity.2 as usize;
             // SAFETY: every member's slice and mapped reply stay retained until
@@ -388,33 +453,30 @@ impl<'a> WaveStaging<'a> {
         let partial = request.partial_plan()?;
         if self.staged.first().is_some_and(|unit| unit.layer != arrival.layer
             || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype
-            || unit.partial.is_some() != partial.is_some()) {
+            || unit.partial.as_ref().map(|p| p.wide) != partial.as_ref().map(|p| p.wide)) {
             tracing::debug!(target: "cuteafd::spark_coalesce", reason = "different_layer", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
         let staged_rows: usize = self.staged.iter().map(|unit| unit.identity.2 as usize).sum();
         if staged_rows + rows > self.merge_rows { self.flush(pending, routes, stream, launch)?; }
         let plane_row = staged_rows_after(&self.staged);
-        let output_stride = request.output_row_bytes()? as usize;
         let (input, output) = (arrival.input, arrival.output);
         ensure!((input.ptr as usize) % 16 == 0 && (output.ptr as usize) % 16 == 0,
             "segmented mapped rows require 16-byte aligned input/output payloads");
-        ensure!(input.bytes >= rows * stride && output.bytes >= rows * output_stride,
-            "staged mapped row extent is too small");
+        ensure!(input.bytes >= rows * stride, "staged mapped row extent is too small");
+        let output_addresses = output_row_addresses(request, partial.as_ref(), output, rows, self.topk)?;
         let slot = pending.next_slot()?;
         routes.pack(slot, request)?;
         let resident = device_part(self.plane, slot * self.unit_rows * self.row_bytes, rows * stride)?;
         let bytes = self.descriptors[slot].bytes_mut();
-        for row in 0..rows {
+        for (row, &output_address) in output_addresses.iter().enumerate() {
             let input_address = match self.decoded {
                 Some(decoded) => (decoded.plane.ptr as usize).checked_add((plane_row + row) * decoded.row_bytes),
                 None => (resident.ptr as usize).checked_add(row * stride),
             }.context("input row address overflow")?;
-            let output_address = (output.ptr as usize).checked_add(row * output_stride)
-                .context("output row address overflow")?;
             bytes[row * 8..row * 8 + 8].copy_from_slice(&(input_address as u64).to_le_bytes());
             let at = self.unit_rows * 8 + row * 8;
-            bytes[at..at + 8].copy_from_slice(&(output_address as u64).to_le_bytes());
+            bytes[at..at + 8].copy_from_slice(&output_address.to_le_bytes());
         }
         ensure!(pending.reserve()? == slot, "staged slot reservation changed");
         self.staged.push(StagedUnit { slot, layer: arrival.layer, source_address: input.ptr as usize,
@@ -536,5 +598,43 @@ mod tests {
         let flush = source.split("    pub(crate) fn flush(").nth(1).unwrap().split("    pub(crate) fn stage(").next().unwrap();
         assert!(flush.contains("input: if segmented { self.device[0].buffer } else { first_unit.input }"));
         assert!(flush.contains("(self.staged.len() == 1 || rows <= self.merge_rows)"));
+    }
+
+    #[test]
+    fn partial_output_addresses_cover_uniform_ergo_and_mixed_regions() -> anyhow::Result<()> {
+        use super::partial_output_row_addresses;
+        use cuteafd_transport::{PartialReplyPlan, PartialWire};
+        let base = 0x10_0000_0000usize; // > 4 GiB base to exercise 64-bit pointer arithmetic
+        for (wide, region, rec) in [
+            (PartialWire::Nvfp4, 0u8, 16384usize), // Ergo BF16
+            (PartialWire::Fp8, 1u8, 8448usize),    // Ergo FP8
+            (PartialWire::I8, 1u8, 8576usize),     // Ergo i8
+        ] {
+            let rows = 3usize;
+            let stride = 8 * rec;
+            let plan = PartialReplyPlan { wide, regions: vec![region; rows] };
+            let addrs = partial_output_row_addresses(&plan, base, rows * stride, 8, 8192, false)?;
+            assert_eq!(addrs, vec![base as u64, (base + stride) as u64, (base + 2 * stride) as u64]);
+            assert!(partial_output_row_addresses(&plan, base, rows * stride - 1, 8, 8192, false).is_err());
+        }
+        // Mixed-region plan (region 0 BF16 + region 1 FP8, aligned to 256 bytes between regions).
+        let mixed = PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![0, 1, 0, 1] };
+        let layout = mixed.layout(8, 8192)?;
+        let addrs = partial_output_row_addresses(&mixed, base, layout.total, 8, 8192, false)?;
+        let s0 = 8 * 16384;
+        let s1 = 8 * 8448;
+        assert_eq!(addrs, vec![
+            base as u64,
+            (base + layout.offsets[1]) as u64,
+            (base + s0) as u64,
+            (base + layout.offsets[1] + s1) as u64,
+        ]);
+        // PARTIAL_REFERENCE trailers are refused before row-address spacing.
+        let ref_err = partial_output_row_addresses(&mixed, base, layout.total * 2, 8, 8192, true)
+            .unwrap_err();
+        assert!(ref_err.to_string().contains("PARTIAL_REFERENCE"), "unexpected error: {ref_err:#}");
+        // Unaligned output base is refused.
+        assert!(partial_output_row_addresses(&mixed, base + 8, layout.total, 8, 8192, false).is_err());
+        Ok(())
     }
 }

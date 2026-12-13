@@ -482,7 +482,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     /// prepares its own at construction).
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         match self {
-            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(()),
+            Self::ErgoExl3(_) => Ok(()),
+            Self::ErgoMxfp4(execution) => execution.prepare_waves(extent),
             Self::Exl3(execution) => execution.prepare_waves(extent),
             Self::Full(execution) => execution.prepare_waves(extent),
             Self::Pmul1x(execution) => execution.prepare_waves(extent),
@@ -499,7 +500,8 @@ impl<'w, 'a> Execution<'w, 'a> {
                 for worker in &mut groups.workers { worker.flush_staged()?; }
                 Ok(())
             }
-            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(()),
+            Self::ErgoExl3(_) => Ok(()),
+            Self::ErgoMxfp4(execution) => execution.flush_staged(),
             Self::Exl3(execution) => execution.flush_staged(),
             Self::Full(execution) => execution.flush_staged(),
             Self::Pmul1x(execution) => execution.flush_staged(),
@@ -510,7 +512,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn has_staged(&self) -> bool {
         match self {
             Self::Fp8(groups) => groups.workers.iter().any(|worker| worker.has_staged()),
-            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => false,
+            Self::ErgoExl3(_) => false,
+            Self::ErgoMxfp4(execution) => execution.has_staged(),
             Self::Exl3(execution) => execution.has_staged(),
             Self::Full(execution) => execution.has_staged(),
             Self::Pmul1x(execution) => execution.has_staged(),
@@ -531,7 +534,8 @@ impl<'w, 'a> Execution<'w, 'a> {
                 }
                 Ok(false)
             }
-            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(false),
+            Self::ErgoExl3(_) => Ok(false),
+            Self::ErgoMxfp4(execution) => execution.cancel_staged(input_address),
             Self::Exl3(execution) => execution.cancel_staged(input_address),
             Self::Full(execution) => execution.cancel_staged(input_address),
             Self::Pmul1x(execution) => execution.cancel_staged(input_address),
@@ -662,7 +666,10 @@ impl<'w, 'a> Execution<'w, 'a> {
             // SAFETY: each backend queues copies from this retained frame on its owner stream.
             Self::Full(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
             Self::ErgoMxfp4(execution) => {
-                let Some(slot) = mapped.response_slot else { return Ok(None); };
+                let Some(slot) = mapped.response_slot else {
+                    execution.flush_staged()?;
+                    return Ok(None);
+                };
                 // SAFETY: mapped owners retained through the shared unit fence.
                 unsafe { execution.execute_mapped_request(request, executor_id, exchange, slot, Some(mapped.hidden_payload)) }
             }

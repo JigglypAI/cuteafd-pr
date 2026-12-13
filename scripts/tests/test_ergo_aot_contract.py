@@ -31,15 +31,25 @@ def test_worklist(monkeypatch):
     symbols = {"a4": "compile_ergo_mxfp4_partials_aot", "a8": "compile_ergo_mxfp4_a8_partials_aot"}
     for sm, role, widths in ((120, "bf16", {2048, 4096}), (121, "fp8", {672, 704, 1024})):
         entries = programs("ergo_mxfp4", sm, 4096)
-        # ERGO_EXPERT_ACTIVATIONS: the W4A4 set and the ``a8_`` W4A8 set on every route.
-        assert {name for name, _, _, _ in entries} == {
-            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS[sm]}
+        # ERGO_EXPERT_ACTIVATIONS: the W4A4 set and the ``a8_`` W4A8 set on every route,
+        # plus capacity-8192 row-addressed A8 segments on SM121 Spark (#709).
+        expected = {
+            f"{prefix}{role}_w{w}_partials_{fmt}" for prefix in ("", "a8_") for w in widths for fmt in MXFP4_FORMATS[sm]
+        }
+        if sm == 121:
+            expected |= {f"a8_{role}_w{w}_partials_{fmt}_segments" for w in widths for fmt in MXFP4_FORMATS[sm]}
+        assert {name for name, _, _, _ in entries} == expected
         for name, op, params, compile_ in entries:
             assert op == "ergo_mxfp4_partials"
             assert params["activations"] == ("a8" if name.startswith("a8_") else "a4")
-            assert compile_() == {"symbol": symbols[params["activations"]], "input_format": role,
-                                  "slice_width": params["slice"], "format": params["partial_format"],
-                                  "max_rows": 4096}
+            seg = name.endswith("_segments")
+            assert bool(params.get("row_addresses")) is seg
+            want = {"symbol": symbols[params["activations"]], "input_format": role,
+                    "slice_width": params["slice"], "format": params["partial_format"],
+                    "max_rows": 8192 if seg else 4096}
+            if seg:
+                want["row_addresses"] = True
+            assert compile_() == want
     assert {name: compile_()["format"] for name, _, _, compile_ in programs("ergo_tp", 120, 4096)} == {
         f"combine_{fmt}": RECORDS[fmt] for fmt in FORMATS}
     with pytest.raises(ValueError):
@@ -206,7 +216,7 @@ def test_exported_abi():
     if not path:
         pytest.skip("set ERGO_AOT_MANIFEST to a CPU-exported union manifest")
     manifest = json.loads(Path(path).read_text())
-    counts = {"ergo_tp": 3, "ergo_mxfp4": 2 * (6 if manifest["capability"] == [12, 0] else 9),
+    counts = {"ergo_tp": 3, "ergo_mxfp4": 2 * 6 if manifest["capability"] == [12, 0] else 3 * 9,
               "ergo_attention": 33, "ergo_exl3": 11}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
@@ -238,15 +248,21 @@ def test_exported_abi():
             assert geometry["eps"] == 1e-12 and p["pointers"][4]["shape"] == "[256,8192]"
         else:
             width = geometry["slice"]
-            assert ptrs == [("x", "bfloat16" if geometry["input_format"] == "bf16" else "uint8"),
+            seg = bool(geometry.get("row_addresses"))
+            x_dtype = "int64" if seg else ("bfloat16" if geometry["input_format"] == "bf16" else "uint8")
+            out_dtype = "int64" if seg else ("bfloat16" if geometry["partial_format"] == "bf16" else "uint8")
+            assert ptrs == [("x", x_dtype),
                             ("ids", "int32"), ("up", "uint8"), ("up_scale", "uint8"),
                             ("down", "uint8"), ("down_scale", "uint8"), ("row_map", "uint32"),
-                            ("out", "bfloat16" if geometry["partial_format"] == "bf16" else "uint8"),
+                            ("out", out_dtype),
                             ("scratch", "uint8")]
             assert scalars == [(s, "int32") for s in ("region_rows", "rows")]
             assert p["pointers"][5]["shape"] == f"[256,8192,{width//32}]"
             assert geometry["activation"] == "relu2"
             assert geometry["activations"] == ("a8" if p["name"].startswith("ergo_mxfp4_a8_") else "a4")
+            assert p["name"].endswith("_segments") is seg
+            if seg:
+                assert p["capacity_rows"] == 8192 and geometry["max_rows"] == 8192
             assert p["scratch_bytes_at_capacity"]["scratch"] > 0
 
 
