@@ -275,8 +275,9 @@ pub(super) fn moe_mtp_report(
     let is_mtp = |owner: &cuteafd_loader::placement::planner::Allocation| {
         owner.id == "qwen4/mtp/rank0"
             || (owner.id.starts_with("qwen4moe.rtx") && owner.id.contains(".mtp."))
-            || (owner.id.starts_with("qwen4moe:fp8.")
+            || ((owner.id.starts_with("qwen4moe:fp8.") || owner.id.starts_with("qwen4moe:exl3."))
                 && (owner.id.contains(".mtp.") || owner.id.ends_with(".mtp")))
+            || (owner.id.starts_with("experts.exl3.") && owner.category == cuteafd_core::memory_layout::Category::Drafter)
             || owner.group.starts_with("MTP ")
     };
     for owner in plan.facts.allocations.iter().filter(|owner| owner.view.is_none() && is_mtp(owner)) {
@@ -357,7 +358,7 @@ fn build_reconciliation_provenance(
         args.snapshot.display(), args.max_context, args.slots, args.kv_format,
         solved.decisions.prefill.rows, solved.decisions.prefill.waves);
     Ok(reconciliation_provenance_for_family(
-        family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        family, cuteafd_core::build_identity().commit(), cuteafd_core::build_identity().dirty(), env!("CUTEAFD_BUILD_TOOLCHAIN"),
         &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
         &solved.decisions.onboard_layers, solved.decisions.prefill,
         bound_spark_sessions, spark_preweight, serving_encoder,
@@ -1850,7 +1851,29 @@ mod tests {
             assert_eq!(whole.arena_bytes, vec![expected_bytes], "devices={devices:?}");
         }
 
+        let mc = report::tests::plan(vec![
+            alloc("experts.exl3.gpu.0.target", 0, 500 << 20, Category::Experts),
+            alloc("experts.exl3.gpu.0.draft", 0, 400 << 20, Category::Drafter),
+            alloc("qwen4moe:exl3.rtx0.mtp.scratch", 0, 12 << 20, Category::Drafter),
+        ]);
+        assert_eq!(super::moe_mtp_report(&[0, 1], &mc)?.arena_bytes, vec![412 << 20]);
+
         // Fail closed if any non-zero RTX rank or Spark rank carries an MTP allocation.
+        for misplaced in [
+            alloc("qwen4moe:exl3.rtx1.mtp.scratch", 1, 12 << 20, Category::Workspace),
+            alloc("qwen4moe:exl3.rtx1.mtp", 1, 12 << 20, Category::Workspace),
+            alloc("experts.exl3.gpu.1.draft", 1, 400 << 20, Category::Drafter),
+            Allocation::buffer("experts.exl3.spark.0.draft",
+                Location { device: PlanDevice::Spark(0), domain: Domain::Managed },
+                400 << 20, draft_life, Category::Drafter, "weight arena"),
+        ] {
+            let bad = report::tests::plan(vec![
+                alloc("experts.exl3.gpu.0.draft", 0, 400 << 20, Category::Drafter),
+                misplaced,
+            ]);
+            let err = super::moe_mtp_report(&[0, 1], &bad).unwrap_err();
+            assert!(err.to_string().contains("must stay Whole on rank 0"), "{err}");
+        }
         let bad_rank1 = report::tests::plan(vec![
             target_alloc.clone(),
             alloc("qwen4/mtp/rank0", 0, 100 << 20, Category::Weights),

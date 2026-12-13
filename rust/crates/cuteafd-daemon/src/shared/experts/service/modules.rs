@@ -96,13 +96,12 @@ impl Fp8Group {
 }
 
 /// Whether this Ergo Spark worker selects the packaged K45 MUL1 grouped EXL3
-/// backend (`ERGO_SPARK_EXL3=grouped` at TP6) rather than legacy `ergo_exl3_rank`.
+/// backend (`ERGO_SPARK_EXL3=grouped`, default at TP6) rather than legacy `ergo_exl3_rank`.
 pub(super) fn is_ergo_spark_grouped(catalog: &OfficialV41Catalog, world: usize) -> Result<bool> {
     if catalog.routed_experts().geometry()?.family() != Some("ergo") {
         return Ok(false);
     }
-    let mode = cuteafd_core::ergo_spark_exl3_mode();
-    mode.validate_ergo(catalog.exl3().is_some(), world)?;
+    let mode = cuteafd_core::resolve_ergo_spark_exl3_mode(catalog.exl3().is_some(), world)?;
     Ok(catalog.exl3().is_some() && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped)
 }
 

@@ -185,7 +185,13 @@ mod retirement_tests {
 
     #[test]
     fn qwen_calls_first_token_handler_at_admission() {
-        let qwen = include_str!("qwen/scheduler.rs").split_once("\npub(crate) fn schedule").unwrap().1;
-        assert!(qwen.contains("if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total)"));
+        let (helpers, schedule) = include_str!("qwen/scheduler.rs").split_once("\npub(crate) fn schedule").unwrap();
+        let first = helpers.split_once("fn emit_first(").unwrap().1.split_once("fn emit(").unwrap().0;
+        let retained = first.split_once("retain_prompt(&self.placement);").unwrap().1;
+        assert!(retained.contains("serve::retire_first(emitted, &self.job.events, &mut self.ticket, self.generated,"));
+        assert!(!first.contains("self.job.events.send("));
+        let schedule = schedule.split_once("\nasync fn decode_round").unwrap().0;
+        assert!(schedule.contains("if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total)"));
+        assert_eq!(schedule.matches("serve::retire(&mut request.ticket, request.generated,").count(), 2);
     }
 }

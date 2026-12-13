@@ -312,7 +312,8 @@ impl OfficialV41Catalog {
     /// intermediate split (every family; a per-expert output norm moves to the
     /// coordinator's combine).
     pub fn exl3_spark_residency(&self, layer: V41Exl3Layer, world: usize, rank: usize) -> Result<V41Exl3Residency> {
-        self.exl3_spark_residency_with_mode(layer, world, rank, cuteafd_core::ergo_spark_exl3_mode())
+        self.exl3().context("EXL3 residency requires a routed EXL3 checkpoint")?
+            .balanced_residency(layer, world, rank)
     }
 
     pub fn exl3_spark_residency_with_mode(
@@ -357,10 +358,19 @@ impl V41Exl3Manifest {
         Ok(Some(crate::families::ling3::routed::LingLayerSlice::new(cfg, layer, world, rank)?))
     }
 
+    fn default_ergo_spark_mode(&self, world: usize) -> Result<cuteafd_core::ErgoSparkExl3Mode> {
+        if self.experts.geometry()?.family() == Some("ergo") {
+            cuteafd_core::resolve_ergo_spark_exl3_mode(true, world).map_err(anyhow::Error::msg)
+        } else {
+            Ok(cuteafd_core::ErgoSparkExl3Mode::Rank)
+        }
+    }
+
     /// Exact arena bytes without rebuilding load jobs for every admission shape.
     /// The key contains header geometry, not tensor names or a mutable manifest's address.
     pub fn resident_arena_bytes(&self, layer: V41Exl3Layer, world: usize, rank: usize, balanced: bool) -> Result<u64> {
-        self.resident_arena_bytes_with_mode(layer, world, rank, balanced, cuteafd_core::ergo_spark_exl3_mode())
+        let mode = if balanced { self.default_ergo_spark_mode(world)? } else { cuteafd_core::ErgoSparkExl3Mode::Rank };
+        self.resident_arena_bytes_with_mode(layer, world, rank, balanced, mode)
     }
 
     pub fn resident_arena_bytes_with_mode(
@@ -378,7 +388,8 @@ impl V41Exl3Manifest {
     /// Validate the mutable header signature once, then use the exact native
     /// residency builder for every distinct rank that is not already cached.
     pub(crate) fn resident_arena_bytes_all_ranks(&self, layer: V41Exl3Layer, world: usize, balanced: bool) -> Result<Vec<u64>> {
-        self.resident_arena_bytes_all_ranks_with_mode(layer, world, balanced, cuteafd_core::ergo_spark_exl3_mode())
+        let mode = if balanced { self.default_ergo_spark_mode(world)? } else { cuteafd_core::ErgoSparkExl3Mode::Rank };
+        self.resident_arena_bytes_all_ranks_with_mode(layer, world, balanced, mode)
     }
 
     pub(crate) fn resident_arena_bytes_all_ranks_with_mode(
@@ -460,7 +471,8 @@ impl V41Exl3Manifest {
     /// Plan whole-unit balanced owned-byte storage.
     /// Divisible geometry returns the legacy plan verbatim, including descriptors.
     pub fn balanced_residency(&self, layer: V41Exl3Layer, world: usize, rank: usize) -> Result<V41Exl3Residency> {
-        self.balanced_residency_with_mode(layer, world, rank, cuteafd_core::ergo_spark_exl3_mode())
+        let mode = self.default_ergo_spark_mode(world)?;
+        self.balanced_residency_with_mode(layer, world, rank, mode)
     }
 
     /// Plan whole-unit balanced owned-byte storage using an explicit Ergo Spark
@@ -1488,6 +1500,13 @@ pub(super) mod tests {
         assert_eq!(rank_bytes.len(), 6);
         assert_eq!(grouped_bytes.len(), 6);
         assert_ne!(rank_bytes, grouped_bytes);
+
+        // Omitted ERGO_SPARK_EXL3 defaults to Grouped on TP6 and Rank on non-TP6.
+        assert_eq!(exl3.resident_arena_bytes_all_ranks(layer, 6, true)?, grouped_bytes);
+        let default_tp6 = exl3.balanced_residency(layer, 6, 0)?;
+        assert!(default_tp6.ergo_spark_grouped && !default_tp6.ergo_unit_major);
+        let default_tp4 = exl3.balanced_residency(layer, 4, 0)?;
+        assert!(!default_tp4.ergo_spark_grouped && default_tp4.ergo_unit_major);
         Ok(())
     }
 }

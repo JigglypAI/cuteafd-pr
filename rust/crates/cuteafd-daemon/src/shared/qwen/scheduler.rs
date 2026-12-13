@@ -331,15 +331,6 @@ impl<P: Placement, D> Active<'_, P, D> {
         self.job.events.send(Ok(chunk)).map_err(|_| anyhow::anyhow!("client went away"))
     }
 
-    /// Keep the console ticket and the scheduler's first-request sample in sync,
-    /// including completions that never enter a decode round.
-    fn retire(&mut self, requests: &mut u64, generated_total: &mut u64) {
-        if self.ticket.done_once(self.generated) {
-            *requests += 1;
-            *generated_total += self.generated as u64;
-        }
-    }
-
     /// A request ending here has no decode round. Retain its prompt before
     /// retirement, just as we do before admitting a continuing request.
     fn emit_first(&mut self, retain_prompt: impl FnOnce(&P), requests: &mut u64, generated_total: &mut u64) -> bool {
@@ -347,15 +338,7 @@ impl<P: Placement, D> Active<'_, P, D> {
         let emitted = self.emit(token);
         self.ticket.first(token);
         retain_prompt(&self.placement);
-        match emitted {
-            Ok(false) => return false,
-            Ok(true) => {}
-            Err(error) => {
-                let _ = self.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-            }
-        }
-        self.retire(requests, generated_total);
-        true
+        crate::shared::serve::retire_first(emitted, &self.job.events, &mut self.ticket, self.generated, requests, generated_total)
     }
 
     /// Streams each selected token once in the family's output representation;
@@ -1634,7 +1617,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
         reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
-            request.retire(&mut requests, &mut generated_total);
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(&family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         })?;
         drop(holding);
@@ -1659,7 +1642,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             }
             let mut request = active.remove(index);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            request.retire(&mut requests, &mut generated_total);
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
             let phases = std::mem::take(&mut *engine.profile().borrow_mut());
             tracing::info!(tokens = request.generated, seconds, tok_s = request.generated as f64 / seconds,
@@ -2615,7 +2598,7 @@ mod loop_abort_tests {
             assert!(gate.due(false, [requests, generated, 0, 0, 0], now));
             probe::first_request(&once, requests, || captures += 1);
             assert_eq!(captures, 1);
-            request.retire(&mut requests, &mut generated);
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated);
             assert_eq!((requests, generated), (n, n), "duplicate retirement");
         }
         let totals = console::totals::snapshot();
@@ -2629,7 +2612,7 @@ mod loop_abort_tests {
         assert!(!request.emit_first(|_| retained += 1, &mut requests, &mut generated));
         assert_eq!((requests, generated, retained), (9, 9, 10));
         assert!(request.emit(66)?);
-        request.retire(&mut requests, &mut generated);
+        crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated);
         assert_eq!((requests, generated), (10, 11));
         Ok(())
     }

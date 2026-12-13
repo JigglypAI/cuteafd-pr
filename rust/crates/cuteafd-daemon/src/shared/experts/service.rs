@@ -1977,11 +1977,12 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
     let world = config.spark_world()?;
     let layers = config.resident_layers(catalog.routed_experts().layers)?;
     if catalog.routed_experts().geometry()?.family() == Some("ergo") {
-        // Ergo uses the source-locked native registry for MXFP4 and legacy EXL3,
-        // and the packaged EXL3 K45 MUL1 grouped backend when ERGO_SPARK_EXL3=grouped.
+        // Ergo uses the packaged EXL3 K45 MUL1 grouped backend by default on EXL3 TP6
+        // (`ERGO_SPARK_EXL3=grouped`), and the source-locked native registry for MXFP4
+        // and legacy/non-TP6 EXL3 (`ERGO_SPARK_EXL3=rank`).
         crate::shared::spark_topology::require_wire(world, catalog)?;
         let tp = world.topology().tp() as usize;
-        cuteafd_core::ergo_spark_exl3_mode().validate_ergo(catalog.exl3().is_some(), tp)?;
+        cuteafd_core::resolve_ergo_spark_exl3_mode(catalog.exl3().is_some(), tp)?;
         let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
             cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
         cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &layers)?;

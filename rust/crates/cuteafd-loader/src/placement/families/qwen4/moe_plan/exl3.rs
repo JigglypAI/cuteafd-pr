@@ -20,9 +20,10 @@ use crate::placement::planner::{
 };
 use crate::placement::{SparkIoBytes, SparkWorkingSet};
 use crate::serving_capacity::WeightArenaLayout;
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
 use cuteafd_core::memory_layout::{Category, MemoryKind};
+use std::collections::BTreeMap;
 
 /// One coordinator rank's EXL3 routed owners: each routed layer's packed region and the
 /// package workspace a nonempty prefix binds.
@@ -152,10 +153,23 @@ pub struct Exl3Experts {
     pub ranks: Vec<Exl3Rank>,
     /// Priced Spark-side EXL3 owners when `sparks > 0`; `None` for RTX-only layouts.
     pub spark: Option<Exl3Spark>,
+    /// Native MTP's whole routed owner on rank 0 (draft stage 0: one region, rank 0's arena).
+    pub mtp: Option<Exl3Rank>,
+}
+
+/// The admitted native MTP routed owner: its whole draft-stage arena and the backend
+/// budget the shared executor admits (arena plus the `rtx-tp1` A16 workspace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exl3MtpOwner {
+    pub arena: WeightArenaLayout,
+    pub budget: u64,
 }
 
 fn spark_location(rank: usize) -> Location {
-    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+    Location {
+        device: Device::Spark(rank as u8),
+        domain: Domain::Managed,
+    }
 }
 
 fn owner_label(owner: cuteafd_core::ExecutionOwner) -> String {
@@ -228,7 +242,59 @@ impl Exl3Experts {
             layers,
             ranks,
             spark: None,
+            mtp: None,
         })
+    }
+
+    /// Only the target chooses the decoder package. A compact view may also contain
+    /// the MTP layer's EXL3 experts, always run whole on rank 0 using the A16 path.
+    pub fn with_mtp(
+        mut self,
+        catalog: &crate::OfficialV41Catalog,
+        manifest: Option<&std::path::Path>,
+        enabled: bool,
+    ) -> Result<Self> {
+        if !enabled {
+            return Ok(self);
+        }
+        let draft = catalog.exl3().context("missing Qwen4 MoE EXL3 catalog")?;
+        ensure!(
+            self.layers == catalog.routed_experts().layers
+                && self.codebook == draft.codebook()
+                && self.tiers == draft.decoder_tiers(),
+            "Qwen4 MoE MTP catalog disagrees with target package"
+        );
+        let shape = catalog.routed_experts();
+        ensure!(shape.draft_stages == 1 && shape.draft_experts == shape.experts,
+            "Qwen4 MoE native MTP requires one full EXL3 draft stage; BF16 fused stacks require DFlash2 or off");
+        for p in draft
+            .projections
+            .values()
+            .filter(|p| p.name.starts_with("mtp.layers.0."))
+        {
+            ensure!(
+                self.tiers.contains(&p.bits),
+                "Qwen4 MoE MTP {} width t{} is not in {}",
+                p.name,
+                crate::formats::exl3_storage::bits_tag(p.bits),
+                self.package()
+            );
+        }
+        let residency = draft.residency(crate::V41Exl3Layer::Dspark(0), 1, 0).context(
+            "Qwen4 MoE native MTP needs compact EXL3 draft experts; BF16 fused stacks require DFlash2 or off")?;
+        self.mtp = Some(Exl3Rank {
+            regions: vec![(
+                "Dspark { stage: 0 }.0".to_owned(),
+                residency.device_arena_layout()?.1,
+            )],
+            workspace: crate::placement::rtx_onboard::exl3_workspace_exact(
+                catalog,
+                manifest,
+                self.rows as u64,
+                1,
+            )?,
+        });
+        Ok(self)
     }
 
     /// Price Spark-side EXL3 routed owners across `sparks` GB10 ranks at an even world (1, 2 or 4).
@@ -425,31 +491,77 @@ impl Exl3Experts {
             .collect()
     }
 
-    /// Coordinator owners for `0..prefix` (with SM120 request tails) and Spark-rank owners
-    /// for `prefix..layers` (weight arena, driver overhead, Load-phase mount/push staging,
-    /// decode + prefill execution owners, and RDMA/exchange transport).
+    fn mtp_workspace_allocations(mtp: &Exl3Rank) -> Vec<Allocation> {
+        mtp.workspace
+            .iter()
+            .map(|(name, bytes)| {
+                Allocation::buffer(
+                    format!("qwen4moe:exl3.rtx0.mtp.{name}"),
+                    Location::coordinator(0),
+                    *bytes,
+                    super::DRAFT,
+                    Category::Drafter,
+                    "EXL3 MTP workspace",
+                )
+            })
+            .collect()
+    }
+
+    fn coordinator_components(&self, prefix: usize, maximum: u64) -> Result<Vec<Component>> {
+        let mut owners = Vec::new();
+        for (rank, owner) in self.ranks.iter().enumerate().filter(|_| prefix > 0) {
+            owners.extend(crate::placement::planner::weight_arena_components(
+                &owner.arena(rank, prefix)?,
+                Location::coordinator(rank as u8),
+                Lifetime::RESIDENT,
+                maximum,
+                MemoryKind::Experts,
+            )?);
+            owners.extend(
+                self.workspace_allocations(rank)
+                    .into_iter()
+                    .map(|allocation| {
+                        let bytes = allocation.bytes;
+                        Component::allocation(
+                            allocation,
+                            ByteCurve::fixed(bytes, maximum),
+                            false,
+                            maximum,
+                        )
+                    }),
+            );
+        }
+        if let Some(mtp) = &self.mtp {
+            owners.extend(crate::placement::planner::weight_arena_components(
+                &mtp.arena(0, 1)?,
+                Location::coordinator(0),
+                super::DRAFT,
+                maximum,
+                MemoryKind::DrafterWeights,
+            )?);
+            owners.extend(
+                Self::mtp_workspace_allocations(mtp)
+                    .into_iter()
+                    .map(|allocation| {
+                        let bytes = allocation.bytes;
+                        Component::allocation(
+                            allocation,
+                            ByteCurve::fixed(bytes, maximum),
+                            false,
+                            maximum,
+                        )
+                    }),
+            );
+        }
+        crate::placement::planner::fixed_request_tails(&mut owners, maximum, &[])?;
+        Ok(owners)
+    }
+
     pub(super) fn extend(&self, c: &mut Contract, act: &Activation, prefix: usize) -> Result<()> {
         let maximum = c.maximum_pages;
-        if prefix > 0 {
-            let mut owners = Vec::new();
-            for (rank, owner) in self.ranks.iter().enumerate() {
-                owners.extend(crate::placement::planner::weight_arena_components(
-                    &owner.arena(rank, prefix)?,
-                    Location::coordinator(rank as u8),
-                    Lifetime::RESIDENT,
-                    maximum,
-                    MemoryKind::Experts,
-                )?);
-                owners.extend(self.workspace_allocations(rank).into_iter().map(|allocation| {
-                    let bytes = allocation.bytes;
-                    Component::allocation(allocation, ByteCurve::fixed(bytes, maximum), false, maximum)
-                }));
-            }
-            crate::placement::planner::fixed_request_tails(&mut owners, maximum, &[])?;
-            for mut owner in owners {
-                owner.activation = act.clone();
-                c.components.push(owner);
-            }
+        for mut owner in self.coordinator_components(prefix, maximum)? {
+            owner.activation = act.clone();
+            c.components.push(owner);
         }
 
         let Some(spark) = &self.spark else {
@@ -590,61 +702,112 @@ impl Exl3Experts {
         Ok(())
     }
 
-    /// Fail-closed: the solve charged exactly the admitted prefix's coordinator arenas and
-    /// workspace planes, once each. Returns the admitted candidate the runtime binds (its
-    /// backend budget per rank is the arena plus the package workspace, as the shared executor
-    /// admits them); an all-Spark prefix admits no coordinator routed owner.
-    pub(super) fn admitted(&self, solved: &ResolvedPlan, prefix: usize) -> Result<ExpertCandidate> {
+    /// Compare physical requests separately from payload allocations. A tail may
+    /// have zero measured padding and still needs the exact backing and request list.
+    fn check_ledger(&self, facts: &crate::placement::planner::Facts, prefix: usize) -> Result<()> {
+        let owned =
+            |id: &str| id.starts_with("experts.exl3.") || id.starts_with("qwen4moe:exl3.rtx");
+        let mut allocations = BTreeMap::new();
+        let mut tails = BTreeMap::new();
+        for component in self.coordinator_components(prefix, 1)? {
+            match component.kind {
+                ComponentKind::Allocation { template: a, .. } if a.view.is_none() => {
+                    ensure!(
+                        allocations
+                            .insert((a.location, a.id), (a.bytes, a.lifetime, a.category))
+                            .is_none(),
+                        "duplicate EXL3 request"
+                    );
+                }
+                ComponentKind::AllocationGranularity(g) => {
+                    ensure!(
+                        tails.insert((g.location, g.id.clone()), g).is_none(),
+                        "duplicate EXL3 physical tail"
+                    );
+                }
+                _ => {}
+            }
+        }
+        for a in facts
+            .allocations
+            .iter()
+            .filter(|a| a.view.is_none() && owned(&a.id))
+        {
+            ensure!(
+                allocations.remove(&(a.location, a.id.clone()))
+                    == Some((a.bytes, a.lifetime, a.category)),
+                "Qwen4 MoE solved ledger carries unexpected EXL3 owner {} at {:?}",
+                a.id,
+                a.location
+            );
+        }
+        ensure!(
+            allocations.is_empty(),
+            "missing EXL3 owners: {:?}",
+            allocations.keys()
+        );
+        for g in facts
+            .allocation_granularity
+            .iter()
+            .filter(|g| owned(&g.id) || g.backings.iter().any(|b| owned(&b.backing)))
+        {
+            ensure!(
+                tails.remove(&(g.location, g.id.clone())).as_ref() == Some(g),
+                "Qwen4 MoE solved ledger carries unexpected EXL3 physical tail {}",
+                g.id
+            );
+        }
+        ensure!(
+            tails.is_empty(),
+            "missing EXL3 physical tails: {:?}",
+            tails.keys()
+        );
+        Ok(())
+    }
+
+    pub(super) fn admitted(
+        &self,
+        solved: &ResolvedPlan,
+        prefix: usize,
+    ) -> Result<(ExpertCandidate, Option<Exl3MtpOwner>)> {
         ensure!(
             prefix <= self.layers,
             "Qwen4 MoE EXL3 prefix {prefix} exceeds the {} routed layers",
             self.layers
         );
+        self.check_ledger(&solved.facts, prefix)?;
+        let mtp = self
+            .mtp
+            .as_ref()
+            .map(|mtp| -> Result<Exl3MtpOwner> {
+                let arena = mtp.arena(0, 1)?;
+                let budget = Self::mtp_workspace_allocations(mtp)
+                    .iter()
+                    .try_fold(arena.bytes() as u64, |sum, allocation| {
+                        sum.checked_add(allocation.bytes)
+                    })
+                    .context("Qwen4 MoE EXL3 MTP backend overflow")?;
+                Ok(Exl3MtpOwner { arena, budget })
+            })
+            .transpose()?;
         if prefix == 0 {
-            return Ok(ExpertCandidate {
-                layers: Vec::new(),
-                arenas: Vec::new(),
-                workspace: Vec::new(),
-                backend_bytes: vec![0; self.ranks.len()],
-            });
+            return Ok((
+                ExpertCandidate {
+                    layers: Vec::new(),
+                    arenas: Vec::new(),
+                    workspace: Vec::new(),
+                    backend_bytes: vec![0; self.ranks.len()],
+                },
+                mtp,
+            ));
         }
-        let unique = |id: &str, location: Location| -> Result<u64> {
-            let owners: Vec<_> = solved
-                .facts
-                .allocations
-                .iter()
-                .filter(|a| {
-                    a.view.is_none()
-                        && a.id == id
-                        && a.location == location
-                        && a.lifetime == Lifetime::RESIDENT
-                })
-                .collect();
-            ensure!(
-                owners.len() == 1,
-                "Qwen4 MoE solved ledger expected 1 owner for {id} at {location:?}, found {}",
-                owners.len()
-            );
-            Ok(owners[0].bytes)
-        };
         let mut arenas = Vec::with_capacity(self.ranks.len());
         let mut backend_bytes = Vec::with_capacity(self.ranks.len());
         let mut workspace = Vec::new();
         for (rank, owner) in self.ranks.iter().enumerate() {
-            let location = Location::coordinator(rank as u8);
             let arena = owner.arena(rank, prefix)?;
-            ensure!(
-                unique(arena.id(), location)? == arena.bytes() as u64,
-                "Qwen4 MoE EXL3 arena {} differs from its admitted backing",
-                arena.id()
-            );
             let mut bytes = arena.bytes() as u64;
             for allocation in self.workspace_allocations(rank) {
-                ensure!(
-                    unique(&allocation.id, location)? == allocation.bytes,
-                    "Qwen4 MoE EXL3 workspace {} differs from its admitted owner",
-                    allocation.id
-                );
                 bytes = bytes
                     .checked_add(allocation.bytes)
                     .context("Qwen4 MoE EXL3 backend overflow")?;
@@ -653,12 +816,15 @@ impl Exl3Experts {
             backend_bytes.push(bytes);
             arenas.push((rank, arena));
         }
-        Ok(ExpertCandidate {
-            layers: (0..prefix).collect(),
-            arenas,
-            workspace,
-            backend_bytes,
-        })
+        Ok((
+            ExpertCandidate {
+                layers: (0..prefix).collect(),
+                arenas,
+                workspace,
+                backend_bytes,
+            },
+            mtp,
+        ))
     }
 
     /// Fail-closed: verify every Spark rank's EXL3 weight arena, driver overhead, load staging,
@@ -874,5 +1040,153 @@ impl Exl3Experts {
             });
         }
         Ok(admitted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::placement::planner::{PhaseOrder, PrefillShape, Variable};
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    #[test]
+    fn qwen4_moe_mtp_refuses_mixed_package() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot_uncached(dir.path(), "mcg", 2, Some(4));
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(
+            dir.path(),
+            CoreView::K8Compact,
+        )?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [2, 3]);
+        let mut target = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
+        let err = target.clone().with_mtp(&catalog, Some(&manifest), true).unwrap_err();
+        assert!(err.to_string().contains("width t4 is not in qwen4moe:exl3-k23"), "{err}");
+        target.codebook = crate::Exl3Codebook::Mul1;
+        let err = target.with_mtp(&catalog, Some(&manifest), true).unwrap_err();
+        assert!(err.to_string().contains("catalog disagrees with target package"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_mtp_stays_local_with_spark_suffix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), "mcg", 4);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(
+            dir.path(),
+            CoreView::K8Compact,
+        )?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
+        let both = Exl3Experts::read(&catalog, Some(&manifest), 40, 2, 2048, Default::default())?
+            .with_mtp(&catalog, Some(&manifest), true)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, Default::default())?;
+        for prefix in [0, 20] {
+            let mut contract = Contract {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                spark_reply_formats: None,
+                resident_weight_limit: None,
+                page_rows: 256,
+                pool_page_multiple: 1,
+                maximum_pages: 16,
+                gpus: 2,
+                variables: vec![
+                    Variable::Prefill(vec![PrefillShape { rows: 2048, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ],
+                requires: vec![],
+                components: vec![],
+            };
+            both.extend(&mut contract, &Activation::always(), prefix)?;
+            let facts = contract.facts(&[0, 0], 8)?;
+            both.check_ledger(&facts, prefix)?;
+            assert!(facts.allocations.iter().any(|a| a.category == Category::Drafter));
+            for a in &facts.allocations {
+                if a.category == Category::Drafter || a.id.contains(".mtp.") {
+                    assert_eq!(a.location.device, Device::Coordinator(0), "{}", a.id);
+                }
+            }
+            for rank in 0..2 {
+                assert!(facts.allocations.iter().any(|a| a.location == spark_location(rank)
+                    && a.category == Category::Experts && a.bytes > 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_mtp_checks_payloads_and_physical_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot_with_drafter(dir.path(), "mcg", 2);
+        let catalog = crate::read_expert_catalog_view(&CheckpointView::select(
+            dir.path(),
+            CoreView::K8Compact,
+        )?)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [2, 3]);
+        for gpus in [1, 2] {
+            let target = Exl3Experts::read(
+                &catalog,
+                Some(&manifest),
+                40,
+                gpus,
+                2048,
+                Default::default(),
+            )?;
+            let both = target.clone().with_mtp(&catalog, Some(&manifest), true)?;
+            let id = both.mtp.as_ref().unwrap().arena(0, 1)?.id().to_owned();
+            let contract = Contract {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                spark_reply_formats: None,
+                resident_weight_limit: None,
+                page_rows: 256,
+                pool_page_multiple: 1,
+                maximum_pages: 16,
+                gpus,
+                variables: vec![
+                    Variable::Prefill(vec![PrefillShape { rows: 2048, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ],
+                requires: vec![],
+                components: both.coordinator_components(40, 16)?,
+            };
+            let facts = contract.facts(&[0, 0], 8)?;
+            both.check_ledger(&facts, 40)?;
+            assert!(target.check_ledger(&facts, 40).is_err());
+            assert!(both.check_ledger(&facts, 39).is_err());
+            let index = facts
+                .allocation_granularity
+                .iter()
+                .position(|g| g.id == format!("{id}.tail"))
+                .unwrap();
+            for mutation in 0..9 {
+                let mut bad = facts.clone();
+                let tails = &mut bad.allocation_granularity;
+                match mutation {
+                    0 => {
+                        tails.remove(index);
+                    }
+                    1 => tails.push(tails[index].clone()),
+                    2 => tails[index].location = Location::coordinator(1),
+                    3 => tails[index].lifetime = Lifetime::RESIDENT,
+                    4 => tails[index].backings[0].requests[0] -= 1,
+                    5 => tails[index].backings[0].backing.push_str(".foreign"),
+                    6 => tails[index].id.push_str(".foreign"),
+                    7 => bad.allocations.retain(|a| a.id != id),
+                    _ => {
+                        bad.allocations
+                            .iter_mut()
+                            .find(|a| a.id == id)
+                            .unwrap()
+                            .bytes -= 1
+                    }
+                }
+                assert!(both.check_ledger(&bad, 40).is_err(), "mutation {mutation}");
+            }
+        }
+        Ok(())
     }
 }

@@ -376,22 +376,65 @@ def test_ergo_wip_aot_scopes_gates_grouped_exl3_to_opt_in_tp6_spark(exl3_tools, 
             vals.update(extra)
         return {"family": "ergo", "resolved_values": vals}
 
-    # Default (unset / rank): Spark scope does NOT include ergo:exl3-k45-mul1
+    # Default (unset) on EXL3 TP6: adds ergo:exl3-k45-mul1 ONLY to Spark role
     default_scope = scopes.family_scopes([_card(exl3_ckpt, 6)], lambda _: {})
-    assert "ergo:exl3-k45-mul1" not in default_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+    assert "ergo:exl3-k45-mul1" in default_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
     assert "ergo:exl3-k45-mul1" not in default_scope["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"].split(";")
+    assert "ergo:exl3=6" in default_scope["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"].split(";")
 
-    # Opt-in ERGO_SPARK_EXL3=grouped at TP6 EXL3: adds ergo:exl3-k45-mul1 ONLY to Spark role
+    # Default (unset) on MXFP4 TP6 and EXL3 non-TP6 stays on rank (no ergo:exl3-k45-mul1)
+    mxfp4_default = scopes.family_scopes([_card(mxfp4_ckpt, 6)], lambda _: {})
+    assert "ergo:exl3-k45-mul1" not in mxfp4_default["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+    tp4_default = scopes.family_scopes([_card(exl3_ckpt, 4)], lambda _: {})
+    assert "ergo:exl3-k45-mul1" not in tp4_default["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+
+    # Explicit opt-out ERGO_SPARK_EXL3=rank at TP6 EXL3 drops ergo:exl3-k45-mul1
+    rank_scope = scopes.family_scopes([_card(exl3_ckpt, 6, {"ERGO_SPARK_EXL3": "rank"})], lambda _: {})
+    assert "ergo:exl3-k45-mul1" not in rank_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+    assert "ergo:exl3-k45-mul1" not in rank_scope["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"].split(";")
+
+    # Review #2713 regression guard: explicit rank and unset non-TP6 must NOT resolve
+    # checkpoint metadata (which can invoke remote Hub revision lookup on non-EXL3 names).
+    orig_checkpoint_config = scopes.checkpoint_config
+    try:
+        def _forbid_checkpoint_config(*_a, **_kw):
+            raise AssertionError("checkpoint_config must not be called for explicit rank or unset non-TP6")
+        scopes.checkpoint_config = _forbid_checkpoint_config
+        unrecognized = "org/custom-ergo-private"
+        rank_no_lookup = scopes.family_scopes([_card(unrecognized, 6, {"ERGO_SPARK_EXL3": "rank"})], lambda _: {})
+        assert "ergo:exl3-k45-mul1" not in rank_no_lookup["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+        tp4_no_lookup = scopes.family_scopes([_card(unrecognized, 4)], lambda _: {})
+        assert "ergo:exl3-k45-mul1" not in tp4_no_lookup["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+    finally:
+        scopes.checkpoint_config = orig_checkpoint_config
+
+    # Explicit ERGO_SPARK_EXL3=grouped at TP6 EXL3: adds ergo:exl3-k45-mul1 ONLY to Spark role
     grouped_scope = scopes.family_scopes([_card(exl3_ckpt, 6, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
     assert "ergo:exl3-k45-mul1" in grouped_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
     assert "ergo:exl3-k45-mul1" not in grouped_scope["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"].split(";")
     assert "ergo:exl3=6" in grouped_scope["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"].split(";")
 
-    # Refuses grouped on MXFP4 or non-TP6
+    # Explicit ERGO_SPARK_EXL3=grouped still fails closed on MXFP4 or non-TP6
     with pytest.raises(ValueError, match="EXL3"):
         scopes.family_scopes([_card(mxfp4_ckpt, 6, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
     with pytest.raises(ValueError, match="TP6"):
         scopes.family_scopes([_card(exl3_ckpt, 4, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
+
+    # Release scope derives ergo:exl3-k45-mul1 with TP6 only, and coordinator skips it cleanly.
+    import importlib.util
+    rs_spec = importlib.util.spec_from_file_location("ergo_release_scope", ROOT / "scripts/build/release-scope.py")
+    rs = importlib.util.module_from_spec(rs_spec)
+    rs_spec.loader.exec_module(rs)
+    derived, _ = rs.derive(ROOT, ROOT / "scripts/bench/kits/gate/matrix-ergo.json", "all")
+    assert "ergo:exl3-k45-mul1" in derived["CUTEAFD_RELEASE_EXPERT_FAMILIES"].split(";")
+    ergo_counts = [t for t in derived["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"].split(";") if t.startswith("ergo:exl3=")]
+    assert ergo_counts == ["ergo:exl3=6"]
+    assert 'if(CUTEAFD_EXL3_GEOMETRY STREQUAL "ergo" AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator")' in (
+        ROOT / "native/cmake/shared/exl3.cmake"
+    ).read_text()
+    assert '[[ "$role" == coordinator && "$release_family" == ergo:exl3-* ]] && continue' in (
+        ROOT / "scripts/build/build-release-artifacts.sh"
+    ).read_text()
 
 
 def test_ergo_grouped_census_row_matches_the_packaged_tp6_compact_cells(exl3_tools):

@@ -8,6 +8,8 @@ const _: () = assert!(MAX_SPARK_WORLD <= u8::BITS as usize);
 pub mod tap_site;
 pub use tap_site::TapSite;
 pub mod paths;
+mod build_identity;
+pub use build_identity::{build_identity, BuildIdentity};
 pub mod remote_arena;
 pub mod tp_units;
 pub mod mxfp4_layouts;
@@ -34,7 +36,7 @@ pub mod spark_reply;
 pub use spark_reply::SparkReplyFormat;
 pub use spark_executions::{covering_export, DecodeExecution, ExecutionAdmissionError, ExecutionOwner,
     OwnerBytes, OwnerExtent, PrefillExecution, SparkExecutions, MAX_BUFFERED_PREFILL_UNITS, MAX_SPARK_DECODE_LANES};
-pub use expert_geometry::{ergo_spark_exl3_mode, expert_geometry, set_ergo_spark_exl3_mode, set_expert_geometry, spark_worker_intake_row_bytes, ErgoSparkExl3Mode, ExpertActivation, ExpertGeometry, Exl3RowPolicy, EXL3_CAPACITIES,
+pub use expert_geometry::{ergo_spark_exl3_mode, expert_geometry, requested_ergo_spark_exl3_mode, resolve_ergo_spark_exl3_mode, set_ergo_spark_exl3_mode, set_expert_geometry, spark_worker_intake_row_bytes, ErgoSparkExl3Mode, ErgoSparkExl3ModeError, ExpertActivation, ExpertGeometry, Exl3RowPolicy, EXL3_CAPACITIES,
     NATIVE_EXPERT_HIDDEN_SIZES,
     ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample, SparkEndpoint, SparkIngress, SparkRings, SparkRuntimeInventory, SparkSlice, RoutedSparkSlice,
     nvfp4_wire_row_bytes};

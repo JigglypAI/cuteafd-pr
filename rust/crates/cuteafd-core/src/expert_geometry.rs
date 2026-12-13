@@ -752,16 +752,16 @@ impl LingFixed64 {
 
 static GEOMETRY: OnceLock<ExpertGeometry> = OnceLock::new();
 
-/// Ergo Spark EXL3 backend selection (`ERGO_SPARK_EXL3`): `Rank` (default)
-/// keeps the unit-major single-tier K4 `ergo_exl3_rank_*` path; `Grouped`
-/// (opt-in, TP6 EXL3 K4 MUL1 only) selects the shared grouped MUL1 K45 package
-/// (`exl3-ergo-k45-mul1`) with checked rotated BF16 partial epilogues
-/// (`ergo_exl3_rot_partial_*`).
+/// Ergo Spark EXL3 backend selection (`ERGO_SPARK_EXL3`): `Grouped` (default on
+/// EXL3 TP6) selects the shared grouped MUL1 K45 package (`exl3-ergo-k45-mul1`)
+/// with checked rotated BF16 partial epilogues (`ergo_exl3_rot_partial_*`);
+/// `Rank` (opt-out on TP6, and automatic on MXFP4 or non-TP6 EXL3 worlds) keeps
+/// the unit-major single-tier K4 `ergo_exl3_rank_*` path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErgoSparkExl3Mode {
-    #[default]
     Rank,
+    #[default]
     Grouped,
 }
 
@@ -808,6 +808,19 @@ impl ErgoSparkExl3Mode {
         }
         Ok(())
     }
+
+    /// Resolve the effective Ergo Spark EXL3 backend for `(exl3, world)`:
+    /// - Explicit selection (`Some(mode)`) validates fail-closed (`Grouped` refuses MXFP4 and non-TP6).
+    /// - Omitted (`None`) defaults to `Grouped` on EXL3 TP6 and `Rank` on MXFP4 or non-TP6 EXL3 worlds.
+    pub fn resolve(requested: Option<Self>, exl3: bool, world: usize) -> Result<Self, ErgoSparkExl3ModeError> {
+        match requested {
+            Some(mode) => {
+                mode.validate_ergo(exl3, world)?;
+                Ok(mode)
+            }
+            None => Ok(if exl3 && world == 6 { Self::Grouped } else { Self::Rank }),
+        }
+    }
 }
 
 impl std::str::FromStr for ErgoSparkExl3Mode {
@@ -834,7 +847,19 @@ pub fn set_ergo_spark_exl3_mode(value: ErgoSparkExl3Mode) -> Result<(), String> 
     Ok(())
 }
 
-/// The process's Ergo Spark EXL3 backend mode (`Rank` unless selected).
+/// Explicit process-level `ERGO_SPARK_EXL3` selection, or `None` when omitted.
+pub fn requested_ergo_spark_exl3_mode() -> Option<ErgoSparkExl3Mode> {
+    ERGO_SPARK_EXL3_MODE.get().copied()
+}
+
+/// Resolve the process's effective Ergo Spark EXL3 backend for `(exl3, world)`:
+/// explicit `ERGO_SPARK_EXL3=grouped` fails closed on MXFP4 or non-TP6; omitted
+/// defaults to `Grouped` on EXL3 TP6 and `Rank` on MXFP4 or non-TP6 EXL3 worlds.
+pub fn resolve_ergo_spark_exl3_mode(exl3: bool, world: usize) -> Result<ErgoSparkExl3Mode, ErgoSparkExl3ModeError> {
+    ErgoSparkExl3Mode::resolve(requested_ergo_spark_exl3_mode(), exl3, world)
+}
+
+/// The process's Ergo Spark EXL3 backend mode (`Grouped` by default unless selected).
 pub fn ergo_spark_exl3_mode() -> ErgoSparkExl3Mode {
     ERGO_SPARK_EXL3_MODE.get().copied().unwrap_or_default()
 }
@@ -884,8 +909,8 @@ mod tests {
 
     #[test]
     fn ergo_spark_exl3_mode_and_backend_driven_installed_grouping() {
-        use super::{ErgoSparkExl3Mode, ExpertGeometry};
-        assert_eq!(ErgoSparkExl3Mode::default(), ErgoSparkExl3Mode::Rank);
+        use super::{ErgoSparkExl3Mode, ErgoSparkExl3ModeError, ExpertGeometry};
+        assert_eq!(ErgoSparkExl3Mode::default(), ErgoSparkExl3Mode::Grouped);
         assert_eq!("rank".parse::<ErgoSparkExl3Mode>().unwrap(), ErgoSparkExl3Mode::Rank);
         assert_eq!("grouped".parse::<ErgoSparkExl3Mode>().unwrap(), ErgoSparkExl3Mode::Grouped);
         assert!("legacy".parse::<ErgoSparkExl3Mode>().is_err());
@@ -894,10 +919,32 @@ mod tests {
         assert!(ErgoSparkExl3Mode::Rank.validate_ergo(false, 4).is_ok());
         assert!(ErgoSparkExl3Mode::Rank.validate_ergo(true, 6).is_ok());
         assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(true, 6).is_ok());
-        assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(false, 6).is_err());
+        assert_eq!(ErgoSparkExl3Mode::Grouped.validate_ergo(false, 6), Err(ErgoSparkExl3ModeError::RequiresExl3));
         for bad_world in [1, 2, 3, 4, 5, 7, 8] {
-            assert!(ErgoSparkExl3Mode::Grouped.validate_ergo(true, bad_world).is_err());
+            assert_eq!(
+                ErgoSparkExl3Mode::Grouped.validate_ergo(true, bad_world),
+                Err(ErgoSparkExl3ModeError::UnsupportedWorld { world: bad_world })
+            );
         }
+
+        // Omitted resolves to Grouped on EXL3 TP6 and Rank on MXFP4 or non-TP6 EXL3.
+        assert_eq!(ErgoSparkExl3Mode::resolve(None, true, 6), Ok(ErgoSparkExl3Mode::Grouped));
+        assert_eq!(ErgoSparkExl3Mode::resolve(None, false, 6), Ok(ErgoSparkExl3Mode::Rank));
+        assert_eq!(ErgoSparkExl3Mode::resolve(None, false, 4), Ok(ErgoSparkExl3Mode::Rank));
+        for non_tp6 in [1, 2, 4, 7, 8] {
+            assert_eq!(ErgoSparkExl3Mode::resolve(None, true, non_tp6), Ok(ErgoSparkExl3Mode::Rank));
+        }
+        // Explicit selection honors rank rollback on TP6 and fails closed on invalid grouped.
+        assert_eq!(ErgoSparkExl3Mode::resolve(Some(ErgoSparkExl3Mode::Rank), true, 6), Ok(ErgoSparkExl3Mode::Rank));
+        assert_eq!(ErgoSparkExl3Mode::resolve(Some(ErgoSparkExl3Mode::Grouped), true, 6), Ok(ErgoSparkExl3Mode::Grouped));
+        assert_eq!(
+            ErgoSparkExl3Mode::resolve(Some(ErgoSparkExl3Mode::Grouped), false, 6),
+            Err(ErgoSparkExl3ModeError::RequiresExl3)
+        );
+        assert_eq!(
+            ErgoSparkExl3Mode::resolve(Some(ErgoSparkExl3Mode::Grouped), true, 4),
+            Err(ErgoSparkExl3ModeError::UnsupportedWorld { world: 4 })
+        );
 
         // Backend-driven grouping: Ergo Grouped EXL3 TP6 publishes grouping;
         // legacy Ergo Rank and Ergo MXFP4 publish none; non-Ergo unchanged.

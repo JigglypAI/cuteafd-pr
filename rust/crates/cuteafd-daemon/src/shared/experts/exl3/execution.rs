@@ -2795,7 +2795,9 @@ mod tests {
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         let ergo = cuteafd_core::ExpertGeometry::ERGO;
-        let residency = catalog.exl3().unwrap().balanced_residency(V41Exl3Layer::Backbone(1), 6, 0)?;
+        let residency = catalog.exl3().unwrap().balanced_residency_with_mode(
+            V41Exl3Layer::Backbone(1), 6, 0, cuteafd_core::ErgoSparkExl3Mode::Rank,
+        )?;
         assert!(residency.ergo_unit_major);
         assert_eq!(residency.tiers, [4]);
         assert!(residency.unit_map.is_some());

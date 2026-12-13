@@ -1004,6 +1004,9 @@ fi
 if [[ "$phase" == image ]]; then
 python3 scripts/build/select-dev-image.py labels --manifest "$dev_manifest" >"$dev_manifest.labels"
 mapfile -t release_dev_reuse_label_args <"$dev_manifest.labels"
+# Every rank of every cluster size names its own copy of the expert libraries.
+# One COPY keeps hard links, so the image stores each library once.
+python3 scripts/lib/link_identical_files.py .cuteafd-release-image/exl3 .cuteafd-release-image/fp8
 DOCKER_BUILDKIT=1 docker build \
   "${release_source_label_args[@]}" \
   "${release_dev_reuse_label_args[@]}" \
@@ -1205,9 +1208,11 @@ docker cp \
 docker rm "$container" >/dev/null
 trap - EXIT
 REMOTE
-release_sync --delete \
+release_sync --delete -H \
   "$seed_host:$remote_dir/dist/spark-expert/" \
   "$repo_root/dist/spark-expert/"
+python3 "$repo_root/scripts/lib/link_identical_files.py" --check \
+  "$repo_root/dist/spark-expert/exl3" "$repo_root/dist/spark-expert/fp8"
 dist_source_manifest=()
 release_sync "$seed_host:$remote_dir/.cuteafd-release/$export_container-expert.dev-image.json" \
   "$release_leg_log_dir/spark-dev-image.json"
