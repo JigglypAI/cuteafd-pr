@@ -59,6 +59,13 @@ impl Package {
         Ok(())
     }
 
+    fn experts(self) -> cuteafd_loader::families::ergo::NativeSparkFormat {
+        match self {
+            Self::Mxfp4 => cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
+            Self::Exl3K4Mc => cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+        }
+    }
+
     fn programs_manifest(self) -> Result<serde_json::Value> {
         match self {
             Self::Mxfp4 => programs_manifest(),
@@ -322,11 +329,7 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
-        let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested(), match package {
-                Package::Mxfp4 => cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
-                Package::Exl3K4Mc => cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
-            });
+        let policy = super::reply_phases(input.checkpoint(), package.experts())?;
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
         cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
@@ -391,4 +394,101 @@ fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<(
 #[test]
 fn ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
     dry_run(Package::Mxfp4, 13)
+}
+
+/// One reply selection row (RFC #573 §1a): its formats, transform, whether the package
+/// declares a `reply_ref` sidecar, and the refusal both startup halves must raise.
+struct ReplyRow {
+    package: Package,
+    prefill: Option<cuteafd_core::SparkReplyFormat>,
+    decode: Option<cuteafd_core::SparkReplyFormat>,
+    transform: cuteafd_core::spark_reply::SparkReplyTransform,
+    sidecar: bool,
+    refusal: Option<cuteafd_core::spark_reply::ReplyTransformRefusal>,
+}
+
+/// Every resolver row at startup, each in its own process because the selection is
+/// process-global as `main` sets it: serve-ergo's resolution from its checkpoint, and the
+/// real `expertd` startup, which resolves the same keys against its own view before it
+/// loads its native library.
+#[test]
+fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -> Result<()> {
+    use cuteafd_core::{SparkReplyFormat::*, spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}};
+    const ROW: &str = "CUTEAFD_ERGO_REPLY_ROW";
+    let rows = [
+        // The resolvable transform: EXL3 i8 or i6 prefill with the sidecar.
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: Some(I8), transform: T::Mean, sidecar: true, refusal: None },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: T::Mean, sidecar: true, refusal: None },
+        // Plain i6 on EXL3 needs no transform.
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: Some(I6), transform: T::Off, sidecar: false, refusal: None },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Mean, sidecar: false, refusal: Some(R::NoSidecar) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Bf16), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Fp8), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Nvfp4), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Svd, sidecar: true, refusal: Some(R::KernelsNotBound) },
+        ReplyRow { package: Package::Mxfp4, prefill: None, decode: None, transform: T::Mean, sidecar: false, refusal: Some(R::ExpertsUnsupported) },
+        ReplyRow { package: Package::Mxfp4, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, refusal: Some(R::I6ExpertsUnsupported) },
+        ReplyRow { package: Package::Mxfp4, prefill: None, decode: Some(I6), transform: T::Off, sidecar: false, refusal: Some(R::I6ExpertsUnsupported) },
+    ];
+    let Ok(index) = std::env::var(ROW) else {
+        let test = std::thread::current().name().context("test name")?.to_owned();
+        for index in 0..rows.len() {
+            let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
+                .env(ROW, index.to_string()).env_remove(CHILD)
+                .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
+                .output()?;
+            ensure!(output.status.success(), "reply row {index} failed ({}):\n{}{}", output.status,
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    };
+    let row = &rows[index.parse::<usize>()?];
+    trace_to_stderr();
+    cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
+        prefill: row.prefill, decode: row.decode }).map_err(anyhow::Error::msg)?;
+    cuteafd_core::spark_reply::set_requested_transform(row.transform).map_err(anyhow::Error::msg)?;
+    let shm = Path::new("/dev/shm");
+    let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+    let snapshot = snapshots.path().join("snapshot");
+    row.package.write_snapshot(&snapshot)?;
+    if row.sidecar {
+        cuteafd_loader::plan::testing::add_ergo_reply_ref(&snapshot);
+    }
+    let refused = |result: Result<()>, role: &str| -> Result<()> {
+        match (row.refusal, result) {
+            (Some(refusal), Err(error)) => ensure!(format!("{error:#}").contains(&refusal.to_string()),
+                "{role}: expected {refusal:?}, got {error:#}"),
+            (Some(refusal), Ok(())) => anyhow::bail!("{role}: expected {refusal:?}, but it started"),
+            (None, result) => result.with_context(|| format!("{role}: the resolvable row refused"))?,
+        }
+        Ok(())
+    };
+    // serve-ergo's coordinator half.
+    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
+        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    ensure!(view.reply_ref().is_some() == row.sidecar, "sidecar entry not exposed on the view");
+    let input = cuteafd_loader::plan::PlanInput::open_view(&view)?;
+    let phases = super::reply_phases(input.checkpoint(), row.package.experts());
+    if let Ok(phases) = &phases {
+        ensure!(phases.reference() == (row.transform != T::Off) && !phases.decode.reference,
+            "row {index}: resolved {phases:?}");
+    }
+    refused(phases.map(drop), "serve-ergo")?;
+    // The Spark worker's own startup, up to the native library its resolution precedes.
+    if row.refusal.is_some() {
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "expertd", "--spark-carveout", "off", "--snapshot", snapshot.to_str().context("snapshot")?,
+            "--native-lib", "/nonexistent/libcuteafd_native.so", "--rank", "0", "--world", "4",
+            "--device-budget-bytes", &BUDGET.to_string(), "--listen", "127.0.0.1:0",
+        ])?;
+        let crate::cli::Commands::Expertd(args) = cli.command else { anyhow::bail!("expertd argv") };
+        cuteafd_ffi::attic::set_enabled(false);
+        cuteafd_loader::serving_capacity::spark_memory::set_carveout_enabled(false);
+        let result = tokio::runtime::Runtime::new()?.block_on(crate::shared::experts::service::run(args));
+        refused(result, "expertd")?;
+    }
+    Ok(())
 }

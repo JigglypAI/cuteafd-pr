@@ -34,7 +34,7 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
 };
 use cuteafd_loader::families::ergo::{
-    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy, tp2::{Channel, channel_slot_base},
+    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPhases, tp2::{Channel, channel_slot_base},
 };
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
@@ -253,7 +253,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         link: Option<SparkLink<'a>>,
         spark: usize,
         local: Vec<super::local::LocalRank<'a>>,
-        policy: ErgoPartialPolicy,
+        policy: ErgoPhases,
         placement_version: u64,
         graph_policies: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
         selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,

@@ -738,6 +738,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
         weights: &'w [Exl3Weights<'a>],
+        phases: cuteafd_loader::families::ergo::replies::ErgoPhases,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
         admitted: usize,
@@ -746,13 +747,9 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             !weights.is_empty(),
             "Ergo Spark owner lacks resident layers"
         );
-        let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested(),
-            cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
-        );
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
-        let reply = crate::families::ergo::operators::Reply::spark(policy, prefill);
-        let format = PartialFormat::from_reply_format(policy.phase_format(prefill).into())?;
+        let reply = crate::families::ergo::operators::Reply::spark(phases, prefill);
+        let format = reply.native_format()?;
         let rank = ErgoRank::load(
             programs,
             library,
@@ -864,7 +861,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         let plan = request
             .partial_plan()?
             .context("Ergo needs per-expert partial reply plan")?;
-        self.reply.validate_wire(&plan, rows)?;
+        self.reply.validate_wire(&plan, rows, request.partial_reference())?;
         let bytes = request.plane_bytes()?;
         let prefix = cuteafd_transport::EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         if !prefix.checked_add(bytes).is_some_and(|n| n <= slot.bytes) {

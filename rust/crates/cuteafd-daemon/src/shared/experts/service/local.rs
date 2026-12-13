@@ -146,7 +146,7 @@ mod selection_tests {
         let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None,
             library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_prefill: Default::default(), fp8_package: None,
             snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
-            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false };
+            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None };
         let model = cuteafd_transport::worker_selection::ModelAdmission {
             executions: cuteafd_core::SparkExecutions::admit(&[80], 80, 80, 1, &[80]).unwrap(),
             endpoints: vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 80,
@@ -267,7 +267,7 @@ mod selection_tests {
             rank: 0, world: 4, model_admission: None, selected_layers: None,
             capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 1, declared_world: cuteafd_transport::expert::SparkWorld::canonical(4)?,
-            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false,
+            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
         };
         let census = super::super::census::Census::new();
         let slice = attic::SLICE_BYTES as usize;
@@ -767,6 +767,16 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         "Kimi PMUL1x-F16 Spark requires native expert computation");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
     config.native_spark_roles = experts.native_spark_roles();
+    // Ergo resolves its reply wires once, from the coordinator's forwarded keys and this
+    // view's sidecar entry; every other family takes the transform's family check.
+    if family == "ergo" {
+        let catalog = experts.catalog().context("Ergo Spark experts need their catalog")?;
+        let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
+        config.ergo_replies = Some(cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve(
+            cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some()))?);
+    } else {
+        cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+    }
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")
     })?;
@@ -1147,12 +1157,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let _memory_scope = cuteafd_ffi::memory_ledger::scope(
                     if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
                 let epilogue = if geometry.family() == Some("ergo") {
-                    let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-                        cuteafd_core::spark_reply::requested(),
-                        cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
-                    );
                     let reply = crate::families::ergo::operators::Reply::spark(
-                        policy,
+                        config.ergo_replies()?,
                         matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill),
                     );
                     crate::shared::experts::exl3::partial::PartialEpilogue::load_ergo(

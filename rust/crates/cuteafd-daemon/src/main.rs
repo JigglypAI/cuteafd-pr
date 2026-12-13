@@ -770,9 +770,11 @@ async fn run() -> Result<()> {
     anyhow::ensure!(!reply.selects_ergo_format() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
         | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::ERGO_FORMATS);
     cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
-    // The planner refuses with its checkpoint's family; every other command here.
+    // The planner refuses with its checkpoint's family, and serve-ergo and every Spark
+    // worker with their checkpoint's view (`ErgoPartialPolicy::resolve`, or the worker's
+    // family); every other command here.
     let transform = reply_transform(&matches).or(initial_transform).unwrap_or_default();
-    if !matches!(command, Commands::Plan(_)) {
+    if !matches!(command, Commands::Plan(_) | Commands::ServeErgo(_) | Commands::Expertd(_)) {
         transform.admit(None, reply)?;
     }
     cuteafd_core::spark_reply::set_requested_transform(transform).map_err(anyhow::Error::msg)?;

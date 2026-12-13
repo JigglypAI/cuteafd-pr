@@ -5,11 +5,11 @@
 use super::{
     combine_tables_bytes, executor, local_partial_bytes, ring_rows, rope_tables,
     spark_endpoint, spark_reserve_bytes_for_rows, step_tables, tp2_exchange_bytes,
-    tp2_partial_bytes, LocalPackage, ERGO, LANES, PAGE_ROWS,
+    tp2_partial_bytes, LocalPackage, ReplyRefOwners, ERGO, LANES, PAGE_ROWS,
 };
 use crate::families::ergo::{
     core::CoreInventory,
-    replies::ErgoPartialPolicy,
+    replies::ErgoPhases,
     weight_layout::{GlobalLayout, LayerLayout},
     ErgoAttention, ErgoConfig,
 };
@@ -305,7 +305,8 @@ pub struct ProductionInput<'a> {
     pub mark_slots: u64,
     pub context: u64,
     pub pool: PoolPolicy,
-    pub partial_reply_formats: SparkReplyFormats,
+    /// The resolved per-phase reply wires (`ErgoPartialPolicy::resolve`).
+    pub partial_replies: ErgoPhases,
     pub local: LocalPackage,
     pub fixed: Vec<Demand>,
     pub decode_graphs: bool,
@@ -372,7 +373,7 @@ pub struct ErgoRecipe<'a> {
     pub embedding_homes: Vec<EmbeddingHome>,
     /// Spark homes the contract offers: both RTX of a TP2 pair with Sparks, else GPU 0.
     pub intake_homes: Vec<u8>,
-    pub partial_reply_policy: ErgoPartialPolicy,
+    pub partial_replies: ErgoPhases,
     pub cases: Vec<Case<Vec<Component>>>,
     pub peaks: Vec<[u64; 2]>,
     pub local: LocalPackage,
@@ -738,7 +739,7 @@ impl<'a> ProductionInput<'a> {
             mark_slots,
             context,
             pool,
-            partial_reply_formats,
+            partial_replies,
             local,
             fixed,
             decode_graphs,
@@ -769,6 +770,12 @@ impl<'a> ProductionInput<'a> {
             ));
         }
         let native = crate::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
+        // The resolver refuses both on MXFP4 experts; a caller resolving for other experts must not slip through.
+        let i6 = crate::families::ergo::replies::PartialFormat::I6;
+        if native == crate::families::ergo::NativeSparkFormat::Mxfp4
+            && (partial_replies.reference() || partial_replies.prefill.format == i6 || partial_replies.decode.format == i6) {
+            return Err(invalid("Ergo MXFP4 experts have no i6 or referenced partial replies"));
+        }
         let unavailable_spark_world = (spark_ranks > 0 && !native.supports(spark_ranks))
             .then(|| native.refusal(spark_ranks));
         // No transport or remote weights may be priced for a world with no
@@ -892,9 +899,10 @@ impl<'a> ProductionInput<'a> {
         )
         .map_err(anyhow_refusal)?;
 
-        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats, native);
+        // RFC #573 §6 charges, only when a phase carries the reference (C5, C6).
+        let reply_ref = ReplyRefOwners::new(cfg, partial_replies, spark_ranks, prefill.waves).map_err(anyhow_refusal)?;
         let transports = if spark_ranks > 0 {
-            intake_homes.iter().map(|&home| super::prepared_spark_link(cfg, prefill, partial_policy,
+            intake_homes.iter().map(|&home| super::prepared_spark_link(cfg, prefill, partial_replies,
                 decode_rows_usize, spark_ranks, home).map(|link| (home, link)))
                 .collect::<anyhow::Result<Vec<_>>>().map_err(anyhow_refusal)?
         } else { Vec::new() };
@@ -1315,7 +1323,7 @@ impl<'a> ProductionInput<'a> {
             prefill_lanes: LANES,
         };
         let (endpoint, spark_rings) =
-            spark_endpoint(cfg, prefill, partial_policy, decode_rows_usize)
+            spark_endpoint(cfg, prefill, partial_replies, decode_rows_usize)
                 .map_err(anyhow_refusal)?;
         let spark_bytes = budgets
             .iter()
@@ -1543,10 +1551,23 @@ impl<'a> ProductionInput<'a> {
                 // Each Spark intake rank plane is one coordinator request.
                 let link = transport.components(maximum_pages)?;
                 let tails = single_request_tails(&link, maximum_pages)?;
+                let mut value: Vec<Component> = link.into_iter().chain(tails).collect();
+                // The gathered directions land beside the intake planes the ref-combine reads.
+                if let Some(owners) = &reply_ref {
+                    value.extend(device_buffer(format!("ergo.reply_ref.staging.{home}.{count}"),
+                        Location::coordinator(*home), owners.staging().map_err(anyhow_refusal)?, Lifetime::RESIDENT,
+                        Category::Staging, ReplyRefOwners::STAGING, maximum_pages)?);
+                }
                 cases.push(Case {
                     when: [vec![When::Onboard(count)], intake_when(*home)].concat(),
-                    value: link.into_iter().chain(tails).collect(),
+                    value,
                 });
+            }
+            let spark_layers = (routed_count - count) as u64;
+            if let Some(owners) = reply_ref.as_ref().filter(|_| count < routed_count) {
+                expert_components.extend(buffer(format!("ergo.reply_ref.q_host.{count}"), Location::PINNED,
+                    owners.q_host(spark_layers).map_err(anyhow_refusal)?, Lifetime::RESIDENT, Category::Staging,
+                    ReplyRefOwners::Q_HOST, maximum_pages));
             }
             for rank in 0..spark_ranks {
                 let location = Location {
@@ -1596,6 +1617,18 @@ impl<'a> ProductionInput<'a> {
                         cuteafd_core::memory_layout::spark_runtime_reserve_group(),
                         maximum_pages,
                     ));
+                    if let Some(owners) = &reply_ref {
+                        let load = Lifetime { first: Phase::Load, last: Phase::Load };
+                        for (owner, bytes, lifetime, category) in [
+                            (ReplyRefOwners::Q, owners.q(spark_layers), Lifetime::RESIDENT, Category::Workspace),
+                            (ReplyRefOwners::ARENA, owners.arena(spark_layers), load, Category::Transport),
+                            (ReplyRefOwners::MEAN_SLICE, owners.mean_slice(spark_layers), load, Category::Staging),
+                        ] {
+                            let name = owner.replace(['/', '-'], "_");
+                            expert_components.extend(buffer(format!("ergo.spark.{name}.{rank}.{count}"), location,
+                                bytes.map_err(anyhow_refusal)?, lifetime, category, owner, maximum_pages));
+                        }
+                    }
                     let resident = spark_budget.resident[rank][count..].iter().sum();
                     if resident != 0 {
                         expert_components.push(Component {
@@ -1636,7 +1669,7 @@ impl<'a> ProductionInput<'a> {
             unavailable_spark_world,
             embedding_homes,
             intake_homes,
-            partial_reply_policy: partial_policy,
+            partial_replies,
             cases,
             peaks,
             local: local.clone(),
@@ -1917,8 +1950,8 @@ impl ErgoRecipe<'_> {
             resident_weight_limit: request.resident_weight_limit,
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: Some(SparkReplyFormats {
-                prefill: Some(self.partial_reply_policy.prefill_format_core()),
-                decode: Some(self.partial_reply_policy.decode_format_core()),
+                prefill: Some(self.partial_replies.prefill.format.into()),
+                decode: Some(self.partial_replies.decode.format.into()),
             }),
             page_rows: PAGE_ROWS,
             pool_page_multiple: 1,
@@ -2090,6 +2123,10 @@ mod tests {
     use super::*;
     use crate::plan::{testing, PlanInput};
 
+    /// The omitted selection on MXFP4 experts: i8 prefill, BF16 decode, no reference.
+    const MXFP4_DEFAULT_REPLIES: ErgoPhases = ErgoPhases::plain(
+        crate::families::ergo::replies::PartialFormat::I8, crate::families::ergo::replies::PartialFormat::Bf16);
+
     /// Planner owners mirror the engine's device allocations: ONE packed
     /// full-layer KV pool and ONE ring backing per rank, each Ergo device owner
     /// tailed once at its real request list, and the weight arenas (already
@@ -2138,7 +2175,7 @@ mod tests {
                 mark_slots: 2,
                 context,
                 pool,
-                partial_reply_formats: SparkReplyFormats::default(),
+                partial_replies: MXFP4_DEFAULT_REPLIES,
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: true,
@@ -2446,7 +2483,7 @@ mod tests {
                 mark_slots: 2,
                 context,
                 pool,
-                partial_reply_formats: SparkReplyFormats::default(),
+                partial_replies: MXFP4_DEFAULT_REPLIES,
                 local: LocalPackage::Installed(134_283_968),
                 fixed: Vec::new(),
                 decode_graphs: false,
@@ -2705,7 +2742,7 @@ mod tests {
                 mark_slots: 0,
                 context,
                 pool: pool.clone(),
-                partial_reply_formats: SparkReplyFormats::default(),
+                partial_replies: MXFP4_DEFAULT_REPLIES,
                 local,
                 fixed: Vec::new(),
                 decode_graphs: true,
@@ -2886,6 +2923,125 @@ mod tests {
                 assert_eq!(owners.device, budget.id);
                 assert!(owners.weights_bytes > 0, "resident owner ledger is absent");
             }
+        }
+    }
+
+    /// RFC #573 C5/C6: with `mean` on EXL3 i8 prefill, every reply-reference owner is
+    /// charged once on its named device and nowhere in `other_bytes`: the coordinator
+    /// intake home's staging, the pinned host table, each Spark's steady directions and,
+    /// at load only, its RemoteArena and sidecar mean slice. With the transform off (both
+    /// phases plain) nothing is charged.
+    #[test]
+    fn reply_reference_owners_are_charged_only_for_a_referenced_phase() {
+        use crate::families::ergo::replies::{ErgoPartialPolicy, PartialFormat, PhaseWire, ReplyInputs};
+        use cuteafd_core::spark_reply::SparkReplyTransform;
+        const GIB: u64 = 1 << 30;
+        const RANKS: usize = 6;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_ergo_mc_snapshot(dir.path());
+        let view = crate::plan::checkpoint::CheckpointView::select(dir.path(),
+            crate::plan::checkpoint::CoreView::Original).unwrap();
+        let input = PlanInput::open_view(&view).unwrap();
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        assert!(catalog.exl3().is_some());
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
+        let context = 262_144u64;
+        let mut pool_facts = crate::placement::PoolFacts::new(Context::resolve(context, Some(context)), None, PAGE_ROWS);
+        pool_facts.memory = cache.geometry.ranks.iter().map(|r| crate::placement::PoolMemory {
+            available_bytes: 512 * GIB, bytes_per_unit: r.persistent_unit_bytes }).collect();
+        let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+        let prefill = PrefillPlan { unit_rows: 1024, waves: 2, span_rows: 2048 };
+        let i8 = SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::I8),
+            decode: Some(cuteafd_core::SparkReplyFormat::I8) };
+        let admit = |transform| {
+            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats: i8, transform,
+                experts: crate::families::ergo::NativeSparkFormat::Exl3, sidecar: true }).unwrap();
+            let mut budgets = (0..2u8).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
+                crate::placement::reserve::gpu("ergo"),
+                crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
+                    .context_bytes)).collect::<Vec<_>>();
+            budgets.extend((0..RANKS).map(|rank| spark_budget(rank as u8, 115 * GIB)));
+            let prepared = ProductionInput {
+                full_format: cache.full_format, sliding_format: cache.sliding_format, cfg: &cfg, core: &core,
+                projections: crate::families::ergo::weight_layout::projections_with_manifest(
+                    &cfg, &core, 2, prefill.unit_rows as usize, None).unwrap(),
+                catalog, budgets,
+                host: HostInput { total: 512 * GIB, available: 512 * GIB,
+                    reserve: crate::placement::reserve::DEFAULT_HOST_FLOOR, prefix_bytes: Some(0), prefix_entries: 0,
+                    device_sampling: true },
+                prefill, embedding_homes: vec![EmbeddingHome::Device(0)], slots: 16, decode_rows: 64, mark_slots: 0,
+                context, pool: pool.clone(), partial_replies: phases, local: LocalPackage::Installed(134_283_968),
+                fixed: Vec::new(), decode_graphs: true,
+                target_mount: crate::families::ergo::weight_layout::target_mount_load(cp, 2).unwrap(), draft: None,
+            }.prepare().unwrap();
+            let admitted = prepared.admit(production_request(Context::resolve(context, Some(context)), None,
+                Onboard::Layers(12), PrefillShape { rows: prefill.unit_rows, waves: prefill.waves },
+                Operation::Serving, Some(ResidentWeights(512 * GIB)), i8)).unwrap();
+            (phases, admitted)
+        };
+        let named = |admitted: &AdmittedErgo| admitted.solved.facts.allocations.iter()
+            .filter(|a| a.group.starts_with("reply-ref/") || a.group == ReplyRefOwners::ARENA)
+            .map(|a| (a.group.clone(), a.location, a.bytes, a.lifetime)).collect::<Vec<_>>();
+        // No owner lands in other_bytes, at load or at the serving peak.
+        let census = |admitted: &AdmittedErgo| for budget in &admitted.solved.budgets {
+            let (kind, location) = match budget.locations[0].device {
+                Device::Coordinator(gpu) => (cuteafd_core::memory_policy::DeviceKind::Gpu, Location::coordinator(gpu)),
+                Device::Spark(rank) => (cuteafd_core::memory_policy::DeviceKind::Spark,
+                    Location { device: Device::Spark(rank), domain: Domain::Managed }),
+                _ => continue,
+            };
+            for phase in [Phase::Load, Phase::Growth] {
+                let items = admitted.solved.items_at(location, phase).unwrap();
+                let breakdown = crate::placement::reserve::breakdown(budget.id.clone(), kind,
+                    budget.physical_bytes, budget.headroom, &items);
+                assert_eq!(breakdown.other_bytes, 0, "{} at {phase:?}", budget.id);
+            }
+        };
+
+        let (plain, off) = admit(SparkReplyTransform::Off);
+        assert!(!plain.reference());
+        assert_eq!((off.placement.onboard_layers, off.spark.spark_ranks), (12, RANKS));
+        assert!(named(&off).is_empty(), "transform off charges no reply-ref owner: {:?}", named(&off));
+        census(&off);
+
+        let (phases, on) = admit(SparkReplyTransform::Mean);
+        assert_eq!(phases.prefill, PhaseWire { format: PartialFormat::I8, reference: true });
+        assert_eq!(phases.decode, PhaseWire::plain(PartialFormat::I8));
+        assert_eq!((on.placement.onboard_layers, on.spark.spark_ranks), (12, RANKS));
+        census(&on);
+        // R = 6 ranks, Ls = 63 - 12 = 51 Spark layers, 2 waves, 256 experts x 8192 BF16,
+        // the widest EXL3 rank slice 768 of 4096.
+        let q: u64 = 51 * 256 * 8192 * 2;
+        let load = Lifetime { first: Phase::Load, last: Phase::Load };
+        let mut expected = vec![
+            (ReplyRefOwners::STAGING.to_owned(), Location::coordinator(on.intake_home), 2 * 256 * 6 * 8192 * 2,
+                Lifetime::RESIDENT),
+            (ReplyRefOwners::Q_HOST.to_owned(), Location::PINNED, 6 * q, Lifetime::RESIDENT),
+        ];
+        for rank in 0..RANKS as u8 {
+            let spark = Location { device: Device::Spark(rank), domain: Domain::Managed };
+            expected.extend([
+                (ReplyRefOwners::Q.to_owned(), spark, q, Lifetime::RESIDENT),
+                (ReplyRefOwners::ARENA.to_owned(), spark, q.next_multiple_of(2 << 20), load),
+                (ReplyRefOwners::MEAN_SLICE.to_owned(), spark, 51 * 256 * 768 * 4, load),
+            ]);
+        }
+        let mut charged = named(&on);
+        charged.sort_by_key(|owner| format!("{owner:?}"));
+        expected.sort_by_key(|owner| format!("{owner:?}"));
+        assert_eq!(charged, expected);
+        // Each Spark's startup peak carries all three; its serving peak only the directions.
+        // Its endpoint rings also grow by the referenced prefill records' 16-byte trailers (C4).
+        for rank in 0..RANKS {
+            let id = format!("spark{rank}");
+            let rings = on.spark_budget.overhead[rank] - off.spark_budget.overhead[rank];
+            assert_eq!(rings, 3 * 1024 * 8 * 16, "{id}: one referenced prefill unit per ring slot");
+            let less = |phase| off.solved.remaining(&id, phase).unwrap() - on.solved.remaining(&id, phase).unwrap();
+            assert_eq!(less(Phase::Load), q + q.next_multiple_of(2 << 20) + 51 * 256 * 768 * 4 + rings, "{id} load peak");
+            assert_eq!(less(Phase::Ready), q + rings, "{id} serving");
         }
     }
 

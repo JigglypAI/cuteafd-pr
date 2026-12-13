@@ -34,7 +34,7 @@ use cuteafd_loader::{
         cache::{ErgoCacheLayout, ErgoKvFormats},
         core::CoreInventory,
         lane::LanePlanes,
-        replies::ErgoPartialPolicy,
+        replies::{self, ErgoPartialPolicy, ErgoPhases, ReplyInputs},
         weight_layout::{self, GlobalLayout},
     },
     placement::{
@@ -354,7 +354,7 @@ pub(super) fn admit_spark(
     prefill: PrefillPlan,
     decode: usize,
     peers: &[SocketAddr],
-    policy: ErgoPartialPolicy,
+    policy: ErgoPhases,
     intake_home: u8,
 ) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
@@ -407,6 +407,23 @@ pub(super) fn admit_spark(
     Ok(prepared)
 }
 
+/// serve-ergo's one resolution of (format, transform) per phase (RFC #573 §1a), from the
+/// forwarded keys every Spark worker resolves too and this checkpoint's `reply_ref` entry.
+/// A refusal is fatal before any allocation.
+pub(super) fn reply_phases(
+    checkpoint: &cuteafd_loader::plan::Checkpoint,
+    native: cuteafd_loader::families::ergo::NativeSparkFormat,
+) -> Result<ErgoPhases> {
+    let phases = ErgoPartialPolicy::resolve(ReplyInputs::requested(native, replies::has_sidecar(checkpoint)))?;
+    if phases.reference() {
+        tracing::info!(target: "cuteafd::spark_reply", transform = %cuteafd_core::spark_reply::requested_transform(),
+            prefill = %cuteafd_core::SparkReplyFormat::from(phases.prefill.format),
+            decode = %cuteafd_core::SparkReplyFormat::from(phases.decode.format),
+            "SPARK_REPLY_TRANSFORM references prefill and Score replies only; decode and MtpVerify replies stay plain");
+    }
+    Ok(phases)
+}
+
 fn open_spark<'a>(
     library: &'a Arc<NativeLibrary>,
     device: Device<'a>,
@@ -416,7 +433,7 @@ fn open_spark<'a>(
     prefill: PrefillPlan,
     decode: usize,
     peers: &[SocketAddr],
-    policy: ErgoPartialPolicy,
+    policy: ErgoPhases,
 ) -> Result<SparkLink<'a>> {
     let is_exl3 = input.expert_catalog()?.exl3().is_some();
     let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy, fit.intake_home)?;
@@ -657,6 +674,8 @@ pub(super) fn with_runtime<T>(
             placement::Onboard::Layers(n) if n < cfg.routed_layers()) {
         anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
+    let reply_formats = cuteafd_core::spark_reply::requested();
+    let policy = reply_phases(checkpoint, native)?;
     ensure!(
         !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
@@ -722,10 +741,9 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = ErgoPartialPolicy::from_formats(reply_formats, native);
     // The omitted prefill format depends on the experts, which the bench capture cannot see.
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &policy.prefill_format_core().to_string());
+    cuteafd_bench::context::set_resolved("spark-prefill-reply-format",
+        &cuteafd_core::SparkReplyFormat::from(policy.prefill.format).to_string());
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -917,7 +935,7 @@ pub(super) fn with_runtime<T>(
         mark_slots: mark_slots as u64,
         context: context as u64,
         pool,
-        partial_reply_formats: reply_formats,
+        partial_replies: policy,
         local: local_package,
         fixed: vec![],
         decode_graphs: graphs,
@@ -1167,7 +1185,9 @@ pub(super) fn with_runtime<T>(
             "served_context": shape.context, "prefill_rows": prefill.unit_rows,
             "prefill_waves": prefill.waves, "intake_home": admitted.intake_home,
             "reply_formats": reply_formats,
-            "reply_prefill": policy.prefill_format_core(), "reply_decode": policy.decode_format_core(),
+            "reply_prefill": cuteafd_core::SparkReplyFormat::from(policy.prefill.format),
+            "reply_decode": cuteafd_core::SparkReplyFormat::from(policy.decode.format),
+            "reply_prefill_reference": policy.prefill.reference,
             "embedding_home": format!("{:?}", admitted.embedding),
             "prefill_span_rows": prefill.span_rows,
         }))?;

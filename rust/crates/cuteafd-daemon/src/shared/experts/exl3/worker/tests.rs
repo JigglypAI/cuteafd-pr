@@ -861,7 +861,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         ergo::{Exl3RotPartial, PartialFormat, HIDDEN as ERGO_HIDDEN, TOPK as ERGO_TOPK},
         native_library_lifetime_fixture::Fixture,
     };
-    use cuteafd_loader::families::ergo::{replies::ErgoPartialPolicy, NativeSparkFormat};
+    use cuteafd_loader::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
     let make_entry = |format: PartialFormat| {
         let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -965,13 +965,15 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         Ok(worker)
     };
 
-    let policy = ErgoPartialPolicy::from_formats(
-        SparkReplyFormats {
+    let policy = ErgoPartialPolicy::resolve(ReplyInputs {
+        formats: SparkReplyFormats {
             prefill: Some(SparkReplyFormat::I8),
             decode: Some(SparkReplyFormat::Bf16),
         },
-        NativeSparkFormat::Exl3,
-    );
+        transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
+        experts: NativeSparkFormat::Exl3,
+        sidecar: false,
+    })?;
     let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);
     let prefill_reply = crate::families::ergo::operators::Reply::spark(policy, true);
 

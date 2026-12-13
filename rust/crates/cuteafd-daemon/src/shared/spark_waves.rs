@@ -105,7 +105,7 @@ pub(crate) type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, b
     -> Result<ExpertProtocolV2Request> + Send>;
 
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
-fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
+pub(crate) fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
     ensure!(payload_bytes > 0 && payload_bytes <= capacity,
         "Spark wave payload {payload_bytes} exceeds its {capacity}-byte return slot or is empty");
     Ok(())
