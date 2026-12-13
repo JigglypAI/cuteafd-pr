@@ -39,6 +39,10 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1` (rev `1bca67feffab2747e0e489e571185bc06336ee26`):
   EXL3 K4 MUL1 routed experts with the original BF16 core and optional MUL1 `k8-compact` / `k6-compact`
   core views, read directly from `config.json` + tensor headers.
+- `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ` (rev `5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b`):
+  FITQ K4 routed experts packed in the same MC layout, with the original BF16 core and FITQ
+  `k8-compact` (plain 8-bit) / `k6-compact` core views. Prefill runs the dense core and the
+  routed experts on INT8 activations by default (`FITQ_PREFILL=int8`, see [options](../options.md)).
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC`: the same publication contract with
   EXL3 K3.25 experts; its original-core card replaces the plain K3.25-Core-FP8
   card in the v6 set (#2473).
@@ -50,7 +54,7 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
   the loader path stays.
 
 **Starting configs** (current primary-only recipes, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
+placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K4 MC FITQ [min](../../examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-fitq-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
 
 ## Core views
 
