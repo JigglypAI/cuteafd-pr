@@ -278,12 +278,20 @@ impl<'a> SourceCache<'a> {
         // metadata before a new owner becomes usable.
         Ok(())
     }
-    pub fn reset(&self, slot: usize) -> Result<()> {
+    /// Reset `slot`'s host binding and zero its device and replica lengths.
+    /// Host state is cleared before device publication so a partial copy or replica
+    /// failure cannot leave stale host bindings that cause a later `bind` to skip
+    /// republishing the device length.
+    pub fn reset(&mut self, slot: usize) -> Result<()> {
         self.ensure_idle(slot)?;
+        self.pages[slot].clear();
+        self.rows[slot] = 0;
         self.lengths
             .library
             .copy_h2d(slice(self.lengths.buffer, slot * 8, 8), &[0; 8])?;
-        if let Some(replica)=&self.replica { replica.storage.install_metadata(slot,&[],0)?; }
+        if let Some(replica) = &self.replica {
+            replica.storage.install_metadata(slot, &[], 0)?;
+        }
         Ok(())
     }
     /// Bind `pages` (physical, in row order) to a fresh slot or extend its binding, and publish
@@ -554,6 +562,111 @@ mod tests {
             let error = plan_appends(&tables, &[300, 256], writing, &appends).err().unwrap();
             assert!(error.downcast_ref::<SourcePoolExhausted>().is_none(), "{appends:?}");
         }
+    }
+
+    #[test]
+    fn reset_clears_host_binding_so_rebind_republishes_length() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let read_device_rows = |cache: &SourceCache<'_>, slot: usize| -> Result<u64> {
+            let view = cache.view(slot, 0);
+            let mut bytes = [0u8; 8];
+            library.copy_d2h_quiescent(&mut bytes, view.device_rows)?;
+            Ok(u64::from_ne_bytes(bytes))
+        };
+        let read_device_pages = |cache: &SourceCache<'_>, slot: usize, count: usize| -> Result<Vec<u32>> {
+            let view = cache.view(slot, 0);
+            let mut bytes = vec![0u8; count * 4];
+            library.copy_d2h_quiescent(&mut bytes, slice(view.device_pages, 0, count * 4))?;
+            Ok(bytes.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect())
+        };
+
+        let mut cache = SourceCache::new(&library, 6, 3)?;
+        cache.bind(0, &[0], 0)?;
+        append(&mut cache, 0, 0, 10, 0x11, stream.raw)?;
+        assert_eq!(cache.binding(0), (&[0][..], 10));
+        assert_eq!(read_device_rows(&cache, 0)?, 10);
+
+        // Reset without a preceding release(), then rebind the same pages and row count.
+        cache.reset(0)?;
+        cache.bind(0, &[0], 10)?;
+        assert_eq!(
+            read_device_rows(&cache, 0)?,
+            10,
+            "reset must clear the host binding so a rebind republishes the device length"
+        );
+        assert_eq!(read_device_pages(&cache, 0, 1)?, vec![0]);
+        assert_eq!(cache.binding(0), (&[0][..], 10));
+
+        // Repeated reset() is idempotent and lets the slot rebind to different pages / fewer rows.
+        cache.reset(0)?;
+        assert_eq!(cache.binding(0), (&[][..], 0));
+        assert_eq!(read_device_rows(&cache, 0)?, 0);
+        cache.reset(0)?;
+        assert_eq!(cache.binding(0), (&[][..], 0));
+        assert_eq!(read_device_rows(&cache, 0)?, 0);
+        cache.bind(0, &[2, 3], 0)?;
+        assert_eq!(cache.binding(0), (&[2, 3][..], 0));
+        assert_eq!(read_device_rows(&cache, 0)?, 0);
+        assert_eq!(read_device_pages(&cache, 0, 2)?, vec![2, 3]);
+
+        // An active append reservation or out-of-range slot must reject reset without mutating binding.
+        append(&mut cache, 0, 0, 5, 0x22, stream.raw)?;
+        let plan = cache.reserve(&[(0, 5, 6)])?;
+        assert!(cache.reset(0).is_err(), "reset must reject a slot with a pending append");
+        drop(plan);
+        assert_eq!(cache.binding(0), (&[2, 3][..], 5));
+        assert_eq!(read_device_rows(&cache, 0)?, 5);
+        assert!(cache.reset(3).is_err(), "reset must reject an out-of-range slot");
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clears_host_binding_on_copy_or_replica_failure() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        // Primary device H2D copy failure still clears host binding (fail-closed) so a later
+        // bind republishes both page table and length.
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.immediate_copies(&library)?;
+            let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+            let mut cache = SourceCache::new(&library, 6, 3)?;
+            cache.bind(0, &[0], 0)?;
+            append(&mut cache, 0, 0, 10, 0x11, stream.raw)?;
+            fixture.fail_h2d_after(&library, 0)?;
+            assert!(cache.reset(0).is_err());
+            assert_eq!(cache.binding(0), (&[][..], 0));
+            assert!(cache.reserve(&[(0, 10, 11)]).is_err());
+            cache.bind(0, &[0], 10)?;
+            let mut device_rows = [0u8; 8];
+            library.copy_d2h_quiescent(&mut device_rows, cache.view(0, 10).device_rows)?;
+            assert_eq!(u64::from_ne_bytes(device_rows), 10);
+        }
+        // Replica metadata failure after primary length zeroing must not leave stale host state.
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.extent_only(&library)?;
+            let mut cache = SourceCache::new(&library, 6, 3)?;
+            cache.enable_replica(Device { library: &library, id: 1 })?;
+            cache.bind(0, &[0], 10)?;
+            assert_eq!(cache.binding(0), (&[0][..], 10));
+            // 1st H2D (primary lengths zero) succeeds; 2nd H2D (replica install_metadata) fails.
+            fixture.fail_h2d_after(&library, 1)?;
+            assert!(cache.reset(0).is_err());
+            assert_eq!(
+                cache.binding(0),
+                (&[][..], 0),
+                "host binding must be cleared even if replica metadata reset fails after primary zeroing"
+            );
+            cache.bind(0, &[0], 10)?;
+            assert_eq!(cache.binding(0), (&[0][..], 10));
+        }
+        Ok(())
     }
 
     #[test]
