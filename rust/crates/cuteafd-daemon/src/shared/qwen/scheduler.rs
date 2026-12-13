@@ -2588,6 +2588,16 @@ mod loop_abort_tests {
 
     #[test]
     fn first_token_completion_publishes_a_retirement_without_decode() -> Result<()> {
+        // The console counters are process-wide. Isolate their exact deltas
+        // from tests exercising unrelated requests on other threads.
+        if std::env::var_os("CUTEAFD_TEST_ISOLATED_PREFILL_STATS").is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::qwen::scheduler::loop_abort_tests::first_token_completion_publishes_a_retirement_without_decode"])
+                .env("CUTEAFD_TEST_ISOLATED_PREFILL_STATS", "1").output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
         let dir = byte_tokenizer();
         let (mut requests, mut generated) = (0, 0);
         let once = std::sync::Once::new();
@@ -2598,6 +2608,7 @@ mod loop_abort_tests {
         let mut retained = 0;
         for n in 1..=9 {
             let (mut request, _receiver) = active(&dir, 1, shipped());
+            request.ticket = console::admit(1, 0, 1, false, 0, now, None);
             request.next = 65;
             assert!(request.emit_first(|_| retained += 1, &mut requests, &mut generated));
             assert_eq!((requests, generated, retained), (n, n, n));
@@ -2607,7 +2618,13 @@ mod loop_abort_tests {
             request.retire(&mut requests, &mut generated);
             assert_eq!((requests, generated), (n, n), "duplicate retirement");
         }
+        let totals = console::totals::snapshot();
+        assert_eq!(totals["requests_admitted"], 9);
+        assert_eq!(totals["requests_retired"], requests);
+        assert_eq!(totals["output_tokens"], generated);
+
         let (mut request, _receiver) = active(&dir, 2, shipped());
+        request.ticket = console::admit(1, 0, 2, false, 0, now, None);
         request.next = 65;
         assert!(!request.emit_first(|_| retained += 1, &mut requests, &mut generated));
         assert_eq!((requests, generated, retained), (9, 9, 10));
@@ -2622,6 +2639,7 @@ mod loop_abort_tests {
         let dir = byte_tokenizer();
         for closed in [false, true] {
             let (mut request, receiver) = active(&dir, 8, shipped());
+            request.ticket = console::admit(1, 0, 8, false, 0, Instant::now(), None);
             request.next = 65;
             request.output = Output::TokenIds;
             if closed { drop(receiver); } else { request.job.stop_token_ids.push(65); }
