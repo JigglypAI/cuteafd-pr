@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, HostLayout, Item, ItemLifetime, MemoryLayout};
 
 use super::Model;
-use crate::families::ling3::{cache::{self, KdaLayout, KdaState}, weights};
+use crate::families::ling3::{cache::{self, KdaLayout, KdaState}, weights, Ling3Config};
 use crate::placement::{self, families::ling3 as recipe, planner as p, AttentionPlacement};
 use crate::plan::{layout::LayoutOptions, ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
 use crate::serving_capacity::WeightArenaLayout;
@@ -19,18 +19,22 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
 
 /// The header-exact inventories for `gpus` coordinator GPUs and `sparks` Spark ranks.
 pub(super) fn inventory(model: &Model, input: &PlanInput, gpus: usize, sparks: usize) -> Result<recipe::Inventory> {
-    let checkpoint = input.checkpoint();
+    header_inventory(model.cfg(), input.checkpoint(), model.has_mtp(), gpus, sparks)
+}
+
+/// [`inventory`] from a checkpoint's headers alone (plan and serve); `mtp` adds the NextN drafter.
+pub fn header_inventory(cfg: &Ling3Config, checkpoint: &crate::plan::Checkpoint, mtp: bool, gpus: usize, sparks: usize)
+    -> Result<recipe::Inventory> {
     ensure!(checkpoint.missing_shards.is_empty(),
         "Ling owners are header-exact: {} shards are not readable (first {})", checkpoint.missing_shards.len(),
         checkpoint.missing_shards[0]);
-    let cfg = model.cfg();
     let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint.tensors.iter()
         .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length)).collect();
     // The runtime's own arena: fused MLA/KDA operands and the kv_b head split included.
     let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
         weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
         .collect::<Result<Vec<_>>>()?;
-    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, model.has_mtp())?;
+    let (routed, next) = weights::routed_layers(cfg, &tensors, sparks, mtp)?;
     let mtp = match next {
         // The runtime's own NextN arena (fused like a target MLA layer), whole on the head GPU.
         Some(experts) => Some((WeightArenaLayout::new("ling3.mtp.weights", weights::mtp_regions(cfg, &tensors, gpus)?
@@ -78,7 +82,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     if opts.inventory {
         return Ok(empty(vec!["Ling-3.2-flash inventory: run --layout for the joint owner solve".into()]));
     }
-    let limits = crate::plan::Family::prefill_limits(&super::LING3);
+    let limits = super::prefill_limits(sparks);
     let prefill = crate::plan::layout::resolve_prefill(input, report, opts, sparks, limits)?;
     report.prefill_reserve_rows = Some(prefill.span_rows);
     let shape = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };

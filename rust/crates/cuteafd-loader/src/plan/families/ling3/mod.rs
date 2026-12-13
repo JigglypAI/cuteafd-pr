@@ -10,11 +10,13 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Result};
 use cuteafd_core::FfnActivation;
 
-use crate::families::ling3::{weights, Ling3Attention, Ling3Config};
+use crate::families::ling3::{cache, weights, Ling3Attention, Ling3Config};
 use crate::formats::exl3_storage::Exl3Codebook;
 use crate::plan::{checkpoint::Checkpoint, family::*, format::{self, QuantOperand}, spec::*};
+use crate::serving_capacity::prefill_waves::PrefillLimits;
 
 mod placement;
+pub use placement::header_inventory;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -325,11 +327,31 @@ fn spec(cfg: &Ling3Config, mtp: bool, vision: bool, checkpoint: &Checkpoint) -> 
     }
 }
 
+/// Prefill units the Ling executor keeps in flight (the shared depth; four is refused).
+pub const MAX_PREFILL_WAVES: u64 = 3;
+
+/// The executor's prefill capacities with `spark_ranks` expert ranks. The Spark class banks are the
+/// fixed m80 decode export with no prefill ladder, so every unit sent to a Spark is one 64-row page;
+/// without Sparks the family's shared limits apply.
+pub fn prefill_limits(spark_ranks: usize) -> PrefillLimits {
+    let shared = PrefillLimits { max_waves: MAX_PREFILL_WAVES, ..Family::prefill_limits(&LING3) };
+    if spark_ranks == 0 { return shared; }
+    PrefillLimits { max_unit_rows: cache::PAGE_ROWS, capacities: &[cache::PAGE_ROWS as u32], ..shared }
+}
+
+/// The Spark workers' typed executions: decode and every prefill unit run the one m80 export.
+pub fn spark_executions(decode_rows: u32, unit_rows: u64, waves: u64)
+    -> Result<cuteafd_core::spark_executions::SparkExecutions> {
+    let export = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u32;
+    crate::plan::spark_executions::admit_family("ling3", &[export], Some(decode_rows), unit_rows, waves)
+}
+
 impl Family for Ling3 {
     fn id(&self) -> &'static str { "ling3" }
     fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Planned }
-    /// Unmeasured until the L8 engine measures its prefill waves (#506).
-    fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits { Default::default() }
+    /// Unmeasured until the L8 engine measures its prefill waves (#506); [`prefill_limits`] narrows
+    /// them for a Spark layout.
+    fn prefill_limits(&self) -> PrefillLimits { Default::default() }
     fn decode_lanes(&self) -> crate::plan::decode_lanes::LaneSupport {
         crate::plan::decode_lanes::LaneSupport::One {
             reason: "the ling3 engine (#506) starts with one decode lane; a second lane needs its own KDA \
