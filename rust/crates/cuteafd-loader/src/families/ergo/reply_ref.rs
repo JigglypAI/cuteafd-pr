@@ -202,6 +202,66 @@ pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) 
     Ok(hex(&hash.finalize()))
 }
 
+/// The unit-ownership fingerprint a rank's resident layer has (contract with the residency
+/// planner): an even H128 split is the contiguous slice `rank * width .. + width`; an uneven one
+/// is the compact `balanced_rule` unit map.
+pub fn rank_unit_fingerprint(experts: usize, intermediate: usize, layer: usize, world: usize, rank: usize) -> Result<String> {
+    use cuteafd_core::tp_units::{balanced_rule, RankUnits};
+    let units = intermediate / 128;
+    ensure!(units > 0 && world > 0 && rank < world, "reply-ref unit geometry invalid");
+    if units % world == 0 {
+        let width = intermediate / world;
+        return Ok(contiguous_fingerprint(rank * width, width));
+    }
+    Ok(RankUnits::new(balanced_rule(128, units, world), experts, intermediate, 128, layer, world, rank)
+        .map_err(|e| anyhow::anyhow!("reply-ref rank units: {e:?}"))?.fingerprint())
+}
+
+/// The fingerprint of a contiguous `start..start + width` column slice.
+pub fn contiguous_fingerprint(start: usize, width: usize) -> String {
+    format!("contiguous:{start}+{width}")
+}
+
+/// The digest the coordinator predicts for `rank` (every field but `table_sha256`, which it
+/// verifies by hashing the landed slice). `layers` are the Spark-served routed layers, a
+/// contiguous ascending suffix.
+pub fn predicted_digest(
+    view: &CheckpointView,
+    codebook: &str,
+    rank: usize,
+    world: usize,
+    layers: &[usize],
+) -> Result<cuteafd_core::reply_ref_table::TableDigest> {
+    use cuteafd_core::reply_ref_table as table;
+    let entry = view.reply_ref().ok_or_else(|| refuse(Refusal::NoSidecar, "the package has no reply_ref entry"))?;
+    ensure!(!layers.is_empty() && layers.windows(2).all(|w| w[1] == w[0] + 1),
+        "reply-ref Spark layers must be a contiguous ascending suffix: {layers:?}");
+    Ok(table::TableDigest {
+        transport_version: table::REPLY_REF_TRANSPORT_VERSION,
+        derivation_version: cuteafd_core::reply_ref::DERIVATION_VERSION,
+        mode: cuteafd_core::spark_reply::SparkReplyTransform::Mean.to_string(),
+        min_rows: entry.min_rows,
+        q_dtype: table::REPLY_REF_Q_DTYPE.into(),
+        sidecar_sha256: entry.sha256.clone(),
+        source_repo: entry.source.repo.clone(),
+        source_revision: entry.source.revision.clone(),
+        weight_identity: weight_identity(view, layers, codebook)?,
+        identity_mode: IDENTITY_CONTENT_ADDRESSED.into(),
+        rank,
+        world,
+        first_served: layers[0],
+        layers: layers.len(),
+        experts: table::REPLY_REF_EXPERTS,
+        hidden: table::REPLY_REF_HIDDEN,
+        rank_units_fingerprints: layers.iter()
+            .map(|&layer| rank_unit_fingerprint(entry.experts, entry.intermediate, layer, world, rank))
+            .collect::<Result<_>>()?,
+        table_bytes: table::reply_ref_table_bytes(layers.len(), table::REPLY_REF_EXPERTS, table::REPLY_REF_HIDDEN)
+            .context("reply-ref table size overflow")?,
+        table_sha256: "0".repeat(64),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1134,22 +1134,32 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             .context("SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar")?;
         let programs = programs.as_ref().context("reply-ref derivation needs the image's PROGRAMS.json")?;
         let started = std::time::Instant::now();
-        let table = {
+        let (table, host) = {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("reply-ref/q");
             crate::shared::experts::exl3::reply_ref::derive(programs, &library, resident, &sidecar, config.world)?
         };
         tracing::info!(rank = config.rank, seconds = started.elapsed().as_secs_f64(), "reply-ref derivation");
-        Ok(Some(table))
+        // The coordinator reads the same bytes from a REMOTE_READ arena once at startup.
+        let codebook = view.exl3_codebook().map(|c| c.name.clone()).context("reply-ref needs the EXL3 codebook")?;
+        let mut digest = cuteafd_loader::families::ergo::reply_ref::predicted_digest(
+            &view, &codebook, config.rank, config.world, &table.layers)?;
+        digest.rank_units_fingerprints = table.fingerprints.clone();
+        digest.table_sha256 = table.sha256.clone();
+        let mut arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena(
+            cuteafd_core::remote_arena::RemoteArenaOwner::ReplyRef, host.len())?;
+        arena.as_mut_slice()[..host.len()].copy_from_slice(&host);
+        Ok(Some((table, arena, digest)))
     })();
-    let directions = match derived {
-        Ok(directions) => directions,
+    let (directions, reply_ref_arena) = match derived {
+        Ok(Some((table, arena, digest))) => (Some(table), Some((arena, digest))),
+        Ok(None) => (None, None),
         Err(error) => {
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
             return Err(error);
         }
     };
     // The resident table is charged against the admitted Spark budget (`reply-ref/q`).
-    let remaining = remaining.checked_sub(directions.as_ref().map_or(0, |table| table.host.len()))
+    let remaining = remaining.checked_sub(directions.as_ref().map_or(0, |table| table.device.buffer.bytes))
         .context("reply-ref directions exceed the admitted Spark budget")?;
     census.sample("after_reply_ref_directions", Some(&library))?;
     let owners = config.model_admission.as_ref().context("Spark execution owners require model admission")?
@@ -1352,18 +1362,22 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         );
         (installed, prepop_engram)
     };
-    let remote_arenas = Arc::new(
-        cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
-            config.rank,
-            worker_session_id,
-            Arc::new(
-                cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
-                    Arc::clone(&library),
-                ),
+    let remote_arenas = cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
+        config.rank,
+        worker_session_id,
+        Arc::new(
+            cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
+                Arc::clone(&library),
             ),
-            prepop_engram,
         ),
+        prepop_engram,
     );
+    // RFC #573: the derived directions go to the coordinator through a REMOTE_READ arena it
+    // reads once at startup; the device copy stays for the referenced writer.
+    let remote_arenas = Arc::new(match reply_ref_arena {
+        Some((arena, digest)) => remote_arenas.with_reply_ref(arena, digest)?,
+        None => remote_arenas,
+    });
     let _retained_remote_arenas = Arc::clone(&remote_arenas);
     listener.set_nonblocking(true)?;
     // Depth 16 matches the worker's `connections` capacity below: per-connection classifier

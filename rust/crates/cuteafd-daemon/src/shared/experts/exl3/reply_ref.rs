@@ -81,12 +81,14 @@ pub(crate) fn finish_layer(layer: usize, outputs: &mut [f32], exponents: &[i32],
 }
 
 /// A rank's derived directions: `[layers][256][8192]` BF16 on the device (`reply-ref/q`,
-/// the referenced writer's operand) and the same bytes on the host for the coordinator.
+/// the referenced writer's operand). [`derive`] also returns the same bytes on the host for
+/// the coordinator's one-shot read.
 pub(crate) struct DirectionTable<'a> {
     pub device: DeviceAllocation<'a>,
-    pub host: Vec<u8>,
     /// Served routed layer ids, in table order.
     pub layers: Vec<usize>,
+    /// Each layer's unit-ownership fingerprint, from its resident layout.
+    pub fingerprints: Vec<String>,
     pub sha256: String,
 }
 
@@ -108,7 +110,7 @@ pub(crate) fn derive<'a>(
     weights: &[Exl3Weights<'a>],
     sidecar: &Sidecar,
     world: usize,
-) -> Result<DirectionTable<'a>> {
+) -> Result<(DirectionTable<'a>, Vec<u8>)> {
     ensure!(!weights.is_empty(), "reply-ref derivation needs resident layers");
     let widths = widths(world)?;
     let stride = *widths.last().context("Ergo rank widths empty")?;
@@ -125,6 +127,7 @@ pub(crate) fn derive<'a>(
     let min_rows = sidecar.entry().min_rows;
     let mut host = vec![0u8; weights.len() * DirectionTable::LAYER_BYTES];
     let mut layers = Vec::with_capacity(weights.len());
+    let mut fingerprints = Vec::with_capacity(weights.len());
     let mut outputs = vec![0f32; EXPERTS * HIDDEN];
     let mut table = vec![0u16; EXPERTS * HIDDEN];
     for (index, resident) in weights.iter().enumerate() {
@@ -132,8 +135,21 @@ pub(crate) fn derive<'a>(
             anyhow::bail!("reply-ref derivation covers routed backbone layers only");
         };
         let packed = PackedLayer::bind(resident)?;
-        let units = resident.layout.unit_map.as_ref().map(|map| map.experts.as_slice());
-        let inputs = layer_inputs(&sidecar.layer(layer)?, units, min_rows, stride)?;
+        // A compact layout carries its unit map; an even split owns one contiguous column slice.
+        let layout = &resident.layout;
+        let contiguous;
+        let (units, fingerprint) = match &layout.unit_map {
+            Some(map) => (map.experts.as_slice(), map.fingerprint()),
+            None => {
+                ensure!(layout.intermediate_start % UNIT_COLUMNS == 0 && layout.intermediate % UNIT_COLUMNS == 0,
+                    "reply-ref contiguous slice is not H128-aligned");
+                let first = layout.intermediate_start / UNIT_COLUMNS;
+                contiguous = vec![(first..first + layout.intermediate / UNIT_COLUMNS).collect::<Vec<_>>(); EXPERTS];
+                (contiguous.as_slice(), cuteafd_loader::families::ergo::reply_ref::contiguous_fingerprint(
+                    layout.intermediate_start, layout.intermediate))
+            }
+        };
+        let inputs = layer_inputs(&sidecar.layer(layer)?, Some(units), min_rows, stride)?;
         library.copy_h2d(x.buffer, bytemuck_f32(&inputs.x))?;
         for (expert, (planes, &width)) in packed.down_planes().zip(&inputs.widths).enumerate() {
             ensure!(planes.width == width, "layer {layer} expert {expert}: unit map width {width} differs from its packed width {}", planes.width);
@@ -164,12 +180,13 @@ pub(crate) fn derive<'a>(
             dst.copy_from_slice(&q.to_le_bytes());
         }
         layers.push(layer);
+        fingerprints.push(fingerprint);
     }
     let device = DeviceAllocation::new(library, host.len(), Tag::workspace("reply-ref/q"))?;
     library.copy_h2d(device.buffer, &host)?;
     let sha256 = Sha256::digest(&host).iter().map(|b| format!("{b:02x}")).collect();
     tracing::info!(layers = layers.len(), bytes = host.len(), %sha256, "reply-ref directions derived");
-    Ok(DirectionTable { device, host, layers, sha256 })
+    Ok((DirectionTable { device, layers, fingerprints, sha256 }, host))
 }
 
 fn bytemuck_f32(values: &[f32]) -> &[u8] {
