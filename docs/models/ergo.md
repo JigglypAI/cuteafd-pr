@@ -3,8 +3,9 @@
 Amazon Ergo (`ergo`) runs from two checkpoints:
 
 - the vendor MXFP4 release `Amazon-FMR/Ergo` (pinned revision
-  `746d7568105afa62f08e88f7632cef007897e1be`), served as published: W4A4
-  MXFP4 routed experts and FP8 KV;
+  `746d7568105afa62f08e88f7632cef007897e1be`), served as published: MXFP4
+  routed experts with 8-bit activations (W4A8, `ERGO_EXPERT_ACTIVATIONS=a8`;
+  `a4` opts in to W4A4) and FP8 KV;
 - `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (pinned revision
   `d3406adb334406347a1360670d5501c3f89fb84d`), EXL3 K4 MUL1 routed experts
   (W4A16) with four multi-core dense views (`original`, `k8-compact`,
@@ -29,7 +30,8 @@ vocabulary head program), 1,048,576-token maximum context:
   expert (`I=8192`), with an F32 per-expert output norm.
 - **Spark experts:** tensor-parallel intermediate slices with per-expert
   partial replies combined on the coordinator. MXFP4 supports Spark
-  TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8.
+  TP4 and TP6; EXL3 supports TP1, 2, 4, 6, 7 and 8, with the grouped backend
+  (`ERGO_SPARK_EXL3=grouped`) by default at TP6.
 - **Reply bytes:** the per-expert norm runs on the coordinator, so a Spark
   cannot sum its eight routed experts: each of the 63 MoE layers returns
   `ranks x 8` records of 8192 values per token. In BF16 (16,384 bytes a
