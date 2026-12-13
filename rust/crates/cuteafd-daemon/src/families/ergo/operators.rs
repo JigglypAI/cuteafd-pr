@@ -203,7 +203,7 @@ pub(crate) struct CoordinatorCombine<'a> {
 impl<'a> CoordinatorCombine<'a> {
     pub(crate) fn load(programs: &'a Programs<'a>, reply: Reply) -> Result<Self> {
         Ok(Self {
-            kernel: TpCombine::load(programs, reply.native_format()?, false)?,
+            kernel: TpCombine::load(programs, reply.native_format()?, reply.reference())?,
         })
     }
 

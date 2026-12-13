@@ -1116,6 +1116,17 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+    // RFC #573: a referenced phase reads every Spark rank's derived directions once, into the
+    // pinned host table on the intake home, before the first unit.
+    let reply_ref = match &link {
+        Some(_) if policy.reference() => {
+            let home = usize::from(admitted.intake_home);
+            let view = checkpoint.view.as_ref().context("SPARK_REPLY_TRANSFORM=mean needs the selected checkpoint view")?;
+            Some(super::reply_ref::ReplyRefCombine::open(&library, devices[home], &programs[home], view,
+                req.peers, onboarded + 1..cfg.layers, waves)?)
+        }
+        _ => None,
+    };
     let selector_owners = admitted
         .solved
         .facts
@@ -1168,6 +1179,7 @@ pub(super) fn with_runtime<T>(
         selector_owners,
         is_exl3,
         mounted_draft,
+        reply_ref,
     )?;
     executor.resolve_live_rows(req.decode_graph_buckets, is_exl3)?;
     executor.prewarm_graphs()?;

@@ -108,6 +108,12 @@ pub(crate) struct Sent {
     ticket: WaveTicket,
     reply: Reply,
 }
+impl Sent {
+    /// The transport's return slot for this unit (RFC #573 C7: the gather's staging slot).
+    pub(crate) fn slot(&self) -> usize {
+        self.ticket.slot()
+    }
+}
 pub(crate) struct Landed {
     slot: usize,
     pub reply: Reply,
@@ -115,6 +121,12 @@ pub(crate) struct Landed {
     pub ranks: usize,
     pub rank_regions: Buffer,
     pub row_map: Buffer,
+}
+impl Landed {
+    /// The return slot the unit landed in.
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
 }
 impl<'a> Exchange<'a> {
     pub(crate) fn allocate(

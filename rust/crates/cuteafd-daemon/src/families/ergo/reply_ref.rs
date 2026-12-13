@@ -43,6 +43,8 @@ pub(crate) struct ReplyRefCombine<'a> {
     device: Device<'a>,
     gather: ReplyRefGather<'a>,
     host: Buffer,
+    /// The pinned mapped host table (`reply-ref/q-host`) behind `host`.
+    _table: crate::shared::remote_arena_session::ReplyRefHostTable<'a>,
     staging: Allocation<'a>,
     side: Stream<'a>,
     route_ready: Event<'a>,
@@ -54,18 +56,20 @@ pub(crate) struct ReplyRefCombine<'a> {
 }
 
 impl<'a> ReplyRefCombine<'a> {
-    /// `host` is the device address of the mapped host table; `first_served..first_served +
-    /// layers` are the Spark-served routed layers it holds.
+    /// `table` holds every rank's directions for the Spark-served routed layers
+    /// `first_served..first_served + layers`.
     pub(crate) fn new(
         device: Device<'a>,
         programs: &'a Programs<'a>,
-        host: Buffer,
+        table: crate::shared::remote_arena_session::ReplyRefHostTable<'a>,
         ranks: usize,
         first_served: usize,
         layers: usize,
         waves: usize,
     ) -> Result<Self> {
-        ensure!((1..=3).contains(&waves) && ranks > 0 && layers > 0, "reply-ref staging geometry invalid");
+        ensure!((1..=3).contains(&waves) && ranks > 0 && layers > 0 && table.ranks() == ranks,
+            "reply-ref staging geometry invalid");
+        let host = table.device_buffer();
         ensure!(host.bytes >= ReplyRefGather::host_bytes(ranks, layers)?, "reply-ref host table is short");
         let gather = device.run(|| ReplyRefGather::load(programs))?;
         let staging = Allocation::new(device, staging_bytes(waves, ranks), Tag::workspace(STAGING_OWNER))?;
@@ -74,6 +78,7 @@ impl<'a> ReplyRefCombine<'a> {
             device,
             gather,
             host,
+            _table: table,
             staging,
             side: Stream::new_named(device, "ergo-reply-ref-gather")?,
             route_ready: Event::new(device)?,
@@ -83,6 +88,34 @@ impl<'a> ReplyRefCombine<'a> {
             first_served,
             layers,
         })
+    }
+
+    /// Startup (RFC #573 section 6): reads every Spark rank's derived table into the pinned
+    /// host table on the intake-home device, checking each against the digest this coordinator
+    /// predicts from its own view, then builds the staging. Any mismatch is fatal.
+    pub(crate) fn open(
+        library: &'a std::sync::Arc<cuteafd_ffi::NativeLibrary>,
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+        peers: &[std::net::SocketAddr],
+        served: std::ops::Range<usize>,
+        waves: usize,
+    ) -> Result<Self> {
+        use cuteafd_loader::families::ergo::reply_ref::predicted_digest;
+        let world = peers.len();
+        let layers: Vec<usize> = served.clone().collect();
+        let codebook = view.exl3_codebook().map(|c| c.name.clone()).context("reply-ref needs the EXL3 codebook")?;
+        let predicted = (0..world).map(|rank| predicted_digest(view, &codebook, rank, world, &layers))
+            .collect::<Result<Vec<_>>>()?;
+        let slice_bytes = layers.len() * EXPERTS * HIDDEN * 2;
+        let started = std::time::Instant::now();
+        let mut table = device.run(|| crate::shared::remote_arena_session::ReplyRefHostTable::allocate_for_peers(
+            library, peers, slice_bytes))?;
+        crate::shared::remote_arena_session::read_reply_ref_tables(peers, &mut table, &predicted)?;
+        tracing::info!(ranks = world, layers = layers.len(), bytes = table.bytes(),
+            seconds = started.elapsed().as_secs_f64(), "reply-ref tables read from the Sparks");
+        Self::new(device, programs, table, world, served.start, layers.len(), waves)
     }
 
     fn slot_view(&self, slot: usize) -> Result<Buffer> {
