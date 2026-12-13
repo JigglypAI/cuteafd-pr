@@ -155,8 +155,9 @@ def wait_slot(handle):
     return box.get("result")
 
 
-def _two_streams(weights, device):
-    """Two encodes at once only when the device holds two of the largest; otherwise serial."""
+def _two_streams(weights, device, reserve=0):
+    """Two encodes at once only when the device holds two of the largest beside the ``reserve`` bytes the
+    caller allocates meanwhile; otherwise serial."""
     if device.type != "cuda" or any(weight.device.type != "cuda" for weight in weights):
         return False
     widest = max(weights, key=lambda weight: weight.shape[1] * ((weight.shape[0] + 127) // 128 * 128))
@@ -168,7 +169,7 @@ def _two_streams(weights, device):
     # FP64 input-square buffers during the Hessian congruence.
     per_stream = 2 * 4 * inputs * stored + 4 * 8 * inputs * inputs
     free, _ = torch.cuda.mem_get_info(device)
-    return free >= max(16 << 30, 2 * per_stream)
+    return free - reserve >= max(16 << 30, 2 * per_stream)
 
 
 def _on_stream(device, ready, function, *arguments):
@@ -176,10 +177,12 @@ def _on_stream(device, ready, function, *arguments):
     torch.cuda.set_device(device)
     stream = quant.get_quant_stream(device)
     stream.wait_event(ready)
-    with torch.inference_mode(), torch.cuda.stream(stream):
-        result = function(*arguments)
-    stream.synchronize()
-    return result
+    try:
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            return function(*arguments)
+    finally:
+        # Also after a failure: the caller may free the arguments once this returns.
+        stream.synchronize()
 
 
 # Relative encode cost per weight, for scheduling only: FITQ's beam search outweighs the trellis encoders.
@@ -196,10 +199,11 @@ class CoreEncodes:
     caller goes on (the routes of the unit); otherwise they run in order on the caller's thread in
     ``results``. ``results`` yields ``(modules, {codebook: {name: ProjectionEncoding}})`` per capture, in
     capture order, and raises the first failed encode in that order. Encodes running on slots must be
-    waited for (``wait`` or ``results``) before the slots take other work.
+    waited for (``wait``, ``results`` or leaving it as a context manager) before the slots take other work.
+    ``reserve`` is what the caller allocates on the device while they run.
     """
 
-    def __init__(self, captures, device, *, codecs, parallel=None):
+    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0):
         self.device = device = torch.device(device)
         self.captures = [(modules, tuple(widths)) for modules, _, widths in captures]
         self.jobs = [(index, (name, weight, raw, device, codec, width))
@@ -208,9 +212,9 @@ class CoreEncodes:
         self.codecs = tuple(codecs)
         if parallel is None:
             weights = [weight for modules, _, _ in captures for weight in modules.values()]
-            parallel = len(self.jobs) > 1 and _two_streams(weights, device)
+            parallel = len(self.jobs) > 1 and _two_streams(weights, device, reserve)
         self.parallel = parallel and len(self.jobs) > 1
-        self._out, self._handles = [None] * len(self.jobs), []
+        self._out, self._handles, self._error = [None] * len(self.jobs), [], None
         if not self.parallel:
             return
         ready = None
@@ -222,7 +226,21 @@ class CoreEncodes:
             lane = load.index(min(load))
             lanes[lane].append(job)
             load[lane] += self._cost(job)
-        self._handles = [run_on_slot(slot, self._lane, lane, ready) for slot, lane in enumerate(lanes) if lane]
+        try:
+            for slot, lane in enumerate(lanes):
+                if lane:
+                    self._handles.append(run_on_slot(slot, self._lane, lane, ready))
+        except BaseException:
+            self.wait()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        self.wait()
+        if kind is not None:
+            self.jobs = self._out = None       # no result is wanted: drop the Hessians
 
     def _cost(self, job):
         _, (_, weight, _, _, codec, _) = self.jobs[job]
@@ -241,24 +259,30 @@ class CoreEncodes:
     def wait(self):
         """Wait for the slots, without raising: ``results`` reports any failure."""
         handles, self._handles = self._handles, []
-        for done, _ in handles:
+        for done, box in handles:
             done.wait()
+            self._error = self._error or box.get("error")
 
     def results(self):
-        if self.parallel:
-            self.wait()
-        else:
-            for job, (_, arguments) in enumerate(self.jobs):
-                self._out[job] = (True, _encode_width(*arguments))
-        for ok, value in self._out:
-            if not ok:
-                raise value
-        encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
-                   for modules, _ in self.captures]
-        for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out, strict=True):
-            encoded[index][codec.name][name].packed[width] = packed
-            encoded[index][codec.name][name].metrics[width] = record
-        self.jobs = self._out = None
+        try:
+            if self.parallel:
+                self.wait()
+                if self._error is not None:    # a slot failed outside any encode
+                    raise self._error
+            else:
+                for job, (_, arguments) in enumerate(self.jobs):
+                    self._out[job] = (True, _encode_width(*arguments))
+            for ok, value in self._out:
+                if not ok:
+                    raise value
+            encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
+                       for modules, _ in self.captures]
+            for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out,
+                                                                                      strict=True):
+                encoded[index][codec.name][name].packed[width] = packed
+                encoded[index][codec.name][name].metrics[width] = record
+        finally:
+            self.jobs = self._out = None       # the Hessians, also when an encode failed
         for (modules, _), result in zip(self.captures, encoded, strict=True):
             yield modules, result
 

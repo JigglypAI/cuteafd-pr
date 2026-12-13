@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_synthetic as synthetic
+from mcq import encode
 
 
 def outputs(root, codecs=(synthetic.Codec(),)):
@@ -86,6 +87,30 @@ def test_worker_count_does_not_change_any_byte(reference, snapshot, tmp_path, wo
     synthetic.run(tmp_path, snapshot, workers=workers)
     assert outputs(tmp_path) == outputs(reference)
     assert evidence(tmp_path) == evidence(reference)
+
+
+def test_core_encodes_overlapping_the_routes_write_the_same_bytes(reference, snapshot, tmp_path, monkeypatch):
+    """The overlap a CUDA device takes, forced on the host; a failure in the routes waits for the encodes."""
+    started = []
+    original = encode.CoreEncodes.__init__
+
+    def forced(self, *arguments, **keywords):
+        assert keywords["reserve"] > 0                 # the bank built meanwhile is accounted for
+        original(self, *arguments, **dict(keywords, parallel=True))
+        started.append(self)
+    monkeypatch.setattr(encode.CoreEncodes, "__init__", forced)
+    synthetic.run(tmp_path / "overlap", snapshot, workers=1)
+    assert len(started) == synthetic.LAYERS and all(core.parallel for core in started)
+    assert outputs(tmp_path / "overlap") == outputs(reference)
+    assert evidence(tmp_path / "overlap") == evidence(reference)
+
+    def routes(self, module, context):
+        raise RuntimeError("routes")
+        yield
+    monkeypatch.setattr(synthetic.Adapter, "routes", routes)
+    with pytest.raises(RuntimeError, match="routes"):
+        synthetic.run(tmp_path / "failed", snapshot, workers=1)
+    assert started[-1]._handles == [] and started[-1].jobs is None
 
 
 @pytest.mark.parametrize("codecs", [(synthetic.Codec(),), (synthetic.Codec(), synthetic.Codec("other", -0.3))])

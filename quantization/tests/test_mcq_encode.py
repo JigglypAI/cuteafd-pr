@@ -238,6 +238,72 @@ def test_core_encodes_schedule_the_largest_first_and_raise_in_capture_order():
         list(core.results())
 
 
+def test_core_encodes_release_their_hessians_and_slots_after_any_failure(monkeypatch):
+    codec = synthetic.Codec()
+    captures = [({f"m{rows}": torch.randn(rows, 32)}, raw_hessian(32), (8,)) for rows in (16, 64)]
+    # A failed encode: results() raises it and keeps no Hessian.
+    failing = synthetic.Codec("failing")
+    failing.encode = lambda *a: (_ for _ in ()).throw(ValueError("encode"))
+    for parallel in (True, False):
+        core = encode.CoreEncodes(captures, "cpu", codecs=(failing,), parallel=parallel)
+        with pytest.raises(ValueError, match="encode"):
+            list(core.results())
+        assert core.jobs is None and core._out is None
+    # A slot that fails outside any encode is reported as itself.
+    with monkeypatch.context() as patch:
+        def broken(self, lane, ready):
+            raise MemoryError("slot")
+        patch.setattr(encode.CoreEncodes, "_lane", broken)
+        core = encode.CoreEncodes(captures, "cpu", codecs=(codec,), parallel=True)
+        with pytest.raises(MemoryError, match="slot"):
+            list(core.results())
+    # A caller that fails while they run: leaving the block waits for both slots and drops the Hessians.
+    finished, original = [], codec.encode
+    codec.encode = lambda *a: (time.sleep(0.1), finished.append(1), original(*a))[2]
+    with pytest.raises(KeyError, match="caller"):
+        with encode.CoreEncodes(captures, "cpu", codecs=(codec,), parallel=True) as core:
+            raise KeyError("caller")
+    assert len(finished) == 2 and core.jobs is None
+    # The second slot cannot start: the first is waited for before the error leaves.
+    finished.clear()
+    start = encode.run_on_slot
+
+    def second_fails(slot, *arguments):
+        if slot == 1:
+            raise RuntimeError("no slot")
+        return start(slot, *arguments)
+    monkeypatch.setattr(encode, "run_on_slot", second_fails)
+    with pytest.raises(RuntimeError, match="no slot"):
+        encode.CoreEncodes(captures, "cpu", codecs=(codec,), parallel=True)
+    assert len(finished) == 1
+
+
+def test_two_streams_leave_room_for_what_the_caller_allocates_meanwhile(monkeypatch):
+    weight = SimpleNamespace(device=torch.device("cuda:0"), shape=(2048, 2048))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (24 << 30, 32 << 30))
+    device = torch.device("cuda:0")
+    assert encode._two_streams([weight], device)
+    assert encode._two_streams([weight], device, 8 << 30) and not encode._two_streams([weight], device, 9 << 30)
+
+
+def test_a_failed_stream_encode_is_synchronized_before_it_raises():
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    ready = torch.cuda.Event()
+    ready.record()
+    marks = []
+
+    def failing():
+        load = torch.randn(4096, 4096, device="cuda")
+        for _ in range(50):
+            load = load @ load / 64
+        marks.append(torch.cuda.current_stream().record_event())
+        raise ValueError("encode")
+    with pytest.raises(ValueError, match="encode"):
+        encode._on_stream(torch.device("cuda:0"), ready, failing)
+    assert marks[0].query()
+
+
 def test_ordered_streams_keeps_item_order_and_runs_two_at_once():
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     items = [torch.full((64, 64), float(i), device=device) for i in range(9)]

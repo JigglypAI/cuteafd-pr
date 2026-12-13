@@ -896,8 +896,10 @@ class Adapter:
         records = ((state["hidden"], ids) for (_, state), ids in zip(context.edge("hidden"),
                                                                      self._device_prompts(device), strict=True))
         routes = []
-        with self._recorder(module) as record:
-            for seen in calibrate.ordered_streams(lambda item: record(*item), records, device):
+        # The forwards are closed (their threads joined) before the recorder removes its hooks.
+        with (self._recorder(module) as record,
+              contextlib.closing(calibrate.ordered_streams(lambda item: record(*item), records, device)) as forwards):
+            for seen in forwards:
                 if feed is not None:
                     feed.add({tap: _fresh(seen[tap]) for tap in feed.accumulators})
                 for name, store in stores.items():
@@ -996,8 +998,6 @@ class Adapter:
 
     def routes(self, module, context):
         """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax."""
-        if context.device.type == "cuda":
-            torch.cuda.empty_cache()       # return the core fit's buffers before the routed phase
         # Computed in the recording forward (``_route``); each record's are dropped once yielded.
         routes = context.state.pop("routes")
         routes.reverse()

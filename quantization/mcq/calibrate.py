@@ -199,6 +199,12 @@ class ExpertBank:
     deficit, then identity rows up to ``minimum`` effective rows.
     """
 
+    @staticmethod
+    def device_bytes(*, tokens, width, top_k, input_dtype):
+        """The input bank, and per native and candidate route its id, weight and grouping (order, owner and
+        row indices): what building a bank adds to the device at its peak."""
+        return tokens * (width * input_dtype.itemsize + 2 * top_k * (4 + 4 + 4 + 3 * 8))
+
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
                  minimum=MINIMUM_EXPERT_ROWS):
@@ -512,50 +518,79 @@ def _collect(future, caller):
 
 
 class HessianFeed:
-    """Accumulators fed on their own thread: ``add({name: rows})`` once per record, in corpus order.
+    """Accumulators fed on their own thread and CUDA stream: ``add({name: rows})`` once per record, in corpus
+    order.
 
-    Each accumulator receives the same rows in the same order as a direct ``add`` from the caller, on the
-    caller's CUDA stream, so its sum is the same bytes. An accumulator reads its status back once per
-    ``add``; on this thread that wait no longer holds up the caller's next record. Used as a context manager:
-    leaving it waits for every queued add and raises the first error (unless the block itself raised); after
-    an error the remaining records are dropped.
+    Each accumulator receives the same rows in the same order as a direct ``add`` from the caller, so its sum
+    is the same bytes. An accumulator reads its status back once per ``add``; on this thread that wait no
+    longer holds up the caller's next record. Rows are handed from the caller's stream to the feed's by an
+    event, and the sums back on exit.
+
+    A context manager: a clean exit waits for every queued add and raises the first error. After an error, or
+    when the block itself raises, the queued records are dropped. The thread reads the queue until the exit
+    even after a failure, so neither ``add`` nor the exit can block on a dead feed.
     """
 
     def __init__(self, accumulators, device, *, depth=FEED_DEPTH):
         self.accumulators = dict(accumulators)
-        device = torch.device(device)
-        self._stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
-        self._device = device
+        self._device = device = torch.device(device)
+        self._stream = torch.cuda.Stream(device) if device.type == "cuda" else None
         self._queue = queue.Queue(depth)
         self._error = None
-        self._thread = threading.Thread(target=self._run, name="mcq-hessian-feed", daemon=True)
+        self._dropped = False
+        # The accumulators were allocated and zeroed on the caller's stream.
+        created = self._mark()
+        self._thread = threading.Thread(target=self._run, args=(created,), name="mcq-hessian-feed", daemon=True)
         self._thread.start()
 
-    def _run(self):
+    def _mark(self):
+        """An event after everything queued so far on this thread's current stream (None on the host)."""
+        if self._stream is None:
+            return None
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self._device))
+        return event
+
+    def _run(self, created):
+        try:
+            self._feed(created)
+        except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
+            self._error = error
+            while self._queue.get() is not None:
+                pass
+
+    def _feed(self, created):
         if self._stream is not None:
             torch.cuda.set_device(self._device)
+            self._stream.wait_event(created)
         with torch.inference_mode(), (torch.cuda.stream(self._stream) if self._stream is not None
                                       else contextlib.nullcontext()):
-            while (rows := self._queue.get()) is not None:
-                if self._error is None:
-                    try:
-                        for name, accumulator in self.accumulators.items():
-                            accumulator.add(rows[name])
-                    except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
-                        self._error = error
-                del rows
+            while (entry := self._queue.get()) is not None:
+                if not self._dropped:
+                    rows, ready = entry
+                    if ready is not None:
+                        self._stream.wait_event(ready)
+                        _handover(rows, self._stream)
+                    for name, accumulator in self.accumulators.items():
+                        accumulator.add(rows[name])
+                    del rows
+                del entry
 
     def add(self, rows):
         if self._error is not None:
             raise self._error
-        self._queue.put(rows)
+        self._queue.put((rows, self._mark()))
 
     def __enter__(self):
         return self
 
     def __exit__(self, kind, value, traceback):
+        self._dropped = kind is not None
         self._queue.put(None)
         self._thread.join()
+        if self._stream is not None:
+            # The caller reads (or frees) the sums after the feed's last kernel.
+            torch.cuda.current_stream(self._device).wait_stream(self._stream)
         if kind is None and self._error is not None:
             raise self._error
 
@@ -622,6 +657,11 @@ class CausalPass:
             raise ValueError("the recipe's pinned host class differs from this host's memory profile")
         contract.apply(self.device)
 
+    def _release_cached(self):
+        """Return the core fit's cached buffers to the device before the routed phase."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
     def _hook(self, name, **fields):
         if name in self.hooks:
             self.hooks[name](**fields)
@@ -686,13 +726,21 @@ class CausalPass:
                 del accumulator
                 if self.cache:
                     self.cache.put(key, raw)
+            if raw["identity_rows"]:
+                raise ValueError("core projections cannot use expert recovery rows")
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
             captures.append((capture.modules, raw, tuple(capture.widths)))
             del capture, raw
+        spec = adapter.expert_groups(unit)
+        routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
+                                                input_dtype=spec.input_dtype)
         # Every core encode of the unit at once (longest first, two streams), running while the routes and
-        # the expert bank are built; their results reach the sinks in capture order before any expert.
-        core = encoding.CoreEncodes(captures, self.device, codecs=self.codecs) if captures else None
+        # the expert bank are built, when the device holds both; their results reach the sinks in capture
+        # order before any expert.
+        core = (encoding.CoreEncodes(captures, self.device, codecs=self.codecs,
+                                     reserve=ExpertBank.device_bytes(**routed) if routed else 0)
+                if captures else None)
         del captures
 
         def commit_core():
@@ -704,22 +752,22 @@ class CausalPass:
                                      {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, result.packed, result.metrics)
-        spec = adapter.expert_groups(unit)
         combined = bank = None
-        if spec is None and core is not None:
+        if core is not None and (spec is None or not core.parallel):
             commit_core()
+            core = None
         if spec is not None:
-            journal.progress(phase="routes")
-            try:
-                bank = ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit), width=spec.width,
-                                  experts=spec.count, top_k=spec.top_k, device=self.device,
-                                  input_dtype=spec.input_dtype,
-                                  minimum=self.contract.min_expert_rows if self.outputs else 0)
-            finally:
-                if core is not None:
-                    core.wait()
+            # Nothing runs between the start of the core encodes and this block that could leave them behind.
+            with core if core is not None else contextlib.nullcontext():
+                journal.progress(phase="routes")
+                if core is None:
+                    self._release_cached()
+                bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
+                                  minimum=self.contract.min_expert_rows if self.outputs else 0, **routed)
             if core is not None:
                 commit_core()
+                core = None
+                self._release_cached()
             receipts = list(bank.receipts())
             evidence["routes"] = xxhash.xxh3_128_hexdigest(
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
