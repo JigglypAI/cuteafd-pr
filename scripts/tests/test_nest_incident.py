@@ -173,7 +173,7 @@ def write_segments(directory, rows, size, keep, interrupted):
                 print(json.dumps(dict(rows[i], run=run, sequence=i)), file=stream)
 
 
-@pytest.mark.parametrize("case", ["matched", "truncated", "aborted", "wrong_id", "replaced_run",
+@pytest.mark.parametrize("case", ["matched", "partial_after_close", "truncated", "aborted", "wrong_id", "replaced_run",
                                   "wrong_host", "partial", "rotated", "interrupted", "phase_change"])
 def test_gate_phase_coverage(tmp_path, setup, case):
     save, rows, database = setup
@@ -198,19 +198,21 @@ def test_gate_phase_coverage(tmp_path, setup, case):
     emit(-1, status="interrupted" if case == "aborted" else "closed")
     if case == "truncated":
         marks = marks[:2] + ['{"utc_us":']
+    elif case == "partial_after_close":
+        marks.append('{"utc_us":')
     (run / "phases.jsonl").write_text("".join(marks))
     if case in ("replaced_run", "wrong_host"):
         with pytest.raises(SystemExit) as exc:
             save(run)
         assert exc.value.code == 2
         return
-    journal = FIXTURES / "nest-maxq-mcq-legacy.jsonl" if case == "matched" else None
+    journal = FIXTURES / "nest-maxq-mcq-legacy.jsonl" if case in ("matched", "partial_after_close") else None
     result = incident.replay(save(run, mcq=journal), 5000)
     event, = result["outages"]
     phase = event["phase_match"]
     assert result["gate_run"]["unit"] == UNIT
     assert result["gate_run"]["run"] == identity
-    if case == "matched":
+    if case in ("matched", "partial_after_close"):
         assert event["mcq"]["nearest"]["recovery_minus_event_ns"] == 3893600
         assert phase == {"job_id": 42, "phase": "head_test", "excluded": None}
         assert result["gate_summary"]["outages_with_paired_deltas"] == 1

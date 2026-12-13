@@ -47,7 +47,7 @@ def inspect(markers, timeline, *, expected_host=None):
             closed = True
             if row["status"] not in ("closed", "interrupted") or pending:
                 raise ValueError("invalid gate close marker")
-            if index == len(lines) - 1:
+            if index == len(rows) - 1:
                 status = row["status"]
             continue
         name = row["phase"]
