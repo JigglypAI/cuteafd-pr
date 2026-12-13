@@ -33,7 +33,7 @@ def setup(tmp_path, timeline):
                    (UNIT, SINCE, UNTIL))
         db.commit()
     (tmp_path / "units").write_text("\n".join([UNITS[0], UNITS[-1]]))
-    (tmp_path / "lease").write_text("\n".join(LEASE[:2]))
+    (tmp_path / "lease").write_text("".join(LEASE[:2]))
     rows = list(map(json.loads, timeline.read_text().splitlines()))
     for i, row in enumerate(rows):
         paths = ROWS[0]["cgroups"]
@@ -173,7 +173,8 @@ def write_segments(directory, rows, size, keep, interrupted):
                 print(json.dumps(dict(rows[i], run=run, sequence=i)), file=stream)
 
 
-@pytest.mark.parametrize("case", ["matched", "partial_after_close", "truncated", "aborted", "wrong_id", "replaced_run",
+@pytest.mark.parametrize("case", ["matched", "recorder_error", "partial_after_close",
+                                  "truncated", "aborted", "wrong_id", "replaced_run",
                                   "wrong_host", "partial", "rotated", "interrupted", "phase_change"])
 def test_gate_phase_coverage(tmp_path, setup, case):
     save, rows, database = setup
@@ -198,21 +199,23 @@ def test_gate_phase_coverage(tmp_path, setup, case):
     emit(-1, status="interrupted" if case == "aborted" else "closed")
     if case == "truncated":
         marks = marks[:2] + ['{"utc_us":']
-    elif case == "partial_after_close":
-        marks.append('{"utc_us":')
+    elif case in ("recorder_error", "partial_after_close"):
+        emit(-1, error="stop_timeout")
+        if case == "partial_after_close":
+            marks[-1] = marks[-1][:-3]
     (run / "phases.jsonl").write_text("".join(marks))
     if case in ("replaced_run", "wrong_host"):
         with pytest.raises(SystemExit) as exc:
             save(run)
         assert exc.value.code == 2
         return
-    journal = FIXTURES / "nest-maxq-mcq-legacy.jsonl" if case in ("matched", "partial_after_close") else None
+    journal = FIXTURES / "nest-maxq-mcq-legacy.jsonl" if case == "matched" else None
     result = incident.replay(save(run, mcq=journal), 5000)
     event, = result["outages"]
     phase = event["phase_match"]
     assert result["gate_run"]["unit"] == UNIT
     assert result["gate_run"]["run"] == identity
-    if case in ("matched", "partial_after_close"):
+    if case == "matched":
         assert event["mcq"]["nearest"]["recovery_minus_event_ns"] == 3893600
         assert phase == {"job_id": 42, "phase": "head_test", "excluded": None}
         assert result["gate_summary"]["outages_with_paired_deltas"] == 1
@@ -229,6 +232,10 @@ def test_gate_phase_coverage(tmp_path, setup, case):
             assert phase["excluded"] == "unverified_phase_job"
         else:
             assert phase["excluded"] == "interrupted_gate"
+            if case == "recorder_error":
+                assert result["gate_run"]["status"] == "recorder_error"
+            elif case == "partial_after_close":
+                assert result["gate_run"]["status"] == "interrupted"
 
 
 def test_optional_recorded_control_uses_bundle_bounds(setup, capsys):
@@ -355,3 +362,37 @@ def test_capture_pre_group_span_separately(setup, tmp_path):
     assert 0 < hit["stage_overlap_ns"]["capture_ns"][0] < hit["stages"]["capture_ns"]
     assert hit["stage_overlap_ns"]["first_group_ns"] == [hit["stages"]["first_group_ns"]] * 2
     assert hit["pressure"]["excluded"] == "insufficient_samples"
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_reject_torn_lease_in_capture_and_replay(tmp_path, setup, capsys, cut):
+    _, _, database = setup
+    lease = tmp_path / "lease"
+    original = (FIXTURES / "nest-maxq-13952.log.txt").read_bytes()
+    lease.write_bytes(original[:-cut])
+    args = ["--lease", str(lease), "--units", str(tmp_path / "units"), "--database", str(database),
+            "--since", "2026-12-13T10:15:00Z", "--until", "2026-12-13T10:55:00Z"]
+    with pytest.raises(SystemExit) as exc:
+        incident.main(["capture", str(tmp_path / "bad"), *args])
+    assert exc.value.code == 2
+    assert "unterminated lease record" in capsys.readouterr().err
+    # A bundle captured by the old reader can have a valid manifest for a torn export.
+    lease.write_bytes(original)
+    bundle = tmp_path / "old"
+    assert incident.main(["capture", str(bundle), *args]) == 0
+    (bundle / "lease").write_bytes(original[:-cut])
+    (bundle / "manifest.json").write_text(json.dumps(incident.fingerprints(bundle)))
+    with pytest.raises(SystemExit) as exc:
+        incident.main(["replay", str(bundle)])
+    assert exc.value.code == 2
+    assert "unterminated lease record" in capsys.readouterr().err
+
+
+def test_mismatched_lease_is_inconclusive(tmp_path, setup, capsys):
+    save, _, _ = setup
+    lease = tmp_path / "lease"
+    lease.write_text(lease.read_text().replace("after_ms=85568", "after_ms=855"))
+    assert incident.main(["replay", str(save())]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["lease_verdict"] == "inconclusive"
+    assert result["outages"][0]["clock_mismatch"]

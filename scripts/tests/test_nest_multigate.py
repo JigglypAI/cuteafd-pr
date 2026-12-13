@@ -118,7 +118,7 @@ def test_report_keeps_host_evidence_independent(tmp_path):
     # Use an explicit test window around the actual readings. The retained
     # sample provides no evidence that a real outage occurred at this time.
     lease = []
-    for line, stamp in zip((FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines()[:2],
+    for line, stamp in zip((FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines(keepends=True)[:2],
                            (FIRST - 1000, FIRST + 3999000)):
         fields = line.split(maxsplit=4)
         fields[0] = fields[3] = utc(stamp).isoformat()
@@ -145,7 +145,7 @@ def test_reports_without_cgroups(tmp_path, host_only, controls):
         timeline = tmp_path / "host.jsonl"
         host_rows = [{key: value for key, value in row.items() if key != "cgroups"} for row in ROWS]
         timeline.write_text("".join(json.dumps(row) + "\n" for row in host_rows))
-    lease = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines()
+    lease = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines(keepends=True)
     result = replay.report(lease, [], 5000, timeline_path=timeline,
                            controls_since=utc(0) if controls else None)
     assert result["lease_verdict"] == "wait_exhausted"

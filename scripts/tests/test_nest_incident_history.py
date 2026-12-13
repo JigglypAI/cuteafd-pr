@@ -73,12 +73,19 @@ def test_recording_without_journal_or_continuous_baseline(tmp_path, earlier):
             incident.replay(bundle, 5000, control_window=True)
 
 
-@pytest.mark.parametrize("line", ["", LEASE[0], "\n".join(LEASE[:2]), PRIOR.read_text().replace("18:", "20:"),
+@pytest.mark.parametrize("line", ["", LEASE[0], "".join(LEASE[:2]), PRIOR.read_text().replace("18:", "20:"),
                                   PRIOR.read_text().replace("18:", "20:", 1)])
 def test_reject_invalid_prior_recovery(tmp_path, line):
     path = tmp_path / "earlier"
     path.write_text(line)
     with pytest.raises(ValueError, match="prior recovery"):
+        incident.prior_recovery(path, incident.timestamp(SINCE))
+
+
+def test_torn_prior_recovery(tmp_path):
+    path = tmp_path / "prior"
+    path.write_bytes(PRIOR.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="unterminated lease record"):
         incident.prior_recovery(path, incident.timestamp(SINCE))
 
 

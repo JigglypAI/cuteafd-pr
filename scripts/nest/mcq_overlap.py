@@ -146,7 +146,7 @@ def main():
     parser.add_argument("journal", type=Path)
     args = parser.parse_args()
     try:
-        with args.lease.open() as lease, args.journal.open() as journal:
+        with args.lease.open(newline="") as lease, args.journal.open() as journal:
             print(json.dumps(report(lease, journal), indent=2))
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
         parser.error(str(error))

@@ -15,8 +15,9 @@ the wait verdict or creates an outage. Jobs overlapping the recording
 without journal records are reported even when the export is empty.
 A matching job header plus a cpu-gate startup marker in the first 128 KiB
 confirms a gate ran in the job, not when individual test phases ran.
-Alternatively, --gate-run takes a stopped recording containing phases.jsonl
-and the timeline/ rotation directory from one CPU gate. Replay requires
+Alternatively, --gate-run accepts archived experimental PSI recorder runs
+containing phases.jsonl and the timeline/ rotation directory. Current
+cpu-gate job logs do not contain this format. Replay requires
 both windows to fit within one complete phase of the recorded job.
 Optionally include a finished maxq MCQ events.jsonl from the same period.
 Only group identifiers, seal ordinals, line numbers and timings are saved. Replay
@@ -103,7 +104,8 @@ def fingerprints(directory):
 
 
 def prior_recovery(path, since):
-    lines = path.read_text().splitlines()
+    with path.open(newline="") as stream:
+        lines = list(stream)
     if len(lines) != 1:
         raise ValueError("expected one prior recovery line")
     _, end, _, _ = next(lease.outages(lines))
@@ -134,7 +136,7 @@ def capture(args):
             shutil.copyfile(source, directory / name)
     with (directory / "units").open() as stream:
         names = {row[0] for row in lease.unit_windows(stream)}
-    with (directory / "lease").open() as stream:
+    with (directory / "lease").open(newline="") as stream:
         for start, end, _, _ in lease.outages(stream):
             if (end or start) < args.since or (end or start) >= args.until:
                 raise ValueError("lease evidence outside requested history")
@@ -332,7 +334,7 @@ def replay(directory, wait_ms, *, control_window=False):
     prior = directory / "prior-recovery"
     since = timestamp(evidence["since"])
     earlier = prior_recovery(prior, since) if prior.exists() else None
-    with (directory / "lease").open() as stream:
+    with (directory / "lease").open(newline="") as stream:
         report = lease.report(stream, units, wait_ms, timeline_path=timeline if timeline.exists() else None,
                               controls_since=since, control_window=control_window, prior_recovery=earlier,
                               controls_until=timestamp(evidence["until"]) if control_window else None)
@@ -358,7 +360,7 @@ def main(argv=None):
     save.add_argument("--mcq-events", type=Path)
     source = save.add_mutually_exclusive_group()
     source.add_argument("--timeline", type=Path)
-    source.add_argument("--gate-run", type=Path)
+    source.add_argument("--gate-run", type=Path, help="archived PSI recorder directory with phases.jsonl")
     for name in ("since", "until"):
         save.add_argument("--" + name, type=lease.parse_controls_since, required=True)
     read = commands.add_parser("replay")

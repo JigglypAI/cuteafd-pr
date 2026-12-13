@@ -7,6 +7,8 @@ include whole jobs. Use the following additional journalctl arguments.
   -q --user -g peerswarm-cuteafd -o json --output-fields=USER_UNIT,CPU_USAGE_NSEC,MEMORY_PEAK,MESSAGE_ID,_HOSTNAME,_SOURCE_REALTIME_TIMESTAMP
 
 Run lease_recovery.py lease.log units.jsonl [--job-log PATH ...].
+Preserve the final newline on every journalctl lease record. A torn
+after_ms can look like a valid shorter duration.
 Optionally add --pressure-timeline PATH from a maxq PSI capture for
 host stall percentages over measured intervals and uncovered UTC ranges.
 Pass the whole directory for rotated recordings. Incomplete tail records
@@ -37,8 +39,10 @@ Without a timeline, --controls-since audits window and job eligibility
 only. control_summary.timeline_samples is null for absent input and zero
 for an empty file. Exclusion reasons may overlap. Only comparable metrics
 have deltas. These comparisons cannot establish causation or host health.
-Exit 0 for measured lapses shorter than the wait with none open, 1 for any
-overrun, 2 for inconclusive evidence or invalid input. This tests the lease
+Exit 0 for measured lapses shorter than the wait with none open, 1 for a
+confirmed overrun, 2 for inconclusive evidence or invalid input. A clock
+mismatch cannot establish either result for that lapse. An independent
+confirmed overrun still exhausts the wait. This tests the lease
 budget only. A read can still fail or exhaust its budget before recovery.
 after_ms starts at detection. Lease expiry and read failures may precede the
 reported start by about one lease period (default 2 s). No margin is added.
@@ -83,6 +87,8 @@ def outages(lines, *, include_detection=False):
     pending = None
     previous = None
     for index, line in enumerate(lines):
+        if not line.endswith("\n"):
+            raise ValueError(f"unterminated lease record at line {index + 1}")
         stamp, host, process, message = line.split(maxsplit=3)
         when = parse_timestamp(stamp)
         if host != "maxq" or not re.fullmatch(r"sparknestd\[\d+\]:", process) or when.tzinfo is None:
@@ -303,7 +309,7 @@ def report(lease, units, wait_ms, logs=(), timeline_path=None, controls_since=No
                     control["paired_psi"] = pressure_timeline.summarize(
                         timeline, left, right, groups=groups
                     ) if left else None
-        if elapsed is not None and elapsed >= wait_ms:
+        if elapsed is not None and elapsed >= wait_ms and not diagnostics.get("clock_mismatch"):
             exceeded = True
         events.append({
             "start": start.isoformat() if start else None,
@@ -315,7 +321,7 @@ def report(lease, units, wait_ms, logs=(), timeline_path=None, controls_since=No
     verdict = "inconclusive"
     if exceeded:
         verdict = "wait_exhausted"
-    elif events and all(event["after_ms"] is not None for event in events):
+    elif events and all(event["after_ms"] is not None and not event.get("clock_mismatch") for event in events):
         verdict = "within_wait"
     result = {
         "lease_verdict": verdict, "wait_ms": wait_ms,
@@ -359,7 +365,7 @@ def main():
     parser.add_argument("--controls-until", type=parse_controls_since, metavar="ISO_TIMESTAMP")
     args = parser.parse_args()
     try:
-        with args.lease.open() as lease, args.units.open() as units:
+        with args.lease.open(newline="") as lease, args.units.open() as units:
             result = report(lease, units, args.wait_ms, args.job_log, args.pressure_timeline, args.controls_since,
                             control_window=args.control_window, controls_until=args.controls_until)
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:

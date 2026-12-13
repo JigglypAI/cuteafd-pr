@@ -7,7 +7,7 @@ import pytest
 from scripts.nest import lease_recovery as replay
 
 FIXTURES = Path(__file__).with_name("fixtures")
-LEASE = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines()
+LEASE = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines(keepends=True)
 UNITS = (FIXTURES / "nest-maxq-units.jsonl").read_text().splitlines()
 
 
@@ -56,7 +56,7 @@ def test_job_pressure(tmp_path):
 
 
 def test_delayed_journal_and_tracing():
-    lines = (FIXTURES / "nest-maxq-delayed.log.txt").read_text().splitlines()
+    lines = (FIXTURES / "nest-maxq-delayed.log.txt").read_text().splitlines(keepends=True)
     stalled, delayed = replay.report(lines, UNITS, 5000)["outages"]
     assert stalled["start"] == "2026-12-12T04:18:41.836763+00:00"
     assert stalled["end"] == "2026-12-12T04:21:59.979763+00:00"
@@ -130,7 +130,7 @@ def test_bad_gate_logs(tmp_path):
 @pytest.mark.parametrize("lines,wait,code", [(LEASE, 120000, 0), (LEASE, 5000, 1), (LEASE[:1], 5000, 2), (LEASE[1:2], 5000, 1)])
 def test_exit_codes(monkeypatch, tmp_path, lines, wait, code):
     lease = tmp_path / "lease.log"
-    lease.write_text("\n".join(lines))
+    lease.write_text("".join(lines))
     monkeypatch.setattr("sys.argv", [
         "lease_recovery.py", str(lease), str(FIXTURES / "nest-maxq-units.jsonl"), "--wait-ms", str(wait),
     ])
@@ -190,3 +190,31 @@ def test_finish_rank():
     assert replay.finish_rank((1, "failure_result")) > replay.finish_rank((2, "process_exit"))
     assert replay.finish_rank((2, "failure_result")) > replay.finish_rank((1, "stopped"))
     assert replay.finish_rank((2, "stopped")) > replay.finish_rank((1, "failure_result"))
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+@pytest.mark.parametrize("recovery_only", [False, True])
+def test_cli_rejects_torn_duration(tmp_path, monkeypatch, capsys, cut, recovery_only):
+    lease = tmp_path / "lease"
+    rows = (FIXTURES / "nest-maxq-13952.log.txt").read_bytes().splitlines(keepends=True)
+    lease.write_bytes((rows[-1] if recovery_only else b"".join(rows))[:-cut])
+    monkeypatch.setattr("sys.argv", ["lease_recovery.py", str(lease), str(FIXTURES / "nest-maxq-units.jsonl")])
+    with pytest.raises(SystemExit) as exc:
+        replay.main()
+    assert exc.value.code == 2
+    assert "unterminated lease record" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("wait", [500, 5000])
+def test_cli_mismatched_duration(tmp_path, monkeypatch, capsys, wait):
+    lease = tmp_path / "lease"
+    text = (FIXTURES / "nest-maxq-13952.log.txt").read_text()
+    lease.write_text(text.replace("after_ms=5844", "after_ms=584"))
+    monkeypatch.setattr("sys.argv", ["lease_recovery.py", str(lease), str(FIXTURES / "nest-maxq-units.jsonl"),
+                                     "--wait-ms", str(wait)])
+    assert replay.main() == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["lease_verdict"] == "inconclusive"
+    assert result["outages"][0]["clock_mismatch"]
+    mixed = LEASE + lease.read_text().splitlines(keepends=True)
+    assert replay.report(mixed, [], wait)["lease_verdict"] == "wait_exhausted"

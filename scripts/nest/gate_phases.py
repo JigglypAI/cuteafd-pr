@@ -1,4 +1,7 @@
-"""Match retained CPU gate phases with a stopped maxq PSI recording."""
+"""Read archived phases.jsonl from the experimental PSI recorder.
+
+This is a separate format from the cpu-gate begin/end job log.
+"""
 import json
 import re
 from datetime import datetime, timezone
@@ -9,8 +12,16 @@ from . import pressure_timeline as psi
 
 def inspect(markers, timeline, *, expected_host=None):
     """Read only newline-terminated markers. Never infer a missing endpoint."""
-    lines = markers.read_bytes().splitlines(keepends=True)
-    rows = [json.loads(line) for line in lines if line.endswith(b"\n")]
+    # The gate writes status before joining the recorder. A trailing
+    # fragment may hide stop_timeout or a worker exception even after close.
+    rows = []
+    torn = False
+    with markers.open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                torn = True
+                break
+            rows.append(json.loads(line))
     if not rows or not all(isinstance(row, dict) for row in rows):
         raise ValueError("missing gate phase evidence")
     identity = rows[0]
@@ -47,7 +58,7 @@ def inspect(markers, timeline, *, expected_host=None):
             closed = True
             if row["status"] not in ("closed", "interrupted") or pending:
                 raise ValueError("invalid gate close marker")
-            if index == len(rows) - 1:
+            if index == len(rows) - 1 and not torn:
                 status = row["status"]
             continue
         name = row["phase"]

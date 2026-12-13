@@ -7,13 +7,13 @@ import pytest
 from scripts.nest import mcq_overlap as mcq
 
 FIXTURES = Path(__file__).with_name("fixtures")
-LEASE = (FIXTURES / "nest-maxq-mcq.log.txt").read_text().splitlines()
+LEASE = (FIXTURES / "nest-maxq-mcq.log.txt").read_text().splitlines(keepends=True)
 GROUPS = (FIXTURES / "nest-maxq-mcq.jsonl").read_text().splitlines()
 LEGACY = (FIXTURES / "nest-maxq-mcq-legacy.jsonl").read_text().splitlines()
 
 
 def test_close_completion_is_not_timing_evidence():
-    lease = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines()
+    lease = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines(keepends=True)
     result = mcq.report(lease, LEGACY)
     assert result["groups"] == result["untimed_groups"] == 1
     first = result["outages"][0]

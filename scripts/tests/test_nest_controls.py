@@ -8,7 +8,7 @@ import pytest
 from scripts.nest import lease_recovery as replay
 
 FIXTURES = Path(__file__).with_name("fixtures")
-LEASE = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines()
+LEASE = (FIXTURES / "nest-maxq-lease.log.txt").read_text().splitlines(keepends=True)
 UNITS = (FIXTURES / "nest-maxq-units.jsonl").read_text().splitlines()
 SINCE = datetime.fromisoformat("2026-12-12T07:00:00+00:00")
 START = datetime.fromisoformat("2026-12-12T07:05:36.549537+00:00")
@@ -158,7 +158,7 @@ def test_cli_timezone(tmp_path, lines, since):
     import sys
 
     lease = tmp_path / "lease.log"
-    lease.write_text("\n".join(lines))
+    lease.write_text("".join(lines))
     result = subprocess.run([
         sys.executable, "-I", replay.__file__, str(lease), str(FIXTURES / "nest-maxq-units.jsonl"),
         "--controls-since", since,
