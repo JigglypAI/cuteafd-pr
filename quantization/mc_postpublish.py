@@ -17,6 +17,7 @@ import shlex
 import stat
 import subprocess
 import socket
+from functools import cache
 import tempfile
 import time
 import tomllib
@@ -554,7 +555,21 @@ def trusted_sparknest_mount(fd):
     return False
 
 
-def sparknest_backing(target, visible):
+def local_sparknest_node():
+    try:
+        raw = subprocess.run(['nest', 'status', '--json'], capture_output=True, check=True, timeout=10).stdout
+        status = json.loads(raw)
+        node = status['me']
+        if (type(node) is int and node >= 0 and status['mountpoint'] == '/mnt/sparknest'
+                and [row['name'] for row in status['nodes'] if type(row['node']) is int and row['node'] == node]
+                == [socket.gethostname()]):
+            return node
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError('cannot verify local SparkNest node') from exc
+    raise ValueError('invalid local SparkNest node')
+
+
+def sparknest_backing(target, visible, local_node):
     # O_PATH avoids starting a payload read. Follow the pinned proc link
     # because fgetxattr itself does not accept O_PATH descriptors.
     fd = os.open(target, os.O_PATH | os.O_NOFOLLOW)
@@ -567,10 +582,10 @@ def sparknest_backing(target, visible):
         raise ValueError('cannot verify SparkNest backing: ' + str(target)) from exc
     finally:
         os.close(fd)
-    keys = ('file_id', 'generation', 'size', 'st_dev', 'st_ino', 'st_nlink')
+    keys = ('node', 'file_id', 'generation', 'size', 'st_dev', 'st_ino', 'st_nlink')
     if (not isinstance(evidence, dict)
             or any(type(evidence.get(k)) is not int or evidence[k] < 0 for k in keys)
-            or not evidence['generation'] or (evidence['file_id'], evidence['size']) != visible[1:3]):
+            or evidence['node'] != local_node() or not evidence['generation'] or (evidence['file_id'], evidence['size']) != visible[1:3]):
         raise ValueError('invalid SparkNest backing evidence: ' + str(target))
     return {key: evidence[key] for key in keys}
 
@@ -581,7 +596,7 @@ class PublishedLink(NamedTuple):
     backing: dict | None
 
 
-def published_link(blob, entry, source_state):
+def published_link(blob, entry, source_state, local_node):
     target = blob.resolve(strict=True)
     if target != blob:
         # HF shared blobs use the Xet hash, which can differ from the LFS OID.
@@ -598,7 +613,7 @@ def published_link(blob, entry, source_state):
         raise ValueError('SparkNest snapshot does not retain verified blob: ' + str(entry))
     if target == blob and source_state == visible:
         return PublishedLink(target, visible, None)
-    backing = sparknest_backing(target, visible)
+    backing = sparknest_backing(target, visible, local_node)
     if ((backing['st_dev'], backing['st_ino'], backing['size'], backing['st_nlink'])
             != (*source_state[:3], source_state[-1])):
         raise ValueError('package file lacks its verified surviving SparkNest hard link: ' + str(entry))
@@ -663,6 +678,8 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
     # The Hub's generated attributes are staged from outside the MCQ package.
     if '.gitattributes' not in expected or set(files) != expected - {'.gitattributes'} or set(published) != expected or not files:
         raise ValueError('scratch package or published snapshot inventory differs')
+    # Resolve the daemon once per inventory pass, only for FUSE evidence.
+    local_node = cache(local_sparknest_node)
     witnessed = {}
     inodes = {}
     for name, row in staged['files'].items():
@@ -687,9 +704,9 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
         if (before[:4] != (row['device'], row['inode'], row['bytes'], row['mtime_ns'])
                 or (name in files and (row.get('validated_source') != str(source) or before[-1] < 2))):
             raise ValueError('package file lacks its verified surviving SparkNest hard link: ' + name)
-        link = published_link(blob, published[name], before)
+        link = published_link(blob, published[name], before, local_node)
         if (sha256_file(source) != row['sha256'] or file_state(source) != before
-                or published_link(blob, published[name], before) != link):
+                or published_link(blob, published[name], before, local_node) != link):
             raise ValueError('package or published payload changed: ' + name)
         if name in files:
             inodes.setdefault(before[:2], []).append(name)
@@ -699,11 +716,12 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
             raise ValueError('cleanup would remove the last package inode link')
 
     def recheck():
+        local_node.cache_clear()
         if regular_inventory(root) != files or regular_inventory(snapshot, snapshot=True) != published:
             raise ValueError('scratch inventory changed during cleanup preflight')
         for name, witness in witnessed.items():
             if (file_state(witness['source']) != witness['state']
-                    or published_link(witness['blob'], published[name], witness['state']) != witness['link']):
+                    or published_link(witness['blob'], published[name], witness['state'], local_node) != witness['link']):
                 raise ValueError('scratch inode changed during cleanup preflight: ' + name)
         for proof in proofs.values():
             if sha256_file(proof['path']) != proof['sha256']:
