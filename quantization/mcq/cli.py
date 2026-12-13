@@ -22,6 +22,7 @@ forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, fields
 import json
 import os
@@ -34,6 +35,7 @@ import tomllib
 
 from . import naming, postpublish_inputs, publish as publishing
 import hub_lfs
+from mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
 
@@ -359,12 +361,41 @@ def _reply_ref(adapter_class, source, records, manifest, root, *, device, store)
                             dataset=manifest["dataset"], device=device, store=store)
 
 
+@contextmanager
+def _output_fence(output):
+    """Fence flat and named packages through journal close or verification.
+
+    Lock existing directories immediately. Invalid pilots must never create
+    output, so acquire any missing locks at first access after preflight.
+    """
+    output = output.resolve()
+    with ExitStack() as locks:
+        checks = {}
+
+        def acquire(*, existing_only=False, create=False):
+            for path in (output.parent, output):
+                if path in checks:
+                    checks[path]()
+                elif not existing_only or path.exists():
+                    if create:
+                        path.mkdir(parents=True, exist_ok=True)
+                    checks[path] = locks.enter_context(package_fence(path))
+
+        acquire(existing_only=True)
+        yield acquire
+
+
 def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None,
         reply_ref_store=None):
     """Run or resume the causal pass; a complete pass ends with every package's metadata.
 
     One pass writes one package per recipe codebook from the same calibration. A complete MC pass
     first runs the reply-reference pre-stage; pilots and plain packages skip it."""
+    with _output_fence(recipe.output) as acquire:
+        return _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_ref_store, acquire)
+
+
+def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_ref_store, acquire):
     import torch
     from . import adapters, calibrate, encode, journal as journaling, profiles, writer
     root = Path(root).resolve()
@@ -391,7 +422,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
                       recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit())
-    recipe.output.mkdir(parents=True, exist_ok=True)
+    acquire(create=True)
     files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter, codecs[row.codebook].codebook,
@@ -445,6 +476,11 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
     format, source bytes, the golden decode and, with ``planner``, the real loader: on all four MC
     views, or once on a plain package (whose native bytes are always compared exhaustively). The
     report goes to the package's receipt root, ``RUN_ROOT/packages/<name>/verification.json``."""
+    with _output_fence(recipe.output) as acquire:
+        return _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire)
+
+
+def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire):
     import torch
     from . import adapters, encode, journal as journaling, verify as verifying
     root = Path(root).resolve()
@@ -459,6 +495,7 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
     records, _ = _records(root, recipe, "heldout")
     probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
     probe = adapter_class(source, probes, units=subject.preflight_units(), **options)
+    acquire()
     output = package.output
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,

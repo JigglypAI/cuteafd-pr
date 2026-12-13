@@ -58,19 +58,36 @@ def fsync_directory(path):
         os.close(descriptor)
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, timing=None):
+    """Optionally measure each stage of the durable write with a monotonic clock."""
     path = Path(path)
+    if timing is not None:
+        started = time.monotonic_ns()
     descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w") as file:
+            if timing is not None:
+                opened = time.monotonic_ns()
             file.write(canonical(value) + "\n")
             file.flush()
+            if timing is not None:
+                flushed = time.monotonic_ns()
             os.fsync(file.fileno())
+            if timing is not None:
+                synced = time.monotonic_ns()
         os.replace(temporary, path)
+        if timing is not None:
+            replaced = time.monotonic_ns()
         fsync_directory(path.parent)
+        if timing is not None:
+            durable = time.monotonic_ns()
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    if timing is not None:
+        timing.update(create_ns=opened - started, write_flush_ns=flushed - opened,
+                      file_sync_ns=synced - flushed, close_replace_ns=replaced - synced,
+                      directory_sync_ns=durable - replaced, cleanup_ns=time.monotonic_ns() - durable)
 
 
 def tensor_bytes(tensor):
@@ -717,7 +734,10 @@ class Journal:
         """Update progress.json (phase, unit, groups done, ETA) and tell the watchdog work advanced."""
         self._progress.update(fields)
         self._beat = time.monotonic()
-        atomic_json(self.root / "progress.json", dict(self._progress, time=time.time()))
+        started_at = time.time()
+        timing = dict(started_at=started_at)
+        atomic_json(self.root / "progress.json", dict(self._progress, time=started_at), timing=timing)
+        return timing
 
     def stall(self, now=None):
         """``None``, ``"alert"`` (phase-aware stall) or ``"stop"`` (30 minutes without progress)."""
