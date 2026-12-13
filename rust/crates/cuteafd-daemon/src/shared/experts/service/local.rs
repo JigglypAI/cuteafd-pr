@@ -773,7 +773,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let catalog = experts.catalog().context("Ergo Spark experts need their catalog")?;
         let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
         config.ergo_replies = Some(cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve(
-            cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some()))?);
+            cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some(),
+                config.world))?);
     } else {
         cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     }

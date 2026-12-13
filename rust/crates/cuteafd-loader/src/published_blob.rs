@@ -9,6 +9,7 @@ fn is_sha256(id: &str) -> bool {
 
 /// A store directory must be a real directory: a symlinked one would resolve a blob name in
 /// some other place.
+/// Known limit (agy #22800): a directory swapped for a link after this check is not caught.
 fn store_dir(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir).with_context(|| format!("store directory {}", dir.display()))?;
     ensure!(meta.is_dir(), "{} is not a real store directory", dir.display());

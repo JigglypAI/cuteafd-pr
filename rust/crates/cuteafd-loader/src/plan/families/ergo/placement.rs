@@ -180,7 +180,7 @@ pub(super) fn layout(
         transform: opts.spark_reply_transform,
         experts: native,
         sidecar: replies::has_sidecar(input.checkpoint()),
-        spark_exl3: cuteafd_core::ergo_spark_exl3_mode(),
+        spark_exl3: replies::spark_backend(cuteafd_core::ergo_spark_exl3_mode(), native, effective_ranks),
     }) {
         Ok(phases) => phases,
         Err(refusal) => return refused(report, format!("Ergo Spark replies refused: {refusal}"),

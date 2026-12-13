@@ -158,7 +158,7 @@ pub struct ReplyInputs {
     pub experts: super::NativeSparkFormat,
     /// The package's manifest has a `reply_ref` sidecar entry.
     pub sidecar: bool,
-    /// The EXL3 Spark backend (`ERGO_SPARK_EXL3`), which owns the reply writers.
+    /// The EXL3 Spark backend that serves this world ([`spark_backend`]): it owns the reply writers.
     pub spark_exl3: cuteafd_core::ErgoSparkExl3Mode,
 }
 
@@ -166,14 +166,25 @@ impl ReplyInputs {
     /// The process's forwarded selection (`SPARK_PREFILL_REPLY_FORMAT`,
     /// `SPARK_DECODE_REPLY_FORMAT`, `SPARK_REPLY_TRANSFORM`) for a checkpoint whose
     /// experts are `experts`; `sidecar` is whether its opened view has a `reply_ref` entry.
-    pub fn requested(experts: super::NativeSparkFormat, sidecar: bool) -> Self {
+    pub fn requested(experts: super::NativeSparkFormat, sidecar: bool, world: usize) -> Self {
         Self {
             formats: cuteafd_core::spark_reply::requested(),
             transform: cuteafd_core::spark_reply::requested_transform(),
             experts,
             sidecar,
-            spark_exl3: cuteafd_core::ergo_spark_exl3_mode(),
+            spark_exl3: spark_backend(cuteafd_core::ergo_spark_exl3_mode(), experts, world),
         }
+    }
+}
+
+/// The backend that writes the replies of `world` Spark ranks when `ERGO_SPARK_EXL3` is
+/// `selected`: grouped serves EXL3 TP6 only, so anything else replies from the rank path (an
+/// explicit grouped selection there is refused as such by `ErgoSparkExl3Mode::validate_ergo`).
+pub fn spark_backend(selected: cuteafd_core::ErgoSparkExl3Mode, experts: super::NativeSparkFormat, world: usize)
+    -> cuteafd_core::ErgoSparkExl3Mode {
+    match selected.validate_ergo(experts == super::NativeSparkFormat::Exl3, world) {
+        Ok(()) => selected,
+        Err(_) => cuteafd_core::ErgoSparkExl3Mode::Rank,
     }
 }
 
@@ -243,7 +254,7 @@ mod tests {
     /// The plain (transform `off`) resolution of `formats` on `experts`.
     fn plain(formats: SparkReplyFormats, experts: NativeSparkFormat) -> (PartialFormat, PartialFormat) {
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
-            formats, transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, experts, sidecar: false, spark_exl3: Default::default(),
+            formats, transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, experts, sidecar: false, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         }).unwrap();
         assert!(!phases.reference());
         (phases.prefill.format, phases.decode.format)
@@ -300,7 +311,7 @@ mod tests {
         use cuteafd_core::spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T};
         use SparkReplyFormat::*;
         let at = |prefill: Option<SparkReplyFormat>, decode: Option<SparkReplyFormat>, transform, experts, sidecar| {
-            ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar, spark_exl3: Default::default() })
+            ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank })
         };
         let (exl3, mxfp4) = (NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4);
         // off: today's plain behaviour everywhere, plain i6 on EXL3 in both phases.
@@ -346,6 +357,18 @@ mod tests {
         }
     }
 
+    /// Grouped serves EXL3 TP6 only: every other world, and MXFP4, keeps the rank writers.
+    #[test]
+    fn only_exl3_tp6_replies_come_from_the_grouped_backend() {
+        use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
+        for world in 0..=8 {
+            let grouped = if world == 6 { Grouped } else { Rank };
+            assert_eq!(spark_backend(Grouped, NativeSparkFormat::Exl3, world), grouped, "TP{world}");
+            assert_eq!(spark_backend(Grouped, NativeSparkFormat::Mxfp4, world), Rank, "TP{world}");
+            assert_eq!(spark_backend(Rank, NativeSparkFormat::Exl3, world), Rank, "TP{world}");
+        }
+    }
+
     /// The grouped EXL3 backend writes plain bf16, nvfp4, fp8 and i8 only: i6 in either phase
     /// and every transform are refused before a byte of weights is read. MXFP4 ignores the key.
     #[test]
@@ -379,7 +402,7 @@ mod tests {
         let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
             formats: i8, transform: T::Mean, experts: NativeSparkFormat::Exl3, sidecar: true,
-            spark_exl3: Default::default() }).unwrap();
+            spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
         assert_eq!((phases.phase(true).record_bytes(8192), phases.phase(false).record_bytes(8192)), (8592, 8576));
         assert_eq!(PhaseWire { format: PartialFormat::I6, reference: true }.record_bytes(8192), 6416);
         assert_eq!(PhaseWire::plain(PartialFormat::I6).record_bytes(8192), 6416);

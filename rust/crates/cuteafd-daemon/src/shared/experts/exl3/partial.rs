@@ -820,7 +820,7 @@ mod tests {
             transform,
             experts: NativeSparkFormat::Exl3,
             sidecar: true,
-            spark_exl3: Default::default(),
+            spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         });
         let policy = resolve(SparkReplyTransform::Off)?;
         let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);

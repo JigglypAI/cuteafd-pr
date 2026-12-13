@@ -341,6 +341,27 @@ where
     Ok(vec![workspace; world])
 }
 
+/// Adds the reply reference's owners (RFC #573 §6) to each rank's expected receipt: the resident
+/// direction table the referenced writer reads, and the pinned arena the coordinator reads it
+/// from, which a worker still holds when it reports. Both grow with the served layers, unlike
+/// the execution owners; without a referenced phase neither exists.
+fn add_reply_ref_owners(
+    owners: &mut [cuteafd_core::expert_geometry::SparkWorkspaceBytes],
+    policy: ErgoPhases,
+    spark_layers: usize,
+) -> Result<()> {
+    let Some(reply_ref) = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, owners.len())? else {
+        return Ok(());
+    };
+    let layers = u64::try_from(spark_layers)?;
+    let (table, arena) = (reply_ref.q(layers)?, reply_ref.arena(layers)?);
+    for owner in owners {
+        owner.device_bytes = owner.device_bytes.checked_add(table).context("Ergo Spark receipt overflow")?;
+        owner.pinned_bytes = owner.pinned_bytes.checked_add(arena).context("Ergo Spark pinned receipt overflow")?;
+    }
+    Ok(())
+}
+
 /// Header-derived Spark admission of an admitted Ergo fit, up to the workers'
 /// validated reports and before any transport: every worker receives its
 /// selection, loads, builds its owners and reports. serve-ergo and the CPU
@@ -378,12 +399,13 @@ pub(super) fn admit_spark(
         1,
         executions.clone(),
     )?;
-    let execution_owners = resolve_spark_execution_owners(
+    let mut execution_owners = resolve_spark_execution_owners(
         is_exl3,
         exl3_mode,
         peers.len(),
         &executions,
     )?;
+    add_reply_ref_owners(&mut execution_owners, policy, spark.spark_layers.len())?;
     let view = input
         .checkpoint()
         .view
@@ -413,8 +435,9 @@ pub(super) fn admit_spark(
 pub(super) fn reply_phases(
     checkpoint: &cuteafd_loader::plan::Checkpoint,
     native: cuteafd_loader::families::ergo::NativeSparkFormat,
+    world: usize,
 ) -> Result<ErgoPhases> {
-    let phases = ErgoPartialPolicy::resolve(ReplyInputs::requested(native, replies::has_sidecar(checkpoint)))?;
+    let phases = ErgoPartialPolicy::resolve(ReplyInputs::requested(native, replies::has_sidecar(checkpoint), world))?;
     if phases.reference() {
         tracing::info!(target: "cuteafd::spark_reply", transform = %cuteafd_core::spark_reply::requested_transform(),
             prefill = %cuteafd_core::SparkReplyFormat::from(phases.prefill.format),
@@ -675,7 +698,7 @@ pub(super) fn with_runtime<T>(
         anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
     let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = reply_phases(checkpoint, native)?;
+    let policy = reply_phases(checkpoint, native, req.peers.len())?;
     ensure!(
         !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"

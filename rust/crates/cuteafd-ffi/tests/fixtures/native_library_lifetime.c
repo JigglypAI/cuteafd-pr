@@ -123,6 +123,8 @@ enum { FIXTURE_PROGRAM_CAPACITY = 16384 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
 static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
 static uint32_t draft_program_count;
+/* A launch of this program only writes `floats` ones through pointer `pointer`. */
+static struct { uint32_t pointer, floats; } program_fills[FIXTURE_PROGRAM_CAPACITY];
 /* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
 static int record_program_loads;
 static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
@@ -168,6 +170,7 @@ int fixture_register_program(uint32_t index, const char *name, uint32_t pointers
     struct fixture_program_info *info = &draft_programs[index];
     memset(info, 0, sizeof(*info));
     memset(&program_replies[index], 0, sizeof(program_replies[index]));
+    program_fills[index].floats = 0;
     program_load_fail_status[index] = 0;
     program_load_fail_device[index] = -1;
     memcpy(info->name, name, strlen(name));
@@ -205,8 +208,20 @@ int fixture_register_reply(uint32_t index, uint32_t ready, char dispatch_event) 
     program_replies[index].event = dispatch_event;
     return 0;
 }
+int fixture_fill_on_launch(uint32_t index, uint32_t pointer, uint32_t floats) {
+    if (index >= draft_program_count || pointer >= draft_programs[index].pointers || !floats) return 1;
+    program_fills[index].pointer = pointer;
+    program_fills[index].floats = floats;
+    return 0;
+}
 int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *scalars, void *stream) {
     (void)stream;
+    if (index < draft_program_count && program_fills[index].floats) {
+        if (!ptrs || !ptrs[program_fills[index].pointer]) return 1;
+        float *out = ptrs[program_fills[index].pointer];
+        for (uint32_t i = 0; i < program_fills[index].floats; ++i) out[i] = 1.0f;
+        return 0;
+    }
     if (index >= draft_program_count || !program_replies[index].ready || !ptrs || !ptrs[0]
             || !scalars || !scalars[0] || *(uint32_t *)ptrs[0] != program_replies[index].ready) return 1;
     if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {

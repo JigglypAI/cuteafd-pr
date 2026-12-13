@@ -346,8 +346,14 @@ fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
         .and_then(|value| value.get("carveout_pad_bytes"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // The receipt is taken while the startup reply-ref arena is still pinned; the arena is
+    // released once read, so it is no steady owner (its own row reports it while it lives).
+    let startup_arena = report.runtime.detail.allocations.iter()
+        .filter(|owner| owner.space == "pinned"
+            && owner.scope == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF)
+        .map(|owner| owner.bytes).sum::<u64>();
     let workspace = report.runtime.workspace_bytes
-        .saturating_add(report.runtime.pinned_workspace_bytes)
+        .saturating_add(report.runtime.pinned_workspace_bytes.saturating_sub(startup_arena))
         .saturating_add(report.mapped_ring_bytes)
         .saturating_add(report.host_exchange_bytes)
         .saturating_add(report.row_indices_bytes)
@@ -1820,6 +1826,16 @@ mod tests {
         let sample = row("spark2", Some(170), &owners, None, json!({}), None);
         assert_eq!(sample["charged_bytes"], 171);
         assert_eq!(sample["delta_vs_measured"], -1);
+        // A receipt taken while the startup reply-ref arena is pinned: the arena is released
+        // once read, so the steady owners are unchanged; a resident pinned owner still counts.
+        let mut referenced = report.clone();
+        let mut arena = term("pinned", 400);
+        arena.scope = cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF.into();
+        referenced.runtime.pinned_workspace_bytes += 400;
+        referenced.runtime.detail.allocations.push(arena);
+        assert_eq!(spark_owners(&referenced).workspace_bytes, 71);
+        referenced.runtime.pinned_workspace_bytes += 5;
+        assert_eq!(spark_owners(&referenced).workspace_bytes, 76);
     }
 
     #[test]

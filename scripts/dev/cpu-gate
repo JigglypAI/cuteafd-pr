@@ -386,6 +386,9 @@ FULL_TESTS = (
     'plan::tests::v41_32gib_counts_share_pool_and_local_layer_admission',
     # Four child-process expertd workers load and admit the 50-layer witness selection (#1521).
     'families::ergo::serve::dry_run_tests::ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu',
+    # Six child-process expertd workers per case: 14 reply modes, and the card's 63 Spark layers (#573).
+    'families::ergo::serve::dry_run_tests::ergo_exl3_every_reply_mode_matches_the_workers_workspace_receipt_on_cpu',
+    'families::ergo::serve::dry_run_tests::ergo_exl3_card_with_referenced_replies_admits_on_cpu',
     # Heavy full-checkpoint / THP sweeps demoted to full tier (#538); compact unit checks stay in merge.
     'families::kimi_k3::admission::tests::installed_single_owner_planner_and_runtime_remaining_kv_match',
     'families::step5::execution::tests::planned_arena_charges_equal_the_served_arenas_and_single_tails',

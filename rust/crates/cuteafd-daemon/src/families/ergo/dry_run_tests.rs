@@ -20,13 +20,14 @@ use cuteafd_ffi::{ergo::PartialFormat, native_library_lifetime_fixture::Fixture}
 use std::{net::SocketAddr, path::Path, process::Command};
 
 const CHILD: &str = "CUTEAFD_ERGO_DRY_RUN_WORKER";
-const WORLD: usize = 4;
 /// The r5 witness's measured Spark worker budgets were 123.34-123.49 GB.
 const BUDGET: usize = 123_341_463_552;
 /// The witness's RTX PRO 6000 (96 GiB) coordinator device.
 const RTX_BYTES: usize = 96 << 30;
 /// Fixture RoCE device every loopback control connection selects.
 const RDMA_DEVICE: &str = "fixture_rdma0";
+/// The reply-reference derivation's down programs, by width.
+const DOWN_PROGRAM: &str = "ergo_exl3_down_";
 /// Peak resident set of each rank and of the coordinator. Fake device memory is
 /// unbacked until written: ranks once held ~28 GiB each and OOM-killed the gate host.
 const PEAK_RSS_BYTES: usize = 3 << 30;
@@ -71,6 +72,38 @@ impl Package {
             Self::Mxfp4 => programs_manifest(),
             Self::Exl3K4Mc => exl3_programs_manifest(),
         }
+    }
+}
+
+/// One dry-run: what the Sparks serve and the reply keys every process resolves.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    package: Package,
+    world: usize,
+    /// Routed layers on the RTX; the rest go to the Sparks.
+    onboard: usize,
+    /// `--decode-rows`; `None` keeps the default (64).
+    decode_rows: Option<usize>,
+    prefill: Option<cuteafd_core::SparkReplyFormat>,
+    decode: Option<cuteafd_core::SparkReplyFormat>,
+    /// `SPARK_REPLY_TRANSFORM=mean` against a published sidecar, instead of `off`.
+    mean: bool,
+}
+
+impl Case {
+    /// TP4 with the default replies: the witness kit's shape.
+    const fn witness(package: Package, onboard: usize) -> Self {
+        Self { package, world: 4, onboard, decode_rows: None, prefill: None, decode: None, mean: false }
+    }
+
+    /// Applies the reply keys as `main` does, once per process, on the rank EXL3 backend (the
+    /// one with every writer).
+    fn set_replies(&self) -> Result<()> {
+        use cuteafd_core::spark_reply::{set_requested, set_requested_transform, SparkReplyFormats, SparkReplyTransform};
+        cuteafd_core::set_ergo_spark_exl3_mode(cuteafd_core::ErgoSparkExl3Mode::Rank).map_err(anyhow::Error::msg)?;
+        set_requested(SparkReplyFormats { prefill: self.prefill, decode: self.decode }).map_err(anyhow::Error::msg)?;
+        set_requested_transform(if self.mean { SparkReplyTransform::Mean } else { SparkReplyTransform::Off })
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -152,6 +185,43 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
             "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS,
         }));
     }
+    programs.push(serde_json::json!({
+        "name": "ergo_exl3_partial_i6", "family": "ergo_exl3", "op": "ergo_exl3_partial",
+        "params": {"max_rows": MAX_ROWS, "format": "i6"},
+        "geometry": {"width": HIDDEN, "topk": TOPK, "format": "i6", "rotated": false, "reference": false,
+            "row_bytes": 6416, "gain_offset": null},
+        "pointers": names(&["fc2", "svh", "ids", "expert_map", "row_map", "out"]),
+        "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
+        "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS,
+    }));
+    // RFC #573: the referenced prefill writers and the startup derivation's down projections.
+    for (format, row_bytes, gain_offset) in [("i8", 8592, 8576), ("i6", 6416, 6404)] {
+        programs.push(serde_json::json!({
+            "name": format!("ergo_exl3_partial_{format}_ref"), "family": "ergo_exl3", "op": "ergo_exl3_partial_ref",
+            "params": {"max_rows": MAX_ROWS, "format": format},
+            "geometry": {"width": HIDDEN, "topk": TOPK, "format": format, "rotated": false, "reference": true,
+                "row_bytes": row_bytes, "gain_offset": gain_offset},
+            "pointers": names(&["fc2", "svh", "ids", "expert_map", "row_map", "q", "out"]),
+            "scalars": ints(&["region_rows", "rows", "local_experts", "experts"]),
+            "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS,
+        }));
+    }
+    for width in EXL3_WIDTHS {
+        let keys = ["down_rotated", "rotation_table", "down_scales", "partial", "down_accum"];
+        let scratch: serde_json::Map<_, _> = keys.into_iter().map(str::to_owned)
+            .zip(cuteafd_ffi::ergo::exl3_down_scratch_extents(width, 1)?.map(|bytes| serde_json::json!(bytes))).collect();
+        programs.push(serde_json::json!({
+            "name": format!("{DOWN_PROGRAM}{width}"), "family": "ergo_exl3", "op": "ergo_exl3_down",
+            "params": {"max_rows": 1, "width": width},
+            "geometry": {"hidden": HIDDEN, "width": width, "units": width / EXL3_UNIT, "max_rows": 1,
+                "codebook": "mul1", "multiplier": EXL3_MUL1_MULTIPLIER, "bits": EXL3_BITS, "projections": ["down"],
+                "identity": false, "payload_bytes": HIDDEN * width * EXL3_BITS / 8,
+                "arithmetic_route": "native_legacy_m16", "input_dtype": "f32", "output_dtype": "f32"},
+            "pointers": names(&["x", "down_trellis", "down_suh", "down_svh", "down_rotated", "rotation_table",
+                "down_scales", "partial", "down_accum", "output"]),
+            "scalars": ints(&["rows", "cta_limit"]), "scratch_bytes_at_capacity": scratch, "capacity_rows": 1,
+        }));
+    }
     Ok(serde_json::json!({"schema": 1, "programs": programs}))
 }
 
@@ -209,7 +279,8 @@ fn programs_manifest() -> Result<serde_json::Value> {
 
 /// One rank: the witness kit's exact `expertd` argv (worker.sh) on a private stub DSO
 /// whose `<lib>/../share/PROGRAMS.json` mirrors the image layout.
-fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()> {
+fn worker(case: Case, sandbox: &Path, snapshot: &Path, rank: usize, listen: &str) -> Result<()> {
+    case.set_replies()?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(sandbox.join("lib/share/PROGRAMS.json"))?)?;
     let fixture = Fixture::build_in(&sandbox.join("lib"))?;
     // Configure the same DSO instance expertd loads below (dlopen of one path).
@@ -218,16 +289,25 @@ fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()>
     fixture.configure_memory(&library, 0, BUDGET + (8 << 30))?;
     // GB10: 48 SMs of SM121, as the coordinator admits Spark ranks.
     fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
-    fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
-    cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+    fixture.configure_device_flags(&library, 0)?;
+    let programs = manifest["programs"].as_array().context("programs")?;
+    fixture.register_programs(&library, programs)?;
+    // Nothing computes, but a zero down output is a degenerate mean, which startup refuses.
+    for (index, program) in programs.iter().enumerate() {
+        if program["name"].as_str().is_some_and(|name| name.starts_with(DOWN_PROGRAM)) {
+            let output = program["pointers"].as_array().context("pointers")?.len() - 1;
+            fixture.fill_on_launch(&library, index, output, cuteafd_ffi::ergo::HIDDEN)?;
+        }
+    }
+    cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE, *listen.parse::<std::net::SocketAddrV4>()?.ip());
     // The images' ENV: the transport opens its RDMA endpoints through this library.
     // Set before this child starts its runtime threads.
     std::env::set_var("CUTEAFD_NATIVE_LIB", fixture.module_path());
-    let (rank, budget, listen) = (rank.to_string(), BUDGET.to_string(), format!("127.0.0.1:{port}"));
+    let (rank, world, budget) = (rank.to_string(), case.world.to_string(), BUDGET.to_string());
     let cli = crate::cli::Cli::try_parse_from([
         "cuteafd", "expertd", "--spark-carveout", "off", "--snapshot", snapshot.to_str().context("snapshot")?,
         "--native-lib", fixture.module_path().to_str().context("module")?,
-        "--rank", &rank, "--world", "4", "--device-budget-bytes", &budget, "--listen", &listen,
+        "--rank", &rank, "--world", &world, "--device-budget-bytes", &budget, "--listen", listen,
     ])?;
     let crate::cli::Commands::Expertd(args) = cli.command else { anyhow::bail!("expertd argv") };
     // main.rs applies --spark-carveout before dispatching expertd.
@@ -244,19 +324,31 @@ fn trace_to_stderr() {
         .with_max_level(tracing::Level::INFO).try_init();
 }
 
-/// Whether a local TCP socket listens on `port` (IPv4, `/proc/net/tcp` state 0A).
-fn listening(port: u16) -> bool {
+/// `count` free addresses for one dry-run's workers. The workers bind them later, so a port is
+/// only safe from other dry-runs on an address of this process's own (its id within 127/8), and
+/// from this one while every port is held until all are chosen.
+fn worker_addresses(count: usize) -> Result<Vec<SocketAddr>> {
+    let [_, b, c, d] = std::process::id().to_be_bytes();
+    let ip = std::net::Ipv4Addr::new(127, 64 | b, c, d);
+    let held = (0..count).map(|_| std::net::TcpListener::bind((ip, 0))).collect::<std::io::Result<Vec<_>>>()?;
+    Ok(held.iter().map(std::net::TcpListener::local_addr).collect::<std::io::Result<_>>()?)
+}
+
+/// Whether a local TCP socket listens on `peer` (IPv4, `/proc/net/tcp` state 0A).
+fn listening(peer: SocketAddr) -> bool {
+    let std::net::IpAddr::V4(ip) = peer.ip() else { return false };
+    let address = format!("{:08X}:{:04X}", u32::from_le_bytes(ip.octets()), peer.port());
     std::fs::read_to_string("/proc/net/tcp").is_ok_and(|table| table.lines().skip(1).any(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        fields.len() > 3 && fields[3] == "0A"
-            && fields[1].rsplit_once(':').is_some_and(|(_, hex)| u16::from_str_radix(hex, 16) == Ok(port))
+        fields.len() > 3 && fields[3] == "0A" && fields[1] == address
     }))
 }
 
 /// serve-ergo's coordinator half for `onboard` RTX layers: the witness kit's argv
 /// (run.sh) for prefill and decode, the default reply policy, and the solver's
 /// working-set shape (routed layers after the onboarded prefix go to the Sparks).
-fn dry_run(package: Package, onboard: usize) -> Result<()> {
+fn dry_run(case: Case) -> Result<()> {
+    let Case { package, world, onboard, .. } = case;
     let test = std::thread::current().name().context("test name")?.to_owned();
     let child = |role: String| {
         let mut command = Command::new(std::env::current_exe()?);
@@ -264,6 +356,8 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
             .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
             .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+            .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
+            .env_remove("CUTEAFD_ERGO_SPARK_EXL3")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         anyhow::Ok(command)
     };
@@ -281,13 +375,16 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
                 started.elapsed().as_secs_f64());
             return Ok(());
         }
-        Some("coordinator") => trace_to_stderr(),
+        Some("coordinator") => {
+            trace_to_stderr();
+            case.set_replies()?;
+        }
         Some(spec) => {
             trace_to_stderr();
             let mut parts = spec.split('|');
             let (sandbox, snapshot) = (parts.next().context("sandbox")?, parts.next().context("snapshot")?);
-            let (rank, port) = (parts.next().context("rank")?, parts.next().context("port")?);
-            return worker(Path::new(sandbox), Path::new(snapshot), rank.parse()?, port.parse()?);
+            let (rank, listen) = (parts.next().context("rank")?, parts.next().context("address")?);
+            return worker(case, Path::new(sandbox), Path::new(snapshot), rank.parse()?, listen);
         }
     }
     let base = Fixture::build_for_tests()?;
@@ -297,22 +394,26 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
     // (about 425 GiB at 13 onboarded layers, which oomd kills under pressure).
     let shm = Path::new("/dev/shm");
     let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir_in(base.directory())? };
-    let snapshot = snapshots.path().join("snapshot");
+    // As the Hub lays it out: the reference refuses weights without a content identity.
+    let snapshot = snapshots.path().join("models--test--ergo/snapshots").join("a".repeat(40));
+    std::fs::create_dir_all(snapshot.parent().context("snapshots")?)?;
     package.write_snapshot(&snapshot)?;
+    if case.mean {
+        cuteafd_loader::plan::testing::publish_ergo_reply_ref(&snapshot, &(1 + onboard..64).collect::<Vec<_>>());
+    }
     std::fs::create_dir_all(sandbox.path().join("lib/share"))?;
     std::fs::write(sandbox.path().join("lib/share/PROGRAMS.json"), serde_json::to_vec(&package.programs_manifest()?)?)?;
-    let peers = (0..WORLD).map(|_| Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?))
-        .collect::<Result<Vec<SocketAddr>>>()?;
+    let peers = worker_addresses(world)?;
     let mut children = peers.iter().enumerate().map(|(rank, peer)|
-        Ok(child(format!("{}|{}|{rank}|{}", sandbox.path().display(), snapshot.display(), peer.port()))?.spawn()?))
+        Ok(child(format!("{}|{}|{rank}|{}", sandbox.path().display(), snapshot.display(), peer))?.spawn()?))
         .collect::<Result<Vec<_>>>()?;
     // A probe connection would be a malformed selection to the worker: watch the
     // kernel's listening sockets instead, and stop early if a worker exits. The
     // deadline is only a hang guard: startup under concurrently running gates is slow.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    while !peers.iter().all(|peer| listening(peer.port())) {
+    while !peers.iter().all(|&peer| listening(peer)) {
         for (rank, child) in children.iter_mut().enumerate() {
-            ensure!(child.try_wait()?.is_none() || listening(peers[rank].port()), "worker {rank} exited before listening");
+            ensure!(child.try_wait()?.is_none() || listening(peers[rank]), "worker {rank} exited before listening");
         }
         ensure!(std::time::Instant::now() < deadline, "workers did not listen within 300 s");
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -323,8 +424,9 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         let input = cuteafd_loader::plan::PlanInput::open_view(&view)?;
         let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(&input.checkpoint().config)?;
         let peer_list = peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        let decode_rows = case.decode_rows.map_or("auto".to_owned(), |rows| rows.to_string());
         let cli = crate::cli::Cli::try_parse_from([
-            "cuteafd", "serve-ergo", "--snapshot", snapshot.to_str().context("snapshot")?,
+            "cuteafd", "serve-ergo", "--decode-rows", &decode_rows, "--snapshot", snapshot.to_str().context("snapshot")?,
             "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
             "--manifest", "/opt/cuteafd/share/PROGRAMS.json", "--device", "0", "--split-device", "1",
             "--peers", &peer_list, "--pool-tokens", "262144", "--max-context-tokens", "262144",
@@ -339,21 +441,22 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
                 requested: args.decode_rows.as_option(), concurrency: args.max_sequences as u64,
                 decode_lanes: 1, rtx_gpus: args.devices().len(), draft_length: None,
             })?;
-        ensure!((prefill.unit_rows, prefill.waves, prefill.span_rows, decode) == (2752, 3, 8256, 64),
+        ensure!((prefill.unit_rows, prefill.waves, prefill.span_rows, decode) == (2752, 3, 8256, u32::try_from(case.decode_rows.unwrap_or(64))?),
             "witness shape changed: {prefill:?} decode {decode}");
         let first = cfg.num_dense_blocks;
         let spark = cuteafd_loader::placement::SparkWorkingSet {
             rtx_layers: (first..first + onboard).collect(),
             spark_layers: (first + onboard..cfg.layers).collect(),
-            spark_ranks: WORLD,
+            spark_ranks: world,
             prefill_lanes: cuteafd_loader::placement::families::ergo::LANES,
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
-        let policy = super::reply_phases(input.checkpoint(), package.experts())?;
+        let policy = super::reply_phases(input.checkpoint(), package.experts(), world)?;
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
-        cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE);
+        // The kernel routes to any other 127/8 address from 127.0.0.1.
+        cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE, std::net::Ipv4Addr::LOCALHOST);
         let library = std::sync::Arc::new(base.load()?);
         base.extent_only(&library)?;
         base.configure_memory(&library, 0, RTX_BYTES)?;
@@ -389,11 +492,11 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
             String::from_utf8_lossy(&output.stdout)));
     }
     admitted.and_then(|()| {
-        ensure!(accepted == WORLD, "{accepted}/{WORLD} workers logged a ready worker and an accepted session");
+        ensure!(accepted == world, "{accepted}/{world} workers logged a ready worker and an accepted session");
         let peaks = peaks.into_iter().map(|peak| peak.map_err(anyhow::Error::msg)).collect::<Result<Vec<_>>>()?;
         println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: rank peak RSS {peaks:?} bytes");
         ensure!(peaks.iter().all(|&peak| peak <= PEAK_RSS_BYTES), "rank peak RSS {peaks:?} exceeds {PEAK_RSS_BYTES} bytes");
-        println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: {accepted}/{WORLD} worker sessions bootstrapped");
+        println!("Ergo Spark dry-run, {package:?}, {onboard} onboarded: {accepted}/{world} worker sessions bootstrapped");
         Ok(())
     }).with_context(|| format!("Ergo Spark dry-run ({package:?}) with {onboard} onboarded layers; worker logs:\n{logs}"))
 }
@@ -401,20 +504,70 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
 /// Merge gate: TP4 with 61 onboarded layers (two Spark layers), the same code path.
 #[test]
 fn ergo_mxfp4_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Mxfp4, 61)
+    dry_run(Case::witness(Package::Mxfp4, 61))
 }
 
 /// Merge gate: the same TP4 path for the EXL3-K4-MC package (two Spark layers).
 #[test]
 fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Exl3K4Mc, 61)
+    dry_run(Case::witness(Package::Exl3K4Mc, 61))
+}
+
+/// Runs every case in its own process tree: the reply keys and the geometry are process-global.
+fn dry_run_cases(cases: &[Case]) -> Result<()> {
+    const INDEX: &str = "CUTEAFD_ERGO_DRY_RUN_CASE";
+    if let Ok(index) = std::env::var(INDEX) {
+        return dry_run(cases[index.parse::<usize>()?]);
+    }
+    let test = std::thread::current().name().context("test name")?.to_owned();
+    for (index, case) in cases.iter().enumerate() {
+        let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
+            .env(INDEX, index.to_string()).env_remove(CHILD).output()?;
+        ensure!(output.status.success(), "{case:?} failed ({}):\n{}{}", output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        println!("{case:?}: admitted");
+    }
+    Ok(())
+}
+
+/// The card's TP6 Spark shape with `onboard` RTX layers.
+const fn card(onboard: usize, decode_rows: usize, prefill: cuteafd_core::SparkReplyFormat, mean: bool) -> Case {
+    Case { package: Package::Exl3K4Mc, world: 6, onboard, decode_rows: Some(decode_rows), prefill: Some(prefill),
+        decode: None, mean }
+}
+
+/// Merge gate: the coordinator's exact workspace receipt covers the reply reference's
+/// per-layer owners (RFC #573): each worker's direction table and its pinned read arena.
+#[test]
+fn ergo_exl3_referenced_replies_match_the_workers_workspace_receipt_on_cpu() -> Result<()> {
+    use cuteafd_core::SparkReplyFormat::{I6, I8};
+    dry_run_cases(&[card(61, 64, I8, true), card(61, 128, I6, true)])
+}
+
+/// Full tier: every prefill reply, with and without the reference, at both decode widths.
+#[test]
+fn ergo_exl3_every_reply_mode_matches_the_workers_workspace_receipt_on_cpu() -> Result<()> {
+    use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, I6, I8, Nvfp4};
+    let mut cases = Vec::new();
+    for rows in [64, 128] {
+        cases.extend([Bf16, Fp8, Nvfp4, I8, I6].map(|format| card(61, rows, format, false)));
+        cases.extend([I8, I6].map(|format| card(61, rows, format, true)));
+    }
+    dry_run_cases(&cases)
+}
+
+/// Full tier: the card's own 63 Spark layers with the reference, the launch #573's first
+/// hardware startup refused (252 MiB short in both receipt fields).
+#[test]
+fn ergo_exl3_card_with_referenced_replies_admits_on_cpu() -> Result<()> {
+    dry_run_cases(&[card(0, 64, cuteafd_core::SparkReplyFormat::I8, true)])
 }
 
 /// Full tier (scripts/dev/cpu-gate FULL_TESTS): the r4-r6 witness split, TP4 with 13
 /// onboarded layers (50 Spark layers, ~107 GiB of sparse checkpoint reads per rank).
 #[test]
 fn ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Mxfp4, 13)
+    dry_run(Case::witness(Package::Mxfp4, 13))
 }
 
 /// One reply selection row (RFC #573 §1a): its formats, transform, whether the package
@@ -477,9 +630,8 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: row.prefill, decode: row.decode }).map_err(anyhow::Error::msg)?;
     cuteafd_core::spark_reply::set_requested_transform(row.transform).map_err(anyhow::Error::msg)?;
-    if row.grouped {
-        cuteafd_core::set_ergo_spark_exl3_mode(cuteafd_core::ErgoSparkExl3Mode::Grouped).map_err(anyhow::Error::msg)?;
-    }
+    cuteafd_core::set_ergo_spark_exl3_mode(if row.grouped { cuteafd_core::ErgoSparkExl3Mode::Grouped }
+        else { cuteafd_core::ErgoSparkExl3Mode::Rank }).map_err(anyhow::Error::msg)?;
     let shm = Path::new("/dev/shm");
     let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
     let snapshot = snapshots.path().join("snapshot");
@@ -496,12 +648,14 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
         }
         Ok(())
     };
+    // Grouped serves TP6 only.
+    let world = if row.grouped { 6 } else { 4 };
     // serve-ergo's coordinator half.
     let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
         cuteafd_loader::plan::checkpoint::CoreView::Original)?;
     ensure!(view.reply_ref().is_some() == row.sidecar, "sidecar entry not exposed on the view");
     let input = cuteafd_loader::plan::PlanInput::open_view(&view)?;
-    let phases = super::reply_phases(input.checkpoint(), row.package.experts());
+    let phases = super::reply_phases(input.checkpoint(), row.package.experts(), world);
     if let Ok(phases) = &phases {
         ensure!(phases.reference() == (row.transform != T::Off) && !phases.decode.reference,
             "row {index}: resolved {phases:?}");
@@ -511,7 +665,7 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     if row.refusal.is_some() {
         let cli = crate::cli::Cli::try_parse_from([
             "cuteafd", "expertd", "--spark-carveout", "off", "--snapshot", snapshot.to_str().context("snapshot")?,
-            "--native-lib", "/nonexistent/libcuteafd_native.so", "--rank", "0", "--world", "4",
+            "--native-lib", "/nonexistent/libcuteafd_native.so", "--rank", "0", "--world", &world.to_string(),
             "--device-budget-bytes", &BUDGET.to_string(), "--listen", "127.0.0.1:0",
         ])?;
         let crate::cli::Commands::Expertd(args) = cli.command else { anyhow::bail!("expertd argv") };
