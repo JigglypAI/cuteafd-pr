@@ -327,7 +327,12 @@ mod tests {
         // No sidecar: NoSidecar; MXFP4: ExpertsUnsupported; svd: not bound in this build.
         assert_eq!(at(Some(I8), None, T::Mean, exl3, false), Err(R::NoSidecar));
         assert_eq!(at(Some(I8), None, T::Mean, mxfp4, false), Err(R::ExpertsUnsupported));
-        assert_eq!(at(Some(I8), None, T::Svd, exl3, true), Err(R::KernelsNotBound));
+        // svd never resolves, whatever the phase formats or sidecar (agy #22610 condition 1).
+        for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
+            for sidecar in [false, true] {
+                assert_eq!(at(prefill, None, T::Svd, exl3, sidecar), Err(R::KernelsNotBound), "{prefill:?} {sidecar}");
+            }
+        }
     }
 
     /// Same-format i8 in both phases with mean: +16 B on prefill only; the intake plane is the

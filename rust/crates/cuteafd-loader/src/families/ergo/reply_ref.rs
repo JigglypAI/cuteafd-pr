@@ -160,7 +160,7 @@ impl LayerMeans {
 
     /// Experts with fewer natural rows than `min_rows` (they need the weights-only fallback).
     pub fn sparse(&self, min_rows: u32) -> Vec<usize> {
-        self.rows.iter().enumerate().filter(|(_, &r)| r < min_rows as i32).map(|(e, _)| e).collect()
+        self.rows.iter().enumerate().filter(|(_, &r)| i64::from(r) < i64::from(min_rows)).map(|(e, _)| e).collect()
     }
 }
 
@@ -279,6 +279,9 @@ mod tests {
         assert!(means.rank_input(1, Some(&[4]), 2).is_err());
         assert!(means.rank_input(2, None, 2).is_err());
         assert_eq!(means.sparse(8), vec![1]);
+        assert_eq!(means.sparse(3), Vec::<usize>::new(), "exactly min_rows is enough");
+        // A threshold above i32::MAX must not wrap negative and admit every expert.
+        assert_eq!(means.sparse(u32::MAX), vec![0, 1]);
         Ok(())
     }
 

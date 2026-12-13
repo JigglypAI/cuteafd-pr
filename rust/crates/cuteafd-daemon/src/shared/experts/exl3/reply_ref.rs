@@ -235,6 +235,38 @@ mod tests {
         Ok(())
     }
 
+    /// No weights-only fallback is bound, so one expert below `min_rows` refuses the layer, and
+    /// with it Spark startup (agy #22610 condition 1).
+    #[test]
+    fn one_sparse_expert_refuses_the_layer() {
+        let mut m = means(4, 512);
+        m.rows = vec![8; 4];
+        assert!(layer_inputs(&m, None, 8, 512).is_ok(), "exactly min_rows is enough");
+        for rows in [7, 0, -1] {
+            m.rows[2] = rows;
+            let error = layer_inputs(&m, None, 8, 512).unwrap_err().to_string();
+            assert!(error.contains("experts [2] have fewer than 8 calibrated rows"), "{error}");
+            assert!(error.contains("does not bind"), "{error}");
+        }
+    }
+
+    /// One zero or non-finite rank mean refuses the layer and names the expert; the other
+    /// experts are valid (agy #22610 condition 1).
+    #[test]
+    fn one_degenerate_rank_mean_refuses_the_layer() {
+        let (experts, hidden) = (3, 256);
+        let good: Vec<f32> = (0..experts * hidden).map(|i| (i % 17) as f32 - 8.0).collect();
+        let mut table = vec![0u16; experts * hidden];
+        assert!(finish_layer(5, &mut good.clone(), &[0; 3], &mut table).is_ok());
+        for bad in [0.0, f32::NAN, f32::INFINITY] {
+            let mut outputs = good.clone();
+            outputs[hidden..2 * hidden].fill(bad);
+            let error = finish_layer(5, &mut outputs, &[0; 3], &mut table).unwrap_err().to_string();
+            assert!(error.contains("layer 5 expert 1 has a degenerate rank mean"), "{bad}: {error}");
+            assert!(error.contains("does not bind"), "{bad}: {error}");
+        }
+    }
+
     /// A linear map applied to the prescaled input, then finished, gives the direction of the
     /// map applied to the unscaled mean: the prescale is exact and scale invariant.
     #[test]
