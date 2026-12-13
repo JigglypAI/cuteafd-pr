@@ -157,6 +157,19 @@ fn place(cfg: &Ling3Config, checkpoint: &Checkpoint, settings: &recipe::Settings
     Ok((solved, placed))
 }
 
+/// What every Spark rank is asked to run and hold: BF16 endpoints on the one m80 export, all routed layers.
+fn spark_request(cfg: &Ling3Config, geometry: cuteafd_core::ExpertGeometry, resolved: &Resolved, sparks: usize,
+    max_frame_bytes: usize) -> Result<(ModelAdmission, SparkWorkingSet)> {
+    let endpoint = SparkEndpoint { ring_depth: None, capacity: u32::try_from(resolved.prefill.unit_rows)?,
+        ingress: SparkIngress::Bf16, partial_reply_bytes: None };
+    let executions = plan::spark_executions(u32::try_from(resolved.decode_rows)?, resolved.prefill.unit_rows,
+        resolved.prefill.waves)?;
+    let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(max_frame_bytes)?, 1, executions)?;
+    let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: cfg.routed_layers().into_iter().collect(),
+        spark_ranks: sparks, prefill_lanes: 1 };
+    Ok((model, working))
+}
+
 /// The launch's checkpoint, options and the API edge's queue ends.
 pub(super) struct Request<'a> {
     pub args: &'a ServeArgs,
@@ -215,13 +228,7 @@ pub(super) fn serve(request: Request<'_>, initialized: impl FnOnce(usize) -> Res
 
     let unit_rows = u32::try_from(resolved.prefill.unit_rows)?;
     let config = TcpTransportConfig::default();
-    let endpoint = SparkEndpoint { ring_depth: None, capacity: unit_rows, ingress: SparkIngress::Bf16,
-        partial_reply_bytes: None };
-    let executions = plan::spark_executions(u32::try_from(resolved.decode_rows)?, resolved.prefill.unit_rows,
-        resolved.prefill.waves)?;
-    let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(config.max_frame_bytes)?, 1, executions)?;
-    let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: cfg.routed_layers().into_iter().collect(),
-        spark_ranks: peers.len(), prefill_lanes: 1 };
+    let (model, working) = spark_request(cfg, geometry, &resolved, peers.len(), config.max_frame_bytes)?;
     let pending = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
         .start(peers)?;
     let weights = load_while_admitting(Some(pending), || RankWeights::load(device, checkpoint, cfg, 0, 1))?;
@@ -336,13 +343,26 @@ mod tests {
         let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
         let catalog = input.expert_catalog()?;
         assert!(catalog.exl3().is_some_and(|manifest| manifest.ling3().is_some()));
-        geometry(&cfg, catalog)?;
+        let expert_geometry = geometry(&cfg, catalog)?;
         let layers = cfg.routed_layers();
         let banks = crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers)?.context("Ling class banks")?;
         assert_eq!(banks.len(), 4);
         assert!(banks.iter().all(|rank| rank.required().len() == 4), "every rank holds both widths in both classes");
         assert!(crate::shared::spark_topology::ling_spark_banks(catalog, 4, &layers[1..]).is_err(), "a routed layer without a home");
         let (args, resolved) = launch(&[], 4)?;
+        // Admission expects of each rank exactly the layers and bytes its worker loads.
+        let (model, working) = spark_request(&cfg, expert_geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
+        let admission = SparkAdmission::plan_original_for_test(std::path::Path::new(&snapshot), expert_geometry,
+            Some(catalog), &working, 4, model)?;
+        let manifest = catalog.exl3().context("EXL3 manifest")?;
+        assert_eq!(admission.assignments_for_test().len(), 4);
+        for assignment in admission.assignments_for_test() {
+            let worker = layers.iter().map(|&layer| Ok(manifest.resident_arena_bytes(
+                cuteafd_loader::V41Exl3Layer::Backbone(layer), 4, assignment.rank as usize, true)?))
+                .sum::<Result<u64>>()?;
+            assert_eq!((assignment.slices.len(), assignment.resident_bytes), (68, worker), "rank {}", assignment.rank);
+            assert!(worker < 100 * GIB, "rank {} holds {worker} bytes", assignment.rank);
+        }
         let mut prefix = args.engine.prefix.clone();
         prefix.resolve_entries(resolved.concurrency);
         let host = (256 * GIB, 200 * GIB);

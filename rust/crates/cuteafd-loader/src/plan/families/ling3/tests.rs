@@ -453,6 +453,7 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     // The first served layout: every routed layer on four Sparks. Its workers open their class
     // banks from the role kit, so the deployment names no generic package directory.
     let mut options = cluster(1, 4);
+    options.vision = crate::plan::MediaMode::Off;
     let layout = options.layout.as_mut().unwrap();
     layout.native_mtp_layers = 0;
     layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
@@ -467,12 +468,14 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert_eq!(spec["spark_roles"][0]["layers"].as_array().unwrap().len(), 68);
     assert_eq!((&spec["executable"], &spec["wip_launchable"]), (&json!(false), &json!(true)), "Planned: WIP launches only");
     // Layouts serve binds no owners for stay sizing-only.
-    for (gpus, sparks, onboard, mtp) in [(1, 4, 1, 0), (1, 4, 0, 1), (2, 4, 0, 0)] {
+    use crate::plan::MediaMode::{Auto, Off};
+    for (gpus, sparks, onboard, mtp, vision) in [(1, 4, 1, 0, Off), (1, 4, 0, 1, Off), (2, 4, 0, 0, Off), (1, 4, 0, 0, Auto)] {
         let mut options = cluster(gpus, sparks);
+        options.vision = vision;
         let layout = options.layout.as_mut().unwrap();
         (layout.native_mtp_layers, layout.onboard) = (mtp, Some(crate::placement::OnboardSetting::Layers(onboard)));
         let report = input.plan(&options).unwrap();
-        assert!(report.sizing_admitted && !report.wip_launchable(), "{gpus} RTX onboard {onboard} mtp {mtp}: {:?}", report.hints);
+        assert!(report.sizing_admitted && !report.wip_launchable(), "{gpus} RTX onboard {onboard} mtp {mtp} vision {vision:?}: {:?}", report.hints);
     }
     // The official FP8 experts have no Spark backend.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();

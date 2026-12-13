@@ -38,6 +38,9 @@ pub(crate) struct SparkAdmission {
 
 impl SparkAdmission {
     #[cfg(test)]
+    pub(crate) fn assignments_for_test(&self) -> &[SparkAssignment] { &self.assignments }
+
+    #[cfg(test)]
     pub(crate) fn plan_original_for_test(snapshot: &std::path::Path, geometry: ExpertGeometry,
         catalog: Option<&cuteafd_loader::OfficialV41Catalog>, working: &SparkWorkingSet,
         world: usize, model: ModelAdmission) -> Result<Self> {
