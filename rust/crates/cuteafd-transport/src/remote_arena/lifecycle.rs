@@ -192,6 +192,8 @@ pub const fn phase1_responder_access(owner: RemoteArenaOwner) -> RemoteArenaAcce
         // Engram arena starts with temporary fill MR (LOCAL_WRITE | REMOTE_WRITE), then
         // re-registers REMOTE_READ only after coordinator fill completes (RFC §1, §4b).
         RemoteArenaOwner::Engram => RemoteArenaAccess::ENGRAM_FILL,
+        // Reply-ref arena is adopted already populated and registered `REMOTE_READ`-only.
+        RemoteArenaOwner::ReplyRef => RemoteArenaAccess::ENGRAM_SERVING,
     }
 }
 
