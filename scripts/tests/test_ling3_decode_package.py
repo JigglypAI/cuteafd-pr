@@ -218,8 +218,11 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
     import types
 
     path = ROOT / "python/tools/aot/export_b12x_exl3_aot.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "export")
+    module = ast.parse(path.read_text()).body
+    node = next(n for n in module if isinstance(n, ast.FunctionDef) and n.name == "export")
+    # The module's own FITQ tier constants (#631 t2p5), which export() reads.
+    constants = [n for n in module if isinstance(n, ast.Assign)
+                 and all(isinstance(t, ast.Name) and t.id.startswith("FITQ_") for t in n.targets)]
     called = []
 
     class BeforeNativeSetup(Exception):
@@ -238,7 +241,7 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path):
             require_routed_fitq=lambda: called.append("fitq"),
             require_routed_fitq_ws_a8=lambda: called.append("fitq-a8")),
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), namespace)
     export = namespace["export"]
     i = ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 3, 384, "once0-v1")
     with pytest.raises(BeforeNativeSetup):
