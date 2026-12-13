@@ -10,8 +10,12 @@
 //!   `ENGRAM_SERVING` transition, running the mandatory 1,024-row per-column spot-check +
 //!   `drop_cached`, and building the [`cuteafd_loader::SparkEngramReaderFactory`] passed into
 //!   `EngramPipeline::new_admitted_with_placement`.
+//! - [`ReplyRefHostTable`] and [`read_reply_ref_tables`]: the coordinator's pinned, device-mapped
+//!   rank-major reply-ref host table (#573 PR5) and the startup read that fills it from every
+//!   Spark rank's `remote-arena/reply-ref` arena.
 
 use crate::shared::memory::device::Device;
+use crate::shared::memory::HostAllocation;
 use crate::shared::memory::push_engram::{
     execute_engram_fill, EngramFillCoordinatorPlan, EngramFillExecutionReport,
 };
@@ -20,8 +24,10 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::remote_arena::{
     EngramColumnMap, RemoteArenaOwner, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
 };
+use cuteafd_core::reply_ref_table::{reply_ref_q_host_owner_tag, TableDigest};
 use cuteafd_core::ENGRAM_LAYERS;
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::remote_arena::RemoteArenaAccess;
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::{
     EngramStagingShape, EngramTable, OfficialV41Catalog, SparkEngramReader,
     SparkEngramReaderFactory,
@@ -32,9 +38,10 @@ use cuteafd_transport::remote_arena::{
     EngineConfig, NativeArenaContext, NativeArenaRegistrar, NativeRemoteArenaBackend,
     NativeRemoteArenaInitiatorDriver, RegisteredHostBuffer, RegisteredRowCacheMr,
     RegisteredScratchPool, RemoteArenaBackend, RemoteArenaClusterClient, RemoteArenaControlError,
-    RemoteArenaEngine, RemoteArenaInitiatorDriver, RemoteEngramLayerReader, SparkControlPeer,
-    SparkRankFillTarget, SparkRankServingTarget, DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
-    POST_COMMIT_RELEASE_DEADLINE,
+    RegisteredMr, RemoteArenaEngine, RemoteArenaInitiatorDriver, RemoteEngramLayerReader,
+    ReplyRefLanding, SparkControlPeer, SparkRankFillTarget, SparkRankServingTarget,
+    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, POST_COMMIT_RELEASE_DEADLINE, REMOTE_ARENA_STRIPE_BYTES,
+    REPLY_REF_READ_TIMEOUT,
 };
 use cuteafd_transport::GpuLandingProbe;
 use std::collections::BTreeSet;
@@ -952,6 +959,203 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             Ok([r0, r1])
         })
     }
+}
+
+/// Coordinator reply-ref host table (#573 PR5, R3 §6 "Coordinator host table"):
+/// `host[R][Ls][256][8192]` BF16 in pinned, device-mapped host memory (`reply-ref/q-host`,
+/// `Space::Pinned`, named owner, zero `other_bytes`), rank-major so rank `r`'s table is the
+/// contiguous slice at `r * slice_bytes`. The whole table is registered once as a local
+/// `LOCAL_WRITE` RDMA MR so every rank's RDMA_READ lands in place, and [`Self::device_ptr`] lets
+/// a kernel read it zero-copy.
+///
+/// The mapped allocation belongs to the calling thread's current CUDA device: allocate it under
+/// the `intake_home` device. Its pages are not NUMA-bound (`cuteafd_alloc_host_buffer` does not
+/// `mbind`).
+pub(crate) struct ReplyRefHostTable<'a> {
+    mr: Option<RegisteredMr>,
+    registrar: Arc<dyn ArenaRegistrar>,
+    context: Option<Arc<NativeArenaContext>>,
+    device: CuteafdDeviceBuffer,
+    storage: Option<HostAllocation<'a>>,
+    ranks: usize,
+    slice_bytes: usize,
+}
+
+// SAFETY: the table exclusively owns its pinned allocation and MR. Shared references only read
+// disjoint rank slices; the NIC writes them only inside `read_reply_ref_tables`, which holds the
+// table mutably and reads a slice only after every READ into it completed.
+unsafe impl Send for ReplyRefHostTable<'_> {}
+unsafe impl Sync for ReplyRefHostTable<'_> {}
+
+impl<'a> ReplyRefHostTable<'a> {
+    /// Allocates `ranks * slice_bytes` of zeroed pinned, device-mapped host memory and registers
+    /// it once on `context` for RDMA_READ landing. `slice_bytes` is one rank's table
+    /// (`TableDigest::table_bytes`), whole 2 MiB stripes.
+    pub(crate) fn allocate(
+        library: &'a NativeLibrary,
+        context: Arc<NativeArenaContext>,
+        ranks: usize,
+        slice_bytes: usize,
+    ) -> Result<Self> {
+        let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&context)));
+        ensure!(ranks > 0, "reply-ref host table needs at least one Spark rank");
+        ensure!(
+            slice_bytes > 0 && slice_bytes % REMOTE_ARENA_STRIPE_BYTES == 0,
+            "reply-ref slice of {slice_bytes} B is not whole 2 MiB stripes"
+        );
+        let bytes = ranks
+            .checked_mul(slice_bytes)
+            .context("reply-ref host table byte size overflows")?;
+        let storage = HostAllocation::new(library, bytes, reply_ref_q_host_owner_tag())
+            .context("allocating the pinned reply-ref/q-host table")?;
+        let device = library
+            .cuda_host_buffer_device_alias(storage.buffer)
+            .context("mapping the reply-ref/q-host table for device reads")?;
+        // SAFETY: `storage` stays allocated until `Drop` has deregistered this MR.
+        let mr = unsafe {
+            registrar.register_host(
+                storage.buffer.ptr,
+                bytes,
+                RemoteArenaAccess::COORDINATOR_LANDING,
+                false,
+            )
+        }
+        .context("registering the reply-ref/q-host table for RDMA_READ landing")?;
+        Ok(Self {
+            mr: Some(mr),
+            registrar,
+            context: Some(context),
+            device,
+            storage: Some(storage),
+            ranks,
+            slice_bytes,
+        })
+    }
+
+    /// Resolves the coordinator RDMA route to `peers`, opens its RemoteArena context, and
+    /// allocates the table for `peers.len()` ranks on it.
+    pub(crate) fn allocate_for_peers(
+        library: &'a Arc<NativeLibrary>,
+        peers: &[SocketAddr],
+        slice_bytes: usize,
+    ) -> Result<Self> {
+        let selection = resolve_coordinator_rdma_selection(peers)?;
+        let context = NativeArenaContext::open(Arc::clone(library), selection)
+            .context("opening the coordinator RemoteArena RDMA context for reply-ref tables")?;
+        Self::allocate(library, context, peers.len(), slice_bytes)
+    }
+
+    /// Device pointer of `host[0][0][0][0]` for zero-copy kernel reads.
+    pub(crate) fn device_ptr(&self) -> *mut std::ffi::c_void {
+        self.device.ptr
+    }
+
+    /// The device alias of the whole table.
+    pub(crate) fn device_buffer(&self) -> CuteafdDeviceBuffer {
+        self.device
+    }
+
+    /// Rank `rank`'s landed table `[Ls][256][8192]` BF16.
+    pub(crate) fn slice(&self, rank: usize) -> &[u8] {
+        let storage = self.storage.as_ref().expect("live reply-ref host table");
+        &storage.bytes()[rank * self.slice_bytes..(rank + 1) * self.slice_bytes]
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.ranks * self.slice_bytes
+    }
+
+    pub(crate) fn slice_bytes(&self) -> usize {
+        self.slice_bytes
+    }
+
+    pub(crate) fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    fn context(&self) -> Option<&Arc<NativeArenaContext>> {
+        self.context.as_ref()
+    }
+}
+
+impl ReplyRefLanding for ReplyRefHostTable<'_> {
+    fn local_region(&self) -> u32 {
+        self.mr.expect("live reply-ref host table MR").region
+    }
+    fn ranks(&self) -> usize {
+        self.ranks
+    }
+    fn slice_bytes(&self) -> usize {
+        self.slice_bytes
+    }
+    fn slice(&self, rank: usize) -> &[u8] {
+        ReplyRefHostTable::slice(self, rank)
+    }
+}
+
+impl Drop for ReplyRefHostTable<'_> {
+    fn drop(&mut self) {
+        if let Some(mr) = self.mr.take() {
+            if let Err(err) = self.registrar.deregister(mr.region) {
+                tracing::error!(
+                    %err,
+                    "failed to deregister the reply-ref/q-host MR; retaining the pinned table for DMA safety"
+                );
+                std::mem::forget(self.storage.take());
+            }
+        }
+        self.storage.take();
+    }
+}
+
+/// Ergo startup reply-ref transport (#573 PR5): reads every Spark rank's `remote-arena/reply-ref`
+/// table into `host` over the host table's own RDMA context, verifying each rank's Ready digest
+/// against `predicted[r]` and the sha256 of each landed slice, and releasing every Spark arena
+/// (also on failure). `peers` are the Spark peers in rank order after model admission sealed
+/// their `worker_session_id`s. Any error is fatal at startup. Returns the received digests.
+pub(crate) fn read_reply_ref_tables(
+    peers: &[SocketAddr],
+    host: &mut ReplyRefHostTable<'_>,
+    predicted: &[TableDigest],
+) -> Result<Vec<TableDigest>> {
+    let control_peers = collect_peer_control_peers(peers)?;
+    let context = Arc::clone(
+        host.context()
+            .context("reply-ref host table has no RemoteArena RDMA context")?,
+    );
+    let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(context));
+    read_reply_ref_tables_with(
+        driver,
+        &control_peers,
+        host,
+        predicted,
+        DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+    )
+}
+
+fn read_reply_ref_tables_with<D, L>(
+    driver: Arc<D>,
+    control_peers: &[SparkControlPeer],
+    landing: &mut L,
+    predicted: &[TableDigest],
+    control_timeout: Duration,
+) -> Result<Vec<TableDigest>>
+where
+    D: RemoteArenaInitiatorDriver,
+    L: ReplyRefLanding + Sync + ?Sized,
+{
+    let started = std::time::Instant::now();
+    let digests = RemoteArenaClusterClient::new(driver)
+        .with_timeout(control_timeout)
+        .read_reply_ref_tables(control_peers, landing, predicted, REPLY_REF_READ_TIMEOUT)
+        .context("reading Spark reply-ref tables at startup (fatal: no partial serving, no retry)")?;
+    tracing::info!(
+        ranks = control_peers.len(),
+        slice_bytes = landing.slice_bytes(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "reply-ref tables landed in reply-ref/q-host and verified; Spark arenas released"
+    );
+    Ok(digests)
 }
 
 #[cfg(test)]
@@ -2414,5 +2618,80 @@ mod tests {
             last_reason.lock().unwrap().as_deref(),
             Some("scheduler stopped: Spark rank 3 disconnected")
         );
+    }
+
+    #[test]
+    fn reply_ref_startup_read_fills_rank_major_slices_and_fails_closed() {
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            synthetic_reply_ref_table, HeapReplyRefLanding,
+        };
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let world = 2;
+        let spawn = |fabric: &Arc<MockControlFabric>, base_sid: u64| {
+            let mut servers = Vec::new();
+            let mut peers = Vec::new();
+            let mut tables = Vec::new();
+            let mut predicted = Vec::new();
+            for rank in 0..world {
+                let (arena, digest) = synthetic_reply_ref_table(rank, world, 1);
+                tables.push(arena.as_slice().to_vec());
+                predicted.push(TableDigest {
+                    table_sha256: "00".repeat(32),
+                    ..digest.clone()
+                });
+                let sid = base_sid + rank as u64;
+                let host = SparkRemoteArenaHost::new(rank, sid, fabric.responder_driver(rank, false), None)
+                    .with_reply_ref(arena, digest)
+                    .unwrap();
+                let server = LoopbackSparkControlServer::spawn(Arc::new(host));
+                peers.push(SparkControlPeer {
+                    rank,
+                    addr: server.addr,
+                    worker_session_id: sid,
+                });
+                servers.push(server);
+            }
+            (servers, peers, tables, predicted)
+        };
+
+        // Happy path: rank r's table lands at r * slice_bytes and every Spark arena is released.
+        let fabric = MockControlFabric::new();
+        let (servers, peers, tables, predicted) = spawn(&fabric, 7700);
+        let slice_bytes = tables[0].len();
+        let mut landing = HeapReplyRefLanding::new(world, slice_bytes, fabric.initiator_driver());
+        let digests = read_reply_ref_tables_with(
+            fabric.initiator_driver(),
+            &peers,
+            &mut landing,
+            &predicted,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(digests.len(), world);
+        for rank in 0..world {
+            assert_eq!(digests[rank].rank, rank);
+            assert!(landing.slice(rank) == tables[rank].as_slice());
+        }
+        fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert!(servers.iter().all(|s| s.host.reply_ref_retained_bytes() == 0));
+
+        // A source mismatch against the coordinator prediction is fatal and still releases.
+        let fabric = MockControlFabric::new();
+        let (servers, peers, _tables, mut predicted) = spawn(&fabric, 7800);
+        predicted[0].source_revision = "f".repeat(40);
+        let mut landing = HeapReplyRefLanding::new(world, slice_bytes, fabric.initiator_driver());
+        let err = read_reply_ref_tables_with(
+            fabric.initiator_driver(),
+            &peers,
+            &mut landing,
+            &predicted,
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("source_revision"), "{err:#}");
+        fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert!(servers.iter().all(|s| s.host.reply_ref_retained_bytes() == 0));
     }
 }
