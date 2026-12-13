@@ -692,7 +692,7 @@ pub(crate) fn score_plan(len: usize, from: usize, prefill_rows: usize, verify_ca
 }
 
 /// Split each decode step at BMS page ends ([`append_pieces`]): its pieces score every row.
-fn paged_steps(steps: Vec<ScoreStep>, bms: bool) -> Vec<ScoreStep> {
+pub(crate) fn paged_steps(steps: Vec<ScoreStep>, bms: bool) -> Vec<ScoreStep> {
     steps.into_iter().flat_map(|step| -> Vec<ScoreStep> {
         if step.path != ScorePath::Decode { return vec![step]; }
         append_pieces(step.tokens, bms).map(|tokens| ScoreStep { logit_rows: tokens.len(), position: tokens.start + 1,
