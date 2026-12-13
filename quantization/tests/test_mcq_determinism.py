@@ -54,6 +54,22 @@ def test_reference_run_exercises_recovery_identity_rows_and_every_file(reference
         assert len(found["modules"]) == 1 + 2 * synthetic.EXPERTS and found["frontier"] and found["routes"]
 
 
+def test_each_group_records_its_progress_write_outside_sealed_evidence(reference):
+    journal = reference / "journal"
+    events = [json.loads(line) for line in (journal / "events.jsonl").read_text().splitlines()]
+    groups = [row for row in events if row["event"] == "group"]
+    assert [(row["unit"], row["done"]) for row in groups] == [
+        (f"layer-{layer}", done) for layer in range(synthetic.LAYERS)
+        for done in range(1, synthetic.EXPERTS // synthetic.GROUP + 1)]
+    for row in groups:
+        timing = row["progress_write"]
+        assert timing["started_at"] > 0
+        assert all(timing[stage] >= 0 for stage in ("create_ns", "write_flush_ns", "file_sync_ns",
+                                                   "close_replace_ns", "directory_sync_ns", "cleanup_ns"))
+    for path in [journal / "progress.json", journal / "frontier.json", *sorted((journal / "layers").iterdir())]:
+        assert "progress_write" not in path.read_text()
+
+
 def test_original_view_is_the_source_bytes(reference, snapshot):
     import mcq.source as sourcing
     inventory = sourcing.SnapshotSource(snapshot).inventory()

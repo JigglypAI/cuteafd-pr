@@ -570,12 +570,15 @@ class CausalPass:
                     for expert, (_, _, witnesses) in results:
                         evidence["hessians"].update(witnesses)
 
+            def progress(done):
+                timing = journal.progress(groups_done=done)
+                journal.event("group", unit=unit, done=done, progress_write=timing)
+                self._hook("group", unit=unit, done=done)
+
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=lambda done: (journal.progress(groups_done=done),
-                                                       journal.event("group", unit=unit, done=done),
-                                                       self._hook("group", unit=unit, done=done)))
+                                progress=progress)
             journal.progress(phase="replay")
             combined = reducer.finish()
         edge = journal.next_edge(unit)

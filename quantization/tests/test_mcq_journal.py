@@ -242,3 +242,39 @@ def test_record_store_keeps_a_record_of_only_empty_tensors(tmp_path):
     loaded = list(j.RecordStore.load(tmp_path / "e", verify=True).records())
     assert loaded[0][1]["ids"].shape == (0,) and loaded[0][1]["hidden"].shape == (0, 3)
     assert torch.equal(loaded[1][1]["ids"], torch.arange(2))
+
+
+def test_progress_measures_file_and_directory_sync_separately(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    journal = open_journal(tmp_path)
+    clock = 0
+    fsync = j.os.fsync
+
+    def record_sync(fd):
+        nonlocal clock
+        fsync(fd)
+        clock += 23 if stat.S_ISDIR(j.os.fstat(fd).st_mode) else 17
+
+    monkeypatch.setattr(j.os, "fsync", record_sync)
+    monkeypatch.setattr(j, "time", SimpleNamespace(time=j.time.time, monotonic=j.time.monotonic,
+                                                  monotonic_ns=lambda: clock))
+    timing = journal.progress(phase="experts", groups_done=1)
+    stored = json.loads((tmp_path / "journal/progress.json").read_text())
+    assert timing == dict(started_at=stored["time"], create_ns=0, write_flush_ns=0, file_sync_ns=17,
+                          close_replace_ns=0, directory_sync_ns=23, cleanup_ns=0)
+
+
+def test_progress_still_propagates_failed_file_sync(tmp_path, monkeypatch):
+    journal = open_journal(tmp_path)
+    journal.progress(phase="experts", groups_done=1)
+
+    def fail_sync(fd):
+        raise OSError("failed sync")
+
+    monkeypatch.setattr(j.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="failed sync"):
+        journal.progress(groups_done=2)
+    assert json.loads((tmp_path / "journal/progress.json").read_text())["groups_done"] == 1
+    assert not list((tmp_path / "journal").glob(".json-*"))
