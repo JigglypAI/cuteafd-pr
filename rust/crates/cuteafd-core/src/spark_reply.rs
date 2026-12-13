@@ -12,6 +12,8 @@ pub enum SparkReplyFormat {
     /// K1 v1 asymmetric per-64 `i8` groups. Only families whose partial replies are
     /// normalized after the reply (Ergo) produce it.
     I8,
+    /// The row-scaled signed 6-bit record (`crate::i6_row`). Ergo EXL3 experts only.
+    I6,
 }
 
 /// Explicit selections remain optional so omission retains each family's defaults.
@@ -31,18 +33,19 @@ pub fn requested() -> SparkReplyFormats {
     REQUESTED.get().copied().unwrap_or_default()
 }
 
-/// Refusal of an `i8` selection outside the families that produce it. Every other
-/// family's reply code may treat `SparkReplyFormat::I8` as unreachable behind it.
-pub const I8_FAMILIES: &str = "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format";
+/// Refusal of an `i8` or `i6` selection outside the families that produce it. Every other
+/// family's reply code may treat `SparkReplyFormat::I8` and `I6` as unreachable behind it.
+pub const ERGO_FORMATS: &str = "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 or i6 is an Ergo reply format";
 
 impl SparkReplyFormats {
-    pub fn selects_i8(self) -> bool {
-        self.prefill == Some(SparkReplyFormat::I8) || self.decode == Some(SparkReplyFormat::I8)
+    /// Whether either phase selects a format only Ergo's per-expert partial replies produce.
+    pub fn selects_ergo_format(self) -> bool {
+        [self.prefill, self.decode].iter().any(|f| f.is_some_and(SparkReplyFormat::ergo_only))
     }
 
-    /// `i8` replies exist only where partials are normalized after the reply (Ergo).
+    /// `i8` and `i6` replies exist only where partials are normalized after the reply (Ergo).
     pub fn require_family(self, family: &str) -> Result<(), &'static str> {
-        if self.selects_i8() && family != "ergo" { Err(I8_FAMILIES) } else { Ok(()) }
+        if self.selects_ergo_format() && family != "ergo" { Err(ERGO_FORMATS) } else { Ok(()) }
     }
 
     pub fn prefill(self, partial: bool) -> SparkReplyFormat {
@@ -83,6 +86,11 @@ impl SparkReplyFormats {
 }
 
 impl SparkReplyFormat {
+    /// `i8` and `i6`: records only Ergo's per-expert partial replies produce.
+    pub const fn ergo_only(self) -> bool {
+        matches!(self, Self::I8 | Self::I6)
+    }
+
     pub fn row_bytes(self, hidden: usize) -> Option<usize> {
         if hidden == 0 || hidden % 32 != 0 {
             return None;
@@ -92,6 +100,7 @@ impl SparkReplyFormat {
             Self::Fp8 => hidden.checked_add(hidden / 32),
             Self::Nvfp4 => (hidden / 2).checked_add(hidden / 16),
             Self::I8 => hidden.checked_add(hidden / 32)?.checked_add(hidden / 64),
+            Self::I6 => crate::i6_row::record_bytes(hidden),
         }
     }
 
@@ -145,6 +154,11 @@ pub enum ReplyTransformRefusal {
     FormatFloor,
     /// MXFP4 tiled experts have no row-wide referenced writer.
     ExpertsUnsupported,
+    /// The transform is set and no phase resolves to a qualified referenced format
+    /// (EXL3 `i6` or `i8` prefill).
+    PhaseFormat,
+    /// `i6` replies on MXFP4 experts: the tiled epilogue has no row maximum.
+    I6ExpertsUnsupported,
     /// An unknown sidecar schema.
     UnknownSchema,
     /// The snapshot has no verified, immutable, content-addressed weight identity.
@@ -164,6 +178,8 @@ impl fmt::Display for ReplyTransformRefusal {
             Self::NoSparkWire => "SPARK_REPLY_TRANSFORM needs Spark expert ranks; this layout has none",
             Self::FormatFloor => "SPARK_REPLY_TRANSFORM refuses plain NVFP4 replies (the E4M3 scale floor loses the residual); use a row-scaled, i6, i8 or fp8 reply",
             Self::ExpertsUnsupported => "SPARK_REPLY_TRANSFORM has no MXFP4 tiled-expert writer; serve EXL3 experts or leave it off",
+            Self::PhaseFormat => "SPARK_REPLY_TRANSFORM applies to EXL3 i6 or i8 prefill replies; set SPARK_PREFILL_REPLY_FORMAT=i6 or i8, or leave it off",
+            Self::I6ExpertsUnsupported => "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i6 needs EXL3 experts: the MXFP4 tiled epilogue has no row maximum",
             Self::UnknownSchema => "SPARK_REPLY_TRANSFORM refused: unknown reply_ref sidecar schema",
             Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs a verified, immutable, content-addressed weight identity for this snapshot",
             Self::SidecarDigest => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar payload, metadata or shape differs from the manifest's reply_ref",
@@ -230,6 +246,7 @@ impl fmt::Display for SparkReplyFormat {
             Self::Fp8 => "fp8",
             Self::Nvfp4 => "nvfp4",
             Self::I8 => "i8",
+            Self::I6 => "i6",
         })
     }
 }
@@ -241,7 +258,8 @@ impl FromStr for SparkReplyFormat {
             "fp8" => Ok(Self::Fp8),
             "nvfp4" => Ok(Self::Nvfp4),
             "i8" => Ok(Self::I8),
-            _ => Err("Spark reply format must be bf16, fp8, nvfp4 or i8"),
+            "i6" => Ok(Self::I6),
+            _ => Err("Spark reply format must be bf16, fp8, nvfp4, i8 or i6"),
         }
     }
 }

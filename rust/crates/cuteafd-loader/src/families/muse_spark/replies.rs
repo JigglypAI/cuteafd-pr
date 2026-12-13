@@ -31,7 +31,8 @@ impl From<cuteafd_core::SparkReplyFormat> for WideFormat {
         match format { cuteafd_core::SparkReplyFormat::Bf16 => Self::Bf16,
             cuteafd_core::SparkReplyFormat::Fp8 => Self::Fp8,
             cuteafd_core::SparkReplyFormat::Nvfp4 => Self::Nvfp4,
-            cuteafd_core::SparkReplyFormat::I8 => unreachable!("{}", cuteafd_core::spark_reply::I8_FAMILIES) }
+            cuteafd_core::SparkReplyFormat::I8 | cuteafd_core::SparkReplyFormat::I6 =>
+                unreachable!("{}", cuteafd_core::spark_reply::ERGO_FORMATS) }
     }
 }
 

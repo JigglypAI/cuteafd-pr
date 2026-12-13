@@ -38,6 +38,7 @@ impl Reply {
             SparkReplyFormat::Nvfp4 => (PartialWire::Nvfp4Row, 1),
             SparkReplyFormat::Fp8 => (PartialWire::Fp8, 1),
             SparkReplyFormat::I8 => (PartialWire::I8, 1),
+            SparkReplyFormat::I6 => (PartialWire::I6, 1),
         }
     }
 

@@ -767,8 +767,8 @@ async fn run() -> Result<()> {
         decode: family_reply.decode.or(initial_reply.decode),
     };
     // A Spark worker follows its coordinator, and the planner checks its checkpoint's family.
-    anyhow::ensure!(!reply.selects_i8() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
-        | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::I8_FAMILIES);
+    anyhow::ensure!(!reply.selects_ergo_format() || matches!(command, Commands::ServeErgo(_) | Commands::ErgoGolden(_)
+        | Commands::Expertd(_) | Commands::Plan(_)), cuteafd_core::spark_reply::ERGO_FORMATS);
     cuteafd_core::spark_reply::set_requested(reply).map_err(anyhow::Error::msg)?;
     // The planner refuses with its checkpoint's family; every other command here.
     let transform = reply_transform(&matches).or(initial_transform).unwrap_or_default();

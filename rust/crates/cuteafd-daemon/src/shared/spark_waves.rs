@@ -1054,7 +1054,8 @@ impl<T: Transport> Backend for Native<T> {
                     cuteafd_core::SparkReplyFormat::Fp8 => 1,
                     cuteafd_core::SparkReplyFormat::Nvfp4 => 2,
                     // select_combined_reply above refuses it.
-                    cuteafd_core::SparkReplyFormat::I8 => unreachable!("a combined Spark reply has no i8 format"),
+                    cuteafd_core::SparkReplyFormat::I8 | cuteafd_core::SparkReplyFormat::I6 =>
+                        unreachable!("a combined Spark reply has no {} format", decision.format),
                 });
                 if decision.prefill_rows != 0 {
                     tracing::info!(target: "cuteafd::spark_reply", sequence = job.sequence, format = %decision.format,

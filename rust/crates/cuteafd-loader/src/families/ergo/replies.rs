@@ -20,6 +20,8 @@ pub enum PartialFormat {
     Fp8,
     /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
     I8,
+    /// Row-scaled signed 6-bit codes (`cuteafd_core::i6_row`). EXL3 experts only.
+    I6,
 }
 
 impl PartialFormat {
@@ -31,6 +33,7 @@ impl PartialFormat {
             Self::Nvfp4 => width / 2 + width / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => width + width / 32,
             Self::I8 => width + width / 32 + width / 64,
+            Self::I6 => width * 6 / 8 + width / 32 + cuteafd_core::i6_row::TRAILER_BYTES,
         }
     }
 }
@@ -42,6 +45,7 @@ impl From<cuteafd_core::SparkReplyFormat> for PartialFormat {
             cuteafd_core::SparkReplyFormat::Fp8 => Self::Fp8,
             cuteafd_core::SparkReplyFormat::Nvfp4 => Self::Nvfp4,
             cuteafd_core::SparkReplyFormat::I8 => Self::I8,
+            cuteafd_core::SparkReplyFormat::I6 => Self::I6,
         }
     }
 }
@@ -53,8 +57,102 @@ impl From<PartialFormat> for cuteafd_core::SparkReplyFormat {
             PartialFormat::Nvfp4 => Self::Nvfp4,
             PartialFormat::Fp8 => Self::Fp8,
             PartialFormat::I8 => Self::I8,
+            PartialFormat::I6 => Self::I6,
         }
     }
+}
+
+impl PartialFormat {
+    /// Bytes of one record at `width`, with or without the reference transform: FP8 and
+    /// `i8` append the 16-byte gain trailer (`cuteafd_core::reply_ref::TRAILER_BYTES`);
+    /// row-scaled NVFP4 and `i6` carry the gain in their own trailer.
+    pub const fn record_bytes(self, width: usize, reference: bool) -> usize {
+        let appended = if reference && matches!(self, Self::Fp8 | Self::I8) {
+            cuteafd_core::reply_ref::TRAILER_BYTES
+        } else {
+            0
+        };
+        self.row_bytes(width) + appended
+    }
+
+    /// The record codec a referenced phase writes (`cuteafd_core::reply_ref`); BF16 never
+    /// carries a reference, and Ergo's NVFP4 is the row-scaled record.
+    pub const fn reference_format(self) -> Option<cuteafd_core::reply_ref::ReferenceFormat> {
+        use cuteafd_core::reply_ref::ReferenceFormat;
+        match self {
+            Self::Bf16 => None,
+            Self::Nvfp4 => Some(ReferenceFormat::Nvfp4Row),
+            Self::Fp8 => Some(ReferenceFormat::Fp8),
+            Self::I8 => Some(ReferenceFormat::I8),
+            Self::I6 => Some(ReferenceFormat::I6),
+        }
+    }
+}
+
+/// One phase's resolved reply wire: the record format and whether its records carry the
+/// reference transform (request flag `PARTIAL_REFERENCE`, RFC #573 §1a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseWire {
+    pub format: PartialFormat,
+    pub reference: bool,
+}
+
+impl PhaseWire {
+    pub const fn plain(format: PartialFormat) -> Self {
+        Self { format, reference: false }
+    }
+
+    pub const fn record_bytes(self, width: usize) -> usize {
+        self.format.record_bytes(width, self.reference)
+    }
+}
+
+/// The one resolution of `(format, transform)` per phase (RFC #573 §1a, contract C1). Score
+/// steps take the prefill wire; decode and MtpVerify take the decode wire. Admission, stride,
+/// the request flag, the worker check, the writer and the inverse all read this value and
+/// never the raw keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErgoPhases {
+    pub prefill: PhaseWire,
+    pub decode: PhaseWire,
+}
+
+impl ErgoPhases {
+    pub const fn phase(self, prefill: bool) -> PhaseWire {
+        if prefill { self.prefill } else { self.decode }
+    }
+
+    /// Whether any phase carries the reference: only then do the direction tables, the
+    /// staging and the gather exist (contract C5: fail closed, allocate nothing otherwise).
+    pub const fn reference(self) -> bool {
+        self.prefill.reference || self.decode.reference
+    }
+
+    /// Maximum single-rank partial reply payload across both phases, trailers included.
+    /// `decode_rows` bounds the decode/verify step rows.
+    pub fn max_rank_bytes(self, unit_rows: usize, decode_rows: usize, topk: usize, width: usize) -> usize {
+        let prefill = topk * unit_rows * self.prefill.record_bytes(width);
+        let decode = topk * unit_rows.min(decode_rows) * self.decode.record_bytes(width);
+        prefill.max(decode)
+    }
+
+    /// 16-byte-aligned per-row intake plane width covering `max_rank_bytes` over `unit_rows`.
+    pub fn intake_row_bytes(self, unit_rows: usize, decode_rows: usize, topk: usize, width: usize) -> usize {
+        self.max_rank_bytes(unit_rows, decode_rows, topk, width)
+            .div_ceil(unit_rows.max(1))
+            .next_multiple_of(16)
+    }
+}
+
+/// The inputs of [`ErgoPartialPolicy::resolve`], forwarded identically to main, plan, the
+/// launcher dry-run and every Spark worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyInputs {
+    pub formats: cuteafd_core::spark_reply::SparkReplyFormats,
+    pub transform: cuteafd_core::spark_reply::SparkReplyTransform,
+    pub experts: super::NativeSparkFormat,
+    /// The package's manifest has a `reply_ref` sidecar entry.
+    pub sidecar: bool,
 }
 
 /// Phase-static partial reply configuration shared by admission, planner, and runtime.
@@ -71,6 +169,37 @@ impl ErgoPartialPolicy {
         match experts {
             super::NativeSparkFormat::Exl3 | super::NativeSparkFormat::Mxfp4 => PartialFormat::I8,
         }
+    }
+
+    /// Resolves both phases once (RFC #573 §1a). With the transform `off`, every
+    /// combination keeps its plain behaviour, except that `i6` needs EXL3 experts. With
+    /// `mean` (PR5), only EXL3 `i6`/`i8` prefill carries the reference; decode and MtpVerify
+    /// stay plain in their own format.
+    pub fn resolve(inputs: ReplyInputs) -> Result<ErgoPhases, cuteafd_core::spark_reply::ReplyTransformRefusal> {
+        use super::NativeSparkFormat;
+        use cuteafd_core::spark_reply::{ReplyTransformRefusal as Refusal, SparkReplyTransform as Transform};
+        let prefill = inputs.formats.prefill.map_or(Self::default_prefill(inputs.experts), Into::into);
+        let decode = PartialFormat::from(inputs.formats.decode());
+        if inputs.experts == NativeSparkFormat::Mxfp4 && (prefill == PartialFormat::I6 || decode == PartialFormat::I6) {
+            return Err(Refusal::I6ExpertsUnsupported);
+        }
+        let plain = ErgoPhases { prefill: PhaseWire::plain(prefill), decode: PhaseWire::plain(decode) };
+        match inputs.transform {
+            Transform::Off => return Ok(plain),
+            // The weights-only direction (RFC §7 step 2) has no derivation bound yet.
+            Transform::Svd => return Err(Refusal::KernelsNotBound),
+            Transform::Mean => {}
+        }
+        if inputs.experts == NativeSparkFormat::Mxfp4 {
+            return Err(Refusal::ExpertsUnsupported);
+        }
+        if !inputs.sidecar {
+            return Err(Refusal::NoSidecar);
+        }
+        if !matches!(prefill, PartialFormat::I8 | PartialFormat::I6) {
+            return Err(Refusal::PhaseFormat);
+        }
+        Ok(ErgoPhases { prefill: PhaseWire { format: prefill, reference: true }, ..plain })
     }
 
     pub fn from_formats(
@@ -184,4 +313,77 @@ mod tests {
             }
         }
     }
+
+    /// RFC #573 §1a combinations table, every row.
+    #[test]
+    fn resolve_covers_every_row_of_the_combinations_table() {
+        use cuteafd_core::spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T};
+        use SparkReplyFormat::*;
+        let at = |prefill: Option<SparkReplyFormat>, decode: Option<SparkReplyFormat>, transform, experts, sidecar| {
+            ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar })
+        };
+        let (exl3, mxfp4) = (NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4);
+        // off: today's plain behaviour everywhere, plain i6 on EXL3 in both phases.
+        for experts in [exl3, mxfp4] {
+            for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
+                for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
+                    let phases = at(prefill, decode, T::Off, experts, false).unwrap();
+                    assert!(!phases.reference());
+                    let legacy = ErgoPartialPolicy::from_formats(SparkReplyFormats { prefill, decode }, experts);
+                    assert_eq!((phases.prefill.format, phases.decode.format), (legacy.prefill, legacy.decode));
+                }
+            }
+        }
+        let i6 = at(Some(I6), Some(I6), T::Off, exl3, false).unwrap();
+        assert_eq!(i6, ErgoPhases { prefill: PhaseWire::plain(PartialFormat::I6), decode: PhaseWire::plain(PartialFormat::I6) });
+        // MXFP4 i6, even with off.
+        for transform in [T::Off, T::Mean, T::Svd] {
+            assert_eq!(at(Some(I6), None, transform, mxfp4, true), Err(R::I6ExpertsUnsupported));
+            assert_eq!(at(None, Some(I6), transform, mxfp4, true), Err(R::I6ExpertsUnsupported));
+        }
+        // EXL3 i8/i6 prefill under mean: transformed prefill, decode plain in its own format.
+        for prefill in [I8, I6] {
+            for decode in [None, Some(Bf16), Some(I8), Some(I6), Some(Fp8)] {
+                let phases = at(Some(prefill), decode, T::Mean, exl3, true).unwrap();
+                assert_eq!(phases.prefill, PhaseWire { format: prefill.into(), reference: true });
+                assert_eq!(phases.decode, PhaseWire::plain(decode.unwrap_or_default().into()));
+            }
+        }
+        // The omitted EXL3 prefill is i8, so mean transforms it.
+        assert!(at(None, None, T::Mean, exl3, true).unwrap().prefill.reference);
+        // EXL3 bf16 / fp8 / nvfp4 prefill: PhaseFormat.
+        for prefill in [Bf16, Fp8, Nvfp4] {
+            assert_eq!(at(Some(prefill), Some(I8), T::Mean, exl3, true), Err(R::PhaseFormat));
+        }
+        // No sidecar: NoSidecar; MXFP4: ExpertsUnsupported; svd: not bound in this build.
+        assert_eq!(at(Some(I8), None, T::Mean, exl3, false), Err(R::NoSidecar));
+        assert_eq!(at(Some(I8), None, T::Mean, mxfp4, false), Err(R::ExpertsUnsupported));
+        assert_eq!(at(Some(I8), None, T::Svd, exl3, true), Err(R::KernelsNotBound));
+    }
+
+    /// Same-format i8 in both phases with mean: +16 B on prefill only; the intake plane is the
+    /// max over the two phases; i6 is 6416 B with or without the reference.
+    #[test]
+    fn same_format_i8_carries_the_trailer_on_prefill_only() {
+        use cuteafd_core::spark_reply::SparkReplyTransform as T;
+        let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
+        let phases = ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: i8, transform: T::Mean, experts: NativeSparkFormat::Exl3, sidecar: true }).unwrap();
+        assert_eq!((phases.phase(true).record_bytes(8192), phases.phase(false).record_bytes(8192)), (8592, 8576));
+        assert_eq!(PhaseWire { format: PartialFormat::I6, reference: true }.record_bytes(8192), 6416);
+        assert_eq!(PhaseWire::plain(PartialFormat::I6).record_bytes(8192), 6416);
+        assert_eq!(Some(PartialFormat::I6.row_bytes(8192)), cuteafd_core::i6_row::record_bytes(8192));
+        let bound = phases.max_rank_bytes(2752, 1024, 8, 8192);
+        assert_eq!(bound, 8 * 2752 * 8592);
+        let decode_heavy = ErgoPhases { prefill: PhaseWire::plain(PartialFormat::Nvfp4), decode: PhaseWire::plain(PartialFormat::Bf16) };
+        assert_eq!(decode_heavy.max_rank_bytes(2752, 1024, 8, 8192), 8 * 1024 * 16384);
+        let row = phases.intake_row_bytes(2752, 1024, 8, 8192);
+        assert!(row * 2752 >= bound && row % 16 == 0);
+        for format in [PartialFormat::Fp8, PartialFormat::I8, PartialFormat::Nvfp4, PartialFormat::I6] {
+            let core = format.reference_format().unwrap();
+            assert_eq!(core.record_bytes(8192, true), Some(format.record_bytes(8192, true)));
+            assert_eq!(core.record_bytes(8192, false), Some(format.record_bytes(8192, false)));
+        }
+    }
+
 }

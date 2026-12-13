@@ -193,6 +193,9 @@ pub enum PartialFormat {
     Fp8,
     /// K1 v1 per-64 `i8` groups (`cuteafd_core::i8_row`).
     I8,
+    /// Row-scaled signed 6-bit codes (`cuteafd_core::i6_row`). EXL3 experts only; not in
+    /// `ALL`, which lists the formats every expert format exports.
+    I6,
 }
 
 impl PartialFormat {
@@ -204,6 +207,7 @@ impl PartialFormat {
             Self::Nvfp4 => "nvfp4",
             Self::Fp8 => "fp8",
             Self::I8 => "i8",
+            Self::I6 => "i6",
         }
     }
 
@@ -214,6 +218,7 @@ impl PartialFormat {
             Self::Nvfp4 => "nvfp4r",
             Self::Fp8 => "fp8",
             Self::I8 => "i8",
+            Self::I6 => "i6",
         }
     }
 
@@ -223,6 +228,7 @@ impl PartialFormat {
             Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16 + cuteafd_core::nvfp4_row::ROW_SCALE_BYTES,
             Self::Fp8 => HIDDEN + HIDDEN / 32,
             Self::I8 => HIDDEN + HIDDEN / 32 + HIDDEN / 64,
+            Self::I6 => HIDDEN * 6 / 8 + HIDDEN / 32 + cuteafd_core::i6_row::TRAILER_BYTES,
         }
     }
 
@@ -232,6 +238,7 @@ impl PartialFormat {
             SparkReplyFormat::Nvfp4 => Ok(Self::Nvfp4),
             SparkReplyFormat::Fp8 => Ok(Self::Fp8),
             SparkReplyFormat::I8 => Ok(Self::I8),
+            SparkReplyFormat::I6 => Ok(Self::I6),
         }
     }
 }
