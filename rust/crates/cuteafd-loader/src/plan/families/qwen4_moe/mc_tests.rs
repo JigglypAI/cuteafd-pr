@@ -536,15 +536,17 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
         let package = manifest.parent().unwrap().join("exl3")
             .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
         let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
+        // The t2p5/t3 package (#631) is cooperative A16 only: installed without A8 siblings.
+        let a8 = codebook == "fitq" && !t2p5(quant);
         for gpus in [1usize, 2] {
             let root = package.join(format!("rtx-tp{gpus}"));
-            assert_eq!(package_ships_a8(&root)?, codebook == "fitq", "{codebook} K{bits} {gpus} RTX");
+            assert_eq!(package_ships_a8(&root)?, a8, "{codebook} K{bits} {gpus} RTX");
             let int8 = read(gpus, Policy::Int8)?;
-            assert_eq!(int8.fitq_prefill, if codebook == "fitq" { Policy::Int8 } else { Policy::Exact },
+            assert_eq!(int8.fitq_prefill, if a8 { Policy::Int8 } else { Policy::Exact },
                 "{codebook} K{bits} {gpus} RTX");
             assert_eq!(read(gpus, Policy::Exact)?.fitq_prefill, Policy::Exact);
         }
-        if codebook != "fitq" {
+        if !a8 {
             continue;
         }
         // Drop the A8 siblings: the package now ships A16 programs only and int8 resolves exact.
