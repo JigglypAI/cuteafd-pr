@@ -1,7 +1,7 @@
 //! The CUDA copy engine behind every family's host snapshot tier: two logical
-//! queues (store, restore), one physical stream pair per registered device, and
-//! a nonblocking event probe per stream. Registered allocations route each copy
-//! to its owning GPU; the engine keeps those owners alive until its queues drain.
+//! queues (store, restore) with one physical stream pair per registered device.
+//! Registered allocations route each copy to its owning GPU; the engine keeps
+//! those owners alive until its queues drain.
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Space};
 use cuteafd_ffi::{CopyMechanism, CudaRuntime, CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
@@ -26,27 +26,17 @@ pub(crate) fn range(buffer: CuteafdDeviceBuffer) -> DeviceRange {
     }
 }
 
-/// One device-owned stream and its nonblocking event probe.
+/// One device-owned copy stream and its pending completion events.
 struct StreamState<'a> {
     device: Device<'a>,
     raw: *mut c_void,
-    probe: *mut c_void,
     pending: VecDeque<(u64, *mut c_void)>,
-    probing: Option<u64>,
 }
 impl<'a> StreamState<'a> {
     fn new(device: Device<'a>) -> Result<Self> {
         device.run(|| {
             let raw = device.library.cuda_stream_create()?;
-            let probe = match device.library.cuda_stream_create() {
-                Ok(probe) => probe,
-                Err(error) => {
-                    // SAFETY: this newly-created stream has no submitted work.
-                    let _ = unsafe { device.library.cuda_stream_destroy(raw) };
-                    return Err(error);
-                }
-            };
-            Ok(Self { device, raw, probe, pending: VecDeque::new(), probing: None })
+            Ok(Self { device, raw, pending: VecDeque::new() })
         })
     }
     fn synchronize(&self) -> Result<()> {
@@ -61,33 +51,26 @@ impl<'a> StreamState<'a> {
         };
         let _device = self.device.enter()?;
         let library = self.device.library;
-        if self.probing != Some(id) {
-            // SAFETY: both handles belong to this live state and its device.
-            unsafe { library.cuda_stream_wait_event(self.probe, event)?; }
-            self.probing = Some(id);
-        }
-        // SAFETY: the probe is live and its owning device is current.
-        if !unsafe { library.cuda_stream_query(self.probe)? } { return Ok(false); }
+        // SAFETY: the event belongs to this live state and its device is current.
+        if !unsafe { library.cuda_event_query(event)? } { return Ok(false); }
         while let Some(&(pending, event)) = self.pending.front() {
-            // SAFETY: this state's events up through `id` have completed.
+            // SAFETY: events on this stream complete in FIFO order, so every
+            // pending event up through `id` has completed.
             unsafe { library.cuda_event_destroy(event)?; }
             self.pending.pop_front();
             if pending == id { break; }
         }
-        self.probing = None;
         Ok(true)
     }
 }
 impl Drop for StreamState<'_> {
     fn drop(&mut self) {
         let result = self.device.run(|| -> Result<()> {
-            // SAFETY: the state owns these streams and events. Drain before
+            // SAFETY: the state owns this stream and its events. Drain before
             // destroying them; stream destruction alone is asynchronous.
             unsafe {
                 self.device.library.cuda_stream_synchronize(self.raw)?;
-                self.device.library.cuda_stream_synchronize(self.probe)?;
                 for &(_, event) in &self.pending { self.device.library.cuda_event_destroy(event)?; }
-                self.device.library.cuda_stream_destroy(self.probe)?;
                 self.device.library.cuda_stream_destroy(self.raw)?;
             }
             Ok(())
@@ -498,6 +481,70 @@ mod cuda_tests {
         assert!(inventory.receipts.iter().all(|r| r.allocation.location != Location::coordinator(0)),
             "registered target buffers are borrowed, not new owners");
         assert_eq!(fixture.events()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn polling_later_pending_event_does_not_hide_earlier_completed_event() -> Result<()> {
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let owner = Allocation::new(Device { library: &library, id: 0 }, 256, crate::shared::memory::TEST)?;
+        let mut engine = CudaCopyEngine::registered(&library, &[owner.buffer])?;
+        engine.runtime = None;
+        let chunk = engine.allocate_chunk(256)?;
+        let first = engine.record(Stream::Restore)?;
+        engine.h2d(Stream::Restore, HostRange { chunk: chunk.id, offset: 0, bytes: 256 }, range(owner.buffer))?;
+        let second = engine.record(Stream::Restore)?;
+        let before_poll = fixture.events()?.len();
+        assert!(!engine.completed(second)?, "later pending copy must not report complete");
+        assert!(engine.completed(first)?, "polling a later pending event hid an earlier completed event");
+        assert!(!engine.completed(second)?, "completing an earlier event must leave a later pending event incomplete");
+        assert_eq!(engine.streams[0][Stream::Restore as usize].pending.len(), 1);
+        assert!(!fixture.events()?[before_poll..].contains('W'),
+            "polling must query the event directly without waiting on a probe stream");
+        engine.synchronize(Stream::Restore)?;
+        assert!(engine.completed(second)?);
+        assert!(engine.streams[0][Stream::Restore as usize].pending.is_empty());
+        // Querying a later completed event must also reap and destroy earlier FIFO events.
+        let third = engine.record(Stream::Restore)?;
+        let fourth = engine.record(Stream::Restore)?;
+        let destroys_before = fixture.events()?.matches('E').count();
+        assert!(engine.completed(fourth)?);
+        assert_eq!(fixture.events()?.matches('E').count() - destroys_before, 2);
+        assert!(engine.streams[0][Stream::Restore as usize].pending.is_empty());
+        assert!(engine.completed(third)?);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_rank_out_of_order_poll_keeps_partial_completion_and_device_selection_sound() -> Result<()> {
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let owners = [
+            Allocation::new(Device { library: &library, id: 0 }, 256, crate::shared::memory::TEST)?,
+            Allocation::new(Device { library: &library, id: 1 }, 256, crate::shared::memory::TEST)?,
+        ];
+        library.cuda_set_device(0)?;
+        let streams_before = fixture.events()?.matches('V').count();
+        let mut engine = CudaCopyEngine::registered(&library, &[owners[0].buffer, owners[1].buffer])?;
+        engine.runtime = None;
+        let chunk = engine.allocate_chunk(256)?;
+        let first = engine.record(Stream::Restore)?;
+        // Only rank 1 receives an async copy; rank 0's second event is already complete.
+        engine.h2d(Stream::Restore, HostRange { chunk: chunk.id, offset: 0, bytes: 256 }, range(owners[1].buffer))?;
+        let second = engine.record(Stream::Restore)?;
+        assert!(!engine.completed(second)?, "rank 0 completion must not hide pending rank 1 copy");
+        assert!(engine.completed(first)?, "pending rank 1 later event hid earlier completed event");
+        assert_eq!(fixture.events()?.matches('V').count() - streams_before, 4,
+            "two registered devices should create only one store/restore stream pair per device");
+        assert!(engine.streams[0][Stream::Restore as usize].pending.is_empty());
+        assert_eq!(engine.streams[1][Stream::Restore as usize].pending.len(), 1);
+        assert!(!engine.completed(second)?);
+        assert_eq!(library.cuda_get_device()?, 0);
+        engine.synchronize(Stream::Restore)?;
+        assert!(engine.completed(second)?);
+        assert!(engine.streams[1][Stream::Restore as usize].pending.is_empty());
+        assert_eq!(library.cuda_get_device()?, 0);
         Ok(())
     }
 
