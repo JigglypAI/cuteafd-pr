@@ -40,7 +40,7 @@ struct Index {
 
 #[derive(Deserialize)]
 struct Row(
-    String,
+    (usize, String),
     usize,
     u8,
     usize,
@@ -73,7 +73,7 @@ pub(super) fn verify(raw: &[u8], job: &Job) -> Result<()> {
     let index: Index = serde_json::from_value(decode(raw)?)?;
     let paths = sources(index.paths)?;
     ensure!(
-        index.schema == 2
+        index.schema == 3
             && index.sources_xxh128 == job.reads_xxh128
             && key("read-results", json!(paths))? == job.reads_xxh128,
         "invalid source evidence"
@@ -125,15 +125,16 @@ pub(super) fn verify(raw: &[u8], job: &Job) -> Result<()> {
         }
     }
     ensure!(used_symbols.len() == symbols.len(), "unreferenced symbol");
-    let mut labels = Vec::new();
+    let mut labels = Vec::<String>::new();
     let mut unique = BTreeSet::new();
     let mut reads = BTreeSet::new();
     let mut used_ir = BTreeSet::new();
     let mut cubins = BTreeSet::new();
-    for Row(label, read, kind, ir, abi, object, refs, plan, parity) in &index.rows {
-        relative(label)?;
+    for Row((prefix, suffix), read, kind, ir, abi, object, refs, plan, parity) in &index.rows {
+        let label = expand(labels.last().map_or("", String::as_str), *prefix, suffix)?;
+        relative(&label)?;
         ensure!(
-            unique.insert(label)
+            unique.insert(label.clone())
                 && *read < index.reads.len()
                 && *parity == 1
                 && *kind <= 1

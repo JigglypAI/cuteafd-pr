@@ -299,7 +299,10 @@ fn check_record_mutations(root: &Path, set: &str) {
     for (pointer, change) in [
         ("/rows/0/8", json!(0)),
         ("/rows/0/8", json!(true)),
-        ("/rows/0/0", json!("../label")),
+        ("/rows/0/0", json!([0, "../label"])),
+        ("/rows/0/0/0", json!(1)),
+        ("/rows/0/0/0", json!(false)),
+        ("/schema", json!(2)),
         ("/rows/0/5", json!("f".repeat(32))),
         ("/rows/0/6", json!([])),
         ("/ir/0", json!("a".repeat(43))),

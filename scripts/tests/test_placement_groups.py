@@ -25,6 +25,10 @@ BASELINE, CANDIDATE = ARCHIVES["batches"]
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = json.loads((ROOT / "scripts/build/placement-jobs.json").read_bytes())
 LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
+# Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
+# checked-in invocation inventory, including the three new Qwen K2/3 jobs.
+PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
+GROUPS = 35 + PACKAGES
 
 
 def _module(name, path):
@@ -286,7 +290,7 @@ def test_retained_pair_reuse(tmp_path):
                     for k, p, digest in zip(("all", "v4"), paths, hashes, strict=True)}
         layout = {"packages": []}
         workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout)}
-        assert len(workers) == 66
+        assert len(workers) == GROUPS
         report = store.plan_reuse(tmp_path, workers, receipts)
         assert identity.canonical(report) == identity.canonical(store.plan_reuse(tmp_path, workers, receipts))
         calls = []
@@ -297,10 +301,10 @@ def test_retained_pair_reuse(tmp_path):
 
         groups = [store.produce(tmp_path, job, worker) for job in workers]
         assert calls == [row["job_xxh128"] for row in report["decisions"] if row["action"] == "build"]
-        assert len(calls) + len(report["reusable"]) == 66
+        assert len(calls) + len(report["reusable"]) == GROUPS
         receipts = {g.job.identity(): g.receipt_xxh128 for g in groups}
         if not prefix:
-            assert len(calls) == 66
+            assert len(calls) == GROUPS
             previous = {job.name: job for job in workers}
             del archives, workers
             continue
@@ -311,11 +315,11 @@ def test_retained_pair_reuse(tmp_path):
             if job.identity() in report["reusable"]:
                 store.produce(tmp_path, job, workers.__getitem__, verify=True)
         assert store.plan_reuse(tmp_path, workers, receipts)["reusable"] == receipts
-        # Resume the second batch with one missing package and 65 sealed hits.
+        # Resume the second batch with one missing package and all other groups sealed.
         missing = groups[-1].job
         (tmp_path / "placement-groups" / missing.owner / missing.identity()).rename(tmp_path / "held")
         partial = store.plan_reuse(tmp_path, workers, receipts)
-        assert partial["counts"] == dict(reuse=65, build=1, blocked=0, verify=0)
+        assert partial["counts"] == dict(reuse=GROUPS - 1, build=1, blocked=0, verify=0)
         calls.clear()
         resumed = [store.produce(tmp_path, job, worker) for job in workers]
         assert calls == [missing.identity()] and resumed == groups
@@ -326,7 +330,7 @@ def test_retained_pair_reuse(tmp_path):
         snapshot = store.publish(tmp_path, selection, resumed, packets=packets)
         verified = store.read(tmp_path, selection, groups, snapshot.receipt_xxh128)
         copy, report = store.replicate(tmp_path, replica, selection, groups, verified.receipt_xxh128)
-        assert report == dict(groups_copied=66, set_copied=True)
+        assert report == dict(groups_copied=GROUPS, set_copied=True)
         assert copy.files == verified.files and copy.receipt_xxh128 == verified.receipt_xxh128
         _check_reader_snapshot(CANDIDATE, archives, selection, groups, copy)
 
@@ -372,8 +376,8 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
         files = {name: sources.File("100644", (ROOT / name).read_bytes()) for name in (recipes.JOBS, sources.LOCK)}
         derived, rows = declarations.requests({"engine": sources.Tree(files)}, native,
                                               catalog.dense_recipe(*_dense()))
-        assert len(rows) == 66 and sum("labels" not in row for row in rows) == 31
-        print("Baseline pre-dispatch generic=35 labels=6014 packages=31")
+        assert len(rows) == GROUPS and sum("labels" not in row for row in rows) == PACKAGES
+        print(f"Baseline pre-dispatch generic=35 labels=6014 packages={PACKAGES}")
     archives = {
         "all": (a, _archive(a, BASELINE["all"])),
         "v4": (v, _archive(v, BASELINE["v4"])),
@@ -416,14 +420,14 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     report = _offline("assemble", args, "--pmul-root", packets[0], "--pmul-worker", packets[1])
     snapshot = store.read(tmp_path, selection, groups, report["receipt_xxh128"])
     assert report["receipt_bytes"] == snapshot.receipt_bytes
-    assert report["groups"] == 66 and report["views"] == BASELINE["views"] and report["recorded"]
+    assert report["groups"] == GROUPS and report["views"] == BASELINE["views"] and report["recorded"]
     assert not report["receipt_warning"]
     assert _offline("verify", args, "--receipt-xxh128", snapshot.receipt_xxh128) == dict(report, action="verify")
     elapsed = time.monotonic() - start
     destination = tmp_path.parent / "replica"
     destination.mkdir()
     copied = _offline("replicate", args, "--receipt-xxh128", snapshot.receipt_xxh128, "--destination", destination)
-    assert copied == dict(report, action="replicate", groups_copied=66, set_copied=True)
+    assert copied == dict(report, action="replicate", groups_copied=GROUPS, set_copied=True)
     replica = store.read(destination / "placement-offline", selection, groups, snapshot.receipt_xxh128)
     assert replica.files == snapshot.files
     assert (replica.directory / "all/lib/fp8/fp8-glm/tp1").is_dir()
@@ -815,9 +819,10 @@ def test_compact_record_hashes_roundtrip(pair):
     _, workers = pair
     _, raw, _ = next(iter(workers.values()))
     index = identity.parse(records.pack(raw))
-    assert index["schema"] == 2
+    assert index["schema"] == 3
     assert records.source_results(index) == next(iter(raw.values()))["source_reads_sha256"]
-    for label, _, _, ir, abi, obj, images, *_ in index["rows"]:
+    assert list(records.labels(index)) == list(raw)
+    for label, (_, _, _, ir, abi, obj, images, *_) in zip(records.labels(index), index["rows"], strict=True):
         record = raw[label]
         assert records._decode(index["ir"][ir]) == record["ir_sha256"]
         assert records._decode(abi) == record["abi_sha256"]
@@ -825,6 +830,16 @@ def test_compact_record_hashes_roundtrip(pair):
         assert [records._decode(index["images"][i][0]) for i in images] == record["cubin_sha256"]
     with pytest.raises(ValueError):
         records._decode("A" * 42 + "B")
+
+
+def test_label_prefixes_preserve_order_and_reject_noncanonical_encodings():
+    labels = ["é/乙.o", "é/甲.o", "a/file.o", "a/f.o"]
+    rows = [[prefix] for prefix in records._prefixes(labels)]
+    assert rows[1] == [[2, "甲.o"]]
+    assert list(records.labels({"rows": rows})) == labels
+    for invalid in ([True, "b"], [6, "b"], [0, labels[1]], [2, "../b"], [2, 1]):
+        with pytest.raises(ValueError):
+            list(records.labels({"rows": [rows[0], [invalid]]}))
 
 
 def test_cleanup_failure_preserves_hash_stream_error(monkeypatch):

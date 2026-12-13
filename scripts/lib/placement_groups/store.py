@@ -18,7 +18,7 @@ import warnings
 
 from . import assembly, catalog, normalizer
 from .identity import canonical, hexdigest, key, parse, relative, xxh128
-from .records import labels_xxh128, pack, source_results
+from .records import labels, labels_xxh128, pack, source_results
 
 CHECKOUT = Path(__file__).resolve().parents[3]
 MODULES = Path("scripts/lib/placement_groups")
@@ -296,9 +296,9 @@ def _group(root, job, digest):
         raise ValueError("missing records or invalid group fragment")
     index = parse(records)
     source_results(index)
-    if (index["sources_xxh128"] != job.reads_xxh128 or canonical(index.get("schema")) != b"2"
+    if (index["sources_xxh128"] != job.reads_xxh128 or canonical(index.get("schema")) != b"3"
             or canonical(index) != records
-            or not job.accepts_labels(row[0] for row in index["rows"])
+            or not job.accepts_labels(labels(index))
             or any(len(row) != 9 or type(row[8]) is not int or row[8] != 1 for row in index["rows"])):
         raise ValueError("invalid recorded labels or SM parity")
     return Group(job, xxh128(raw)), len(raw) + len(records), {

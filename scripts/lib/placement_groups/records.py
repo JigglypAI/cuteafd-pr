@@ -46,7 +46,7 @@ def _resources(kernels, symbols):
 def pack(records):
     """Keep external SHA-256 identities intact and intern repeated per-job evidence.
 
-    All SHA-256 values use unpadded base64url. Paths and symbols share prefixes
+    All SHA-256 values use unpadded base64url. Paths, labels and symbols share prefixes
     with their predecessor (Unicode code points). Row = label, read set, IR kind,
     IR index, ABI, object, ordered cubin IDs, plan digest,
     exact 170/188 parity. A PTX object can legitimately lack a C header.
@@ -57,7 +57,8 @@ def pack(records):
     path_ids = {path: i for i, path in enumerate(sorted({p for r in records.values()
                                                        for p in r["source_reads_sha256"]}))}
     sources, images, ir = {}, [], {}
-    for label, record in records.items():
+    for (label, record), prefix in zip(records.items(), _prefixes(records), strict=True):
+        relative(label)
         obj = hexdigest(record["object_sha256"], 64)
         if record.get("sm170_object_sha256") != obj:
             raise ValueError(f"{label}: missing or different SM170 evidence")
@@ -92,14 +93,28 @@ def pack(records):
         plan = record["plan"]
         plan_id = None if plan is None else xxh128(json.dumps(
             plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
-        rows.append([relative(label), read_sets.setdefault(indices, len(read_sets)), int(kind == "ptx"),
+        rows.append([prefix, read_sets.setdefault(indices, len(read_sets)), int(kind == "ptx"),
                      ir.setdefault(record["ir_sha256"], len(ir)), _encode(abi) if abi else None,
                      _encode(obj), refs, plan_id, 1])
     paths = [[n, tail, _encode(sources[path])] for path, (n, tail) in zip(path_ids, _prefixes(path_ids))]
-    return canonical(dict(schema=2, paths=paths, reads=[list(r) for r in read_sets],
+    return canonical(dict(schema=3, paths=paths, reads=[list(r) for r in read_sets],
                           sources_xxh128=key("read-results", sources), symbols=list(_prefixes(symbols)),
                           images=[[_encode(digest), kernels] for digest, kernels in images],
                           ir=[_encode(digest) for digest in ir], rows=rows))
+
+
+def labels(index):
+    """Expand labels in original catalog order, including package subdirectories."""
+    previous = ""
+    for row in index["rows"]:
+        length, suffix = row[0]
+        if type(length) is not int or not 0 <= length <= len(previous) or not isinstance(suffix, str):
+            raise ValueError("invalid label prefix")
+        label = relative(previous[:length] + suffix)
+        if len(commonprefix([previous, label])) != length:
+            raise ValueError("noncanonical label prefix")
+        yield label
+        previous = label
 
 
 def labels_xxh128(labels):
