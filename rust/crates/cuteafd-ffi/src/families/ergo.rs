@@ -97,6 +97,7 @@ pub const SWA_RING_ROWS: usize = 576;
 pub const SWA_WINDOW: usize = 512;
 pub const NORM_EPS: f64 = 1e-12;
 pub const MAX_ROWS: usize = 4096;
+pub const SEGMENT_MAX_ROWS: usize = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS as usize;
 pub const MAX_RANKS: usize = 8;
 pub const ROTARY_PAIRS: usize = HEAD_DIM / 2;
 
@@ -326,6 +327,11 @@ impl ExpertActivations {
         format!("{family}_{}_w{slice_width}_partials_{}", input.label(), output.label())
     }
 
+    /// Exported capacity-8192 row-addressed segments program name for merged Spark waves (#709).
+    pub fn segments_program_name(self, input: Mxfp4InputFormat, slice_width: usize, output: PartialFormat) -> String {
+        format!("{}_segments", self.program_name(input, slice_width, output))
+    }
+
     /// Packed activation bytes for `values` elements (E2M1 nibbles or E4M3 bytes).
     const fn packed_bytes(self, values: usize) -> usize {
         match self {
@@ -469,11 +475,11 @@ pub fn attention_record_bytes(heads: usize, kv: KvLayout) -> Result<(usize, usiz
     Ok((kv_heads, kv.record_bytes(kv_heads, HEAD_DIM)))
 }
 
-/// Exact scratch extent required by `ergo_mxfp4_*_partials_*` for `rows` active region rows.
+/// Exact scratch extent required by `ergo_mxfp4_*_partials_*` (and `_segments`) for `rows` active region rows.
 pub fn mxfp4_partials_scratch_bytes(slice_width: usize, rows: usize, activations: ExpertActivations) -> Result<usize> {
     ensure!((32..=INTERMEDIATE).contains(&slice_width) && slice_width.is_multiple_of(32),
         "Ergo MXFP4 slice width {slice_width} must be a positive multiple of 32 within {INTERMEDIATE}");
-    ensure!((1..=MAX_ROWS).contains(&rows), "Ergo MXFP4 row count {rows} must be in 1..={MAX_ROWS}");
+    ensure!((1..=SEGMENT_MAX_ROWS).contains(&rows), "Ergo MXFP4 row count {rows} must be in 1..={SEGMENT_MAX_ROWS}");
     let pairs = rows.checked_mul(TOPK).context("MXFP4 pair count overflow")?;
     let groups = pairs.min(EXPERTS);
     let tiles = groups + (pairs - groups) / MXFP4_TILE_ROWS;
@@ -741,7 +747,7 @@ pub struct Mxfp4PartialsBatch {
     pub scratch: Buffer,
 }
 
-/// Bound `ergo_mxfp4_{input}_w{width}_partials_{format}` program.
+/// Bound `ergo_mxfp4[_a8]_{input}_w{width}_partials_{format}[_segments]` program.
 pub struct Mxfp4Partials<'a> {
     program: Program<'a>,
     live: Option<Program<'a>>,
@@ -750,6 +756,7 @@ pub struct Mxfp4Partials<'a> {
     output: PartialFormat,
     activations: ExpertActivations,
     max_rows: usize,
+    row_addresses: bool,
     scratch_at_capacity: usize,
 }
 
@@ -765,22 +772,56 @@ impl<'a> Mxfp4Partials<'a> {
 
     pub fn load(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
         output: PartialFormat, activations: ExpertActivations, max_rows: usize) -> Result<Self> {
+        Self::load_with(programs, slice_width, input, output, activations, max_rows, false)
+    }
+
+    pub fn load_segments(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
+        output: PartialFormat, activations: ExpertActivations, max_rows: usize) -> Result<Self> {
+        Self::load_with(programs, slice_width, input, output, activations, max_rows, true)
+    }
+
+    fn load_with(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
+        output: PartialFormat, activations: ExpertActivations, max_rows: usize,
+        row_addresses: bool) -> Result<Self> {
         Self::require_writable(output)?;
         let scratch_at_capacity = mxfp4_partials_scratch_bytes(slice_width, max_rows, activations)?;
-        let name = activations.program_name(input, slice_width, output);
+        let name = if row_addresses {
+            activations.segments_program_name(input, slice_width, output)
+        } else {
+            activations.program_name(input, slice_width, output)
+        };
         let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
-        Self::validate_manifest(program.spec(), slice_width, input, output, activations, max_rows)?;
-        Ok(Self { program, live: None, slice_width, input, output, activations, max_rows, scratch_at_capacity })
+        Self::validate_manifest_with(program.spec(), slice_width, input, output, activations, max_rows, row_addresses)?;
+        Ok(Self {
+            program, live: None, slice_width, input, output, activations, max_rows, row_addresses, scratch_at_capacity,
+        })
     }
 
     pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
         output: PartialFormat, activations: ExpertActivations, max_rows: usize) -> Result<()> {
+        Self::validate_manifest_with(spec, slice_width, input, output, activations, max_rows, false)
+    }
+
+    pub fn validate_manifest_with(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
+        output: PartialFormat, activations: ExpertActivations, max_rows: usize,
+        row_addresses: bool) -> Result<()> {
         Self::require_writable(output)?;
+        let row_cap = if row_addresses { SEGMENT_MAX_ROWS } else { MAX_ROWS };
+        ensure!((1..=row_cap).contains(&max_rows),
+            "Ergo MXFP4 capacity {max_rows} must be in 1..={row_cap} (row_addresses={row_addresses})");
         let scratch_bytes = mxfp4_partials_scratch_bytes(slice_width, max_rows, activations)?;
-        let name = activations.program_name(input, slice_width, output);
+        let name = if row_addresses {
+            activations.segments_program_name(input, slice_width, output)
+        } else {
+            activations.program_name(input, slice_width, output)
+        };
         check_program_abi(spec, &name, MXFP4_PARTIALS_POINTERS, b"ii")?;
         ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
         let g = &spec.geometry;
+        ensure!(
+            g.get("row_addresses").and_then(serde_json::Value::as_bool).unwrap_or(false) == row_addresses,
+            "{name}: geometry row_addresses differs"
+        );
         for (key, value) in [
             ("hidden", HIDDEN as u64),
             ("intermediate", INTERMEDIATE as u64),
@@ -807,6 +848,7 @@ impl<'a> Mxfp4Partials<'a> {
     }
 
     pub fn max_rows(&self) -> usize { self.max_rows }
+    pub fn row_addresses(&self) -> bool { self.row_addresses }
     pub fn scratch_bytes(&self) -> usize { self.scratch_at_capacity }
 
     fn validate_launch(&self, b: &Mxfp4PartialsBatch) -> Result<()> {
@@ -815,8 +857,19 @@ impl<'a> Mxfp4Partials<'a> {
         let scratch_needed = if b.region_rows == 0 { 0 } else {
             mxfp4_partials_scratch_bytes(self.slice_width, b.region_rows, self.activations)?
         };
+        let (x_op, out_op) = if self.row_addresses {
+            (
+                OperandCheck::read(b.x, b.rows * 8, 8),
+                OperandCheck::read(b.out, b.region_rows * 8, 8),
+            )
+        } else {
+            (
+                OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16).allow_mapped_host(),
+                OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16).allow_mapped_output(),
+            )
+        };
         let ops = [
-            OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16).allow_mapped_host(),
+            x_op,
             OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.up, EXPERTS * self.slice_width * (HIDDEN / 2), 16),
             OperandCheck::read(b.up_scale, EXPERTS * self.slice_width * (HIDDEN / 32), 16),
@@ -824,7 +877,7 @@ impl<'a> Mxfp4Partials<'a> {
             // Kernel indexes down_scale at [E, HIDDEN, width/32] with unpadded align=1 stride.
             OperandCheck::read(b.down_scale, EXPERTS * HIDDEN * (self.slice_width / 32), 1),
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
-            OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16).allow_mapped_output(),
+            out_op,
             OperandCheck::write(b.scratch, scratch_needed, 16),
         ];
         validate_program_operands(&self.program, "ergo_mxfp4_partials", &ops)
@@ -834,7 +887,10 @@ impl<'a> Mxfp4Partials<'a> {
     pub fn missing_live(&self) -> Option<String> { missing_live_twin(&self.program) }
 
     /// Loads the validated `_live` twin once bucketed decode resolves active.
-    pub fn bind_live(&mut self) -> Result<()> { bind_live_twin(&self.program, &mut self.live, MXFP4_PARTIALS_POINTERS) }
+    pub fn bind_live(&mut self) -> Result<()> {
+        ensure!(!self.row_addresses, "row-addressed Ergo MXFP4 segments programs have no _live twin");
+        bind_live_twin(&self.program, &mut self.live, MXFP4_PARTIALS_POINTERS)
+    }
 
     /// # Safety
     /// - Every buffer in `b` and `stream` must belong to the CUDA device where
@@ -2713,13 +2769,18 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
             let activations = g["activations"]
                 .as_str()
                 .with_context(|| format!("{}: missing activations", spec.name))?;
-            Mxfp4Partials::validate_manifest(
+            let row_addresses = g
+                .get("row_addresses")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Mxfp4Partials::validate_manifest_with(
                 spec,
                 slice,
                 parse_mxfp4_input_format(input)?,
                 parse_partial_format(partial)?,
                 activations.parse()?,
                 cap,
+                row_addresses,
             )
         }
         "ergo_tp_combine" | "ergo_tp_combine_ref" => {
@@ -3198,6 +3259,47 @@ mod tests {
         let mut short_ops = ops;
         short_ops[5].buf.bytes -= 1;
         assert!(validate_operands("ergo_mxfp4_test", &short_ops).is_err());
+
+        // Capacity-8192 row-addressed A8 segments contract (#709): validates 8192 rows,
+        // requires geometry.row_addresses == true, and refuses contiguous/over-cap drift.
+        let seg_cap = SEGMENT_MAX_ROWS;
+        let seg_scratch = mxfp4_partials_scratch_bytes(704, seg_cap, ExpertActivations::A8).unwrap();
+        let seg_spec = ProgramSpec {
+            name: ExpertActivations::A8.segments_program_name(Mxfp4InputFormat::Fp8, 704, PartialFormat::I8),
+            pointers: MXFP4_PARTIALS_POINTERS.iter().map(|s| s.to_string()).collect(),
+            scalar_kinds: b"ii".to_vec(),
+            scratch: [("scratch".into(), seg_scratch as u64)].into(),
+            capacity_rows: seg_cap as u32,
+            geometry: serde_json::json!({
+                "hidden": HIDDEN,
+                "intermediate": INTERMEDIATE,
+                "slice": 704,
+                "experts": EXPERTS,
+                "top_k": TOPK,
+                "max_rows": seg_cap,
+                "weights": "mxfp4",
+                "activations": "a8",
+                "activation": "relu2",
+                "input_format": "fp8",
+                "partial_format": "i8",
+                "row_bytes": 8576,
+                "row_addresses": true,
+            }),
+        };
+        assert_eq!(seg_spec.name, "ergo_mxfp4_a8_fp8_w704_partials_i8_segments");
+        Mxfp4Partials::validate_manifest_with(
+            &seg_spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A8, seg_cap, true,
+        ).unwrap();
+        // Contiguous validator rejects the segments spec and rejects capacities above 4096.
+        assert!(Mxfp4Partials::validate_manifest(
+            &seg_spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A8, seg_cap,
+        ).is_err());
+        let mut missing_flag = seg_spec.clone();
+        missing_flag.geometry.as_object_mut().unwrap().remove("row_addresses");
+        assert!(Mxfp4Partials::validate_manifest_with(
+            &missing_flag, 704, Mxfp4InputFormat::Fp8, PartialFormat::I8, ExpertActivations::A8, seg_cap, true,
+        ).is_err());
+        assert!(mxfp4_partials_scratch_bytes(704, SEGMENT_MAX_ROWS + 1, ExpertActivations::A8).is_err());
     }
 
     #[test]

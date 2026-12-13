@@ -712,7 +712,7 @@ pub fn owner_bytes(
     let topk = u64::from(geometry.topk);
     let capacity = u64::from(extent.capacity);
 
-    let (scratch, extra_io) = if exl3 {
+    let (scratch, extra_io, extra_pinned) = if exl3 {
         let widest = (geometry.intermediate as usize / 128).div_ceil(world) * 128;
         let rank_scratch =
             cuteafd_ffi::ergo::exl3_rank_scratch_extents_for_width(widest, usize::try_from(capacity)?)?
@@ -722,21 +722,77 @@ pub fn owner_bytes(
         // Includes the complete restored-F32 scatter plane, separate
         // gather/result and wire reconstruction, plus packed slot tables.
         let io_planes = cuteafd_ffi::ergo::exl3_rank_io_bytes(usize::try_from(capacity)?, true)? as u64;
-        (rank_scratch, io_planes)
+        (rank_scratch, io_planes, 0)
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
+        let waves = mxfp4_waves(extent)?;
         let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(
-            widest, usize::try_from(capacity)?, cuteafd_ffi::ergo::expert_activations())? as u64;
-        // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map:
-        // the same intake the coordinator checks the worker's measured workspace against.
+            widest, usize::try_from(waves.rows)?, cuteafd_ffi::ergo::expert_activations())? as u64;
+        // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map,
+        // plus merged-wave staging, tables and identity extension for A8 prefill owners (#709).
         let request = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
-        (scratch, capacity * cuteafd_core::spark_worker_intake_row_bytes(geometry, request, true))
+        let base_io = capacity * cuteafd_core::spark_worker_intake_row_bytes(geometry, request, true);
+        (scratch, base_io.checked_add(waves.io).context("Ergo MXFP4 owner I/O overflow")?, waves.pinned_per_unit)
     };
     Ok(cuteafd_core::OwnerBytes {
         scratch,
         io: extra_io,
         pinned_staging: u64::from(extent.staging_rows)
-            * if exl3 { (2 * topk + 1) * 4 } else { topk * 4 },
+            * if exl3 { (2 * topk + 1) * 4 } else { topk * 4 }
+            + extra_pinned,
+    })
+}
+
+/// A prefill owner's merged MXFP4 A8 waves (#709): the shared wave staging
+/// (every buffered unit's wire slice, the address/route tables, one
+/// row-address descriptor per queued unit), scratch at the widest merged wave,
+/// and the identity-map extension above per-unit capacity. Zero for decode,
+/// single-unit prefill, or opt-in A4 owners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mxfp4Waves {
+    /// Rows of the scratch and identity map (`max(capacity, segment_rows)`).
+    pub rows: u64,
+    /// Extra device bytes beyond the singleton owner (`staged_plane + wave_tables + extra_identity`).
+    pub io: u64,
+    /// Pinned row-address descriptor bytes per buffered unit.
+    pub pinned_per_unit: u64,
+}
+
+pub fn mxfp4_waves(extent: cuteafd_core::OwnerExtent) -> Result<Mxfp4Waves> {
+    mxfp4_waves_for(extent, cuteafd_ffi::ergo::expert_activations())
+}
+
+pub fn mxfp4_waves_for(
+    extent: cuteafd_core::OwnerExtent,
+    activations: cuteafd_ffi::ergo::ExpertActivations,
+) -> Result<Mxfp4Waves> {
+    let capacity = u64::from(extent.capacity);
+    if activations != cuteafd_ffi::ergo::ExpertActivations::A8 {
+        return Ok(Mxfp4Waves { rows: capacity, ..Default::default() });
+    }
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let wire = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize);
+    let layout = cuteafd_core::spark_executions::wave_staging_layout(
+        extent,
+        u32::try_from(wire)?,
+        geometry.topk,
+        cuteafd_core::spark_executions::MAX_MERGED_UNITS,
+    ).context("Ergo MXFP4 wave staging layout")?;
+    if layout.rows == 0 {
+        return Ok(Mxfp4Waves { rows: capacity, ..Default::default() });
+    }
+    let rows = u64::from(layout.rows).max(capacity);
+    let extra_identity = (rows - capacity)
+        .checked_mul(4)
+        .context("Ergo MXFP4 wave identity overflow")?;
+    let io = layout.plane_bytes
+        .checked_add(layout.table_bytes)
+        .and_then(|n| n.checked_add(extra_identity))
+        .context("Ergo MXFP4 wave I/O overflow")?;
+    Ok(Mxfp4Waves {
+        rows,
+        io,
+        pinned_per_unit: layout.pinned_per_unit,
     })
 }
 
@@ -1001,6 +1057,50 @@ mod runtime_geometry_tests {
             compiled:2752,staging_rows:2752,buffered_units:1};
         assert_eq!(io.intake,owner_bytes(false,4,extent)?.io);
         assert_eq!(io.intake,2752*(8192*33/32+8*4+4));
+        Ok(())
+    }
+
+    /// Merging MXFP4 A8 prefill owners (#709) add exact wave terms: scratch at
+    /// the widest merged wave, staged wire slices, address/route tables, identity
+    /// extension above capacity, and row-address descriptors per buffered unit.
+    /// Decode, single-unit prefill, and A4 opt-in owners stay unchanged.
+    #[test]
+    fn merging_mxfp4_a8_prefill_owner_charges_exact_wave_terms() -> Result<()> {
+        let prefill = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 2752,
+            compiled: 4096,
+            staging_rows: 2752,
+            buffered_units: 3,
+        };
+        let single = cuteafd_core::OwnerExtent { buffered_units: 1, ..prefill };
+        let (merging, alone) = (owner_bytes(false, 6, prefill)?, owner_bytes(false, 6, single)?);
+        let rows = 2752 * 2;
+        assert_eq!(mxfp4_waves(prefill)?.rows, rows);
+        assert_eq!(
+            merging.scratch,
+            cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(
+                704, rows as usize, cuteafd_ffi::ergo::ExpertActivations::A8
+            )? as u64
+        );
+        assert_eq!(
+            merging.io - alone.io,
+            3 * 2752 * 8448 + rows * (16 + 8 * 8) + (rows - 2752) * 4
+        );
+        assert_eq!(merging.pinned_staging - alone.pinned_staging, 2752 * 16);
+        let decode = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Decode(0),
+            capacity: 64,
+            compiled: 80,
+            staging_rows: 64,
+            buffered_units: 3,
+        };
+        assert_eq!(mxfp4_waves(decode)?, Mxfp4Waves { rows: 64, ..Default::default() });
+        assert_eq!(mxfp4_waves(single)?, Mxfp4Waves { rows: 2752, ..Default::default() });
+        assert_eq!(
+            mxfp4_waves_for(prefill, cuteafd_ffi::ergo::ExpertActivations::A4)?,
+            Mxfp4Waves { rows: 2752, ..Default::default() }
+        );
         Ok(())
     }
 

@@ -334,9 +334,28 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
         let recipe = match model.publication() {
             Publication::Fp8 => recipe,
-            Publication::Exl3 => recipe.with_exl3_experts(Exl3Experts::read(input.expert_catalog()?,
-                opts.workspace_manifest.as_deref(), cfg.layers, gpus, shape.prefill_rows.max(shape.decode_rows),
-                opts.fitq_prefill)?)?,
+            Publication::Exl3 => {
+                let catalog = input.expert_catalog()?;
+                let experts = Exl3Experts::read(
+                    catalog,
+                    opts.workspace_manifest.as_deref(),
+                    cfg.layers,
+                    gpus,
+                    shape.prefill_rows.max(shape.decode_rows),
+                    opts.fitq_prefill,
+                )?
+                .with_sparks(
+                    catalog,
+                    opts.workspace_manifest.as_deref(),
+                    shape.sparks,
+                    shape.prefill_rows,
+                    shape.prefill_waves,
+                    shape.decode_rows,
+                    shape.mount_mode,
+                    opts.fitq_prefill,
+                )?;
+                recipe.with_exl3_experts(experts)?
+            }
         };
         let recipe = match compact {
             Some(compact) => recipe.with_compact_core(compact)?,

@@ -172,7 +172,18 @@ impl<'a> WarmModules<'a> {
         }
         if super::ergo_mxfp4::is_checkpoint(catalog)? {
             let programs = programs.context("Ergo MXFP4 needs its source-locked PROGRAMS.json")?;
-            super::ergo_mxfp4::validate_exports(programs, config.ergo_replies()?, config.world, config.capacity as usize)?;
+            let merged_wave_rows = config
+                .model_admission
+                .as_ref()
+                .and_then(|model| model.executions.owners().find_map(|extent| extent.segment_rows()))
+                .map(|rows| rows as usize);
+            super::ergo_mxfp4::validate_exports(
+                programs,
+                config.ergo_replies()?,
+                config.world,
+                config.capacity as usize,
+                merged_wave_rows,
+            )?;
             return Ok(Self::ErgoMxfp4(programs));
         }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;

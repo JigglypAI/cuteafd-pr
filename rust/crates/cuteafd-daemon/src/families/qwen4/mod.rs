@@ -1260,6 +1260,7 @@ mod weight_representation_tests {
             candidate: None,
             moe_layers: Some((0..10).collect()),
             moe_experts: None,
+            exl3_spark: None,
             spark_sessions: None,
             draft_budget: 0,
         };
@@ -1367,8 +1368,8 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
                 // fp8-compact converts the original BF16 keep-list to block FP8 at load and runs
                 // it through the shared native FP8 programs between the same stages (#613).
                 cuteafd_loader::families::qwen4::moe_fp8::Publication::Exl3 => {
-                    ensure!(args.mtp == 0, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set \
-                        SPECULATOR=off or DFlash2");
+                    ensure!(args.mtp == 0, "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source \
+                        BF16 fused stacks, which have no engine path; set SPECULATOR=dflash2 or off");
                     checkpoint = cuteafd_loader::plan::files::open_role_view(&view,
                         cuteafd_loader::plan::files::ReadRole::Coordinator { local_experts: args.local_experts,
                             speculator: false })?;
@@ -1934,11 +1935,30 @@ impl Opened {
         };
         let recipe = QwenMoe::new(&model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?
             .with_encoders(encoders);
-        // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package.
+        // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
+        // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
         let recipe = match &self.experts {
-            Some(catalog) => recipe.with_exl3_experts(moe_plan::Exl3Experts::read(catalog, Some(&args.manifest),
-                self.cfg.layers, devices.len(), plan.shape.prefill_rows.max(plan.shape.decode_rows),
-                args.fitq_prefill)?)?,
+            Some(catalog) => {
+                let experts = moe_plan::Exl3Experts::read(
+                    catalog,
+                    Some(&args.manifest),
+                    self.cfg.layers,
+                    devices.len(),
+                    plan.shape.prefill_rows.max(plan.shape.decode_rows),
+                    args.fitq_prefill,
+                )?
+                .with_sparks(
+                    catalog,
+                    Some(&args.manifest),
+                    plan.shape.sparks,
+                    plan.shape.prefill_rows,
+                    plan.shape.prefill_waves,
+                    plan.shape.decode_rows,
+                    plan.shape.mount_mode,
+                    args.fitq_prefill,
+                )?;
+                recipe.with_exl3_experts(experts)?
+            }
             None => recipe,
         };
         let recipe = match compact {
@@ -2257,6 +2277,7 @@ impl Opened {
             candidate: exec.exl3.clone(),
             moe_layers: exec.exl3.is_none().then(|| onboard_layers.to_vec()),
             moe_experts: exec.exl3.is_none().then(|| admitted_experts.clone()),
+            exl3_spark: (!exec.exl3_spark.is_empty()).then(|| exec.exl3_spark.clone()),
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
             draft_budget: 0,
         };

@@ -25,7 +25,7 @@ STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)(?:-(?:fp8|n
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1",
+                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-exl3-k4-mc-fitq",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
@@ -35,7 +35,7 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
-                   for codebook in ("", "-mul1", "-fitq") for size in ("min", "max")),
+                   for codebook in ("", "-mul1", "-fitq") for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
                    for quant in ("mcg-k2", "mul1-k2", "fitq-k2", "fitq-k3", "fitq-k2p5") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
@@ -82,6 +82,7 @@ CHECKPOINTS = {
         "quant_method": "exl3", "bits": 4.0, "core_bits": 6.0, "head_bits": 6.0, "mtp_bits": 4.0}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}},
+    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
     "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1": {**QWEN, "quantization_config": {"quant_method": "exl3"}},
@@ -810,11 +811,13 @@ ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+GLMF_FITQ = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ"
 # Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 # Ergo is a WIP family: its cards run from the gate kit (matrix-ergo.json). The
-# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237).
+# Qwen4 MoE FP8 cards ran from the WIP card kit (#658, TJ Ask #237). The GLM Flash
+# FITQ K8 cards complete the #448 MCG/MUL1/FITQ set from the #674 card kit.
 POST_V7 = {("ernie55_flash", ERNIE_MC), ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
-           ("qwen4_moe", QWEN4_MOE_FP8)}
+           ("qwen4_moe", QWEN4_MOE_FP8), ("glm5_flash", GLMF_FITQ)}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -1355,8 +1358,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPARK_COUNT"] == ("5" if minimum else "6")
         assert values["RTX_GPUS"] == ("1" if minimum else "2")
         assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
-    elif name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
-        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
+    elif name.startswith(("glm53-flash-exl3-k4-mc-mul1-", "glm53-flash-exl3-k4-mc-fitq-")):
+        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-").replace("k4-mc-fitq-", "k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
     elif name.startswith(("glm53-exl3-k4-mc-", "step5-exl3-k4-mc-", "muse-spark-exl3-k4-mc-")):
@@ -1376,6 +1379,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         ("mistral-", "Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", "mistral_large4"),
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
+        ("glm53-flash-exl3-k4-mc-fitq-", "GLM-5.3-Flash-EXL3-K4-MC-FITQ",
+         "5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b", "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
         ("glm53-flash-", "GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "glm5_flash"),
@@ -1621,6 +1626,55 @@ def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, fa
     # MCQ spells a non-integer width with P in the repository name (quantization/mcq/naming.py).
     expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{str(bits).upper()}-MC"
     assert keys(path) == expected
+
+
+@pytest.mark.parametrize("codebook,revision", [("MCG", "f86f1377ddc8a1c36a42da29f93126f7bd1867aa"),
+                                               ("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
+                                               ("FITQ", "a2e24cd3cd95bc9d732c015948a6495860947d7d")])
+@pytest.mark.parametrize("rtx,gpus,sparks", [("1", "0", 2), ("2", "0,1", 4)])
+def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_world(codebook, revision, rtx, gpus,
+                                                                                  sparks) -> None:
+    # #614, #691: the published MC quants (pinned) with every routed layer on 2 (min) or 4 (max) Sparks,
+    # the even worlds of the exl3-qwen4moe Spark package. Not in the published matrix.
+    suffix = "" if codebook == "MCG" else f"-{codebook.lower()}"
+    name = f"qwen4-35b-a3b-exl3-k4-mc{suffix}-{rtx}rtx-{sparks}spark.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert name in QUALIFICATION
+    readme = (EXAMPLES / "README.md").read_text()
+    assert f"({name})" in readme.split("## Families under qualification", 1)[1]
+    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
+    for token in PRIVATE:
+        assert token not in text.lower(), (name, token)
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K4-MC",
+        "MODEL_REVISION": revision,
+        "CORE_VIEW": "original",
+        "SPECULATOR": "off",
+        "GQA_KV_CACHE": "fp8",
+        "DECODE_GRAPHS": "off",
+        "VISION": "off",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "spark",
+        "RTX_EXPERT_LAYERS": "0",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": str(sparks),
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+        **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+        **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+    }
+    if rtx == "2":
+        expected["ATTENTION_PLACEMENT"] = "layers"
+    assert keys(path) == expected
+    revisions = {entry["model"]: entry["revision"] for entry in json.loads(
+        (ROOT / "scripts/build/spark-package-ranges.json").read_text())["entries"]["qwen4moe:exl3"]["checkpoints"]}
+    assert revisions[expected["MODEL_ID"]] == revision
 
 
 @pytest.mark.parametrize("config,count", [

@@ -142,6 +142,32 @@ impl<'a> Mxfp4Rank<'a> {
         })
     }
 
+    pub(crate) fn load_segments(
+        programs: &'a Programs<'a>,
+        width: usize,
+        input: Mxfp4InputFormat,
+        reply: Reply,
+        capacity: usize,
+    ) -> Result<Self> {
+        let format = reply.native_format()?;
+        let activations = cuteafd_ffi::ergo::expert_activations();
+        let name = activations.segments_program_name(input, width, format);
+        let compiled_rows = programs.spec(&name)?.capacity_rows as usize;
+        ensure!(
+            (1..=compiled_rows).contains(&capacity),
+            "Ergo admitted merged wave exceeds compiled segments capacity"
+        );
+        let kernel = Mxfp4Partials::load_segments(programs, width, input, format, activations, compiled_rows)?;
+        let scratch_bytes =
+            cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, capacity, activations)?;
+        Ok(Self {
+            kernel,
+            width,
+            admitted_rows: capacity,
+            scratch_bytes,
+        })
+    }
+
     pub(crate) fn scratch_bytes(&self) -> usize {
         self.scratch_bytes
     }

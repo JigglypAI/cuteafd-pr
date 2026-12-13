@@ -66,11 +66,11 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min"
+        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max"
+        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max"
       }
     },
     {
@@ -78,11 +78,23 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-original-min"
+        "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max"
+        "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k8-compact-max"
+      }
+    },
+    {
+      "family": "glm5_flash",
+      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ",
+      "1rtx": {
+        "status": "current",
+        "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min"
+      },
+      "2rtx": {
+        "status": "current",
+        "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max"
       }
     },
     {

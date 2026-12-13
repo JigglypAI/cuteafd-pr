@@ -1656,6 +1656,72 @@ fn teardown_tool(program: &Path, args: &[&str], seconds: u64, deadline: Option<I
     command
 }
 
+fn worker_hosts(config: &HashMap<String, String>) -> impl Iterator<Item = &String> {
+    let count: usize = config.get("SPARK_COUNT").and_then(|v| v.parse().ok()).unwrap_or(0);
+    (0..count).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")))
+}
+
+/// Rotate before launch, never during teardown: a cancellation can repeat teardown
+/// and the second attempt must not erase a complete log from the first one.
+fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<()> {
+    let generation = uuid::Uuid::new_v4().simple();
+    for host in worker_hosts(config) {
+        let path = base.with_extension(format!("{host}.log"));
+        // Archive even when the preceding run produced no complete log.
+        for suffix in ["previous", "partial-1", "partial-2"] {
+            let old = path.with_extension(format!("log.{suffix}"));
+            let archive = path.with_extension(format!("log.archive-{generation}.{suffix}"));
+            match std::fs::rename(old, archive) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        match std::fs::rename(&path, path.with_extension("log.previous")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A transient SSH failure or an empty Docker response is recoverable only
+/// before removal. Keep attempts separate so an interrupted transfer cannot
+/// duplicate records in the successful log. Never spend removal's time budget.
+fn collect_worker_log(path: &Path, deadline: Option<Instant>, logs: impl Fn() -> Command) -> Result<()> {
+    let mut errors = Vec::new();
+    for attempt in 1..=2 {
+        if path.is_file() {
+            return Ok(()); // Another teardown already published this launch's log.
+        }
+        if attempt == 2 && deadline.is_some_and(|end| {
+            end.saturating_duration_since(Instant::now()) < Duration::from_secs(LOGS_S + STOP_S + RM_S + 5 + 2 * KILL_AFTER_S)
+        }) {
+            break;
+        }
+        let file = tempfile::NamedTempFile::new_in(path.parent().context("worker log directory")?)?;
+        let status = logs().stdout(file.as_file().try_clone()?).stderr(file.as_file().try_clone()?).status();
+        let bytes = file.as_file().metadata()?.len();
+        if bytes != 0 && matches!(&status, Ok(exit) if exit.success()) {
+            file.persist(path)?;
+            return Ok(());
+        }
+        if bytes != 0 {
+            let partial = path.with_extension(format!("log.partial-{attempt}"));
+            if let Err(error) = file.persist_noclobber(partial) {
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+                // A repeated teardown cannot overwrite an earlier interrupted transfer.
+                let id = uuid::Uuid::new_v4().simple();
+                error.file.persist(path.with_extension(format!("log.archive-{id}.partial-{attempt}")))?;
+            }
+        }
+        errors.push(format!("attempt {attempt}: {status:?}, {bytes} bytes"));
+    }
+    if path.is_file() { return Ok(()); }
+    bail!("{}", errors.join(", "))
+}
+
 /// Removes the entry's coordinator and expert containers; the Spark workers in
 /// parallel with the coordinator. `cancelled` bounds every step (see
 /// [`CANCEL_TEARDOWN_S`]), including a graceful stop's own timeout.
@@ -1674,8 +1740,6 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
     };
     let base = log_path(log).ok();
     let port = config.get("EXPERT_PORT").cloned().unwrap_or_else(|| "19441".into());
-    let count: usize = config.get("SPARK_COUNT").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let hosts: Vec<&String> = (0..count).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST"))).collect();
     let ssh = |host: &str, remote: &[&str], seconds: u64| {
         let mut args = vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host];
         args.extend_from_slice(remote);
@@ -1685,15 +1749,19 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
     // The marker generation before the probes: their verdicts apply to it alone (#2273).
     let seen = marker_generation(&marker);
     let failures = Mutex::new(Vec::<Value>::new());
+    let log_warnings = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for host in &hosts {
+        for host in worker_hosts(config) {
+            let log_warnings = &log_warnings;
             let (base, port, ssh, failures) = (&base, &port, &ssh, &failures);
             scope.spawn(move || {
                 let worker = format!("cuteafd-spark-expert-{host}-{port}");
-                if let Some(file) = base.as_ref().and_then(|p| File::create(p.with_extension(format!("{host}.log"))).ok()) {
-                    let _ = ssh(host, &["docker", "logs", &worker], LOGS_S)
-                        .stdout(file.try_clone().map(Stdio::from).unwrap_or(Stdio::null()))
-                        .stderr(Stdio::from(file)).status();
+                let capture = base.as_ref().context("entry log path unavailable").and_then(|p| {
+                    collect_worker_log(&p.with_extension(format!("{host}.log")), deadline,
+                        || ssh(host, &["docker", "logs", &worker], LOGS_S))
+                });
+                if let Err(error) = capture {
+                    log_warnings.lock().unwrap().push(format!("worker log unavailable for {host} ({worker}): {error:#}"));
                 }
                 let script = worker_teardown_script(&worker, stop_timeout);
                 let removed = ssh(host, &[&script], STOP_S + RM_S + 5)
@@ -1734,6 +1802,10 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
                 "error": format!("removal unconfirmed: {removed:?}; verification: {absent:?}")}));
         }
     });
+    for warning in log_warnings.into_inner().unwrap() {
+        let _ = writeln!(log, "warning: {warning}");
+        eprintln!("smoke: {warning}");
+    }
     let failures = failures.into_inner().unwrap();
     let parent = marker.parent().context("cleanup marker parent")?;
     if failures.is_empty() {
@@ -1997,6 +2069,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
         let config_path = write_config(entry, repo, configs, parallel)?;
         let config = read_config(&config_path)?;
         check_cleanup_markers(&inflight.tools, &launch_hosts(&config, entry.family.as_deref()))?;
+        rotate_worker_logs(&log_path, &config)?;
         let port = entry.port(&config);
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
@@ -3075,6 +3148,97 @@ while True:
         let config = HashMap::from([("INSTANCE".into(), "slow-rm".into())]);
         let mut log = File::create(root.path().join("entry.log")).unwrap();
         teardown("slow", &config, &mut log, &tools, true).unwrap();
+        assert!(!cleanup_marker(&config, &tools.instances).exists());
+    }
+
+    #[test]
+    fn worker_logs_retry_empty_or_interrupted_transfer_without_duplicate_records() {
+        for first in ["exit 0", "exit 255", "spawn-error", "echo partial; exit 255"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("entry.kiwi.log");
+            let calls = std::cell::Cell::new(0);
+            collect_worker_log(&path, None, || {
+                let mut cmd = Command::new("sh");
+                let call = calls.get();
+                calls.set(call + 1);
+                if call == 0 && first == "spawn-error" {
+                    return Command::new(root.path().join("missing-ssh"));
+                }
+                cmd.args(["-c", if call == 0 { first } else { "echo complete >&2" }]);
+                cmd
+            }).unwrap();
+            assert_eq!(calls.get(), 2);
+            collect_worker_log(&path, None, || panic!("recaptured after successful teardown")).unwrap();
+            let partial = path.with_extension("log.partial-1");
+            if first.starts_with("echo") {
+                assert_eq!(std::fs::read_to_string(partial).unwrap(), "partial\n");
+            } else {
+                assert!(!partial.exists());
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "complete\n");
+        }
+    }
+
+    #[test]
+    fn worker_log_rotation_archives_stale_evidence_after_failed_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let config = HashMap::from([("SPARK_COUNT".into(), "1".into()), ("SPARK_0_HOST".into(), "kiwi".into())]);
+        let base = root.path().join("entry.log");
+        let path = base.with_extension("kiwi.log");
+        std::fs::write(path.with_extension("log.previous"), "old complete").unwrap();
+        for message in ["interrupted transfer", "container gone"] {
+            collect_worker_log(&path, None, || {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", r#"echo "$1"; exit 1"#, "sh", message]);
+                cmd
+            }).unwrap_err();
+            for attempt in 1..=2 {
+                let partial = path.with_extension(format!("log.partial-{attempt}"));
+                assert_eq!(std::fs::read_to_string(partial).unwrap(), "interrupted transfer\n");
+            }
+        }
+        rotate_worker_logs(&base, &config).unwrap();
+        let mut contents = root.path().read_dir().unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_name().to_string_lossy().contains(".log.archive-"));
+            std::fs::read_to_string(entry.path()).unwrap()
+        }).collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, ["container gone\n", "container gone\n", "interrupted transfer\n",
+            "interrupted transfer\n", "old complete"]);
+    }
+
+    #[test]
+    fn worker_log_retry_reserves_time_for_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(STOP_S + RM_S);
+        let error = collect_worker_log(&root.path().join("worker.log"), Some(deadline), || {
+            calls.set(calls.get() + 1);
+            Command::new("false")
+        }).unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(error.to_string().contains("0 bytes"));
+    }
+
+    #[test]
+    fn worker_log_failure_is_reported_without_blocking_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let calls = root.path().join("calls.log");
+        let tools = fake_tools(root.path(), &calls);
+        let config = HashMap::from([("SPARK_COUNT".into(), "1".into()), ("SPARK_0_HOST".into(), "kiwi".into())]);
+        let path = root.path().join("entry.log");
+        let mut log = File::create(&path).unwrap();
+        let worker = path.with_extension("kiwi.log");
+        std::fs::write(&worker, "old record").unwrap();
+        rotate_worker_logs(&path, &config).unwrap();
+        teardown("empty-worker", &config, &mut log, &tools, true).unwrap();
+        assert!(!worker.exists());
+        assert_eq!(std::fs::read_to_string(worker.with_extension("log.previous")).unwrap(), "old record");
+        let trace = std::fs::read_to_string(calls).unwrap();
+        assert_eq!(trace.matches("docker logs cuteafd-spark-expert-kiwi").count(), 2);
+        assert!(trace.contains("docker rm -f"));
+        assert!(std::fs::read_to_string(path).unwrap().contains("worker log unavailable for kiwi"));
         assert!(!cleanup_marker(&config, &tools.instances).exists());
     }
 

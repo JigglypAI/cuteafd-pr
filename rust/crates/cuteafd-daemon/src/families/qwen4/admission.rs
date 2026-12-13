@@ -124,6 +124,9 @@ pub(super) struct ExpertAdmission {
     /// Solved coordinator routed-expert budgets (target and optional Whole rank-0 MTP)
     /// extracted directly from `QwenMoe::execution(&solved)` for fail-closed verification.
     pub moe_experts: Option<cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts>,
+    /// Priced Spark-side EXL3 owners extracted fail-closed from `QwenMoe::execution(&solved)`
+    /// for 1-to-1 reconciliation against `SparkAdmission` and live `ModelAdmissionResponse` (#691).
+    pub exl3_spark: Option<Vec<cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedSparkExl3>>,
     /// Probed Spark worker session IDs (`0..sparks`) bound into `WorkerSelection`
     /// so a restarted or swapped Spark worker between pre-weight probe and weight load fails closed.
     pub spark_sessions: Option<Vec<u64>>,
@@ -241,7 +244,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         "Qwen shared solver admission before allocation");
     let selected = inputs.experts.as_ref().map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned()).transpose()?;
     Ok((usize::try_from(placement.pool_tokens)?, inputs.host,
-        ExpertAdmission { placement, candidate: selected, moe_layers: None, moe_experts: None, spark_sessions: None, draft_budget }))
+        ExpertAdmission { placement, candidate: selected, moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.

@@ -106,25 +106,48 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     Ok(requests)
 }
 
+/// Locate an installed `<package>/<layout>` EXL3 directory beside `manifest` (or in `image_lib`),
+/// returning `Ok(None)` when absent so callers with a sealed census fallback can distinguish an
+/// uninstalled layout from a malformed one.
+pub(crate) fn exl3_layout_package(
+    catalog: &crate::OfficialV41Catalog,
+    manifest: Option<&std::path::Path>,
+    layout: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let exl3 = catalog.exl3().context("EXL3 package lookup needs EXL3 expert headers")?;
+    let family = catalog
+        .routed_experts()
+        .geometry()?
+        .family()
+        .context("EXL3 routed geometry has no expert package family")?;
+    let stem = exl3.package_name(family);
+    let lib = inventory::image_lib(manifest);
+    let parent = manifest
+        .unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"))
+        .parent()
+        .context("program manifest directory")?;
+    let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
+    Ok(exl3_roots.iter().map(|r| r.join(&stem).join(layout)).find(|p| p.is_dir()))
+}
+
 /// Resolve the exact rank package used for the workspace plan and the native loader.
 pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>,
     tp: usize) -> Result<std::path::PathBuf> {
     ensure!([1, 2].contains(&tp), "RTX EXL3 package topology");
+    let layout = format!("rtx-tp{tp}");
+    if let Some(dir) = exl3_layout_package(catalog, manifest, &layout)? {
+        return Ok(dir);
+    }
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
     let family = catalog.routed_experts().geometry()?.family().context("EXL3 routed geometry has no expert package family")?;
-    let stem = exl3.package_name(family);
     let lib = inventory::image_lib(manifest);
     let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
         .context("program manifest directory")?;
-    let layout = format!("rtx-tp{tp}");
     let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
-    let root = exl3_roots.iter().map(|r| r.join(&stem))
-        .find(|p| p.join(&layout).is_dir())
-        .ok_or_else(|| anyhow::anyhow!(
-            "{}",
-            exl3.codebook().missing_package_detail(family, exl3.decoder_tiers(), &layout, &exl3_roots)
-        ))?;
-    Ok(root.join(layout))
+    anyhow::bail!(
+        "{}",
+        exl3.codebook().missing_package_detail(family, exl3.decoder_tiers(), &layout, &exl3_roots)
+    )
 }
 
 /// Whether an RTX package rank root (`<package>/rtx-tp<n>`) ships FITQ WS A8 prefill programs:
@@ -160,7 +183,7 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
 /// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
 /// `m<capacity>-a8` prefill sibling under `FITQ_PREFILL=int8`. A missing or mislabeled
 /// sibling fails closed; it never sizes (or runs) another precision.
-fn routed_capacity_manifest(root: &std::path::Path, codebook: crate::Exl3Codebook, capacity: u32,
+pub(crate) fn routed_capacity_manifest(root: &std::path::Path, codebook: crate::Exl3Codebook, capacity: u32,
     fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
     let a8 = fitq_prefill.routed_a8(codebook, capacity);
     let path = root.join(fitq_prefill.routed_export(codebook, capacity)).join("v41_exl3.json");

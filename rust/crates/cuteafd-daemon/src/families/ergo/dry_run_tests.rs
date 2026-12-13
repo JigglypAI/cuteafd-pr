@@ -181,6 +181,27 @@ fn programs_manifest() -> Result<serde_json::Value> {
                 },
                 "capacity_rows": 4096,
             }));
+            if activations == cuteafd_ffi::ergo::ExpertActivations::A8 {
+                let seg_cap = cuteafd_ffi::ergo::SEGMENT_MAX_ROWS;
+                let seg_name = activations.segments_program_name(
+                    cuteafd_ffi::ergo::Mxfp4InputFormat::Fp8, width, format,
+                );
+                programs.push(serde_json::json!({
+                    "name": seg_name, "family": "ergo_mxfp4", "op": "ergo_mxfp4_partials",
+                    "geometry": {
+                        "hidden": 8192, "intermediate": 4096, "slice": width, "experts": 256, "top_k": 8,
+                        "max_rows": seg_cap, "weights": "mxfp4", "activations": activations.label(),
+                        "activation": "relu2", "input_format": "fp8", "partial_format": format.label(),
+                        "row_bytes": format.row_bytes(), "row_addresses": true,
+                    },
+                    "pointers": pointers,
+                    "scalars": [{"name": "region_rows", "type": "int32"}, {"name": "rows", "type": "int32"}],
+                    "scratch_bytes_at_capacity": {
+                        "scratch": cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width, seg_cap, activations)?,
+                    },
+                    "capacity_rows": seg_cap,
+                }));
+            }
         }
     }
     Ok(serde_json::json!({"schema": 1, "programs": programs}))

@@ -9,7 +9,10 @@ mod expert;
 
 pub use self::core::CorePrograms;
 pub use self::compact::{draft_head_rows, CompactCore};
-pub use self::exl3::{Exl3Experts, Exl3Rank};
+pub use self::exl3::{
+    AdmittedSparkExl3, Exl3Experts, Exl3Rank, Exl3Spark, Exl3SparkLayer, Exl3SparkOwner,
+    Exl3SparkRank,
+};
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 
 /// Device byte size of Qwen4 MoE's deferred MTP draft token buffer (`64 * decode_rows * 4`).
@@ -229,6 +232,7 @@ struct MoeLoadGeometry {
     onboard_layers: Vec<usize>,
     experts: AdmittedMoeExperts,
     exl3: Option<super::experts::ExpertCandidate>,
+    exl3_spark: Vec<AdmittedSparkExl3>,
 }
 
 /// Admitted execution descriptor derived mechanically from an admitted `QwenMoe` `ResolvedPlan`.
@@ -239,6 +243,9 @@ pub struct MoeExecution {
     pub experts: AdmittedMoeExperts,
     /// An MC checkpoint's admitted EXL3 routed owners (its FP8 `experts` sets are empty).
     pub exl3: Option<super::experts::ExpertCandidate>,
+    /// Priced Spark-side EXL3 owners extracted fail-closed from the solved ledger (empty when
+    /// `sparks == 0` or all routed layers are onboarded onto RTX).
+    pub exl3_spark: Vec<AdmittedSparkExl3>,
     pub host: QwenHost,
     pub mapped_placement: crate::formats::mapped_preload::MappedPlacement,
     pub embedding_home: EmbeddingHome,
@@ -1181,19 +1188,6 @@ pub struct QwenMoe<'a> {
     compact: Option<CompactCore>,
 }
 
-/// Qwen4 MoE MC EXL3 layouts with Spark ranks are refused until the QwenMoe contract prices the
-/// Spark ranks' routed EXL3 arenas and package workspace (#691, review #2396): [`Exl3Experts`]
-/// charges only the coordinators' onboarded prefix, so admitting them would report a fit without
-/// the dominant Spark allocations. The K4 Spark recipes, packages and build scopes stay (#614);
-/// the K2/K3 packages are refused earlier by their recipe (#630).
-#[derive(Debug, thiserror::Error)]
-#[error("Qwen4 MoE MC EXL3 Spark experts ({package}, {sparks} Sparks) are not priced yet: the QwenMoe \
-    contract charges no Spark-side routed arena or package workspace (#691); serve an RTX-only layout")]
-pub struct Exl3SparkUnpriced {
-    pub package: String,
-    pub sparks: usize,
-}
-
 impl<'a> QwenMoe<'a> {
     /// `pending_code[rank]` is the loaded-code owner of coordinator `rank`'s own
     /// `Model::selected_programs`, measured (runtime) or forecast (planner).
@@ -1343,10 +1337,11 @@ impl<'a> QwenMoe<'a> {
             exl3: None, compact: None })
     }
 
-    /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610):
+    /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610, #614, #691):
     /// the onboarded prefix on the 1 or 2 RTX coordinators (whole, or TP2 halves) and, with
-    /// Spark ranks (#614), the rest on the Spark workers at an even world (1, 2 or 4: no compact
-    /// storage), with no native MTP (its EXL3 experts are not run yet).
+    /// Spark ranks at an even world (1, 2 or 4: no compact storage), the routed suffix on the
+    /// Spark workers (packed EXL3 arena, SM121 workspace/I/O/route staging, RDMA rings/exchange,
+    /// arena driver overhead, and Load-phase mount/push staging), with no native MTP.
     pub fn with_exl3_experts(mut self, experts: Exl3Experts) -> Result<Self> {
         let s = self.shape;
         ensure!(self.model.publication() == Publication::Exl3,
@@ -1357,10 +1352,27 @@ impl<'a> QwenMoe<'a> {
             let package = experts.package();
             crate::plan::experts::spark_serving_recipe(&package, self.model.geometry().moe_intermediate, s.sparks)
                 .map_err(|refusal| anyhow::anyhow!("Qwen4 MoE MC Spark experts: {refusal}"))?;
-            // The K4 recipes exist (#614), but this contract charges no Spark-side owner yet.
-            return Err(Exl3SparkUnpriced { package, sparks: s.sparks }.into());
+            let spark = experts.spark.as_ref().with_context(|| format!(
+                "Qwen4 MoE MC EXL3 Spark experts ({package}, {} Sparks) require priced Spark owners (call Exl3Experts::with_sparks)",
+                s.sparks
+            ))?;
+            ensure!(
+                spark.ranks.len() == s.sparks
+                    && spark.prefill_rows == s.prefill_rows
+                    && spark.prefill_waves == s.prefill_waves
+                    && spark.decode_rows == s.decode_rows
+                    && spark.mount_mode == s.mount_mode,
+                "Qwen4 MoE EXL3 Spark owners differ from the admitted shape ({} Sparks, {}x{} prefill, {} decode, {:?})",
+                spark.ranks.len(), spark.prefill_waves, spark.prefill_rows, spark.decode_rows, spark.mount_mode
+            );
+        } else {
+            ensure!(
+                experts.spark.is_none(),
+                "Qwen4 MoE RTX-only layout cannot carry Spark EXL3 owners"
+            );
         }
-        ensure!(!s.mtp, "Qwen4 MoE native MTP is not run with MC EXL3 routed experts; set SPECULATOR=off or DFlash2");
+        ensure!(!s.mtp, "Qwen4 MoE MC quants keep the native MTP layer's routed experts in source BF16 fused stacks, \
+            which have no engine path; set SPECULATOR=dflash2 or off");
         ensure!(experts.ranks.len() == s.rtx && experts.layers == self.model.geometry().layers
             && experts.rows == s.prefill_rows.max(s.decode_rows),
             "Qwen4 MoE EXL3 owners differ from the admitted shape ({} ranks, {} layers, {} rows)",
@@ -2139,6 +2151,12 @@ impl<'a> QwenMoe<'a> {
         }
         let experts = self.admitted_coordinator_experts(solved, local.len())?;
         let exl3 = self.exl3.as_ref().map(|exl3| exl3.admitted(solved, local.len())).transpose()?;
+        let exl3_spark = self
+            .exl3
+            .as_ref()
+            .map(|exl3| exl3.admitted_spark(solved, local.len()))
+            .transpose()?
+            .unwrap_or_default();
         let draft_experts = experts.mtp.as_ref().map(|mtp| DraftExpertPlacement {
             mode: LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
             experts: ExecExpertHome::RtxWhole { gpu: 0 },
@@ -2191,7 +2209,7 @@ impl<'a> QwenMoe<'a> {
             items,
         };
         crate::placement::families::QWEN4_MOE.check(&placement)?;
-        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 })
+        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3, exl3_spark })
     }
 
     /// Extract and fail-closed verify every coordinator routed-expert owner (target
@@ -2424,7 +2442,7 @@ impl<'a> QwenMoe<'a> {
     /// graph reserves are the same per-rank reserves `contract` charged before KV sizing.
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
-        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3 } = self.load_geometry(solved)?;
+        let MoeLoadGeometry { placement, owners, onboard_layers: local, experts, exl3, exl3_spark } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = &self.mapped_placement;
         let embedding_bytes = self.embedding_bytes;
@@ -2484,6 +2502,7 @@ impl<'a> QwenMoe<'a> {
             onboard_layers: local,
             experts,
             exl3,
+            exl3_spark,
             host,
             mapped_placement: table.clone(),
             embedding_home: s.embedding_home,
