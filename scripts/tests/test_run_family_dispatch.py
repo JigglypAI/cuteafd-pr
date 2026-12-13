@@ -3663,6 +3663,28 @@ def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tm
         assert [word for word in launch.replace("\\", "").split() if "_REPLY_TRANSFORM=" in word] == expected, launch
 
 
+@pytest.mark.parametrize("backend", [None, "rank", "grouped"])
+def test_ergo_spark_backend_reaches_the_deployment_plan_and_every_process(tmp_path, backend):
+    # The planner sizes and admits the launch: without the key it plans TP6 as grouped (the
+    # default), and refuses i6 and the transforms that a rank launch serves (#573).
+    keys = "RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM=off\n" + (f"ERGO_SPARK_EXL3={backend}\n" if backend else "")
+    result = _ergo_launch(tmp_path, keys)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--spark-reply-transform") == "off"
+    if backend is None:
+        assert "--ergo-spark-exl3" not in plan
+    else:
+        assert _kv_flag(plan, "--ergo-spark-exl3") == backend
+    workers = [line for line in lines if "cuteafd expertd-native" in line]
+    serve = next(line for line in lines if "serve-ergo --snapshot" in line)
+    assert len(workers) == 6
+    expected = [f"CUTEAFD_ERGO_SPARK_EXL3={backend}"] if backend else []
+    for launch in [serve, *workers]:
+        assert [word for word in launch.replace("\\", "").split() if "ERGO_SPARK_EXL3=" in word] == expected, launch
+
+
 def test_spark_reply_transform_mean_is_ergo_only(tmp_path):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     result = _family_launch_result(tmp_path, config, "test/mimo",

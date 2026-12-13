@@ -3237,6 +3237,8 @@ audio_encoder_hash=""
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-prefill-reply-format "$(get SPARK_PREFILL_REPLY_FORMAT)")
   [[ -z "$(get SPARK_DECODE_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-decode-reply-format "$(get SPARK_DECODE_REPLY_FORMAT)")
   [[ -z "$(get SPARK_REPLY_TRANSFORM)" ]] || plan_draft_args+=(--spark-reply-transform "$(get SPARK_REPLY_TRANSFORM)")
+  # The plan must size and admit the backend that the workers run (TP6 defaults to grouped).
+  [[ "$family" != ergo || -z "$(get ERGO_SPARK_EXL3)" ]] || plan_draft_args+=(--ergo-spark-exl3 "$(get ERGO_SPARK_EXL3)")
   if [[ "$family" == inkling2 || "$family" == inkling2_mini ]]; then
     plan_draft_args+=(--gqa-kv-cache "$inkling_kv")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$inkling_swa_kv")
