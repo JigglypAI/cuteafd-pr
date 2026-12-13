@@ -3292,3 +3292,44 @@ def test_parity_source_coverage():
     for path in (ROOT / store.MODULES).glob('*.py'):
         assert watched(str(path.relative_to(ROOT)))
     assert not watched('third_party/sparkinfer.lock.json')
+
+
+def test_maxq_job_counters_keep_available_numeric_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate, 'CGROUP_ROOT', tmp_path)
+    monkeypatch.setattr(gate, 'SELF_CGROUP', tmp_path / 'self')
+    gate.SELF_CGROUP.write_text('0::/private-unit\n')
+    group = tmp_path / 'private-unit'
+    group.mkdir()
+    (group / 'cpu.stat').write_text('usage_usec 180\nuser_usec 120\n')
+    (group / 'memory.current').write_text('8192\n')
+    (group / 'io.pressure').write_text('some avg10=1.20 total=372\nfull avg10=0.01 total=9\n')
+    (group / 'memory.pressure').write_text('some avg10=1.20 total=malformed\n')
+    assert gate.gate_counters() == dict(inode=group.stat().st_ino, cpu_us=180,
+                                        memory_bytes=8192, io_wait_us=372)
+
+
+@pytest.mark.parametrize('node,filename,logged', [
+    ('maxq.local', 'nextest-cargo-metadata.json', True),
+    ('maxq', 'cargo-build.log', True),
+    ('maxq', 'slow-private-test.log', False),
+    ('raptor', 'cargo-build.log', False),
+])
+def test_resource_edges_survive_missing_cgroup_and_failed_command(
+        tmp_path, monkeypatch, capsys, node, filename, logged):
+    monkeypatch.setattr(gate.platform, 'node', lambda: node)
+    monkeypatch.setattr(gate, 'SELF_CGROUP', tmp_path / 'absent')
+    code, _ = gate.run_logged([sys.executable, '-c', 'print("private-output"); raise SystemExit(7)'],
+                              tmp_path / filename, {}, tmp_path, 10)
+    assert code == 7
+    assert (tmp_path / filename).read_text() == 'private-output\n'
+    stderr = capsys.readouterr().err
+    if not logged:
+        assert not stderr
+        return
+    assert 'private' not in stderr
+    records = [json.loads(line.removeprefix('cpu-gate: resource ')) for line in stderr.splitlines()]
+    assert [r['edge'] for r in records] == ['begin', 'end']
+    assert all(r['phase'] == Path(filename).stem and r['run'] == gate.RUN_ID and r['job'] == {}
+               for r in records)
+    assert records[0]['monotonic_us'] <= records[1]['monotonic_us']
+    assert all(r['utc_us'] > 0 for r in records)

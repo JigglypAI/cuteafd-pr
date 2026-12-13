@@ -684,6 +684,56 @@ def pin_changes(source):
     return sorted(moved)
 
 
+# Use fixed labels only. Other private log names may contain test IDs.
+RESOURCE_PHASES = frozenset({
+    'cargo-fetch', 'cargo-build', 'cargo-test-inventory', 'nextest-cargo-metadata',
+    'nextest-binaries-metadata', 'cargo-test', 'cargo-doc', 'pytest', 'pytest-collect',
+})
+CGROUP_ROOT = Path('/sys/fs/cgroup')
+SELF_CGROUP = Path('/proc/self/cgroup')
+
+
+def gate_counters():
+    """Cumulative counters for the entire maxq job, including concurrent suites.
+
+    Keep each source independent: WSL may expose PSI but not I/O accounting.
+    Never publish a cgroup path or the text of an error.
+    """
+    counters = {}
+    try:
+        path = next(line[3:] for line in SELF_CGROUP.read_text().splitlines() if line.startswith('0::/'))
+        if path == '/' or '..' in Path(path).parts:
+            return counters
+        group = CGROUP_ROOT / path.lstrip('/')
+        counters['inode'] = group.stat().st_ino
+    except (OSError, ValueError, StopIteration):
+        return counters
+    for name, file, pattern in (
+        ('cpu_us', 'cpu.stat', r'^usage_usec ([0-9]+)$'),
+        ('memory_bytes', 'memory.current', r'^([0-9]+)$'),
+        ('cpu_wait_us', 'cpu.pressure', r'^some .* total=([0-9]+)$'),
+        ('io_wait_us', 'io.pressure', r'^some .* total=([0-9]+)$'),
+        ('memory_wait_us', 'memory.pressure', r'^some .* total=([0-9]+)$'),
+    ):
+        try:
+            match = re.search(pattern, (group / file).read_text(), re.MULTILINE)
+            if match:
+                counters[name] = int(match[1])
+        except (OSError, ValueError):
+            continue
+    return counters
+
+
+def log_gate_phase(phase, edge):
+    """Preserve source times in the job log even when journald receives output late."""
+    try:
+        sample = dict(run=RUN_ID, phase=phase, edge=edge, utc_us=time.time_ns() // 1000,
+                      monotonic_us=time.monotonic_ns() // 1000, job=gate_counters())
+        log('resource ' + json.dumps(sample, separators=(',', ':')))
+    except OSError:
+        pass  # Best-effort diagnostics must not affect the verdict.
+
+
 def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None):
     started = time.monotonic()
     with ExitStack() as stack:
@@ -693,6 +743,11 @@ def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None
         if STOPPING.is_set():
             status_stream.write('cpu-gate: terminated before start\n')
             return 130, 0.0
+        if platform.node().split('.')[0] == 'maxq':
+            phase = Path(log_path).stem
+            if phase in RESOURCE_PHASES:
+                log_gate_phase(phase, 'begin')
+                stack.callback(log_gate_phase, phase, 'end')
         # Own session: an interrupt or timeout stops the whole tree (rustc, test binaries, xdist workers).
         process = subprocess.Popen(
             cmd,
