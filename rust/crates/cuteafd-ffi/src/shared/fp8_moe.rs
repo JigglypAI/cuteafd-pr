@@ -2,6 +2,7 @@
 //! one dlopen'd `libcuteafd_fp8moe.so` per layout, one program per capacity.
 //! Drain every stream that used the module before dropping it, on the thread
 //! (and with the device) that loaded it.
+use super::sealed_library::{ModuleLibrary, SealedLibrary};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
 use std::{ffi::c_void, marker::PhantomData, path::Path, ptr::NonNull, rc::Rc};
@@ -337,7 +338,7 @@ impl std::str::FromStr for Fp8MoePrefill {
 
 pub struct Fp8MoeModule {
     // Function addresses and the context are valid only while the library is loaded.
-    _library: Library,
+    _library: ModuleLibrary,
     context: NonNull<c_void>,
     info: Fp8MoeInfo,
     scratch: Vec<usize>,
@@ -463,6 +464,16 @@ impl Fp8MoeMetadata {
         unsafe { Self::from_library(&library) }
     }
 
+    /// [`Self::read`] on an authenticated sealed image: the same bytes a
+    /// later [`Fp8MoeModule::from_sealed_library`] executes.
+    ///
+    /// # Safety
+    /// The sealed image must implement the static package ABI.
+    pub unsafe fn from_sealed_library(library: &SealedLibrary) -> Result<Self> {
+        // SAFETY: the caller's trusted static ABI remains live in `library`.
+        unsafe { Self::from_library(library.library()) }
+    }
+
     unsafe fn from_library(library: &Library) -> Result<Self> {
         // SAFETY: the trusted package exports the documented static ABI;
         // both functions are called while this library remains live.
@@ -561,7 +572,21 @@ impl Fp8MoeModule {
     pub unsafe fn load(directory: &Path) -> Result<Self> {
         let path = directory.join(FP8_MOE_LIBRARY);
         let library = Library::new(&path).with_context(|| format!("loading {}", path.display()))?;
-        let metadata = Fp8MoeMetadata::from_library(&library)?;
+        Self::from_module_library(ModuleLibrary::Path(library))
+    }
+
+    /// [`Self::load`] from an authenticated sealed image, retained for the
+    /// module's lifetime. No pathname is reopened.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::load`].
+    pub unsafe fn from_sealed_library(library: SealedLibrary) -> Result<Self> {
+        Self::from_module_library(ModuleLibrary::Sealed(library))
+    }
+
+    unsafe fn from_module_library(owner: ModuleLibrary) -> Result<Self> {
+        let library = owner.get();
+        let metadata = Fp8MoeMetadata::from_library(library)?;
         let create = *library.get::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(b"cuteafd_fp8moe_create")?;
         let launch = *library.get::<Launch>(b"cuteafd_fp8moe_launch")?;
         let launch_segments = *library.get::<LaunchSegments>(b"cuteafd_fp8moe_launch_segments")?;
@@ -578,7 +603,7 @@ impl Fp8MoeModule {
         let status = create(&mut context);
         ensure!(status == 0, "FP8 expert package initialization failed with CUDA status {status}");
         let context = NonNull::new(context).context("FP8 expert package returned a null context")?;
-        Ok(Self { _library: library, context, info, scratch, launch, launch_segments, launch_core, launch_segments_core, reply_layout, segments, destroy, set_options,
+        Ok(Self { _library: owner, context, info, scratch, launch, launch_segments, launch_core, launch_segments_core, reply_layout, segments, destroy, set_options,
             weight_read_group, arithmetic_route, prefill: Fp8MoePrefill::Auto, _owner_thread: PhantomData })
     }
 
