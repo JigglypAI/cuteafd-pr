@@ -19,7 +19,7 @@ use cuteafd_ffi::{
 };
 use std::{ffi::c_void, ops::Range};
 
-fn sub(parent: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
+pub(super) fn sub(parent: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
     ensure!(
         offset
             .checked_add(bytes)
@@ -299,7 +299,25 @@ pub(crate) struct PackedLayer<'w, 'a> {
     expert_map: Buffer,
 }
 
+/// One expert's resident down projection (the reply-reference derivation's operands).
+pub(crate) struct DownPlanes {
+    pub width: usize,
+    pub down_trellis: Buffer,
+    pub down_suh: Buffer,
+    pub down_svh: Buffer,
+}
+
 impl<'w, 'a> PackedLayer<'w, 'a> {
+    /// Every expert's down planes, in expert order.
+    pub(crate) fn down_planes(&self) -> impl Iterator<Item = DownPlanes> + '_ {
+        self.planes.iter().map(|p| DownPlanes {
+            width: p.width,
+            down_trellis: p.down_trellis,
+            down_suh: p.down_suh,
+            down_svh: p.down_svh,
+        })
+    }
+
     pub(crate) fn bind(weights: &'w Exl3Weights<'a>) -> Result<Self> {
         let layout = &weights.layout;
         let planes = bind_plane_geometry(layout, |idx, at, bytes| {

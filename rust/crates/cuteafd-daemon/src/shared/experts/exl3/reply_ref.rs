@@ -11,9 +11,17 @@
 //! The weights-only fallback (`svd`) is not bound in this build: a sidecar expert below
 //! `min_rows`, or a degenerate rank mean, refuses startup rather than sending against a
 //! direction the design does not define.
-use anyhow::{ensure, Result};
+use super::{ergo::{sub, widths, PackedLayer}, Exl3Weights};
+use crate::shared::memory::{DeviceAllocation, LoadStream, Tag};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::reply_ref::{direction, prescale_exponent, scale_pow2};
-use cuteafd_loader::families::ergo::reply_ref::LayerMeans;
+use cuteafd_ffi::{
+    ergo::{exl3_down_workspace, Exl3Down, Exl3DownBatch, EXPERTS, HIDDEN},
+    programs::Programs,
+    NativeLibrary,
+};
+use cuteafd_loader::families::ergo::reply_ref::{LayerMeans, Sidecar};
+use sha2::{Digest, Sha256};
 
 /// H128 units: one EXL3 rotation block per unit (`UnitRule::Rotated`).
 pub(crate) const UNIT_COLUMNS: usize = 128;
@@ -70,6 +78,108 @@ pub(crate) fn finish_layer(layer: usize, outputs: &mut [f32], exponents: &[i32],
         q.copy_from_slice(&direction);
     }
     Ok(())
+}
+
+/// A rank's derived directions: `[layers][256][8192]` BF16 on the device (`reply-ref/q`,
+/// the referenced writer's operand) and the same bytes on the host for the coordinator.
+pub(crate) struct DirectionTable<'a> {
+    pub device: DeviceAllocation<'a>,
+    pub host: Vec<u8>,
+    /// Served routed layer ids, in table order.
+    pub layers: Vec<usize>,
+    pub sha256: String,
+}
+
+impl DirectionTable<'_> {
+    pub(crate) const LAYER_BYTES: usize = EXPERTS * HIDDEN * 2;
+
+    /// The `[256][8192]` BF16 directions of table layer `index`.
+    pub(crate) fn layer(&self, index: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        ensure!(index < self.layers.len(), "reply-ref table has no layer index {index}");
+        sub(self.device.buffer, index * Self::LAYER_BYTES, Self::LAYER_BYTES)
+    }
+}
+
+/// Derives every resident layer's directions with the rank's own down programs. Runs once at
+/// startup, after the weights are resident and before any request; synchronous.
+pub(crate) fn derive<'a>(
+    programs: &'a Programs<'a>,
+    library: &'a NativeLibrary,
+    weights: &[Exl3Weights<'a>],
+    sidecar: &Sidecar,
+    world: usize,
+) -> Result<DirectionTable<'a>> {
+    ensure!(!weights.is_empty(), "reply-ref derivation needs resident layers");
+    let widths = widths(world)?;
+    let stride = *widths.last().context("Ergo rank widths empty")?;
+    let downs = widths.iter().map(|&w| Exl3Down::load(programs, w)).collect::<Result<Vec<_>>>()?;
+    let (offsets, scratch_bytes) = exl3_down_workspace(&widths, 1)?;
+    let derive_tag = Tag::workspace("reply-ref/derive");
+    let scratch = DeviceAllocation::new(library, scratch_bytes, derive_tag)?;
+    let x = DeviceAllocation::new(library, EXPERTS * stride * 4, derive_tag)?;
+    let out = DeviceAllocation::new(library, EXPERTS * HIDDEN * 4, derive_tag)?;
+    let stream = LoadStream { library, raw: library.cuda_stream_create()? };
+    let cta_limit = library.sm_count()?.checked_mul(4).context("Ergo CTA limit overflow")?;
+    let extents = cuteafd_ffi::ergo::exl3_down_scratch_extents(stride, 1)?;
+    let region = |i: usize| sub(scratch.buffer, offsets[i], extents[i]);
+    let min_rows = sidecar.entry().min_rows;
+    let mut host = vec![0u8; weights.len() * DirectionTable::LAYER_BYTES];
+    let mut layers = Vec::with_capacity(weights.len());
+    let mut outputs = vec![0f32; EXPERTS * HIDDEN];
+    let mut table = vec![0u16; EXPERTS * HIDDEN];
+    for (index, resident) in weights.iter().enumerate() {
+        let cuteafd_loader::V41Exl3Layer::Backbone(layer) = resident.layout.layer else {
+            anyhow::bail!("reply-ref derivation covers routed backbone layers only");
+        };
+        let packed = PackedLayer::bind(resident)?;
+        let units = resident.layout.unit_map.as_ref().map(|map| map.experts.as_slice());
+        let inputs = layer_inputs(&sidecar.layer(layer)?, units, min_rows, stride)?;
+        library.copy_h2d(x.buffer, bytemuck_f32(&inputs.x))?;
+        for (expert, (planes, &width)) in packed.down_planes().zip(&inputs.widths).enumerate() {
+            ensure!(planes.width == width, "layer {layer} expert {expert}: unit map width {width} differs from its packed width {}", planes.width);
+            let down = downs.iter().find(|d| d.width() == width).context("reply-ref down width not exported")?;
+            // SAFETY: every operand is a live owner on this device; launches are ordered on one stream.
+            unsafe {
+                down.launch(&Exl3DownBatch {
+                    rows: 1,
+                    cta_limit,
+                    x: sub(x.buffer, expert * stride * 4, width * 4)?,
+                    down_trellis: planes.down_trellis,
+                    down_suh: planes.down_suh,
+                    down_svh: planes.down_svh,
+                    down_rotated: region(0)?,
+                    rotation_table: region(1)?,
+                    down_scales: region(2)?,
+                    partial: region(3)?,
+                    down_accum: region(4)?,
+                    output: sub(out.buffer, expert * HIDDEN * 4, HIDDEN * 4)?,
+                }, stream.raw)?;
+            }
+        }
+        // SAFETY: the stream owns every producer of `out`; the copy waits for them.
+        unsafe { library.copy_d2h(bytemuck_f32_mut(&mut outputs), out.buffer, stream.raw)?; }
+        finish_layer(layer, &mut outputs, &inputs.exponents, &mut table)?;
+        let at = index * DirectionTable::LAYER_BYTES;
+        for (dst, q) in host[at..at + DirectionTable::LAYER_BYTES].chunks_exact_mut(2).zip(&table) {
+            dst.copy_from_slice(&q.to_le_bytes());
+        }
+        layers.push(layer);
+    }
+    let device = DeviceAllocation::new(library, host.len(), Tag::workspace("reply-ref/q"))?;
+    library.copy_h2d(device.buffer, &host)?;
+    let sha256 = Sha256::digest(&host).iter().map(|b| format!("{b:02x}")).collect();
+    tracing::info!(layers = layers.len(), bytes = host.len(), %sha256, "reply-ref directions derived");
+    Ok(DirectionTable { device, host, layers, sha256 })
+}
+
+fn bytemuck_f32(values: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding or invalid bit patterns; the byte view covers the same slice.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+fn bytemuck_f32_mut(values: &mut [f32]) -> &mut [u8] {
+    // SAFETY: as above; every byte pattern is a valid f32.
+    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
 #[cfg(test)]
