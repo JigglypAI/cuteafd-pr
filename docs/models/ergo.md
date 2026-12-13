@@ -149,7 +149,7 @@ numbers are published as the quants' measured quality:
 | `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 860 (840 to 879) | 871 |
 | `ergo-mc-original-max` | 0.063 | 94.8% | 43.5 | 92.5 | 860 | 852 (828 to 861) | 855 |
 | `ergo-mc-k6-compact-max` | 0.060 | 95.0% | 46.4 | 99.3 | 868 | 867 (836 to 882) | 868 |
-| `ergo-mc-fp8-compact-max` | 0.060 | 94.9% | 44.1 | 92.3 | 882 | 864 (851 to 882) | 873 |
+| `ergo-mc-fp8-compact-max` | 0.060 | 94.9% | 44.0 | 92.3 | 882 | 864 (851 to 882) | 873 |
 
 Speeds are tok/s from one launch per card. The median and range cover the 17
 uncached prompts of 8K tokens or more in that launch. The 985 and 1,012 on

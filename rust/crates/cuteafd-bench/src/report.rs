@@ -1163,6 +1163,13 @@ impl Check {
         }).collect()
     }
 
+    /// The line a card and a report image show for those limits, if any was missed.
+    pub fn missed_limits_line(&self) -> Option<String> {
+        let missed = self.missed_limits();
+        let gate = if self.status == CheckStatus::Info { " (informational)" } else { "" };
+        (!missed.is_empty()).then(|| format!("Missed limits{gate}: {}", missed.join("; ")))
+    }
+
     /// The summary and, when the check is informational, the reason it is not
     /// gated: `KL 0.039 · top-1 93.7% (info: calibrated W4A4)`.
     pub fn detail(&self) -> String {

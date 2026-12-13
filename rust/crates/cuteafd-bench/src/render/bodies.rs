@@ -442,6 +442,13 @@ impl<'a> View<'a> {
                     }
                     y += 4.0;
                 }
+                if let Some(missed) = check.missed_limits_line() {
+                    for line in wrap(&missed, 10.5, w - 22.0) {
+                        doc.text(22.0, y + 11.0, Font::new(10.5, t.ink2), &line);
+                        y += 16.0;
+                    }
+                    y += 4.0;
+                }
             }
         }
         y

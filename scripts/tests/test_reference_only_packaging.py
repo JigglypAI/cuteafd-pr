@@ -40,6 +40,7 @@ def unnamed_limits(check, texts):
 
 def published_cards():
     """Each README card with its fidelity check and the texts that must name a missed limit."""
+    archived = {row['report'] for row in json.loads((ROOT / 'benchmarks/current-matrix.json').read_text())['retired']}
     cells = {}
     for cell in re.findall(r'<td\b.*?</td>', (ROOT / 'README.md').read_text(), re.S):
         for card in set(re.findall(r'(benchmarks/[^"\s]+)/card\.svg', cell)):
@@ -47,7 +48,7 @@ def published_cards():
     for card, texts in cells.items():
         report = json.loads((ROOT / card / 'report.json').read_text())
         check, = [c for c in report['baseline']['quality']['checks'] if c['id'] == 'fidelity']
-        if check['status'] == 'fail':  # images of superseded informational cards stay as published
+        if check['status'] == 'fail' or card not in archived:  # archived images stay as published
             texts = texts + [(ROOT / card / name).read_text() for name in ('card.svg', 'report.svg')]
         yield card, check, texts
 

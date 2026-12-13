@@ -2467,6 +2467,12 @@ mod tests {
         // The longer label wraps to a second header row; nothing is cut.
         let card = crate::render::card::card_svg(&report);
         assert!(card.contains("Missed limits (informational): top-1 92.56% under 93%;") && card.contains("under 97%</text>"), "{card}");
+        // No failure banner, so the report image names them in its quality panel.
+        let image = crate::render::report::report_svg(&report);
+        assert!(!image.contains("FIDELITY FAILURE"));
+        let panel: Vec<_> = image.split("Missed limits (informational):").nth(1).unwrap().split("</text>").take(3)
+            .map(|node| node.rsplit('>').next().unwrap()).collect();
+        assert!(panel.join(" ").trim().starts_with(named), "{panel:?}");
         let info = quality_note(&Placed { dir, report });
         assert_eq!(info, format!("<br><sub>Logit fidelity, informational: {named}</sub>"));
     }
