@@ -177,8 +177,13 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     report.spark_rank_share = if routed_bytes == 0 { 0.0 } else { widest as f64 / routed_bytes as f64 };
     report.solved_spark_expert_layers = Some(inv.routed[onboarded..].iter().map(|l| l.layer as u32)
         .filter(|_| sparks > 0).collect());
-    // Sizing only: a fit is a memory result; the descriptor stays Planned.
+    // A fit is a memory result; the descriptor stays Planned, so a release launch stays refused.
     report.sizing_admitted = report.fits && report.placement_supported;
+    // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
+    let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.mtp && !settings.vision
+        && decode_rows <= cache::DECODE_ROWS && settings.replies == Default::default()
+        && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
+    report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![
         format!("Ling-3.2-flash shared contract (#502 L6): {gpus} RTX ({}), {sparks} Spark ranks; pool {} tokens; \
             C{slots} KDA slots + {marks} device marks ({} each); DECODE_ROWS {decode_rows}; MLA_KV_CACHE {}; \
@@ -190,7 +195,8 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
         "Provisional owners (labelled, estimated): KDA/MLA/FFN/MTP step workspaces, decode graphs, Spark execution and \
             vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
-        "Sizing only: Ling-3.2-flash is Planned until its kernels (#503-#505) and engine (#506) land.".into(),
+        if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
+            else { "Sizing only: serve-ling3 binds one RTX with every routed layer on EXL3 K4 Sparks, no MTP or vision (#506)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

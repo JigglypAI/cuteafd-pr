@@ -975,7 +975,7 @@ const DRAFT_KV_CACHE: &str = "DRAFT_KV_CACHE";
 fn kv_cache_keys(family: &str) -> &'static [&'static str] {
     match family {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
-        "hy4" => &[MLA_KV_CACHE],
+        "hy4" | "ling3" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
@@ -1103,6 +1103,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 let layout = set.mla_with_bms(kv.mla)?;
                 kv.mla = if layout.is_bms() && serving.hy4 { layout.hy4()? } else { layout.k2_int_with(family, serving.hy4)? };
             }
+            // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
+            "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash

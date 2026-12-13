@@ -199,7 +199,7 @@ mod tests {
         let startup = include_str!("startup.rs");
         let body = startup.split_once("pub(super) fn serve(").unwrap().1;
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("startup lacks {needle}"));
-        let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "InventoryPhase::PreWeight", "recipe::solve(",
+        let order = ["set_expert_geometry(", "NativeLibrary::load_for_experts(", "InventoryPhase::PreWeight", "place(",
             "SparkAdmission::plan_view(", "RankWeights::load(", "StateLayout::new(", "SparkLink::prepared(", "LingExecution::new(",
             "release_load_staging(", "scheduler::schedule("];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "startup order");

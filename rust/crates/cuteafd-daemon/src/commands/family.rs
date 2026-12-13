@@ -642,9 +642,7 @@ mod tests {
         };
         let launcher: std::collections::BTreeSet<_> = list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES").into_iter()
             .chain(list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")).collect();
-        // Ling is served outside run-family.sh; its serve resolves the option for qualification.
-        let resolved: std::collections::BTreeSet<_> = decode_graph_bucket_families().iter().copied()
-            .filter(|family| *family != "ling3").collect();
+        let resolved: std::collections::BTreeSet<_> = decode_graph_bucket_families().iter().copied().collect();
         assert_eq!(resolved, launcher);
     }
 
