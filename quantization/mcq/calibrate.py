@@ -683,6 +683,7 @@ class CausalPass:
     @torch.inference_mode()
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
+        timing = journal.begin_unit_timing()
         plan = adapter.read_plan(unit)
         natives = [read for read in plan[1:] if read.native]
         groups = [read for read in plan[1:] if not read.native]
@@ -692,7 +693,9 @@ class CausalPass:
                               lambda name: journal.scratch(unit, name),
                               hessian=((lambda width: self.contract.accumulator(width, self.device))
                                        if self.outputs else None))
+        timing.mark("prepare_ns")
         journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
+        timing.mark("core_progress_ns")
         module = None
         if plan:
             lease = self.prefetcher.take(plan[0].id)
@@ -708,6 +711,7 @@ class CausalPass:
                 output.sink.original(unit, lease)
             adapter.gather(module, lease.tensors, context)
             lease.release(after=h2d_event(self.device))
+        timing.mark("load_ns")
         captures = []
         for capture in adapter.stages(module, context):
             if not self.outputs:
@@ -732,6 +736,7 @@ class CausalPass:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
             captures.append((capture.modules, raw, tuple(capture.widths)))
             del capture, raw
+        timing.mark("capture_ns")
         spec = adapter.expert_groups(unit)
         routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
                                                 input_dtype=spec.input_dtype)
@@ -759,11 +764,14 @@ class CausalPass:
         if spec is not None:
             # Nothing runs between the start of the core encodes and this block that could leave them behind.
             with core if core is not None else contextlib.nullcontext():
+                timing.mark("encode_setup_ns")
                 journal.progress(phase="routes")
+                timing.mark("routes_progress_ns")
                 if core is None:
                     self._release_cached()
                 bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
                                   minimum=self.contract.min_expert_rows if self.outputs else 0, **routed)
+            timing.mark("routes_ns")
             if core is not None:
                 commit_core()
                 core = None
@@ -773,7 +781,9 @@ class CausalPass:
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
             evidence["route_rows"] = [[row["natural_rows"], row["augmented_rows"], row["identity_rows"]]
                                       for row in receipts]
+            timing.mark("core_finish_ns")
             journal.progress(phase="experts")
+            timing.mark("experts_progress_ns")
             reducer = bank.reducer()
             math = adapter.expert_math(module, context)
 
@@ -792,8 +802,11 @@ class CausalPass:
                         evidence["hessians"].update(witnesses)
 
             def progress(done):
-                timing = journal.progress(groups_done=done)
-                journal.event("group", unit=unit, done=done, progress_write=timing)
+                if done == 1:
+                    timing.mark("first_group_ns")
+                write = journal.progress(groups_done=done)
+                journal.event("group", unit=unit, done=done, progress_write=write,
+                              **({"pre_group": timing.fields} if done == 1 else {}))
                 self._hook("group", unit=unit, done=done)
 
             def original(lease):

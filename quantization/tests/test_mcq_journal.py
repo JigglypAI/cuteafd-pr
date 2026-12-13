@@ -278,3 +278,20 @@ def test_progress_still_propagates_failed_file_sync(tmp_path, monkeypatch):
         journal.progress(groups_done=2)
     assert json.loads((tmp_path / "journal/progress.json").read_text())["groups_done"] == 1
     assert not list((tmp_path / "journal").glob(".json-*"))
+
+def test_pre_group_timing_partitions_host_intervals_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    journal = open_journal(tmp_path)
+    ticks = iter([31, 41, 46, 55, 98])
+    monkeypatch.setattr(j, "time", SimpleNamespace(time=lambda: 10.0, monotonic_ns=lambda: next(ticks)))
+    journal.seal("a")
+    clock = journal.begin_unit_timing()
+    clock.mark("prepare_ns")
+    clock.mark("core_progress_ns")
+    assert clock.fields == dict(started_at=10.0, after_seal=True, transition_ns=10,
+                                prepare_ns=5, core_progress_ns=9)
+    # Retrying before any new seal must not include the abandoned attempt.
+    retry = journal.begin_unit_timing()
+    assert retry.fields == dict(started_at=10.0, after_seal=False, transition_ns=0)
+    journal.close()

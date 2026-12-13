@@ -62,13 +62,26 @@ def test_each_group_records_its_progress_write_outside_sealed_evidence(reference
     assert [(row["unit"], row["done"]) for row in groups] == [
         (f"layer-{layer}", done) for layer in range(synthetic.LAYERS)
         for done in range(1, synthetic.EXPERTS // synthetic.GROUP + 1)]
+    previous = {row["ordinal"]: row["time"] for row in events if row["event"] == "seal"}
+    stages = {"transition_ns", "prepare_ns", "core_progress_ns", "load_ns", "capture_ns",
+              "encode_setup_ns", "routes_progress_ns", "routes_ns", "core_finish_ns",
+              "experts_progress_ns", "first_group_ns"}
     for row in groups:
+        if row["done"] == 1:
+            before = row["pre_group"]
+            assert before.keys() == stages | {"started_at", "after_seal"}
+            assert before["after_seal"] is True
+            assert before["started_at"] == previous[int(row["unit"].removeprefix("layer-"))]
+            assert all(type(before[key]) is int and before[key] >= 0 for key in stages)
+        else:
+            assert "pre_group" not in row
         timing = row["progress_write"]
         assert timing["started_at"] > 0
         assert all(timing[stage] >= 0 for stage in ("create_ns", "write_flush_ns", "file_sync_ns",
                                                    "close_replace_ns", "directory_sync_ns", "cleanup_ns"))
     for path in [journal / "progress.json", journal / "frontier.json", *sorted((journal / "layers").iterdir())]:
         assert "progress_write" not in path.read_text()
+        assert "pre_group" not in path.read_text()
 
 
 def test_original_view_is_the_source_bytes(reference, snapshot):
@@ -160,6 +173,11 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, triple, snapsh
     assert (tmp_path / "journal" / "scratch").exists()
     resumed = subprocess.run(command, capture_output=True)
     assert resumed.returncode == 0, resumed.stderr.decode()
+    events = map(json.loads, (tmp_path / "journal/events.jsonl").read_text().splitlines())
+    first, retry = (row["pre_group"] for row in events
+                    if row["event"] == "group" and row["unit"] == unit and row["done"] == 1)
+    assert first["after_seal"] is True
+    assert retry["after_seal"] is False and retry["transition_ns"] == 0
     assert outputs(tmp_path, codecs) == outputs(reference, codecs)
     assert evidence(tmp_path) == evidence(reference)
     assert json.loads((tmp_path / "journal" / "frontier.json").read_text())["files"] == \
