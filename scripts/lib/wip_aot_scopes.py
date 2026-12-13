@@ -835,19 +835,23 @@ def family_scopes(cards, config_reader):
             raw_spark_exl3 = values.get('ERGO_SPARK_EXL3', '')
             if raw_spark_exl3 not in ('', 'rank', 'grouped'):
                 raise ValueError(f'ERGO_SPARK_EXL3 must be rank or grouped, got {raw_spark_exl3!r}')
-            model = values.get('MODEL_ID', '')
-            is_exl3 = (model_id_format(model) == 'exl3'
-                       or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3')
-            if raw_spark_exl3 == 'grouped':
+            if raw_spark_exl3 == 'rank':
+                effective_grouped = False
+            elif raw_spark_exl3 == 'grouped':
+                model = values.get('MODEL_ID', '')
+                is_exl3 = (model_id_format(model) == 'exl3'
+                           or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3')
                 if not is_exl3:
                     raise ValueError('ERGO_SPARK_EXL3=grouped requires an EXL3 Ergo checkpoint')
                 if count != 6:
                     raise ValueError(f'ERGO_SPARK_EXL3=grouped qualifies TP6 only, got Spark TP {count}')
                 effective_grouped = True
-            elif raw_spark_exl3 == 'rank':
-                effective_grouped = False
+            elif count == 6:
+                model = values.get('MODEL_ID', '')
+                effective_grouped = (model_id_format(model) == 'exl3'
+                                     or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3')
             else:
-                effective_grouped = is_exl3 and count == 6
+                effective_grouped = False
             if effective_grouped:
                 spark_scopes.add('ergo:exl3-k45-mul1')
                 counts.add(f'ergo:exl3={count}')

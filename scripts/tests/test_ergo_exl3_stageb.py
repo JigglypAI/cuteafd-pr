@@ -393,6 +393,21 @@ def test_ergo_wip_aot_scopes_gates_grouped_exl3_to_opt_in_tp6_spark(exl3_tools, 
     assert "ergo:exl3-k45-mul1" not in rank_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
     assert "ergo:exl3-k45-mul1" not in rank_scope["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"].split(";")
 
+    # Review #2713 regression guard: explicit rank and unset non-TP6 must NOT resolve
+    # checkpoint metadata (which can invoke remote Hub revision lookup on non-EXL3 names).
+    orig_checkpoint_config = scopes.checkpoint_config
+    try:
+        def _forbid_checkpoint_config(*_a, **_kw):
+            raise AssertionError("checkpoint_config must not be called for explicit rank or unset non-TP6")
+        scopes.checkpoint_config = _forbid_checkpoint_config
+        unrecognized = "org/custom-ergo-private"
+        rank_no_lookup = scopes.family_scopes([_card(unrecognized, 6, {"ERGO_SPARK_EXL3": "rank"})], lambda _: {})
+        assert "ergo:exl3-k45-mul1" not in rank_no_lookup["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+        tp4_no_lookup = scopes.family_scopes([_card(unrecognized, 4)], lambda _: {})
+        assert "ergo:exl3-k45-mul1" not in tp4_no_lookup["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
+    finally:
+        scopes.checkpoint_config = orig_checkpoint_config
+
     # Explicit ERGO_SPARK_EXL3=grouped at TP6 EXL3: adds ergo:exl3-k45-mul1 ONLY to Spark role
     grouped_scope = scopes.family_scopes([_card(exl3_ckpt, 6, {"ERGO_SPARK_EXL3": "grouped"})], lambda _: {})
     assert "ergo:exl3-k45-mul1" in grouped_scope["CUTEAFD_WIP_EXPERT_FAMILIES"].split(";")
