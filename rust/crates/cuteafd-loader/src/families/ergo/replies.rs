@@ -158,6 +158,8 @@ pub struct ReplyInputs {
     pub experts: super::NativeSparkFormat,
     /// The package's manifest has a `reply_ref` sidecar entry.
     pub sidecar: bool,
+    /// The EXL3 Spark backend (`ERGO_SPARK_EXL3`), which owns the reply writers.
+    pub spark_exl3: cuteafd_core::ErgoSparkExl3Mode,
 }
 
 impl ReplyInputs {
@@ -170,6 +172,7 @@ impl ReplyInputs {
             transform: cuteafd_core::spark_reply::requested_transform(),
             experts,
             sidecar,
+            spark_exl3: cuteafd_core::ergo_spark_exl3_mode(),
         }
     }
 }
@@ -203,6 +206,11 @@ impl ErgoPartialPolicy {
         if inputs.experts == NativeSparkFormat::Mxfp4 && (prefill == PartialFormat::I6 || decode == PartialFormat::I6) {
             return Err(Refusal::I6ExpertsUnsupported);
         }
+        let grouped = inputs.experts == NativeSparkFormat::Exl3
+            && inputs.spark_exl3 == cuteafd_core::ErgoSparkExl3Mode::Grouped;
+        if grouped && (prefill == PartialFormat::I6 || decode == PartialFormat::I6) {
+            return Err(Refusal::GroupedReplies);
+        }
         let plain = ErgoPhases::plain(prefill, decode);
         match inputs.transform {
             Transform::Off => return Ok(plain),
@@ -212,6 +220,9 @@ impl ErgoPartialPolicy {
         }
         if inputs.experts == NativeSparkFormat::Mxfp4 {
             return Err(Refusal::ExpertsUnsupported);
+        }
+        if grouped {
+            return Err(Refusal::GroupedReplies);
         }
         if !inputs.sidecar {
             return Err(Refusal::NoSidecar);
@@ -232,7 +243,7 @@ mod tests {
     /// The plain (transform `off`) resolution of `formats` on `experts`.
     fn plain(formats: SparkReplyFormats, experts: NativeSparkFormat) -> (PartialFormat, PartialFormat) {
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
-            formats, transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, experts, sidecar: false,
+            formats, transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, experts, sidecar: false, spark_exl3: Default::default(),
         }).unwrap();
         assert!(!phases.reference());
         (phases.prefill.format, phases.decode.format)
@@ -289,7 +300,7 @@ mod tests {
         use cuteafd_core::spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T};
         use SparkReplyFormat::*;
         let at = |prefill: Option<SparkReplyFormat>, decode: Option<SparkReplyFormat>, transform, experts, sidecar| {
-            ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar })
+            ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar, spark_exl3: Default::default() })
         };
         let (exl3, mxfp4) = (NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4);
         // off: today's plain behaviour everywhere, plain i6 on EXL3 in both phases.
@@ -335,6 +346,31 @@ mod tests {
         }
     }
 
+    /// The grouped EXL3 backend writes plain bf16, nvfp4, fp8 and i8 only: i6 in either phase
+    /// and every transform are refused before a byte of weights is read. MXFP4 ignores the key.
+    #[test]
+    fn grouped_exl3_refuses_i6_and_every_transform() {
+        use cuteafd_core::{spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}, ErgoSparkExl3Mode::{Grouped, Rank}};
+        use SparkReplyFormat::*;
+        let at = |prefill, decode, transform, spark_exl3, experts| ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar: true, spark_exl3 });
+        let exl3 = NativeSparkFormat::Exl3;
+        for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
+            for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8)] {
+                assert_eq!(at(prefill, decode, T::Off, Grouped, exl3), at(prefill, decode, T::Off, Rank, exl3));
+                assert_eq!(at(prefill, decode, T::Mean, Grouped, exl3), Err(R::GroupedReplies));
+                assert_eq!(at(prefill, decode, T::Svd, Grouped, exl3), Err(R::KernelsNotBound));
+            }
+        }
+        for transform in [T::Off, T::Mean, T::Svd] {
+            assert_eq!(at(Some(I6), None, transform, Grouped, exl3), Err(R::GroupedReplies));
+            assert_eq!(at(None, Some(I6), transform, Grouped, exl3), Err(R::GroupedReplies));
+        }
+        assert!(at(Some(I8), None, T::Mean, Rank, exl3).unwrap().reference());
+        let mxfp4 = NativeSparkFormat::Mxfp4;
+        assert_eq!(at(None, None, T::Mean, Grouped, mxfp4), Err(R::ExpertsUnsupported));
+    }
+
     /// Same-format i8 in both phases with mean: +16 B on prefill only; the intake plane is the
     /// max over the two phases; i6 is 6416 B with or without the reference.
     #[test]
@@ -342,7 +378,8 @@ mod tests {
         use cuteafd_core::spark_reply::SparkReplyTransform as T;
         let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
-            formats: i8, transform: T::Mean, experts: NativeSparkFormat::Exl3, sidecar: true }).unwrap();
+            formats: i8, transform: T::Mean, experts: NativeSparkFormat::Exl3, sidecar: true,
+            spark_exl3: Default::default() }).unwrap();
         assert_eq!((phases.phase(true).record_bytes(8192), phases.phase(false).record_bytes(8192)), (8592, 8576));
         assert_eq!(PhaseWire { format: PartialFormat::I6, reference: true }.record_bytes(8192), 6416);
         assert_eq!(PhaseWire::plain(PartialFormat::I6).record_bytes(8192), 6416);

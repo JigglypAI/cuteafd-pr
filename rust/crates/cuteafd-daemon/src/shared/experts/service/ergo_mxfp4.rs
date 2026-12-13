@@ -978,6 +978,7 @@ mod tests {
                 transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
                 experts: cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
                 sidecar: false,
+                spark_exl3: Default::default(),
             },
         )?;
         validate_exports(&programs, phases, 6, 64, Some(128))?;

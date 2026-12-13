@@ -1016,7 +1016,7 @@ mod runtime_geometry_tests {
                     SparkReplyTransform::Mean} else {SparkReplyTransform::Off};
                 let policy=ErgoPartialPolicy::resolve(ReplyInputs{formats:SparkReplyFormats{
                     prefill:Some(prefill_format),decode:Some(decode_format)},transform,
-                    experts:crate::families::ergo::NativeSparkFormat::Exl3,sidecar:true})?;
+                    experts:crate::families::ergo::NativeSparkFormat::Exl3,sidecar:true,spark_exl3:Default::default()})?;
                 let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
                 let prepared=prepared_spark_link(&cfg,prefill,policy,64,4,0)?;
                 let geometry=prepared.geometry();

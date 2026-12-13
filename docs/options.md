@@ -829,7 +829,9 @@ worker backend: `rank` keeps the unit-major single-tier K4 `ergo_exl3_rank_*`
 path across all supported EXL3 worlds; `grouped` (opt-in, TP6 EXL3 K4 MUL1
 only) selects the shared grouped MUL1 K45 worker (`exl3-ergo-k45-mul1`) with
 checked rotated BF16 partial epilogues (`ergo_exl3_rot_partial_*`) and
-publishes installed expert grouping on the Spark handshake. RTX local grouped
+publishes installed expert grouping on the Spark handshake. `grouped` refuses `i6`
+replies and every `SPARK_REPLY_TRANSFORM` but `off`, at startup and in
+`cuteafd plan`: its epilogue has no writer for them. RTX local grouped
 and MXFP4 paths are unaffected.
 
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core
@@ -1215,9 +1217,9 @@ these are not `KEY=VALUE` launch-config keys.
 | `ENGRAM_PLACEMENT` | `auto` | `auto`, `local`, `spark` | V4.1 only: Engram table placement (`auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits, else `local`; `spark` refuses `ENGRAM_WARM=on` and nonzero `MAPPED_SCALE_PRELOAD_GIB`). |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
 | `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
-| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo `i8`, EXL3 and MXFP4 experts) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` and `i6` are refused outside Ergo, and `i6` on Ergo MXFP4 experts. |
+| `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16; Ergo `i8`, EXL3 and MXFP4 experts) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Spark prefill replies; FP8/NVFP4 exported only in release builds (Ergo exports every format). `i8` and `i6` are refused outside Ergo, and `i6` on Ergo MXFP4 experts and with `ERGO_SPARK_EXL3=grouped`. |
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Same for decode replies. |
-| `SPARK_REPLY_TRANSFORM` | `off` | `off`, `mean` (Ergo EXL3 only); `svd` refused until its derivation is bound | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). `mean` needs the package's `reply_ref` sidecar and applies only to Ergo EXL3 `i6` or `i8` prefill replies, Score included; decode and MtpVerify replies stay plain in their own format. Referenced `i8` records grow by a 16-byte gain trailer (8,576 to 8,592 bytes at width 8192); `i6` keeps 6,416. Refused (fatal at startup and in `cuteafd plan`): without the sidecar, on MXFP4 experts, with a `bf16`, `fp8` or `nvfp4` prefill format, and outside Ergo. Charges, only when on: the coordinator's direction staging and pinned host table, and on each Spark its directions plus, at load, their RemoteArena and the sidecar mean slice. |
+| `SPARK_REPLY_TRANSFORM` | `off` | `off`, `mean` (Ergo EXL3 only); `svd` refused until its derivation is bound | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). `mean` needs the package's `reply_ref` sidecar and applies only to Ergo EXL3 `i6` or `i8` prefill replies, Score included; decode and MtpVerify replies stay plain in their own format. Referenced `i8` records grow by a 16-byte gain trailer (8,576 to 8,592 bytes at width 8192); `i6` keeps 6,416. Refused (fatal at startup and in `cuteafd plan`): with `ERGO_SPARK_EXL3=grouped` (no referenced writer), without the sidecar, on MXFP4 experts, with a `bf16`, `fp8` or `nvfp4` prefill format, and outside Ergo. Charges, only when on: the coordinator's direction staging and pinned host table, and on each Spark its directions plus, at load, their RemoteArena and the sidecar mean slice. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
 | `MIMO_PREFIX_DRAFT` | `off` | `on`, `off` | MiMo draft on the prefix path. |
 | `QWEN4_MOE_PREFIX_DRAFT` | `off` | `on`, `off` | Qwen4 MoE only: experimental exact external DFlash2 ring marks; see Qwen4 MoE admission. |

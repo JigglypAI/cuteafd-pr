@@ -973,6 +973,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
         experts: NativeSparkFormat::Exl3,
         sidecar: false,
+        spark_exl3: Default::default(),
     })?;
     let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);
     let prefill_reply = crate::families::ergo::operators::Reply::spark(policy, true);

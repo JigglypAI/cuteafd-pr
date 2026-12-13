@@ -425,6 +425,8 @@ struct ReplyRow {
     decode: Option<cuteafd_core::SparkReplyFormat>,
     transform: cuteafd_core::spark_reply::SparkReplyTransform,
     sidecar: bool,
+    /// `ERGO_SPARK_EXL3=grouped`.
+    grouped: bool,
     refusal: Option<cuteafd_core::spark_reply::ReplyTransformRefusal>,
 }
 
@@ -438,18 +440,21 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     const ROW: &str = "CUTEAFD_ERGO_REPLY_ROW";
     let rows = [
         // The resolvable transform: EXL3 i8 or i6 prefill with the sidecar.
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: Some(I8), transform: T::Mean, sidecar: true, refusal: None },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: T::Mean, sidecar: true, refusal: None },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: Some(I8), transform: T::Mean, sidecar: true, grouped: false, refusal: None },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: T::Mean, sidecar: true, grouped: false, refusal: None },
         // Plain i6 on EXL3 needs no transform.
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: Some(I6), transform: T::Off, sidecar: false, refusal: None },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Mean, sidecar: false, refusal: Some(R::NoSidecar) },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Bf16), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Fp8), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Nvfp4), decode: None, transform: T::Mean, sidecar: true, refusal: Some(R::PhaseFormat) },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Svd, sidecar: true, refusal: Some(R::KernelsNotBound) },
-        ReplyRow { package: Package::Mxfp4, prefill: None, decode: None, transform: T::Mean, sidecar: false, refusal: Some(R::ExpertsUnsupported) },
-        ReplyRow { package: Package::Mxfp4, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, refusal: Some(R::I6ExpertsUnsupported) },
-        ReplyRow { package: Package::Mxfp4, prefill: None, decode: Some(I6), transform: T::Off, sidecar: false, refusal: Some(R::I6ExpertsUnsupported) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: Some(I6), transform: T::Off, sidecar: false, grouped: false, refusal: None },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Mean, sidecar: false, grouped: false, refusal: Some(R::NoSidecar) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Bf16), decode: None, transform: T::Mean, sidecar: true, grouped: false, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Fp8), decode: None, transform: T::Mean, sidecar: true, grouped: false, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(Nvfp4), decode: None, transform: T::Mean, sidecar: true, grouped: false, refusal: Some(R::PhaseFormat) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Svd, sidecar: true, grouped: false, refusal: Some(R::KernelsNotBound) },
+        ReplyRow { package: Package::Mxfp4, prefill: None, decode: None, transform: T::Mean, sidecar: false, grouped: false, refusal: Some(R::ExpertsUnsupported) },
+        ReplyRow { package: Package::Mxfp4, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, grouped: false, refusal: Some(R::I6ExpertsUnsupported) },
+        ReplyRow { package: Package::Mxfp4, prefill: None, decode: Some(I6), transform: T::Off, sidecar: false, grouped: false, refusal: Some(R::I6ExpertsUnsupported) },
+        // ERGO_SPARK_EXL3=grouped has neither an i6 nor a referenced writer.
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: T::Mean, sidecar: true, grouped: true, refusal: Some(R::GroupedReplies) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: T::Off, sidecar: false, grouped: true, refusal: Some(R::GroupedReplies) },
     ];
     let Ok(index) = std::env::var(ROW) else {
         let test = std::thread::current().name().context("test name")?.to_owned();
@@ -460,6 +465,7 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
                 .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
                 .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
                 .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
+                .env_remove("CUTEAFD_ERGO_SPARK_EXL3")
                 .output()?;
             ensure!(output.status.success(), "reply row {index} failed ({}):\n{}{}", output.status,
                 String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -471,6 +477,9 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     cuteafd_core::spark_reply::set_requested(cuteafd_core::spark_reply::SparkReplyFormats {
         prefill: row.prefill, decode: row.decode }).map_err(anyhow::Error::msg)?;
     cuteafd_core::spark_reply::set_requested_transform(row.transform).map_err(anyhow::Error::msg)?;
+    if row.grouped {
+        cuteafd_core::set_ergo_spark_exl3_mode(cuteafd_core::ErgoSparkExl3Mode::Grouped).map_err(anyhow::Error::msg)?;
+    }
     let shm = Path::new("/dev/shm");
     let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
     let snapshot = snapshots.path().join("snapshot");

@@ -419,6 +419,7 @@ mod tests {
             transform,
             experts: NativeSparkFormat::Exl3,
             sidecar: true,
+            spark_exl3: Default::default(),
         })
         .unwrap()
     }

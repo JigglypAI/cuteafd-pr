@@ -759,10 +759,6 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         // A referenced phase sends every record against its layer's derived directions; the
         // table covers exactly the resident layers, in order (contract C5: no table, no reference).
         let directions = if reply.reference() {
-            ensure!(
-                cuteafd_core::ergo_spark_exl3_mode() == cuteafd_core::ErgoSparkExl3Mode::Rank,
-                "SPARK_REPLY_TRANSFORM=mean needs ERGO_SPARK_EXL3_MODE=rank (the grouped epilogue has no referenced writer)"
-            );
             let table = table.context("a referenced Ergo phase needs this rank's derived directions")?;
             ensure!(table.layers.len() == weights.len(), "reply-ref table covers {} layers, {} resident",
                 table.layers.len(), weights.len());
