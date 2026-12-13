@@ -36,6 +36,10 @@ pub(super) struct Contract {
     /// `gate_suh` (#622): binds only over uniform resident SUH tables.
     #[serde(default)]
     pub shared_fc1_rotation: bool,
+    /// One INT8 row per token and FC1 projection, rotated with row 0 of that
+    /// projection's SUH table (#750): the same uniform-table contract.
+    #[serde(default)]
+    pub broadcast_suh: bool,
     /// Row-address (merged-wave) programs only (#659): above this many rows the
     /// FC2 runs two token-range passes over per-half route tables, which the
     /// worker never builds, so its merged waves stay at or below it. `0` means
@@ -52,6 +56,9 @@ pub(super) struct SumInput {
 }
 
 impl Contract {
+    /// The program reads one SUH for every expert, so it binds only over uniform tables.
+    pub(super) fn one_suh(&self) -> bool { self.shared_fc1_rotation || self.broadcast_suh }
+
     /// Rows one merged wave of this program may hold: `None` when no row count
     /// reaches the FC2 token-range split (a singleton contract, or `fc2_split_rows`
     /// 0, which never splits), else the split point.
@@ -294,7 +301,7 @@ mod tests {
             tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
             sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
             zero_initialized: true, exclusive_owner: true, prefill_only: true, shared_fc1_rotation: false,
-            fc2_split_rows: None }
+            broadcast_suh: false, fc2_split_rows: None }
     }
 
     #[test]
@@ -312,10 +319,12 @@ mod tests {
             "workspace_words": 2_101_632, "tok_exp_off": 8_390_144, "in_kernel_finalize": true,
             "activated_stride_bytes": 1088, "sum_input": {"buffer": "fc2", "offset_bytes": 0},
             "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "prerotate": true});
-        assert!(!serde_json::from_value::<Contract>(record.clone()).unwrap().shared_fc1_rotation);
-        let mut shared = record;
-        shared["shared_fc1_rotation"] = true.into();
-        assert!(serde_json::from_value::<Contract>(shared).unwrap().shared_fc1_rotation);
+        assert!(!serde_json::from_value::<Contract>(record.clone()).unwrap().one_suh());
+        for key in ["shared_fc1_rotation", "broadcast_suh"] {
+            let mut shared = record.clone();
+            shared[key] = true.into();
+            assert!(serde_json::from_value::<Contract>(shared).unwrap().one_suh(), "{key}");
+        }
 
         let hidden = 4;
         let row = [0x3c00u16, 0xbc00, 0xbc00, 0x3c00];

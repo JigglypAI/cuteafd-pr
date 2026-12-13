@@ -209,7 +209,7 @@ class PackageProfileTests(unittest.TestCase):
                        'compact_weights', 'token_major_rotation', 'warp_specialized',
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
-                       'shared_fc1_rotation'}
+                       'shared_fc1_rotation', 'broadcast_suh'}
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
             self.assertLessEqual(set(options), allowed,
@@ -228,6 +228,8 @@ class PackageProfileTests(unittest.TestCase):
                                           exclusive_owner=True, prefill_only=True)
                 if options.get('shared_fc1_rotation'):
                     meta['fitq_ws_a8']['shared_fc1_rotation'] = True
+                if options.get('broadcast_suh'):
+                    meta['fitq_ws_a8']['broadcast_suh'] = True
             if options.get('compact_weights'):
                 self.assertEqual(len(tiers), 2)
                 meta.update(descriptor_rows=7, native_info_version=3)

@@ -1602,7 +1602,7 @@ impl<'a> Exl3Execution<'a> {
             }
             let mut accum_shift = None;
             if let Some(contract) = &fitq_ws_a8 {
-                if contract.shared_fc1_rotation {
+                if contract.one_suh() {
                     weight.fitq_ws_a8_shared_suh(library, meta.hidden)?;
                 }
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
