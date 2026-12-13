@@ -904,8 +904,11 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     continue;
                 }
                 if p.first.is_none() && p.logits.is_none() {
-                    tracing::warn!("prefill produced no logits");
-                    release(family, cache, &mut free_rings, &mut free_slots, &placement, slot);
+                    let error = anyhow::anyhow!("prefill produced no logits");
+                    tracing::warn!("{error}");
+                    failures.setup_failed(&p.job.events, error, engine.is_terminal(), || {
+                        release(family, cache, &mut free_rings, &mut free_slots, &placement, slot);
+                    })?;
                     continue;
                 }
                 let logits = p.logits.clone();
@@ -932,7 +935,6 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 // Construction can fail after moving the request into its active
                 // state. Keep its event sender until that error is reported.
                 let admission_events = p.job.events.clone();
-                let job_events = p.job.events.clone();
                 let draft_from = if prefix.mimo_prefix_draft && engine.drafter.is_some() { family.draft_from(p.placement.ring) } else { resume };
                 let admitted = (|| -> Result<Active<'_>> {
                     let loop_abort = loop_abort.guard(p.job.finish_detail.clone(), p.ticket.id());
@@ -978,11 +980,10 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     }
                     Err(error) => {
                         tracing::warn!("admission failed: {error:#}");
-                        let _ = job_events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        let _ = admission_events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        if engine.is_terminal() { return Err(error); }
-                        retain_prompt(cache, &placement);
-                        release(family, cache, &mut free_rings, &mut free_slots, &placement, slot);
+                        failures.setup_failed(&admission_events, error, engine.is_terminal(), || {
+                            retain_prompt(cache, &placement);
+                            release(family, cache, &mut free_rings, &mut free_slots, &placement, slot);
+                        })?;
                     }
                 }
             }
@@ -1321,10 +1322,11 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
     // context, any prefix capture and the next step (RFC #402 C4); poisoned rows keep nothing.
     let commits: Vec<_> = active.iter().zip(&starts).zip(&unsealed).filter(|(_, &poisoned)| !poisoned)
         .map(|((a, &start), _)| (&a.placement, start)).collect();
-    engine.seal_committed(&commits)?;
+    // A sealing failure must only reach clients still awaiting a terminal event.
     for (request, &done) in active.iter().zip(&finished) {
         if done { failures.finished(&request.job.events); }
     }
+    engine.seal_committed(&commits)?;
     lanes::commit(&mut DraftContext { engine, drafter, context }).await?;
     lane.emit_s += timer.elapsed().as_secs_f64();
     if let Some(policy) = shared.as_mut() {
