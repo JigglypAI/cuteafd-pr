@@ -3616,17 +3616,19 @@ def test_ergo_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, 
         assert _kv_flag(serve, "--decode-graph-buckets") == buckets
 
 
-def test_i8_spark_replies_are_ergo_only(tmp_path):
+@pytest.mark.parametrize("value", ["i8", "i6"])
+def test_i8_and_i6_spark_replies_are_ergo_only(tmp_path, value):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     for key in ("SPARK_PREFILL_REPLY_FORMAT", "SPARK_DECODE_REPLY_FORMAT"):
         result = _family_launch_result(
             tmp_path / key, config, "test/mimo",
-            f"SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{key}=i8\n")
-        assert result.returncode == 2 and "i8 is an Ergo reply format" in result.stderr, result.stderr
+            f"SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{key}={value}\n")
+        assert result.returncode == 2 and "i8 or i6 is an Ergo reply format" in result.stderr, result.stderr
         assert "docker run" not in result.stderr
 
 
-@pytest.mark.parametrize("prefill,decode", [(None, None), ("fp8", None), ("nvfp4", "fp8"), (None, "nvfp4"), ("i8", None)])
+@pytest.mark.parametrize("prefill,decode", [(None, None), ("fp8", None), ("nvfp4", "fp8"), (None, "nvfp4"), ("i8", None),
+    ("i6", "i6")])
 def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_path, prefill, decode):
     # An Ergo worker binds its partial kernels at start from this selection; a worker left on
     # the BF16 default refuses the coordinator's first compressed reply plan.
@@ -3646,8 +3648,9 @@ def test_spark_reply_formats_reach_the_coordinator_and_every_spark_worker(tmp_pa
         assert [word for word in launch.replace("\\", "").split() if "_REPLY_FORMAT=" in word] == expected, launch
 
 
-@pytest.mark.parametrize("transform", [None, "off"])
+@pytest.mark.parametrize("transform", [None, "off", "mean"])
 def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tmp_path, transform):
+    # mean reaches serve-ergo and every worker, which resolve it per phase against the checkpoint.
     keys = "RTX_GPUS=1\nSPARK_COUNT=6\n" + (f"SPARK_REPLY_TRANSFORM={transform}\n" if transform else "")
     result = _ergo_launch(tmp_path, keys)
     assert result.returncode == 0, result.stderr
@@ -3660,8 +3663,16 @@ def test_spark_reply_transform_reaches_the_coordinator_and_every_spark_worker(tm
         assert [word for word in launch.replace("\\", "").split() if "_REPLY_TRANSFORM=" in word] == expected, launch
 
 
-@pytest.mark.parametrize("transform", ["mean", "svd", "on"])
-def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path, transform):
+def test_spark_reply_transform_mean_is_ergo_only(tmp_path):
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    result = _family_launch_result(tmp_path, config, "test/mimo",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\nSPARK_REPLY_TRANSFORM=mean\n")
+    assert result.returncode == 2 and "applies to Ergo's per-expert partial replies" in result.stderr, result.stderr
+    assert "docker run" not in result.stderr
+
+
+@pytest.mark.parametrize("transform", ["svd", "on"])
+def test_spark_reply_transform_refuses_svd_and_unknown_values_before_launch(tmp_path, transform):
     result = _ergo_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=6\nSPARK_REPLY_TRANSFORM={transform}\n")
     assert result.returncode == 2, result.stderr
     message = "must be off, mean or svd" if transform == "on" else "reply-transform kernels are not bound"
