@@ -374,6 +374,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// Let every registered program launch (computing nothing), without a registered reply.
+    pub fn accept_program_launches(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_accept_program_launches")?(); }
+        Ok(())
+    }
+
     /// Return all captured program launches since the last [`Self::record_program_launches`].
     pub fn program_launches(&self, library: &NativeLibrary) -> Result<Vec<RecordedProgramLaunch>> {
         #[repr(C)]

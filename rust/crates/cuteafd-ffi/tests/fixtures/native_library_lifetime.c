@@ -214,6 +214,9 @@ int fixture_fill_on_launch(uint32_t index, uint32_t pointer, uint32_t floats) {
     program_fills[index].floats = floats;
     return 0;
 }
+/* From here on every registered program launches, whatever its input holds. */
+static int accept_program_launches;
+void fixture_accept_program_launches(void) { accept_program_launches = 1; }
 int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *scalars, void *stream) {
     (void)stream;
     if (index < draft_program_count && program_fills[index].floats) {
@@ -222,8 +225,9 @@ int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *sca
         for (uint32_t i = 0; i < program_fills[index].floats; ++i) out[i] = 1.0f;
         return 0;
     }
-    if (index >= draft_program_count || !program_replies[index].ready || !ptrs || !ptrs[0]
-            || !scalars || !scalars[0] || *(uint32_t *)ptrs[0] != program_replies[index].ready) return 1;
+    if (index >= draft_program_count || !ptrs || !ptrs[0] || !scalars || !scalars[0]) return 1;
+    if (!accept_program_launches && (!program_replies[index].ready
+            || *(uint32_t *)ptrs[0] != program_replies[index].ready)) return 1;
     if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {
         struct fixture_launch_record *rec = &recorded_launches[recorded_launch_count++];
         memset(rec, 0, sizeof(*rec));
@@ -237,7 +241,7 @@ int cuteafd_dsv4_program_launch(uint32_t index, void **ptrs, const uint64_t *sca
         for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
         for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
     }
-    event(program_replies[index].event);
+    if (program_replies[index].event) event(program_replies[index].event);
     return 0;
 }
 int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,

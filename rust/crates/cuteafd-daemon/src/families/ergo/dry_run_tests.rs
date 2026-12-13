@@ -676,3 +676,140 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     }
     Ok(())
 }
+
+/// Merge gate: one unit of every reply format and transform, in every row kind, through the
+/// real wire code of both sides: the coordinator's request builder and validation, the
+/// worker's parse, the production `SparkWorker` over loaded weights, and the coordinator's
+/// reply receiver. The startup dry-runs dispatch no wave, so a flag or a size that only one
+/// side knows showed up on hardware first (#573, job #14606). Launches compute nothing.
+#[test]
+fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<()> {
+    if std::env::var_os(CHILD).is_none() {
+        // The expert geometry is process-global.
+        let test = std::thread::current().name().context("test name")?.to_owned();
+        let output = Command::new(std::env::current_exe()?).args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "wire").output()?;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        ensure!(output.status.success() && text.contains("1 passed"), "{text}");
+        return Ok(());
+    }
+    use crate::families::ergo::{exchange::{request, Origin}, operators::Reply};
+    use crate::shared::{experts::exl3::{ergo::SparkWorker, reply_ref::DirectionTable, Exl3Weights},
+        experts::layer::ExpertLayer, memory::{DeviceAllocation, Tag}};
+    use cuteafd_core::{ExecutionOwner, OwnerExtent, SparkReplyFormat::{self, *},
+        spark_reply::{SparkReplyFormats, SparkReplyTransform::{self, *}}};
+    use cuteafd_ffi::ergo::{HIDDEN, TOPK};
+    use cuteafd_loader::families::ergo::replies::{ErgoPartialPolicy, ReplyInputs};
+    use cuteafd_transport::{EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE as REFERENCE,
+        EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN as PREFIX, ExpertProtocolV2ResponseRef, ExpertProtocolV2RouteEntry,
+        ExpertV2SourceKind::{self, Decode, MtpVerify, Prefill}, expert::{BackboneRequest, V41Tp4ChunkReceiver}};
+    const ROWS: usize = 5;
+    const WORLD: usize = 6;
+    const LAYER: usize = 63;
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
+        .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    fixture.configure_memory(&library, 0, BUDGET)?;
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    fixture.configure_device_flags(&library, 0)?;
+    let manifest = exl3_programs_manifest()?;
+    let entries = manifest["programs"].as_array().context("programs")?.clone();
+    fixture.register_programs(&library, &entries)?;
+    fixture.accept_program_launches(&library)?;
+    let programs = library.programs()?.with_manifest_value(manifest)?;
+    let shm = Path::new("/dev/shm");
+    let snapshot = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+    Package::Exl3K4Mc.write_snapshot(snapshot.path())?;
+    let catalog = cuteafd_loader::read_expert_catalog(snapshot.path())?;
+    let weights = [Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneExl3Tp { layer: LAYER, rank: 0, world: WORLD },
+        BUDGET)?];
+    let table = DirectionTable {
+        device: DeviceAllocation::new(&library, DirectionTable::LAYER_BYTES, Tag::workspace("reply-ref/q"))?,
+        layers: vec![LAYER], fingerprints: vec![String::new()], sha256: String::new(),
+    };
+    let directions = table.layer(0)?.ptr as usize;
+    let executors: Vec<u64> = (11..11 + WORLD as u64).collect();
+
+    let cases: [(SparkReplyFormat, SparkReplyTransform); 7] =
+        [(Bf16, Off), (Nvfp4, Off), (Fp8, Off), (I8, Off), (I6, Off), (I8, Mean), (I6, Mean)];
+    let mut units = 0;
+    for (format, transform) in cases {
+        let phases = ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats { prefill: Some(format), decode: Some(format) }, transform,
+            experts: Package::Exl3K4Mc.experts(), sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+        })?;
+        for kind in [Prefill, Decode, MtpVerify] {
+            let case = format!("{format} {transform} {kind:?}");
+            let prefill = matches!(kind, ExpertV2SourceKind::Prefill);
+            let extent = OwnerExtent {
+                owner: if prefill { ExecutionOwner::Prefill } else { ExecutionOwner::Decode(0) },
+                capacity: 64, compiled: 4096, staging_rows: 64, buffered_units: 1,
+            };
+            let mut worker = SparkWorker::new(&programs, &library, &weights, phases, Some(&table), WORLD, extent, BUDGET)
+                .with_context(|| case.clone())?;
+            let reply = Reply::spark(phases, prefill);
+            let referenced = prefill && matches!(transform, Mean);
+            ensure!(reply.reference() == referenced, "{case}: resolved phase");
+
+            // Coordinator: what `Exchange::send` builds, and the check every dispatch makes of it.
+            let origins: Vec<Origin> = (0..ROWS).map(|i| Origin { request: 11, position: 700 + i as u64 }).collect();
+            let routes = (0..ROWS * TOPK).map(|i| ExpertProtocolV2RouteEntry { row_index: (i / TOPK) as u32,
+                expert_id: (i % TOPK * 31) as u32, gate_weight: 0.125 }).collect();
+            let hidden_bytes = ROWS * (HIDDEN + HIDDEN / 32);
+            let sent = request(1, 17, LAYER, kind, &origins, reply, routes, vec![0u8; hidden_bytes].into())?;
+            BackboneRequest::validate_owned(&sent, ROWS as u32).with_context(|| format!("{case}: coordinator dispatch"))?;
+            let frame = sent.encode()?;
+
+            // Worker: the same frame, parsed and executed into a mapped reply slot.
+            let parsed = BackboneRequest::parse(&frame, ROWS as u32).with_context(|| format!("{case}: worker parse"))?;
+            let payload_bytes = reply.payload_bytes(ROWS)?;
+            let input = DeviceAllocation::new(&library, hidden_bytes, Tag::workspace("ergo/test-input"))?;
+            let slot = DeviceAllocation::new(&library, PREFIX + payload_bytes, Tag::workspace("ergo/test-reply"))?;
+            fixture.record_program_launches(&library)?;
+            // SAFETY: input and slot outlive the stream wait below.
+            let response = unsafe { worker.execute_mapped_request(&parsed, executors[0], slot.buffer, Some(input.buffer)) }
+                .with_context(|| format!("{case}: worker execution"))?
+                .with_context(|| format!("{case}: the worker declined an exactly sized reply slot"))?;
+            worker.synchronize()?;
+            ensure!(worker.complete()?.is_some(), "{case}: unit not completed");
+            ensure!(response.header.output_payload_bytes as usize == payload_bytes
+                && response.partial_output_payload.bytes == payload_bytes,
+                "{case}: the worker replies {} bytes, the coordinator lands {payload_bytes}", response.header.output_payload_bytes);
+            let writer = format!("ergo_exl3_partial_{}{}", reply.native_format()?.label(), if referenced { "_ref" } else { "" });
+            let launches = fixture.program_launches(&library)?;
+            let written = launches.last().with_context(|| format!("{case}: nothing launched"))?;
+            ensure!(entries[written.index as usize]["name"] == writer.as_str(), "{case}: wrote with {}",
+                entries[written.index as usize]["name"]);
+            ensure!(written.ptrs.last() == Some(&(slot.buffer.ptr as usize + PREFIX))
+                && written.ptrs.contains(&directions) == referenced, "{case}: reply writer operands");
+
+            // Coordinator: every rank's reply through the real receiver.
+            let payload = vec![0x5au8; payload_bytes];
+            let reply_frame = |executor: u64, flags: u32, payload: &[u8]| {
+                let mut header = response.header.clone();
+                (header.executor_id, header.flags, header.output_payload_bytes) = (executor, flags, payload.len() as u64);
+                ExpertProtocolV2ResponseRef { header, row_indices: None, partial_output_payload: payload }.to_owned()?.encode()
+            };
+            let flags = response.header.flags;
+            let receiver = || V41Tp4ChunkReceiver::new_ranks(&parsed, &executors, frame.len().max(PREFIX + payload_bytes));
+            let mut landed = receiver()?;
+            for (rank, &executor) in executors.iter().enumerate() {
+                landed.push(&reply_frame(executor, flags, &payload)?, |actual, first, bytes| {
+                    ensure!((actual, first, bytes.len()) == (rank, 0, payload_bytes), "{case}: landed plane");
+                    Ok(())
+                }).with_context(|| format!("{case}: coordinator receive of rank {rank}"))?;
+            }
+            ensure!(landed.complete(), "{case}: wave incomplete");
+            // A reply that differs in the reference bit or in its extent is refused.
+            let wrong_bit = reply_frame(executors[0], flags ^ REFERENCE, &payload)?;
+            ensure!(receiver()?.push(&wrong_bit, |_, _, _| Ok(())).is_err(), "{case}: accepted the other reference bit");
+            let short = reply_frame(executors[0], flags, &payload[..payload_bytes - 16])?;
+            ensure!(receiver()?.push(&short, |_, _, _| Ok(())).is_err(), "{case}: accepted a short reply");
+            units += 1;
+        }
+    }
+    ensure!(units == 21, "{units} units ran");
+    Ok(())
+}

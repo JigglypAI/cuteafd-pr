@@ -1254,7 +1254,8 @@ mod tests {
         assert!(worker.complete()?.is_some());
         assert!(worker.complete()?.is_some());
 
-        // 5. Referenced partial replies (PARTIAL_REFERENCE) are refused at both wire parse and worker validation.
+        // 5. Referenced partial replies (PARTIAL_REFERENCE) are valid on the wire (Ergo EXL3 sends them, #573);
+        //    this worker has no referenced writer and refuses them before staging anything.
         fixture.record_program_launches(&library)?;
         let ref_rows = 4;
         let ref_descriptors = (0..ref_rows)
@@ -1291,12 +1292,15 @@ mod tests {
         .with_partial_replies(ref_plan.clone())?
         .with_partial_reference()?
         .encode()?;
-        assert!(
-            BackboneRequest::parse(&raw_ref, 64).is_err(),
-            "BackboneRequest::parse must reject PARTIAL_REFERENCE on native batches"
-        );
+        let parsed_ref = BackboneRequest::parse(&raw_ref, 64)?;
+        assert!(parsed_ref.partial_reference());
         let worker_err = validate_partial_request(worker.reply, true, Some(&ref_plan), ref_rows)
             .unwrap_err();
+        // SAFETY: the request is refused before any buffer is read.
+        let refused = unsafe {
+            worker.execute_mapped_request(&parsed_ref, 7, &mut exchange, slot5.buffer, Some(in2.buffer))
+        };
+        assert!(refused.is_err(), "the MXFP4 worker executed a referenced request");
         assert!(
             worker_err.to_string().contains("PARTIAL_REFERENCE"),
             "unexpected error for referenced partial reply: {worker_err:#}"

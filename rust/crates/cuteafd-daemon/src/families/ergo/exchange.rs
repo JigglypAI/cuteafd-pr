@@ -37,7 +37,7 @@ pub(crate) struct Origin {
     pub position: u64,
 }
 
-fn request(
+pub(super) fn request(
     sequence: u64,
     placement_version: u64,
     layer: usize,
