@@ -69,6 +69,29 @@ pub(crate) fn family_layout(cfg: &Ling3Config, state: KdaState, rope: Option<[u6
     Ok((layout, identity))
 }
 
+/// Validate the complete cache geometry before binding CUDA copy streams.
+/// Even with retention off, the scheduler needs the MLA pool and its identity.
+struct PrefixPlan {
+    layout: FamilyLayout,
+    identity: PrefixIdentity,
+    config: PrefixConfig,
+}
+
+impl PrefixPlan {
+    fn new(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, ranks: &[(&StateLayout, &PageLayout)],
+        readers: usize, args: &PrefixArgs) -> Result<Self> {
+        ensure!(args.prefix_partial == Toggle::Off, "Ling restores exact KDA frontiers only");
+        ensure!(readers == ranks.len() && context > 0, "Ling prefix rank owners and readers differ");
+        let state = ranks.first().context("Ling prefix has no rank owners")?.0;
+        let (layout, identity) = family_layout(cfg, state.kda().state, rope, ranks)?;
+        let entries = args.prefix_cache_entries;
+        let mark_slots = state.marks();
+        ensure!(entries == 0 || (layout.mark_bytes > 0 && mark_slots > 0), "Ling prefix needs retained marks");
+        let config = PrefixConfig { entries, mark_slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
+        Ok(Self { layout, identity, config })
+    }
+}
+
 /// Every rank's KDA and MLA owners; the copy streams fence each rank's readers.
 pub(crate) struct LingPrefix<'a> {
     kda_layers: Vec<usize>,
@@ -83,24 +106,6 @@ pub(crate) struct LingPrefix<'a> {
 }
 
 impl<'a> LingPrefix<'a> {
-    pub(crate) fn new(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
-        mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, mtp: Option<Rc<MtpPages<'a>>>) -> Result<Self> {
-        ensure!(kda.len() == mla.len() && readers.len() == kda.len() && context > 0,
-            "Ling prefix rank owners and readers differ");
-        let layouts = kda.iter().zip(&mla).map(|(k, m)| (k.layout(), m.layout())).collect::<Vec<_>>();
-        let state = kda.first().context("Ling prefix has no rank owners")?.layout().kda().state;
-        let (mut layout, mut identity) = family_layout(cfg, state, rope, &layouts)?;
-        ensure!(layout.mark_bytes > 0 && kda[0].layout().marks() > 0, "Ling prefix needs retained marks");
-        if let Some(mtp) = &mtp {
-            ensure!(mtp.pages() == layout.pages, "Ling MTP pages differ from the target pool");
-            layout.draft_page_bytes = mtp.page_bytes();
-            identity = identity.with_draft(Some(mtp.draft_records(cfg)));
-        }
-        let library = kda[0].stream.device.library;
-        let copies = PrefixCopies::new(library, readers)?;
-        Ok(Self { kda_layers: cfg.kda_layers(), mtp, kda, mla, context, layout, identity, copies })
-    }
-
     fn mtp(&self) -> Result<&MtpPages<'a>, BoxError> { Ok(self.mtp.as_deref().ok_or("Ling prefix has no NextN drafter")?) }
 
     pub(crate) fn mark_slots(&self) -> usize { self.kda[0].layout().marks() }
@@ -110,17 +115,25 @@ impl<'a> LingPrefix<'a> {
     pub(crate) fn create_cache(cfg: &Ling3Config, context: usize, rope: Option<[u64; 2]>, kda: Vec<Rc<KdaBank<'a>>>,
         mla: Vec<Rc<MlaBank<'a>>>, readers: Vec<Vec<Reader>>, mtp: Option<Rc<MtpPages<'a>>>, args: &PrefixArgs,
         lanes: usize, admitted_host_bytes: u64) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        ensure!(args.prefix_partial == Toggle::Off, "Ling restores exact KDA frontiers only");
-        let family = Self::new(cfg, context, rope, kda, mla, readers, mtp)?;
-        let library = family.kda[0].stream.device.library;
+        ensure!(kda.len() == mla.len(), "Ling prefix KDA and MLA rank counts differ");
+        let layouts = kda.iter().zip(&mla).map(|(k, m)| (k.layout(), m.layout())).collect::<Vec<_>>();
+        let PrefixPlan { mut layout, mut identity, config } =
+            PrefixPlan::new(cfg, context, rope, &layouts, readers.len(), args)?;
+        if let Some(mtp) = &mtp {
+            ensure!(mtp.pages() == layout.pages, "Ling MTP pages differ from the target pool");
+            layout.draft_page_bytes = mtp.page_bytes();
+            identity = identity.with_draft(Some(mtp.draft_records(cfg)));
+        }
+        let library = kda[0].stream.device.library;
+        let copies = PrefixCopies::new(library, readers)?;
+        let family = Self { kda_layers: cfg.kda_layers(), mtp, kda, mla, context, layout, identity, copies };
         let mut admitted = args.clone();
         admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
         let host = admitted.resolve_host_config(family.layout, context, lanes)?
             .map(|config| HostCopyEngine::registered_owned(library, family.snapshot_owners()).map(|copy| (config, copy)))
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let cache = PrefixCache::new(family.layout, PrefixConfig { entries: args.prefix_cache_entries,
-            mark_slots: family.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
+        let cache = PrefixCache::new(family.layout, config, host)?;
         let tokens = (family.layout.pages * family.layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(tokens, Some(tokens), family.layout.pages as u64, &family.identity.to_string(),
             host_bytes);
@@ -334,6 +347,28 @@ mod tests {
         -> Result<Vec<(StateLayout, PageLayout)>> {
         (0..ranks).map(|rank| Ok((StateLayout::new(cfg, ranks, state, 16, 4, rows, true)?,
             PageLayout::new(cfg, rank, ranks, record, 32)?))).collect()
+    }
+
+    #[test]
+    fn zero_marks_are_valid_only_without_retention() -> Result<()> {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+        let cfg = cfg();
+        let state = StateLayout::new(&cfg, 1, KdaState::F32, 16, 0, 64, false)?;
+        let pages = PageLayout::new(&cfg, 0, 1, MlaKvLayout::Fp8, 32)?;
+        let mut args = Cli::try_parse_from(["ling3", "--prefix-cache-entries", "0"])?.prefix;
+        let build = |args: &PrefixArgs| PrefixPlan::new(&cfg, 2048, None, &[(&state, &pages)], 1, args);
+        let plan = build(&args)?;
+        assert_eq!(plan.layout.pages, 32);
+        let cache = PrefixCache::<HostCopyEngine<'_>, ()>::new(plan.layout, plan.config, None)?;
+        assert_eq!(cache.stats().mark_slots, 0);
+        args.prefix_cache_entries = 1;
+        assert!(build(&args).is_err());
+        Ok(())
     }
 
     #[test]

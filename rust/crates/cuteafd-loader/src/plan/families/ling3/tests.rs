@@ -210,6 +210,7 @@ fn tiny_layouts_fit_rankwise_and_stay_sizing_only() {
 
 fn settings(cfg: &Ling3Config, slots: u64, marks: u64, decode_rows: u64, record: cuteafd_core::MlaKvLayout) -> recipe::Settings {
     recipe::Settings { context: p::Context::resolve(cfg.max_position, None), pool: None, target: None, slots, marks,
+        device_sampling: true,
         decode_rows, prefill: p::PrefillShape { rows: 1024, waves: 2 }, record, state: KdaState::F32,
         onboard: p::Pin::Auto, mtp: true, vision: false, graphs: true, host_prefix: None,
         replies: Default::default(), weight_limit: None, peer_diagnostics: false }
@@ -236,6 +237,32 @@ fn owner(plan: &p::ResolvedPlan, id: &str) -> u64 {
     plan.facts.allocations.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("{id} not charged")).bytes
 }
 
+#[test]
+fn eager_ready_accounts_for_streams_and_shared_small_requests_without_prefix() {
+    let mut request = settings(&cfg(), 4, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    request.graphs = false;
+    request.mtp = false;
+    request.onboard = p::Pin::Exact(0);
+    request.prefill = p::PrefillShape { rows: 64, waves: 3 };
+    for device in [false, true] {
+        request.device_sampling = device;
+        let plan = solve(1, 2, &request, 110 * GIB).unwrap();
+        let ready = |life: p::Lifetime| life.contains(p::Phase::Ready, plan.facts.phase_order);
+        let gpu = p::Location::coordinator(0);
+        let small: u64 = plan.facts.allocations.iter().filter(|a| a.location == gpu && ready(a.lifetime)
+            && a.view.is_none() && !p::independent_request(a.bytes)).map(|a| a.bytes).sum();
+        let charge = |prefix: &str| plan.facts.allowances.iter().filter(|a|
+            a.location == gpu && ready(a.lifetime) && a.source.starts_with(prefix)).map(|a| a.bytes).sum::<u64>();
+        assert!(small > 0);
+        assert_eq!(charge(p::SUB_MIB_POOL_GROUP), small.next_multiple_of(2 << 20) - small);
+        assert_eq!(charge("ling3/driver-stream-slabs"), 2 << 20);
+        assert_eq!(charge("graph reserve:"), 0);
+        assert!(!plan.facts.allocations.iter().any(|a| a.id.ends_with(".kda.marks")));
+        let row = plan.phases.iter().find(|r| r.budget == "rtx0" && r.phase == p::Phase::Ready).unwrap();
+        p::reconcile_usage(&plan, "rtx0", p::Phase::Ready, row.owned + row.opaque).unwrap();
+    }
+}
+
 /// Every KDA/MLA owner is charged per rank from the layout objects, at
 /// C64 with 80 retained marks and both verify widths; the two-RTX head split
 /// halves each KDA owner and gives each MLA layer one owner.
@@ -245,10 +272,18 @@ fn owners_bind_exact_layouts_per_rank_and_reconcile() {
     for (gpus, rows) in [(1usize, 64u64), (1, 128), (2, 64), (2, 128)] {
         let s = settings(&cfg, 64, 80, rows, cuteafd_core::MlaKvLayout::Fp8);
         let plan = solve(gpus, 2, &s, 110 * GIB).unwrap();
+        assert_eq!(owner(&plan, "ling3.head.blas"), cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64);
+        assert!(!plan.facts.allocations.iter().any(|a| a.id.ends_with(".hops")));
+        assert!(recipe::spark_execution_owners(&plan, 2, 0).is_err(), "no execution receipt from FP8 forecasts");
         let kda = KdaLayout::new(&cfg, gpus, KdaState::F32).unwrap();
         // Six KDA layers x heads/rank x 128 x 128 x 4 per slot.
         assert_eq!(kda.recurrent_slot_bytes().unwrap(), 6 * (4 / gpus as u64) * 128 * 128 * 4);
         for gpu in 0..gpus {
+            let graph = crate::placement::graph_reserve::current_envelope_bytes(gpu,
+                recipe::PROVISIONAL_GRAPHS[gpus - 1]).unwrap();
+            let charged: u64 = plan.facts.allowances.iter().filter(|a| a.location == p::Location::coordinator(gpu as u8)
+                && crate::placement::graph_reserve::is_source(&a.source)).map(|a| a.bytes).sum();
+            assert_eq!(charged, graph.bytes);
             let at = |name: &str| format!("ling3.r{gpu}.{name}");
             assert_eq!(owner(&plan, &at("kda.state")), 64 * kda.recurrent_slot_bytes().unwrap());
             assert_eq!(owner(&plan, &at("kda.conv")), 64 * kda.conv_slot_bytes().unwrap());
@@ -345,7 +380,8 @@ fn exl3_k4_routed_experts_are_accepted_and_sliced_from_headers() {
     assert_eq!(layer.whole.padded, 16 * 3 * 67_328);
     assert!(layer.whole.padded - layer.whole.bytes() < 256);
     assert_eq!(layer.halves.padded, 16 * 3 * 34_048);
-    assert_eq!(layer.spark, vec![layer.halves; 2]);
+    assert_eq!(layer.spark.iter().map(|packed| packed.bytes()).collect::<Vec<_>>(),
+        manifest.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer.layer), 2, true).unwrap());
     let s = settings(&cfg(), 16, 2, 64, cuteafd_core::MlaKvLayout::Fp8);
     recipe::solve(model.cfg(), &inv, &s, budgets(1, 2, 110 * GIB)).unwrap();
 }
@@ -696,18 +732,16 @@ fn ling_k4_layer_rotation_catalog_and_residency_agree() {
                 assert_eq!(resident.ling_slice, Some(slice));
                 assert_eq!((resident.intermediate_start, resident.intermediate), (slice.first, slice.width));
                 assert!(resident.unit_map.is_none());
-                assert_eq!(resident.projection_counts, vec![[16; 3], [0; 3]]);
-                assert_eq!(resident.tiers, [4, 5]);
+                assert_eq!(resident.projection_counts, vec![[16; 3]]);
+                assert_eq!(resident.tiers, [4]);
                 let payload = 16 * 256 * slice.width / 2;
                 assert_eq!(resident.buffers[0].bytes, 2 * payload);
                 assert_eq!(resident.buffers[1].bytes, payload);
-                assert_eq!(resident.buffers[2].bytes, 0);
-                assert_eq!(resident.buffers[3].bytes, 0);
-                let (offsets, arena) = resident.device_arena_layout().unwrap();
+                assert!(resident.buffers.iter().all(|b| !b.name.starts_with("tier1")));
+                let (_, arena) = resident.device_arena_layout().unwrap();
                 assert_eq!(arena as u64, bytes[rank]);
-                assert!(offsets[3] >= offsets[2] + 16 && offsets[4] >= offsets[3] + 16);
-                assert_eq!(resident.buffers[4].bytes, 16 * 2 * 256 * 2);
-                assert_eq!(resident.buffers[7].bytes, 16 * 2 * slice.width * 6);
+                assert_eq!(resident.buffers[2].bytes, 16 * 256 * 2);
+                assert_eq!(resident.buffers[5].bytes, 16 * slice.width * 6);
                 for load in &resident.loads {
                     let source = catalog.exl3_tensor_slice_for_ling(&load.tensor, slice).unwrap();
                     assert_eq!(source.bytes(), load.bytes);
@@ -788,4 +822,29 @@ fn tiny_ling_catalog_does_not_authorize_official_packages() {
         LingHome { world: 2, layers: &layers }).unwrap_err();
     assert!(error.to_string().contains("Ling packages require"), "{error:#}");
     assert!(crate::plan::experts::spark_serving_recipe("ling3:fp8", 512, 2).is_err());
+}
+
+#[test]
+fn serving_breakdown_names_all_owners_and_reserves_only_the_selected_sampler() {
+    use cuteafd_core::memory_policy::DeviceKind;
+    let mut s = settings(&cfg(), 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.mtp = false;
+    for device_sampling in [true, false] {
+        s.device_sampling = device_sampling;
+        let plan = solve(1, 4, &s, 110 * GIB).unwrap();
+        for budget in &plan.budgets {
+            let location = budget.locations[0];
+            let kind = match location.device {
+                p::Device::Coordinator(_) => DeviceKind::Gpu,
+                p::Device::Spark(_) => DeviceKind::Spark,
+                p::Device::Host => continue,
+            };
+            let items = plan.items_at(location, p::Phase::Growth).unwrap();
+            let owners = crate::placement::reserve::breakdown(&budget.id, kind, budget.physical_bytes, budget.headroom, &items);
+            assert_eq!(owners.other_bytes, 0, "{}", budget.id);
+        }
+        assert_eq!(owner(&plan, "selector.output"), 64 * 12);
+        assert_eq!(owner(&plan, "selector.landing"), 64 * 12);
+        assert_eq!(plan.facts.allocations.iter().any(|a| a.id.starts_with("selector.sampler.")), device_sampling);
+    }
 }
