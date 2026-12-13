@@ -186,6 +186,18 @@ def test_dependency_check_rejects_referenced_roots(tmp_path):
         post.dependency_check([root], {}, receipt)
 
 
+def test_dependency_symlink_inside_build_root_cannot_survive(tmp_path):
+    root = tmp_path / 'build'
+    root.mkdir()
+    script = tmp_path / 'build-next.py'
+    script.write_text('independent producer')
+    alias = root / 'assembly.py'
+    alias.symlink_to(script)
+    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
+        post.dependency_check([root], {post.socket.gethostname(): [str(alias)]})
+    post.dependency_check([root], {post.socket.gethostname(): [str(script)]})
+
+
 @pytest.mark.parametrize('change', ['status', 'roots', 'stale', 'input'])
 def test_cleanup_requires_matching_unchanged_dependency_proof(tmp_path, monkeypatch, change):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
@@ -411,6 +423,36 @@ def test_scratch_cleanup_refuses_unproved_scope_or_payload(scratch_package, case
     with pytest.raises(ValueError):
         post.cleanup(**inputs)
     assert p.root.exists() and not inputs['receipt_path'].exists()
+
+
+@pytest.mark.parametrize('alias', ['direct', 'file', 'parent'])
+def test_scratch_dependency_must_survive_cleanup(scratch_package, tmp_path, alias):
+    p = scratch_package
+    path = p.source
+    if alias == 'file':
+        path = tmp_path / 'dependency'
+        path.symlink_to(p.source)
+    elif alias == 'parent':
+        directory = tmp_path / 'alias'
+        directory.symlink_to(p.root, target_is_directory=True)
+        path = directory / p.source.name
+    receipt = tmp_path / 'checked.json'
+    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
+        post.dependency_check([p.root], {post.socket.gethostname(): [str(path)]}, receipt)
+    assert p.source.exists() and not receipt.exists()
+
+
+def test_scratch_dependency_rechecks_same_bytes_at_package_path(scratch_package, tmp_path):
+    p = scratch_package
+    # The published hard link survives. Its package name does not.
+    alias = tmp_path / 'dependency'
+    alias.symlink_to(p.target)
+    post.dependency_check([p.root], {post.socket.gethostname(): [str(alias)]}, p.inputs['dependency_receipt'])
+    alias.unlink()
+    alias.symlink_to(p.source)
+    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
+        post.cleanup(**p.inputs, dry_run=True)
+    assert p.source.exists() and not p.inputs['receipt_path'].exists()
 
 
 def test_scratch_cleanup_refuses_open_published_inode(scratch_package):

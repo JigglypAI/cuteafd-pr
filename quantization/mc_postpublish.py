@@ -392,7 +392,13 @@ def dependency_check(roots, inventory, receipt_path=None):
             if not Path(path).is_absolute():
                 raise ValueError('absolute dependency input path required')
             if host == socket.gethostname():
-                raw = Path(path).read_bytes()
+                # Equal bytes can live under both surviving and removed names.
+                # Recheck the input path as well as its target on every pass.
+                source = Path(path)
+                resolved = source.resolve(strict=True)
+                if any(contained(source, Path(root)) or contained(resolved, Path(root)) for root in roots):
+                    raise ValueError('dependency input inside cleanup root: ' + path)
+                raw = source.read_bytes()
             else:
                 command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host,
                            'python3 -I -c ' + shlex.quote(
