@@ -34,9 +34,16 @@ V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Fl
 LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
-# Official Qwen4-35B-A3B-FP8 release, for offline scope derivation without local config.json.
+# Official Qwen4-35B-A3B releases, for offline scope derivation without local config.json.
 QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC')
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC')
+QWEN4_MOE_RELEASE_BITS = {
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC': 3,
+}
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
@@ -613,10 +620,22 @@ def model_id_format(model):
 
 def qwen4_moe_exl3_bits(values):
     """Routed width a Qwen4 MoE MC checkpoint declares (`quantization_config.bits`):
-    4 (#610), or 2/3 from the K2/K3 pass (#619)."""
-    config = checkpoint_config(values, default_model='') or {}
-    quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config') or {}
-    bits = quant.get('bits', 4)
+    4 (#610), or 2/3 from the K2/K3 pass (#619). Without local config.json, uses the
+    recorded width for known releases and fails closed for unknown checkpoints."""
+    config = checkpoint_config(values, default_model='')
+    if config is not None:
+        quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config') or {}
+        if 'bits' in quant:
+            bits = quant['bits']
+        else:
+            bits = 4
+    else:
+        model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+        if model not in QWEN4_MOE_RELEASE_BITS:
+            raise ValueError(
+                f'cannot derive Qwen4 MoE EXL3 width for {model or "missing MODEL_ID"}: '
+                'checkpoint config.json is missing; download its metadata')
+        bits = QWEN4_MOE_RELEASE_BITS[model]
     if bits not in (2, 3, 4):
         raise ValueError(f'Qwen4 MoE MC EXL3 experts are K2, K3 or K4, not bits={bits!r}')
     return bits
@@ -830,20 +849,22 @@ def family_scopes(cards, config_reader):
             # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
-            # expert packages. MC EXL3 quants (#610, #614) add their routed
-            # exl3-qwen4moe package: K4 on the two-tier K4/K5 MCG or MUL1 package, or
-            # FITQ t4/t6, on the coordinator and, at an even Spark world (1, 2 or 4:
-            # no compact storage), on the Spark workers. The K2/K3 pass (#619) runs the
-            # K2/K3 packages on the coordinator only (no Spark layouts yet, #630).
+            # expert packages. MC EXL3 quants (#610, #614, #726) add their routed
+            # exl3-qwen4moe package: K4 (MCG/MUL1 K4/K5 or FITQ t4/t6) and FITQ SyAv
+            # K2/K3 (t2/t3) run on the coordinator and, at an even Spark world (1, 2
+            # or 4: no compact storage), on the Spark workers. MCG/MUL1 K2 stay on
+            # the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             if expert_format(family, values) == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
-                scopes.add(qwen4_moe_exl3_package(values, suffix))
+                package = qwen4_moe_exl3_package(values, suffix)
+                scopes.add(package)
                 if count:
-                    if qwen4_moe_exl3_bits(values) != 4:
-                        raise ValueError(f'Qwen4 MoE MC K2/K3 EXL3 experts have no Spark layout yet (#630; Spark TP {count})')
+                    if package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
+                                       'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq'):
+                        raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
                     counts.add(f'qwen4moe={count}')

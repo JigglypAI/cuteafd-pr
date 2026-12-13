@@ -988,10 +988,10 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
 
 
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):
-    """Qwen4 MoE MC quants (#610, #614) scope their exl3-qwen4moe package on the coordinator and,
-    with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact storage).
-    The declared routed width picks the package: K2 MCG/MUL1 and FITQ SyAv K2/K3 run the
-    K2/K3 packages (#619), RTX-only until they have Spark layouts (#630)."""
+    """Qwen4 MoE MC quants (#610, #614, #726) scope their exl3-qwen4moe package on the coordinator
+    and, with Sparks, on the Spark workers at that card's even world (1, 2 or 4; no compact
+    storage) for K4 (MCG/MUL1/FITQ) and FITQ SyAv K2/K3 (#726). MCG/MUL1 K2 stay RTX-only until
+    they have Spark layouts (#630)."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))
@@ -1009,22 +1009,26 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         values = dict(MODEL_ID=model, MODEL_REVISION='rev', SPARK_COUNT=str(sparks), RTX_GPUS='1')
         return aot.family_scopes([dict(family='qwen4_moe', name='card', config=None)], lambda _: values)
 
-    for codebook, package in (('mcg', 'qwen4moe:exl3-k45'), ('mul1', 'qwen4moe:exl3-k45-mul1'),
-                              ('fitq', 'qwen4moe:exl3-k46-fitq')):
-        local = scopes(codebook, 0)
+    for codebook, bits, package in (
+        ('mcg', 4, 'qwen4moe:exl3-k45'),
+        ('mul1', 4, 'qwen4moe:exl3-k45-mul1'),
+        ('fitq', 4, 'qwen4moe:exl3-k46-fitq'),
+        ('fitq', 2, 'qwen4moe:exl3-k23-fitq'),
+        ('fitq', 3, 'qwen4moe:exl3-k23-fitq'),
+    ):
+        local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
         assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
         for sparks in (1, 2, 4):
-            spark = scopes(codebook, sparks)
+            spark = scopes(codebook, sparks, bits)
             assert spark['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
             assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package
             assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={sparks}'
         for sparks in (3, 6):
             with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
-                scopes(codebook, sparks)
-    for codebook, bits, package in (('mcg', 2, 'qwen4moe:exl3-k23'), ('mul1', 2, 'qwen4moe:exl3-k23-mul1'),
-                                    ('fitq', 2, 'qwen4moe:exl3-k23-fitq'), ('fitq', 3, 'qwen4moe:exl3-k23-fitq')):
+                scopes(codebook, sparks, bits)
+    for codebook, bits, package in (('mcg', 2, 'qwen4moe:exl3-k23'), ('mul1', 2, 'qwen4moe:exl3-k23-mul1')):
         local = scopes(codebook, 0, bits)
         assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
         assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
@@ -1033,6 +1037,40 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     for codebook in ('mcg', 'mul1'):
         with pytest.raises(ValueError, match='FITQ only'):
             scopes(codebook, 0, 3)
+
+
+def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):
+    """Without a local config.json (only model.safetensors.index.json present), known Qwen4 MoE
+    MC releases use their recorded routed width (so FITQ-K3-MC scopes k23-fitq, never k46-fitq),
+    while unknown MC checkpoints fail closed."""
+    import json
+    import pytest
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
+    routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
+
+    def load_cfg_index_only(name):
+        raw = (ROOT / 'examples/configs' / name).read_text().splitlines()
+        values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line)
+        snap = tmp_path / ('hub/models--' + values['MODEL_ID'].replace('/', '--') + '/snapshots/' + values['MODEL_REVISION'])
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'model.safetensors.index.json').write_text(json.dumps(
+            {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in ('trellis', 'fitq', 'fitq_srow')}}))
+        return values
+
+    fam3, k3 = aot.config_scopes(load_cfg_index_only('qwen4-35b-a3b-fitq-k3-mc-1rtx-1spark.config'))
+    assert fam3 == 'qwen4_moe'
+    assert k3['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
+    assert k3['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k23-fitq'
+    assert k3['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'qwen4moe=1'
+
+    fam4, k4 = aot.config_scopes(load_cfg_index_only('qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config'))
+    assert fam4 == 'qwen4_moe'
+    assert k4['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
+    assert k4['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
+
+    with pytest.raises(ValueError, match='config.json is missing'):
+        aot.qwen4_moe_exl3_bits({'MODEL_ID': 'example/Qwen4-35B-A3B-FITQ-Unknown-MC'})
 
 
 def test_ling_fp8_once0_is_explicit_abi7_byte6_not_legacy_post_clamp():

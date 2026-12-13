@@ -78,3 +78,52 @@ def test_only_ephemeral_wrappers_enroll_and_both_paths_share_args():
     assert '"${PEERSWARM_EPHEMERAL_ARGS[@]}"' in build
     for path in ['wip.sh', 'scripts/launch/run-family.sh']:
         assert 'peerswarm_ephemeral_prepare' not in (ROOT/path).read_text()
+
+
+def test_admission_precedes_dispatch_and_refuses_unknown(tmp_path):
+    cli = tmp_path / 'fake'
+    cli.write_text('#!/bin/bash\n[[ "$*" == "--root /root resource ephemeral-admit --cap 9000000 --auto" ]] || exit 1\nprintf "8000000 /work/cid file\\n"\n')
+    cli.chmod(0o700)
+    env = {'PATH': '/usr/bin:/bin', 'PEERSWARM_JOB_GEN': GEN,
+           'PEERSWARM_EPHEMERAL_CLI': str(cli), 'PEERSWARM_ROOT': '/root'}
+    cmd = ['bash', '-euc', 'source "$1"; peerswarm_ephemeral_admit 9000000 "$2"; '
+           'printf "%s\\n" "$PEERSWARM_ADMITTED_CAP" "${PEERSWARM_RECEIPT_ARGS[@]}"', 'test', str(LIB)]
+    ok = subprocess.run(cmd+[''], env=env, capture_output=True, text=True)
+    assert ok.returncode == 0 and ok.stdout.splitlines() == ['8000000', '--cidfile', '/work/cid file']
+    denied = subprocess.run(cmd+['9m'], env=env, capture_output=True, text=True)
+    assert denied.returncode == 2 and denied.stdout == ''
+
+
+def test_remote_attempt_is_durable_before_cid(tmp_path):
+    parent = tmp_path / 'unit.exit.launches'
+    parent.mkdir()
+    env = {'PATH': '/usr/bin:/bin', 'PEERSWARM_JOB_GEN': GEN,
+           'PEERSWARM_EPHEMERAL_REMOTE': str(parent), 'PEERSWARM_REMOTE_EXIT': str(tmp_path/'unit.exit')}
+    cmd = ['bash', '-euc', 'source "$1"; peerswarm_ephemeral_admit 9000000; '
+           'printf "%s\\n" "${PEERSWARM_RECEIPT_ARGS[1]}"', 'test', str(LIB)]
+    out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    cid = Path(out.stdout.strip())
+    assert cid.parent.parent == parent and cid.parent.is_dir() and not cid.exists()
+
+
+def test_partial_rollout_preserves_labels_and_blocks_old_callers():
+    identity = {'PEERSWARM_JOB_GEN': GEN, 'PEERSWARM_JOB_WORKSPACE': 'v2:'+WS,
+                'PEERSWARM_JOB_UNIT': UNIT, 'PEERSWARM_JOB_ID': '99', 'PATH': '/usr/bin:/bin'}
+    cli = {'PEERSWARM_EPHEMERAL_CLI': '/opt/peerswarm'}
+    # An older script calling the new library without declaring admission.
+    assert run_prepare(**identity, **cli).returncode == 2
+    cmd = ['bash', '-euc', 'source "$1"; peerswarm_ephemeral_prepare v2; '
+           'printf "%s\\n" "${PEERSWARM_EPHEMERAL_ARGS[@]}"', 'test', str(LIB)]
+    def prepare(**env):
+        return subprocess.run(cmd, env={**identity, **env}, capture_output=True, text=True)
+    assert prepare().returncode == 2
+    assert prepare(PEERSWARM_JOB_WORKSPACE='v3:'+WS, **cli).returncode == 2
+    assert prepare(PEERSWARM_EPHEMERAL_REMOTE='/other.launches',
+                   PEERSWARM_REMOTE_EXIT='/other').returncode == 2
+    remote_exit = '/job/'+UNIT.removesuffix('.service')+'.exit'
+    remote = prepare(PEERSWARM_EPHEMERAL_REMOTE=remote_exit+'.launches',
+                     PEERSWARM_REMOTE_EXIT=remote_exit)
+    for out in (prepare(PEERSWARM_JOB_WORKSPACE=WS), prepare(**cli), remote):
+        assert out.returncode == 0, out.stderr
+        assert 'io.peerswarm.workspace='+WS in out.stdout.splitlines()
+        assert 'v2:' not in out.stdout

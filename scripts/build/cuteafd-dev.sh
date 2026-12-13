@@ -29,7 +29,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/peerswarm-ephemeral.sh"
-peerswarm_ephemeral_prepare || exit 2
+peerswarm_ephemeral_prepare v2 || exit 2
 placement_export="${CUTEAFD_PLACEMENT_EXPORT:-0}"
 if [[ "$placement_export" == 1 ]]; then
   if [[ "$role" != cpu || -z "${PEERSWARM_JOB_GEN:-}" ||
@@ -179,12 +179,11 @@ fi
 # Memory cap for the whole container (e.g. 16g), so a test on a shared Spark's
 # unified memory cannot crowd out the host's services; swap is capped equally.
 if [[ "$placement_export" == 1 ]]; then
-  docker_args+=(--memory "$placement_cap" --memory-swap "$placement_cap"
+  docker_args+=(
     -e "PEERSWARM_PLACEMENT_ADMISSION=$placement_receipt"
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void)
 elif [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
-  docker_args+=(--memory "$dev_memory_cap" --memory-swap "$dev_memory_cap")
 elif [[ -n "${CUTEAFD_DEV_MEMORY:-}" ]]; then
   [[ "$CUTEAFD_DEV_MEMORY" =~ ^[0-9]+[kmg]?$ ]] || { echo "CUTEAFD_DEV_MEMORY must be a docker size such as 16g: $CUTEAFD_DEV_MEMORY" >&2; exit 2; }
   docker_args+=(--memory "$CUTEAFD_DEV_MEMORY" --memory-swap "$CUTEAFD_DEV_MEMORY")
@@ -299,6 +298,14 @@ if [[ -n "${CUTEAFD_KACHE:-}" || "${CUTEAFD_SCCACHE_CUDA:-0}" == 1 ]]; then
   set -- bash -c 'source /workspace/cuteafd/scripts/build/compiler-cache.sh;
     cuteafd_compiler_cache_setup "${CARGO_TARGET_DIR:-$HOME/compiler-cache-build}";
     exec "$@"' cuteafd-cache "$@"
+fi
+if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
+  if [[ "$placement_export" == 1 ]]; then
+    peerswarm_ephemeral_admit "$placement_cap" "$placement_cap" || exit 2
+  else
+    peerswarm_ephemeral_admit "$dev_memory_cap" "${CUTEAFD_DEV_MEMORY:-}" || exit 2
+  fi
+  docker_args+=("${PEERSWARM_RECEIPT_ARGS[@]}" --memory "$PEERSWARM_ADMITTED_CAP" --memory-swap "$PEERSWARM_ADMITTED_CAP")
 fi
 if [[ -n "$cold_cache_dir" ]]; then
   # Without exec, docker would not see a signal sent to this shell: the container
