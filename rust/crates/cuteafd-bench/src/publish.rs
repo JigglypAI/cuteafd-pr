@@ -1242,6 +1242,13 @@ pub fn publish(root: &Path, dirs: &[PathBuf], matrix_path: &Path) -> Result<(Pat
             }
         }
     }
+    for entry in &matrix.mc_views {
+        for dir in entry.views.ordered().into_iter().filter_map(|(_, dir)| dir) {
+            if let Some(p) = placed.iter().find(|p| p.dir == dir) {
+                rerender(&root.join(&p.dir), &p.report)?;
+            }
+        }
+    }
     for entry in &matrix.rtx_vs_spark {
         if let Some(dir) = &entry.spark.report {
             if let Some(p) = placed.iter().find(|p| &p.dir == dir) {

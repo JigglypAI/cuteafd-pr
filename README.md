@@ -126,9 +126,9 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <tr>
 <td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX + 6× Spark</sub></td>
 <td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0566 over 0.05)</sub></td>
-<td width="20%" valign="top">pending</td>
-<td width="20%" valign="top">pending</td>
-<td width="20%" valign="top">pending</td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (original) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0633 over 0.05; confident top-1 95.92% under 96%)</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k6-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0602 over 0.05)</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (fp8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0599 over 0.05)</sub></td>
 </tr>
 <tr>
 <td width="20%" valign="top"><b>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</b><br><sub>1× RTX</sub></td>

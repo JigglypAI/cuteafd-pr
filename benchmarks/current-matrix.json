@@ -332,9 +332,9 @@
       "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
       "views": {
         "k8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max",
-        "original": null,
-        "k6-compact": null,
-        "fp8-compact": null
+        "original": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max",
+        "k6-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max",
+        "fp8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max"
       }
     },
     {

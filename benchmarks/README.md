@@ -249,6 +249,9 @@ historical recipe; new release launches use the v7 matrix.
 
 ## Ergo
 
+- 2026-12-13 · Release smoke · wrldsuksgo2mars/Ergo-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/report.svg) · ⚠ quality gate failed
+- 2026-12-13 · Release smoke · wrldsuksgo2mars/Ergo-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/report.svg) · ⚠ quality gate failed
+- 2026-12-13 · Release smoke · wrldsuksgo2mars/Ergo-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/report.svg) · ⚠ quality gate failed
 - 2026-12-13 · Release smoke · wrldsuksgo2mars/Ergo-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 435 W (425–540) + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/report.svg) · ⚠ quality gate failed
 - 2026-12-13 · Release smoke · wrldsuksgo2mars/Ergo-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W (410–435) + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/report.svg) · ⚠ quality gate failed
 - 2026-12-13 · Release smoke · Amazon-FMR/Ergo · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build 425677562c5c · [report](ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/report.svg) · ⚠ quality gate failed

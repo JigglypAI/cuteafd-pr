@@ -1011,7 +1011,8 @@ def test_ergo_gate_cards_match_the_matrix_rows():
         assert len(entries[name]["gpus"]) == int(column[0])
     study, = [study for study in published["mc_views"] if study["family"] == "ergo"]
     assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
-    assert study["views"]["k8-compact"] == rows[ERGO_MC]["2rtx"]["report"]
+    for view, report in study["views"].items():
+        assert report.endswith(f"-2rtx-6spark-ergo-mc-{view}-max") and (ROOT / report / "report.json").is_file()
 
 
 def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():

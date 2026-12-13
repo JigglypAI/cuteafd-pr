@@ -137,9 +137,9 @@ Fidelity is the shared generated-row verdict against the sealed BF16 Ergo
 reference (Quick tier: 2,204 generated rows, KL bar 0.05, top-1 bar 93%). The
 v9 cards (2026-12-13, default settings: W4A8 MXFP4, grouped EXL3 Spark
 experts, `i8` prefill and `bf16` decode replies, FP8 KV, dSpark) pass the
-top-1 bar and miss the KL bar. The two MXFP4 cards also miss the 96%
-confident top-1 limit (95.6% min, 95.2% max). The numbers are published as the
-quants' measured quality:
+top-1 bar and miss the KL bar. The two MXFP4 cards (95.6% min, 95.2% max) and
+the EXL3 `original` view (95.9%) also miss the 96% confident top-1 limit. The
+numbers are published as the quants' measured quality:
 
 | Card | KL | Top-1 | C1 code | C16 | 8K prefill | Prefill median (range) | 32K prefill |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -147,6 +147,9 @@ quants' measured quality:
 | `ergo-mxfp4-max` | 0.095 | 93.6% | 43.3 | 82.6 | 869 | 831 (808 to 870) | 865 |
 | `ergo-mc-k8-compact-min` | 0.060 | 94.5% | 48.6 | 93.7 | 985 | 851 (816 to 1,216) | 1,012 |
 | `ergo-mc-k8-compact-max` | 0.057 | 94.9% | 43.6 | 98.5 | 879 | 860 (840 to 879) | 871 |
+| `ergo-mc-original-max` | 0.063 | 94.8% | 43.5 | 92.5 | 860 | 852 (828 to 861) | 855 |
+| `ergo-mc-k6-compact-max` | 0.060 | 95.0% | 46.4 | 99.3 | 868 | 867 (836 to 882) | 868 |
+| `ergo-mc-fp8-compact-max` | 0.060 | 94.9% | 44.1 | 92.3 | 882 | 864 (851 to 882) | 873 |
 
 Speeds are tok/s from one launch per card. The median and range cover the 17
 uncached prompts of 8K tokens or more in that launch. The 985 and 1,012 on
@@ -158,8 +161,16 @@ write different text, and on the code prompt min commits 3.81 tokens per draft
 cycle against 3.17 on max. Max has the shorter cycle (72 against 78 ms) and is
 faster with drafts off (27.1 against 25.8 tok/s).
 
-Every card restores the prefix cache exactly and passes the speculation
-lossless set 10/10.
+The four core views measure the same quality to within 0.007 KL, so the KL
+miss comes mainly from the shared routed experts. They differ in speed
+with drafts off: `k6-compact` 28.0, `k8-compact` 27.1, `original` 26.5 and
+`fp8-compact` 22.8 tok/s at C1. `fp8-compact` takes about 44 ms per step
+against 35 to 38 ms for the others, in both of its launches.
+
+Every card passes the speculation lossless set 10/10, and every row compared
+after a prefix-cache restore is byte-identical. On `original` the prompt-end
+reply gave one row to compare instead of two, so its cache check reads as
+information, not as a pass.
 
 The `Drafter` line on these cards was corrected after the runs. They first
 printed `none`, because the Ergo server does not yet report its drafter to the
@@ -175,4 +186,4 @@ defaults.
 | Release | Date | Changes | Basic eval |
 | --- | --- | --- | --- |
 | v9 | pending | WIP launch through `./run.sh` and the gate kit cards | pending |
-| dev | 2026-12-13 | First Ergo cards: vendor MXFP4 (W4A8) and EXL3-K4-MC `k8-compact`, each on 1 and 2 RTX + 6 Sparks. All four miss the Quick KL bar and MXFP4 also misses the confident top-1 limit (see [Quality](#quality)). | <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" width="360" alt="Ergo (mxfp4-g32) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" width="360" alt="Ergo (mxfp4-g32) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
+| dev | 2026-12-13 | First Ergo cards: vendor MXFP4 (W4A8) and EXL3-K4-MC `k8-compact`, each on 1 and 2 RTX + 6 Sparks, and the other three EXL3 core views on 2 RTX + 6 Sparks. All seven miss the Quick KL bar; MXFP4 and the `original` view also miss the confident top-1 limit (see [Quality](#quality)). | <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" width="360" alt="Ergo (mxfp4-g32) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" width="360" alt="Ergo (mxfp4-g32) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k8-compact-min/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (original) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (k6-compact) (2× RTX)"></a> <a href="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/report.svg"><img src="../../benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg" width="360" alt="Ergo-EXL3-K4-MC (fp8-compact) (2× RTX)"></a> |
