@@ -20,6 +20,7 @@ import socket
 import tempfile
 import time
 import tomllib
+from typing import NamedTuple
 
 
 def sha256_file(path):
@@ -539,6 +540,71 @@ def file_state(path):
     return md.st_dev, md.st_ino, md.st_size, md.st_mtime_ns, md.st_ctime_ns, md.st_nlink
 
 
+def trusted_sparknest_mount(fd):
+    # Bind the check to this descriptor's mount, including in the presence
+    # of bind mounts. A user.* attribute on an ordinary file proves nothing.
+    info = Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+    mount_ids = [line.split()[1] for line in info if line.startswith('mnt_id:')]
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, _, right = line.partition(' - ')
+        fields = left.split()
+        if fields[:1] == mount_ids:
+            return (fields[3:5] == ['/', '/mnt/sparknest']
+                    and right.split()[:2] == ['fuse.sparknest', 'sparknest'])
+    return False
+
+
+def sparknest_backing(target, visible):
+    # O_PATH avoids starting a payload read. Follow the pinned proc link
+    # because fgetxattr itself does not accept O_PATH descriptors.
+    fd = os.open(target, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        pinned = Path(f'/proc/self/fd/{fd}')
+        if not trusted_sparknest_mount(fd) or file_state(pinned) != visible:
+            raise ValueError('untrusted SparkNest backing mount or changed target: ' + str(target))
+        evidence = json.loads(os.getxattr(pinned, 'user.sparknest.backing'))
+    except (OSError, ValueError) as exc:
+        raise ValueError('cannot verify SparkNest backing: ' + str(target)) from exc
+    finally:
+        os.close(fd)
+    keys = ('file_id', 'generation', 'size', 'st_dev', 'st_ino', 'st_nlink')
+    if (not isinstance(evidence, dict)
+            or any(type(evidence.get(k)) is not int or evidence[k] < 0 for k in keys)
+            or not evidence['generation'] or (evidence['file_id'], evidence['size']) != visible[1:3]):
+        raise ValueError('invalid SparkNest backing evidence: ' + str(target))
+    return {key: evidence[key] for key in keys}
+
+
+class PublishedLink(NamedTuple):
+    target: Path
+    visible: tuple
+    backing: dict | None
+
+
+def published_link(blob, entry, source_state):
+    target = blob.resolve(strict=True)
+    if target != blob:
+        # HF shared blobs use the Xet hash, which can differ from the LFS OID.
+        xet = target.name
+        if blob.parent.resolve(strict=True) != blob.parent or not blob.is_symlink():
+            raise ValueError('unexpected SparkNest shared blob path: ' + str(blob))
+        if (len(blob.name) != 64 or len(xet) != 64 or any(c not in '0123456789abcdef' for c in xet)
+                or target != SPARKNEST_HUB / 'blobs' / xet[:2] / xet
+                or blob.readlink() != Path('../../blobs') / xet[:2] / xet):
+            raise ValueError('unexpected SparkNest shared blob: ' + str(blob))
+    visible = file_state(target)
+    if (file_state(entry) != visible or (entry.is_symlink() and (
+            entry.readlink() != Path(os.path.relpath(blob, entry.parent)) or entry.resolve(strict=True) != target))):
+        raise ValueError('SparkNest snapshot does not retain verified blob: ' + str(entry))
+    if target == blob and source_state == visible:
+        return PublishedLink(target, visible, None)
+    backing = sparknest_backing(target, visible)
+    if ((backing['st_dev'], backing['st_ino'], backing['size'], backing['st_nlink'])
+            != (*source_state[:3], source_state[-1])):
+        raise ValueError('package file lacks its verified surviving SparkNest hard link: ' + str(entry))
+    return PublishedLink(target, visible, backing)
+
+
 def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protected, dependency_receipt,
                             stage_receipt, import_receipt, packet, audit, *, dry_run):
     """Only unlink the precise published MCQ package, never a whole scratch run.
@@ -610,21 +676,24 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
         if oid != (remote['sha256'] if remote['storage'] == 'lfs' else remote['git_blob']):
             raise ValueError('staged blob differs from publication: ' + name)
         blob = snapshot.parent.parent / 'blobs' / oid
-        if blob.resolve(strict=True) != blob or not stat.S_ISREG(blob.lstat().st_mode):
-            raise ValueError('SparkNest blob is not a canonical regular file: ' + name)
-        state = file_state(blob)
-        if file_state(published[name])[:3] != state[:3] or not contained(published[name].resolve(), snapshot.parent.parent):
-            raise ValueError('SparkNest snapshot does not retain verified blob: ' + name)
-        source = files.get(name, blob)  # attributes: hash the published blob only
+        # Generated attributes are outside the package. For a FUSE view,
+        # retain the staged mtime check against the actual local source.
+        source = files.get(name, blob)
+        if name not in files and file_state(blob)[:2] != (row['device'], row['inode']):
+            source = Path(row['source'])
+            if source.resolve(strict=True) != source or contained(source, root):
+                raise ValueError('invalid staged attributes source')
         before = file_state(source)
         if (before[:4] != (row['device'], row['inode'], row['bytes'], row['mtime_ns'])
-                or before != state or (name in files and (row.get('validated_source') != str(source) or before[-1] < 2))):
+                or (name in files and (row.get('validated_source') != str(source) or before[-1] < 2))):
             raise ValueError('package file lacks its verified surviving SparkNest hard link: ' + name)
-        if sha256_file(source) != row['sha256'] or file_state(source) != before or file_state(blob) != state:
+        link = published_link(blob, published[name], before)
+        if (sha256_file(source) != row['sha256'] or file_state(source) != before
+                or published_link(blob, published[name], before) != link):
             raise ValueError('package or published payload changed: ' + name)
         if name in files:
             inodes.setdefault(before[:2], []).append(name)
-        witnessed[name] = dict(source=source, blob=blob, state=before)
+        witnessed[name] = dict(source=source, blob=blob, state=before, link=link)
     for names in inodes.values():
         if witnessed[names[0]]['state'][-1] <= len(names):
             raise ValueError('cleanup would remove the last package inode link')
@@ -633,14 +702,16 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
         if regular_inventory(root) != files or regular_inventory(snapshot, snapshot=True) != published:
             raise ValueError('scratch inventory changed during cleanup preflight')
         for name, witness in witnessed.items():
-            if any(file_state(path) != witness['state'] for path in (witness['source'], witness['blob'], published[name])):
+            if (file_state(witness['source']) != witness['state']
+                    or published_link(witness['blob'], published[name], witness['state']) != witness['link']):
                 raise ValueError('scratch inode changed during cleanup preflight: ' + name)
         for proof in proofs.values():
             if sha256_file(proof['path']) != proof['sha256']:
                 raise ValueError('cleanup proof changed during preflight')
         check_dependency_receipt([root], dependency_receipt)
         check_jobs(root, scratch)
-        return check_processes([root], inodes.keys())
+        visible_inodes = {witnessed[name]['link'].visible[:2] for name in files}
+        return check_processes([root], inodes.keys() | visible_inodes)
 
     inaccessible = recheck()
     # Evidence files live in the run's postpublish directory and are preserved.
@@ -650,6 +721,7 @@ def scratch_package_cleanup(root, scratch, verify_receipt, receipt_path, protect
         scope='verified-mcq-package-only', roots=[str(root)], snapshot=str(snapshot), proofs=proofs,
         loader=verified_loader(verified), verification_sha256=proofs['verification']['sha256'], dependency_check_sha256=proofs['dependency']['sha256'],
         protected=list(map(str, protected)), verified_package_files=len(files),
+        sparknest_backing={n: w['link'].backing for n, w in witnessed.items() if w['link'].backing is not None},
         processes_with_inaccessible_proc_entries=inaccessible,
         process_check_note='Visible /proc checks only; caller must fence all producers and protect dependencies.',
         logical_unlinked_bytes=sum(witnessed[n]['state'][2] for n in files),
