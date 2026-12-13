@@ -3304,6 +3304,13 @@ def measured_fidelity_miss(check):
             ) for r in reasons))
 
 
+def shared_refusal(job, row):
+    """Whether the launcher refused this host's shared stores (run-family.sh exit 78,
+    which smoke reports in its outcome): every other arm would be refused too."""
+    outcome = (row.get('smoke') or {}).get(job['entry']['name']) or {}
+    return './run.sh exited exit status: 78 ' in (outcome.get('error') or '')
+
+
 def summarize_job(job, exit_code):
     dest = Path(job['state'])
     row = {k: job[k] for k in ('card', 'arm', 'repeat', 'simulated')}
@@ -7065,6 +7072,8 @@ def main():
     env.pop('CUTEAFD_BENCH_NONCE_SEED', None)
     if args.nonce_seed is not None:
         env['CUTEAFD_BENCH_NONCE_SEED'] = args.nonce_seed
+    refused = []  # the first launch refusal that applies to every remaining job
+
     def cancelled_row(job):
         row = {k: job[k] for k in ('card', 'arm', 'repeat', 'simulated')}
         row.update(status='failed', exit_code=stopped_code(), error=f"stopped by signal {STOP['signal']} before it started",
@@ -7079,6 +7088,11 @@ def main():
             return row
         if STOP['signal'] is not None:
             return cancelled_row(job)
+        if refused:
+            row = {k: job[k] for k in ('card', 'arm', 'repeat', 'simulated')}
+            row.update(status='failed', exit_code=78, error='not started: ' + refused[0],
+                       failure_kind='launch', state=job['state'])
+            return row
         try:
             # Re-checked right before this job's turn: an earlier job may have
             # left a container, or a slot may have been rebuilt meanwhile.
@@ -7122,6 +7136,8 @@ def main():
             exit_file.write_text('81\n')
             row['exit_code'] = 81
             save(dest / 'result.json', row)
+        if shared_refusal(job, row):
+            refused.append(str(row.get('error')))
         return row
     try:
         # build_arms (including legacy/export turns) completed before job creation;

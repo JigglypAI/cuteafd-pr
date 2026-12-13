@@ -1128,6 +1128,30 @@ def test_turn_cap_warning_and_timeout_guidance(tmp_path, monkeypatch, capsys, dr
         assert '--resume' in err and 'split the turn' in err
 
 
+@pytest.mark.parametrize('status, started', [(78, 1), (1, 4)])
+def test_shared_store_refusal_ends_the_turn(tmp_path, monkeypatch, status, started):
+    """Exit 78 refuses every arm alike, so no later job starts; any other launch failure is the job's own."""
+    import sys
+
+    def refuse(job):
+        smoke = {job['entry']['name']: {'status': 'failed',
+                                       'error': f'./run.sh exited exit status: {status} (log /x/tiny.log)'}}
+        return {**{k: job[k] for k in ('card', 'arm', 'repeat', 'simulated')}, 'status': 'failed', 'exit_code': 1,
+                'error': 'refusing to launch: serving state /x', 'failure_kind': 'launch', 'smoke': smoke}
+
+    kit, executed, _, _ = _patch_main_for_cli(monkeypatch, tmp_path, execute_outcomes=refuse)
+    state = tmp_path / 'run'
+    monkeypatch.setattr(sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card', '--interleave', '--repeats', '2',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB', '--state', str(state)])
+    assert cards.main() == 1
+    assert len(executed) == started
+    summary = (state / 'summary.md').read_text()
+    assert ('not started: refusing to launch: serving state /x' in summary) == (status == 78)
+    # Smoke's outcome is the only carrier of the launcher's status; its wording is matched.
+    assert 'bail!("./run.sh exited {status} (log ' in (ROOT / 'rust/crates/cuteafd-bench/src/smoke.rs').read_text()
+
+
 @pytest.mark.parametrize('flag,extra', [
     ('1', ['--nonce-seed', 'fixed']),
     ('false', ['--nonce-seed', 'fixed']),
