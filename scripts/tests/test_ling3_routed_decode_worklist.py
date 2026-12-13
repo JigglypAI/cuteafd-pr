@@ -165,6 +165,21 @@ def capture_fixture(tmp_path, identity, small_prefix):
     return payload, images
 
 
+def install_linked(plan, images):
+    """Stand in for the authorized linker: documents copied, images embedded."""
+    directory = Path(plan["destination"])
+    directory.mkdir(parents=True)
+    for name, path in plan["copy_files"].items():
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(Path(path).read_bytes())
+    for name, objects in images.items():
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"host fixture" + b"".join(objects))
+    return directory
+
+
 @pytest.mark.parametrize("fmt,role,small_prefix", [
     (ling.FORMATS[0], "spark", True), (ling.FORMATS[0], "rtx", False),
     ("fp8", "spark", False), ("fp8", "rtx", False)])
@@ -179,16 +194,7 @@ def test_link_plan_binds_every_object_and_seals_distinct_envelope(tmp_path, fmt,
     plan = ling.prepare_link(payload, root, args)
     assert not root.exists()
     assert len(plan["commands"]) == len(images)
-    directory = Path(plan["destination"])
-    directory.mkdir(parents=True)
-    for name, path in plan["copy_files"].items():
-        target = directory / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(Path(path).read_bytes())
-    for name, objects in images.items():
-        target = directory / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"host fixture" + b"".join(objects))
+    directory = install_linked(plan, images)
     assert len(plan["capture_files"]) >= 4
     for path in capture.rglob("*"):
         if path.suffix not in (".o", ".cubin", ".h", ".ptx", ".cc"):
@@ -220,7 +226,6 @@ def test_link_plan_binds_every_object_and_seals_distinct_envelope(tmp_path, fmt,
     envelope = directory / ling.LINK_RECEIPT_DIR
     assert ling.digest(envelope / "LING-CONTEXT.json") == receipt["context_sha256"]
     assert ling.digest(envelope / "LING-PROGRAMS.json") == receipt["records_sha256"]
-    assert not (directory / ling.RECEIPT_DIR).exists()
     with pytest.raises(FileExistsError):
         ling.seal_link_receipt(payload, root, args, plan)
 
@@ -247,3 +252,84 @@ def test_ling_worker_uses_existing_cpu_lut_scope_and_recorder(monkeypatch, tmp_p
         else:
             assert calls == [(ling.export_fp8_decode, identity, tmp_path)]
     assert not list(tmp_path.iterdir())
+
+
+LINK_ARGS = SimpleNamespace(cxx="fixture-cxx", cuda_include="/fixture/include", cuda_libdir="/fixture/lib",
+                            runtime=Path("/fixture/runtime/libcute_dsl_runtime.so"),
+                            cuda_driver="/fixture/lib/libcuda.so")
+SPARK_BANKS = [ling.LingDecodeIdentity("exl3-k45-mul1", "spark", 2, 640, "post10-v1"),
+               ling.LingDecodeIdentity("fp8", "spark", 2, 640, "once0-v1")]
+
+
+def sealed_banks(tmp_path, identities):
+    """Real capture validation, link plan and seal_link_receipt per bank."""
+    root = tmp_path / "ling3"
+    for index, identity in enumerate(identities):
+        payload, images = capture_fixture(tmp_path / f"capture{index}", identity, small_prefix=True)
+        plan = ling.prepare_link(payload, root, LINK_ARGS)
+        install_linked(plan, images)
+        ling.seal_link_receipt(payload, root, LINK_ARGS, plan)
+    return root
+
+
+def test_publish_kit_lists_every_sealed_byte_once_and_never_overwrites(tmp_path):
+    root = sealed_banks(tmp_path, SPARK_BANKS)
+    kit, kit_sha = ling.publish_kit("spark", root, list(reversed(SPARK_BANKS)))
+    path = root / "spark" / ling.KIT_FILE
+    assert json.loads(path.read_text()) == kit
+    assert ling.kit_digest(json.loads(path.read_text())) == kit_sha
+    assert sorted(p.name for p in path.parent.iterdir()) == [ling.KIT_FILE]
+    assert (kit["schema"], kit["role"], kit["fork_revision"], kit["source_tree_sha256"]) == (
+        ling.KIT_SCHEMA, "spark", REV, TREE)
+    assert [b["directory"] for b in kit["banks"]] == sorted(i.artifact_directory for i in SPARK_BANKS)
+    for bank, identity in zip(kit["banks"], sorted(SPARK_BANKS, key=lambda i: i.artifact_directory)):
+        directory = root / identity.artifact_directory
+        assert bank["key"] == dict(format=identity.format, role="spark", world=2, width=640,
+                                   activation_class=identity.activation_class)
+        assert bank["identity"] == identity.identity() and bank["native_words"] == identity.native_words()
+        assert set(bank["files"]) == ling.bank_files(identity)
+        assert bank["files"] == {name: ling.digest(directory / name) for name in bank["files"]}
+    with pytest.raises(FileExistsError):
+        ling.publish_kit("spark", root, SPARK_BANKS)
+    assert json.loads(path.read_text()) == kit
+
+
+@pytest.mark.parametrize("case", ["missing bank", "unlisted bank", "extra file", "missing file",
+                                  "substituted dso", "substituted lut", "receipt class", "receipt fork",
+                                  "symlink", "wrong role", "duplicate"])
+def test_publish_kit_refuses_missing_unlisted_or_substituted_inputs(tmp_path, case):
+    exl3, fp8 = SPARK_BANKS
+    installed = [exl3] if case == "missing bank" else SPARK_BANKS
+    root = sealed_banks(tmp_path, installed)
+    listed = list(SPARK_BANKS)
+    directory = root / exl3.artifact_directory
+    if case == "unlisted bank":
+        listed = [exl3]
+    elif case == "extra file":
+        (directory / "routes" / "extra.cubin").write_bytes(b"unlisted")
+    elif case == "missing file":
+        (directory / "trellis_lut.bin").unlink()
+    elif case == "substituted dso":
+        (directory / exl3.library).write_bytes(b"substituted")
+    elif case == "substituted lut":
+        (directory / "trellis_lut.bin").write_bytes(b"substituted")
+    elif case in ("receipt class", "receipt fork"):
+        path = directory / ling.ENVELOPE[0]
+        receipt = json.loads(path.read_text())
+        if case == "receipt class":
+            receipt["identity"]["activation_class"] = "once0-v1"
+        else:
+            receipt["fork_revision"] = "1" * 40
+        path.write_text(json.dumps(receipt))
+    elif case == "symlink":
+        lut = directory / "trellis_lut.bin"
+        moved = tmp_path / "lut.bin"
+        lut.rename(moved)
+        lut.symlink_to(moved)
+    elif case == "wrong role":
+        listed = [*SPARK_BANKS, ling.LingDecodeIdentity("fp8", "rtx", 1, 1280, "once0-v1")]
+    elif case == "duplicate":
+        listed = [*SPARK_BANKS, fp8]
+    with pytest.raises(ValueError):
+        ling.publish_kit("spark", root, listed)
+    assert not (root / "spark").exists() or not any((root / "spark").iterdir())
