@@ -1001,6 +1001,19 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_fp8_worker_transport_is_additive_only_at_serve() -> Result<()> {
+        let mut worker = config(4, 1);
+        set_model(&mut worker, 2752, true, 1);
+        let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+        let budget = spark_admission_budget_for_geometry(&worker, geometry, 0, 0, 0, 0, 0)?;
+        assert_eq!((budget.rings, budget.exchange, budget.row_indices, budget.endpoint_staging),
+            (183_468_032, 11_448_320, 11_008, 11_136));
+        assert_eq!(budget.load_peak, budget.headroom);
+        assert_eq!(budget.serve_peak - budget.headroom, 194_938_496);
+        Ok(())
+    }
+
+    #[test]
     fn native_worlds_map_every_rank_to_its_spark_tp_shard() {
         for world in [2usize, 3, 4, 5, 6, 7, 8] {
             for rank in 0..world {

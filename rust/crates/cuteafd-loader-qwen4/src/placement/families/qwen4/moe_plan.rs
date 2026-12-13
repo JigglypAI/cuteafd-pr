@@ -1182,6 +1182,7 @@ pub struct QwenMoe<'a> {
     drafter: Option<MoeDrafter>,
     /// An MC checkpoint's EXL3 routed owners, in place of the unit-major FP8 sets.
     exl3: Option<Exl3Experts>,
+    fp8_rings: cuteafd_loader_placement::placement::SparkRingGeometry,
     /// A compact MC view's trellis core owners beside the step workspaces.
     compact: Option<CompactCore>,
 }
@@ -1359,7 +1360,17 @@ impl<'a> QwenMoe<'a> {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
+            fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
             exl3: None, compact: None })
+    }
+
+    /// Price the single FP8 worker endpoint with the configured verbs geometry.
+    pub fn with_fp8_spark_rings(mut self, rings: cuteafd_core::SparkRings) -> Self {
+        self.fp8_rings = cuteafd_loader_placement::placement::SparkRingGeometry {
+            max_frame_bytes: rings.max_frame_bytes, depth: rings.depth, slot_bytes: rings.slot_bytes,
+            alignment: rings.alignment, endpoints: 1,
+        };
+        self
     }
 
     /// Price an MC checkpoint's routed experts as the shared EXL3 executor's owners (#610, #614, #691):
@@ -2011,6 +2022,10 @@ impl<'a> QwenMoe<'a> {
             if let Some(exl3) = &self.exl3 {
                 exl3.extend(&mut c, &act, prefix)?;
             }
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+                spark_layers: (prefix..layers).collect(), spark_ranks: s.sparks,
+                prefill_lanes: 1, ..Default::default()
+            };
             for rank in self.rank_experts(prefix)? {
                 for a in &rank.arenas {
                     a.add_to_contract(&mut c, act.clone())?;
@@ -2069,6 +2084,23 @@ impl<'a> QwenMoe<'a> {
                                 )?;
                             }
                         }
+                    }
+                }
+
+                // One combined BF16 endpoint per active FP8 worker, shared by decode
+                // and all prefill waves. The slot planes below already contain intake.
+                if rank.remote {
+                    let io = working.rank_io(rank.rank, rank.arenas[0].geometry(),
+                        u32::try_from(tp2_rows)?, true, self.fp8_rings)?;
+                    for (suffix, group, bytes) in [
+                        ("rdma-rings", "Spark worker RDMA rings", io.mapped_rings),
+                        ("host-exchange", "Spark worker host exchange", io.host_exchange),
+                        ("row-indices", "Spark worker row indices", io.row_indices),
+                        ("endpoint-staging", "Spark worker response prefix", io.endpoint_staging),
+                    ] {
+                        add_grouped(&mut c, format!("qwen4moe.{}", rank.slot_id(suffix)),
+                            group.into(), rank.location, Category::Transport, Lifetime::TARGET,
+                            ByteCurve::fixed(bytes, max), &act)?;
                     }
                 }
 
@@ -4612,6 +4644,96 @@ pub mod tests {
         assert!(matches!(error.downcast_ref::<Refusal>(), Some(refusal) if !matches!(refusal, Refusal::InvalidFact(_))),
             "{error:#}");
         Ok(())
+    }
+
+    fn check_fp8_worker_transport(model: &Model, expert: &ExpertPrograms, core: &CorePrograms) -> Result<()> {
+        // BF16 requests carry 40 B metadata and 8 x 12 B routes per row. Indexed
+        // replies carry 4 B per row. Each direction has a 96 B header and eight
+        // page-rounded slots of at least 8 MiB. Match the worker's serve peak.
+        for (rows, waves, onboard, rings) in [
+            (64, 1, 0, 134_217_728u64),
+            (2752, 3, 10, 183_468_032),
+            (4096, 2, 0, 273_088_512),
+        ] {
+            let s = text(1, 4, Some(onboard), false, rows, waves, GqaRowServingLayout::Fp8);
+            let budgets = sampled_budgets(&s);
+            let solved = recipe(model, &s, budgets.clone(), expert, core)?.admit()?;
+            let forecast = recipe_forecast(model, &s, forecast_budgets(&budgets), expert, core)?;
+            let n = rows as u64;
+            for plan in [&solved, &forecast] {
+                for rank in 0..s.sparks {
+                    let prefix = format!("qwen4moe.spark.rank{rank}.");
+                    let mut transport = BTreeMap::new();
+                    for a in plan.facts.allocations.iter().filter(|a| a.location == spark(rank)
+                        && a.category == Category::Transport) {
+                        assert_eq!(a.lifetime, Lifetime::TARGET);
+                        let name = a.id.strip_prefix(&prefix).unwrap();
+                        if !name.contains('.') {
+                            assert!(transport.insert(name, a.bytes).is_none());
+                        }
+                    }
+                    assert_eq!(transport, BTreeMap::from([
+                        ("rdma-rings", rings), ("host-exchange", n * (4096 + 64)),
+                        ("row-indices", n * 4), ("endpoint-staging", 128 + n * 4),
+                    ]));
+                }
+            }
+            if rows == 2752 {
+                let peak = solved.phases.iter().filter(|p| p.budget == "spark1")
+                    .map(|p| p.owned + p.opaque).max().unwrap();
+                let mut tight = budgets;
+                let budget = tight.iter_mut().find(|b| b.id == "spark1").unwrap();
+                budget.headroom += budget.available()? - peak;
+                recipe(model, &s, tight.clone(), expert, core)?.admit()?;
+                tight.iter_mut().find(|b| b.id == "spark1").unwrap().headroom += 1;
+                let error = recipe(model, &s, tight, expert, core)?.admit().unwrap_err();
+                let Some(Refusal::FullContextShortfall { limiting, .. }) = error.downcast_ref::<Refusal>()
+                    else { panic!("{error:#}") };
+                assert!(matches!(limiting.as_ref(), Refusal::Capacity { budget, required, available, .. }
+                    if budget == "spark1" && *required == peak && *available == peak - 1), "{error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_worker_transport_is_shared_by_slots_and_waves() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        check_fp8_worker_transport(&model, &expert, &core)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_worker_transport_honors_ring_overrides_only_on_active_ranks() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_QWEN4_MOE_RING_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .arg("fp8_worker_transport_honors_ring_overrides_only_on_active_ranks")
+                .env(CHILD, "1").env("CUTEAFD_VERBS_HOST_RING_DEPTH", "3")
+                .env("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", "33554432").output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return Ok(());
+        }
+        let (_dir, expert, core, model) = fixture()?;
+        for onboard in [0, 40] {
+            let s = text(1, 4, Some(onboard), false, 64, 1, GqaRowServingLayout::Fp8);
+            let plan = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?
+                .with_fp8_spark_rings(cuteafd_loader_plan::plan::layout::configured_spark_rings()?).admit()?;
+            let rings = plan.facts.allocations.iter().filter(|a| a.id.ends_with(".rdma-rings"))
+                .map(|a| a.bytes).collect::<Vec<_>>();
+            assert_eq!(rings, if onboard == 0 { vec![192 << 20; 4] } else { vec![] });
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an installed FP8 coordinator/Spark union kit and Qwen4-35B-A3B-FP8 snapshot"]
+    fn installed_fp8_worker_transport() -> Result<()> {
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_MANIFEST")?);
+        let model = Model::open(&PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_TEST_SNAPSHOT")?))?;
+        let (expert, core) = ProgramKit::beside(&manifest).context("sealed coordinator kit")?.open(true)?;
+        check_fp8_worker_transport(&model, &expert, &core)
     }
 
     /// The phantom `SlotWorkspace.out`: a Spark slot is a receiving slot, so its charge is

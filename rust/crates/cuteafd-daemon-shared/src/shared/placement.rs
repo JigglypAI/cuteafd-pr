@@ -2547,15 +2547,7 @@ mod tests {
 }
 
 pub fn spark_rings(max_frame_bytes: usize) -> Result<SparkRings> {
-    let configured = |name: &str, default| -> Result<usize> {
-        match std::env::var(name) {
-            Ok(value) => value.parse().with_context(|| format!("invalid {name}")),
-            Err(std::env::VarError::NotPresent) => Ok(default),
-            Err(error) => Err(error).with_context(|| format!("invalid {name}")),
-        }
-    };
     Ok(SparkRings { max_frame_bytes,
-        depth: configured("CUTEAFD_VERBS_HOST_RING_DEPTH", 8)?,
-        slot_bytes: configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", 8 << 20)?,
-        alignment: cuteafd_transport::verbs_host_capabilities().preferred_alignment })
+        alignment: cuteafd_transport::verbs_host_capabilities().preferred_alignment,
+        ..cuteafd_loader_plan::plan::layout::configured_spark_rings()? })
 }
