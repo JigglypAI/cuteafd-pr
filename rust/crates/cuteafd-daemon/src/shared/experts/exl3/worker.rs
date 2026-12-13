@@ -116,9 +116,8 @@ pub(crate) struct Exl3Worker<'a> {
     timing: Option<[crate::shared::memory::device::Event<'a>; 2]>,
     worker_timing: Option<super::super::execution::timing::WorkerTiming<'a>>,
     executions: Vec<Exl3Execution<'a>>,
-    row_policy: Exl3RowPolicy,
+    selection: Exl3Selection,
     input_format: Exl3InputFormat,
-    reduction_plan: Exl3ReductionPlan,
     capacity: usize,
     inputs: [DeviceAllocation<'a>; 3],
     /// Pinned staging of a call's routes, laid out as `inputs[1]` and
@@ -158,6 +157,75 @@ pub(crate) struct Exl3Worker<'a> {
     timing_units: std::collections::VecDeque<bool>,
 }
 
+/// How a call selects its execution and that execution's layer binding.
+enum Exl3Selection {
+    /// One homogeneous package's capacity ladder, frozen to the m1 reduction.
+    Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan },
+    /// Ling class banks at one fixed decode capacity.
+    Banks(Exl3Banks),
+}
+
+impl Exl3Selection {
+    /// `(execution, layer binding inside it)` for `rows` rows of resident layer `resident`.
+    fn select(&self, resident: usize, rows: usize, capacities: impl Iterator<Item = usize>) -> Result<(usize, usize)> {
+        match self {
+            Self::Ladder { row_policy, reduction_plan } => {
+                let required = row_policy.required_capacity(rows);
+                Ok((reduction_plan.execution_index(rows, required, capacities)?, resident))
+            }
+            Self::Banks(banks) => banks.select(resident, rows),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Exl3BankError {
+    #[error("Ling EXL3 class banks run the fixed m{capacity} decode export; {rows} rows are refused before enqueue")]
+    Rows { rows: usize, capacity: usize },
+    #[error("Ling EXL3 bank groups must bind every resident layer exactly once: {0}")]
+    Bindings(String),
+    #[error("Ling EXL3 class banks reply BF16 token sums only (requested {0:?})")]
+    Reply(ExpertV2Dtype),
+    #[error("Ling EXL3 resident layer {layer} does not match its checked explicit slice: {detail}")]
+    Slice { layer: usize, detail: String },
+}
+
+/// Ling class banks: the resident layer selects its bank's execution and
+/// local binding at one fixed capacity; the live row count never does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Exl3Banks {
+    capacity: usize,
+    /// Per resident layer (absolute order): `(bank, local index in its bank)`.
+    bindings: Vec<(usize, usize)>,
+}
+
+impl Exl3Banks {
+    /// `groups[bank]` lists the bank's resident layer indices, ascending.
+    pub(crate) fn new(capacity: usize, resident: usize, groups: &[Vec<usize>]) -> Result<Self> {
+        let mut bindings = vec![None; resident];
+        for (bank, members) in groups.iter().enumerate() {
+            if members.is_empty() || !members.windows(2).all(|pair| pair[0] < pair[1]) {
+                anyhow::bail!(Exl3BankError::Bindings(format!("bank {bank} members {members:?}")));
+            }
+            for (local, &index) in members.iter().enumerate() {
+                match bindings.get_mut(index) {
+                    Some(slot @ None) => *slot = Some((bank, local)),
+                    _ => anyhow::bail!(Exl3BankError::Bindings(format!("resident layer {index} of bank {bank}"))),
+                }
+            }
+        }
+        let bindings = bindings.into_iter().enumerate().map(|(index, binding)| binding.ok_or_else(||
+            Exl3BankError::Bindings(format!("resident layer {index} has no bank")).into())).collect::<Result<Vec<_>>>()?;
+        ensure!(capacity > 0 && resident > 0, Exl3BankError::Bindings("empty owner".into()));
+        Ok(Self { capacity, bindings })
+    }
+
+    fn select(&self, resident: usize, rows: usize) -> Result<(usize, usize)> {
+        ensure!((1..=self.capacity).contains(&rows), Exl3BankError::Rows { rows, capacity: self.capacity });
+        self.bindings.get(resident).copied().context("requested EXL3 layer is not resident")
+    }
+}
+
 /// EXL3's pinned per-unit route staging as wave-staging route planes.
 struct Exl3Routes<'s, 'a> { staging: &'s [HostAllocation<'a>], weights_offset: usize, library: &'a NativeLibrary }
 impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
@@ -193,7 +261,7 @@ impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
 #[allow(clippy::too_many_arguments)]
 fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Option<Exl3Execution<'a>>,
     partial: &mut Option<super::partial::PartialEpilogue<'a>>, reply: &Option<super::super::reply::Exl3Reply<'a>>,
-    reduction: &Exl3ReductionPlan, row_policy: Exl3RowPolicy, stream: *mut std::ffi::c_void,
+    selection: &Exl3Selection, stream: *mut std::ffi::c_void,
     worker_timing: &Option<super::super::execution::timing::WorkerTiming<'a>>,
     timing_units: &mut std::collections::VecDeque<bool>,
     wave: &Wave<'_>) -> Result<()> {
@@ -214,9 +282,8 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
             } else {
-                let required = row_policy.required_capacity(wave.rows);
-                let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
-                executions[index].launch_layer_core(wave.layer, inputs, wave.rows, stream)?
+                let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
+                executions[index].launch_layer_core(layer, inputs, wave.rows, stream)?
             };
             let geometry = cuteafd_core::expert_geometry();
             let mut first = 0;
@@ -240,9 +307,8 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
                 }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
             } else {
-                let required = row_policy.required_capacity(wave.rows);
-                let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
-                executions[index].launch_layer_core(wave.layer, inputs, wave.rows, stream)?
+                let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
+                executions[index].launch_layer_core(layer, inputs, wave.rows, stream)?
             };
             let geometry = cuteafd_core::expert_geometry();
             let (topk, hidden) = (geometry.topk as usize, geometry.hidden as usize);
@@ -262,9 +328,8 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
             }
             program.launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
         } else {
-            let required = row_policy.required_capacity(wave.rows);
-            let index = reduction.execution_index(wave.rows, required, executions.iter().map(|e| e.capacity()))?;
-            executions[index].launch_layer_into(wave.layer, [wave.input, wave.ids, wave.weights], wave.rows,
+            let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
+            executions[index].launch_layer_into(layer, [wave.input, wave.ids, wave.weights], wave.rows,
                 stream, wave.output)?;
         }
         if let Some(timing) = worker_timing { timing.record(1, stream)?; }
@@ -373,6 +438,15 @@ impl<'a> Exl3Worker<'a> {
 
     fn resident_layers<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader::V41Exl3Residency>)
         -> Result<Vec<usize>> {
+        Self::resident_layers_for(layouts, false)
+    }
+
+    /// Every resident layer shares TP rank and storage geometry. Ling class
+    /// banks (`ling`) keep each layer's own rotated window instead of one
+    /// intermediate offset and width: each is rechecked against its layer
+    /// shard. Legacy owners refuse Ling layouts; Ling owners refuse others.
+    fn resident_layers_for<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader::V41Exl3Residency>,
+        ling: bool) -> Result<Vec<usize>> {
         let mut layouts = layouts.into_iter();
         let first = layouts.next().context("EXL3 worker has no layers")?;
         Self::validate_rank(first.world, first.rank)?;
@@ -383,14 +457,31 @@ impl<'a> Exl3Worker<'a> {
             };
             ensure!(ids.last().is_none_or(|previous| *previous < layer),
                 "EXL3 worker layer IDs must be sorted and unique");
-            ensure!(layout.world == first.world && layout.rank == first.rank
-                && layout.intermediate_start == first.intermediate_start
-                && layout.intermediate == first.intermediate && layout.experts == first.experts
-                && layout.tiers == first.tiers,
+            ensure!(ling || layout.ling_slice.is_none(),
+                "Ling EXL3 class layouts bind through Exl3Worker::with_banks, never one capacity ladder");
+            let window = if ling { Self::ling_window(layout, layer)?; true } else {
+                layout.intermediate_start == first.intermediate_start
+                    && layout.intermediate == first.intermediate
+            };
+            ensure!(window && layout.world == first.world && layout.rank == first.rank
+                && layout.experts == first.experts && layout.tiers == first.tiers,
                 "EXL3 worker layers must share TP rank and storage geometry");
             ids.push(layer);
         }
         Ok(ids)
+    }
+
+    /// A Ling layer's stored window is exactly its checked layer shard.
+    fn ling_window(layout: &cuteafd_loader::V41Exl3Residency, layer: usize) -> Result<()> {
+        let detail = |what: &str| Exl3BankError::Slice { layer, detail: format!("{what}: {layout:?}") };
+        let slice = layout.ling_slice.ok_or_else(|| detail("no explicit slice"))?;
+        let shard = cuteafd_core::tp_units::LayerShard::new(crate::shared::experts::ling_banks::INTERMEDIATE, 128,
+            layer, slice.world, slice.rank).map_err(|_| detail("no layer shard"))?;
+        ensure!(slice.layer == layer && (slice.world, slice.rank) == (layout.world, layout.rank)
+            && (slice.first, slice.width) == (shard.first, shard.width)
+            && (layout.intermediate_start, layout.intermediate) == (slice.first, slice.width)
+            && layout.unit_map.is_none(), detail("window"));
+        Ok(())
     }
 
     fn validate_layer(layer_ids: &[usize], index: usize, requested: usize) -> Result<()> {
@@ -417,9 +508,7 @@ impl<'a> Exl3Worker<'a> {
         modules: Option<Vec<Exl3Modules<'a>>>,
         input_format: Exl3InputFormat,
     ) -> Result<Self> {
-        let first = weights.first().context("EXL3 worker has no layers")?;
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
-        let rank = first.layout.rank;
         let budget = Self::plan_for_input(directory, capacity, exports, epilogue, input_format)?;
         ensure!(
             budget <= available_bytes,
@@ -451,6 +540,94 @@ impl<'a> Exl3Worker<'a> {
             );
             executions.push(execution);
         }
+        let fused_replies = epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply();
+        let segments_directory = Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill);
+        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan },
+            arena, budget, capacity, input_format, epilogue, fused_replies, segments_directory)
+    }
+
+    /// Ling class banks over one rank arena: one fixed m80 BF16 decode export
+    /// per required bank (no capacity ladder, no ladder reduction plan), each
+    /// binding only its own layers, all sharing this worker's stream, inputs
+    /// and one workspace holding the union of the banks' named buffers.
+    /// `modules` are the warmed bank modules in `banks.required()` order.
+    /// Ling engine startup (#506) constructs it.
+    #[allow(dead_code)]
+    pub(crate) fn with_banks(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
+        banks: &cuteafd_loader::plan::experts::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
+        available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
+        use crate::shared::experts::ling_banks;
+        const CAPACITY: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY;
+        let geometry = cuteafd_core::expert_geometry();
+        ensure!((geometry.hidden as usize, geometry.experts as usize, geometry.topk as usize)
+            == (ling_banks::HIDDEN, ling_banks::EXPERTS, ling_banks::TOPK),
+            "Ling EXL3 class banks need the process Ling expert geometry, not {geometry:?}");
+        let layer_ids = Self::resident_layers_for(weights.iter().map(|weight| &weight.layout), true)?;
+        let groups = Self::bank_groups(banks, &weights, &layer_ids)?;
+        let world = weights[0].layout.world;
+        let packages = banks.required().iter().map(|&key| store.exl3(key, CAPACITY)).collect::<Result<Vec<_>>>()?;
+        let bound = packages.iter().map(|package| ling_banks::exl3_bank_key(&package.exl3_manifest()?, world, CAPACITY))
+            .collect::<Result<Vec<_>>>()?;
+        banks.verify_bound(&bound)?;
+        let selection = Exl3Banks::new(CAPACITY, layer_ids.len(), &groups)?;
+        let directories = packages.iter().map(|package| package.directory().to_path_buf()).collect::<Vec<_>>();
+        let (epilogue, input_format) = (Exl3Epilogue::Sum, Exl3InputFormat::Bf16);
+        let budget = Exl3Workspace::plan(&directories, input_format, epilogue)?
+            .checked_add(CAPACITY * (Self::wire_row_bytes(input_format) + Self::topk() * 8))
+            .context("Ling EXL3 worker workspace overflow")?;
+        ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
+        let arena = Exl3Workspace::new(library, &directories, epilogue)?;
+        let mut modules = modules.map(Vec::into_iter);
+        if let Some(modules) = &modules {
+            ensure!(modules.len() == packages.len(), "Ling EXL3 warmed bank count mismatch");
+        }
+        let mut executions = Vec::with_capacity(packages.len());
+        for ((package, key), members) in packages.iter().zip(banks.required()).zip(groups) {
+            let module = match modules.as_mut() {
+                Some(modules) => modules.next().context("missing warmed Ling EXL3 bank")?,
+                // SAFETY: trusted bank code on the current owner device.
+                None => unsafe { Exl3Modules::load(library, package.directory(), input_format)? },
+            };
+            // SAFETY: this worker serializes every bank execution sharing the arena.
+            let execution = unsafe { Exl3Execution::with_bank(library, weights.clone(), members, module,
+                ling_banks::exl3_class_activation(key.class()), arena.clone())? };
+            ensure!(execution.capacity() == CAPACITY && execution.output_element_bytes() == 2,
+                "Ling EXL3 bank {key:?} is not the fixed m{CAPACITY} BF16-output decode export");
+            executions.push(execution);
+        }
+        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Banks(selection), arena, budget,
+            CAPACITY as u32, input_format, epilogue, false, None)
+    }
+
+    /// Each required bank's resident layer indices, from the rank's bank table.
+    /// The table must bind exactly the resident layers, at their stored slices.
+    #[allow(dead_code)]
+    fn bank_groups(banks: &cuteafd_loader::plan::experts::LingRankBanks, weights: &[Exl3Weights<'_>],
+        layer_ids: &[usize]) -> Result<Vec<Vec<usize>>> {
+        use cuteafd_loader::families::ling3::routed::{LingRoutedFormat, LingRoutedRole};
+        ensure!(banks.layers().map(|(layer, _)| layer).eq(layer_ids.iter().copied()),
+            Exl3BankError::Bindings(format!("bank table layers differ from resident {layer_ids:?}")));
+        let mut groups = vec![Vec::new(); banks.required().len()];
+        for (index, (weight, &layer)) in weights.iter().zip(layer_ids).enumerate() {
+            let binding = banks.layer(layer).context("Ling resident layer has no bank")?;
+            ensure!(Some(binding.slice) == weight.layout.ling_slice
+                && (binding.key.role(), binding.key.format()) == (LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1)
+                && banks.required().get(binding.bank_index) == Some(&binding.key),
+                Exl3BankError::Slice { layer, detail: format!("bank {binding:?}") });
+            groups[binding.bank_index].push(index);
+        }
+        Ok(groups)
+    }
+
+    /// The worker's shared owners around its executions: routes staging, inputs,
+    /// stream and queue. Planned bytes must equal the allocated payload.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, layer_ids: Vec<usize>,
+        executions: Vec<Exl3Execution<'a>>, selection: Exl3Selection, arena: Rc<Exl3Workspace<'a>>, budget: usize,
+        capacity: u32, input_format: Exl3InputFormat, epilogue: Exl3Epilogue, fused_replies: bool,
+        segments_directory: Option<std::path::PathBuf>) -> Result<Self> {
+        let first = weights.first().context("EXL3 worker has no layers")?;
+        let rank = first.layout.rank;
         let topk = Self::topk();
         let weights_offset = capacity as usize * topk * 4;
         let staging = (0..1).map(|_| HostAllocation::new(library,
@@ -491,9 +668,8 @@ impl<'a> Exl3Worker<'a> {
             None
         };
         Ok(Self {
-            row_policy,
+            selection,
             input_format,
-            reduction_plan,
             stream,
             timing,
             worker_timing: super::super::execution::timing::WorkerTiming::from_env(library, rank)?,
@@ -512,8 +688,8 @@ impl<'a> Exl3Worker<'a> {
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
             epilogue,
             partial: None,
-            reply_fused: (epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply()).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
-            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill),
+            reply_fused: fused_replies.then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
+            segments_directory,
             weights,
             waves: None,
             segments: None,
@@ -695,12 +871,12 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn flush_staged(&mut self) -> Result<()> {
         let Some(waves) = &mut self.waves else { return Ok(()) };
         let routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, partial, reply, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &mut self.partial, &self.reply_fused, &self.reduction_plan, self.row_policy,
+        let (executions, segments, partial, reply, selection, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reply_fused, &self.selection,
             &self.worker_timing, &mut self.timing_units);
         let stream = self.stream.raw;
         waves.flush(&mut self.pending, &routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial,
-            reply, reduction, policy, stream, timing, timing_units, wave))
+            reply, selection, stream, timing, timing_units, wave))
     }
 
     /// Stage a mapped prefill unit whose ingress and reply match the
@@ -733,12 +909,12 @@ impl<'a> Exl3Worker<'a> {
             return Ok(false)
         }
         let mut routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
-        let (executions, segments, partial, reply, reduction, policy, timing, timing_units) = (&mut self.executions,
-            &mut self.segments, &mut self.partial, &self.reply_fused, &self.reduction_plan, self.row_policy,
+        let (executions, segments, partial, reply, selection, timing, timing_units) = (&mut self.executions,
+            &mut self.segments, &mut self.partial, &self.reply_fused, &self.selection,
             &self.worker_timing, &mut self.timing_units);
         let stream = self.stream.raw;
         waves.stage(Arrival { request, input, output, layer: self.layer, executor_id }, &mut self.pending,
-            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial, reply, reduction, policy,
+            &mut routes, stream, &mut |wave| launch_exl3_wave(executions, segments, partial, reply, selection,
                 stream, timing, timing_units, wave))
     }
 
@@ -774,16 +950,28 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) fn installed_grouping(&self, loaded: cuteafd_transport::worker_selection::WorkerSelection,
         rank: usize) -> Result<cuteafd_transport::worker_selection::InstalledExpertGrouping> {
         use cuteafd_transport::worker_selection::{ExpertGroupingSelector, InstalledExpertGrouping, InstalledExpertVariant};
+        let row_policy = match &self.selection {
+            Exl3Selection::Ladder { row_policy, .. } => *row_policy,
+            Exl3Selection::Banks(banks) => {
+                // Every class bank is the same fixed brick: one variant, or a refusal.
+                let groups = self.executions.iter().map(Exl3Execution::group_rows).collect::<Vec<_>>();
+                ensure!(groups.windows(2).all(|pair| pair[0] == pair[1]),
+                    "Ling EXL3 class banks group routes differently");
+                let variant = InstalledExpertVariant::from_queries(banks.capacity, |_| Ok(groups[0]))?;
+                return InstalledExpertGrouping::new(loaded, rank, self.capacity, ExpertGroupingSelector::Exl3Nearest,
+                    vec![variant]);
+            }
+        };
         let variants = self.executions.iter().map(|execution| InstalledExpertVariant::from_queries(
             execution.capacity(), |_| Ok(execution.group_rows()))).collect::<Result<Vec<_>>>()?;
-        let selector = match self.row_policy {
+        let selector = match row_policy {
             Exl3RowPolicy::Nearest => ExpertGroupingSelector::Exl3Nearest,
             Exl3RowPolicy::GlmFlashK64 => ExpertGroupingSelector::Exl3GlmFlashK64,
         };
         let report = InstalledExpertGrouping::new(loaded, rank, self.capacity, selector, variants)?;
         for rows in 1..=self.capacity {
             let execution = self.executions.iter().find(|execution|
-                execution.capacity() >= self.row_policy.required_capacity(rows))
+                execution.capacity() >= row_policy.required_capacity(rows))
                 .context("missing installed EXL3 grouping capacity")?;
             ensure!(report.group_rows(rows)? == execution.group_rows(),
                 "EXL3 installed grouping differs from actual selector at rows {rows}");
@@ -872,6 +1060,10 @@ impl<'a> Exl3Worker<'a> {
             Exl3InputFormat::Fp8K32 => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
         } as u32)?;
         Self::validate_reply_dtype(request.output_dtype())?;
+        if matches!(self.selection, Exl3Selection::Banks(_)) {
+            ensure!(request.output_dtype() == ExpertV2Dtype::Bf16 && request.partial_plan()?.is_none(),
+                Exl3BankError::Reply(request.output_dtype()));
+        }
         if self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
                 if self.stage(request, input, output, executor_id)? { return Ok(()) }
@@ -900,8 +1092,7 @@ impl<'a> Exl3Worker<'a> {
         // aligned for it); otherwise they are first copied on the stream.
         let hidden_bytes = request.hidden().len();
         ensure!(hidden_bytes <= self.inputs[0].buffer.bytes, "EXL3 request hidden rows exceed the input buffer");
-        let required = self.row_policy.required_capacity(request.rows() as usize);
-        let selected = self.reduction_plan.execution_index(request.rows() as usize, required,
+        let (selected, local) = self.selection.select(self.layer, request.rows() as usize,
             self.executions.iter().map(|e| e.capacity()))?;
         let partial = request.partial_plan()?;
         let partial_reference = request.partial_reference();
@@ -990,7 +1181,7 @@ impl<'a> Exl3Worker<'a> {
         let output = unsafe {
             match (destination, partial.as_ref()) {
                 (Some(output), None) if compressed => {
-                    let sources = execution.launch_layer_core(self.layer, inputs, request.rows() as usize, self.stream.raw)?;
+                    let sources = execution.launch_layer_core(local, inputs, request.rows() as usize, self.stream.raw)?;
                     self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(
                         request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize, self.stream.raw)?;
                     output
@@ -999,7 +1190,7 @@ impl<'a> Exl3Worker<'a> {
                 (Some(output), Some(plan)) => {
                     let epilogue = self.partial.as_mut()
                         .context("partial-reply request reached a worker without the epilogue")?;
-                    let sources = execution.launch_layer_core(self.layer, inputs, request.rows() as usize, self.stream.raw)?;
+                    let sources = execution.launch_layer_core(local, inputs, request.rows() as usize, self.stream.raw)?;
                     let geometry = cuteafd_core::expert_geometry();
                     epilogue.launch_slot(
                         slot,
@@ -1017,14 +1208,14 @@ impl<'a> Exl3Worker<'a> {
                 }
                 (None, Some(_)) => anyhow::bail!("partial-reply requests are served into a mapped reply slot only"),
                 (Some(output), None) => execution.launch_layer_into(
-                    self.layer,
+                    local,
                     inputs,
                     request.rows() as usize,
                     self.stream.raw,
                     output,
                 )?,
                 (None, None) => execution.launch_layer(
-                    self.layer,
+                    local,
                     inputs,
                     request.rows() as usize,
                     self.stream.raw,

@@ -386,6 +386,9 @@ struct SegmentRegion {
     offset: u64,
 }
 
+/// An explicitly selected class bank's exporter activation name and limit.
+pub(crate) type Exl3ClassActivation = (&'static str, Option<f32>);
+
 /// The exporter's activation name for a family's expert arithmetic.
 fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static str> {
     Ok(match activation {
@@ -610,6 +613,13 @@ impl Manifest {
     }
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
+        self.validate_residency_for(layout, geometry, None)
+    }
+
+    /// `class` overrides the process geometry's activation name and limit for
+    /// one explicitly selected class bank (Ling); absent, the geometry decides.
+    fn validate_residency_for(&self, layout: &cuteafd_loader::V41Exl3Residency,
+        geometry: cuteafd_core::ExpertGeometry, class: Option<Exl3ClassActivation>) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         self.validate_native_contract()?;
         let fc2_dtype = self.fc2_dtype()?;
@@ -670,10 +680,11 @@ impl Manifest {
         ensure!(self.hidden == geometry.hidden as usize
                 && self.intermediate == layout.intermediate
                 && self.experts == layout.experts && self.bits == layout.tiers
-                && self.swiglu_limit == geometry.swiglu_limit(),
+                && self.swiglu_limit == class.map_or(geometry.swiglu_limit(), |class| class.1),
             "EXL3 export/residency geometry mismatch");
-        ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation())?,
-            "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
+        let activation = match class { Some(class) => class.0, None => exl3_activation(geometry.activation())? };
+        ensure!(self.activation.as_deref().unwrap_or("silu") == activation,
+            "EXL3 export activation {:?} differs from the checkpoint's {activation:?}", self.activation);
         if !self.is_gated() {
             ensure!(
                 layout.buffers.iter().all(|buffer| buffer.name != "gate_suh")
@@ -1268,7 +1279,22 @@ impl<'a> Exl3Execution<'a> {
     ) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, modules, epilogue, Scratch::Owned(shared)) }
+        unsafe { Self::bind(library, weights, None, modules, epilogue, Scratch::Owned(shared)) }
+    }
+
+    /// One class bank over `members` (ascending indices into `weights`): its
+    /// launches address those layers by their position in `members`. The
+    /// export must implement `class`, not the process geometry's activation.
+    ///
+    /// # Safety
+    /// As `with_modules`; every bank sharing the workspace serializes.
+    pub(crate) unsafe fn with_bank(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
+        members: Vec<usize>, modules: Exl3Modules<'a>, class: Exl3ClassActivation,
+        shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
+        ensure!(!modules.owner.meta.row_addresses, "EXL3 class banks bind fixed decode exports only");
+        // SAFETY: forwarded caller contract.
+        unsafe { Self::bind(library, weights, Some((members, class)), modules, Exl3Epilogue::Sum,
+            Scratch::Owned(Some(shared))) }
     }
 
     /// A row-addressed (merged-wave) program over one arena laid out for
@@ -1289,13 +1315,14 @@ impl<'a> Exl3Execution<'a> {
             .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
-        unsafe { Self::bind(library, weights, modules, Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, None, modules, Exl3Epilogue::Sum,
             Scratch::Segment { arena, regions, rows }) }
     }
 
     unsafe fn bind(
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
+        bank: Option<(Vec<usize>, Exl3ClassActivation)>,
         modules: Exl3Modules<'a>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
@@ -1332,11 +1359,22 @@ impl<'a> Exl3Execution<'a> {
         ensure!(!fused_sum || matches!(scratch, Scratch::Owned(_)),
             "EXL3 fused top-k sum exports bind only an owned token-sum execution");
         let device = library.cuda_get_device()?;
-        for weight in weights.iter() {
-            meta.validate_residency(&weight.layout, cuteafd_core::expert_geometry())?;
+        let (members, class) = match bank {
+            Some((members, class)) => {
+                ensure!(!members.is_empty() && members.windows(2).all(|pair| pair[0] < pair[1])
+                    && members.last().is_some_and(|&last| last < weights.len()),
+                    "EXL3 class bank members must be ascending resident layers");
+                (members, Some(class))
+            }
+            None => ((0..weights.len()).collect(), None),
+        };
+        let bound = || members.iter().map(|&index| &weights[index]);
+        let lead = &weights[members[0]];
+        for weight in bound() {
+            meta.validate_residency_for(&weight.layout, cuteafd_core::expert_geometry(), class)?;
             ensure!(
-                weight.layout.world == weights[0].layout.world
-                    && weight.layout.rank == weights[0].layout.rank
+                weight.layout.world == lead.layout.world
+                    && weight.layout.rank == lead.layout.rank
                     && weight.buffer("global_to_combined")?.device_id == device,
                 "EXL3 resident layers must share one device and TP rank"
             );
@@ -1420,9 +1458,9 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
-        let mut layers = Vec::with_capacity(weights.len());
+        let mut layers = Vec::with_capacity(members.len());
         let gated = meta.is_gated();
-        for weight in weights.iter() {
+        for weight in bound() {
             let mut pointers = pointers.clone();
             for (target, source) in [
                 ("descriptor_map_ptr", "descriptor_map"),
@@ -2571,6 +2609,45 @@ mod tests {
             value["direct"] = direct.into();
             assert!(parse(value).group_rows().is_err());
         }
+    }
+
+    #[test]
+    fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
+        use cuteafd_loader::families::ling3::routed::LingLayerSlice;
+        let cfg = crate::shared::experts::ling_banks::tests::official();
+        let geometry = cuteafd_core::ExpertGeometry { hidden: 4096, experts: 512, topk: 8, intermediate: 1280,
+            layers: 72, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
+        let layout = |layer: usize| {
+            let slice = LingLayerSlice::new(&cfg, layer, 2, 0).unwrap();
+            cuteafd_loader::V41Exl3Residency { layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
+                codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+                ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
+                tiers: vec![4, 5], projection_counts: vec![[512; 3], [0; 3]], unit_map: None, loads: vec![],
+                buffers: vec![cuteafd_loader::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
+                    bytes: 3 * 512 * 2 * 4, initial_words: vec![0; 3 * 512 * 2] }] }
+        };
+        let manifest = |activation: &str, limit: Option<f32>| -> Result<Manifest> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
+                "hidden": 4096, "intermediate": 640, "experts": 512, "capacity": 80, "top_k": 8, "bits": [4, 5],
+                "codebook": "mul1", "swiglu_limit": limit, "activation": activation, "direct": false, "sms": 48,
+                "blocks_per_sm": 1, "buffers": {}, "objects": [],
+                "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}
+            }))?)
+        };
+        let (once, post) = (manifest("silu", None)?, manifest("silu_post_clamp", Some(10.0))?);
+        let (once0, post10) = (("silu", None), ("silu_post_clamp", Some(10.0)));
+        once.validate_residency_for(&layout(63), geometry, Some(once0))?;
+        post.validate_residency_for(&layout(64), geometry, Some(post10))?;
+        // Swapped classes and the process geometry's plain SiLU contract refuse post10.
+        assert!(once.validate_residency_for(&layout(63), geometry, Some(post10)).is_err());
+        assert!(post.validate_residency_for(&layout(64), geometry, Some(once0)).is_err());
+        assert!(post.validate_residency(&layout(64), geometry).is_err());
+        // A width alias (TP4's narrower window) is refused by the bank's export width.
+        let mut narrow = layout(63);
+        narrow.intermediate = 384;
+        assert!(once.validate_residency_for(&narrow, geometry, Some(once0)).is_err());
+        Ok(())
     }
 
     #[test]
