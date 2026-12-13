@@ -281,9 +281,25 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
 /// `cuteafd plan` (and so the launcher's dry-run) resolves the reply wires with the same
 /// resolver as serve-ergo and the workers: `mean` on EXL3 i8 prefill admits with the
 /// package's `reply_ref` entry and charges each Spark its directions; without the entry,
-/// or with a BF16 prefill, it refuses with the resolver's refusal.
+/// or with a BF16 prefill, it refuses with the resolver's refusal. The grouped EXL3 backend
+/// refuses `mean` and `i6`. The backend is process-global, so each runs in its own process.
 #[test]
 fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
+    use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
+    const CHILD: &str = "CUTEAFD_TEST_PLAN_REPLY_BACKEND";
+    let Ok(backend) = std::env::var(CHILD) else {
+        let test = std::thread::current().name().unwrap().to_owned();
+        for backend in [Rank, Grouped] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, backend.label()).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{}:\n{stdout}{}", backend.label(),
+                String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let grouped = backend == Grouped.label();
+    cuteafd_core::set_ergo_spark_exl3_mode(if grouped { Grouped } else { Rank }).unwrap();
     use crate::plan::checkpoint::{CheckpointView, CoreView};
     use cuteafd_core::spark_reply::{ReplyTransformRefusal, SparkReplyTransform};
     let (dir, manifest) = mc_snapshot();
@@ -309,6 +325,15 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     let off = plan(i8, SparkReplyTransform::Off);
     assert!(off.fits && off.placement_supported, "{:?}", off.hints);
     assert!(reply_q(&off).iter().all(|&bytes| bytes == 0));
+    if grouped {
+        testing::add_ergo_reply_ref(dir.path());
+        refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
+        for i6 in [SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 },
+            SparkReplyFormats { decode: Some(SparkReplyFormat::I6), ..i8 }] {
+            refused(&plan(i6, SparkReplyTransform::Off), ReplyTransformRefusal::GroupedReplies);
+        }
+        return;
+    }
     refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
     testing::add_ergo_reply_ref(dir.path());
     refused(&plan(SparkReplyFormats { prefill: Some(SparkReplyFormat::Bf16), ..i8 }, SparkReplyTransform::Mean),
