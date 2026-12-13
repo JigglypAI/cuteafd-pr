@@ -81,6 +81,7 @@ pub(crate) async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> 
         declared_world: crate::shared::spark_topology::world(args.world as usize)?,
         native_spark_roles: NativeSparkRoles::None,
         bf16_ingress: false,
+        ergo_replies: None,
         encoder,
         audio_encoder,
     };
@@ -122,6 +123,9 @@ pub(crate) struct NativeExpertServiceConfig {
     /// after catalog validation, never from a CLI override.
     native_spark_roles: NativeSparkRoles,
     bf16_ingress: bool,
+    /// Ergo's per-phase reply wires, resolved once from the forwarded keys when the worker
+    /// opens its checkpoint (`ErgoPartialPolicy::resolve`); `None` for every other family.
+    ergo_replies: Option<cuteafd_loader::families::ergo::replies::ErgoPhases>,
 }
 
 /// The native Spark TP role family a checkpoint's experts select.
@@ -786,6 +790,7 @@ mod tests {
             declared_world: crate::shared::spark_topology::world(world).unwrap(),
             native_spark_roles: NativeSparkRoles::None,
             bf16_ingress: false,
+            ergo_replies: None,
             encoder: None,
             audio_encoder: None,
         }
@@ -1976,6 +1981,11 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
 }
 
 impl NativeExpertServiceConfig {
+    /// The Ergo reply phases this worker resolved when it opened its checkpoint.
+    fn ergo_replies(&self) -> Result<cuteafd_loader::families::ergo::replies::ErgoPhases> {
+        self.ergo_replies.context("Ergo reply phases are resolved when the Spark worker opens its checkpoint")
+    }
+
     fn compiled_capacity(&self) -> Result<u32> {
         Ok(self.model_admission.as_ref().context("expert extent requires coordinator model admission")?.compiled_capacity())
     }

@@ -424,7 +424,7 @@ pub fn local_workspace(
 pub fn intake(
     cfg: &ErgoConfig,
     prefill: PrefillPlan,
-    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    policy: crate::families::ergo::replies::ErgoPhases,
     decode_rows: usize,
     spark_ranks: usize,
 ) -> Result<(usize, u64)> {
@@ -445,7 +445,7 @@ pub fn intake(
 pub fn spark_endpoint(
     cfg: &ErgoConfig,
     prefill: PrefillPlan,
-    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    policy: crate::families::ergo::replies::ErgoPhases,
     decode_rows: usize,
 ) -> Result<(cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings)> {
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
@@ -493,7 +493,7 @@ pub fn spark_endpoint(
 /// all of them in one launch (`execution.rs` land).
 pub fn prepared_spark_link(
     cfg: &ErgoConfig, prefill: PrefillPlan,
-    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    policy: crate::families::ergo::replies::ErgoPhases,
     decode_rows: usize, spark_ranks: usize, gpu: u8,
 ) -> Result<crate::placement::PreparedSparkLink> {
     use crate::placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates,
@@ -515,7 +515,7 @@ pub fn prepared_spark_link(
         waves: SparkWaveOwners {ranks:spark_ranks,waves,pinned:0,
             staging:SparkWaveStaging::Registered {slot_bytes:staging}},
         endpoints: SparkEndpointOwners {ranks:spark_ranks,geometry,endpoint,rings},
-        spark_reply_format: policy.phase_format(true).into(),
+        spark_reply_format: policy.prefill.format.into(),
         prefill:true, unused_egress_bytes:None,
     }, SparkIntakeCandidates::Probed, crate::placement::planner::Lifetime::RESIDENT)?)
 }
@@ -530,7 +530,7 @@ pub struct HostTransport {
 pub fn host_transport(
     cfg: &ErgoConfig,
     prefill: PrefillPlan,
-    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    policy: crate::families::ergo::replies::ErgoPhases,
     decode_rows: usize,
     spark_ranks: usize,
 ) -> Result<HostTransport> {
@@ -593,6 +593,82 @@ pub fn spark_reserve_bytes_for_rows(
     cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
         .and_then(|bytes| bytes.checked_add(owners))
         .context("Ergo Spark reserve overflow")
+}
+
+/// The reply reference's owners (RFC #573 §6, contract C6). They exist only when a
+/// resolved phase carries the reference ([`ErgoPhases::reference`]) and Spark ranks serve
+/// routed layers: otherwise nothing is allocated or charged (contract C5).
+///
+/// [`ErgoPhases::reference`]: crate::families::ergo::replies::ErgoPhases::reference
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyRefOwners {
+    /// Spark expert ranks `R`.
+    pub ranks: u64,
+    /// Exchange wave slots, each with its own coordinator staging.
+    pub waves: u64,
+    pub hidden: u64,
+    pub experts: u64,
+    /// The widest Spark rank's intermediate slice (`owner_bytes`' EXL3 width): the sidecar
+    /// mean slice `m_h[U_r]` each rank reads at load.
+    pub max_rank_width: u64,
+}
+
+impl ReplyRefOwners {
+    /// Coordinator intake-home GPU: one BF16 direction per expert, rank and wave slot.
+    pub const STAGING: &'static str = "reply-ref/staging";
+    /// Coordinator host (pinned): every rank's directions of every Spark-served layer.
+    pub const Q_HOST: &'static str = "reply-ref/q-host";
+    /// Each Spark, steady: its own directions of every Spark-served layer.
+    pub const Q: &'static str = "reply-ref/q";
+    /// Each Spark, load only: the REMOTE_READ arena the coordinator gathers `q` from.
+    pub const ARENA: &'static str = "remote-arena/reply-ref";
+    /// Each Spark, load only: the sidecar mean slice the directions derive from.
+    pub const MEAN_SLICE: &'static str = "reply-ref/mean-slice";
+    /// The RemoteArena registration granularity.
+    const ARENA_ALIGN: u64 = 2 << 20;
+
+    pub fn new(cfg: &ErgoConfig, phases: crate::families::ergo::replies::ErgoPhases,
+        spark_ranks: usize, waves: u64) -> Result<Option<Self>> {
+        if !phases.reference() || spark_ranks == 0 {
+            return Ok(None);
+        }
+        ensure!((1..=8).contains(&spark_ranks), "Ergo Spark world {spark_ranks} outside 1..=8");
+        let width = (cfg.moe_intermediate / 128).div_ceil(spark_ranks) * 128;
+        Ok(Some(Self { ranks: spark_ranks as u64, waves, hidden: cfg.hidden as u64, experts: cfg.experts as u64,
+            max_rank_width: width as u64 }))
+    }
+
+    /// One BF16 direction per expert of `layers` layers on one rank.
+    fn directions(&self, layers: u64) -> Result<u64> {
+        layers.checked_mul(self.experts).and_then(|n| n.checked_mul(self.hidden))
+            .and_then(|n| n.checked_mul(2)).context("Ergo reply-ref direction bytes overflow")
+    }
+
+    /// `waves x 256 x R x hidden x 2` B.
+    pub fn staging(&self) -> Result<u64> {
+        self.directions(self.waves)?.checked_mul(self.ranks).context("Ergo reply-ref staging overflow")
+    }
+
+    /// `R x Ls x 256 x hidden x 2` B for `layers = Ls` Spark-served routed layers.
+    pub fn q_host(&self, layers: u64) -> Result<u64> {
+        self.q(layers)?.checked_mul(self.ranks).context("Ergo reply-ref host table overflow")
+    }
+
+    /// `Ls x 256 x hidden x 2` B.
+    pub fn q(&self, layers: u64) -> Result<u64> {
+        self.directions(layers)
+    }
+
+    /// `q` rounded up to the 2 MiB arena granularity.
+    pub fn arena(&self, layers: u64) -> Result<u64> {
+        self.q(layers)?.checked_next_multiple_of(Self::ARENA_ALIGN).context("Ergo reply-ref arena overflow")
+    }
+
+    /// `Ls x 256 x max_rank_width x 4` B of F32 means.
+    pub fn mean_slice(&self, layers: u64) -> Result<u64> {
+        layers.checked_mul(self.experts).and_then(|n| n.checked_mul(self.max_rank_width))
+            .and_then(|n| n.checked_mul(4)).context("Ergo reply-ref mean slice overflow")
+    }
 }
 
 pub fn owner_bytes(
@@ -839,15 +915,21 @@ pub fn grouped_exl3_census_owner_bytes(
 #[cfg(test)]
 mod runtime_geometry_tests {
     use super::*;
-    use cuteafd_core::{SparkReplyFormat,spark_reply::SparkReplyFormats};
-    use crate::families::ergo::replies::ErgoPartialPolicy;
+    use cuteafd_core::{SparkReplyFormat,spark_reply::{SparkReplyFormats,SparkReplyTransform}};
+    use crate::families::ergo::replies::{ErgoPartialPolicy,ErgoPhases,PartialFormat,ReplyInputs};
     #[test]
     fn partial_link_frame_and_owner_envelope_cover_selected_phase() -> Result<()> {
         let cfg=ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
-        for prefill_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
-            for decode_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
-                let policy=ErgoPartialPolicy::from_formats(SparkReplyFormats{
-                    prefill:Some(prefill_format),decode:Some(decode_format)},crate::families::ergo::NativeSparkFormat::Exl3);
+        let formats=[SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8,SparkReplyFormat::I8,
+            SparkReplyFormat::I6];
+        for prefill_format in formats {
+            for decode_format in formats {
+                // With mean, i8/i6 prefill carries the reference (and i8 its +16 B trailer).
+                let transform=if matches!(prefill_format,SparkReplyFormat::I8|SparkReplyFormat::I6) {
+                    SparkReplyTransform::Mean} else {SparkReplyTransform::Off};
+                let policy=ErgoPartialPolicy::resolve(ReplyInputs{formats:SparkReplyFormats{
+                    prefill:Some(prefill_format),decode:Some(decode_format)},transform,
+                    experts:crate::families::ergo::NativeSparkFormat::Exl3,sidecar:true})?;
                 let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
                 let prepared=prepared_spark_link(&cfg,prefill,policy,64,4,0)?;
                 let geometry=prepared.geometry();
@@ -880,7 +962,7 @@ mod runtime_geometry_tests {
         let cfg=ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
         let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
         let (endpoint,rings)=spark_endpoint(&cfg,prefill,
-            ErgoPartialPolicy::from_formats(Default::default(),crate::families::ergo::NativeSparkFormat::Mxfp4),64)?;
+            ErgoPhases::plain(PartialFormat::I8,PartialFormat::Bf16),64)?;
         let working=crate::placement::SparkWorkingSet {rtx_layers:(1..14).collect(),spark_layers:(14..64).collect(),
             spark_ranks:4,prefill_lanes:1};
         let io=working.rank_endpoints_io(0,cuteafd_core::ExpertGeometry::ERGO,&[endpoint],rings)?;

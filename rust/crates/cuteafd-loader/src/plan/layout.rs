@@ -38,6 +38,8 @@ pub struct LayoutOptions {
     pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
     /// Shared requested reply policy. Omission preserves Muse NVFP4/combined BF16.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
+    /// Shared requested reply transform (`SPARK_REPLY_TRANSFORM`), resolved per phase by Ergo.
+    pub spark_reply_transform: cuteafd_core::spark_reply::SparkReplyTransform,
     /// None selects min(8 GiB, 5% host total) when a supported media tower is loaded.
     pub media_cache_bytes: Option<u64>,
     /// Deterministic host/cgroup sample for offline inventory tests.
@@ -389,6 +391,7 @@ impl Default for LayoutOptions {
             host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
             engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Auto,
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
+            spark_reply_transform: cuteafd_core::spark_reply::requested_transform(),
             media_cache_bytes: None,
             #[cfg(test)]
             host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),

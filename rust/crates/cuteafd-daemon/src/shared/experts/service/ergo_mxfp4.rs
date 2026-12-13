@@ -19,6 +19,7 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader::{
     OfficialV41Catalog,
+    families::ergo::replies::ErgoPhases,
     formats::fp8_experts::{ExpertFormat, Slicing},
 };
 use std::collections::BTreeMap;
@@ -28,16 +29,6 @@ pub(super) fn is_checkpoint(catalog: &OfficialV41Catalog) -> Result<bool> {
         .fp8()
         .is_some_and(|t| t.format() == ExpertFormat::Mxfp4)
         && catalog.routed_experts().geometry()?.family() == Some("ergo"))
-}
-
-fn reply(prefill: bool) -> Reply {
-    Reply::spark(
-        cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested(),
-            cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
-        ),
-        prefill,
-    )
 }
 
 /// Whole K32 slices; only actual widths from the sealed E1 geometry.
@@ -55,6 +46,7 @@ fn widths(world: usize) -> Result<Vec<usize>> {
 
 pub(super) fn validate_exports<'a>(
     programs: &'a Programs<'a>,
+    phases: ErgoPhases,
     world: usize,
     capacity: usize,
 ) -> Result<()> {
@@ -66,7 +58,7 @@ pub(super) fn validate_exports<'a>(
                 programs,
                 width,
                 Mxfp4InputFormat::Fp8,
-                reply(prefill),
+                Reply::spark(phases, prefill),
                 capacity,
             )?;
         }
@@ -236,12 +228,13 @@ impl<'w, 'a> Worker<'w, 'a> {
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
         layers: &'w [Fp8Layer<'a>],
+        phases: ErgoPhases,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
         budget: usize,
     ) -> Result<Self> {
         ensure!(!layers.is_empty(), "Ergo MXFP4 owner lacks resident layers");
-        let reply = reply(matches!(
+        let reply = Reply::spark(phases, matches!(
             extent.owner,
             cuteafd_core::ExecutionOwner::Prefill
         ));
@@ -403,6 +396,7 @@ impl<'w, 'a> Worker<'w, 'a> {
                 .partial_plan()?
                 .context("Ergo MXFP4 needs per-expert partial reply")?,
             rows,
+            request.partial_reference(),
         )?;
         let bytes = request.plane_bytes()?;
         let prefix = cuteafd_transport::EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;

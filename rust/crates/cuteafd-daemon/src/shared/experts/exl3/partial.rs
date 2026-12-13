@@ -141,6 +141,11 @@ impl<'a> PartialEpilogue<'a> {
             u32::try_from(capacity).context("Ergo partial capacity overflow")?,
             u8::try_from(buffered_units).context("Ergo partial buffered_units overflow")?,
         )?;
+        // Fail closed: this epilogue binds only the plain writer (RFC #573 §1a writer row).
+        ensure!(
+            !reply.reference(),
+            "the referenced Ergo EXL3 partial writer is not bound to the grouped checked epilogue"
+        );
         let format = reply.native_format()?;
         let program = Exl3RotPartial::load(programs, format)?;
         ensure!(
@@ -251,14 +256,6 @@ impl<'a> PartialEpilogue<'a> {
         fc2_dtype: PartialFc2Dtype,
     ) -> Result<()> {
         ensure!(
-            !partial_reference,
-            "partial-reply epilogue refuses partial-reference requests (EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE)"
-        );
-        ensure!(
-            plan.wide != PartialWire::I6,
-            "partial-reply epilogue refuses unsupported i6 wire format"
-        );
-        ensure!(
             rows > 0 && rows <= self.capacity && plan.regions.len() == rows,
             "partial-reply plan of {} regions for {rows} rows (capacity {})",
             plan.regions.len(),
@@ -270,6 +267,10 @@ impl<'a> PartialEpilogue<'a> {
         );
         match &self.mode {
             Mode::Muse { .. } => {
+                ensure!(
+                    !partial_reference,
+                    "Muse partial-reply epilogue refuses partial-reference requests (EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE)"
+                );
                 ensure!(
                     fc2_dtype == PartialFc2Dtype::Fp16,
                     "Muse 6-pointer partial epilogue requires FP16 rotated FC2"
@@ -285,7 +286,8 @@ impl<'a> PartialEpilogue<'a> {
                     fc2_dtype == PartialFc2Dtype::Bf16,
                     "Ergo checked rotated partial epilogue requires BF16 rotated FC2"
                 );
-                reply.validate_wire(plan, rows)?;
+                // The phase-bound format and reference, the flag checked both ways.
+                reply.validate_wire(plan, rows, partial_reference)?;
                 let maps = row_maps(plan);
                 let mut total = 0usize;
                 for map in &maps {
@@ -751,7 +753,8 @@ mod tests {
     fn ergo_checked_epilogue_prevalidates_wire_refuses_i6_and_ref_and_fails_closed_per_slot() -> Result<()> {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
         use cuteafd_ffi::ergo::{Exl3RotPartial, PartialFormat, EXPERTS, HIDDEN, TOPK};
-        use cuteafd_loader::families::ergo::{replies::ErgoPartialPolicy, NativeSparkFormat};
+        use cuteafd_core::spark_reply::SparkReplyTransform;
+        use cuteafd_loader::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
         let make_entry = |format: PartialFormat, max_region_rows: usize| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -809,15 +812,21 @@ mod tests {
             "programs": entries
         }))?;
 
-        let policy = ErgoPartialPolicy::from_formats(
-            SparkReplyFormats {
+        let resolve = |transform| ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats {
                 prefill: Some(SparkReplyFormat::I8),
                 decode: Some(SparkReplyFormat::Bf16),
             },
-            NativeSparkFormat::Exl3,
-        );
+            transform,
+            experts: NativeSparkFormat::Exl3,
+            sidecar: true,
+        });
+        let policy = resolve(SparkReplyTransform::Off)?;
         let decode_reply = crate::families::ergo::operators::Reply::spark(policy, false);
         let prefill_reply = crate::families::ergo::operators::Reply::spark(policy, true);
+        // No referenced writer is bound to this epilogue: a referenced phase fails closed at load.
+        let referenced = crate::families::ergo::operators::Reply::spark(resolve(SparkReplyTransform::Mean)?, true);
+        assert!(PartialEpilogue::load_ergo(&library, &programs, 16, 1, referenced).is_err());
 
         // Exceeding compiled max_region_rows refuses at load time.
         assert!(PartialEpilogue::load_ergo(&library, &programs, 128, 1, decode_reply).is_err());

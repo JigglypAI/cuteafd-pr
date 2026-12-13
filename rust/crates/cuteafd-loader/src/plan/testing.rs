@@ -2503,6 +2503,24 @@ fn write_ergo_mc_snapshot_uncached(dir: &Path) {
     .unwrap();
 }
 
+/// Declare a `reply_ref` sidecar entry (#573) in an Ergo MC snapshot's manifest, bound to
+/// its own source and covering every routed layer. Only the entry: no sidecar payload.
+pub fn add_ergo_reply_ref(dir: &Path) {
+    use crate::plan::checkpoint::mc::{REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA};
+    let path = dir.join("cuteafd-mc.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["reply_ref"] = json!({
+        "schema": REPLY_REF_SCHEMA, "file": REPLY_REF_FILE, "sha256": "d".repeat(64),
+        "source": manifest["source"].clone(),
+        "layers": (1..64).collect::<Vec<_>>(), "experts": 256, "intermediate": 4096, "dtype": "F32", "min_rows": 8,
+        "calibration": {
+            "dataset": {"repo_id": "test/calibration", "revision": "e".repeat(40), "sha256sums_sha256": "b".repeat(64)},
+            "tokens": 1_000_000u64, "method": REPLY_REF_METHOD, "producer": {"commit": "f".repeat(40)},
+        },
+    });
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
 /// Derived real native AOT declarations in `share/PROGRAMS.json` for Ergo
 /// placement tests; the linked registry replaces legacy local packages.
 pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {

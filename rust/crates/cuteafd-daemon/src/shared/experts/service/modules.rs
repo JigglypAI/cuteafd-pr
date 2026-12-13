@@ -139,10 +139,9 @@ impl<'a> WarmModules<'a> {
         if catalog.exl3().is_some()
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
-            let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-                cuteafd_core::spark_reply::requested(), cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
-            let formats = [policy.prefill, policy.decode].map(|f|
-                cuteafd_ffi::ergo::PartialFormat::from_reply_format(f.into()))
+            let phases = config.ergo_replies()?;
+            let formats = [phases.prefill, phases.decode].map(|wire|
+                cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into()))
                 .into_iter().collect::<Result<Vec<_>>>()?;
             if is_ergo_spark_grouped(catalog, config.world)? {
                 cuteafd_ffi::ergo::Exl3RotPartial::validate_exports(programs, &formats)?;
@@ -164,7 +163,7 @@ impl<'a> WarmModules<'a> {
         }
         if super::ergo_mxfp4::is_checkpoint(catalog)? {
             let programs = programs.context("Ergo MXFP4 needs its source-locked PROGRAMS.json")?;
-            super::ergo_mxfp4::validate_exports(programs, config.world, config.capacity as usize)?;
+            super::ergo_mxfp4::validate_exports(programs, config.ergo_replies()?, config.world, config.capacity as usize)?;
             return Ok(Self::ErgoMxfp4(programs));
         }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
@@ -421,6 +420,7 @@ mod tests {
             declared_world: crate::shared::spark_topology::world(4)?,
             native_spark_roles: crate::shared::experts::service::NativeSparkRoles::Mxfp4,
             bf16_ingress: false,
+            ergo_replies: None,
             encoder: None,
             audio_encoder: None,
         };

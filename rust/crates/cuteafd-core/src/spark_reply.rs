@@ -192,21 +192,22 @@ impl std::error::Error for ReplyTransformRefusal {}
 
 impl SparkReplyTransform {
     /// The checks possible before a checkpoint opens. `family` is the planner's family id,
-    /// or `None` where the command does not know it yet. Until the referenced writers and
-    /// combines are bound, every selection other than `off` ends at `KernelsNotBound`.
+    /// or `None` for a command that serves no Ergo partial replies and does not know its
+    /// family. Ergo defers every value to its one per-phase resolver
+    /// (`cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve`), run once
+    /// its checkpoint opens; every other selection than `off` ends here.
     pub fn admit(self, family: Option<&str>, formats: SparkReplyFormats) -> Result<(), ReplyTransformRefusal> {
         if self == Self::Off {
             return Ok(());
         }
         match family {
-            None | Some("ergo") => {}
+            Some("ergo") => Ok(()),
             // Muse's partial replies are plain NVFP4 unless a phase asks otherwise.
             Some("muse_spark") if [formats.prefill(true), formats.decode()].contains(&SparkReplyFormat::Nvfp4) =>
-                return Err(ReplyTransformRefusal::FormatFloor),
-            Some("muse_spark") => {}
-            Some(_) => return Err(ReplyTransformRefusal::NoPartialReplies),
+                Err(ReplyTransformRefusal::FormatFloor),
+            None | Some("muse_spark") => Err(ReplyTransformRefusal::KernelsNotBound),
+            Some(_) => Err(ReplyTransformRefusal::NoPartialReplies),
         }
-        Err(ReplyTransformRefusal::KernelsNotBound)
     }
 }
 
@@ -302,7 +303,7 @@ mod tests {
         }
     }
     #[test]
-    fn reply_transform_defaults_off_and_every_other_value_is_refused() {
+    fn reply_transform_defaults_off_and_only_ergo_defers_other_values() {
         use ReplyTransformRefusal::*;
         assert_eq!(SparkReplyTransform::default(), SparkReplyTransform::Off);
         for (text, value) in [("off", SparkReplyTransform::Off), ("mean", SparkReplyTransform::Mean),
@@ -318,7 +319,9 @@ mod tests {
         }
         for transform in [SparkReplyTransform::Mean, SparkReplyTransform::Svd] {
             assert_eq!(transform.admit(None, omitted), Err(KernelsNotBound));
-            assert_eq!(transform.admit(Some("ergo"), i8), Err(KernelsNotBound));
+            // Ergo defers to its per-phase resolver once the checkpoint opens.
+            assert_eq!(transform.admit(Some("ergo"), i8), Ok(()));
+            assert_eq!(transform.admit(Some("ergo"), omitted), Ok(()));
             assert_eq!(transform.admit(Some("glm5_flash"), omitted), Err(NoPartialReplies));
             assert_eq!(transform.admit(Some("muse_spark"), omitted), Err(FormatFloor));
             assert_eq!(transform.admit(Some("muse_spark"), SparkReplyFormats {

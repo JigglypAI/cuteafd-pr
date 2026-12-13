@@ -312,7 +312,7 @@ impl<'a> Weights<'a> {
             }
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ergo_unit_major) => {
                 Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
-                    modules.ergo_exl3()?, library, weights, config.world, extent, remaining)?)
+                    modules.ergo_exl3()?, library, weights, config.ergo_replies()?, config.world, extent, remaining)?)
             }
             Self::Exl3(weights) => {
                 let execution = Exl3Worker::with_modules(
@@ -332,7 +332,7 @@ impl<'a> Weights<'a> {
                 Execution::Exl3(execution)
             }
             Self::ErgoMxfp4(weights) => Execution::ErgoMxfp4(super::ergo_mxfp4::Worker::new(
-                modules.ergo_mxfp4()?, library, weights, config.world, extent, remaining)?),
+                modules.ergo_mxfp4()?, library, weights, config.ergo_replies()?, config.world, extent, remaining)?),
             Self::Fp8(experts) => {
                 let capacity = config.capacity as usize;
                 let scratch_bytes = experts.iter().map(|group| group.owner_scratch_bytes(extent))
