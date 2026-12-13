@@ -1,4 +1,5 @@
 """Offline integration against both frozen collectors and the retained Batch 17 pair."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from scripts.lib.placement_groups import identity, preflight, store
 from scripts.lib import placement_journal as journal
 from scripts.tests.test_cache_gc import backdate, chosen
+from scripts.lib.placement_parity_receipt import archive_spec
 from scripts.tests.test_placement_groups import LOCK, _archive, _evidence_request, _measurements, _module
 from scripts.tests.test_placement_seed_preflight import fleet, seed_inputs
 from scripts.tests.test_placement_journal import _crash
@@ -57,13 +59,22 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
     backdate(root)
     names = {name.split("/")[0] for name in inputs}
 
+    # Python GC also retains the independent replay references, even after
+    # the last sealed set retires. PeerSwarm here runs in an empty sandbox.
+    spec = archive_spec()
+    parity_names = {name.split("/")[0] for name, source in inputs.items()
+                    if hashlib.sha256(source.read_bytes()).hexdigest() in spec["pmul"].values()}
+    parity_names.add("fork-" + spec["revision"][:8])
+
     def check(live):
         selected, kept = chosen(cache)
         rows = run("gc", "--plan", "--kinds", "builds")["categories"]["builds"]
         plans = {Path(row["path"]).name: row for row in rows}
         for name in names:
             path = "builds/" + name
-            assert (path in selected) is not live, (selected, kept)
+            assert (path in selected) is not (live or name in parity_names), (selected, kept)
+            if name in parity_names:
+                assert "pmul" in kept[path] or "sparkinfer" in kept[path]
             assert plans[name]["live"] is live, plans[name]
             if live:
                 assert "pmul" in kept[path] or "sparkinfer" in kept[path]

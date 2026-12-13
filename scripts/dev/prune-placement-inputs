@@ -5,6 +5,7 @@
 
 During the placement migration all generations are frozen. --delete does
 nothing until rollback closes and a dedicated collector takes over.
+Use --verbose without --delete to audit retained parity archives during the freeze.
 
 Stores: ROOT/builds/placement-inputs and ROOT/builds/v4-placement-inputs. A
 publication is a real directory directly in a store that holds INPUTS.json;
@@ -13,6 +14,8 @@ symlinks are never followed or removed, so `current` itself is never touched.
 
 A publication is kept when any of these holds:
 
+- its INPUTS.json SHA-256 matches a replay archive for its store in
+  scripts/build/placement-parity-archives.json (rechecked before deletion);
 - it matches a protecting entry in ROOT/evidence-pins.json (evaluated using
   cache-gc's shared pin loader/matcher; malformed or invalid manifests fail
   closed with exit 2 without deleting anything);
@@ -215,7 +218,9 @@ def gather(root, *, now_utc=None):
     return References(heads=heads, slots=sealed_slot_commits(root / 'builds'), gc=env, manifest=manifest), ''
 
 
-def protection(publication, links, references):
+def protection(publication, links, references, archives):
+    if reason := GC.parity_reason(publication.path, archives):
+        return reason
     pin_reason = GC.pin_protection_reason(publication.path, references.gc.pins)
     if pin_reason:
         return pin_reason
@@ -242,6 +247,7 @@ def protection(publication, links, references):
 
 def plan(root, keep_newest, references):
     """(to delete, kept) across both stores."""
+    archives, _, _ = GC.parity_references()
     chosen, kept = [], []
     for name in STORES:
         store = root / 'builds' / name
@@ -250,7 +256,7 @@ def plan(root, keep_newest, references):
         links = link_targets(store)
         found = sorted(publications(store), key=lambda p: p.mtime, reverse=True)
         for index, publication in enumerate(found):
-            publication.reason = protection(publication, links, references) or (
+            publication.reason = protection(publication, links, references, archives) or (
                 f'among the {keep_newest} newest' if index < keep_newest else '')
             if not publication.reason:
                 candidate = GC.Candidate(publication.path, 'placement')
@@ -284,6 +290,8 @@ def main(argv=None):
     if not (root / 'builds').is_dir():
         log(f'{root / "builds"} does not exist; nothing to do')
         return 0
+    if GC.PLACEMENT_MIGRATION_FREEZE and not args.delete:
+        return run(root, args)
     with open(root / 'prune-placement-inputs.lock', 'a') as guard:
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -297,6 +305,23 @@ def run(root, args, *, now_utc=None):
     start_dt = GC.utc_now(now_utc)
     if GC.PLACEMENT_MIGRATION_FREEZE:
         log('placement migration freeze: keeping all legacy and grouped publications')
+        if args.verbose and not args.delete:
+            try:
+                archives, _, _ = GC.parity_references()
+                seen = set()
+                for name in STORES:
+                    store = root / 'builds' / name
+                    if store.is_symlink():
+                        continue
+                    for publication in publications(store):
+                        if reason := GC.parity_reason(publication.path, archives):
+                            print(f'kept         {name:20} {publication.path.name}: {reason}')
+                            seen.add(reason)
+                for missing in sorted(set(archives.values()) - seen):
+                    log(f'not found on this host: {missing}')
+            except GC.LivenessError as error:
+                log(str(error))
+                return 2
         return 0
     references, error = gather(root, now_utc=start_dt)
     gathered = time.time()
@@ -307,7 +332,11 @@ def run(root, args, *, now_utc=None):
         )
     if references.manifest is not None:
         GC.report_pins(references.manifest, emit=log)
-    chosen, kept = plan(root, args.keep_newest, references)
+    try:
+        chosen, kept = plan(root, args.keep_newest, references)
+    except GC.LivenessError as error:
+        return GC.abort_run(root, str(error), log_fn=log, log_suffix='deleting nothing',
+                            dry_run=not args.delete, now_utc=start_dt, prefix='placement publications:')
     before = GC.free_bytes(root)
     deleted, deleted_allocated, errors = 0, 0, []
 
@@ -345,7 +374,11 @@ def run(root, args, *, now_utc=None):
                 return abort_mid_run(problem, reread_dt)
             references.gc.pins = manifest.active
             references.manifest = manifest
-        reason = protection(publication, link_targets(publication.path.parent), references)
+        try:
+            archives, _, _ = GC.parity_references()
+            reason = protection(publication, link_targets(publication.path.parent), references, archives)
+        except GC.LivenessError as error:
+            return abort_mid_run(str(error), reread_dt)
         if reason:
             kept.append(Publication(publication.path, publication.store, publication.commit, publication.mtime,
                                     reason=f'rechecked: {reason}'))

@@ -54,13 +54,13 @@ MAX_AGE = 300
 FEATURE = 'gc_placement_freeze_v1'
 PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libexec',
                                 '/bin', '/sbin', '/lib')))
-# Reviewed files at 3918e3fc20 (#2296). Compare deployed bytes, including
+# Freeze and parity archive collectors (#670). Compare deployed bytes, including
 # uncommitted changes, even on hosts without a Git checkout.
 GC_FILES = {
     'scripts/dev/cache-gc': '0504bd00d6755332819c3fd92f206ab2b162ea1f1c3536fd3eae25f9a4e3a1a9',
-    'scripts/dev/prune-placement-inputs': '6783300e55e7f5df57265246bd288526d6ebdced6fc21f60da5a5eda2f1306b9',
-    'scripts/lib/cache_gc_multihost.py': 'fb23e7d9d4acfa5f56ecf674d3a5971ec291d78d25c46195c3ce5ae4edefc5ca',
-    'scripts/lib/cache_gc_host_agent.py': '8ba53b6981340ef920746e989956c0505c63db127656874c929bf88cedbaef22',
+    'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
+    'scripts/lib/cache_gc_multihost.py': '791dcbe265772b2e10b425ede76829f3db284c65dcf5288f8dbd80120ba665b6',
+    'scripts/lib/cache_gc_host_agent.py': '000f2024e21f6205ebcdd9be7a2be73925cc428dbff507990775c8d22700edb9',
 }
 
 

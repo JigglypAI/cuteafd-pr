@@ -1,4 +1,5 @@
 """Lean safety tests for scripts/dev/prune-placement-inputs."""
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -190,3 +191,59 @@ def test_migration_freezes_legacy_before_first_group_or_set(cache, monkeypatch, 
     assert prune.main(['--root', str(cache), '--keep-newest', '0', '--delete']) == 0
     assert 'migration freeze' in capsys.readouterr().err
     assert before == set((cache / 'builds').rglob('*'))
+
+
+def test_parity_archive_audit_and_retirement(cache, monkeypatch, capsys):
+    spec = json.loads(prune.GC.parity_manifest_text())
+    store = cache / 'builds/placement-inputs'
+    v4 = cache / 'builds/v4-placement-inputs'
+    pairs = [(store / sha(3), v4 / sha(101)), (store / sha(8), v4 / sha(102))]
+    for row, pair in zip(spec['batches'], pairs):
+        for key, path in zip(('all', 'v4'), pair):
+            row[key] = hashlib.sha256((path / 'INPUTS.json').read_bytes()).hexdigest()
+    monkeypatch.setattr(prune.GC, 'parity_manifest_text', lambda: json.dumps(spec))
+
+    assert prune.main(['--root', str(cache), '--verbose']) == 0
+    assert capsys.readouterr().out.count('parity archive B') == 4
+    assert not (cache / 'prune-placement-inputs.lock').exists()
+    assert run(cache, monkeypatch, '--delete', '--keep-newest', '0', heads={}, mounts=[]) == 0
+    assert all(path.is_dir() for pair in pairs for path in pair)
+    assert not (store / sha(4)).exists()
+
+
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'schema', 'batch', 'digest', 'pmul'])
+def test_invalid_parity_refuses_retirement(cache, monkeypatch, tmp_path, bad):
+    spec = json.loads(prune.GC.parity_manifest_text())
+    path = tmp_path / 'archives.json'
+    monkeypatch.setattr(prune.GC, 'PARITY_MANIFEST', str(path))
+    if bad == 'schema':
+        spec['schema'] = True
+    if bad == 'batch':
+        spec['batches'].pop()
+    if bad == 'digest':
+        spec['batches'][1]['all'] = 'f' * 63
+    if bad == 'pmul':
+        del spec['pmul']['worker_union']
+    if bad != 'missing':
+        path.write_text(('{"schema":1,' if bad == 'duplicate' else '{') + json.dumps(spec)[1:])
+    assert run(cache, monkeypatch, '--delete', heads={}, mounts=[]) == 2
+    assert all((cache / 'builds/placement-inputs' / sha(i)).exists() for i in range(1, 9))
+    assert 'archives.json' in (cache / 'cache-gc.log').read_text()
+
+
+def test_parity_rechecked_immediately_before_removal(cache, monkeypatch):
+    spec = json.loads(prune.GC.parity_manifest_text())
+    store = cache / 'builds/placement-inputs'
+    monkeypatch.setattr(prune.GC, 'parity_manifest_text', lambda: json.dumps(spec))
+    original = prune.plan
+
+    def change_manifest(*args):
+        chosen, kept = original(*args)
+        assert sha(4) in names(chosen)
+        spec['batches'][0]['all'] = hashlib.sha256((store / sha(4) / 'INPUTS.json').read_bytes()).hexdigest()
+        return chosen, kept
+
+    monkeypatch.setattr(prune, 'plan', change_manifest)
+    assert run(cache, monkeypatch, '--delete', heads={}, mounts=[]) == 0
+    assert (store / sha(4)).is_dir()
+    assert not (store / sha(3)).exists()

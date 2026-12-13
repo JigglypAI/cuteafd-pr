@@ -9703,3 +9703,33 @@ def test_peerswarm_worktree_item_id_innermost_nested_and_leaked_env_isolation(tm
     for extra in env_cases:
         assert resolve_item(inner_wt, extra) == '', extra
         assert resolve_item(inner_wt_sym, extra) == '', extra
+
+
+def test_remote_parity_references_without_checkout(tmp_path):
+    spec = json.loads(agent.parity_manifest_text())
+    for key, store, name in [('all', 'placement-inputs', 'renamed'), ('v4', 'v4-placement-inputs', 'staging-old')]:
+        raw = json.dumps({'files': {}, 'store': store}).encode()
+        _make_file(tmp_path / 'builds' / store / name / 'INPUTS.json', content=raw)
+        spec['batches'][0][key] = hashlib.sha256(raw).hexdigest()
+
+    bootstrap = mh._REMOTE_BOOTSTRAP.split("ns['run_cli_payload']")[0]
+    envelope = {'script': Path(agent.__file__).read_text(), 'parity_manifest': None}
+    from unittest.mock import patch
+    import io
+    scope = {}
+    with patch.dict(sys.modules), patch.object(sys, 'stdin', io.StringIO(json.dumps(envelope))):
+        exec(bootstrap, scope)
+    ns = scope['ns']
+    with pytest.raises(ns['LivenessError'], match='missing remote'):
+        ns['parity_references']()
+    ns['_remote_parity_manifest'] = json.dumps(spec)
+    ns['PLACEMENT_MIGRATION_FREEZE'] = False  # exercise the planner, preserve descriptor hard protections
+    _, kept, _, _ = ns['_plan_host_filesystem'](
+        tmp_path, now=NOW_TS, cutoff=NOW_TS, keep_newest_placements=0, no_placement_prune=False,
+        open_pr_commits={}, pins=[], surviving_mounts=[], reclaimable_wip_mounts={}, busy_paths={},
+        held_inodes=set(), recent_wip_instances=set(), active_wip_instances=set(), wip_slots_map={},
+        active_refs=[], active_sparkinfer_revs=set(), current_pmul_shas={},
+    )
+    assert {c.kind for c in kept if any(r.startswith('parity archive B') for r in c.reasons)} == {
+        'placement_publication', 'placement_staging',
+    }

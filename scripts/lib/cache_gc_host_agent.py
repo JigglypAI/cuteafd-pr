@@ -677,11 +677,11 @@ def pin_protection_reason(path: Path, pins) -> str:
     return ''
 
 
-def _reject_duplicate_json_keys(pairs):
+def _reject_duplicate_json_keys(pairs, source=PINS_FILE):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise PinError(f'duplicate JSON key {key!r} in {PINS_FILE}')
+            raise PinError(f'duplicate JSON key {key!r} in {source}')
         result[key] = value
     return result
 
@@ -7510,6 +7510,9 @@ def plan(root, days: float, now: float, env: Environment):
     cutoff = now - days * 86400
     chosen, kept = [], []
     revisions, evidence = _sealed_set_references(Path(root) / 'builds')
+    _, parity_revision, parity_pmul = parity_references()
+    revisions.add(parity_revision)
+    evidence.update(parity_pmul)
     for candidate in candidates(root):
         if any(inside(candidate.path, c.path) for c in chosen):
             continue
@@ -7624,6 +7627,14 @@ def collect(root, args, *, now_utc=None) -> int:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
                 continue
             pin_reason = pin_protection_reason(candidate.path, active_pins)
+            if not pin_reason and candidate.path.parent == root / 'builds':
+                try:
+                    _, revision, pmul = parity_references()
+                except LivenessError as error:
+                    return abort_run(root, str(error), before=before, deleted=deleted, total=len(chosen),
+                                     deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
+                                     now_utc=reread_dt)
+                pin_reason = _match_pmul_or_sparkinfer(candidate.path, {revision}, pmul)
             if pin_reason:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=pin_reason))
                 continue
@@ -7763,6 +7774,82 @@ def _read_engine_commit(pub_dir: Path) -> str | None:
         return None
     value = head[start + len(marker):start + len(marker) + 40]
     return value if len(value) == 40 and all(c in '0123456789abcdef' for c in value) else None
+
+
+PARITY_MANIFEST = 'placement-parity-archives.json'
+
+
+def parity_manifest_text() -> str:
+    """Remote agents receive the coordinator's file alongside their source, never from a saved plan."""
+    if '__file__' not in globals():
+        if not isinstance(globals().get('_remote_parity_manifest'), str):
+            raise LivenessError(f'missing remote {PARITY_MANIFEST}')
+        return globals()['_remote_parity_manifest']
+    path = Path(__file__).resolve().parents[1] / 'build' / PARITY_MANIFEST
+    try:
+        with os.fdopen(os.open(path, _LOCK_OPEN_RDONLY_FLAGS), 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('expected regular file')
+            raw = stream.read(PIN_MAX_FILE_BYTES + 1)
+            if len(raw) > PIN_MAX_FILE_BYTES:
+                raise ValueError('oversize manifest')
+            return raw.decode()
+    except (OSError, ValueError) as error:
+        raise LivenessError(f'cannot read {path}: {error}') from error
+
+
+def parity_references():
+    """Validate the two ordered archive pairs and their build dependencies."""
+    def digest(value, length=64):
+        if not isinstance(value, str) or not re.fullmatch(f'[0-9a-f]{{{length}}}', value):
+            raise ValueError(f'invalid {length}-digit digest')
+        return value
+
+    try:
+        spec = json.loads(parity_manifest_text(), object_pairs_hook=functools.partial(
+            _reject_duplicate_json_keys, source=PARITY_MANIFEST))
+        if type(spec['schema']) is not int or spec['schema'] != 1 or len(spec['batches']) != 2:
+            raise ValueError('expected schema 1 and two batches')
+        archives = {}
+        last = 0
+        for row in spec['batches']:
+            batch = row['batch']
+            if type(batch) is not int or batch <= last:
+                raise ValueError('expected increasing positive batch numbers')
+            last = batch
+            for store, key in zip(PLACEMENT_STORES, ('all', 'v4')):
+                archives[store, digest(row[key])] = f'parity archive B{batch} ({key})'
+        if len(archives) != 4:
+            raise ValueError('duplicate archive digest within store')
+        pmul = {digest(spec['pmul'][key]): f'parity archive {key}' for key in ('sm120', 'sm121', 'worker_union')}
+        return archives, digest(spec['revision'], 40), pmul
+    except (KeyError, ValueError, TypeError, RecursionError) as error:
+        raise LivenessError(f'invalid {PARITY_MANIFEST}: {error}') from error
+
+
+def parity_reason(entry: Path, archives, *, staging=False) -> str:
+    """Use the same raw INPUTS.json SHA-256 as replay, independent of directory names."""
+    path = entry / 'INPUTS.json'
+    try:
+        try:
+            fd = os.open(path, _LOCK_OPEN_RDONLY_FLAGS)
+        except FileNotFoundError:
+            if staging:
+                return ''  # incomplete staging directories have no INPUTS.json yet
+            raise
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('expected regular file')
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+            after = path.lstat()
+            if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
+                raise ValueError('changed during scan')
+            return archives.get((entry.parent.name, digest.hexdigest()), '')
+    except (OSError, ValueError) as error:
+        raise LivenessError(f'cannot verify parity archive {path}: {error}') from error
 
 
 def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> tuple[set[str], dict[str, str]]:
@@ -8251,6 +8338,9 @@ def _plan_host_filesystem(
     real_root = real(cache_root)
     builds_dir = real_root / 'builds'
     host_sparkinfer_revs, host_pmul_shas = _sealed_set_references(builds_dir, warnings.append)
+    archives, parity_revision, parity_pmul = parity_references()
+    host_sparkinfer_revs.add(parity_revision)
+    host_pmul_shas.update(parity_pmul)
     host_sparkinfer_revs.update(active_sparkinfer_revs)
     host_pmul_shas.update(current_pmul_shas)
     sealed_commits = _sealed_slot_commits(builds_dir) if _is_real_dir(builds_dir) else {}
@@ -8371,6 +8461,8 @@ def _plan_host_filesystem(
                 )
                 if partial_block_reason:
                     cand.reasons.append(partial_block_reason)
+                if inputs_reason := parity_reason(entry, archives, staging=True):
+                    cand.reasons.append(inputs_reason)
                 if store_invalid_current:
                     cand.reasons.append('invalid_current_symlink_fail_closed')
                 if entry.name == current_target_name:
@@ -8427,6 +8519,8 @@ def _plan_host_filesystem(
                     cand.reasons.append(partial_block_reason)
                 if no_placement_prune:
                     cand.reasons.append('placement_prune_disabled')
+                if inputs_reason := parity_reason(entry, archives):
+                    cand.reasons.append(inputs_reason)
                 if store_invalid_current:
                     cand.reasons.append('invalid_current_symlink_fail_closed')
                 if entry.name == current_target_name:
@@ -10069,6 +10163,12 @@ def run_host_agent(payload: dict) -> dict:
                         return _abort_result(f'invalid evidence pin manifest mid-run: {error}')
 
                     pin_r = _pin_reason_for_path(cand.path, pins)
+                    if not pin_r and cand.kind == 'build':
+                        try:
+                            _, revision, pmul = parity_references()
+                        except LivenessError as error:
+                            return _abort_result(f'parity recheck: {error}')
+                        pin_r = _match_pmul_or_sparkinfer(cand.path, {revision}, pmul)
                     if pin_r:
                         kept_out.append({
                             'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
@@ -10076,7 +10176,12 @@ def run_host_agent(payload: dict) -> dict:
                         })
                         continue
                     if cand.kind in ('placement_staging', 'placement_publication'):
-                        sym_r = _placement_symlink_recheck(cand.path)
+                        try:
+                            archives, _, _ = parity_references()
+                            sym_r = parity_reason(cand.path, archives, staging=cand.kind == 'placement_staging')
+                            sym_r = sym_r or _placement_symlink_recheck(cand.path)
+                        except LivenessError as error:
+                            return _abort_result(f'parity recheck: {error}')
                         if sym_r:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,

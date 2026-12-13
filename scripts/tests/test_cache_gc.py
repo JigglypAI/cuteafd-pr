@@ -1657,3 +1657,18 @@ def test_frozen_usage_warns_below_ten_percent(cache, monkeypatch, free):
     warnings = []
     assert f'free={free}.0%' in gc._frozen_usage(cache, warnings.append)
     assert bool(warnings) == (free < 10)
+
+
+def test_parity_dependencies_outlive_current_and_sealed_sets(cache, monkeypatch):
+    spec = json.loads(gc.parity_manifest_text())
+    builds = cache / 'builds'
+    fork = 'fork-' + spec['revision'][:8]
+    make(builds / fork / 'pin')
+    worker = make(builds / 'renamed/worker/PROGRAMS.json')
+    spec['pmul']['worker_union'] = hashlib.sha256(worker.read_bytes()).hexdigest()
+    monkeypatch.setattr(gc, 'parity_manifest_text', lambda: json.dumps(spec))
+    backdate(builds)
+    selected, kept = chosen(cache)
+    assert 'builds/idle' in selected
+    assert 'sparkinfer' in kept['builds/' + fork]
+    assert 'parity archive worker_union' in kept['builds/renamed']

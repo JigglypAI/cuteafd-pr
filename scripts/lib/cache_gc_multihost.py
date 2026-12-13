@@ -88,9 +88,10 @@ BUILD_CACHE_BLOCKING_RESOURCES = frozenset({
 })
 
 _REMOTE_BOOTSTRAP = (
-    "import json,sys;"
+    "import json,sys,types;"
     "d=json.load(sys.stdin);"
-    "ns={'__name__':'__remote_agent__'};"
+    "mod=types.ModuleType('__remote_agent__');sys.modules[mod.__name__]=mod;"
+    "ns=vars(mod);ns['_remote_parity_manifest']=d['parity_manifest'];"
     "exec(compile(d['script'],'cache_gc_host_agent.py','exec'),ns);"
     "ns['run_cli_payload'](d['payload'])"
 )
@@ -2507,7 +2508,8 @@ def run_remote_host_agent(
     _validate_hostname(host)
     mode = str(payload.get('mode', 'plan'))
     script_text = Path(host_agent.__file__).read_text(encoding='utf-8')
-    envelope = json.dumps({'script': script_text, 'payload': payload})
+    envelope = json.dumps({'script': script_text, 'payload': payload,
+                           'parity_manifest': host_agent.parity_manifest_text()})
     remote_cmd = shlex.join(['python3', '-c', _REMOTE_BOOTSTRAP])
     cmd = [
         ssh_bin,
