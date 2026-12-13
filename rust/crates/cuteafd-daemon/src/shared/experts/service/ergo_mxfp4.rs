@@ -221,6 +221,22 @@ fn sub(parent: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
     })
 }
 
+fn validate_partial_request(
+    reply: Reply,
+    partial_reference: bool,
+    plan: Option<&cuteafd_transport::PartialReplyPlan>,
+    rows: usize,
+) -> Result<()> {
+    ensure!(
+        !partial_reference,
+        "Ergo MXFP4 does not support referenced partial replies (PARTIAL_REFERENCE)"
+    );
+    reply.validate_wire(
+        plan.context("Ergo MXFP4 needs per-expert partial reply")?,
+        rows,
+    )
+}
+
 fn validate_ids(ids: &[i32], rows: usize) -> Result<()> {
     ensure!(ids.len() == rows * TOPK, "Ergo MXFP4 route extent differs");
     for chunk in ids.chunks_exact(TOPK) {
@@ -651,16 +667,8 @@ impl<'w, 'a> Worker<'w, 'a> {
                 && rows <= self.extent.staging_rows as usize,
             "Ergo MXFP4 request exceeds sealed owner extent"
         );
-        ensure!(
-            !request.partial_reference(),
-            "Ergo MXFP4 does not support referenced partial replies"
-        );
-        self.reply.validate_wire(
-            &request
-                .partial_plan()?
-                .context("Ergo MXFP4 needs per-expert partial reply")?,
-            rows,
-        )?;
+        let partial_plan = request.partial_plan()?;
+        validate_partial_request(self.reply, request.partial_reference(), partial_plan.as_ref(), rows)?;
         let bytes = request.plane_bytes()?;
         let prefix = cuteafd_transport::EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         if !prefix.checked_add(bytes).is_some_and(|n| n <= slot.bytes) {
@@ -1243,7 +1251,7 @@ mod tests {
         assert!(worker.complete()?.is_some());
         assert!(worker.complete()?.is_some());
 
-        // 5. Referenced partial replies (PARTIAL_REFERENCE) are refused before staging or launch.
+        // 5. Referenced partial replies (PARTIAL_REFERENCE) are refused at both wire parse and worker validation.
         fixture.record_program_launches(&library)?;
         let ref_rows = 4;
         let ref_descriptors = (0..ref_rows)
@@ -1266,6 +1274,7 @@ mod tests {
                 });
             }
         }
+        let ref_plan = reply_policy.wire(ref_rows)?;
         let raw_ref = ExpertProtocolV2Request::new_bytes(
             16,
             1,
@@ -1276,19 +1285,18 @@ mod tests {
             ref_routes,
             vec![0u8; ref_rows * in_row_stride].into(),
         )?
-        .with_partial_replies(reply_policy.wire(ref_rows)?)?
+        .with_partial_replies(ref_plan.clone())?
         .with_partial_reference()?
         .encode()?;
-        let (in_ref, slot_ref) = alloc_slot(ref_rows * 2)?;
-        let req_ref = BackboneRequest::parse(&raw_ref, 64)?;
-        // SAFETY: test allocations remain live across the rejected call.
-        let err = unsafe {
-            worker.execute_mapped_request(&req_ref, 7, &mut exchange, slot_ref.buffer, Some(in_ref.buffer))
-        }
-        .unwrap_err();
         assert!(
-            err.to_string().contains("referenced partial replies"),
-            "unexpected error for referenced partial reply: {err:#}"
+            BackboneRequest::parse(&raw_ref, 64).is_err(),
+            "BackboneRequest::parse must reject PARTIAL_REFERENCE on native batches"
+        );
+        let worker_err = validate_partial_request(worker.reply, true, Some(&ref_plan), ref_rows)
+            .unwrap_err();
+        assert!(
+            worker_err.to_string().contains("PARTIAL_REFERENCE"),
+            "unexpected error for referenced partial reply: {worker_err:#}"
         );
         assert!(!worker.has_staged(), "rejected referenced request must not stage");
         assert!(

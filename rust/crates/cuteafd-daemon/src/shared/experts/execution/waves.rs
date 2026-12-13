@@ -195,10 +195,14 @@ fn partial_output_row_addresses(
     hidden: usize,
     reference: bool,
 ) -> Result<Vec<u64>> {
-    let layout = plan.layout_with(topk, hidden, reference)?;
+    ensure!(
+        !reference,
+        "merged-wave partial replies do not support PARTIAL_REFERENCE trailers"
+    );
+    let layout = plan.layout_with(topk, hidden, false)?;
     ensure!(output_bytes >= layout.total, "staged mapped row extent is too small");
     let records = cuteafd_transport::partial_region_records(
-        plan.wide, plan.used_regions(), hidden, reference,
+        plan.wide, plan.used_regions(), hidden, false,
     )?;
     let mut cursor = layout.offsets;
     let mut addresses = Vec::with_capacity(plan.regions.len());
@@ -208,6 +212,7 @@ fn partial_output_row_addresses(
         let stride = topk.checked_mul(records[region]).context("partial row stride overflow")?;
         cursor[region] = offset.checked_add(stride).context("partial row cursor overflow")?;
         let address = base.checked_add(offset).context("output row address overflow")?;
+        ensure!(address % 16 == 0, "staged partial output row address must be 16-byte aligned");
         addresses.push(address as u64);
     }
     Ok(addresses)
@@ -624,6 +629,12 @@ mod tests {
             (base + s0) as u64,
             (base + layout.offsets[1] + s1) as u64,
         ]);
+        // PARTIAL_REFERENCE trailers are refused before row-address spacing.
+        let ref_err = partial_output_row_addresses(&mixed, base, layout.total * 2, 8, 8192, true)
+            .unwrap_err();
+        assert!(ref_err.to_string().contains("PARTIAL_REFERENCE"), "unexpected error: {ref_err:#}");
+        // Unaligned output base is refused.
+        assert!(partial_output_row_addresses(&mixed, base + 8, layout.total, 8, 8192, false).is_err());
         Ok(())
     }
 }
