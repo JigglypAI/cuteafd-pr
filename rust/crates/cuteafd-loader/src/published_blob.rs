@@ -7,14 +7,28 @@ fn is_sha256(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A store directory must be a real directory: a symlinked one would resolve a blob name in
+/// some other place.
+fn store_dir(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("store directory {}", dir.display()))?;
+    ensure!(meta.is_dir(), "{} is not a real store directory", dir.display());
+    Ok(())
+}
+
 /// Requires the normal HF snapshot symlink, pointing directly to a regular named blob inside
-/// this model's immutable cache, and returns that blob id. Mutable local copies are refused.
+/// this model's immutable cache, and returns that blob id. Mutable local copies are refused,
+/// and so is a symlinked store directory at or below the model repo or the shared store. The
+/// hub root and its parents are the operator's configured location and may be links (every
+/// host's `~/.cache/huggingface/hub` points at the SparkNest hub).
 /// The contents are not rehashed: the id is the published LFS digest the store filed them under.
 pub(crate) fn published_blob(repo: &Path, file: &Path) -> Result<String> {
     let link = fs::read_link(file).with_context(|| format!("a published blob link is required: {}", file.display()))?;
     let id = link.file_name().and_then(|v| v.to_str()).context("missing published blob digest")?;
     ensure!(link == Path::new("../../blobs").join(id), "snapshot link is not its own model's blob");
-    let blob = repo.join("blobs").join(id);
+    let blobs = repo.join("blobs");
+    store_dir(repo)?;
+    store_dir(&blobs)?;
+    let blob = blobs.join(id);
     let meta = fs::symlink_metadata(&blob).with_context(|| format!("published blob {}", blob.display()))?;
     if !meta.is_file() {
         // SparkNest deduplicates HF LFS names into hub/blobs/xx/content-id. The
@@ -26,8 +40,11 @@ pub(crate) fn published_blob(repo: &Path, file: &Path) -> Result<String> {
         ensure!(is_sha256(key), "invalid SparkNest blob key");
         ensure!(shared == Path::new("../../blobs").join(&key[..2]).join(key),
             "blob link must stay in the shared content store");
-        let backing = repo.parent().context("missing HF hub")?.join("blobs").join(&key[..2]).join(key);
-        let meta = fs::symlink_metadata(backing)?;
+        let shared_store = repo.parent().context("missing HF hub")?.join("blobs");
+        let prefix = shared_store.join(&key[..2]);
+        store_dir(&shared_store)?;
+        store_dir(&prefix)?;
+        let meta = fs::symlink_metadata(prefix.join(key))?;
         ensure!(meta.is_file() && meta.permissions().readonly(), "SparkNest backing must be a read-only file");
     }
     Ok(id.to_owned())
@@ -42,8 +59,7 @@ pub(crate) fn published_payload_sha256(snapshot: &Path, name: &str) -> Result<St
     let repo = snapshots.parent().context("missing model repo directory")?;
     ensure!(snapshots.file_name().is_some_and(|n| n == "snapshots"), "{} is not a published snapshot", snapshot.display());
     for dir in [repo, snapshots, snapshot] {
-        let meta = fs::symlink_metadata(dir)?;
-        ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "{} is not a real cache directory", dir.display());
+        store_dir(dir)?;
     }
     let id = published_blob(repo, &snapshot.join(name))?;
     ensure!(is_sha256(&id), "{name} links to {id}, not a sha256 blob");
@@ -54,6 +70,43 @@ pub(crate) fn published_payload_sha256(snapshot: &Path, name: &str) -> Result<St
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// Review #2656: each store directory redirected elsewhere is refused, although every link
+    /// text and blob name below it is right. A symlinked hub root is the normal host layout.
+    #[test]
+    fn redirected_store_directories_are_refused_but_a_linked_hub_is_not() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let hub = root.path().join("store/hub");
+        let repo = hub.join("models--a--b");
+        let snapshot = repo.join("snapshots/rev");
+        let (oid, key) = ("ab".repeat(32), "cd".repeat(32));
+        fs::create_dir_all(&snapshot)?;
+        fs::create_dir_all(repo.join("blobs"))?;
+        fs::create_dir_all(hub.join("blobs/cd"))?;
+        fs::write(hub.join("blobs/cd").join(&key), b"weights")?;
+        fs::set_permissions(hub.join("blobs/cd").join(&key), fs::Permissions::from_mode(0o444))?;
+        symlink(Path::new("../../blobs/cd").join(&key), repo.join("blobs").join(&oid))?;
+        symlink(Path::new("../../blobs").join(&oid), snapshot.join("shard"))?;
+        assert_eq!(published_payload_sha256(&snapshot, "shard")?, oid);
+
+        let cache = root.path().join("cache-hub");
+        symlink(&hub, &cache)?;
+        let linked = cache.join("models--a--b/snapshots/rev");
+        assert_eq!(published_payload_sha256(&linked, "shard")?, oid, "a symlinked hub root is the operator's choice");
+
+        for dir in [repo.join("blobs"), hub.join("blobs/cd"), hub.join("blobs")] {
+            let away = root.path().join("away");
+            fs::rename(&dir, &away)?;
+            symlink(&away, &dir)?;
+            assert!(snapshot.join("shard").exists() || dir == repo.join("blobs"), "{} still resolves", dir.display());
+            let error = published_payload_sha256(&snapshot, "shard").unwrap_err().to_string();
+            assert!(error.contains("not a real store directory"), "{}: {error}", dir.display());
+            fs::remove_file(&dir)?;
+            fs::rename(&away, &dir)?;
+            assert_eq!(published_payload_sha256(&snapshot, "shard")?, oid);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_the_models_own_immutable_blob_is_an_identity() -> Result<()> {
