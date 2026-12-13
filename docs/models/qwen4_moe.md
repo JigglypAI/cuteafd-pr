@@ -149,10 +149,16 @@ and 2 RTX + 4 Sparks
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
 [FITQ](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
-DFlash2 drafter is not qualified with Spark experts. Spark outputs are not
-byte-exact with RTX-only (TP1 FP32 whole-expert combine vs multi-rank BF16
-partial replies), and generated-row Spark fidelity qualification (#614, #691) is
-still in progress. The K2/K3 quants below
+DFlash2 drafter is not qualified with Spark experts. 1 RTX + 1 Spark (TP1, width
+512) matches 1 RTX local 10/10 byte-exact on greedy C1 prompts and identically on
+standard-v2 generated-row fidelity (MCG decode KL 0.017124 / top-1 95.54%,
+prefill KL 0.016732 / top-1 95.95%). Multi-rank TP2/TP4 Spark layouts round each
+rank's partial reply to BF16 before coordinator reduction, so greedy outputs are
+not byte-exact with TP1 RTX-only, while generated-row fidelity passes within
+noise (MCG TP2 decode KL 0.016743 / top-1 95.40%, prefill KL 0.017118 / top-1
+95.76%; MCG TP4 decode KL 0.017383 / top-1 95.45%, prefill KL 0.017182 / top-1
+95.84%; FITQ `FITQ_PREFILL=int8` TP2 decode KL 0.017060 / top-1 95.37%, prefill
+KL 0.016961 / top-1 95.88%; #691). The K2/K3 quants below
 stay RTX-only: their packages have no Spark layouts yet (#630), and the planner
 and the WIP build scope refuse Spark ranks for them by name.
 
