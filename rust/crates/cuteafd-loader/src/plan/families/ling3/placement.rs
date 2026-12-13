@@ -181,7 +181,7 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     report.sizing_admitted = report.fits && report.placement_supported;
     // A WIP launch runs the layouts `serve-ling3` binds owners for (its startup check refuses the rest).
     let served = gpus == 1 && sparks > 0 && onboarded == 0 && !settings.mtp && !settings.vision
-        && decode_rows <= cache::DECODE_ROWS && settings.replies == Default::default()
+        && decode_rows <= cache::DECODE_ROWS && !settings.replies.can_compress() && !settings.record.is_bms()
         && report.experts.as_ref().is_some_and(|experts| experts.package == super::PACKAGE_EXL3);
     report.native_serving_admitted = report.sizing_admitted && served;
     let notes = vec![

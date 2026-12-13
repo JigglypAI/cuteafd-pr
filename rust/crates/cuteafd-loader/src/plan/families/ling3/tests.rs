@@ -477,6 +477,30 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
         let report = input.plan(&options).unwrap();
         assert!(report.sizing_admitted && !report.wip_launchable(), "{gpus} RTX onboard {onboard} mtp {mtp} vision {vision:?}: {:?}", report.hints);
     }
+    // Serve runs BF16 replies however they were asked for, and neither compressed replies nor BMS records.
+    use cuteafd_core::{spark_reply::{SparkReplyFormat, SparkReplyFormats}, MlaKvLayout};
+    let launchable = |replies, record| {
+        let mut options = cluster(1, 4);
+        options.vision = Off;
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        (layout.spark_reply_formats, layout.mla_kv) = (replies, record);
+        let report = input.plan(&options).unwrap();
+        assert!(report.sizing_admitted, "{replies:?} {record:?}: {:?}", report.hints);
+        report.wip_launchable()
+    };
+    let (bf16, compressed) = (Some(SparkReplyFormat::Bf16), Some(SparkReplyFormat::Fp8));
+    let formats = |prefill, decode| SparkReplyFormats { prefill, decode };
+    for replies in [formats(None, None), formats(bf16, None), formats(None, bf16), formats(bf16, bf16)] {
+        assert!(launchable(replies, MlaKvLayout::Fp8), "{replies:?}");
+    }
+    for replies in [formats(compressed, None), formats(None, compressed)] {
+        assert!(!launchable(replies, MlaKvLayout::Fp8), "{replies:?}");
+    }
+    for record in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+        assert!(!launchable(SparkReplyFormats::default(), record), "{record:?}");
+    }
     // The official FP8 experts have no Spark backend.
     served.experts.as_mut().unwrap().package = super::PACKAGE_FP8.into();
     let refusal = crate::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();

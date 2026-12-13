@@ -729,7 +729,11 @@ def family_scopes(cards, config_reader):
             # world (share/ling3/spark/kit.json), not a generic expert family package.
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
             if count:
-                env['CUTEAFD_WIP_LING3_SPARK_WORLD'] = str(count)
+                # One slot holds one kit, whose banks are cut for one rank count.
+                world = env.setdefault('CUTEAFD_WIP_LING3_SPARK_WORLD', str(count))
+                if world != str(count):
+                    raise ValueError(f'one WIP slot packages Ling class banks for one Spark count, not {world} and {count}; '
+                                     'build a slot per count')
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':

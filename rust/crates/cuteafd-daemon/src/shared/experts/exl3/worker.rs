@@ -235,6 +235,18 @@ impl Exl3Banks {
         ensure!((1..=self.capacity).contains(&rows), Exl3BankError::Rows { rows, capacity: self.capacity });
         self.bindings.get(resident).copied().context("requested EXL3 layer is not resident")
     }
+
+    /// The handshake report: `rows` live rows admitted on the one compiled export, and the
+    /// reduction group its banks (`groups`, one per bank) must share.
+    pub(crate) fn installed_grouping(&self, loaded: cuteafd_transport::worker_selection::WorkerSelection, rank: usize,
+        rows: usize, groups: &[usize]) -> Result<cuteafd_transport::worker_selection::InstalledExpertGrouping> {
+        use cuteafd_transport::worker_selection::{ExpertGroupingSelector, InstalledExpertGrouping, InstalledExpertVariant};
+        let group = *groups.first().context("Ling EXL3 worker has no banks")?;
+        ensure!(groups.iter().all(|&other| other == group), "Ling EXL3 class banks group routes differently");
+        InstalledExpertGrouping::new(loaded, rank, rows,
+            ExpertGroupingSelector::Exl3Fixed { capacity: u32::try_from(self.capacity)? },
+            vec![InstalledExpertVariant::from_queries(self.capacity, |_| Ok(group))?])
+    }
 }
 
 /// EXL3's pinned per-unit route staging as wave-staging route planes.
@@ -561,11 +573,13 @@ impl<'a> Exl3Worker<'a> {
     /// per required bank (no capacity ladder, no ladder reduction plan), each
     /// binding only its own layers, all sharing this worker's stream, inputs
     /// and one workspace holding the union of the banks' named buffers.
-    /// `modules` are the warmed bank modules in `banks.required()` order.
+    /// `modules` are the warmed bank modules in `banks.required()` order. The
+    /// owner admits `rows` live rows; its arena always holds the whole export.
     pub(crate) fn with_banks(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
         banks: &cuteafd_loader::plan::experts::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
-        available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
+        rows: usize, available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
         const CAPACITY: usize = BANK_CAPACITY;
+        ensure!((1..=CAPACITY).contains(&rows), Exl3BankError::Rows { rows, capacity: CAPACITY });
         let layer_ids = Self::resident_layers_for(weights.iter().map(|weight| &weight.layout), true)?;
         let groups = Self::bank_groups(banks, &weights, &layer_ids)?;
         let world = weights[0].layout.world;
@@ -597,8 +611,10 @@ impl<'a> Exl3Worker<'a> {
                 "Ling EXL3 bank {key:?} is not the fixed m{CAPACITY} BF16-output decode export");
             executions.push(execution);
         }
-        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Banks(selection), arena, budget,
-            CAPACITY as u32, input_format, epilogue, false, None)
+        let mut worker = Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Banks(selection), arena,
+            budget, CAPACITY as u32, input_format, epilogue, false, None)?;
+        worker.capacity = rows;
+        Ok(worker)
     }
 
     const BANK_EPILOGUE: Exl3Epilogue = Exl3Epilogue::Sum;
@@ -1005,15 +1021,8 @@ impl<'a> Exl3Worker<'a> {
         use cuteafd_transport::worker_selection::{ExpertGroupingSelector, InstalledExpertGrouping, InstalledExpertVariant};
         let row_policy = match &self.selection {
             Exl3Selection::Ladder { row_policy, .. } => *row_policy,
-            Exl3Selection::Banks(banks) => {
-                // Every class bank is the same fixed brick: one variant, or a refusal.
-                let groups = self.executions.iter().map(Exl3Execution::group_rows).collect::<Vec<_>>();
-                ensure!(groups.windows(2).all(|pair| pair[0] == pair[1]),
-                    "Ling EXL3 class banks group routes differently");
-                let variant = InstalledExpertVariant::from_queries(banks.capacity, |_| Ok(groups[0]))?;
-                return InstalledExpertGrouping::new(loaded, rank, self.capacity, ExpertGroupingSelector::Exl3Nearest,
-                    vec![variant]);
-            }
+            Exl3Selection::Banks(banks) => return banks.installed_grouping(loaded, rank, self.capacity,
+                &self.executions.iter().map(Exl3Execution::group_rows).collect::<Vec<_>>()),
         };
         let variants = self.executions.iter().map(|execution| InstalledExpertVariant::from_queries(
             execution.capacity(), |_| Ok(execution.group_rows()))).collect::<Result<Vec<_>>>()?;

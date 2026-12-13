@@ -261,6 +261,14 @@ def test_wip_build_scope_carries_the_spark_world_and_every_stage_keeps_the_kit()
     assert scopes(4)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
     assert "CUTEAFD_WIP_LING3_SPARK_WORLD" not in scopes(0)
     assert scopes(4)["CUTEAFD_WIP_LING3_AOT"] == scopes(0)["CUTEAFD_WIP_LING3_AOT"] == "ON"
+    # One slot holds one kit: cards of two Spark counts are refused in either order.
+    worlds = lambda *counts: wip_aot_scopes.family_scopes(
+        [dict(card, resolved_values=dict(SPARK_COUNT=str(count), RTX_GPUS="1")) for count in counts], None)
+    for counts in ((2, 4), (4, 2), (0, 4, 2)):
+        with pytest.raises(ValueError, match="one Spark count"):
+            worlds(*counts)
+    for counts in ((4, 4), (0, 4), (4, 0)):
+        assert worlds(*counts)["CUTEAFD_WIP_LING3_SPARK_WORLD"] == "4"
     build = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
     assert '[[ "$role" == expert ]] || ling3_spark_world=""' in build
     assert "native_items+=(ling3)" in build and "find ling3 -type f" in build

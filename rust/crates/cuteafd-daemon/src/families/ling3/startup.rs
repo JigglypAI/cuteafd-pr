@@ -333,6 +333,47 @@ mod tests {
         Ok(())
     }
 
+    /// What every rank's worker answers the launch's own selection with, and the coordinator's checks on it.
+    fn handshake(selection: &cuteafd_transport::worker_selection::WorkerSelection, ranks: usize, layers: &[usize])
+        -> Result<()> {
+        use cuteafd_transport::worker_selection::InstalledExpertGrouping;
+        let owners = &selection.model().context("typed admission")?.executions;
+        let prefill = owners.owners().last().context("prefill owner")?;
+        assert_eq!((prefill.capacity, prefill.compiled), (64, 80), "the handshake reports the prefill owner");
+        let compiled = prefill.compiled as usize;
+        let banks = crate::shared::experts::exl3::worker::Exl3Banks::new(compiled, 4, &[vec![0, 2], vec![1], vec![3]])?;
+        let report = |rank, rows| banks.installed_grouping(selection.clone(), rank, rows, &[64; 3]);
+        let reports = (0..ranks).map(|rank| report(rank, prefill.capacity as usize)).collect::<Result<Vec<_>>>()?;
+        let wire: Vec<InstalledExpertGrouping> = serde_json::from_slice(&serde_json::to_vec(&reports)?)?;
+        assert_eq!(wire, reports);
+        InstalledExpertGrouping::validate_ranks(&wire)?;
+        for (rank, installed) in wire.iter().enumerate() {
+            for &layer in layers { installed.validate_for(selection.identity(), rank, 64, layer..layer + 1)?; }
+            assert!(installed.validate_for(selection.identity(), rank, 65, layers[0]..layers[0] + 1).is_err());
+            for rows in [0, 1, 16, 17, 64] { assert_eq!(installed.group_rows(rows)?, 64, "{rows}"); }
+            assert!(installed.group_rows(65).is_err(), "rows above the admission");
+        }
+        // The export's own 80 rows are not the live capacity this launch admitted.
+        assert!(report(0, compiled).is_err());
+        assert!(banks.installed_grouping(selection.clone(), 0, 64, &[64, 16, 64]).is_err(), "banks group alike");
+        assert!(banks.installed_grouping(selection.clone(), 0, 64, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn class_bank_workers_answer_the_launch_selection() -> Result<()> {
+        use cuteafd_transport::worker_selection::{WorkerIdentity, WorkerSelection};
+        let cfg = super::super::options::tests::config();
+        let (_, resolved) = launch(&[], 4)?;
+        let geometry = cuteafd_core::ExpertGeometry::ling3("once0-v1").map_err(anyhow::Error::msg)?;
+        let (model, _) = spark_request(&cfg, geometry, &resolved, 4, TcpTransportConfig::default().max_frame_bytes)?;
+        let identity: WorkerIdentity = serde_json::from_value(serde_json::json!({ "checkpoint": "0".repeat(64),
+            "geometry": [geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
+            "world": 4 }))?;
+        let layers = cfg.routed_layers();
+        handshake(&WorkerSelection::new(identity, &layers)?.with_model(model)?, 4, &layers)
+    }
+
     /// The whole CPU side of a first launch over the installed K4 package: catalog geometry,
     /// the class banks of four ranks and one solve on 1 RTX 6000 + 4 Sparks.
     #[test]
@@ -363,6 +404,7 @@ mod tests {
             assert_eq!((assignment.slices.len(), assignment.resident_bytes), (68, worker), "rank {}", assignment.rank);
             assert!(worker < 100 * GIB, "rank {} holds {worker} bytes", assignment.rank);
         }
+        handshake(admission.selection_for_test(), 4, &layers)?;
         let mut prefix = args.engine.prefix.clone();
         prefix.resolve_entries(resolved.concurrency);
         let host = (256 * GIB, 200 * GIB);
