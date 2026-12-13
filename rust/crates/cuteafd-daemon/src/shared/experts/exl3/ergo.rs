@@ -380,8 +380,8 @@ impl<'a> ErgoRank<'a> {
             Exl3Route::load(programs, kind, exported(kind.program_name())?)?;
         }
         for &format in formats {
-            let name = Exl3Partial::program_name(format);
-            Exl3Partial::load(programs, format, exported(&name)?)?;
+            let name = Exl3Partial::program_name(format, false)?;
+            Exl3Partial::load(programs, format, false, exported(&name)?)?;
         }
         Ok(())
     }
@@ -439,8 +439,8 @@ impl<'a> ErgoRank<'a> {
             if partials.iter().any(|(f, _)| *f == format) {
                 continue;
             }
-            let compiled = read_capacity(&Exl3Partial::program_name(format))?;
-            partials.push((format, Exl3Partial::load(programs, format, compiled)?));
+            let compiled = read_capacity(&Exl3Partial::program_name(format, false)?)?;
+            partials.push((format, Exl3Partial::load(programs, format, false, compiled)?));
         }
         let largest = *widths.last().context("Ergo rank widths empty")?;
         let extents = exl3_rank_scratch_extents(largest, capacity)?;
@@ -689,6 +689,7 @@ impl<'a> ErgoRank<'a> {
                     ids,
                     expert_map: layer.expert_map,
                     row_map,
+                    q: None,
                     out: output,
                 },
                 stream,

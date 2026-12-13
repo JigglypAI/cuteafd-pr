@@ -23,6 +23,8 @@ def test_worklist(monkeypatch):
     from export_b12x_ergo_aot import programs
 
     for module, symbol in (("ergo_tp", "compile_ergo_tp_combine_aot"),
+                           ("ergo_tp_ref", "compile_ergo_tp_combine_ref_aot"),
+                           ("reply_ref_gather", "compile_reply_ref_gather_aot"),
                            ("ergo_mxfp4", "compile_ergo_mxfp4_partials_aot"),
                            ("ergo_mxfp4_a8", "compile_ergo_mxfp4_a8_partials_aot")):
         mod = ModuleType(f"b12x.integration.cuteafd.{module}")
@@ -40,8 +42,22 @@ def test_worklist(monkeypatch):
             assert compile_() == {"symbol": symbols[params["activations"]], "input_format": role,
                                   "slice_width": params["slice"], "format": params["partial_format"],
                                   "max_rows": 4096}
-    assert {name: compile_()["format"] for name, _, _, compile_ in programs("ergo_tp", 120, 4096)} == {
-        f"combine_{fmt}": RECORDS[fmt] for fmt in FORMATS}
+    tp = {name: (op, params, compile_()) for name, op, params, compile_ in programs("ergo_tp", 120, 4096)}
+    # The existing combines first and unchanged, then the RFC #573 PR5 reply-reference programs.
+    assert list(tp)[:len(FORMATS)] == [f"combine_{fmt}" for fmt in ("bf16", "nvfp4", "fp8", "i8")]
+    assert {name: compile_["format"] for name, (_, _, compile_) in tp.items()
+            if name in {f"combine_{fmt}" for fmt in FORMATS}} == {f"combine_{fmt}": RECORDS[fmt] for fmt in FORMATS}
+    assert tp["combine_i6"] == ("ergo_tp_combine", {"max_rows": 4096, "format": "i6"},
+                                {"symbol": "compile_ergo_tp_combine_aot", "format": "i6"})
+    for fmt in ("i8", "i6"):
+        assert tp[f"combine_{fmt}_ref"] == ("ergo_tp_combine_ref", {"max_rows": 4096, "format": fmt},
+                                            {"symbol": "compile_ergo_tp_combine_ref_aot", "format": fmt,
+                                             "reference": True})
+    assert tp["reply_ref_gather"] == ("reply_ref_gather", {"max_rows": 4096},
+                                      {"symbol": "compile_reply_ref_gather_aot", "max_rows": 4096})
+    # No fp8/nvfp4r reference (not qualified in PR5).
+    assert set(tp) == {f"combine_{fmt}" for fmt in FORMATS} | {
+        "combine_i6", "combine_i8_ref", "combine_i6_ref", "reply_ref_gather"}
     with pytest.raises(ValueError):
         programs("ergo_tp", 121, 4096)
 
@@ -62,7 +78,9 @@ def test_attention_and_exl3_worklists(monkeypatch):
         "integration.cuteafd.rope": ("compile_rope_tables_aot",),
         "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
                                                "compile_ergo_exl3_partial_aot",
+                                               "compile_ergo_exl3_partial_ref_aot",
                                                "compile_ergo_exl3_rot_partial_aot"),
+        "integration.cuteafd.ergo_exl3_down": ("compile_ergo_exl3_down_aot",),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
     }.items():
         mod = ModuleType("b12x." + module)
@@ -89,8 +107,22 @@ def test_attention_and_exl3_worklists(monkeypatch):
             for mode in ("pre", "post"):
                 assert attn[f"norm_{mode}"] == ("compile_ergo_norm_aot", dict(op=mode))
             assert attn["residual_gate"] == ("compile_ergo_residual_gate_aot", {})
-            exl3 = {label: fn() for label, _, _, fn in programs("ergo_exl3", sm, cap)}
-            assert len(exl3) == (18 if sm == 120 else 16)
+            exl3_entries = programs("ergo_exl3", sm, cap)
+            exl3 = {label: fn() for label, _, _, fn in exl3_entries}
+            assert len(exl3) == (18 if sm == 120 else 16) + 3 + len(widths)
+            # Purely additive: the RFC #573 PR5 programs follow every existing entry.
+            assert all(not (label.endswith("_ref") or label.startswith("down_") or label == "partial_i6")
+                       for label, *_ in exl3_entries[:len(exl3_entries) - 3 - len(widths)])
+            assert exl3["partial_i6"] == ("compile_ergo_exl3_partial_aot", dict(format="i6"))
+            for fmt in ("i8", "i6"):
+                assert exl3[f"partial_{fmt}_ref"] == ("compile_ergo_exl3_partial_ref_aot", dict(format=fmt))
+            assert not {"partial_fp8_ref", "partial_nvfp4_ref", "partial_nvfp4r_ref"} & set(exl3)
+            ops = {label: (op, params) for label, op, params, _ in exl3_entries}
+            for width in widths:
+                assert exl3[f"down_{width}"] == ("compile_ergo_exl3_down_aot", dict(width=width, max_rows=256))
+                assert ops[f"down_{width}"] == ("ergo_exl3_down", {"max_rows": 256, "width": width})
+            assert ops["partial_i6"] == ("ergo_exl3_partial", {"max_rows": cap, "format": "i6"})
+            assert ops["partial_i8_ref"] == ("ergo_exl3_partial_ref", {"max_rows": cap, "format": "i8"})
             if sm == 120:
                 for width in (2048,4096):
                     assert exl3[f"grouped_{width}"] == ("compile_ergo_exl3_grouped_aot",dict(width=width,max_rows=cap))
@@ -187,11 +219,28 @@ def _exl3_abi(p):
         assert g["address_table_order"] == ["up_trellis","up_suh","up_svh","down_trellis","down_suh","down_svh"]
         assert set(p["scratch_bytes_at_capacity"]) == {name for name,_ in ptrs[3:-1]}
         scalars = ["rows","cta_limit"]
-    elif op == "ergo_exl3_partial":
+    elif op in ("ergo_exl3_partial", "ergo_exl3_partial_ref"):
+        reference = op == "ergo_exl3_partial_ref"
         ptrs = [("fc2","float32"), ("svh","float16"), ("ids","int32"), ("expert_map","int32"),
-                ("row_map","uint32"), ("out","bfloat16" if g["format"] == "bf16" else "uint8")]
+                ("row_map","uint32"), *((("q","bfloat16"),) if reference else ()),
+                ("out","bfloat16" if g["format"] == "bf16" else "uint8")]
         scalars = ["region_rows", "rows", "local_experts", "experts"]
         assert g["rotated"] is False and g["width"] == 8192 and g["topk"] == 8
+        if reference or g["format"] == "i6":
+            assert g["reference"] is reference and g["format"] in ("i8", "i6")
+            assert g["row_bytes"] == {"i8": 8592, "i6": 6416}[g["format"]]
+            assert g["gain_offset"] == ({"i8": 8576, "i6": 6404}[g["format"]] if reference else None)
+    elif op == "ergo_exl3_down":
+        ptrs = list(zip(("x down_trellis down_suh down_svh down_rotated rotation_table down_scales partial "
+                         "down_accum output").split(),
+                        "float32 uint8 float16 float16 float16 int64 float16 float32 float32 float32".split(),
+                        strict=True))
+        assert g["codebook"] == "mul1" and g["bits"] == 4 and g["multiplier"] == 0x83DCD12D
+        assert g["projections"] == ["down"] and g["identity"] is False and g["max_rows"] == 256
+        assert g["input_dtype"] == "f32" and g["output_dtype"] == "f32"
+        assert g["payload_bytes"] == 8192 * g["width"] // 2
+        assert set(p["scratch_bytes_at_capacity"]) == {name for name, _ in ptrs[4:-1]}
+        scalars = ["rows", "cta_limit"]
     else:
         assert op in ("ergo_exl3_gather", "ergo_exl3_scatter")
         assert g["ingress"] == (op == "ergo_exl3_gather")
@@ -206,8 +255,11 @@ def test_exported_abi():
     if not path:
         pytest.skip("set ERGO_AOT_MANIFEST to a CPU-exported union manifest")
     manifest = json.loads(Path(path).read_text())
-    counts = {"ergo_tp": 3, "ergo_mxfp4": 2 * (6 if manifest["capability"] == [12, 0] else 9),
-              "ergo_attention": 33, "ergo_exl3": 11}
+    # ergo_tp: 4 combines + the RFC #573 PR5 i6 combine, i8/i6 referenced combines and gather.
+    # ergo_exl3: 6 ranks, gather/scatter, 4 + 4 partials + the PR5 i6 partial, i8/i6 referenced
+    # partials and 6 down projections.
+    counts = {"ergo_tp": 8, "ergo_mxfp4": 2 * (6 if manifest["capability"] == [12, 0] else 9),
+              "ergo_attention": 33, "ergo_exl3": 25}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
         producers={"ergo_attention_expert_input_quant","ergo_attention_rope_s128_plain"}
@@ -217,7 +269,7 @@ def test_exported_abi():
         grouped={"ergo_exl3_grouped_2048","ergo_exl3_grouped_4096"}
         if names & grouped:
             assert grouped <= names
-            counts["ergo_exl3"] = 13
+            counts["ergo_exl3"] = 27
     families = set(counts).intersection(manifest["families"])
     assert families
     programs = [p for p in manifest["programs"] if p["family"] in families]
@@ -231,11 +283,21 @@ def test_exported_abi():
             assert (ptrs, scalars) == _attention_abi(p)
         elif p["family"] == "ergo_exl3":
             assert (ptrs, scalars) == _exl3_abi(p)
+        elif p["op"] == "reply_ref_gather":
+            assert ptrs == [("host", "bfloat16"), ("ids", "uint32"), ("staging", "bfloat16")]
+            assert scalars == [(s, "int32") for s in ("rows", "ranks", "layer", "layers", "cta_limit")]
+            assert geometry["max_ranks"] == 16 and geometry["max_ctas"] == 64
+            assert geometry["max_rows"] == p["capacity_rows"] and not p["scratch_bytes_at_capacity"]
         elif p["family"] == "ergo_tp":
+            reference = p["op"] == "ergo_tp_combine_ref"
             assert ptrs == [("rank_regions", "int64"), ("row_map", "uint32"), ("ids", "uint32"),
-                            ("weights", "float32"), ("scale", "float32"), ("out", "bfloat16")]
+                            ("weights", "float32"), ("scale", "float32"),
+                            *((("staging", "bfloat16"),) if reference else ()), ("out", "bfloat16")]
             assert scalars == [(s, "int32") for s in ("ranks", "region_rows", "rows")]
             assert geometry["eps"] == 1e-12 and p["pointers"][4]["shape"] == "[256,8192]"
+            if reference or geometry["format"] == "i6":
+                assert geometry["reference"] is reference
+                assert geometry["row_bytes"] == {"i8": 8592, "i6": 6416}[geometry["format"]]
         else:
             width = geometry["slice"]
             assert ptrs == [("x", "bfloat16" if geometry["input_format"] == "bf16" else "uint8"),

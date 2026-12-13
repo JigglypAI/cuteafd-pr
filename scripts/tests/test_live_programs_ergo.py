@@ -27,9 +27,13 @@ def ergo(monkeypatch):
         "integration.cuteafd.rope": ("compile_rope_tables_aot",),
         "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
                                                "compile_ergo_exl3_partial_aot",
+                                               "compile_ergo_exl3_partial_ref_aot",
                                                "compile_ergo_exl3_rot_partial_aot"),
+        "integration.cuteafd.ergo_exl3_down": ("compile_ergo_exl3_down_aot",),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
         "integration.cuteafd.ergo_tp": ("compile_ergo_tp_combine_aot",),
+        "integration.cuteafd.ergo_tp_ref": ("compile_ergo_tp_combine_ref_aot",),
+        "integration.cuteafd.reply_ref_gather": ("compile_reply_ref_gather_aot",),
         "integration.cuteafd.ergo_mxfp4": ("compile_ergo_mxfp4_partials_aot",),
         "integration.cuteafd.ergo_mxfp4_a8": ("compile_ergo_mxfp4_a8_partials_aot",),
     }.items():
@@ -96,6 +100,13 @@ def test_ergo_twins_cover_every_bucketed_section_program_and_nothing_else(ergo):
     # No Spark worker, rope, FP8 or vocabulary-head twin: those run outside the graphs or have no live route.
     assert not any("rope" in n or "native_attention" in n or "_rank_" in n or "_fp8_w" in n
                    or "gather" in n or "scatter" in n or "partial_" in n for n in by_name)
+    # The RFC #573 coordinator programs (Spark-only i6 combine, referenced combines, staging
+    # gather) are in the worklist and run eagerly: no twin.
+    exact_names = {f"{family}_{suffix}" for family, suffix, *_ in work}
+    reference = {"ergo_tp_combine_i6", "ergo_tp_combine_i8_ref", "ergo_tp_combine_i6_ref",
+                 "ergo_tp_reply_ref_gather"}
+    assert reference <= exact_names
+    assert not {f"{name}_live" for name in reference} & set(by_name)
     exact_by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in work}
     for name, (op, params, factory) in by_name.items():
         base_op, base_params, base_factory = exact_by_name[name.removesuffix("_live")]

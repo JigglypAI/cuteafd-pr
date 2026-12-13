@@ -175,7 +175,7 @@ pub(crate) struct CoordinatorCombine<'a> {
 impl<'a> CoordinatorCombine<'a> {
     pub(crate) fn load(programs: &'a Programs<'a>, reply: Reply) -> Result<Self> {
         Ok(Self {
-            kernel: TpCombine::load(programs, reply.native_format()?)?,
+            kernel: TpCombine::load(programs, reply.native_format()?, false)?,
         })
     }
 
@@ -279,7 +279,7 @@ mod tests {
             ranks: 2, region_rows: rows, rows,
             rank_regions: alloc(2 * 8)?, row_map: alloc(rows * 4)?,
             ids: alloc(rows * TOPK * 4)?, weights: alloc(rows * TOPK * 4)?,
-            scale: alloc(EXPERTS * HIDDEN * 4)?, out: alloc(rows * HIDDEN * 2)?,
+            scale: alloc(EXPERTS * HIDDEN * 4)?, staging: None, out: alloc(rows * HIDDEN * 2)?,
         };
         // SAFETY: the stub's device storage is host memory of at least 256 bytes.
         unsafe { batch.rank_regions.ptr.cast::<u32>().write(READY) };
