@@ -932,9 +932,9 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             timing: None,
             worker_timing: None,
             executions: Vec::new(),
-            row_policy: Exl3RowPolicy::Nearest,
+            selection: Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
+                reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))? },
             input_format: Exl3InputFormat::Fp8K32,
-            reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))?,
             capacity: 16,
             inputs: [
                 DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
@@ -1056,5 +1056,70 @@ fn segments_program_follows_the_workers_ingress() -> Result<()> {
     // An unreadable program stays selected so loading it fails loudly.
     write("e4m3_k32", "fp32")?;
     assert_eq!(selected(Exl3InputFormat::Bf16), Some(program.clone()));
+    Ok(())
+}
+
+fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader::V41Exl3Residency {
+    let slice = cuteafd_loader::families::ling3::routed::LingLayerSlice::new(
+        &crate::shared::experts::ling_banks::tests::official(), layer, world, rank).unwrap();
+    cuteafd_loader::V41Exl3Residency {
+        layer: cuteafd_loader::V41Exl3Layer::Backbone(layer), world, rank,
+        codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false,
+        ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
+        tiers: vec![4, 5], projection_counts: vec![[512; 3], [0; 3]], unit_map: None, buffers: vec![], loads: vec![],
+    }
+}
+
+#[test]
+fn ling_banks_keep_each_rotated_window_and_refuse_unchecked_slices() -> Result<()> {
+    // TP3 rotates 384/512 windows across layers; each stays its own checked shard.
+    let make = || (62..=66).map(|layer| ling_layout(layer, 3, 1)).collect::<Vec<_>>();
+    let layouts = make();
+    assert!(layouts.windows(2).any(|pair| pair[0].intermediate_start != pair[1].intermediate_start
+        || pair[0].intermediate != pair[1].intermediate));
+    assert_eq!(Exl3Worker::resident_layers_for(&layouts, true)?, (62..=66).collect::<Vec<_>>());
+    // A legacy ladder owner never binds Ling layouts.
+    assert!(Exl3Worker::resident_layers(&layouts).is_err());
+    for change in 0..6 {
+        let mut layouts = make();
+        let second = &mut layouts[1];
+        match change {
+            0 => second.intermediate_start += 128,
+            1 => second.intermediate += 128,
+            2 => second.ling_slice = None,
+            3 => second.ling_slice.as_mut().unwrap().layer += 1,
+            4 => second.rank = 2,
+            _ => second.tiers = vec![4],
+        }
+        assert!(Exl3Worker::resident_layers_for(&layouts, true).is_err(), "{change}");
+    }
+    // Ordinary layouts are not Ling class banks.
+    let legacy = [sparse_layout(cuteafd_loader::V41Exl3Layer::Backbone(13))];
+    assert!(Exl3Worker::resident_layers_for(&legacy, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn ling_banks_select_by_layer_at_fixed_m80_and_refuse_wider_sends() -> Result<()> {
+    // Layers 60..=67 on one rank: once0 below 64, post10 from it.
+    let banks = Exl3Banks::new(80, 8, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]])?;
+    let selection = Exl3Selection::Banks(banks);
+    for rows in [1, 16, 64, 65, 80] {
+        assert_eq!(selection.select(3, rows, std::iter::empty())?, (0, 3), "{rows}");
+        assert_eq!(selection.select(4, rows, std::iter::empty())?, (1, 0), "{rows}");
+        assert_eq!(selection.select(7, rows, std::iter::empty())?, (1, 3), "{rows}");
+    }
+    for rows in [0, 81, 128] {
+        let error = selection.select(3, rows, std::iter::empty()).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Exl3BankError::Rows { .. })), "{rows}: {error:#}");
+    }
+    assert!(selection.select(8, 1, std::iter::empty()).is_err());
+    // Interleaved rotated banks keep absolute order and local positions.
+    let interleaved = Exl3Banks::new(80, 5, &[vec![0, 2, 4], vec![1, 3]])?;
+    assert_eq!(interleaved.bindings, [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2)]);
+    for groups in [vec![vec![0, 1], vec![1, 2]], vec![vec![0, 1]], vec![vec![0, 1, 2], vec![]],
+        vec![vec![1, 0], vec![2]], vec![vec![0, 1], vec![2, 3]]] {
+        assert!(Exl3Banks::new(80, 3, &groups).is_err(), "{groups:?}");
+    }
     Ok(())
 }

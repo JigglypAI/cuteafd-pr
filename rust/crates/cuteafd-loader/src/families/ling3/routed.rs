@@ -14,6 +14,19 @@ impl LingRoutedClass {
     pub fn tag(self) -> &'static str {
         match self { Self::Once0 => "once0-v1", Self::Post10 => "post10-v1" }
     }
+
+    pub fn from_tag(tag: &str) -> Result<Self> {
+        match tag {
+            "once0-v1" => Ok(Self::Once0),
+            "post10-v1" => Ok(Self::Post10),
+            _ => anyhow::bail!("unknown Ling routed class {tag:?}"),
+        }
+    }
+
+    /// The class-keyed routed geometry Ling native validation takes explicitly.
+    pub fn expert_geometry(self) -> cuteafd_core::ExpertGeometry {
+        cuteafd_core::ExpertGeometry::ling3(self.tag()).expect("Ling class tags are valid geometry keys")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -46,8 +59,36 @@ impl LingLayerSlice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum LingRoutedFormat { Exl3K45Mul1, Fp8 }
 
+impl LingRoutedFormat {
+    pub fn tag(self) -> &'static str {
+        match self { Self::Exl3K45Mul1 => "exl3-k45-mul1", Self::Fp8 => "fp8" }
+    }
+
+    pub fn from_tag(tag: &str) -> Result<Self> {
+        match tag {
+            "exl3-k45-mul1" => Ok(Self::Exl3K45Mul1),
+            "fp8" => Ok(Self::Fp8),
+            _ => anyhow::bail!("unknown Ling routed format {tag:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum LingRoutedRole { Spark, Rtx }
+
+impl LingRoutedRole {
+    pub fn tag(self) -> &'static str {
+        match self { Self::Spark => "spark", Self::Rtx => "rtx" }
+    }
+
+    pub fn from_tag(tag: &str) -> Result<Self> {
+        match tag {
+            "spark" => Ok(Self::Spark),
+            "rtx" => Ok(Self::Rtx),
+            _ => anyhow::bail!("unknown Ling routed role {tag:?}"),
+        }
+    }
+}
 
 /// Role is part of the binding (wire inputs and native code can differ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -64,6 +105,16 @@ impl LingBankKey {
         Self { role, format, world: slice.world, width: slice.width, class: slice.class }
     }
 
+    /// A key named by a package manifest: transport TP1..8 (RTX TP1..2) and one
+    /// of that world's two whole-H128 shard widths of the 1280 intermediate.
+    pub fn from_parts(role: LingRoutedRole, format: LingRoutedFormat, world: usize, width: usize,
+        class: LingRoutedClass) -> Result<Self> {
+        ensure!((1..=8).contains(&world) && (role != LingRoutedRole::Rtx || world <= 2)
+            && [10 / world * 128, 10usize.div_ceil(world) * 128].contains(&width),
+            "invalid Ling package world/width {role:?} tp{world} w{width}");
+        Ok(Self { role, format, world, width, class })
+    }
+
     pub fn role(self) -> LingRoutedRole { self.role }
     pub fn format(self) -> LingRoutedFormat { self.format }
     pub fn world(self) -> usize { self.world }
@@ -77,8 +128,15 @@ impl LingBankKey {
             LingRoutedFormat::Exl3K45Mul1 => "exl3-ling3-k45-mul1",
             LingRoutedFormat::Fp8 => "fp8-ling3",
         };
-        let role = match self.role { LingRoutedRole::Spark => "spark", LingRoutedRole::Rtx => "rtx" };
-        format!("{root}/{role}/tp{}-w{}-{}", self.world, self.width, self.class.tag())
+        format!("{root}/{}/tp{}-w{}-{}", self.role.tag(), self.world, self.width, self.class.tag())
+    }
+
+    /// The installed bank directory: EXL3 banks hold their fixed m80 export.
+    pub fn artifact_directory(self) -> String {
+        match self.format {
+            LingRoutedFormat::Exl3K45Mul1 => format!("{}/m80", self.directory()),
+            LingRoutedFormat::Fp8 => self.directory(),
+        }
     }
 }
 

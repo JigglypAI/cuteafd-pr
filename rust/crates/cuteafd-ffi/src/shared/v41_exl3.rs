@@ -1,5 +1,6 @@
 //! Owned mixed EXL3 AOT module. Captured graphs and borrowed device buffers must
 //! be released/drained before dropping this owner on its original CUDA thread.
+use super::sealed_library::{ModuleLibrary, SealedLibrary};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
 use std::{ffi::c_void, marker::PhantomData, path::Path, ptr::NonNull, rc::Rc};
@@ -46,6 +47,7 @@ impl V41Exl3Info {
         self.sum_pointers == 0 && self.sum_scalars == 0
     }
 
+    #[cfg(test)]
     fn from_words(words: [u32; 16]) -> Result<Self> {
         Self::from_words_for_geometry(words, cuteafd_core::expert_geometry())
     }
@@ -103,7 +105,7 @@ type Destroy = unsafe extern "C" fn(*mut c_void);
 
 pub struct V41Exl3Kernel {
     // Function addresses and context are only valid while the module is loaded.
-    _library: Library,
+    _library: ModuleLibrary,
     context: NonNull<c_void>,
     info: V41Exl3Info,
     core: Launch,
@@ -120,6 +122,22 @@ impl V41Exl3Kernel {
     /// and destroy graphs referencing this module before dropping it.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self> {
         let library = Library::new(path.as_ref())?;
+        Self::from_module_library(ModuleLibrary::Path(library), cuteafd_core::expert_geometry())
+    }
+
+    /// [`Self::load`] from an authenticated sealed image, retained for the
+    /// module's lifetime. Native info is validated against the explicit
+    /// `geometry` (for Ling, `ExpertGeometry::ling3(class)`), never the
+    /// process-global selection. No pathname is reopened.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::load`].
+    pub unsafe fn from_sealed_library(library: SealedLibrary, geometry: cuteafd_core::ExpertGeometry) -> Result<Self> {
+        Self::from_module_library(ModuleLibrary::Sealed(library), geometry)
+    }
+
+    unsafe fn from_module_library(owner: ModuleLibrary, geometry: cuteafd_core::ExpertGeometry) -> Result<Self> {
+        let library = owner.get();
         let query =
             *library.get::<unsafe extern "C" fn(*mut u32, u32) -> i32>(b"cuteafd_exl3_info")?;
         let create =
@@ -128,7 +146,7 @@ impl V41Exl3Kernel {
         let destroy = *library.get::<Destroy>(b"cuteafd_exl3_destroy")?;
         let mut words = [0; 16];
         ensure!(query(words.as_mut_ptr(), 16) == 0, "EXL3 native info query failed");
-        let info = V41Exl3Info::from_words(words)?;
+        let info = V41Exl3Info::from_words_for_geometry(words, geometry)?;
         let sum = if info.fused_sum() {
             ensure!(library.get::<Launch>(b"cuteafd_exl3_sum").is_err(),
                 "EXL3 fused-sum module exports a top-k sum entry");
@@ -144,7 +162,7 @@ impl V41Exl3Kernel {
         );
         let context = NonNull::new(context).context("EXL3 initialized a null context")?;
         Ok(Self {
-            _library: library,
+            _library: owner,
             context,
             info,
             core,
@@ -229,7 +247,7 @@ fn check_route_initialization(status: i32) -> Result<()> {
 
 /// Native route preparation, owned on the creating CUDA thread/context.
 pub struct V41Exl3Routes {
-    _library: Library,
+    _library: ModuleLibrary,
     context: NonNull<c_void>,
     launch:
         unsafe extern "C" fn(*mut c_void, *const *mut c_void, *const u64, i32, *mut c_void) -> i32,
@@ -241,7 +259,20 @@ impl V41Exl3Routes {
     /// Trusted module only; keep its owning context current and drain streams /
     /// destroy referencing graphs before dropping this handle.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let library = Library::new(path.as_ref())?;
+        Self::from_module_library(ModuleLibrary::Path(Library::new(path.as_ref())?))
+    }
+
+    /// [`Self::load`] from an authenticated sealed image, retained for the
+    /// handle's lifetime. No pathname is reopened.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::load`].
+    pub unsafe fn from_sealed_library(library: SealedLibrary) -> Result<Self> {
+        Self::from_module_library(ModuleLibrary::Sealed(library))
+    }
+
+    unsafe fn from_module_library(owner: ModuleLibrary) -> Result<Self> {
+        let library = owner.get();
         let create = *library
             .get::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(b"cuteafd_exl3_routes_create")?;
         let launch = *library.get(b"cuteafd_exl3_routes_launch")?;
@@ -250,7 +281,7 @@ impl V41Exl3Routes {
         let status = create(&mut context);
         check_route_initialization(status)?;
         Ok(Self {
-            _library: library,
+            _library: owner,
             context: NonNull::new(context).context("null EXL3 route context")?,
             launch,
             destroy,

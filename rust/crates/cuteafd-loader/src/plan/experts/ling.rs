@@ -36,6 +36,11 @@ impl LingRankBanks {
         self.layers.get(&layer)
     }
 
+    /// Every bound absolute layer of this rank, ascending.
+    pub fn layers(&self) -> impl Iterator<Item = (usize, &LingLayerBinding)> + '_ {
+        self.layers.iter().map(|(&layer, binding)| (layer, binding))
+    }
+
     /// Sorted unique keys in bank_index order. A bank can serve several
     /// layers with distinct source offsets.
     pub fn required(&self) -> &[LingBankKey] {
@@ -91,7 +96,8 @@ pub fn checkpoint_ling_bank_recipe(
     ling_bank_recipe(&cfg, format, rtx, spark)
 }
 
-fn ling_bank_recipe(
+/// [`checkpoint_ling_bank_recipe`] over an already parsed config.
+pub fn ling_bank_recipe(
     cfg: &Ling3Config,
     format: LingRoutedFormat,
     rtx: LingHome<'_>,
