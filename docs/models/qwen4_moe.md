@@ -22,7 +22,11 @@ qualification evidence; compact core views are not a serving commitment.
 - Shared projection, prefill, scheduler, prefix-cache and API infrastructure;
   one retained decode slot (64 rows), one prefill wave, distinct retained
   decode and prefill workspaces. Compiled capacities are 64, 128 and 4096
-  rows; available capacity is not a qualified configuration.
+  rows; available capacity is not a qualified configuration. Prefill on
+  `m4096` uses chunked tensor-core GDN (`chunked_min_rows = 64`), so exact
+  prefix-cache restores remain byte-identical at a fixed split point while
+  logits can differ across unaligned prompt split points versus straight
+  prefill.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4` (default `fp8`), forwarded
   as `--gqa-kv-cache`. Every layout admits with its own native record programs
   and record bytes; only FP8 has fidelity evidence.
