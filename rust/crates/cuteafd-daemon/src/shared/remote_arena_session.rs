@@ -981,9 +981,10 @@ pub(crate) struct ReplyRefHostTable<'a> {
     slice_bytes: usize,
 }
 
-// SAFETY: the table exclusively owns its pinned allocation and MR. Shared references only read
-// disjoint rank slices; the NIC writes them only inside `read_reply_ref_tables`, which holds the
-// table mutably and reads a slice only after every READ into it completed.
+// SAFETY: the table exclusively owns its pinned allocation and MR. No method borrows the
+// allocation as a whole: `slice` forms one rank's range from a raw pointer, under its caller's
+// proof that the NIC is done with that range. The NIC writes only inside
+// `read_reply_ref_tables`, which holds the table mutably, into disjoint per-rank ranges.
 unsafe impl Send for ReplyRefHostTable<'_> {}
 unsafe impl Sync for ReplyRefHostTable<'_> {}
 
@@ -1055,12 +1056,6 @@ impl<'a> ReplyRefHostTable<'a> {
         self.device
     }
 
-    /// Rank `rank`'s landed table `[Ls][256][8192]` BF16.
-    pub(crate) fn slice(&self, rank: usize) -> &[u8] {
-        let storage = self.storage.as_ref().expect("live reply-ref host table");
-        &storage.bytes()[rank * self.slice_bytes..(rank + 1) * self.slice_bytes]
-    }
-
     pub(crate) fn bytes(&self) -> usize {
         self.ranks * self.slice_bytes
     }
@@ -1088,8 +1083,15 @@ impl ReplyRefLanding for ReplyRefHostTable<'_> {
     fn slice_bytes(&self) -> usize {
         self.slice_bytes
     }
-    fn slice(&self, rank: usize) -> &[u8] {
-        ReplyRefHostTable::slice(self, rank)
+    /// `[Ls][256][8192]` BF16.
+    unsafe fn slice(&self, rank: usize) -> &[u8] {
+        assert!(rank < self.ranks, "reply-ref rank {rank} outside {}", self.ranks);
+        let storage = self.storage.as_ref().expect("live reply-ref host table");
+        // SAFETY: `ranks * slice_bytes` bytes are allocated; the caller proves this rank's
+        // range is quiescent.
+        unsafe {
+            std::slice::from_raw_parts(storage.buffer.ptr.cast::<u8>().add(rank * self.slice_bytes), self.slice_bytes)
+        }
     }
 }
 
@@ -2670,7 +2672,8 @@ mod tests {
         assert_eq!(digests.len(), world);
         for rank in 0..world {
             assert_eq!(digests[rank].rank, rank);
-            assert!(landing.slice(rank) == tables[rank].as_slice());
+            // SAFETY: the read returned, so no READ is outstanding.
+            assert!(unsafe { landing.slice(rank) } == tables[rank].as_slice());
         }
         fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);
         assert_eq!(fabric.live_remote_mr_count(), 0);

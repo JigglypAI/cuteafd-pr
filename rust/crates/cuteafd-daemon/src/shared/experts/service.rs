@@ -445,11 +445,30 @@ struct SparkAdmissionBudget {
     headroom: usize,
     /// Execution workspace plus serving I/O: everything but the arena and headroom.
     serve_owners: usize,
+    /// Held above the resident weights by a startup step after they are loaded, when the
+    /// loader's own staging is gone (the Ergo reply-direction derivation); zero otherwise.
+    startup_owners: usize,
     load_peak: usize,
     serve_peak: usize,
 }
 
 impl SparkAdmissionBudget {
+    /// Adds the Ergo reply-direction owners (RFC #573 C6): `steady` stays resident while
+    /// serving, `load` is everything the derivation holds above the weights.
+    fn with_reply_ref(mut self, resident: usize, steady: usize, load: usize) -> Result<Self> {
+        self.serve_owners = self.serve_owners.checked_add(steady).context("Spark serve owners overflow")?;
+        self.startup_owners = load;
+        self.load_peak = self.load_peak.max(self.startup_peak_for(resident, self.headroom)?);
+        self.serve_peak = self.serve_peak_for(resident, self.headroom)?;
+        Ok(self)
+    }
+
+    /// The peak of the post-load startup step over `resident`, with that arena's headroom.
+    fn startup_peak_for(&self, resident: usize, headroom: usize) -> Result<usize> {
+        resident.checked_add(self.startup_owners).and_then(|bytes| bytes.checked_add(headroom))
+            .context("Spark startup peak overflow")
+    }
+
     /// The same serving owners over the arena a push plan actually lands,
     /// with that arena's own driver headroom.
     fn serve_peak_for(&self, resident: usize, headroom: usize) -> Result<usize> {
@@ -631,7 +650,7 @@ fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
         .and_then(|bytes| bytes.checked_add(headroom))
         .context("Spark serve peak overflow")?;
     Ok(SparkAdmissionBudget { exchange, row_indices, endpoint_staging, rings, headroom, serve_owners,
-        load_peak, serve_peak })
+        startup_owners: 0, load_peak, serve_peak })
 }
 
 /// Startup/load/serve-milestone memory diagnostics: the actual CUDA free/total

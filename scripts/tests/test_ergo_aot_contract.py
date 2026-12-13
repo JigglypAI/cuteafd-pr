@@ -109,20 +109,22 @@ def test_attention_and_exl3_worklists(monkeypatch):
             assert attn["residual_gate"] == ("compile_ergo_residual_gate_aot", {})
             exl3_entries = programs("ergo_exl3", sm, cap)
             exl3 = {label: fn() for label, _, _, fn in exl3_entries}
-            assert len(exl3) == (18 if sm == 120 else 16) + 3 + len(widths)
-            # Purely additive: the RFC #573 PR5 programs follow every existing entry.
+            # The RFC #573 PR5 writers and down programs are Spark-only and follow every existing entry.
+            added = 3 + len(widths) if sm == 121 else 0
+            assert len(exl3) == (18 if sm == 120 else 16) + added
             assert all(not (label.endswith("_ref") or label.startswith("down_") or label == "partial_i6")
-                       for label, *_ in exl3_entries[:len(exl3_entries) - 3 - len(widths)])
-            assert exl3["partial_i6"] == ("compile_ergo_exl3_partial_aot", dict(format="i6"))
-            for fmt in ("i8", "i6"):
-                assert exl3[f"partial_{fmt}_ref"] == ("compile_ergo_exl3_partial_ref_aot", dict(format=fmt))
-            assert not {"partial_fp8_ref", "partial_nvfp4_ref", "partial_nvfp4r_ref"} & set(exl3)
+                       for label, *_ in exl3_entries[:len(exl3_entries) - added])
             ops = {label: (op, params) for label, op, params, _ in exl3_entries}
-            for width in widths:
-                assert exl3[f"down_{width}"] == ("compile_ergo_exl3_down_aot", dict(width=width, max_rows=256))
-                assert ops[f"down_{width}"] == ("ergo_exl3_down", {"max_rows": 256, "width": width})
-            assert ops["partial_i6"] == ("ergo_exl3_partial", {"max_rows": cap, "format": "i6"})
-            assert ops["partial_i8_ref"] == ("ergo_exl3_partial_ref", {"max_rows": cap, "format": "i8"})
+            if sm == 121:
+                assert exl3["partial_i6"] == ("compile_ergo_exl3_partial_aot", dict(format="i6"))
+                for fmt in ("i8", "i6"):
+                    assert exl3[f"partial_{fmt}_ref"] == ("compile_ergo_exl3_partial_ref_aot", dict(format=fmt))
+                assert not {"partial_fp8_ref", "partial_nvfp4_ref", "partial_nvfp4r_ref"} & set(exl3)
+                for width in widths:
+                    assert exl3[f"down_{width}"] == ("compile_ergo_exl3_down_aot", dict(width=width, max_rows=256))
+                    assert ops[f"down_{width}"] == ("ergo_exl3_down", {"max_rows": 256, "width": width})
+                assert ops["partial_i6"] == ("ergo_exl3_partial", {"max_rows": cap, "format": "i6"})
+                assert ops["partial_i8_ref"] == ("ergo_exl3_partial_ref", {"max_rows": cap, "format": "i8"})
             if sm == 120:
                 for width in (2048,4096):
                     assert exl3[f"grouped_{width}"] == ("compile_ergo_exl3_grouped_aot",dict(width=width,max_rows=cap))

@@ -1005,8 +1005,20 @@ pub(super) fn load_exl3<'a>(
     let staging = plans.iter().map(|p| p.device_staging_bytes).max().unwrap_or(0);
     let pinned = plans.iter().map(|p| p.pinned_host_bytes).max().unwrap_or(0);
     let scratch = plans.iter().map(|p| p.read_scratch_bytes).max().unwrap_or(0);
-    let peak = spark_admission_budget(config, resident, staging, pinned, scratch, workspace)?;
+    // The reply directions are derived after the weights are resident (RFC #573 C6); charge
+    // them here, from the planner's own owners, before anything is allocated.
+    let reply_ref = if ergo {
+        cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(config.ergo_replies()?, config.world)?
+    } else { None };
+    let reply_ref = reply_ref.map(|owners| -> Result<(usize, usize)> {
+        let served = layers.len() as u64;
+        Ok((usize::try_from(owners.q(served)?)?, usize::try_from(owners.spark_load(served)?)?))
+    }).transpose()?.unwrap_or_default();
+    let admit = |resident: usize| spark_admission_budget(config, resident, staging, pinned, scratch, workspace)?
+        .with_reply_ref(resident, reply_ref.0, reply_ref.1);
+    let peak = admit(resident)?;
     tracing::info!(rank=config.rank, resident_bytes=resident, device_staging_bytes=staging,
+        reply_ref_steady_bytes=reply_ref.0, reply_ref_load_bytes=reply_ref.1,
         pinned_host_bytes=pinned, read_scratch_bytes=scratch, load_peak_bytes=peak.load_peak,
         serve_peak_bytes=peak.serve_peak, "EXL3 Spark admitted loader peak");
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
@@ -1021,7 +1033,7 @@ pub(super) fn load_exl3<'a>(
     let layout = super::super::weight_layout::layout(device.id, "exl3",
         super::super::exl3::regions(catalog,
             layers.iter().map(|&layer| config.exl3_selection(layer)).collect::<Result<Vec<_>>>()?)?)?;
-    let peak = spark_admission_budget(config, layout.bytes(), staging, pinned, scratch, workspace)?;
+    let peak = admit(layout.bytes())?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "physical expert arena startup peak exceeds configured device budget");
     admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;

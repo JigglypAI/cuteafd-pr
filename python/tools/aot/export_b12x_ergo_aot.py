@@ -167,7 +167,9 @@ def programs(family, capability, max_rows):
                             {"max_rows": max_rows, "width": width},
                             partial(compile_ergo_exl3_grouped_aot, width=width, max_rows=max_rows))
                            for width in LOCAL_WIDTHS)
-        return entries + _exl3_reply_reference(max_rows)
+        # Only a Spark worker writes these records and derives directions; RTX-hosted experts
+        # run the grouped programs above.
+        return entries + (_exl3_reply_reference(max_rows) if capability == 121 else [])
     if family == "ergo_tp" and capability == 120:
         from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
 

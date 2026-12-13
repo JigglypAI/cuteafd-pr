@@ -1,4 +1,5 @@
 mod expert_reader;
+mod published_blob;
 pub use expert_reader::{EXPERT_READ_WINDOW_BYTES, EXPERT_READ_LANES, EXL3_READ_BANKS, EXL3_READ_SCRATCH_FACTOR};
 pub mod kda;
 pub mod families;

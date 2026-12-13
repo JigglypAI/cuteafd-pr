@@ -611,6 +611,8 @@ pub struct ReplyRefOwners {
     /// The widest Spark rank's intermediate slice (`owner_bytes`' EXL3 width): the sidecar
     /// mean slice `m_h[U_r]` each rank reads at load.
     pub max_rank_width: u64,
+    /// The unsliced routed intermediate width of the sidecar's means.
+    pub intermediate: u64,
 }
 
 impl ReplyRefOwners {
@@ -629,13 +631,24 @@ impl ReplyRefOwners {
 
     pub fn new(cfg: &ErgoConfig, phases: crate::families::ergo::replies::ErgoPhases,
         spark_ranks: usize, waves: u64) -> Result<Option<Self>> {
+        Self::of(cfg.moe_intermediate, cfg.hidden, cfg.experts, phases, spark_ranks, waves)
+    }
+
+    /// The same owners as a Spark worker of `world` ranks sizes them, for its live admission.
+    pub fn worker(phases: crate::families::ergo::replies::ErgoPhases, world: usize) -> Result<Option<Self>> {
+        let g = cuteafd_core::ExpertGeometry::ERGO;
+        Self::of(g.intermediate as usize, g.hidden as usize, g.experts as usize, phases, world, 0)
+    }
+
+    fn of(intermediate: usize, hidden: usize, experts: usize, phases: crate::families::ergo::replies::ErgoPhases,
+        spark_ranks: usize, waves: u64) -> Result<Option<Self>> {
         if !phases.reference() || spark_ranks == 0 {
             return Ok(None);
         }
         ensure!((1..=8).contains(&spark_ranks), "Ergo Spark world {spark_ranks} outside 1..=8");
-        let width = (cfg.moe_intermediate / 128).div_ceil(spark_ranks) * 128;
-        Ok(Some(Self { ranks: spark_ranks as u64, waves, hidden: cfg.hidden as u64, experts: cfg.experts as u64,
-            max_rank_width: width as u64 }))
+        let width = (intermediate / 128).div_ceil(spark_ranks) * 128;
+        Ok(Some(Self { ranks: spark_ranks as u64, waves, hidden: hidden as u64, experts: experts as u64,
+            max_rank_width: width as u64, intermediate: intermediate as u64 }))
     }
 
     /// One BF16 direction per expert of `layers` layers on one rank.
@@ -664,10 +677,28 @@ impl ReplyRefOwners {
         self.q(layers)?.checked_next_multiple_of(Self::ARENA_ALIGN).context("Ergo reply-ref arena overflow")
     }
 
-    /// `Ls x 256 x max_rank_width x 4` B of F32 means.
+    /// `Ls x 256 x max_rank_width x 4` B of F32 means, and never less than the buffers the
+    /// layer-at-a-time derivation holds (which do not shrink with `Ls`).
     pub fn mean_slice(&self, layers: u64) -> Result<u64> {
-        layers.checked_mul(self.experts).and_then(|n| n.checked_mul(self.max_rank_width))
-            .and_then(|n| n.checked_mul(4)).context("Ergo reply-ref mean slice overflow")
+        let slice = layers.checked_mul(self.experts).and_then(|n| n.checked_mul(self.max_rank_width))
+            .and_then(|n| n.checked_mul(4)).context("Ergo reply-ref mean slice overflow")?;
+        Ok(slice.max(self.derivation()?))
+    }
+
+    /// The derivation's live buffers for one layer: on the device the down inputs, outputs and
+    /// one-row scratch; on the host the layer's means (read, split and converted), the inputs,
+    /// the outputs and the BF16 directions.
+    fn derivation(&self) -> Result<u64> {
+        let scratch = cuteafd_ffi::ergo::exl3_down_workspace(&[usize::try_from(self.max_rank_width)?], 1)?.1 as u64;
+        let per_expert = 2 * 4 * self.max_rank_width + (2 * 4 + 2) * self.hidden + 3 * 4 * self.intermediate;
+        self.experts.checked_mul(per_expert).and_then(|n| n.checked_add(scratch))
+            .context("Ergo reply-ref derivation overflow")
+    }
+
+    /// What one Spark holds above its resident weights while it derives its directions.
+    pub fn spark_load(&self, layers: u64) -> Result<u64> {
+        self.q(layers)?.checked_add(self.arena(layers)?).and_then(|n| n.checked_add(self.mean_slice(layers).ok()?))
+            .context("Ergo reply-ref load peak overflow")
     }
 }
 

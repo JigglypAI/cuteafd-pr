@@ -21,10 +21,22 @@ use std::{
 /// The identity mode of a verified, immutable snapshot (RFC #573 R3 section 6).
 pub const IDENTITY_CONTENT_ADDRESSED: &str = "content-addressed";
 
-#[derive(Debug, Clone)]
+/// One tensor's validated position in the sidecar file.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Extent {
-    offset: u64,
+    /// Absolute file offset.
+    start: u64,
     bytes: u64,
+}
+
+impl Extent {
+    /// The file extent of header `data_offsets`, or `None` unless they span exactly `bytes`
+    /// inside the file.
+    fn checked(data_start: u64, offsets: &[u64], bytes: u64, file_bytes: u64) -> Option<Self> {
+        let &[first, last] = offsets else { return None };
+        (last.checked_sub(first)? == bytes && data_start.checked_add(last)? <= file_bytes)
+            .then_some(Self { start: data_start.checked_add(first)?, bytes })
+    }
 }
 
 /// An opened, verified sidecar.
@@ -32,7 +44,6 @@ struct Extent {
 pub struct Sidecar {
     path: PathBuf,
     entry: ReplyRef,
-    data_start: u64,
     tensors: BTreeMap<String, Extent>,
 }
 
@@ -103,16 +114,16 @@ impl Sidecar {
                     format!("reply_ref sidecar lacks {name}")))?;
                 let actual_shape: Vec<usize> = serde_json::from_value(tensor["shape"].clone()).unwrap_or_default();
                 let offsets: Vec<u64> = serde_json::from_value(tensor["data_offsets"].clone()).unwrap_or_default();
-                let bytes = shape.iter().product::<usize>() as u64 * 4;
-                if tensor["dtype"] != dtype || actual_shape != shape || offsets.len() != 2
-                    || offsets[1].checked_sub(offsets[0]) != Some(bytes) || data_start + offsets[1] > file_bytes {
+                let extent = shape.iter().try_fold(4u64, |bytes, &n| bytes.checked_mul(n as u64))
+                    .and_then(|bytes| Extent::checked(data_start, &offsets, bytes, file_bytes));
+                let Some(extent) = extent.filter(|_| tensor["dtype"] == dtype && actual_shape == shape) else {
                     return Err(refuse(Refusal::SidecarDigest, format!("reply_ref sidecar tensor {name} differs from \
                         {dtype} {shape:?} (dtype {}, shape {actual_shape:?}, offsets {offsets:?})", tensor["dtype"])));
-                }
-                tensors.insert(name, Extent { offset: offsets[0], bytes });
+                };
+                tensors.insert(name, extent);
             }
         }
-        Ok(Self { path, entry: entry.clone(), data_start, tensors })
+        Ok(Self { path, entry: entry.clone(), tensors })
     }
 
     pub fn entry(&self) -> &ReplyRef { &self.entry }
@@ -120,7 +131,7 @@ impl Sidecar {
     fn read(&self, name: &str) -> Result<Vec<u8>> {
         let extent = self.tensors.get(name).with_context(|| format!("reply_ref sidecar has no {name}"))?;
         let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.data_start + extent.offset))?;
+        file.seek(SeekFrom::Start(extent.start))?;
         let mut bytes = vec![0u8; extent.bytes as usize];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
@@ -165,8 +176,8 @@ impl LayerMeans {
 }
 
 /// The content-addressed identity of the expert shards holding `layers`' routed down
-/// projections: each shard must resolve, through the snapshot's symlink, to a blob named by
-/// its 64-hex LFS sha256 oid (the HF and SparkNest cache layout). The digest binds the view
+/// projections: each shard must be a published blob of this snapshot's own immutable store,
+/// named by its LFS sha256 oid ([`crate::published_blob`], the HF and SparkNest cache layout). The digest binds the view
 /// fingerprint, the snapshot revision directory name, the EXL3 codebook and every
 /// `(shard, oid)` in name order. A local or mutable snapshot raises `IdentityUnverified`.
 pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) -> Result<String> {
@@ -188,13 +199,9 @@ pub fn weight_identity(view: &CheckpointView, layers: &[usize], codebook: &str) 
         hash.update([0]);
     }
     for shard in &shards {
-        let target = std::fs::read_link(snapshot.join(shard)).map_err(|e| refuse(Refusal::IdentityUnverified,
-            format!("{shard} is not a content-addressed snapshot link: {e}")))?;
-        let oid = target.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-            return Err(refuse(Refusal::IdentityUnverified, format!("{shard} links to {target:?}, not a sha256 blob")));
-        }
-        for part in [shard.as_str(), oid] {
+        let oid = crate::published_blob::published_payload_sha256(snapshot, shard)
+            .map_err(|e| refuse(Refusal::IdentityUnverified, format!("{shard}: {e:#}")))?;
+        for part in [shard.as_str(), oid.as_str()] {
             hash.update(part.as_bytes());
             hash.update([0]);
         }
@@ -283,6 +290,16 @@ mod tests {
         // A threshold above i32::MAX must not wrap negative and admit every expert.
         assert_eq!(means.sparse(u32::MAX), vec![0, 1]);
         Ok(())
+    }
+
+    /// Header offsets are untrusted: an extent that wraps, inverts or leaves the file is refused.
+    #[test]
+    fn sidecar_extents_are_checked() {
+        assert_eq!(Extent::checked(100, &[8, 24], 16, 124), Some(Extent { start: 108, bytes: 16 }));
+        for (offsets, file) in [(vec![8, 24], 123), (vec![24, 8], 1000), (vec![8, 25], 1000), (vec![8], 1000),
+            (vec![u64::MAX - 16, u64::MAX], 1000)] {
+            assert_eq!(Extent::checked(100, &offsets, 16, file), None, "{offsets:?} in {file}");
+        }
     }
 
     /// Linearity of the unit split: concatenating every rank's input over a world recovers

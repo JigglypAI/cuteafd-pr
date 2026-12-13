@@ -2476,8 +2476,11 @@ fn read_one_reply_ref_rank<B: RemoteArenaBackend, L: ReplyRefLanding + ?Sized>(
         let drained = rank.engine.fail_and_drain("reply-ref RDMA_READ timed out");
         return Err(read_err(format!("RDMA_READ timed out after {timeout:?}: {drained}")));
     }
+    // SAFETY: the one transfer into this rank's slice completed above, and nothing posts into
+    // it again; the other ranks' threads only write their own disjoint slices.
+    let landed = unsafe { landing.slice(rank.rank) };
     rank.digest
-        .verify_table_bytes(landing.slice(rank.rank))
+        .verify_table_bytes(landed)
         .map_err(|source| RemoteArenaControlError::ReplyRefDigest {
             rank: rank.rank,
             source,
@@ -2545,8 +2548,13 @@ pub trait ReplyRefLanding {
     fn local_region(&self) -> u32;
     fn ranks(&self) -> usize;
     fn slice_bytes(&self) -> usize;
-    /// Rank `rank`'s landed slice. Read only after every READ into it completed.
-    fn slice(&self, rank: usize) -> &[u8];
+    /// Rank `rank`'s landed slice. Implementations form it from a raw pointer, never by
+    /// borrowing the whole landing: the NIC may still be writing the other ranks' slices.
+    ///
+    /// # Safety
+    /// Every READ into this rank's slice has completed or was proven drained, and none is
+    /// posted into it while the returned borrow lives. Slices of different ranks are disjoint.
+    unsafe fn slice(&self, rank: usize) -> &[u8];
 }
 
 /// Coordinator-side cluster client executing parallel two-phase RemoteArena control handshakes.
@@ -4935,8 +4943,10 @@ pub mod test_fabric {
         fn slice_bytes(&self) -> usize {
             self.slice_bytes
         }
-        fn slice(&self, rank: usize) -> &[u8] {
-            &self.buffer.as_slice()[rank * self.slice_bytes..(rank + 1) * self.slice_bytes]
+        unsafe fn slice(&self, rank: usize) -> &[u8] {
+            assert!(rank < self.ranks);
+            // SAFETY: in bounds of the live buffer; the caller proves this slice is quiescent.
+            unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().add(rank * self.slice_bytes), self.slice_bytes) }
         }
     }
 
@@ -7685,7 +7695,8 @@ mod tests {
             .expect("reply-ref startup read");
         assert_eq!(received, cluster.digests);
         for rank in 0..3 {
-            assert!(landing.slice(rank) == cluster.tables[rank].as_slice(), "rank {rank} slice");
+            // SAFETY: the read returned, so no READ is outstanding.
+            assert!(unsafe { landing.slice(rank) } == cluster.tables[rank].as_slice(), "rank {rank} slice");
         }
         // Every Spark registration was REMOTE_READ-only.
         let history = cluster.fabric.responder_register_history();
@@ -7737,7 +7748,8 @@ mod tests {
             other => panic!("expected weight_identity mismatch on rank 1, got {other}"),
         }
         // Nothing was read: the mismatch is caught from the Ready digests.
-        assert!(landing.slice(0).iter().all(|&b| b == 0));
+        // SAFETY: the read returned, so no READ is outstanding.
+        assert!(unsafe { landing.slice(0) }.iter().all(|&b| b == 0));
         cluster.assert_released();
     }
 
