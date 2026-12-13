@@ -1664,8 +1664,18 @@ fn worker_hosts(config: &HashMap<String, String>) -> impl Iterator<Item = &Strin
 /// Rotate before launch, never during teardown: a cancellation can repeat teardown
 /// and the second attempt must not erase a complete log from the first one.
 fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<()> {
+    let generation = uuid::Uuid::new_v4().simple();
     for host in worker_hosts(config) {
         let path = base.with_extension(format!("{host}.log"));
+        // Archive even when the preceding run produced no complete log.
+        for suffix in ["previous", "partial-1", "partial-2"] {
+            let old = path.with_extension(format!("log.{suffix}"));
+            let archive = path.with_extension(format!("log.archive-{generation}.{suffix}"));
+            match std::fs::rename(old, archive) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
         match std::fs::rename(&path, path.with_extension("log.previous")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
@@ -1680,6 +1690,9 @@ fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<(
 fn collect_worker_log(path: &Path, deadline: Option<Instant>, logs: impl Fn() -> Command) -> Result<()> {
     let mut errors = Vec::new();
     for attempt in 1..=2 {
+        if path.is_file() {
+            return Ok(()); // Another teardown already published this launch's log.
+        }
         if attempt == 2 && deadline.is_some_and(|end| {
             end.saturating_duration_since(Instant::now()) < Duration::from_secs(LOGS_S + STOP_S + RM_S + 5 + 2 * KILL_AFTER_S)
         }) {
@@ -1693,10 +1706,19 @@ fn collect_worker_log(path: &Path, deadline: Option<Instant>, logs: impl Fn() ->
             return Ok(());
         }
         if bytes != 0 {
-            file.persist(path.with_extension(format!("log.partial-{attempt}")))?;
+            let partial = path.with_extension(format!("log.partial-{attempt}"));
+            if let Err(error) = file.persist_noclobber(partial) {
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+                // A repeated teardown cannot overwrite an earlier interrupted transfer.
+                let id = uuid::Uuid::new_v4().simple();
+                error.file.persist(path.with_extension(format!("log.archive-{id}.partial-{attempt}")))?;
+            }
         }
         errors.push(format!("attempt {attempt}: {status:?}, {bytes} bytes"));
     }
+    if path.is_file() { return Ok(()); }
     bail!("{}", errors.join(", "))
 }
 
@@ -3131,7 +3153,7 @@ while True:
 
     #[test]
     fn worker_logs_retry_empty_or_interrupted_transfer_without_duplicate_records() {
-        for first in ["exit 0", "echo partial; exit 255"] {
+        for first in ["exit 0", "exit 255", "spawn-error", "echo partial; exit 255"] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("entry.kiwi.log");
             let calls = std::cell::Cell::new(0);
@@ -3139,12 +3161,51 @@ while True:
                 let mut cmd = Command::new("sh");
                 let call = calls.get();
                 calls.set(call + 1);
+                if call == 0 && first == "spawn-error" {
+                    return Command::new(root.path().join("missing-ssh"));
+                }
                 cmd.args(["-c", if call == 0 { first } else { "echo complete >&2" }]);
                 cmd
             }).unwrap();
             assert_eq!(calls.get(), 2);
+            collect_worker_log(&path, None, || panic!("recaptured after successful teardown")).unwrap();
+            let partial = path.with_extension("log.partial-1");
+            if first.starts_with("echo") {
+                assert_eq!(std::fs::read_to_string(partial).unwrap(), "partial\n");
+            } else {
+                assert!(!partial.exists());
+            }
             assert_eq!(std::fs::read_to_string(path).unwrap(), "complete\n");
         }
+    }
+
+    #[test]
+    fn worker_log_rotation_archives_stale_evidence_after_failed_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let config = HashMap::from([("SPARK_COUNT".into(), "1".into()), ("SPARK_0_HOST".into(), "kiwi".into())]);
+        let base = root.path().join("entry.log");
+        let path = base.with_extension("kiwi.log");
+        std::fs::write(path.with_extension("log.previous"), "old complete").unwrap();
+        for message in ["interrupted transfer", "container gone"] {
+            collect_worker_log(&path, None, || {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", r#"echo "$1"; exit 1"#, "sh", message]);
+                cmd
+            }).unwrap_err();
+            for attempt in 1..=2 {
+                let partial = path.with_extension(format!("log.partial-{attempt}"));
+                assert_eq!(std::fs::read_to_string(partial).unwrap(), "interrupted transfer\n");
+            }
+        }
+        rotate_worker_logs(&base, &config).unwrap();
+        let mut contents = root.path().read_dir().unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_name().to_string_lossy().contains(".log.archive-"));
+            std::fs::read_to_string(entry.path()).unwrap()
+        }).collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, ["container gone\n", "container gone\n", "interrupted transfer\n",
+            "interrupted transfer\n", "old complete"]);
     }
 
     #[test]
