@@ -3787,16 +3787,19 @@ def check_c64_receipts(point, warm, timed):
     if not isinstance(receipts, dict):
         raise ValueError('missing C64 admission receipts')
     rejects = receipts['http_queue_rejects']
-    if len(rejects) != 3 or len(set(rejects)) != 1 or type(rejects[0]) is not int:
+    if (not isinstance(rejects, list) or len(rejects) != 3
+            or any(type(v) is not int or v < 0 for v in rejects) or len(set(rejects)) != 1):
         raise ValueError('C64 HTTP queue counter changed')
-    if point['graph']['zero_captures'] is not True or point['warmup_graph']['available'] is not True:
+    if (point['graph'].get('available') is not True or point['graph'].get('zero_captures') is not True
+            or point['warmup_graph'].get('available') is not True):
         raise ValueError('C64 graph intervals missing or timed captures observed')
     if len(set(warm + timed)) != 128:
         raise ValueError('duplicate C64 admissions')
     for phase, logged in [('warmup', warm), ('timed', timed)]:
         rows = receipts[phase]
         if (not isinstance(rows, list) or len(rows) != 64
-                or any(row['stream'] != i or row['status'] != 200 for i, row in enumerate(rows))):
+                or any(not isinstance(row, dict) or type(row.get('stream')) is not int or row['stream'] != i
+                       or type(row.get('status')) is not int or row['status'] != 200 for i, row in enumerate(rows))):
             raise ValueError(f'incomplete C64 {phase} receipts')
         ordered = [row['prompt_token_hash'] for row in rows]
         if sorted(ordered) != sorted(logged):
@@ -3844,7 +3847,8 @@ def measured_prompt_hashes(text, window, report, *, require_receipts=False):
                     # their byte-identical distinct-v1 sets.
                     version = 'distinct-v2' if c == 64 else 'distinct-v1'
                     if (type(c) is not int or c not in (1, 2, 4, 8, 16, 32, 64)
-                            or point.get('errors') != 0 or point.get('prompts') != version or point.get('phase')):
+                            or type(point.get('errors')) is not int or point['errors'] != 0
+                            or point.get('prompts') != version or point.get('phase')):
                         raise ValueError('concurrency point is not a successful versioned distinct closed batch')
                     if require_receipts or 'receipts' in point:
                         if c != 64 or 'receipts' not in point:
@@ -3871,7 +3875,7 @@ def scoped_panel_window(card):
     panels = set(profile[7:].split(',')) if profile.startswith('panels:') else set()
     return (card.get('baseline') is False and panels <= SCOPED_PANELS
             and bool(panels & {'decode_content', 'concurrency'})
-            and not card.get('levels') and not card.get('prefill_lengths')
+            and not sweeping(card)
             and not card.get('panel_config', {}).get('concurrency', {}).get('sustained'))
 
 
@@ -6907,7 +6911,8 @@ def main():
         if arm_env.get(job['arm']):
             job['arm_env'] = arm_env[job['arm']]
         if c64_receipts(job['entry']):
-            if (job['entry']['panel_config']['concurrency'] != {'c64_receipts': True}
+            options = job['entry']['panel_config']['concurrency']
+            if (len(options) != 1 or options['c64_receipts'] is not True
                     or job['entry']['profile'] != 'panels:concurrency'
                     or not scoped_panel_window(job['entry']) or not (args.matched_prompts or args.nonce_seed)):
                 parser.error('C64 receipts require only --panels concurrency with '

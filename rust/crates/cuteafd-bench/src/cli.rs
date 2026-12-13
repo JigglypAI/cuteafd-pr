@@ -154,9 +154,9 @@ fn check_panel_config(report: &mut Report, configs: &crate::panel_config::PanelC
                         ["warmup", "timed"].iter().all(|phase|
                             point["receipts"][*phase].as_array().is_some_and(|rows| rows.len() == 64))
                 }));
-            if !recorded {
+            if !recorded && !matches!(report.status, RunStatus::Failed | RunStatus::Cancelled) {
                 report.status = RunStatus::Failed;
-                report.error = Some("server did not record requested C64 admission receipts".into());
+                report.error.get_or_insert_with(|| "server did not record requested C64 admission receipts".into());
             }
             continue;
         }
@@ -454,6 +454,22 @@ mod tests {
             serde_json::json!({"temperature":1.0,"top_p":0.95,"seed":42});
         super::check_panel_config(&mut report, &configs);
         assert_eq!(report.status, crate::report::RunStatus::Done);
+    }
+
+    #[test]
+    fn missing_c64_receipts_preserve_failure_and_cancellation() {
+        use crate::report::RunStatus;
+        let configs = std::collections::BTreeMap::from([("concurrency".into(),
+            serde_json::json!({"c64_receipts":true}))]);
+        for status in [RunStatus::Failed, RunStatus::Cancelled] {
+            let mut report = crate::sample::report(false);
+            report.panels = vec![crate::report::PanelResult { id:"concurrency".into(), ..Default::default() }];
+            report.status = status;
+            report.error = Some("C64 warm-up: incomplete stream".into());
+            super::check_panel_config(&mut report, &configs);
+            assert_eq!(report.status, status);
+            assert_eq!(report.error.as_deref(), Some("C64 warm-up: incomplete stream"));
+        }
     }
 
     #[test]

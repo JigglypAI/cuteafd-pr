@@ -681,7 +681,7 @@ def test_c64_receipts_bind_both_phases_to_streams_and_coordinator():
                     for h in hashes)
     window = dict(prelude_path='server-v1', start_unix_s=1796083199, end_unix_s=1796083201)
     point = dict(c=64, errors=0, prompts='distinct-v2',
-                 graph=dict(zero_captures=True), warmup_graph=dict(available=True))
+                 graph=dict(available=True, zero_captures=True), warmup_graph=dict(available=True))
     report = dict(panels=[dict(id='concurrency', status='done', passes=[dict(points=[point])])])
 
     def measure():
@@ -694,6 +694,21 @@ def test_c64_receipts_bind_both_phases_to_streams_and_coordinator():
         point['receipts'][phase] = [dict(stream=i, status=200, prompt_token_hash=h)
                                     for i, h in enumerate(reversed(wave))]
     assert measure() == ([hashes[64:][::-1]], hashes[:64])
+    for bad in ([0, False, False], [-1] * 3, [0, 0, 1], [0.0] * 3, '000', [0, 0]):
+        point['receipts']['http_queue_rejects'] = bad
+        with pytest.raises(ValueError, match='queue counter'):
+            measure()
+    point['receipts']['http_queue_rejects'] = [5] * 3
+    row = point['receipts']['timed'][0]
+    for key, bad in [('stream', False), ('stream', 0.0), ('status', 200.0)]:
+        previous, row[key] = row[key], bad
+        with pytest.raises(ValueError, match='incomplete C64 timed'):
+            measure()
+        row[key] = previous
+    del point['graph']['available']
+    with pytest.raises(ValueError, match='graph intervals'):
+        measure()
+    point['graph']['available'] = True
     point['graph']['zero_captures'] = False
     with pytest.raises(ValueError, match='timed captures'):
         measure()
@@ -1111,6 +1126,35 @@ def test_turn_cap_warning_and_timeout_guidance(tmp_path, monkeypatch, capsys, dr
         assert '--expected-job' in err and '--max-run 18750' in err
     if not dry_run:
         assert '--resume' in err and 'split the turn' in err
+
+
+@pytest.mark.parametrize('flag,extra', [
+    ('1', ['--nonce-seed', 'fixed']),
+    ('false', ['--nonce-seed', 'fixed']),
+    ('true', []),
+    ('true', ['--nonce-seed', 'fixed', '--verify-shapes', '4x8']),
+    ('true', ['--nonce-seed', 'fixed', '--levels', '64']),
+    ('true', ['--nonce-seed', 'fixed', '--prefill-lengths', '1024']),
+    ('true', ['--nonce-seed', 'fixed', '--panels', 'concurrency,decode_content']),
+    ('true', ['--nonce-seed', 'fixed']),
+])
+def test_c64_receipt_preflight(tmp_path, monkeypatch, capsys, flag, extra):
+    import sys
+    kit, _, _, _ = _patch_main_for_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(cards, 'requested_panels', lambda *a, **kw: {'concurrency'})
+    state = tmp_path / 'run'
+    monkeypatch.setattr(sys, 'argv', [
+        'wip-cards', '--kit', str(kit), '--cards', 'tiny-card', '--arm', 'on=inst2:slotB',
+        '--interleave', '--arm', 'off=inst1:slotA', '--state', str(state), '--dry-run', '--panels', 'concurrency',
+        '--panel-config', 'concurrency={"c64_receipts":' + flag + '}', *extra,
+    ])
+    if flag == 'true' and extra == ['--nonce-seed', 'fixed']:
+        assert cards.main() == 0
+        return
+    with pytest.raises(SystemExit) as exc:
+        cards.main()
+    assert exc.value.code == 2
+    assert 'C64 receipts require' in capsys.readouterr().err
 
 
 def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_path, monkeypatch):

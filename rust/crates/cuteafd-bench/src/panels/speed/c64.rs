@@ -164,11 +164,19 @@ mod tests {
     use cuteafd_api::openai::probe;
     use std::io::{BufRead, BufReader, Read, Write};
 
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Truncated,
+        RejectWarm,
+        RejectTimed,
+        NoDrafts,
+    }
+
     // Exercise real distinct-v2 prompts and the streaming client. The loopback
     // transport uses the posted UTF-8 bytes as IDs, without model inference.
     fn transport(
         count: usize,
-        done: bool,
+        fault: Option<Fault>,
     ) -> (
         Client,
         std::thread::JoinHandle<std::collections::HashMap<String, String>>,
@@ -199,8 +207,13 @@ mod tests {
                     }
                 }
                 if request.starts_with("GET /v1/stats ") {
-                    let stats =
-                        json!({"http_queue_rejects": 0, "graph_captures": u64::from(turn > 0)});
+                    let rejected = match fault {
+                        Some(Fault::RejectWarm) => turn > 0,
+                        Some(Fault::RejectTimed) => turn > WIDTH + 1,
+                        _ => false,
+                    };
+                    let stats = json!({"http_queue_rejects": u64::from(rejected),
+                                       "graph_captures": u64::from(turn > 0)});
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{stats}").unwrap();
                     continue;
                 }
@@ -218,10 +231,15 @@ mod tests {
                     prompt_sha256(prompt),
                     format!("{:016x}", prompt_token_hash(&ids)),
                 );
+                let drafts = u64::from(!matches!(fault, Some(Fault::NoDrafts)));
                 let event = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens":ids.len(),"completion_tokens":2,
-                        "speculation":{"request_id":id,"proposed":1,"accepted":1,"cycles":1}}});
-                let end = if done { "data: [DONE]\n\n" } else { "" };
+                        "speculation":{"request_id":id,"proposed":drafts,"accepted":drafts,"cycles":drafts}}});
+                let end = if !matches!(fault, Some(Fault::Truncated)) {
+                    "data: [DONE]\n\n"
+                } else {
+                    ""
+                };
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n{end}").unwrap();
             }
             sent
@@ -229,17 +247,55 @@ mod tests {
         (client, worker)
     }
 
-    #[test]
-    fn captures_real_closed_waves_and_excludes_warmup() {
-        let (client, worker) = transport(2 * WIDTH + 3, true);
+    fn server(width: usize, speculator: &str) -> ServerInfo {
         let mut info = ServerInfo::default();
-        info.configuration.speculator = Some("mtp".into());
+        info.configuration.speculator = Some(speculator.into());
         info.configuration.settings.push(crate::report::Setting {
             name: "concurrency".into(),
-            value: Some("64".into()),
+            value: Some(width.to_string()),
             ..Default::default()
         });
-        let report = run(&client, &info).unwrap();
+        info
+    }
+
+    #[test]
+    fn refuses_wrong_capacity_or_disabled_speculation_before_requests() {
+        let (client, worker) = transport(0, None);
+        worker.join().unwrap();
+        for width in [32, 128] {
+            let error = run(&client, &server(width, "mtp")).unwrap_err();
+            assert!(error.to_string().contains("64 admitted slots"), "{error}");
+        }
+        let error = run(&client, &server(WIDTH, "off")).unwrap_err();
+        assert!(error.to_string().contains("require speculation"), "{error}");
+    }
+
+    #[test]
+    fn refuses_queue_rejections_and_waves_without_drafts() {
+        for (fault, count, reason) in [
+            (
+                Fault::RejectWarm,
+                WIDTH + 2,
+                "rejected requests during C64 warm-up",
+            ),
+            (
+                Fault::RejectTimed,
+                2 * WIDTH + 3,
+                "rejected requests during C64 measurement",
+            ),
+            (Fault::NoDrafts, WIDTH + 1, "no speculative drafts"),
+        ] {
+            let (client, worker) = transport(count, Some(fault));
+            let error = run(&client, &server(WIDTH, "mtp")).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn captures_real_closed_waves_and_excludes_warmup() {
+        let (client, worker) = transport(2 * WIDTH + 3, None);
+        let report = run(&client, &server(WIDTH, "mtp")).unwrap();
         let mut sent = worker.join().unwrap();
         let point = &report["points"][0];
         assert_eq!(point["tokens"], 2 * WIDTH);
@@ -261,7 +317,7 @@ mod tests {
 
     #[test]
     fn refuses_truncated_stream_with_usage() {
-        let (client, worker) = transport(1, false);
+        let (client, worker) = transport(1, Some(Fault::Truncated));
         let body = plain(&client, &distinct_texts(WIDTH, 0, |_| nonce())[0], TOKENS);
         let error = client.chat_with_receipt(body).err().unwrap();
         assert!(error.to_string().contains("before DONE"), "{error}");
