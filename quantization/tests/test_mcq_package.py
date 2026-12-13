@@ -551,6 +551,26 @@ def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
         cli.Recipe.load(path).contract()
 
 
+@pytest.mark.parametrize("given, used", [("cuda", "cuda:0"), (torch.device("cuda"), "cuda:0"), ("cuda:1", "cuda:1"),
+                                         ("cpu", "cpu")])
+def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monkeypatch, given, used):
+    """``torch.cuda.set_device`` refuses a device without an index, long after the run took the GPU."""
+    from mcq import adapters, preflight
+    seen = []
+    recipe = SimpleNamespace(output=tmp_path / "out", adapter="x", contract=lambda: SimpleNamespace(host_class="rtx"))
+    monkeypatch.setattr(cli, "_run", lambda recipe, root, device, *rest: seen.append(device))
+    monkeypatch.setattr(cli, "_verify", lambda recipe, root, device, *rest: seen.append(device))
+    monkeypatch.setattr(preflight, "run", lambda *args, device, **rest: seen.append(device))
+    adapter = SimpleNamespace(probes=lambda records: [])
+    monkeypatch.setattr(adapters, "load", lambda name: lambda *args, **options: adapter)
+    for name, value in (("_source", None), ("_records", ([], None)), ("_options", {}), ("_identity", {}), ("_pilot", None)):
+        monkeypatch.setattr(cli, name, lambda *args, value=value, **options: value)
+    cli.run(recipe, tmp_path, device=given)
+    cli.verify(recipe, tmp_path, device=given)
+    cli.preflight(recipe, tmp_path, device=given)
+    assert list(map(str, seen)) == [used] * 3
+
+
 def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapshot, tmp_path, monkeypatch):
     import shutil
     root, output = tmp_path / "root", tmp_path / "output"

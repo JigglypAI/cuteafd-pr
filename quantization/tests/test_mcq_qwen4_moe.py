@@ -38,6 +38,7 @@ else:
     import copy
     import hashlib
     import shutil
+    from types import SimpleNamespace
 
     import torch
     import torch.nn.functional as F
@@ -395,11 +396,18 @@ else:
                 for record, ids in zip(inputs, rows, strict=True):
                     hidden, ids = record["hidden"], ids.reshape(1, -1)
                     vendor = layer.block(hidden, ple_input_ids=ids, **adapter._inputs(layer, hidden))
-                    seen = adapter._record(layer, hidden, ids)
+                    with adapter._recorder(layer) as record:
+                        seen = record(hidden, ids)
                     assert seen["x"].shape == hidden.shape[:2] + (tiny.WIDTH,)
                     mlp = layer.block.mlp
                     flat = seen["normalized"].reshape(-1, tiny.WIDTH)
-                    _, weights, chosen = mlp.gate(flat)
+                    logits, weights, chosen = mlp.gate(flat)
+                    # The record's routes are the router's on its MoE input, as routes() computed them.
+                    probs = F.softmax(logits, dtype=torch.float, dim=-1)
+                    near, near_gamma = calibrate.candidate_routes(
+                        probs, probs, chosen, norm_topk_prob=adapter.config.norm_topk_prob, scale=1.0)
+                    for ours, theirs in zip(seen["routes"], (chosen, weights.float(), near, near_gamma), strict=True):
+                        assert ours.dtype == theirs.dtype and torch.equal(ours, theirs), unit
                     routed = mlp.experts(flat, chosen, weights)
                     ours = adapter._forward(layer, hidden, ids, {key: seen[key] for key in ("attention", "normalized")},
                                             routed)
@@ -412,11 +420,14 @@ else:
                 hidden, ids = record["hidden"], ids.reshape(1, -1)
                 args, kwargs = adapter._drafter_inputs(drafter, hidden, ids)
                 vendor = drafter.envelope(*args, **kwargs)
-                seen = adapter._record(drafter, hidden, ids)
-                assert seen.keys() == {"attention", "normalized"} and seen["normalized"].shape[1] == ids.shape[1] - 1
+                with adapter._recorder(drafter) as record:
+                    seen = record(hidden, ids)
+                assert (seen.keys() == {"attention", "normalized", "routes"}
+                        and seen["normalized"].shape[1] == ids.shape[1] - 1)
                 mlp = drafter.block.mlp
                 flat = seen["normalized"].reshape(-1, tiny.WIDTH)
                 _, weights, chosen = mlp.gate(flat)
+                assert torch.equal(seen["routes"][0], chosen) and torch.equal(seen["routes"][1], weights.float())
                 ours = adapter._forward(drafter, hidden, ids, seen, mlp.experts(flat, chosen, weights))
                 assert ours.shape == (1, ids.shape[1] - 1, tiny.WIDTH) and torch.equal(ours, vendor)
 
@@ -439,8 +450,16 @@ else:
         adapter = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), rows, core_widths=())
         layer = _built(adapter, "layer-01", tmp_path / "layer")
         with torch.inference_mode():
-            seen = adapter._record(layer, with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
-        assert seen.keys() == {"attention", "normalized"}
+            with adapter._recorder(layer) as record:
+                seen = record(with_core["layer-00"][0]["hidden"], rows[0].reshape(1, -1))
+        assert seen.keys() == {"attention", "normalized", "routes"}
+
+    @pytest.mark.parametrize("recorded", [1, 3])
+    def test_routes_refuse_a_count_that_differs_from_the_stored_inputs(adapter, recorded):
+        store = SimpleNamespace(index=[{}, {}], records=lambda *keys, device: pytest.fail("nothing is read"))
+        context = SimpleNamespace(state=dict(routes=[()] * recorded, mlp=store), device=torch.device("cpu"))
+        with pytest.raises(ValueError, match=f"{recorded} recorded routes for 2 MoE inputs"):
+            next(adapter.routes(None, context))
 
     def test_gathered_ple_rows_look_up_what_the_full_table_does(adapter, snapshot, tmp_path):
         from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor

@@ -447,8 +447,6 @@ class Adapter:
     def routes(self, module, context):
         """The native group-limited top-k, then candidates from the token's own eligible groups."""
         c = self.config
-        if context.device.type == "cuda":
-            torch.cuda.empty_cache()
         for _, x in self._residuals(module, context):
             scores, choice, ids, gamma = ops.route(x, module.w, c)
             near, near_gamma = grouped.grouped_candidate_routes(

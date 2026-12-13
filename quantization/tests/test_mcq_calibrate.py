@@ -6,6 +6,7 @@ compares a float result against bytes recorded on another host.
 """
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -215,6 +216,164 @@ def test_reducer_requires_ascending_experts_and_a_complete_inventory():
         reducer.finish()
     with pytest.raises(ValueError):
         calibrate.ExpertBank(iter(batches[:2]), tokens=700, width=16, experts=40, top_k=8, device="cpu")
+
+
+def test_expert_bank_refuses_an_invalid_batch_anywhere_in_the_layer():
+    # The value checks reduce over every batch and are read once: a bad batch that is not the last still fails.
+    batches = [(h, i, g, *candidates(s, c, i)) for h, s, c, i, g, _ in route_batches()]
+    for index, field, value in ((0, 1, 40), (1, 2, float("nan")), (0, 4, -1.0), (1, 0, float("inf"))):
+        broken = [list(batch) for batch in batches]
+        tensor = broken[index][field].clone()
+        tensor.view(-1)[3] = value
+        broken[index][field] = tensor
+        with pytest.raises(ValueError, match="invalid expert input"):
+            calibrate.ExpertBank(iter(map(tuple, broken)), tokens=700, width=16, experts=40, top_k=8, device="cpu")
+    duplicate = [list(batch) for batch in batches]
+    near = duplicate[0][3].clone()
+    near[5, 0] = duplicate[0][1][5, 0]
+    duplicate[0][3] = near
+    with pytest.raises(ValueError, match="invalid expert input"):
+        calibrate.ExpertBank(iter(map(tuple, duplicate)), tokens=700, width=16, experts=40, top_k=8, device="cpu")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_hessian_feed_adds_every_record_in_order_on_its_own_thread(device):
+    """A feed's accumulators hold the same bytes as direct adds of the same rows in the same order."""
+    if device != "cpu" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    g = torch.Generator().manual_seed(11)
+    records = [dict(x=torch.randn(rows, 64, generator=g).to(device), o=torch.randn(rows, 128, generator=g).to(device))
+               for rows in (300, 1, 129, 64, 257)]
+    direct = dict(x=CONTRACT.accumulator(64, device), o=CONTRACT.accumulator(128, device))
+    for record in records:
+        for name, accumulator in direct.items():
+            accumulator.add(record[name])
+    fed = dict(x=CONTRACT.accumulator(64, device), o=CONTRACT.accumulator(128, device))
+    threads = set()
+    for accumulator in fed.values():
+        add = accumulator.add
+        accumulator.add = lambda rows, add=add: (threads.add(threading.current_thread().name), add(rows))[1]
+    with calibrate.HessianFeed(fed, device, depth=2) as feed:
+        for record in records:
+            feed.add(record)
+    assert threads == {"mcq-hessian-feed"}
+    for name in direct:
+        assert fed[name].count == direct[name].count == sum(len(record[name]) for record in records)
+        assert same_bits(fed[name].snapshot().cpu(), direct[name].snapshot().cpu())
+
+
+def test_hessian_feed_raises_its_first_error_and_never_masks_the_callers():
+    class Failing:
+        def __init__(self):
+            self.calls = 0
+
+        def add(self, rows):
+            self.calls += 1
+            if self.calls == 2:
+                raise ValueError("nonfinite FP32 covariance product")
+    failing = Failing()
+    with pytest.raises(ValueError, match="nonfinite"):
+        with calibrate.HessianFeed(dict(x=failing), "cpu") as feed:
+            for value in range(6):
+                feed.add(dict(x=value))
+    assert failing.calls == 2                  # later records are dropped, not added
+    with pytest.raises(KeyError, match="caller"):
+        with calibrate.HessianFeed(dict(x=Failing()), "cpu") as feed:
+            feed.add(dict(x=0))
+            feed.add(dict(x=1))
+            raise KeyError("caller")
+
+
+def bounded(body, seconds=60):
+    """Run ``body`` on a thread of its own and fail instead of hanging; returns what it raised."""
+    raised = []
+
+    def call():
+        try:
+            body()
+        except BaseException as error:  # noqa: BLE001 - returned to the test
+            raised.append(error)
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), "the caller hangs"
+    return raised[0] if raised else None
+
+
+def feeds():
+    return [thread for thread in threading.enumerate() if thread.name == "mcq-hessian-feed"]
+
+
+@pytest.mark.parametrize("where", ["setup", "add"])
+def test_a_dead_hessian_feed_never_blocks_its_caller(monkeypatch, where):
+    """More records than the queue holds, offered without looking at the feed's error: the thread keeps
+    taking them, the exit raises the error, and the thread is gone."""
+    class Failing:
+        def add(self, rows):
+            raise MemoryError("the feed failed")
+    if where == "setup":
+        def refuse(self, created):
+            raise MemoryError("the feed failed")
+        monkeypatch.setattr(calibrate.HessianFeed, "_feed", refuse)
+
+    def body():
+        with calibrate.HessianFeed(dict(x=Failing()), "cpu", depth=2) as feed:
+            for value in range(20):
+                feed._queue.put((dict(x=value), None))
+    error = bounded(body)
+    assert isinstance(error, MemoryError) and not feeds()
+
+
+def test_a_failed_caller_drops_the_queued_records_and_joins_the_feed():
+    started, release, added = threading.Event(), threading.Event(), []
+
+    class Slow:
+        def add(self, rows):
+            added.append(rows)
+            started.set()
+            release.wait(60)
+
+    def body():
+        with calibrate.HessianFeed(dict(x=Slow()), "cpu", depth=4) as feed:
+            for value in range(4):
+                feed.add(dict(x=value))
+            started.wait(60)
+            threading.Timer(0.2, release.set).start()     # while the exit is already joining
+            raise KeyError("caller")
+    error = bounded(body)
+    assert isinstance(error, KeyError) and added == [0] and not feeds()
+
+
+def test_hessian_feed_runs_on_its_own_stream_and_hands_the_sums_back():
+    """Rows that are still being computed on the caller's stream when they are added, and freed at once."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    device, streams, kept = "cuda:0", [], []
+    caller = torch.cuda.Stream(device)
+    fed, direct = CONTRACT.accumulator(64, device), CONTRACT.accumulator(64, device)
+    add = fed.add
+    fed.add = lambda rows: (streams.append(torch.cuda.current_stream(device)), add(rows))[1]
+    torch.cuda.synchronize()
+    with torch.inference_mode(), torch.cuda.stream(caller):
+        rows, load = torch.randn(256, 64, device=device), torch.randn(4096, 4096, device=device)
+        with calibrate.HessianFeed(dict(x=fed), device) as feed:
+            for _ in range(12):
+                for _ in range(4):
+                    load = load @ load / 64
+                rows = rows * 1.01
+                kept.append(rows)
+                feed.add(dict(x=rows.clone()))
+        ours = fed.snapshot()
+        for value in kept:
+            direct.add(value)
+        assert same_bits(ours.cpu(), direct.snapshot().cpu())
+    assert len(set(streams)) == 1 and streams[0] not in (caller, torch.cuda.default_stream(device))
+
+
+def test_bank_bytes_cover_the_inputs_and_both_route_sets():
+    # The routed-phase terms of the Qwen4 working set (36 bytes per native and candidate route).
+    assert calibrate.ExpertBank.device_bytes(tokens=10, width=64, top_k=8, input_dtype=torch.bfloat16) == (
+        10 * 64 * 2 + 10 * 2 * 8 * 36)
 
 
 def test_core_hessian_cache_round_trips_and_drops_torn_entries(tmp_path):

@@ -2,8 +2,8 @@
 experts on slot workers with ordered commit and replay.
 
 Activations are the original model's (``calibrate.ACTIVATIONS``): no encode feeds back into
-calibration, so every Hessian is encoded once per codebook of the pass (``encode_projections``,
-the seam for a many-projection encoder) and the routed sum is replayed from the source experts.
+calibration, so every Hessian is encoded once per codebook of the pass (``CoreEncodes``,
+every core encode of a unit at once) and the routed sum is replayed from the source experts.
 A group of routed experts is captured first and then encoded stage by stage, each stage of the
 whole group in one ``Codec.encode_many`` call, so the fork can run its LDLQ in lockstep.
 
@@ -147,16 +147,9 @@ def run_on_slot(slot, function, *arguments):
     return worker.submit(function, *arguments)
 
 
-def wait_slot(handle):
-    done, box = handle
-    done.wait()
-    if "error" in box:
-        raise box["error"]
-    return box.get("result")
-
-
-def _two_streams(weights, device):
-    """Two encodes at once only when the device holds two of the largest; otherwise serial."""
+def _two_streams(weights, device, reserve=0):
+    """Two encodes at once only when the device holds two of the largest beside the ``reserve`` bytes the
+    caller allocates meanwhile; otherwise serial."""
     if device.type != "cuda" or any(weight.device.type != "cuda" for weight in weights):
         return False
     widest = max(weights, key=lambda weight: weight.shape[1] * ((weight.shape[0] + 127) // 128 * 128))
@@ -168,7 +161,7 @@ def _two_streams(weights, device):
     # FP64 input-square buffers during the Hessian congruence.
     per_stream = 2 * 4 * inputs * stored + 4 * 8 * inputs * inputs
     free, _ = torch.cuda.mem_get_info(device)
-    return free >= max(16 << 30, 2 * per_stream)
+    return free - reserve >= max(16 << 30, 2 * per_stream)
 
 
 def _on_stream(device, ready, function, *arguments):
@@ -176,10 +169,114 @@ def _on_stream(device, ready, function, *arguments):
     torch.cuda.set_device(device)
     stream = quant.get_quant_stream(device)
     stream.wait_event(ready)
-    with torch.inference_mode(), torch.cuda.stream(stream):
-        result = function(*arguments)
-    stream.synchronize()
-    return result
+    try:
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            return function(*arguments)
+    finally:
+        # Also after a failure: the caller may free the arguments once this returns.
+        stream.synchronize()
+
+
+# Relative encode cost per weight, for scheduling only: FITQ's beam search outweighs the trellis encoders.
+_COST = {"fitq": 3.0}
+
+
+class CoreEncodes:
+    """Every encode of a unit's core captures, started together.
+
+    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian. Each
+    (codebook, module, width) is one ``codec.encode`` of the source weight and that Hessian, independent of
+    every other, so the schedule never changes a byte. On a device that admits two at once they run on two
+    slot threads and CUDA streams from construction, largest first onto the less loaded slot, while the
+    caller goes on (the routes of the unit); otherwise they run in order on the caller's thread in
+    ``results``. ``results`` yields ``(modules, {codebook: {name: ProjectionEncoding}})`` per capture, in
+    capture order, and raises the first failed encode in that order. Encodes running on slots must be
+    waited for (``wait``, ``results`` or leaving it as a context manager) before the slots take other work.
+    ``reserve`` is what the caller allocates on the device while they run.
+    """
+
+    def __init__(self, captures, device, *, codecs, parallel=None, reserve=0):
+        self.device = device = torch.device(device)
+        self.captures = [(modules, tuple(widths)) for modules, _, widths in captures]
+        self.jobs = [(index, (name, weight, raw, device, codec, width))
+                     for index, (modules, raw, widths) in enumerate(captures)
+                     for codec in codecs for name, weight in modules.items() for width in widths]
+        self.codecs = tuple(codecs)
+        if parallel is None:
+            weights = [weight for modules, _, _ in captures for weight in modules.values()]
+            parallel = len(self.jobs) > 1 and _two_streams(weights, device, reserve)
+        self.parallel = parallel and len(self.jobs) > 1
+        self._out, self._handles, self._error = [None] * len(self.jobs), [], None
+        if not self.parallel:
+            return
+        ready = None
+        if device.type == "cuda":
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(device))
+        lanes, load = ([], []), [0.0, 0.0]
+        for job in sorted(range(len(self.jobs)), key=lambda job: -self._cost(job)):
+            lane = load.index(min(load))
+            lanes[lane].append(job)
+            load[lane] += self._cost(job)
+        try:
+            for slot, lane in enumerate(lanes):
+                if lane:
+                    self._handles.append(run_on_slot(slot, self._lane, lane, ready))
+        except BaseException:
+            self.wait()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        self.wait()
+        if kind is not None:
+            self.jobs = self._out = None       # no result is wanted: drop the Hessians
+
+    def _cost(self, job):
+        _, (_, weight, _, _, codec, _) = self.jobs[job]
+        return weight.numel() * _COST.get(codec.name, 1.0)
+
+    def _lane(self, lane, ready):
+        for job in lane:
+            arguments = self.jobs[job][1]
+            try:
+                result = (_on_stream(self.device, ready, _encode_width, *arguments) if ready is not None
+                          else _encode_width(*arguments))
+                self._out[job] = (True, result)
+            except BaseException as error:  # noqa: BLE001 - raised in capture order by results()
+                self._out[job] = (False, error)
+
+    def wait(self):
+        """Wait for the slots, without raising: ``results`` reports any failure."""
+        handles, self._handles = self._handles, []
+        for done, box in handles:
+            done.wait()
+            self._error = self._error or box.get("error")
+
+    def results(self):
+        try:
+            if self.parallel:
+                self.wait()
+                if self._error is not None:    # a slot failed outside any encode
+                    raise self._error
+            else:
+                for job, (_, arguments) in enumerate(self.jobs):
+                    self._out[job] = (True, _encode_width(*arguments))
+            for ok, value in self._out:
+                if not ok:
+                    raise value
+            encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
+                       for modules, _ in self.captures]
+            for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out,
+                                                                                      strict=True):
+                encoded[index][codec.name][name].packed[width] = packed
+                encoded[index][codec.name][name].metrics[width] = record
+        finally:
+            self.jobs = self._out = None       # the Hessians, also when an encode failed
+        for (modules, _), result in zip(self.captures, encoded, strict=True):
+            yield modules, result
 
 
 @torch.inference_mode()
@@ -187,38 +284,10 @@ def encode_projections(modules, raw, device, *, codecs, widths, parallel=None):
     """Every projection of one capture, at every width, in every codebook, from one raw Hessian.
 
     ``modules`` maps names to source weights that share the Hessian's input. Returns
-    ``{codebook: {name: ProjectionEncoding}}``. The encodes are independent of each other, so
-    on a device that admits two at once they run on two CUDA streams, bit-exact with serial.
-    Called from a slot worker (routed experts), ``parallel`` must be False.
+    ``{codebook: {name: ProjectionEncoding}}`` (``CoreEncodes`` of one capture: on a device that admits
+    two at once, two CUDA streams, bit-exact with serial).
     """
-    device = torch.device(device)
-    jobs = [(name, weight, raw, device, codec, width)
-            for codec in codecs for name, weight in modules.items() for width in widths]
-    if parallel is None:
-        parallel = len(jobs) > 1 and _two_streams(list(modules.values()), device)
-    if parallel and len(jobs) > 1:
-        if device.type == "cuda":
-            ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(device))
-            handles = [run_on_slot(index % 2, _on_stream, device, ready, _encode_width, *job)
-                       for index, job in enumerate(jobs)]
-        else:
-            handles = [run_on_slot(index % 2, _encode_width, *job) for index, job in enumerate(jobs)]
-        results, first = [], None
-        for handle in handles:
-            try:
-                results.append(wait_slot(handle))
-            except BaseException as error:
-                first = first or error
-        if first is not None:
-            raise first
-    else:
-        results = [_encode_width(*job) for job in jobs]
-    encoded = {codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in codecs}
-    for (name, _, _, _, codec, width), (packed, record) in zip(jobs, results, strict=True):
-        encoded[codec.name][name].packed[width] = packed
-        encoded[codec.name][name].metrics[width] = record
-    return encoded
+    return next(CoreEncodes([(modules, raw, widths)], device, codecs=codecs, parallel=parallel).results())[1]
 
 
 def encode_capture(modules, raw, device, *, codecs, widths=(8, 6), parallel=None):

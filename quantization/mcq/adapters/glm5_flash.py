@@ -484,8 +484,6 @@ class Adapter:
 
     def routes(self, module, context):
         """The native unsorted top eight, then candidates ranked with the same correction bias."""
-        if context.device.type == "cuda":
-            torch.cuda.empty_cache()       # return the core fit's buffers before the routed phase
         gate = module.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)

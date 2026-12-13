@@ -303,6 +303,11 @@ def audit(recipe, root, *, layers=None):
     return report
 
 
+def _indexed(device):
+    """``device`` with its index: a bare ``cuda`` is ``cuda:0``, which ``torch.cuda.set_device`` needs."""
+    return "cuda:0" if str(device) == "cuda" else device
+
+
 def preflight(recipe, root, *, device, layers=None):
     """``layers`` scopes the preflight to a pilot's units, for an adapter that bounds it (see
     ``preflight.run``); the receipt then admits that pilot only."""
@@ -312,7 +317,7 @@ def preflight(recipe, root, *, device, layers=None):
     records, _ = _records(root, recipe, "heldout")
     adapter = adapter_class(source, [], **_options(recipe))
     return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in adapter.probes(records)], root,
-                            device=device, host_class=recipe.contract().host_class,
+                            device=_indexed(device), host_class=recipe.contract().host_class,
                             binding=journaling.digest(_identity(recipe, root, source, adapter)),
                             scope=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
 
@@ -392,7 +397,7 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
     One pass writes one package per recipe codebook from the same calibration. A complete MC pass
     first runs the reply-reference pre-stage; pilots and plain packages skip it."""
     with _output_fence(recipe.output) as acquire:
-        return _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_ref_store, acquire)
+        return _run(recipe, root, _indexed(device), layers, workers, witness, budgets, hooks, reply_ref_store, acquire)
 
 
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_ref_store, acquire):
@@ -477,7 +482,7 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
     views, or once on a plain package (whose native bytes are always compared exhaustively). The
     report goes to the package's receipt root, ``RUN_ROOT/packages/<name>/verification.json``."""
     with _output_fence(recipe.output) as acquire:
-        return _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire)
+        return _verify(recipe, root, _indexed(device), layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire)
 
 
 def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire):
