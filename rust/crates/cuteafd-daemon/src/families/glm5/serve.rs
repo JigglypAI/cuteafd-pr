@@ -1105,16 +1105,11 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                         let emitted = request.emit(token);
                         request.ticket.first(token);
                         retain_prompt(&mut cache, &request.placement);
-                        match &emitted {
-                            Ok(false) => active.push(request),
-                            // Finished at its first token: its turn is its prompt snapshot.
-                            Ok(true) | Err(_) => {
-                                if let Err(error) = &emitted {
-                                    let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                                }
-                                request.ticket.done(request.generated);
-                                release(&family, &mut cache, &mut free_slots, &request.placement, request.slot)
-                            }
+                        if crate::shared::serve::retire_first(emitted, &request.job.events, &mut request.ticket,
+                            request.generated, &mut requests, &mut generated_total) {
+                            release(&family, &mut cache, &mut free_slots, &request.placement, request.slot);
+                        } else {
+                            active.push(request);
                         }
                     }
                     Err(error) => {
@@ -1133,9 +1128,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
         reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(&family, cache, &mut free_slots, &request.placement, request.slot);
         })?;
         drop(holding);
@@ -1163,9 +1156,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
             }
             let mut request = active.remove(index);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
             let engine_phases = std::mem::take(&mut *engine.profile.borrow_mut());
             let host = std::mem::take(&mut phases);

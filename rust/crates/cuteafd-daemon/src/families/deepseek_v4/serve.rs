@@ -625,7 +625,7 @@ fn publish(engine: &super::engine::Engine<'_>, stats: &Mutex<serde_json::Value>,
     let prefix_stats = cache.serving_stats();
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| crate::shared::memory_report::reconcile::capture("first_request"));
+        crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
     }
     if let Ok(mut stats) = stats.lock() {
         *stats = serde_json::json!({"requests": requests, "generated_tokens": generated, "active": active,
@@ -1025,16 +1025,11 @@ fn schedule(
                 let emitted = request.emit(first, eos);
                 request.ticket.first(first);
                 retain_prompt(&mut cache, &request.history[..request.placement.len], &request.placement);
-                match &emitted {
-                    Ok(false) => active.push(request),
-                    // Finished at its first token: its turn is its prompt snapshot.
-                    Ok(true) | Err(_) => {
-                        if let Err(error) = &emitted {
-                            let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        }
-                        request.ticket.done(request.generated);
-                        release(&family, &mut cache, &mut states, &request.placement)
-                    }
+                if crate::shared::serve::retire_first(emitted, &request.job.events, &mut request.ticket,
+                    request.generated, &mut requests, &mut generated_total) {
+                    release(&family, &mut cache, &mut states, &request.placement);
+                } else {
+                    active.push(request);
                 }
             }
             prefills.settle(!active.is_empty());
@@ -1045,9 +1040,7 @@ fn schedule(
         reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(&family, cache, &mut states, &request.placement);
         })?;
         drop(holding);
@@ -1074,9 +1067,7 @@ fn schedule(
             }
             let mut request = active.remove(index);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
             tracing::info!(tokens = request.generated, seconds, tok_s = request.generated as f64 / seconds,
                 draft_calls = request.draft_calls,
