@@ -198,6 +198,51 @@ def test_dependency_symlink_inside_build_root_cannot_survive(tmp_path):
     post.dependency_check([root], {post.socket.gethostname(): [str(script)]})
 
 
+def test_build_root_symlink_ancestor_rejected_at_dependency_check_and_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    builds = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'
+    builds.mkdir(parents=True)
+    (builds / 'alias').symlink_to(tmp_path, target_is_directory=True)
+    root = builds / 'alias/owned'
+    root.mkdir()
+    script = tmp_path / 'owned/remaining.py'
+    script.write_text('local input')
+    proof = tmp_path / 'dependencies.json'
+    receipt = dump(tmp_path / 'verify.json', dict(status='imported-hashes-and-readiness-verified', snapshot='/mnt/sparknest/model'))
+    with pytest.raises(ValueError, match='unsafe or protected'):
+        post.cleanup(receipt, [root], tmp_path / 'clean.json', [], proof, dry_run=True)
+    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
+        post.dependency_check([root], {post.socket.gethostname(): [str(script)]}, proof)
+    assert script.exists() and not proof.exists()
+
+
+@pytest.mark.parametrize('via', ['relative', 'absolute', 'parent'])
+def test_build_preflight_rechecks_intermediate_dependency_links(tmp_path, monkeypatch, via):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    builds = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'
+    root = builds / 'owned'
+    root.mkdir(parents=True)
+    script = builds / 'remaining.py'
+    script.write_text('unchanged producer')
+    alias = builds / 'alias'
+    (builds / 'owned-next').mkdir()
+    alias.symlink_to('owned-next/../remaining.py')
+    proof = tmp_path / 'dependencies.json'
+    post.dependency_check([root], {post.socket.gethostname(): [str(alias)]}, proof)
+    post.check_dependency_receipt([root], proof)
+    alias.unlink()
+    if via == 'parent':
+        alias.symlink_to('owned/../remaining.py')
+    else:
+        (root / 'out').symlink_to('../remaining.py')
+        alias.symlink_to(root / 'out' if via == 'absolute' else 'owned/out')
+    assert alias.resolve(strict=True) == script
+    receipt = dump(tmp_path / 'verify.json', dict(status='imported-hashes-and-readiness-verified', snapshot='/mnt/sparknest/model'))
+    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
+        post.cleanup(receipt, [root], tmp_path / 'clean.json', [], proof, dry_run=True)
+    assert alias.exists() and not (tmp_path / 'clean.json').exists()
+
+
 @pytest.mark.parametrize('change', ['status', 'roots', 'stale', 'input'])
 def test_cleanup_requires_matching_unchanged_dependency_proof(tmp_path, monkeypatch, change):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
