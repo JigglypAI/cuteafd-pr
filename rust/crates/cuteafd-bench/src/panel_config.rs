@@ -12,11 +12,17 @@ pub fn parse(text: &str) -> Result<(String, Value)> {
     Ok((panel.to_string(), value))
 }
 
+/// A separate in-server diagnostic, never a setting for the external sweep.
+pub(crate) fn c64_receipts(value: &Value) -> bool {
+    value == &serde_json::json!({"c64_receipts":true})
+}
+
 pub fn validate(configs: &PanelConfigs) -> Result<()> {
     for (panel, value) in configs {
         match panel.as_str() {
             "spec_lossless_set" => { crate::panels::lossless::Options::parse(value)?; }
             "decode_content" => { crate::panels::speed::DecodeOptions::parse(value)?; }
+            "concurrency" if c64_receipts(value) => {},
             "concurrency" => { crate::sustained::Options::parse(value)?; }
             _ => bail!("panel {panel} does not accept panel-config"),
         }
@@ -28,6 +34,8 @@ pub fn validate(configs: &PanelConfigs) -> Result<()> {
 mod tests {
     #[test]
     fn panel_config_validates_names_fields_and_sampling() {
+        assert!(super::parse(r#"concurrency={"c64_receipts":true}"#).is_ok());
+        assert!(super::parse(r#"concurrency={"c64_receipts":true,"sustained":true}"#).is_err());
         for text in ["decode_content={\"contents\":[\"code\"],\"temperature\":1.0,\"top_p\":0.95,\"seed\":42}",
             "decode_content={}", "concurrency={}", "concurrency={\"sustained\":true,\"multiplier\":4}", "spec_lossless_set={\"warm\":true}", "spec_lossless_set={}"] {
             assert!(super::parse(text).is_ok(), "{text}");

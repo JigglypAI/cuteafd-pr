@@ -19,6 +19,13 @@ pub mod verify_timing;
 /// The request header naming a registered probe.
 pub const HEADER: &str = "x-cuteafd-probe";
 
+/// Admission fingerprint shared by matched coordinator logs and panel receipts.
+pub fn prompt_token_hash(ids: &[u32]) -> u64 {
+    ids.iter().flat_map(|id| id.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 /// What the engine should do differently for one request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProbeSpec {

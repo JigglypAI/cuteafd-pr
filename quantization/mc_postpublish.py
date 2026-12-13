@@ -381,17 +381,50 @@ def verify(stage_receipt, import_receipt, hub, planner=None, programs=None, v4=N
     return receipt
 
 
+def check_dependency_path(source, roots):
+    """An inventoried local input must remain reachable after cleanup."""
+    resolved = source.resolve(strict=True)
+    error = 'dependency input inside cleanup root: ' + str(source)
+    if any(contained(source, root) or contained(resolved, root) for root in roots):
+        raise ValueError(error)
+
+    # The final inode alone misses links through a removed directory and
+    # paths such as alias -> owned/../plan. Follow each hop before '..'.
+    def walk(parent, path):
+        parts = path.parts
+        if path.is_absolute():
+            parent, parts = Path('/'), parts[1:]
+        for part in parts:
+            if part == '..':
+                parent = parent.parent
+                continue
+            entry = parent / part
+            if entry in roots:
+                raise ValueError(error)
+            if stat.S_ISLNK(entry.lstat().st_mode):
+                parent = walk(parent, entry.readlink())
+            else:
+                parent = entry
+        return parent
+
+    if walk(Path('/'), source) != resolved:
+        raise ValueError('dependency input changed during preflight: ' + str(source))
+
+
 def dependency_check(roots, inventory, receipt_path=None):
     """Check explicitly inventoried remaining packet scripts/plans on their hosts."""
     roots = sorted(str(Path(p).absolute()) for p in roots)
     if not inventory or not all(paths for paths in inventory.values()):
         raise ValueError('nonempty dependency input inventory required')
+    local_roots = {Path(root) for root in roots}
+    local_roots |= {root.resolve() for root in local_roots}
     checks = []
     for host, paths in sorted(inventory.items()):
         for path in sorted(paths):
             if not Path(path).is_absolute():
                 raise ValueError('absolute dependency input path required')
             if host == socket.gethostname():
+                check_dependency_path(Path(path), local_roots)
                 raw = Path(path).read_bytes()
             else:
                 command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host,

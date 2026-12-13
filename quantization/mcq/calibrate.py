@@ -6,10 +6,16 @@ the math flags are recipe fields (``NumericContract``); nothing is a base defaul
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import asdict, dataclass, field
 import os
 from pathlib import Path
+import queue
+import sys
 import tempfile
+import threading
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
 import torch
@@ -193,6 +199,12 @@ class ExpertBank:
     deficit, then identity rows up to ``minimum`` effective rows.
     """
 
+    @staticmethod
+    def device_bytes(*, tokens, width, top_k, input_dtype):
+        """The input bank, and per native and candidate route its id, weight and grouping (order, owner and
+        row indices): what building a bank adds to the device at its peak."""
+        return tokens * (width * input_dtype.itemsize + 2 * top_k * (4 + 4 + 4 + 3 * 8))
+
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
                  minimum=MINIMUM_EXPERT_ROWS):
@@ -205,6 +217,8 @@ class ExpertBank:
         near = torch.empty_like(ids)
         gamma = torch.empty_like(ids, dtype=torch.float32)
         near_gamma = torch.empty_like(gamma)
+        # The value checks of every batch reduce into one device flag, read once after the last batch.
+        valid = torch.ones((), dtype=torch.bool, device=device)
         offset = 0
         for hidden, native, scales, candidates, recovery_scales in batches:
             if input_dtype == torch.bfloat16 and hidden.dtype != torch.bfloat16:
@@ -219,13 +233,11 @@ class ExpertBank:
                            (hidden, native, scales, candidates, recovery_scales))):
                 raise ValueError("incorrect expert batch geometry, precision or device")
             sorted_ids = torch.cat((native, candidates), dim=1).sort(dim=1).values
-            valid = ((sorted_ids[:, 0] >= 0).all() & (sorted_ids[:, -1] < experts).all()
-                     & (sorted_ids[:, :-1] != sorted_ids[:, 1:]).all()
-                     & torch.isfinite(hidden).all() & torch.isfinite(scales).all()
-                     & torch.isfinite(recovery_scales).all() & (scales >= 0).all()
-                     & (recovery_scales >= 0).all())
-            if not bool(valid):
-                raise ValueError("invalid expert input, route IDs or coefficients")
+            valid &= ((sorted_ids[:, 0] >= 0).all() & (sorted_ids[:, -1] < experts).all()
+                      & (sorted_ids[:, :-1] != sorted_ids[:, 1:]).all()
+                      & torch.isfinite(hidden).all() & torch.isfinite(scales).all()
+                      & torch.isfinite(recovery_scales).all() & (scales >= 0).all()
+                      & (recovery_scales >= 0).all())
             part = slice(offset, offset + n)
             self.inputs[part].copy_(hidden)
             ids[part].copy_(native)
@@ -233,6 +245,8 @@ class ExpertBank:
             near[part].copy_(candidates)
             near_gamma[part].copy_(recovery_scales)
             offset += n
+        if not bool(valid):
+            raise ValueError("invalid expert input, route IDs or coefficients")
         if offset != tokens:
             raise ValueError("incomplete routed layer")
         self.native, counts = _group(ids, gamma, experts)
@@ -365,10 +379,14 @@ class Capture:
     ``rows()`` yields the input rows ``[*, in_features]`` in the pinned corpus
     order, computed from the source module: activations are the original
     model's (``ACTIVATIONS``), so no capture depends on another one's encode.
+    An adapter that taps its forward instead hands over ``hessian``: an
+    accumulator from ``UnitContext.hessian`` that it fed the same rows in the
+    same order (one ``add`` per record), so the raw Hessian is the same bytes.
     """
     modules: dict[str, torch.Tensor]
-    rows: Callable[[], Iterable[torch.Tensor]]
+    rows: Callable[[], Iterable[torch.Tensor]] | None = None
     widths: tuple[int, ...] = (8, 6)
+    hessian: Any = None
 
 
 @dataclass(frozen=True)
@@ -409,6 +427,172 @@ class UnitContext:
     edge: Callable[..., Iterator]              # edge(*keys, start=0) -> (ordinal, record) from disk
     scratch: Callable[[str], Any]              # scratch(name) -> RecordStore, lost with the open layer
     state: dict = field(default_factory=dict)  # adapter-owned, for this unit only
+    # hessian(width) -> an accumulator of the pass's covariance contract, for an adapter that feeds its
+    # captures during its own forward (``Capture.hessian``); None when this pass encodes nothing.
+    hessian: Callable[[int], Any] | None = None
+
+
+FORWARD_WORKERS = 2     # concurrent record forwards: more threads contend for the CUDA launch path
+FORWARD_AHEAD = 4       # records submitted beyond the one the caller is consuming
+FEED_DEPTH = 4          # records queued for a HessianFeed
+# The interpreter's GIL hand-off interval while a pass runs (default 5 ms). The pass is launch-bound on
+# several threads at once (record forwards, Hessian feed, slot encodes, record writer and reader); a thread
+# that wakes from a CUDA wait otherwise waits up to 5 ms for the GIL.
+SWITCH_INTERVAL = 0.0002
+
+
+def _handover(value, stream):
+    """Mark every tensor in ``value`` (nested dicts, lists, tuples) as used on ``stream``."""
+    if isinstance(value, torch.Tensor):
+        if value.is_cuda:
+            value.record_stream(stream)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _handover(item, stream)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _handover(item, stream)
+
+
+def ordered_streams(function, items, device, *, workers=FORWARD_WORKERS, ahead=FORWARD_AHEAD):
+    """``function(item)`` for each item, yielded in item order, up to ``workers`` at once on their own threads
+    and CUDA streams: the forwards of independent records.
+
+    Each worker runs the serial loop's kernels on the serial loop's inputs, so every value is bit-identical;
+    only launches overlap. An item's tensors are handed from the caller's stream to the worker's, and a
+    result is ready on the caller's stream when it is yielded. Up to ``ahead`` items beyond the one being
+    yielded are submitted, so the workers keep launching while the caller waits on the device. On the host,
+    or with one worker, it is the plain loop. ``function`` must keep its per-call state off shared objects
+    (thread-local hooks).
+    """
+    device = torch.device(device)
+    if device.type != "cuda" or workers < 2:
+        for item in items:
+            yield function(item)
+        return
+    caller = torch.cuda.current_stream(device)
+    streams = queue.SimpleQueue()
+    for _ in range(workers):
+        streams.put(torch.cuda.Stream(device))
+
+    def run(item, ready):
+        stream = streams.get()
+        try:
+            torch.cuda.set_device(device)
+            stream.wait_event(ready)
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                _handover(item, stream)
+                result = function(item)
+                done = torch.cuda.Event()
+                done.record(stream)
+            return result, done
+        finally:
+            streams.put(stream)
+
+    pending = deque()
+    with ThreadPoolExecutor(workers, thread_name_prefix="mcq-forward") as pool:
+        try:
+            for index, item in enumerate(items):
+                ready = torch.cuda.Event()
+                ready.record(caller)
+                pending.append(pool.submit(run, item, ready))
+                del item
+                if index == 0:
+                    # The first record alone: PyTorch's lazy one-time loads (the CUDA linalg library) are
+                    # not thread-safe, so they happen before a second forward starts.
+                    pending[0].result()
+                if len(pending) > max(ahead, workers):
+                    yield _collect(pending.popleft(), caller)
+            while pending:
+                yield _collect(pending.popleft(), caller)
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+def _collect(future, caller):
+    result, done = future.result()
+    caller.wait_event(done)
+    _handover(result, caller)
+    return result
+
+
+class HessianFeed:
+    """Accumulators fed on their own thread and CUDA stream: ``add({name: rows})`` once per record, in corpus
+    order.
+
+    Each accumulator receives the same rows in the same order as a direct ``add`` from the caller, so its sum
+    is the same bytes. An accumulator reads its status back once per ``add``; on this thread that wait no
+    longer holds up the caller's next record. Rows are handed from the caller's stream to the feed's by an
+    event, and the sums back on exit.
+
+    A context manager: a clean exit waits for every queued add and raises the first error. After an error, or
+    when the block itself raises, the queued records are dropped. The thread reads the queue until the exit
+    even after a failure, so neither ``add`` nor the exit can block on a dead feed.
+    """
+
+    def __init__(self, accumulators, device, *, depth=FEED_DEPTH):
+        self.accumulators = dict(accumulators)
+        self._device = device = torch.device(device)
+        self._stream = torch.cuda.Stream(device) if device.type == "cuda" else None
+        self._queue = queue.Queue(depth)
+        self._error = None
+        self._dropped = False
+        # The accumulators were allocated and zeroed on the caller's stream.
+        created = self._mark()
+        self._thread = threading.Thread(target=self._run, args=(created,), name="mcq-hessian-feed", daemon=True)
+        self._thread.start()
+
+    def _mark(self):
+        """An event after everything queued so far on this thread's current stream (None on the host)."""
+        if self._stream is None:
+            return None
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self._device))
+        return event
+
+    def _run(self, created):
+        try:
+            self._feed(created)
+        except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
+            self._error = error
+            while self._queue.get() is not None:
+                pass
+
+    def _feed(self, created):
+        if self._stream is not None:
+            torch.cuda.set_device(self._device)
+            self._stream.wait_event(created)
+        with torch.inference_mode(), (torch.cuda.stream(self._stream) if self._stream is not None
+                                      else contextlib.nullcontext()):
+            while (entry := self._queue.get()) is not None:
+                if not self._dropped:
+                    rows, ready = entry
+                    if ready is not None:
+                        self._stream.wait_event(ready)
+                        _handover(rows, self._stream)
+                    for name, accumulator in self.accumulators.items():
+                        accumulator.add(rows[name])
+                    del rows
+                del entry
+
+    def add(self, rows):
+        if self._error is not None:
+            raise self._error
+        self._queue.put((rows, self._mark()))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        self._dropped = kind is not None
+        self._queue.put(None)
+        self._thread.join()
+        if self._stream is not None:
+            # The caller reads (or frees) the sums after the feed's last kernel.
+            torch.cuda.current_stream(self._device).wait_stream(self._stream)
+        if kind is None and self._error is not None:
+            raise self._error
 
 
 class Sink(Protocol):
@@ -473,15 +657,25 @@ class CausalPass:
             raise ValueError("the recipe's pinned host class differs from this host's memory profile")
         contract.apply(self.device)
 
+    def _release_cached(self):
+        """Return the core fit's cached buffers to the device before the routed phase."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
     def _hook(self, name, **fields):
         if name in self.hooks:
             self.hooks[name](**fields)
 
     def run(self):
-        for unit in self.adapter.units():
-            if unit in self.journal.sealed:
-                continue
-            self.unit(unit)
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(SWITCH_INTERVAL)
+        try:
+            for unit in self.adapter.units():
+                if unit in self.journal.sealed:
+                    continue
+                self.unit(unit)
+        finally:
+            sys.setswitchinterval(interval)
 
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
@@ -489,14 +683,19 @@ class CausalPass:
     @torch.inference_mode()
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
+        timing = journal.begin_unit_timing()
         plan = adapter.read_plan(unit)
         natives = [read for read in plan[1:] if read.native]
         groups = [read for read in plan[1:] if not read.native]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
-                              lambda name: journal.scratch(unit, name))
+                              lambda name: journal.scratch(unit, name),
+                              hessian=((lambda width: self.contract.accumulator(width, self.device))
+                                       if self.outputs else None))
+        timing.mark("prepare_ns")
         journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
+        timing.mark("core_progress_ns")
         module = None
         if plan:
             lease = self.prefetcher.take(plan[0].id)
@@ -512,6 +711,8 @@ class CausalPass:
                 output.sink.original(unit, lease)
             adapter.gather(module, lease.tensors, context)
             lease.release(after=h2d_event(self.device))
+        timing.mark("load_ns")
+        captures = []
         for capture in adapter.stages(module, context):
             if not self.outputs:
                 continue
@@ -520,39 +721,69 @@ class CausalPass:
             key = journal.upstream_key("+".join(names))
             raw = self.cache.get(key, width, self.device) if self.cache else None
             if raw is None:
-                accumulator = self.contract.accumulator(width, self.device)
-                for rows in capture.rows():
-                    accumulator.add(rows)
+                accumulator = capture.hessian
+                if accumulator is None:
+                    accumulator = self.contract.accumulator(width, self.device)
+                    for rows in capture.rows():
+                        accumulator.add(rows)
                 raw = raw_hessian(accumulator)
                 del accumulator
                 if self.cache:
                     self.cache.put(key, raw)
+            if raw["identity_rows"]:
+                raise ValueError("core projections cannot use expert recovery rows")
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
-            encoded = encoding.encode_capture(capture.modules, raw, self.device, codecs=self.codecs,
-                                              widths=capture.widths)
-            for name in names:
-                for output in self.outputs:
-                    result = encoded[output.codec.name][name]
-                    self._record(evidence, output.key, name,
-                                 {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
-                                  for key, value in tensors.items()})
-                    output.sink.core(unit, name, result.packed, result.metrics)
-            del raw, encoded
+            captures.append((capture.modules, raw, tuple(capture.widths)))
+            del capture, raw
+        timing.mark("capture_ns")
         spec = adapter.expert_groups(unit)
+        routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
+                                                input_dtype=spec.input_dtype)
+        # Every core encode of the unit at once (longest first, two streams), running while the routes and
+        # the expert bank are built, when the device holds both; their results reach the sinks in capture
+        # order before any expert.
+        core = (encoding.CoreEncodes(captures, self.device, codecs=self.codecs,
+                                     reserve=ExpertBank.device_bytes(**routed) if routed else 0)
+                if captures else None)
+        del captures
+
+        def commit_core():
+            for modules, encoded in core.results():
+                for name in modules:
+                    for output in self.outputs:
+                        result = encoded[output.codec.name][name]
+                        self._record(evidence, output.key, name,
+                                     {f"k{bits}.{key}": value for bits, tensors in result.packed.items()
+                                      for key, value in tensors.items()})
+                        output.sink.core(unit, name, result.packed, result.metrics)
         combined = bank = None
+        if core is not None and (spec is None or not core.parallel):
+            commit_core()
+            core = None
         if spec is not None:
-            journal.progress(phase="routes")
-            bank = ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit), width=spec.width,
-                              experts=spec.count, top_k=spec.top_k, device=self.device,
-                              input_dtype=spec.input_dtype,
-                              minimum=self.contract.min_expert_rows if self.outputs else 0)
+            # Nothing runs between the start of the core encodes and this block that could leave them behind.
+            with core if core is not None else contextlib.nullcontext():
+                timing.mark("encode_setup_ns")
+                journal.progress(phase="routes")
+                timing.mark("routes_progress_ns")
+                if core is None:
+                    self._release_cached()
+                bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
+                                  minimum=self.contract.min_expert_rows if self.outputs else 0, **routed)
+            timing.mark("routes_ns")
+            if core is not None:
+                commit_core()
+                core = None
+                self._release_cached()
             receipts = list(bank.receipts())
             evidence["routes"] = xxhash.xxh3_128_hexdigest(
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
             evidence["route_rows"] = [[row["natural_rows"], row["augmented_rows"], row["identity_rows"]]
                                       for row in receipts]
+            timing.mark("core_finish_ns")
             journal.progress(phase="experts")
+            timing.mark("experts_progress_ns")
             reducer = bank.reducer()
             math = adapter.expert_math(module, context)
 
@@ -571,14 +802,21 @@ class CausalPass:
                         evidence["hessians"].update(witnesses)
 
             def progress(done):
-                timing = journal.progress(groups_done=done)
-                journal.event("group", unit=unit, done=done, progress_write=timing)
+                if done == 1:
+                    timing.mark("first_group_ns")
+                write = journal.progress(groups_done=done)
+                journal.event("group", unit=unit, done=done, progress_write=write,
+                              **({"pre_group": timing.fields} if done == 1 else {}))
                 self._hook("group", unit=unit, done=done)
+
+            def original(lease):
+                for output in self.outputs:
+                    output.sink.original(unit, lease)
 
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress)
+                                progress=progress, original=original)
             journal.progress(phase="replay")
             combined = reducer.finish()
         edge = journal.next_edge(unit)

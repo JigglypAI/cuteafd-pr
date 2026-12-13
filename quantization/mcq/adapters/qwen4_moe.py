@@ -30,6 +30,7 @@ native, and writes an empty boundary.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass
 from functools import cached_property
@@ -38,6 +39,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import threading
 from types import SimpleNamespace
 
 import torch
@@ -184,6 +186,14 @@ def _joined_windows(records, cutoff):
         if len(run) >= cutoff:
             return run
     return None
+
+
+def _fresh(value):
+    """``value`` as the scratch store hands it back: contiguous, in its own aligned allocation (the
+    Hessian accumulator picks its kernel by layout and alignment)."""
+    if value.is_contiguous() and value.data_ptr() % 256 == 0:
+        return value
+    return value.clone(memory_format=torch.contiguous_format)
 
 
 class _Stop(Exception):
@@ -617,13 +627,17 @@ class Adapter:
         the gathered PLE rows on the host (an upper bound: every looked-up row distinct)."""
         c, tokens, width = self.config, self.tokens("embed"), self.width
         intermediate = c.moe_intermediate_size
-        o_input = max(c.num_attention_heads * c.head_dim, c.linear_num_value_heads * c.linear_value_head_dim)
         edge = tokens * c.hc_count * width * 2
-        scratch = tokens * 2 * (width + o_input + 2 * width + c.shared_expert_intermediate_size)
+        # The pass keeps the routed phase's inputs (attention output, MoE input); its core Hessians are fed
+        # during the forward.
+        scratch = tokens * 2 * 2 * width
         chunk = CHUNK_ROWS * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
         trellis = 2 * 4 * width * intermediate + 4 * 8 * width * width
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * c.num_experts_per_tok * (4 + 8 + 8 + 8 + 4 + 4),
+                      # each record's routes from its recording forward (int64 ids, FP32 weights, int32
+                      # candidates, FP32 candidate weights), held until the bank takes them
+                      recorded_routes=tokens * c.num_experts_per_tok * (8 + 4 + 4 + 4),
                       weights=workers * GROUP_SIZE * 3 * width * intermediate * 2,
                       hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
         heads = (c.ngram_size - 1) * c.heads_per_ngram
@@ -821,37 +835,88 @@ class Adapter:
     def _attention(block):
         return ("linear_attn", block.linear_attn) if block.layer_type == GDN else ("self_attn", block.self_attn)
 
-    def _record(self, module, hidden, ids):
-        """One vendor forward up to the router, recording the attention output and the MoE input,
-        and with core widths the core projections' inputs (a decoder layer's: the drafter's dense
-        part is native)."""
-        block, seen = module.block, {}
+    @contextlib.contextmanager
+    def _recorder(self, module):
+        """Hooks for vendor forwards of one built unit (a decoder layer or the drafter) up to the router,
+        recording the attention output and the MoE input, and with core widths the core projections'
+        inputs (a decoder layer's: the drafter's dense part is native); then the record's routes
+        (``_route``). Yields ``record(hidden, ids) -> seen``; each calling thread records into its own
+        ``seen``, so forwards of different records may run at once."""
+        block, local = module.block, threading.local()
         core = bool(self.core_widths) and not isinstance(module, _Drafter)
         _, attention = self._attention(block)
         first = attention.in_proj_qkv if block.layer_type == GDN else attention.q_proj
         last = attention.out_proj if block.layer_type == GDN else attention.o_proj
 
         def keep(key):
-            return lambda module, args: seen.__setitem__(key, args[0])
+            return lambda _, args: local.seen.__setitem__(key, args[0])
 
-        def stop(module, args):
+        def stop(_, args):
             raise _Stop
-        hooks = [attention.register_forward_hook(lambda module, args, output: seen.__setitem__(
+        hooks = [attention.register_forward_hook(lambda _, args, output: local.seen.__setitem__(
                      "attention", output[0] if isinstance(output, tuple) else output)),
                  block.mlp.register_forward_pre_hook(keep("normalized")),
                  block.mlp.gate.register_forward_pre_hook(stop)]
         if core:
             hooks += [first.register_forward_pre_hook(keep("x")), last.register_forward_pre_hook(keep("o")),
                       block.mlp.shared_expert.down_proj.register_forward_pre_hook(keep("down"))]
+
+        def record(hidden, ids):
+            local.seen = seen = {}
+            try:
+                self._run(module, hidden, ids)()
+                raise ValueError("the vendor layer did not reach its router")
+            except _Stop:
+                pass
+            finally:
+                local.seen = None
+            seen["routes"] = self._route(block.mlp.gate, seen["normalized"])
+            return seen
         try:
-            self._run(module, hidden, ids)()
-            raise ValueError("the vendor layer did not reach its router")
-        except _Stop:
-            pass
+            yield record
         finally:
             for hook in hooks:
                 hook.remove()
-        return seen
+
+    def _route(self, gate, normalized):
+        """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax:
+        ``(ids, gamma, near, near_gamma)`` of one record's MoE input. Calls the gate's ``forward``, which
+        the recorder's stop hook on the gate module does not see."""
+        logits, gamma, ids = gate.forward(normalized.reshape(-1, self.width))
+        probs = F.softmax(logits, dtype=torch.float, dim=-1)       # the router's own probabilities
+        near, near_gamma = calibrate.candidate_routes(probs, probs, ids,
+                                                      norm_topk_prob=self.config.norm_topk_prob, scale=1.0)
+        return ids, gamma.float(), near, near_gamma
+
+    def _recorded(self, module, context, stores, keys, feed=None):
+        """Every record's recording forward, two at once (``calibrate.ordered_streams``), in corpus
+        order: ``keys`` of each record to ``stores`` (name -> (store, key)), the core taps to ``feed``,
+        the routes kept in ``context.state["routes"]`` for ``routes``."""
+        device = context.device
+        records = ((state["hidden"], ids) for (_, state), ids in zip(context.edge("hidden"),
+                                                                     self._device_prompts(device), strict=True))
+        routes = []
+        # The forwards are closed (their threads joined) before the recorder removes its hooks.
+        with (self._recorder(module) as record,
+              contextlib.closing(calibrate.ordered_streams(lambda item: record(*item), records, device)) as forwards):
+            for seen in forwards:
+                if feed is not None:
+                    feed.add({tap: _fresh(seen[tap]) for tap in feed.accumulators})
+                for name, store in stores.items():
+                    store.append({key: seen[key] for key in keys[name]})
+                routes.append(seen["routes"])
+                del seen
+        for store in stores.values():
+            store.complete()
+        context.state["mlp"] = stores["mlp"]
+        context.state["routes"] = routes
+
+    def _device_prompts(self, device):
+        """The prompt ids on ``device``, copied once per pass rather than once per record and layer."""
+        device = torch.device(device)
+        if getattr(self, "_prompts_on", (None,))[0] != device:
+            self._prompts_on = (device, [ids.to(device) for ids in self.prompts])
+        return self._prompts_on[1]
 
     def _forward(self, module, hidden, ids, kept, routed):
         """The vendor forward of a decoder layer or the drafter with the recorded attention output and
@@ -884,40 +949,41 @@ class Adapter:
                     modules={"lm_head": module.head}, widths=self.core_widths,
                     rows=lambda: (module.mixer(record["hidden"]) for _, record in context.edge("hidden")))
             return
+        routed = ("attention", "normalized")
         if unit == DRAFTER:
             # Only the routed phase's inputs: the drafter's dense part is native.
-            store = context.scratch("mlp")
-            for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True):
-                seen = self._record(module, state["hidden"], ids.to(device))
-                store.append({key: seen[key] for key in ("attention", "normalized")})
-            store.complete()
-            context.state["mlp"] = store
+            self._recorded(module, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed))
             return
         layer, prefix = module, self._prefix(module.index)
         block = layer.block
-        # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
         core = bool(self.core_widths)
-        stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input")) if core else {}
-        stores["mlp"] = context.scratch("mlp")
-        keys = ("attention", "normalized", "down") if core else ("attention", "normalized")
-        for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True):
-            seen = self._record(layer, state["hidden"], ids.to(device))
-            if core:
-                stores["x"].append(dict(x=seen["x"]))
-                stores["o"].append(dict(x=seen["o"]))
-            stores["mlp"].append({key: seen[key] for key in keys})
-        for store in stores.values():
-            store.complete()
-        context.state["mlp"] = stores["mlp"]
-        if not core:
+        captures = [{prefix + leaf: block.get_submodule(leaf).weight for leaf in leaves}
+                    for leaves in self._captures(layer.index)]
+        taps = ("x", "o", "normalized", "down")
+        if core and context.hessian is not None:
+            # A pass that encodes feeds each core Hessian during the forward, one add per record in corpus
+            # order (on the feed's thread): the rows the scratch stores would hand back, without writing
+            # and reading them.
+            hessians = {tap: context.hessian(next(iter(weights.values())).shape[1])
+                        for tap, weights in zip(taps, captures)}
+            with calibrate.HessianFeed(hessians, device) as feed:
+                self._recorded(layer, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed), feed)
+            for tap, weights in zip(taps, captures):
+                yield calibrate.Capture(modules=weights, widths=self.core_widths, hessian=hessians.pop(tap))
             return
+        if not core:
+            # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
+            self._recorded(layer, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed))
+            return
+        # Verification: the core inputs are kept for ``rows()``.
+        stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input"), mlp=context.scratch("mlp"))
+        self._recorded(layer, context, stores, dict(x=("x",), o=("o",), mlp=(*routed, "down")))
 
         def rows(store, key):
             return lambda: (record[key] for _, record in store.records(key, device=device))
-        inputs = (rows(stores["x"], "x"), rows(stores["o"], "x"), rows(stores["mlp"], "normalized"),
+        inputs = (rows(stores["x"], "x"), rows(stores["o"], "o"), rows(stores["mlp"], "normalized"),
                   rows(stores["mlp"], "down"))
-        for leaves, source, kept in zip(self._captures(layer.index), inputs, (stores["x"], stores["o"], None, None)):
-            weights = {prefix + leaf: block.get_submodule(leaf).weight for leaf in leaves}
+        for weights, source, kept in zip(captures, inputs, (stores["x"], stores["o"], None, None)):
             yield calibrate.Capture(modules=weights, rows=source, widths=self.core_widths)
             if kept is not None:
                 shutil.rmtree(kept.directory)
@@ -932,16 +998,14 @@ class Adapter:
 
     def routes(self, module, context):
         """The vendor router's top-k and BF16 routing weights, then the next k by the same softmax."""
-        if context.device.type == "cuda":
-            torch.cuda.empty_cache()       # return the core fit's buffers before the routed phase
-        gate = module.block.mlp.gate
-        for _, record in context.state["mlp"].records("normalized", device=context.device):
-            hidden = record["normalized"].reshape(-1, self.width)
-            logits, gamma, ids = gate(hidden)
-            probs = F.softmax(logits, dtype=torch.float, dim=-1)       # the router's own probabilities
-            near, near_gamma = calibrate.candidate_routes(probs, probs, ids,
-                                                          norm_topk_prob=self.config.norm_topk_prob, scale=1.0)
-            yield hidden, ids, gamma.float(), near, near_gamma
+        # Computed in the recording forward (``_route``); ``_recorded`` appends a record's routes and its MoE
+        # input together, so both are in corpus order. Each record's routes are dropped once yielded.
+        routes, inputs = context.state.pop("routes"), context.state["mlp"]
+        if len(routes) != len(inputs.index):
+            raise ValueError(f"{len(routes)} recorded routes for {len(inputs.index)} MoE inputs")
+        routes.reverse()
+        for _, record in inputs.records("normalized", device=context.device):
+            yield record["normalized"].reshape(-1, self.width), *routes.pop()
 
     def expert_math(self, module, context):
         c = self.config

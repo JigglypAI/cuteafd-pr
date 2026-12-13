@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_synthetic as synthetic
+from mcq import encode
 
 
 def outputs(root, codecs=(synthetic.Codec(),)):
@@ -61,13 +62,26 @@ def test_each_group_records_its_progress_write_outside_sealed_evidence(reference
     assert [(row["unit"], row["done"]) for row in groups] == [
         (f"layer-{layer}", done) for layer in range(synthetic.LAYERS)
         for done in range(1, synthetic.EXPERTS // synthetic.GROUP + 1)]
+    previous = {row["ordinal"]: row["time"] for row in events if row["event"] == "seal"}
+    stages = {"transition_ns", "prepare_ns", "core_progress_ns", "load_ns", "capture_ns",
+              "encode_setup_ns", "routes_progress_ns", "routes_ns", "core_finish_ns",
+              "experts_progress_ns", "first_group_ns"}
     for row in groups:
+        if row["done"] == 1:
+            before = row["pre_group"]
+            assert before.keys() == stages | {"started_at", "after_seal"}
+            assert before["after_seal"] is True
+            assert before["started_at"] == previous[int(row["unit"].removeprefix("layer-"))]
+            assert all(type(before[key]) is int and before[key] >= 0 for key in stages)
+        else:
+            assert "pre_group" not in row
         timing = row["progress_write"]
         assert timing["started_at"] > 0
         assert all(timing[stage] >= 0 for stage in ("create_ns", "write_flush_ns", "file_sync_ns",
                                                    "close_replace_ns", "directory_sync_ns", "cleanup_ns"))
     for path in [journal / "progress.json", journal / "frontier.json", *sorted((journal / "layers").iterdir())]:
         assert "progress_write" not in path.read_text()
+        assert "pre_group" not in path.read_text()
 
 
 def test_original_view_is_the_source_bytes(reference, snapshot):
@@ -86,6 +100,40 @@ def test_worker_count_does_not_change_any_byte(reference, snapshot, tmp_path, wo
     synthetic.run(tmp_path, snapshot, workers=workers)
     assert outputs(tmp_path) == outputs(reference)
     assert evidence(tmp_path) == evidence(reference)
+
+
+def test_core_encodes_overlapping_the_routes_write_the_same_bytes(reference, snapshot, tmp_path, monkeypatch):
+    """The overlap a CUDA device takes, forced on the host; a failure in the routes waits for the encodes."""
+    started = []
+    original = encode.CoreEncodes.__init__
+
+    def forced(self, *arguments, **keywords):
+        assert keywords["reserve"] > 0                 # the bank built meanwhile is accounted for
+        original(self, *arguments, **dict(keywords, parallel=True))
+        started.append(self)
+    monkeypatch.setattr(encode.CoreEncodes, "__init__", forced)
+    synthetic.run(tmp_path / "overlap", snapshot, workers=1)
+    assert len(started) == synthetic.LAYERS and all(core.parallel for core in started)
+    assert outputs(tmp_path / "overlap") == outputs(reference)
+    assert evidence(tmp_path / "overlap") == evidence(reference)
+
+    def routes(self, module, context):
+        raise RuntimeError("routes")
+        yield
+    monkeypatch.setattr(synthetic.Adapter, "routes", routes)
+    with pytest.raises(RuntimeError, match="routes"):
+        synthetic.run(tmp_path / "failed", snapshot, workers=1)
+    assert started[-1]._handles == [] and started[-1].jobs is None
+
+
+@pytest.mark.parametrize("codecs", [(synthetic.Codec(),), (synthetic.Codec(), synthetic.Codec("other", -0.3))])
+def test_hessian_fed_during_the_forward_is_the_scratch_round_trip(snapshot, tmp_path, codecs):
+    """``Capture.hessian`` (one add per record during the forward) against ``rows()`` read back from
+    scratch: the same raw Hessian bytes, packed bytes and evidence, one codebook or two."""
+    synthetic.run(tmp_path / "rows", snapshot, workers=1, cache=False, codecs=codecs)
+    synthetic.run(tmp_path / "taps", snapshot, workers=1, cache=False, codecs=codecs, taps=True)
+    assert outputs(tmp_path / "taps", codecs) == outputs(tmp_path / "rows", codecs)
+    assert evidence(tmp_path / "taps") == evidence(tmp_path / "rows")
 
 
 def test_repeat_without_hessian_cache_and_with_a_tight_ram_window_is_identical(reference, snapshot, tmp_path):
@@ -125,6 +173,11 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, triple, snapsh
     assert (tmp_path / "journal" / "scratch").exists()
     resumed = subprocess.run(command, capture_output=True)
     assert resumed.returncode == 0, resumed.stderr.decode()
+    events = map(json.loads, (tmp_path / "journal/events.jsonl").read_text().splitlines())
+    first, retry = (row["pre_group"] for row in events
+                    if row["event"] == "group" and row["unit"] == unit and row["done"] == 1)
+    assert first["after_seal"] is True
+    assert retry["after_seal"] is False and retry["transition_ns"] == 0
     assert outputs(tmp_path, codecs) == outputs(reference, codecs)
     assert evidence(tmp_path) == evidence(reference)
     assert json.loads((tmp_path / "journal" / "frontier.json").read_text())["files"] == \

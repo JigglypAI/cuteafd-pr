@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use cuteafd_api::openai::probe::ProbeSpec;
 use serde_json::{json, Value};
 
+mod c64;
+
 /// Eight kinds of output, thinking off.
 pub const CONTENT: [(&str, &str); 8] = [
     ("code", "Write a complete Python module that implements a thread-safe LRU cache with per-entry TTL expiry, \
@@ -239,6 +241,9 @@ impl Panel for Concurrency {
         Self::levels(info).iter().map(|&c| 2.0 * rates.seconds(120.0 * c as f64, 192.0) * (1.0 + 0.08 * c as f64)).sum()
     }
     fn run(&self, ctx: &Ctx<'_>) -> Result<Value> {
+        if ctx.panel_config.is_some_and(crate::panel_config::c64_receipts) {
+            return c64::run(ctx.client, ctx.info);
+        }
         let levels = Self::levels(ctx.info);
         let options = ctx.panel_config.map(crate::sustained::Options::parse).transpose()?.unwrap_or_default();
         let mut points = Vec::new();

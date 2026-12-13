@@ -398,7 +398,13 @@ impl Ticket {
     /// The request left the scheduler after `generated` tokens: finished if it
     /// sent its finish ([`Self::finishing`]), else its client left.
     pub fn done(&mut self, generated: usize) {
-        self.retire(if self.finished { "finished" } else { "cancelled" }, generated);
+        self.done_once(generated);
+    }
+
+    /// Return true only for the call that retired this ticket, so scheduler
+    /// counters and the console share a single retirement boundary.
+    pub fn done_once(&mut self, generated: usize) -> bool {
+        self.retire(if self.finished { "finished" } else { "cancelled" }, generated)
     }
 
     /// The client left before the request produced anything.
@@ -407,12 +413,13 @@ impl Ticket {
     /// The engine failed the request after `generated` tokens.
     pub fn fail(&mut self, generated: usize) { self.retire("failed", generated); }
 
-    fn retire(&mut self, reason: &'static str, generated: usize) {
-        if std::mem::replace(&mut self.done, true) { return; }
+    fn retire(&mut self, reason: &'static str, generated: usize) -> bool {
+        if std::mem::replace(&mut self.done, true) { return false; }
         if let Some(usage) = &self.usage { usage.retired(generated as u64, reason); }
         totals::retired();
         crate::shared::host_heap::on_request_retired();
         lifecycle(Event::Retire { id: self.id, at: Instant::now(), reason, generated: generated as u32 });
+        true
     }
 }
 

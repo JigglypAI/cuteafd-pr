@@ -331,6 +331,33 @@ impl<P: Placement, D> Active<'_, P, D> {
         self.job.events.send(Ok(chunk)).map_err(|_| anyhow::anyhow!("client went away"))
     }
 
+    /// Keep the console ticket and the scheduler's first-request sample in sync,
+    /// including completions that never enter a decode round.
+    fn retire(&mut self, requests: &mut u64, generated_total: &mut u64) {
+        if self.ticket.done_once(self.generated) {
+            *requests += 1;
+            *generated_total += self.generated as u64;
+        }
+    }
+
+    /// A request ending here has no decode round. Retain its prompt before
+    /// retirement, just as we do before admitting a continuing request.
+    fn emit_first(&mut self, retain_prompt: impl FnOnce(&P), requests: &mut u64, generated_total: &mut u64) -> bool {
+        let token = self.next;
+        let emitted = self.emit(token);
+        self.ticket.first(token);
+        retain_prompt(&self.placement);
+        match emitted {
+            Ok(false) => return false,
+            Ok(true) => {}
+            Err(error) => {
+                let _ = self.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+            }
+        }
+        self.retire(requests, generated_total);
+        true
+    }
+
     /// Streams each selected token once in the family's output representation;
     /// returns true when the request is finished.
     fn emit(&mut self, token: u32) -> Result<bool> {
@@ -1583,20 +1610,11 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 })();
                 match admitted {
                     Ok(mut request) => {
-                        let token = request.next;
-                        let emitted = request.emit(token);
-                        request.ticket.first(token);
-                        retain_prompt(&mut cache, &request.placement);
-                        match &emitted {
-                            Ok(false) => { active.push(request); admitted_any = true; }
-                            // Finished at its first token: its turn is its prompt snapshot.
-                            Ok(true) | Err(_) => {
-                                if let Err(error) = &emitted {
-                                    let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                                }
-                                request.ticket.done(request.generated);
-                                release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement))
-                            }
+                        if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total) {
+                            release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                        } else {
+                            active.push(request);
+                            admitted_any = true;
                         }
                     }
                     Err(error) => {
@@ -1616,9 +1634,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
         reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            request.retire(&mut requests, &mut generated_total);
             release(&family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         })?;
         drop(holding);
@@ -1643,9 +1659,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
             }
             let mut request = active.remove(index);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            request.retire(&mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
             let phases = std::mem::take(&mut *engine.profile().borrow_mut());
             tracing::info!(tokens = request.generated, seconds, tok_s = request.generated as f64 / seconds,
@@ -2570,6 +2584,69 @@ mod loop_abort_tests {
             assert_eq!(response["usage"]["completion_tokens"].as_u64(), Some(tokens.len() as u64));
         }
         Ok(())
+    }
+
+    #[test]
+    fn first_token_completion_publishes_a_retirement_without_decode() -> Result<()> {
+        // The console counters are process-wide. Isolate their exact deltas
+        // from tests exercising unrelated requests on other threads.
+        if std::env::var_os("CUTEAFD_TEST_ISOLATED_PREFILL_STATS").is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::qwen::scheduler::loop_abort_tests::first_token_completion_publishes_a_retirement_without_decode"])
+                .env("CUTEAFD_TEST_ISOLATED_PREFILL_STATS", "1").output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
+        let dir = byte_tokenizer();
+        let (mut requests, mut generated) = (0, 0);
+        let once = std::sync::Once::new();
+        let mut captures = 0;
+        let mut gate = PublishGate::default();
+        let now = Instant::now();
+        assert!(gate.due(false, [0; 5], now));
+        let mut retained = 0;
+        for n in 1..=9 {
+            let (mut request, _receiver) = active(&dir, 1, shipped());
+            request.ticket = console::admit(1, 0, 1, false, 0, now, None);
+            request.next = 65;
+            assert!(request.emit_first(|_| retained += 1, &mut requests, &mut generated));
+            assert_eq!((requests, generated, retained), (n, n, n));
+            assert!(gate.due(false, [requests, generated, 0, 0, 0], now));
+            probe::first_request(&once, requests, || captures += 1);
+            assert_eq!(captures, 1);
+            request.retire(&mut requests, &mut generated);
+            assert_eq!((requests, generated), (n, n), "duplicate retirement");
+        }
+        let totals = console::totals::snapshot();
+        assert_eq!(totals["requests_admitted"], 9);
+        assert_eq!(totals["requests_retired"], requests);
+        assert_eq!(totals["output_tokens"], generated);
+
+        let (mut request, _receiver) = active(&dir, 2, shipped());
+        request.ticket = console::admit(1, 0, 2, false, 0, now, None);
+        request.next = 65;
+        assert!(!request.emit_first(|_| retained += 1, &mut requests, &mut generated));
+        assert_eq!((requests, generated, retained), (9, 9, 10));
+        assert!(request.emit(66)?);
+        request.retire(&mut requests, &mut generated);
+        assert_eq!((requests, generated), (10, 11));
+        Ok(())
+    }
+
+    #[test]
+    fn first_token_stop_and_disconnect_retire_without_decode() {
+        let dir = byte_tokenizer();
+        for closed in [false, true] {
+            let (mut request, receiver) = active(&dir, 8, shipped());
+            request.ticket = console::admit(1, 0, 8, false, 0, Instant::now(), None);
+            request.next = 65;
+            request.output = Output::TokenIds;
+            if closed { drop(receiver); } else { request.job.stop_token_ids.push(65); }
+            let (mut requests, mut generated) = (0, 0);
+            assert!(request.emit_first(|_| {}, &mut requests, &mut generated));
+            assert_eq!((requests, generated), (1, 1));
+        }
     }
 
     #[test]

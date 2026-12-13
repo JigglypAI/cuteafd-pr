@@ -965,23 +965,15 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     Ok(mut request) => {
                         let token = request.next;
                         let emitted = request.emit(token);
-                        if let Err(error) = &emitted {
-                            let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        }
                         request.ticket.first(token);
                         retain_prompt(cache, &request.placement);
-                        match &emitted {
-                            Ok(false) => active.push(request),
-                            // Finished at its first token: its turn is its prompt snapshot.
-                            Ok(true) | Err(_) => {
-                                if let Err(error) = &emitted {
-                                    let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                                }
-                                failures.finished(&request.job.events);
-                                request.ticket.done(request.generated);
-                                release(family, cache, &mut free_rings, &mut free_slots, &request.placement,
-                                    request.slot)
-                            }
+                        if crate::shared::serve::retire_first(emitted, &request.job.events, &mut request.ticket,
+                            request.generated, &mut requests, &mut generated_total) {
+                            failures.finished(&request.job.events);
+                            release(family, cache, &mut free_rings, &mut free_slots, &request.placement,
+                                request.slot);
+                        } else {
+                            active.push(request);
                         }
                     }
                     Err(error) => {
@@ -1003,10 +995,8 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
         reserve.round(cache, family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
-            requests += 1;
-            generated_total += request.generated as u64;
             failures.finished(&request.job.events);
-            request.ticket.done(request.generated);
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(family, cache, &mut free_rings, &mut free_slots, &request.placement, request.slot);
         })?;
         drop(holding);
@@ -1030,9 +1020,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             }
             let mut request = active.remove(index);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            request.ticket.done(request.generated);
-            requests += 1;
-            generated_total += request.generated as u64;
+            crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
             let phases = std::mem::take(&mut *engine.profile.borrow_mut());
             let [cycles, dflash, dflash_ok, copy, copy_ok, draft_calls] = request.counts;
@@ -1387,7 +1375,7 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, reserve: &Reserve, stalled: usize) {
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| crate::shared::memory_report::reconcile::capture("first_request"));
+        crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
     }
     if active == 0 && prefilling == 0 { cache.refresh_serving_stats(); }
     let prefix_stats = cache.serving_stats();
@@ -1427,7 +1415,7 @@ mod lane_tests {
             .split_once("\npub(super) fn serving_queue_depth").unwrap().0;
         let completed = publish.find("if requests > 0").unwrap();
         let once = publish.find("static FIRST: std::sync::Once").unwrap();
-        let capture = publish.find("FIRST.call_once(|| crate::shared::memory_report::reconcile::capture(\"first_request\"))").unwrap();
+        let capture = publish.find("crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture(\"first_request\"))").unwrap();
         let replace = publish.find("*stats = serde_json::json!").unwrap();
         assert!(completed < once && once < capture && capture < replace);
         assert!(!publish.contains("graph_capture_stats"), "diagnostics belong to HTTP stats fetches");

@@ -465,10 +465,13 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         (true, None) => anyhow::bail!("Qwen mapped PLE layer without table headers"),
         (false, _) => None,
     };
+    // Explicit --prefill-units enables per-layer uploads even for one local wave.
+    // Match the engine's workspace selection for both staging and pinned logits.
+    let unit_prefill = args.prefill_shape()?.is_some();
     let (bounds, mtp_upload) = UploadInputs { prefill_rows: usize::try_from(unit_rows)?,
         waves: usize::try_from(waves)?, spark: spark_ranks > 0, mtp: mtp && cfg.mtp_layers > 0, ple_ids: !mapped,
         packed_decode_tables: cuteafd_loader::families::qwen4::packs_prefill(cfg.architecture, owners, spark_ranks > 0, mtp && cfg.mtp_layers > 0) }
-        .bounds_with_decode_rows(cfg, decode_rows)?;
+        .bounds_for_unit_prefill(cfg, decode_rows, unit_prefill)?;
     let (prefix_quota, prefix_chunk) = match &args.planner_host_prefix {
         Some((prefix, concurrency)) if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() =>
             qwen4::host::prefix_quota(qwen4::host::prefix_geometry(cfg, layers, mtp, args.kv_format)?,
@@ -491,7 +494,7 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         memory: HostMemory { total, available },
         ple, uploads: vec![bounds; owners], mtp_upload,
         pinned_logits: pinned_logits_bytes_rows(owners, cfg.vocab_size as u64, decode_rows)?,
-        mtp_pinned_logits: mtp_pinned_logits_bytes(args.prefill_shape()?.is_some(), mtp && cfg.mtp_layers > 0, cfg.vocab_size as u64)?,
+        mtp_pinned_logits: mtp_pinned_logits_bytes(unit_prefill, mtp && cfg.mtp_layers > 0, cfg.vocab_size as u64)?,
         scoring_logits: scoring_logits_bytes_rows(shape.span_rows, cfg.vocab_size as u64, decode_rows)?,
         prefix_quota, prefix_chunk,
         // When `QwenEncoders` prices a planned local RTX encoder, it owns `media_cache`
@@ -1701,6 +1704,44 @@ mod tests {
                 assert_eq!(measured.len(), 1, "the sampled occupancy is one named owner");
                 assert_eq!(measured[0].bytes, baseline,
                     "the owner charges the sampled bytes, not a second estimate");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_single_wave_admits_unit_uploads_without_sparks() -> anyhow::Result<()> {
+        use clap::Parser;
+        use super::super::engine::{validate_admitted_host, HostUploadFlags, PAGE_ROWS, UNIT_PAGES};
+        use super::HostWorkspaceBytes;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] engine: super::super::EngineArgs }
+        let mut cfg = cuteafd_loader::families::qwen4::Qwen4Config::from_hf(
+            &cuteafd_loader::plan::testing::qwen4_config(4))?;
+        cfg.mtp_layers = 1;
+        let mut args = Cli::parse_from(["test", "--snapshot", ".", "--native-lib", "native.so",
+            "--local-experts", "--prefill-rows", "4096", "--prefill-waves", "1"]).engine;
+        let pages = args.prefill_rows / PAGE_ROWS;
+        let pools = pages / UNIT_PAGES;
+        for explicit in [false, true] {
+            args.prefill_units = explicit.then_some(4096);
+            let units = args.prefill_shape()?.map_or(0, |shape| shape.waves as usize);
+            assert_eq!(units, usize::from(explicit));
+            for mtp in [false, true] {
+                let host = super::host_owners_with_memory(&args, &cfg, 4, mtp,
+                    1, 0, false, None, 0, (1 << 40, 1 << 40))?;
+                let flags = HostUploadFlags::new(cfg.architecture, 1, false, mtp, true);
+                let prefill = flags.workspace(&cfg, 4096, false, pages, pools, units, 1)?;
+                let mut tables = vec![("qwen4/owner-0/prefill/staging".into(), prefill.staging)];
+                if explicit && mtp {
+                    let draft = HostWorkspaceBytes::mtp(&cfg, 4096, pages, pools, units)?;
+                    tables.push(("qwen4/owner-0/mtp-prefill/staging".into(), draft.staging));
+                    tables.push(("qwen4/owner-0/mtp-prefill/pinned-logits".into(), draft.logits));
+                } else {
+                    assert!(host.mtp_upload.is_none());
+                    assert_eq!(host.mtp_pinned_logits, 0);
+                }
+                validate_admitted_host(&host, &tables, 0, pools as u64)?;
             }
         }
         Ok(())

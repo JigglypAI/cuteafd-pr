@@ -287,6 +287,7 @@ impl Glm {
             (layers, moe, mtp, GlmCacheConfig::Dsa(cfg))
         } else {
             let cfg = GlmNextConfig::from_hf(&checkpoint.config)?;
+            crate::families::glm5_flash::core::check_mc_mtp_experts(&cfg, checkpoint)?;
             let layers = (0..cfg.layers)
                 .map(|layer| LayerSpec {
                     attention: match cfg.attention[layer] {

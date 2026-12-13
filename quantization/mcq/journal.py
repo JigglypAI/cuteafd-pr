@@ -520,6 +520,30 @@ class _Reader:
         self._thread.join()
 
 
+class UnitTiming:
+    """Consecutive host intervals through the first expert group, including descheduling.
+
+    Start at the previous seal event when available in this process. A resumed
+    unit starts a new measurement, never including downtime or a failed attempt.
+    The committer thread takes the last mark before its first progress write.
+    """
+
+    def __init__(self, seal_clock):
+        if seal_clock is None:
+            started_at, self._last = time.time(), time.monotonic_ns()
+            transition = 0
+        else:
+            started_at, sealed = seal_clock
+            self._last = time.monotonic_ns()
+            transition = self._last - sealed
+        self.fields = dict(started_at=started_at, after_seal=seal_clock is not None, transition_ns=transition)
+
+    def mark(self, stage):
+        now = time.monotonic_ns()
+        self.fields[stage] = now - self._last
+        self._last = now
+
+
 class Journal:
     """One run's durable state under ``root``; the package files live under ``output``."""
 
@@ -538,6 +562,7 @@ class Journal:
         self._writers = []      # record stores of the open unit, drained before their files go
         self._new_directories = set()
         self._events = None
+        self._seal_clock = None
         self._progress = dict(phase="audit", unit=None, groups_done=0, groups=0)
         self._beat = time.monotonic()
         self._recover()
@@ -723,12 +748,21 @@ class Journal:
             self._events = None
 
     # Events and progress.
+    def begin_unit_timing(self):
+        clock, self._seal_clock = self._seal_clock, None
+        return UnitTiming(clock)
+
     def event(self, kind, **fields):
         """One line in events.jsonl: timings, memory by named owner, prefetch waits, bytes read."""
         if self._events is None:
             self._events = (self.root / "events.jsonl").open("a")
-        self._events.write(canonical(dict(event=kind, time=time.time(), **fields)) + "\n")
+        stamp = time.time()
+        if kind == "seal":
+            tick = time.monotonic_ns()
+        self._events.write(canonical(dict(event=kind, time=stamp, **fields)) + "\n")
         self._events.flush()
+        if kind == "seal":
+            self._seal_clock = stamp, tick
 
     def progress(self, **fields):
         """Update progress.json (phase, unit, groups done, ETA) and tell the watchdog work advanced."""

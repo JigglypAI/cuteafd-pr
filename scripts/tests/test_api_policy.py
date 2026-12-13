@@ -3,6 +3,9 @@ from pathlib import Path
 import os
 import stat
 import subprocess
+import sys
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "scripts/lib/release-common.sh"
@@ -196,4 +199,114 @@ def test_shared_stores_must_be_owned_by_the_launching_user(tmp_path):
     family = (ROOT / "scripts/launch/run-family.sh").read_text()
     shared = family[family.index("shared_api_state() {"):]
     assert shared.index('release_require_owned_state "$bench_dir" "$fidelity_cache"') < shared.index('mkdir -p "$fidelity_cache"')
-    assert 'release_require_writable_state "$bench_dir" "$fidelity_cache"' in shared
+
+
+def writable_state(*args, env=None):
+    """Run the check exactly as worker shells receive it (declare -f), without the repo."""
+    script = (f'source "{COMMON}"; '
+              """exec bash -c "$(declare -f release_require_writable_state)"'; release_require_writable_state "$@"' check "$@" """)
+    return subprocess.run(["bash", "-c", script, "test", *map(str, args)], capture_output=True, text=True, env=env)
+
+
+def as_other_owner(tmp_path):
+    """An environment whose python3 reports another uid, so our files look like someone else's."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python3").write_text(
+        f"#!/bin/sh\nexec {sys.executable} -c 'import os, sys; os.getuid = lambda: 4242; exec(sys.stdin.read())' \"$@\"\n")
+    (shim / "python3").chmod(0o755)
+    return {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+
+
+ANY_STATE = pytest.mark.parametrize("flags", [(), ("--allow-read-only-files",)], ids=["in-place", "read-only-ok"])
+
+
+def test_read_only_file_we_own_passes_only_where_files_are_not_updated_in_place(tmp_path):
+    store = tmp_path / "store dir"
+    (store / "config").mkdir(parents=True)
+    reference = store / "config" / "reference.safetensors"
+    reference.write_text("reference")
+    reference.chmod(0o444)
+    assert writable_state("--allow-read-only-files", store).returncode == 0
+    result = writable_state(store)  # SQLite databases, appended logs
+    assert result.returncode == 1
+    assert str(reference) in result.stderr and f"chmod -R u+rwX '{reference}'" in result.stderr
+    assert writable_state("--file", reference).returncode == 1
+    assert stat.S_IMODE(reference.stat().st_mode) == 0o444  # never repaired here
+    reference.chmod(0o000)
+    assert writable_state("--allow-read-only-files", store).returncode == 1
+
+
+def test_read_only_file_of_another_owner_is_refused(tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    reference = store / "reference.json"
+    reference.write_text("{}")
+    env = as_other_owner(tmp_path)
+    assert writable_state("--allow-read-only-files", store, env=env).returncode == 0  # writable: fine as before
+    reference.chmod(0o444)
+    result = writable_state("--allow-read-only-files", store, env=env)
+    assert result.returncode == 1
+    assert str(reference) in result.stderr and "sudo chown -R 4242:" in result.stderr
+
+
+@ANY_STATE
+@pytest.mark.parametrize("mode", [0o555, 0o600, 0o000])
+def test_directory_we_cannot_write_or_enter_is_refused(tmp_path, flags, mode):
+    locked = tmp_path / "store" / "locked"
+    (locked / "child").mkdir(parents=True)
+    locked.chmod(mode)
+    try:
+        result = writable_state(*flags, tmp_path / "store")
+    finally:
+        locked.chmod(0o755)
+    assert result.returncode == 1
+    assert f"{locked} is not usable" in result.stderr and "chmod -R u+rwX" in result.stderr
+
+
+@ANY_STATE
+def test_dangling_and_read_only_symlinks_are_refused(tmp_path, flags):
+    store, target = tmp_path / "store", tmp_path / "target"
+    store.mkdir()
+    link = store / "link"
+    link.symlink_to(target)
+    result = writable_state(*flags, store)
+    assert result.returncode == 1 and f"{link} is a symlink to {target}" in result.stderr
+    target.write_text("")
+    assert writable_state(*flags, store).returncode == 0
+    target.chmod(0o444)
+    result = writable_state(*flags, store)
+    assert result.returncode == 1 and f"rm {link}" in result.stderr
+
+
+def shared_api_state(home):
+    """The real shared_api_state up to the point where it has accepted both shared stores."""
+    family = (ROOT / "scripts/launch/run-family.sh").read_text()
+    body = family[family.index("shared_api_state() {"):family.index("\napi_args=() api_mount_args=()")]
+    script = f'set -euo pipefail; source "{COMMON}"\n{body}\n}}\nshared_api_state image test; echo accepted'
+    return subprocess.run(["bash", "-c", script], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+
+
+def test_shared_stores_accept_finished_references_and_refuse_with_exit_78(tmp_path):
+    bench, fidelity = tmp_path / ".cache/cuteafd/bench", tmp_path / ".cache/cuteafd/fidelity"
+    result = shared_api_state(tmp_path)
+    assert result.returncode == 0 and result.stdout == "accepted\n", result.stderr
+    reference, database = fidelity / "reference.json", bench / "bench.sqlite"
+    reference.write_text("{}")
+    reference.chmod(0o444)
+    database.write_text("")
+    assert shared_api_state(tmp_path).returncode == 0
+    database.chmod(0o444)  # the server updates it in place
+    result = shared_api_state(tmp_path)
+    assert result.returncode == 78 and "accepted" not in result.stdout and str(database) in result.stderr
+    database.chmod(0o644)
+    fidelity.chmod(0o555)
+    assert shared_api_state(tmp_path).returncode == 78
+    fidelity.chmod(0o755)
+    reference.unlink()
+    fidelity.rmdir()
+    fidelity.parent.chmod(0o555)  # a missing store cannot be created
+    assert shared_api_state(tmp_path).returncode == 78
+    fidelity.parent.chmod(0o755)
+    fidelity.symlink_to(bench)  # refused by release_require_owned_state
+    assert shared_api_state(tmp_path).returncode == 78

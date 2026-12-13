@@ -12,9 +12,9 @@ the same code runs the published 45-layer checkpoint and a small test snapshot.
 Units, in causal order: ``embed`` (embedding and the bundled vision tower),
 ``layer-00`` .. ``layer-NN`` (target decoder layers), ``head`` (final norm and
 vocabulary head; it writes the MTP input boundary) and ``layer-<N+1>`` (the MTP
-decoder layer). MTP follows the MUL1 MC recipe: its core is stored at the core
-widths, its routed experts at the expert width, and its input projection
-``eh_proj`` stays source-native in every view.
+decoder layer). Original retains the BF16 MTP projections. The compact views
+store its core at the core widths and its routed experts at the expert width.
+The input projection ``eh_proj`` stays source-native in every view.
 """
 from __future__ import annotations
 
@@ -252,15 +252,16 @@ class Adapter:
         prefix = self._layer_prefix(index)
         rows = [self._module(prefix + leaf, self.core_widths) for leaf in self._core_leaves(index)]
         if self._sparse(index):
-            rows += [self._module(f"{prefix}mlp.experts.{expert}.{part}", (self.expert_bits,), expert=True)
+            rows += [self._module(f"{prefix}mlp.experts.{expert}.{part}", (self.expert_bits,),
+                                  expert=True, drafter=index == self.layers)
                      for expert in range(self.config["n_routed_experts"]) for part in PARTS]
         return rows
 
-    def _module(self, name, bits, expert=False):
+    def _module(self, name, bits, expert=False, drafter=False):
         extent = self.inventory.get(name + ".weight")
         if extent is None or extent.dtype != "BF16" or len(extent.shape) != 2 or extent.shape[1] % 128:
             raise ValueError(f"missing or unreviewed projection: {name}")
-        return Module(name, extent.shape[1], extent.shape[0], tuple(bits), expert)
+        return Module(name, extent.shape[1], extent.shape[0], tuple(bits), expert, drafter)
 
     # Audit: every source tensor gets exactly one role and one owning unit.
     def _assign_roles(self):
@@ -277,8 +278,9 @@ class Adapter:
                     raise ValueError(f"source tensor outside the layer schedule: {name}")
                 envelope = int(index) == self.layers and leaf.removesuffix(".weight") in MTP_NATIVE
                 owners[name] = "head" if envelope else self._unit(int(index))
-                roles[name] = ("expert" if name in selected and selected[name].expert
-                               else "core" if name in selected else "native")
+                module = selected.get(name)
+                roles[name] = ("native" if module is None else "drafter" if module.drafter
+                               else "expert" if module.expert else "core")
             else:
                 raise ValueError(f"source tensor has no role: {name}")
         missing = selected.keys() - roles.keys()
@@ -288,7 +290,7 @@ class Adapter:
         return roles
 
     def role(self, name):
-        """``core`` (quantized per view), ``expert`` (quantized, shared) or ``native`` (kept, shared)."""
+        """``core`` (quantized per view), ``drafter`` (MTP experts), ``expert`` (shared) or ``native`` (kept, shared)."""
         return self._roles[name]
 
     def audit(self):
@@ -302,7 +304,7 @@ class Adapter:
             if index == self.layers:
                 expected |= {prefix + leaf + ".weight" for leaf in (*MTP_NATIVE, "shared_head.norm")}
             actual = {name for name in self.inventory
-                      if name.startswith(prefix) and self._roles[name] != "expert"}
+                      if name.startswith(prefix) and self._roles[name] not in ("expert", "drafter")}
             if actual != expected:
                 raise ValueError(f"layer {index} tensors differ from the vendor module: "
                                  f"missing={sorted(expected - actual)[:4]} extra={sorted(actual - expected)[:4]}")
@@ -351,7 +353,7 @@ class Adapter:
     # Reading.
     def read_plan(self, unit):
         core = sorted((extent for name, extent in self.inventory.items()
-                       if self._owners[name] == unit and self._roles[name] != "expert"),
+                       if self._owners[name] == unit and self._roles[name] not in ("expert", "drafter")),
                       key=lambda extent: (extent.file, extent.offset))
         if unit == "head":
             # The MTP input boundary needs the token embedding again; it is written once, by ``embed``.
@@ -364,7 +366,8 @@ class Adapter:
                 extents = tuple(self.inventory[f"{prefix}mlp.experts.{expert}.{part}.weight"]
                                 for expert in range(start, min(start + spec.group_size, spec.count))
                                 for part in PARTS)
-                plan.append(sourcing.ReadUnit(f"{unit}/experts-{start:03d}", extents, unit))
+                plan.append(sourcing.ReadUnit(f"{unit}/experts-{start:03d}", extents, unit,
+                                              keep_original=unit == self._unit(self.layers)))
         return plan
 
     # Building the vendor modules from one lease.
@@ -481,8 +484,6 @@ class Adapter:
 
     def routes(self, module, context):
         """The native unsorted top eight, then candidates ranked with the same correction bias."""
-        if context.device.type == "cuda":
-            torch.cuda.empty_cache()       # return the core fit's buffers before the routed phase
         gate = module.mlp.gate
         for _, record in context.state["mlp"].records("normalized", device=context.device):
             hidden = record["normalized"].reshape(-1, self.width)
@@ -530,8 +531,9 @@ class Adapter:
 
     # Package metadata.
     def expert_patterns(self):
-        """One anchored pattern for every routed expert projection of the pass."""
-        layers = [self._index(unit) for unit in self._units if self.expert_groups(unit) is not None]
+        """Only target experts are shared. The writer adds MTP patterns to compact views."""
+        layers = [self._index(unit) for unit in self._units if self.expert_groups(unit) is not None
+                  and self._index(unit) != self.layers]
         if not layers:
             return []
         experts = "|".join(map(str, range(self.config["n_routed_experts"])))

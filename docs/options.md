@@ -138,6 +138,16 @@ estimate (all passes/retries/hooks included), with headroom. `--max-run SECONDS`
 explicitly sets the whole lease's hard limit, not an individual
 `--run-timeout`. See [serving-turn budget](wip-cards.md#serving-turn-budget).
 
+For a request-level C64 diagnostic use `wip-cards.py --panels concurrency
+--panel-config 'concurrency={"c64_receipts":true}' --matched-prompts` with
+`CONCURRENCY=64` and speculation enabled. This runs one distinct-v2 warm-up
+wave and one timed wave of 64 streams each, with 192 output tokens allowed per
+request. Each stream records the engine admission hash, input and output text
+digests, timings, usage and speculation counters. WIP checks each wave against
+coordinator admission logs and rejects timed graph captures. Run other panels,
+sustained mode and external sweeps separately. These diagnostic timings include
+probe overhead and do not certify lossless speculation.
+
 `concurrency={"sustained":true,"multiplier":4}` adds continuous-refill rows after
 the existing closed-batch concurrency rows (which retain their schema and workload).
 `sustained` defaults to false; `multiplier` is an integer in 2..64, default 4.

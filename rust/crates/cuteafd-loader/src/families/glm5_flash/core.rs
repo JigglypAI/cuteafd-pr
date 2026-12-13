@@ -10,6 +10,33 @@ const PREFIX: &str = "model.language_model.layers.";
 
 pub(crate) const NATIVE_CORE_WIDTHS: &[usize] = &[4, 6, 8];
 
+/// MCQ stores the MTP expert projections as per-expert BF16 weights in original
+/// (also the backing for derived FP8), and EXL3 in both compact indices. Older
+/// publications share EXL3 across all views. Check the selected index without
+/// making the external-drafter coordinator open an unused MTP shard.
+pub(crate) fn check_mc_mtp_experts(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<()> {
+    if !checkpoint.view.as_ref().is_some_and(|view| view.is_mc()) { return Ok(()); }
+    let prefix = format!("{PREFIX}{}.mlp.experts.", cfg.layers);
+    let mut native = None;
+    for name in checkpoint.weight_map.range(prefix.clone()..).map(|(name, _)| name)
+        .take_while(|name| name.starts_with(&prefix)) {
+        let weight = name.ends_with(".weight");
+        if !weight && !name.ends_with(".trellis") { continue; }
+        ensure!(native.get_or_insert(weight) == &weight,
+            "GLM Flash MTP mixes BF16 and EXL3 experts at {name}");
+        if weight {
+            ensure!(!checkpoint.core_view().compact(), "GLM Flash compact MTP needs EXL3 at {name}");
+            if let Some(header) = checkpoint.header(name) {
+                let shape = if name.ends_with(".down_proj.weight") { [cfg.hidden, cfg.moe_intermediate] }
+                    else { [cfg.moe_intermediate, cfg.hidden] };
+                ensure!(header.dtype == cuteafd_core::DType::Bf16 && header.shape == shape,
+                    "GLM Flash original MTP needs BF16 {shape:?} at {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attention_leaves(kind: GlmNextAttention) -> [&'static str; 4] {
     match kind {
         GlmNextAttention::Kda => ["q_proj", "k_proj", "v_proj", "o_proj"],
@@ -817,6 +844,53 @@ mod tests {
                 }
                 previous = current;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dual_view_mc_mtp_experts_follow_the_selected_index() -> Result<()> {
+        use crate::plan::{checkpoint::{CheckpointView, CoreView}, testing,
+            family::Family, families::glm::GLM5_FLASH, files::{required_tensors, ReadRole}, Component};
+        let (cfg, checkpoint) = fixture();
+        let mut config = checkpoint.config.clone();
+        config["text_config"]["num_nextn_predict_layers"] = serde_json::json!(1);
+        config["quantization_config"].as_object_mut().unwrap().remove("mtp_bits");
+        let root = format!("{PREFIX}{}.mlp.experts.0.", cfg.layers);
+        let mut mtp = BTreeMap::new();
+        let mut shared = Vec::new();
+        for (leaf, n, k) in [("gate_proj", cfg.moe_intermediate, cfg.hidden),
+            ("up_proj", cfg.moe_intermediate, cfg.hidden), ("down_proj", cfg.hidden, cfg.moe_intermediate)] {
+            mtp.insert(format!("{root}{leaf}.weight"), vec![n,k]);
+            shared.extend(testing::exl3(&format!("{PREFIX}{}.mlp.experts.0.{leaf}", cfg.layers - 1), n, k, 4));
+        }
+        let dir = tempfile::tempdir()?;
+        testing::write_mc_snapshot_with_mtp(dir.path(), &config, &shared, &expected(&cfg), &mtp);
+        for mode in [CoreView::Original, CoreView::Fp8Compact, CoreView::K6Compact, CoreView::K8Compact] {
+            let view = CheckpointView::select(dir.path(), mode)?;
+            let mut cp = Checkpoint::open_view(&view)?;
+            let model = GLM5_FLASH.open(&cp)?;
+            for (name, shape) in &mtp {
+                let trellis = name.replace(".weight", ".trellis");
+                let (selected, absent) = if mode.compact() { (&trellis, name) } else { (name, &trellis) };
+                assert!(!cp.contains_tensor(absent));
+                assert_eq!(GLM5_FLASH.classify(model.spec(), selected).unwrap().component, Component::SpeculatorExpert);
+                assert!(!view.converts_to_fp8(name));
+                let header = cp.header(selected).unwrap();
+                if mode.compact() {
+                    assert_eq!(header.shape, [shape[1]/16, shape[0]/16, 64]);
+                    assert_eq!(cp.weight_map[selected], "compact-mtp.safetensors");
+                } else {
+                    assert_eq!(header.dtype, DType::Bf16);
+                    assert_eq!(&header.shape, shape);
+                }
+            }
+            let required = required_tensors(&cp, ReadRole::Coordinator { local_experts: true, speculator: true })?;
+            assert!(!required.iter().any(|name| name.starts_with(&root)));
+            assert!(required.contains(&format!("{PREFIX}{}.mlp.experts.0.gate_proj.trellis", cfg.layers - 1)));
+            let extra = if mode.compact() { "gate_proj.weight" } else { "gate_proj.trellis" };
+            cp.weight_map.insert(format!("{root}{extra}"), "unexpected.safetensors".into());
+            assert!(check_mc_mtp_experts(&cfg, &cp).is_err());
         }
         Ok(())
     }

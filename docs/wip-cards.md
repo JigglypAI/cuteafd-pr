@@ -373,7 +373,9 @@ and arms for cleanup. Source worktrees are retained for inspection.
 - `summary.md`: before -> after per card and metric with ratios and paired
   medians, then each job's spec/cache/trace/profile status and its first real
   error (the launcher's own line first). Failures are classified as preflight,
-  launch, quality or measurement.
+  launch, quality or measurement. When the launcher refuses the host's shared
+  benchmark or fidelity store, no later job starts: the turn ends and releases
+  its locks, and `--resume` reruns them once the store is fixed.
 - `--build` writes a staging config: the first card's model with its
   `--set`/`--arm-set` overrides, no serving topology (export TP and families
   come from every card's scopes), and dev images tagged with the revision's

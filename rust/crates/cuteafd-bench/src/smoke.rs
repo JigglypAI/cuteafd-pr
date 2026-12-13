@@ -1296,6 +1296,16 @@ fn check_sweep_window(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+fn check_panel_config(entry: &Entry, profile: &str) -> Result<()> {
+    crate::panel_config::validate(&entry.panel_config)?;
+    if entry.panel_config.get("concurrency").is_some_and(crate::panel_config::c64_receipts)
+        && (entry.sweeps() || profile != "panels:concurrency")
+    {
+        bail!("{}: C64 receipts require panels:concurrency without external sweeps", entry.name);
+    }
+    Ok(())
+}
+
 /// Whether a profile (a built-in name or `panels:a,b`) includes `context_load`.
 fn runs_context_load(profile: &str) -> bool {
     match profile.strip_prefix("panels:") {
@@ -1329,8 +1339,8 @@ pub fn run(args: SmokeArgs) -> Result<()> {
         if args.only.as_ref().is_some_and(|only| !only.contains(&entry.name)) {
             continue;
         }
-        crate::profiles::validate_selection(entry.profile.as_deref().or(matrix.profile.as_deref()).unwrap_or("smoke"))
-            .map_err(anyhow::Error::msg)?;
+        let profile = entry.profile.as_deref().or(matrix.profile.as_deref()).unwrap_or("smoke");
+        crate::profiles::validate_selection(profile).map_err(anyhow::Error::msg)?;
         if let Some(levels) = &entry.levels {
             let text = levels.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
             crate::sweep::parse_levels(&text).map_err(|e| anyhow::anyhow!("{}: {e}", entry.name))?;
@@ -1340,7 +1350,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
             crate::sweep::parse_lengths(&text).map_err(|e| anyhow::anyhow!("{}: {e}", entry.name))?;
         }
         check_post_load(&entry)?;
-        check_sweep_passes(&entry, entry.profile.as_deref().or(matrix.profile.as_deref()).unwrap_or("smoke"))?;
+        check_sweep_passes(&entry, profile)?;
         check_sweep_window(&entry)?;
         if entry.window.is_some() && !entry.sweeps() {
             bail!("{}: window needs levels, prefill_lengths or sweep_verify (it frames the sweep's timed requests)", entry.name);
@@ -1356,7 +1366,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
             dump.validate(&set.unwrap_or_else(crate::panels::lossless::CaseSet::default_set))
                 .map_err(|e| anyhow::anyhow!("{}: lossless_dump: {e}", entry.name))?;
         }
-        crate::panel_config::validate(&entry.panel_config)?;
+        check_panel_config(&entry, profile)?;
         let defaults = crate::panels::context_load::Options::default();
         crate::panels::context_load::Options {
             lengths: entry.context_lengths.clone().unwrap_or(defaults.lengths),
@@ -2858,6 +2868,25 @@ while True:
             "a missing discovered backend cannot fall back to flock");
         assert!(locks.ps_leases.is_empty());
         assert!(locks.held.is_empty());
+    }
+
+    #[test]
+    fn c64_receipts_require_a_standalone_concurrency_panel() {
+        let profile = "panels:concurrency";
+        let entry = Entry { panel_config: std::collections::BTreeMap::from([
+            ("concurrency".into(), serde_json::json!({"c64_receipts": true}))]), ..Entry::default() };
+        check_panel_config(&entry, profile).unwrap();
+        for other in ["smoke", "panels:", "panels:concurrency,decode_content"] {
+            assert!(check_panel_config(&entry, other).is_err());
+        }
+        let verify = serde_json::from_value(serde_json::json!({"shapes":["4x8"]})).unwrap();
+        for sweep in [
+            Entry { levels: Some(vec![64]), ..entry.clone() },
+            Entry { prefill_lengths: Some(vec![128]), ..entry.clone() },
+            Entry { sweep_verify: Some(verify), ..entry },
+        ] {
+            assert!(check_panel_config(&sweep, profile).is_err());
+        }
     }
 
     #[test]

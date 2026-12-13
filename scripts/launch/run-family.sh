@@ -249,7 +249,7 @@ probe_args=()
 probe_root="$(get PROBE_DUMP_ROOT)"
 if [[ -n "$probe_root" ]]; then
   [[ "$probe_root" == /* && -d "$probe_root" ]] || { echo "PROBE_DUMP_ROOT must be an existing absolute directory" >&2; exit 2; }
-  release_require_writable_state "$probe_root"
+  release_require_writable_state --allow-read-only-files "$probe_root"
   probe_args=(-v "$probe_root:$probe_root" -e "CUTEAFD_PROBE_DUMP_ROOT=$probe_root")
 fi
 local feature_key feature_root
@@ -614,9 +614,12 @@ bench_dir="$HOME/.cache/cuteafd/bench"
 fidelity_cache="$HOME/.cache/cuteafd/fidelity"
 # A store deleted under a running container comes back root-owned (Docker
 # recreates missing bind sources) and the dashboard then fails with EACCES.
-release_require_owned_state "$bench_dir" "$fidelity_cache"
-mkdir -p "$fidelity_cache" "$bench_dir"
-release_require_writable_state "$bench_dir" "$fidelity_cache"
+# Every launch on this host shares these two, so a refusal here refuses them all:
+# exit 78 tells wip-cards to end its turn instead of trying the other arms.
+(release_require_owned_state "$bench_dir" "$fidelity_cache") || exit 78
+mkdir -p "$fidelity_cache" "$bench_dir" || exit 78
+release_require_writable_state "$bench_dir" || exit 78
+release_require_writable_state --allow-read-only-files "$fidelity_cache" || exit 78
 api_args=() api_mount_args=()
 API_KEY_FILE="$(get API_KEY_FILE "${API_KEY_FILE:-}")"
 ENABLE_BENCH="$(get ENABLE_BENCH on)"

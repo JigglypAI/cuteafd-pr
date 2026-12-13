@@ -801,32 +801,47 @@ release_require_owned_state() {
   done
 }
 
-# Fail before serving when legacy root-owned outputs cannot be updated. Check
-# directory descendants, or only a --file target and its parent (not siblings),
-# without changing modes/owners. Shipped to worker shells; no repo dependencies.
+# Fail before serving when the server could not update its state. Checks every
+# directory descendant, or with --file only that file and its parent (not
+# siblings); never changes modes or owners. With --allow-read-only-files a regular
+# file we own and can read may be read-only: only for stores whose files are read,
+# created or replaced by rename, never updated in place (fidelity references, row
+# dumps; not SQLite or appended logs). Shipped to worker shells; no repo dependencies.
 release_require_writable_state() {
   python3 - "$@" <<'PYSTATE'
 import os
 from pathlib import Path
+import shlex
+import stat
 import sys
 values = sys.argv[1:]
-file_only = bool(values and values[0] == '--file')
-if file_only:
-    values = values[1:]
+mode = values.pop(0) if values and values[0] in ('--file', '--allow-read-only-files') else ''
+uid = os.getuid()
+def refuse(path):
+    if not os.path.lexists(path):
+        return  # removed since it was listed
+    state, name = os.lstat(path), shlex.quote(str(path))
+    if stat.S_ISLNK(state.st_mode):
+        problem, fix = f'is a symlink to {os.readlink(path)}, which is missing or not writable', f'rm {name}'
+    else:
+        problem = f'is not usable (owner uid {state.st_uid}, mode {stat.S_IMODE(state.st_mode):04o})'
+        fix = f'chmod -R u+rwX {name}' if state.st_uid == uid else f'sudo chown -R {uid}:{os.getgid()} {name}'
+    raise SystemExit(f'refusing to launch: serving state {path} {problem} by uid {uid}; fix with: {fix}')
+def usable(path):
+    if os.access(path, os.W_OK | (os.X_OK if path.is_dir() else 0)):
+        return True
+    state = path.lstat()
+    return (mode == '--allow-read-only-files' and stat.S_ISREG(state.st_mode)
+            and state.st_uid == uid and os.access(path, os.R_OK))
 for value in values:
     root = Path(value)
-    paths = [root, root.parent] if file_only else [root]
-    if root.is_dir() and not file_only:
-        def denied(error):
-            raise SystemExit(f'serving state is not writable by uid {os.getuid()}: {error.filename}; migrate legacy ownership before launching')
-        for directory, dirs, files in os.walk(root, onerror=denied):
+    paths = [root, root.parent] if mode == '--file' else [root]
+    if root.is_dir() and mode != '--file':
+        for directory, dirs, files in os.walk(root, onerror=lambda error: refuse(error.filename)):
             paths.extend(Path(directory) / name for name in dirs + files)
     for path in paths:
-        if not path.exists() and not path.is_symlink():
-            continue
-        mode = os.W_OK | (os.X_OK if path.is_dir() else 0)
-        if not os.access(path, mode):
-            raise SystemExit(f'serving state is not writable by uid {os.getuid()}: {path}; migrate legacy ownership before launching')
+        if (path.exists() or path.is_symlink()) and not usable(path):
+            refuse(path)
 PYSTATE
 }
 
