@@ -886,3 +886,102 @@ def test_report_context_cannot_be_transplanted(seed_inputs, monkeypatch, tmp_pat
     paths[-1].write_text(json.dumps(report))
     with pytest.raises(ValueError, match='mismatched observation'):
         dispatch_grouped_seed(policy_path, sha, attempt, paths, submit=lambda: pytest.fail('unexpected submission'))
+
+
+@pytest.fixture
+def fleet_runner(seed_inputs, monkeypatch):
+    """Exercise local and SSH collection without consulting any installed scheduler."""
+    import runpy
+    import shlex
+    import subprocess
+
+    cli = runpy.run_path(str(ROOT / 'scripts/build/placement-seed-readiness.py'))
+    policy, _, attempt, paths = seed_inputs
+    reports = {path.stem: path.read_bytes() for path in paths}
+    monkeypatch.setattr(gate.socket, 'gethostname', lambda: 'raptor.local')
+    calls = []
+
+    def runner(argv, *, input, capture_output, timeout):
+        assert capture_output and timeout < gate.MAX_AGE
+        assert input == policy.read_bytes()
+        if argv[0] == 'ssh':
+            assert '-oStrictHostKeyChecking=yes' in argv and '-oBatchMode=yes' in argv
+            host = argv[-2]
+            assert host != 'raptor'
+            command = shlex.split(argv[-1].split('&& exec ', 1)[1])
+        else:
+            host = 'raptor'
+            command = argv
+        assert command[:4] == ['python3', '-IB', '-c', cli['PROBE']]
+        checkout = Path(gate.load(input)[host]['checkouts'][0])
+        assert command[4:] == [str(checkout / 'scripts/lib/placement_groups/preflight.py'),
+                               gate.file_sha(Path(gate.__file__)), attempt]
+        calls.append(host)
+        return subprocess.CompletedProcess(argv, 0, reports[host], b'')
+
+    monkeypatch.setattr(subprocess, 'run', runner)
+    return cli, reports, calls
+
+
+def test_collect_fleet_then_dispatch(seed_inputs, fleet_runner, tmp_path, monkeypatch, capsys):
+    from scripts.lib.placement_seed import dispatch_grouped_seed
+
+    cli, reports, calls = fleet_runner
+    policy, sha, attempt, _ = seed_inputs
+    out = tmp_path / 'observations'
+    monkeypatch.setattr(sys, 'argv', ['readiness', '--policy', str(policy), '--policy-sha256', sha,
+                                     '--attempt', attempt, '--collect', str(out)])
+    cli['main']()
+    result = gate.load(capsys.readouterr().out)
+    assert result['gc_ready'] and result['hosts'] == sorted(calls) == sorted(reports)
+    assert out.stat().st_mode & 0o777 == 0o700
+    paths = sorted(out.glob('*.json'))
+    assert {path.stem: gate.load(path.read_bytes()) for path in paths} == {
+        host: gate.load(data) for host, data in reports.items()}
+    assert dispatch_grouped_seed(policy, sha, attempt, paths, submit=lambda: 'submitted') == 'submitted'
+    with pytest.raises(FileExistsError):
+        cli['collect_fleet'](policy, sha, attempt, out)
+    assert sorted(calls) == sorted(reports)
+
+
+@pytest.mark.parametrize('failure', ['policy', 'host', 'collector', 'stale', 'recorded', 'invalid'])
+def test_fleet_collection_rejects_partial_or_mixed_evidence(seed_inputs, fleet_runner, tmp_path, failure):
+    cli, reports, calls = fleet_runner
+    policy, sha, attempt, _ = seed_inputs
+    out = tmp_path / 'observations'
+    report = gate.load(reports['moa'])
+    if failure == 'policy':
+        sha = 'e' * 64
+    elif failure == 'host':
+        report['host'] = 'maxq'
+    elif failure == 'collector':
+        report['context'] = '0' * 64
+    elif failure == 'stale':
+        report['started'] -= gate.MAX_AGE + 1
+    elif failure == 'recorded':
+        report['recorded'] = True
+    reports['moa'] = b'invalid' if failure == 'invalid' else json.dumps(report).encode()
+    with pytest.raises(ValueError, match='policy differs|moa'):
+        cli['collect_fleet'](policy, sha, attempt, out)
+    assert not list(out.glob('*.json'))
+    if failure == 'policy':
+        assert not calls
+
+
+def test_deployed_collector_must_match_before_execution(tmp_path):
+    import runpy
+    import subprocess
+
+    cli = runpy.run_path(str(ROOT / 'scripts/build/placement-seed-readiness.py'))
+    path = tmp_path / 'preflight.py'
+    path.write_text('raise AssertionError("unexpected collector execution")')
+    argv = [sys.executable, '-IB', '-c', cli['PROBE'], path, gate.file_sha(Path(gate.__file__)), ATTEMPT]
+    result = subprocess.run(argv, input=b'{}', capture_output=True, timeout=10)
+    assert result.returncode != 0 and b'deployed preflight differs' in result.stderr
+    assert not result.stdout
+    # The actual installed entry point must accept piped input over SSH.
+    # An empty policy stops it before any scheduler or binary probes.
+    argv[4] = Path(gate.__file__)
+    result = subprocess.run(argv, input=b'{}', capture_output=True, timeout=10)
+    assert result.returncode != 0 and b'policy does not cover configured fleet' in result.stderr
+    assert not result.stdout
