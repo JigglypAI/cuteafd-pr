@@ -112,6 +112,8 @@ live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,ste
 live_row_families="${live_row_families//,/;}"
 lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
 case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
+ling3_aot="${CUTEAFD_WIP_LING3_AOT:-OFF}"
+case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING3_AOT must be ON or OFF, got: $ling3_aot" >&2; exit 2 ;; esac
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
@@ -258,7 +260,7 @@ wip_native_key() {
     printf 'image %s\n' "${CUTEAFD_WIP_DEV_IMAGE_ID:?the native cache needs the dev image ID}"
     # Every scope switch that reaches CMake or an exporter.
     env | grep -E '^CUTEAFD_WIP_[A-Z0-9_]+=' |
-      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE)_AOT=OFF$' |
+      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|LING3|ERGO|QWEN4_MOE)_AOT=OFF$' |
       grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID|QWEN4_MOE_SPARK_ROLE_RECEIPT)=' |
       LC_ALL=C sort
     printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
@@ -376,6 +378,7 @@ cmake \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_LFM3_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_LING3_AOT="$( [[ "$role" == coordinator ]] && echo "$ling3_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
   -DCUTEAFD_ENABLE_EXLR8_AOT="$exlr8_aot" \
@@ -546,7 +549,7 @@ fi
 # optional package flags use that same codec table.
 if ((${native_hit:-0})); then
   :
-elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF}" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
+elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};$ling3_aot" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
     || ( "$role" == expert && ( -n "${expert_families:-}${bf16_families:-}" || "${exl3_aot:-OFF}" == ON || "${v41_nvfp4_aot:-OFF}" == ON || "${v41_expert_aot:-OFF}" == ON ) ) ]]; then
   install -m 0644 "$build_dir/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else

@@ -1415,7 +1415,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
       printf 'host-isa coordinator %s spark grace\n' "$wip_coordinator_host_isa"
       printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
       for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
-        GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT ERGO_AOT QWEN4_MOE_AOT COORDINATOR_EXPERT_FAMILIES EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
+        GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT COORDINATOR_EXPERT_FAMILIES EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
         VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
         [[ "$key" != KIMIK3_AOT || "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != ML4_AOT || "${CUTEAFD_WIP_ML4_AOT:-OFF}" != OFF ]] || continue
@@ -1425,6 +1425,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
         [[ "$key" != HY4_AOT || "${CUTEAFD_WIP_HY4_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != ERNIE55F_AOT || "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue
+        [[ "$key" != LING3_AOT || "${CUTEAFD_WIP_LING3_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != ERGO_AOT || "${CUTEAFD_WIP_ERGO_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != QWEN4_MOE_AOT || "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != OFF ]] || continue
         local_name="CUTEAFD_WIP_$key"
@@ -1830,6 +1831,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_HY4_AOT=${CUTEAFD_WIP_HY4_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERNIE55F_AOT=${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" \
     -e "CUTEAFD_WIP_LFM3_AOT=${CUTEAFD_WIP_LFM3_AOT:-OFF}" \
+    -e "CUTEAFD_WIP_LING3_AOT=${CUTEAFD_WIP_LING3_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}" \
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
