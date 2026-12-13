@@ -432,6 +432,27 @@ impl<'a> Fp8Layer<'a> {
         Ok([plane(up)?, plane(up_scale)?, plane(down)?, plane(down_scale)?])
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_test_up_down(
+        layer: usize,
+        width: u32,
+        planes: [DeviceAllocation<'a>; 4],
+    ) -> Self {
+        Self {
+            layer,
+            slice: cuteafd_core::SparkSlice {
+                unit_map: None,
+                layer: layer as u32,
+                first: 0,
+                width,
+                stored_width: width,
+                tiers: Vec::new(),
+                projection_counts: Vec::new(),
+            },
+            regions: planes.into_iter().map(|alloc| Some(Fp8Region::from(alloc))).collect(),
+        }
+    }
+
     fn pointers(&self) -> [*mut c_void; 6] {
         let ptr = |slot: usize| {
             self.regions[slot]
