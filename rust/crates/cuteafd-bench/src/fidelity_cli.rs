@@ -52,8 +52,8 @@ pub enum Action {
         /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
         #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
-        /// Pair two kernel backends (`ERGO_SPARK_EXL3`) of one checkpoint and build; the verdict lists
-        /// every setting that differs.
+        /// Pair `ERGO_SPARK_EXL3` grouped and rank on one checkpoint and build. Both arms must have
+        /// set it; the verdict lists it and every precision setting that differs.
         #[arg(long)]
         kernel_ab: bool,
     },
@@ -87,8 +87,8 @@ pub enum Action {
         /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
         #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
-        /// Pair two kernel backends (`ERGO_SPARK_EXL3`) of one checkpoint and build; the verdict lists
-        /// every setting that differs.
+        /// Pair `ERGO_SPARK_EXL3` grouped and rank on one checkpoint and build. Both arms must have
+        /// set it; the verdict lists it and every precision setting that differs.
         #[arg(long)]
         kernel_ab: bool,
     },
@@ -1199,8 +1199,9 @@ mod tests {
         let Action::Compare { kernel_ab, .. } = parse(&["--kernel-ab"]).unwrap().args.action else { panic!() };
         assert!(kernel_ab);
         for other in ["--cross-checkpoint", "--code-ab", "--layout-ab"] { assert!(parse(&["--kernel-ab", other]).is_err(), "{other}"); }
-        let line = kernel_line(&[LayoutDifference { key: "CUTEAFD_ERGO_SPARK_EXL3".into(), candidate: None, baseline: Some(json!("rank")) }]);
-        assert_eq!(line, "Kernel A/B (kernel_ab), candidate vs baseline: CUTEAFD_ERGO_SPARK_EXL3 unset vs rank.");
+        let line = kernel_line(&[LayoutDifference { key: "CUTEAFD_ERGO_SPARK_EXL3".into(), candidate: Some(json!("grouped")), baseline: Some(json!("rank")) },
+            LayoutDifference { key: "fp8-head".into(), candidate: None, baseline: Some(json!("true")) }]);
+        assert_eq!(line, "Kernel A/B (kernel_ab), candidate vs baseline: CUTEAFD_ERGO_SPARK_EXL3 grouped vs rank; fp8-head unset vs true.");
     }
 
     #[test]
