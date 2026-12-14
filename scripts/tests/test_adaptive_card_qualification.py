@@ -186,15 +186,12 @@ def test_split_chain_numbering_and_alternating_order(tmp_path):
 
 
 @pytest.mark.parametrize(('ratios', 'expected_pairs'), [((1.04, 1.1), 1), ((1.04, .99), 3)])
-def test_runner_stops_only_after_complete_round_and_never_starts_later_jobs(tmp_path, monkeypatch, ratios, expected_pairs):
+def test_runner_stops_only_after_complete_round_and_never_starts_later_jobs(tmp_path, ratios, expected_pairs):
     arms = {'dev': {'repo': 'base'}, 'cand': {'repo': 'candidate'}}
     plan = list(runner.schedule([{'name': 'card'}], arms, 3, True))
     assert [arm for _, arm, _, _ in plan] == ['dev', 'cand', 'cand', 'dev', 'dev', 'cand']
     started = []
     rows = []
-    # Existing runner's writer performs matched prompt validation. This fixture
-    # already carries verdicts; the runner's actual outcome loop remains intact.
-    monkeypatch.setattr(runner, 'write_summary', lambda *args: None)
     def outcomes():
         for _, arm, _, p in plan:
             started.append((p, arm))
@@ -218,3 +215,62 @@ def test_cli_requires_unambiguous_matched_adaptive_mode(monkeypatch, args):
     with pytest.raises(SystemExit) as failure:
         runner.main()
     assert failure.value.code == 2
+
+
+def test_runner_withholds_all_comparisons_after_dirty_level(tmp_path, capsys):
+    rows = pair(1) + pair(2) + pair(3)
+    rows[1]['sweep'][0]['contaminated'] = True
+    assert runner.record_outcomes(tmp_path, [], {'dev': {}, 'cand': {}}, iter(rows), POLICY) == 1
+    assert 'median=' not in capsys.readouterr().out
+    verdict = json.loads((tmp_path / 'qualification.json').read_text())
+    assert [(level['n'], level['median']) for level in verdict['levels']] == [(2, None), (3, None)]
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert not summary['medians'] and not summary['paired_deltas']
+    assert 'Adaptive comparisons withheld' in (tmp_path / 'summary.md').read_text()
+
+
+def test_complete_below_bar_preserves_medians_and_continue_withholds():
+    rows = pair(1, (.91, .91)) + pair(2, (.92, .92))
+    assert all(level['median'] is None for level in decide(rows, 2)['levels'])
+    result = decide(rows + pair(3, (.93, .93)), 3)
+    assert result['decision'] == 'fail'
+    assert all(level['median'] == pytest.approx(.92) for level in result['levels'])
+
+
+def test_selected_attempt_cannot_borrow_discarded_timing():
+    rows = pair(1)
+    for row in rows:
+        w = row['sweep'][0]['windows'][0]
+        w['selected_attempt'] = 1
+        w['attempts'] = [dict(w, attempt=0, window_health={'dirty': True}), dict(w, attempt=1)]
+    result = decide(rows + pair(2) + pair(3), 3)
+    assert result['decision'] == 'pass'
+    w['window_health'] = w['attempts'][0]['window_health']
+    result = decide(rows + pair(2) + pair(3), 3)
+    assert result['decision'] == 'fail'
+    assert 'inconsistent selected attempt' in result['levels'][0]['evidence'][0]['reason']
+
+
+def test_warm_pass_cannot_replace_final_attempt():
+    rows = pair(1) + pair(2) + pair(3)
+    row = rows[0]
+    warm = deepcopy(row['sweep'])
+    warm[0]['windows'][0]['aggregate_tok_s'] *= 2
+    row['passes'] = runner.pass_snapshots({'passes': [{'points': warm}, {'points': row['sweep']}]}, [])
+    row['headline_pass'] = 2
+    assert decide(rows, 3)['decision'] == 'pass'
+    row['sweep'] = warm
+    result = decide(rows, 3)
+    assert result['decision'] == 'fail'
+    assert all(level['median'] is None for level in result['levels'])
+
+
+def test_each_attempt_keeps_its_own_time_and_selection():
+    p = pair(1)[0]['sweep'][0]
+    w = p['windows'][0]
+    w['selected_attempt'] = 1
+    w['attempts'] = [dict(w, attempt=i, window_health=dict(dirty=i == 0, window_wall_s=duration))
+                     for i, duration in enumerate((1.5, 2.5))]
+    band, = runner.sweep_window_rows({'points': [p]})
+    attempts = band['windows'][0]['attempts']
+    assert [(a['selected'], a['window_wall_s']) for a in attempts] == [(False, 1.5), (True, 2.5)]

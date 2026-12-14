@@ -140,7 +140,9 @@ power-capped windows are excluded symmetrically; missing, failed, mismatched
 or eviction-tainted pair evidence cannot pass. The maximum turn is reserved
 up front, but the successful one-pair path exits before any later launch.
 `qualification.json` records the decision, per-level `n`, ratios and evidence;
-the ordinary `summary.json` remains the descriptive report, not a bar verdict.
+adaptive medians and comparison tables appear only after a clean early pass
+or three counted pairs for every card and level. Incomplete rounds retain raw
+rows and exclusion reasons. A complete below-bar result still reports medians.
 Explicit fixed `--repeats` runs are unchanged. Adaptive mode refuses `--resume`
 and fixed `--nonce-seed` to avoid stale or reused pairs.
 
@@ -298,7 +300,12 @@ and arms for cleanup. Source worktrees are retained for inspection.
   automatically provision an `API_KEY_FILE` unless explicitly cleared). If all `1 + N`
   attempts remain dirty, the
   least-contaminated attempt is retained and marked `contaminated: true` with
-  every raw attempt preserved in `sweep.json` and `summary.json`. Optional
+  every raw attempt preserved in `sweep.json` and `summary.json`.
+  In `rows[].sweep_windows`, each recorded attempt identifies its selection,
+  timed wall duration, CPU pressure delta, request throttle, surrounding
+  thermal bounds and per-port fabric sample times when available. Discarded
+  attempts retain wire diagnostics separately from the selected evidence.
+  Optional
   `--level-repeats K` (default `1`, `1..=11`, requires `--levels`; applies to
   concurrency-level sweeps only and is rejected with `sweep_c1`) measures `K`
   deterministic timed windows per concurrency level per pass and aggregates by

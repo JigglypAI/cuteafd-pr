@@ -203,11 +203,23 @@ def parse_window_captures_max(value):
     return int(text)
 
 
-def _compact_attempt(attempt, value_key='aggregate_tok_s'):
+def _compact_attempt(attempt, selected, value_key='aggregate_tok_s'):
+    # Request throttle covers the timed wave. The surrounding thermal and
+    # fabric samples have their own bounds and can also cover counter queries.
+    thermal = attempt.get('thermal') or {}
+    fabric = attempt.get('fabric') or {}
     health = attempt.get('window_health') or {}
     return dict(
         attempt=attempt.get('attempt', 0),
+        selected=attempt['attempt'] == selected if selected is not None and 'attempt' in attempt else None,
         value=attempt.get(value_key),
+        window_wall_s=health.get('window_wall_s'),
+        cpu_psi_total_delta_us=health.get('cpu_psi_total_delta_us'),
+        throttle=attempt.get('throttle'),
+        thermal_bounds={k: thermal.get(k) for k in ('from_s', 'to_s')} if thermal else None,
+        fabric_samples=[{k: port.get(k) for k in ('host', 'device', 'port', 'sampled_start_s', 'sampled_end_s')}
+                        for port in fabric.get('ports', [])],
+        fabric_rerun_reasons=fabric_rerun_reasons([fabric]) if fabric else None,
         window_cpu_psi_pct=health.get('window_cpu_psi_pct'),
         cpu_psi_avg10=health.get('cpu_psi_avg10'),
         effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
@@ -302,7 +314,7 @@ def sweep_window_rows(sweep):
                 'output_sha256': point.get('output_sha256'),
             }
             if attempts:
-                item['attempts'] = [_compact_attempt(a, 'aggregate_tok_s') for a in attempts]
+                item['attempts'] = [_compact_attempt(a, point.get('selected_attempt')) for a in attempts]
             if windows:
                 item['windows'] = [dict(
                     window=w.get('window', wi + 1),
@@ -312,7 +324,7 @@ def sweep_window_rows(sweep):
                     window_health=w.get('window_health') or {},
                     prompt_sha256=w.get('prompt_sha256'),
                     output_sha256=w.get('output_sha256'),
-                    attempts=[_compact_attempt(a, 'aggregate_tok_s') for a in (w.get('attempts') or [])],
+                    attempts=[_compact_attempt(a, w.get('selected_attempt')) for a in (w.get('attempts') or [])],
                 ) for wi, w in enumerate(windows)]
             rows.append(item)
         for point in one.get('prefill', []):
@@ -333,7 +345,7 @@ def sweep_window_rows(sweep):
                 'output_sha256': None,
             }
             if attempts:
-                item['attempts'] = [_compact_attempt(a, 'tok_s') for a in attempts]
+                item['attempts'] = [_compact_attempt(a, point.get('selected_attempt'), 'tok_s') for a in attempts]
             rows.append(item)
     return rows
 
@@ -4991,7 +5003,7 @@ def send_repeat_notification(
             tmp_dir.cleanup()
 
 
-def write_summary(state, rows, arms, early_stop=None):
+def write_summary(state, rows, arms, early_stop=None, *, qualification=None):
     validate_matched_pairs(rows, list(arms))
     names = list(arms)
     drafter_changes = drafter_differences(rows, names)
@@ -5003,12 +5015,18 @@ def write_summary(state, rows, arms, early_stop=None):
     extra = sorted({k for r in rows for k in r if k.startswith('prefill ') and isinstance(r.get(k), (int, float))},
                    key=lambda k: (int(k.split()[1]), k))
     present = [m for m in (*SUMMARY_METRICS, *extra_sweeps, *extra) if any(_metric_raw_value(r, m) is not None for r in rows)]
-    medians, paired = summary_math(rows, names, present or METRICS)
     for row in rows:
         row['fabric_caveats'] = fabric_assessment(row.get('fabric', []))
         row.setdefault('table_caveats', [])
         row.setdefault('table_contaminated', False)
         row['ab_verdict'] = 'rerun' if fabric_rerun_reasons(row.get('fabric', [])) or row['table_contaminated'] else 'eligible'
+    verdict = None
+    if qualification:
+        round_size = 2 * len(qualification['cards'])
+        if rows and len(rows) % round_size == 0:
+            verdict = card_qualification.evaluate(rows, completed_pairs=len(rows) // round_size, **qualification)
+    withheld = qualification and (not verdict or any(r['median'] is None for r in verdict['levels']))
+    medians, paired = ([], []) if withheld else summary_math(rows, names, present or METRICS)
     rerun = any(row['ab_verdict'] == 'rerun' for row in rows)
     caveats = [dict(card=r['card'], arm=r['arm'], repeat=r['repeat'], caveat=c)
                for r in rows for c in [*r.get('fabric_caveats', []), *r.get('table_caveats', [])]]
@@ -5113,8 +5131,8 @@ def write_summary(state, rows, arms, early_stop=None):
             'so even two such rows need not have decoded the same text; their Ratio shows "unverifiable".\n\n')
     asymmetric = [p for p in paired if p.get('retry_attempt_windows')]
     if asymmetric:
-        text += ('Asymmetric dirty-window retries (one arm retried a window the other did not; a retry decodes '
-                 'into a warm cache): only windows with the same attempt index in both arms are paired, and a '
+        text += ('Asymmetric dirty-window retries (the two arms selected different attempt indices'
+                 '): only windows with the same attempt index in both arms are paired, and a '
                  'repeat with none is left out of Paired %: ' + ', '.join(
                      f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(sorted(p['retry_attempt_windows']))}"
                      + (f" (excluded r{'/r'.join(map(str, p['asymmetric_retry_repeats']))})" if p.get('asymmetric_retry_repeats') else '')
@@ -5175,7 +5193,9 @@ def write_summary(state, rows, arms, early_stop=None):
     # Before -> after per card and metric: medians of passing real-hardware rows,
     # each candidate's ratio to its own baseline (arm_pairs), and the paired
     # median where pairs exist. Two arms keep the single Ratio column.
-    if len(names) > 1:
+    if withheld:
+        text += 'Adaptive comparisons withheld pending complete matched evidence.\n\n'
+    elif len(names) > 1:
         pairs = arm_pairs(names)
         labels = ['Ratio'] if len(pairs) == 1 else [f'{cand}/{base}' for cand, base in pairs]
         text += ('## Before -> after\n\n| Card | Metric | ' + ' | '.join(names) + ' | '
@@ -5358,6 +5378,7 @@ def write_summary(state, rows, arms, early_stop=None):
             for extra in (r.get('errors') or [])[1:]:
                 text += f'  - then: {extra}\n'
     (state / 'summary.md').write_text(text)
+    return verdict
 
 
 def bound_ports(stdout):
@@ -6295,14 +6316,13 @@ def record_outcomes(
 
     for row in outcomes:
         rows.append(row)
-        write_summary(state, rows, arms)
-        if qualification and len(rows) % (2 * len(qualification['cards'])) == 0:
-            verdict = card_qualification.evaluate(
-                rows, completed_pairs=len(rows) // (2 * len(qualification['cards'])), **qualification)
+        verdict = write_summary(state, rows, arms, qualification=qualification)
+        if verdict:
             save(state / 'qualification.json', verdict)
             print(f"card qualification: {verdict['decision']} after {verdict['completed_pairs']} pair(s)")
             for level in verdict['levels']:
-                print(f"  {level['card']} C{level['level']}: median={level['median']} (n={level['n']})")
+                label = 'withheld' if level['median'] is None else f"median={level['median']}"
+                print(f"  {level['card']} C{level['level']}: {label} (n={level['n']})")
             if verdict['early_pass'] and STOP['signal'] is None:
                 break  # sequential map: no later arm has started
         elif multi_repeat_ab and STOP['signal'] is None:

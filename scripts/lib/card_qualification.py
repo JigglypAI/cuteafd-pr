@@ -105,6 +105,34 @@ def level_point(row, level):
     return points[0] if len(points) == 1 else None
 
 
+def measured_sweep_matches(row):
+    """A multi-pass headline must come from the final snapshot, even after a retry."""
+    passes = row.get('passes')
+    if passes is None:
+        return row.get('headline_pass', 1) == 1
+    if not isinstance(passes, list) or not passes or not isinstance(passes[-1], dict):
+        return False
+    final = passes[-1]
+    return (row.get('headline_pass') == final.get('pass') == len(passes)
+            and isinstance(final.get('sweep'), dict)
+            and row.get('sweep') == final['sweep'].get('points'))
+
+
+def selected_attempt_matches(window):
+    """Bind a selected window to its own measurements when the raw history is present."""
+    if 'attempts' not in window:
+        return True
+    history = window['attempts']
+    selected = window.get('selected_attempt')
+    if (not isinstance(history, list) or type(selected) is not int or not 0 <= selected < len(history)
+            or any(not isinstance(a, dict) or type(a.get('attempt')) is not int or a['attempt'] != i
+                   for i, a in enumerate(history))):
+        return False
+    return all(window.get(k) == history[selected].get(k) for k in (
+        'aggregate_tok_s', 'errors', 'prompt_sha256', 'output_sha256', 'window_health',
+        'graph', 'thermal', 'throttle', 'fabric'))
+
+
 def pair_level(base, cand, level, psi_max):
     """One level's counted ratio and early-stop eligibility, with audit reasons."""
     a, b = level_point(base, level), level_point(cand, level)
@@ -122,6 +150,8 @@ def pair_level(base, cand, level, psi_max):
     pairs, excluded = [], []
     early_clean = True
     for i, (x, y) in enumerate(zip(wa, wb), 1):
+        if not selected_attempt_matches(x) or not selected_attempt_matches(y):
+            return refuse(f'window {i}: inconsistent selected attempt')
         # Even a dirty selected attempt can expose a correctness failure:
         # never turn a text mismatch into a clean subset by dropping that window.
         for key in ('prompt_sha256', 'output_sha256'):
@@ -187,6 +217,7 @@ def evaluate(rows, cards, levels, baseline, candidate, *, completed_pairs, bar, 
     for (card, arm, p), row in by_key.items():
         if (row.get('launcher') or {}).get('commit') and row.get('artifacts'):
             identities[card, arm, p] = (row['launcher'], row['artifacts'])
+    wrong_pass = {key for key, row in by_key.items() if not measured_sweep_matches(row)}
     results = []
     for card in cards:
         for level in levels:
@@ -200,6 +231,8 @@ def evaluate(rows, cards, levels, baseline, candidate, *, completed_pairs, bar, 
                 elif any((card, arm, p) not in identities or identities.get((card, arm, p)) != identities.get((card, arm, 1))
                          for arm in (baseline, candidate)):
                     result = dict(ratio=None, wholly_clean=False, reason='missing or changed sealed arm identity')
+                elif any((card, arm, p) in wrong_pass for arm in (baseline, candidate)):
+                    result = dict(ratio=None, wholly_clean=False, reason='missing or inconsistent final sweep pass')
                 elif (card, p) in repeated_seeds:
                     result = dict(ratio=None, wholly_clean=False, reason='reused pair nonce')
                 elif not matched_rows(a, b):
@@ -207,12 +240,17 @@ def evaluate(rows, cards, levels, baseline, candidate, *, completed_pairs, bar, 
                 else:
                     result = pair_level(a, b, level, psi_max)
                 evidence.append(dict(pair=p, **result))
-            counted = [e['ratio'] for e in evidence if e['ratio'] is not None]
-            results.append(dict(card=card, level=level, n=len(counted), evidence=evidence,
-                                median=statistics.median(counted) if counted else None))
+            results.append(dict(card=card, level=level, evidence=evidence, median=None,
+                                n=sum(e['ratio'] is not None for e in evidence)))
     early = completed_pairs == 1 and all(
-        r['n'] == 1 and r['evidence'][0]['wholly_clean'] and r['median'] >= bar + margin for r in results)
-    final_pass = completed_pairs == MAX_PAIRS and all(r['n'] == MAX_PAIRS and r['median'] >= bar for r in results)
+        r['evidence'][0]['wholly_clean'] and r['evidence'][0]['ratio'] >= bar + margin for r in results)
+    complete = completed_pairs == MAX_PAIRS and all(r['n'] == MAX_PAIRS for r in results)
+    # Keep counts and per-pair evidence while waiting or on exclusion. A median
+    # is meaningful only after every requested card and level has qualified data.
+    if early or complete:
+        for result in results:
+            result['median'] = statistics.median(e['ratio'] for e in result['evidence'])
+    final_pass = complete and all(r['median'] >= bar for r in results)
     decision = 'pass' if early or final_pass else 'fail' if completed_pairs == MAX_PAIRS else 'continue'
     return dict(decision=decision, early_pass=early, completed_pairs=completed_pairs,
                 bar=bar, margin=margin, baseline=baseline, candidate=candidate, levels=results)
