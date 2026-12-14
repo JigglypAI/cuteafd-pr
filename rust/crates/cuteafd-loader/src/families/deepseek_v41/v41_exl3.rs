@@ -324,9 +324,10 @@ fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
     projections.values().any(|p| p.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq)
 }
 
-/// The checkpoint's decoder tiers, or `preferred` (the tier pair the
-/// family's packages ship) when it covers every projection's bits. FITQ
-/// always resolves its own t2/t3 or t4/t6 pair.
+/// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
+/// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
+/// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
+/// uniform K3 on k23 and a uniform K5 on k45. FITQ always resolves its own pair.
 pub(crate) fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
@@ -335,11 +336,12 @@ pub(crate) fn decoder_family_preferring(
     if fitq_projections(projections) {
         return Ok(family);
     }
-    let covered = preferred.len() == 2
-        && preferred[0] + 1 == preferred[1]
-        && preferred.iter().all(|bits| (2..=6).contains(bits))
-        && projections.values().all(|p| preferred.contains(&p.bits));
-    Ok(if covered { preferred.to_vec() } else { family })
+    let covering = preferred.chunks_exact(2).find(|pair| {
+        pair[0] + 1 == pair[1]
+            && pair.iter().all(|bits| (2..=6).contains(bits))
+            && projections.values().all(|p| pair.contains(&p.bits))
+    });
+    Ok(covering.map_or(family, <[usize]>::to_vec))
 }
 
 pub(crate) fn read_json(path: &Path, limit: u64) -> Result<Value> {

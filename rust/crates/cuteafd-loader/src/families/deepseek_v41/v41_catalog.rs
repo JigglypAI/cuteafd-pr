@@ -1531,11 +1531,11 @@ fn read_qwen4_moe_expert_catalog(snapshot: &Path, config: &serde_json::Value,
         activation: cuteafd_core::ExpertActivation::SiluUnclamped,
     };
     match config["quantization_config"]["quant_method"].as_str() {
-        // The decoder tiers follow the target layers' stored widths: k45 (K4) or k23 (K2 or K3)
-        // for MCG/MUL1, k46 (t4), k23 (SyAv t2/t3), k2p53 or a Q pair for FITQ. Preferring
-        // [2, 3] puts a uniform K3 MCG/MUL1 checkpoint on the k23 package's K3 tier (its own
-        // family would be [3, 4], which no package ships); K2 and K4 resolve as before.
-        Some("exl3") => exl3_catalog_or_read(snapshot, shape, &[2, 3], checkpoint),
+        // The decoder tiers follow the target layers' stored widths: k23 (K2 or K3) or k45 (K4 or
+        // K5) for MCG/MUL1, k46 (t4), k23 (SyAv t2/t3), k2p53 or a Q pair for FITQ. The first
+        // preferred pair that covers the stored bits wins: a uniform K3 lands on k23's K3 tier (its
+        // own family would be [3, 4], which no package ships) and a uniform K5 on k45's K5 tier.
+        Some("exl3") => exl3_catalog_or_read(snapshot, shape, &[2, 3, 4, 5], checkpoint),
         Some("fp8") => anyhow::bail!("Qwen4 MoE FP8 routed experts are the unit-major qwen4moe:fp8 sets \
             (ExpertSources), not an expert catalog"),
         other => anyhow::bail!("Qwen4 MoE routed experts stored as {other:?} have no expert package: serve the \
