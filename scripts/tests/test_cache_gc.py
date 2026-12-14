@@ -95,35 +95,76 @@ def test_days_threshold(cache):
     assert selected == set()
 
 
-def test_dir_mtime_bump_does_not_refresh_nonempty_build_but_empty_dir_and_files_stay_protected(cache):
-    # #805: kache target-cleanup unlinking stale files bumps directory st_mtime on dead build dirs;
-    # that directory-only bump must NOT falsely reset the grace timer while regular files are old.
+def test_target_dir_mtime_bump_does_not_refresh_nonempty_target_but_non_target_and_empty_stay_protected(cache):
+    # #805: kache target-cleanup unlinking stale files bumps directory st_mtime inside Cargo target*/
+    # subtrees; that target*/ dir-only bump must NOT falsely reset the grace timer while files are old,
+    # whereas directory st_mtime OUTSIDE target*/ (e.g. cp -p / copy2 / hardlinks into fresh dirs) and
+    # brand-new EMPTY target*/ directories MUST stay protected.
     touch(cache / 'builds/idle/target/debug', NOW)
     touch(cache / 'builds/idle/target', NOW)
-    touch(cache / 'builds/idle', NOW)
+    # Standalone Cargo target-cpu-gate dir bumped inside itself while files are old -> selectable.
+    touch(cache / 'builds/active/head/target-cpu-gate/debug/deps', NOW)
+    touch(cache / 'builds/active/head/target-cpu-gate', NOW)
 
-    # Freshly created empty directory tree (zero regular files/symlinks) falls back to dir mtime -> protected.
+    # Brand-new directory populated with old-mtime files outside target*/ (cp -p / hardlink) -> PROTECTED.
+    seeded = cache / 'builds/seeded-from-old/assets'
+    make(seeded / 'preserved.bin', age=OLD)
+    touch(seeded, NOW)
+    touch(cache / 'builds/seeded-from-old', NOW)
+
+    # Old build root whose non-target* subdir has fresh dir mtime with old files -> PROTECTED.
+    sub_fresh = cache / 'builds/old-root-fresh-sub/assets'
+    make(sub_fresh / 'hardlinked.bin', age=OLD)
+    backdate(cache / 'builds/old-root-fresh-sub', age=OLD)
+    touch(sub_fresh, NOW)
+
+    # Brand-new EMPTY target-kache inside an older non-empty build (zero non-dir entries in target-kache/) -> PROTECTED.
+    make(cache / 'builds/old-with-empty-target/README.md', age=OLD)
+    backdate(cache / 'builds/old-with-empty-target', age=OLD)
+    empty_tk = cache / 'builds/old-with-empty-target/target-kache/debug'
+    empty_tk.mkdir(parents=True)
+    touch(empty_tk, NOW)
+    touch(cache / 'builds/old-with-empty-target/target-kache', NOW)
+    touch(cache / 'builds/old-with-empty-target', OLD)
+
+    # Brand-new EMPTY standalone target-cpu-gate-kache -> PROTECTED.
+    standalone_empty_tk = cache / 'builds/active/head/target-cpu-gate-kache'
+    standalone_empty_tk.mkdir(parents=True)
+    touch(standalone_empty_tk, NOW)
+
+    # Freshly created empty non-target directory tree -> PROTECTED.
     fresh_empty = cache / 'builds/empty-fresh/sub'
     fresh_empty.mkdir(parents=True)
     touch(fresh_empty, NOW)
     touch(cache / 'builds/empty-fresh', NOW)
 
-    # Old empty directory tree (zero regular files/symlinks, old dir mtime) -> selectable.
+    # Old empty directory tree -> selectable.
     old_empty = cache / 'builds/empty-old/sub'
     old_empty.mkdir(parents=True)
     backdate(cache / 'builds/empty-old', age=OLD)
 
     selected, _ = chosen(cache)
     assert 'builds/idle' in selected
+    assert 'builds/active/head/target-cpu-gate' in selected
     assert 'builds/empty-old' in selected
+    assert 'builds/seeded-from-old' not in selected
+    assert 'builds/old-root-fresh-sub' not in selected
+    assert 'builds/old-with-empty-target' not in selected
+    assert 'builds/active/head/target-cpu-gate-kache' not in selected
     assert 'builds/empty-fresh' not in selected
 
-    # Freshly modified regular file inside builds/idle -> protected.
+    # Fresh dir mtime on the build root itself (outside target/) -> PROTECTED.
+    touch(cache / 'builds/idle', NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' not in selected
+    touch(cache / 'builds/idle', OLD)
+
+    # Freshly modified regular file inside builds/idle/target -> PROTECTED.
     touch(cache / 'builds/idle/target/debug/big.rlib', NOW)
     selected, _ = chosen(cache)
     assert 'builds/idle' not in selected
 
-    # Backdate regular file again and add a fresh symlink (even dangling) -> protected.
+    # Backdate regular file again and add a fresh symlink (even dangling) inside target/ -> PROTECTED.
     backdate(cache / 'builds/idle', age=OLD)
     fresh_link = cache / 'builds/idle/target/latest-link'
     fresh_link.symlink_to('/nonexistent/target')
@@ -131,7 +172,7 @@ def test_dir_mtime_bump_does_not_refresh_nonempty_build_but_empty_dir_and_files_
     selected, _ = chosen(cache)
     assert 'builds/idle' not in selected
 
-    # Old symlink + fresh directory mtime bump -> selectable.
+    # Old symlink inside target/ + fresh target/ dir mtime bump -> selectable.
     touch(fresh_link, OLD)
     touch(cache / 'builds/idle/target', NOW)
     selected, _ = chosen(cache)
@@ -141,6 +182,9 @@ def test_dir_mtime_bump_does_not_refresh_nonempty_build_but_empty_dir_and_files_
 @pytest.mark.parametrize('mount, protected', [
     ('builds/idle', 'builds/idle'),                       # is the mount source
     ('builds/idle/target', 'builds/idle'),                # contains the mount source
+    ('builds', 'builds/idle'),                            # inside a running broad mount source
+    ('.', 'builds/idle'),                                 # cache root running broad mount
+    ('..', 'builds/idle'),                                # ancestor running broad mount
     ('builds/active', 'builds/active/head/tmp'),          # inside a specific subdir mount source
     ('builds/active/head/tmp/pytest', 'builds/active/head/tmp'),
 ])
@@ -152,20 +196,187 @@ def test_container_mount_sources_are_never_deleted(cache, mount, protected):
 
 
 @pytest.mark.parametrize('broad_rel', ['builds', '.', '..'])
-def test_broad_container_mounts_do_not_blanket_protect_unrelated_builds(cache, broad_rel):
-    # #805: Mounting caches/builds (-> /opt/cuteafd-target), caches, or an ancestor (repo/state root)
-    # must NOT blanket-protect unrelated idle builds/* subdirectories.
+def test_stopped_broad_container_mounts_relax_while_running_broad_mounts_protect(cache, broad_rel):
+    # #805: Broad mounts (caches/builds, caches, ancestor) relax ONLY for STOPPED containers
+    # (Environment.stopped_mounts); active mounts (Environment.mounts) ALWAYS keep blanket protection.
     broad_path = gc.real(cache / broad_rel)
-    env = gc.Environment(mounts=[broad_path])
-    selected, kept = chosen(cache, env)
-    assert 'builds/idle' in selected
-    assert 'builds/idle' not in kept
 
-    # Specific subdir mount alongside the broad mount stays 100% protected.
-    env_both = gc.Environment(mounts=[broad_path, gc.real(cache / 'builds/idle/target')])
-    selected2, kept2 = chosen(cache, env_both)
+    env_running = gc.Environment(mounts=[broad_path])
+    selected_run, kept_run = chosen(cache, env_running)
+    assert 'builds/idle' not in selected_run
+    assert 'mounted by a Docker container' in kept_run['builds/idle']
+
+    env_stopped = gc.Environment(stopped_mounts=[broad_path])
+    selected_stop, kept_stop = chosen(cache, env_stopped)
+    assert 'builds/idle' in selected_stop
+    assert 'builds/idle' not in kept_stop
+
+    # Specific subdir mount on a stopped container alongside the broad mount stays 100% protected.
+    env_stopped_both = gc.Environment(stopped_mounts=[broad_path, gc.real(cache / 'builds/idle/target')])
+    selected2, kept2 = chosen(cache, env_stopped_both)
     assert 'builds/idle' not in selected2
     assert 'mounted by a Docker container' in kept2['builds/idle']
+
+
+def _write_json_fake_docker(tmp_path, containers):
+    bin_dir = tmp_path / 'json_docker_bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_file = tmp_path / 'json_docker_state.json'
+    state_file.write_text(json.dumps(containers), encoding='utf-8')
+    docker = bin_dir / 'docker'
+    docker.write_text(
+        f'#!{sys.executable}\n'
+        'import json, sys\n'
+        f'containers = json.loads(open({str(state_file)!r}, encoding="utf-8").read())\n'
+        'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+        'if cmd == "ps":\n'
+        '    for c in containers:\n'
+        '        print(c["Id"])\n'
+        '    sys.exit(0)\n'
+        'if cmd == "inspect":\n'
+        '    print(json.dumps(containers))\n'
+        '    sys.exit(0)\n'
+        'sys.exit(1)\n',
+        encoding='utf-8',
+    )
+    docker.chmod(0o755)
+    return bin_dir, docker
+
+
+def _make_single_host_container(cid, name, *, running, mounts, cmd=None, env=None, working_dir='', paused=False, restarting=False):
+    return {
+        'Id': cid,
+        'Name': '/' + name.lstrip('/'),
+        'Created': '2026-12-08T00:00:00Z',
+        'State': {
+            'Status': 'running' if running else ('paused' if paused else ('restarting' if restarting else 'exited')),
+            'Running': running,
+            'Paused': paused,
+            'Restarting': restarting,
+            'StartedAt': '2026-12-08T00:00:00Z',
+            'FinishedAt': '0001-01-01T00:00:00Z' if running else '2026-12-08T01:00:00Z',
+        },
+        'Config': {
+            'Entrypoint': ['/usr/local/bin/entrypoint'],
+            'Cmd': cmd if cmd is not None else ['sleep', 'infinity'],
+            'Env': env or [],
+            'WorkingDir': working_dir,
+        },
+        'Mounts': [{'Type': 'bind', 'Source': str(src), 'Destination': dst} for src, dst in mounts],
+    }
+
+
+def test_single_host_running_broad_mount_protects_workdir_relative_env_exec_and_cache_root(cache, tmp_path):
+    """#805 B1/B2/I2: Single-host scheduled path (`cache-gc --days 1`) MUST keep blanket protection for
+    RUNNING broad-mount containers (WorkingDir, relative args, env-computed paths, docker exec, paused,
+    and stopped-listed-before-running dedupe), even when all files are old."""
+    for name in ('live-via-workdir', 'live-rel', 'live-exec-only'):
+        make(cache / f'builds/{name}/target/debug/x.rlib', age=OLD)
+        backdate(cache / f'builds/{name}', age=OLD)
+
+    # Case 1: Running containers mounting caches/builds using WorkingDir, relative args, or sleep+exec,
+    # plus a STOPPED broad-mount container listed FIRST to verify dedupe never masks the running one.
+    containers_builds = [
+        _make_single_host_container(
+            '0' * 64, 'stopped-broad-first', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            cmd=['sleep', '1'],
+        ),
+        _make_single_host_container(
+            '1' * 64, 'running-workdir', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target/live-via-workdir',
+            cmd=['cargo', 'test'],
+        ),
+        _make_single_host_container(
+            '2' * 64, 'running-rel', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target',
+            cmd=['python3', 'run.py', '--out', 'live-rel/out'],
+        ),
+        _make_single_host_container(
+            '3' * 64, 'running-exec-only', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            cmd=['sleep', 'infinity'],
+        ),
+    ]
+    bin_dir, _ = _write_json_fake_docker(tmp_path / 'case1', containers_builds)
+    res = run_script(cache, '--days', '1', path=f'{bin_dir}:{os.environ["PATH"]}')
+    assert res.returncode == 0, res.stderr
+    for survived in ('builds/idle', 'builds/live-via-workdir', 'builds/live-rel', 'builds/live-exec-only'):
+        assert (cache / survived).exists(), f'{survived} was wrongly deleted under running broad mount'
+
+    # Case 2: Running container mounting whole cache_root (/caches) with env-computed path protects
+    # BOTH builds/* AND wip-run/* under single-host `cache-gc --days 1`.
+    make(cache / 'wip-run/live-env-slot/serve-default/bin/cuteafd', age=OLD)
+    backdate(cache / 'wip-run/live-env-slot', age=OLD)
+    containers_root = [
+        _make_single_host_container(
+            '4' * 64, 'running-cache-root', running=True,
+            mounts=[(cache, '/caches')],
+            env=['CUTEAFD_CACHE_ROOT=/caches'],
+            cmd=['sh', '-c', 'cd "$CUTEAFD_CACHE_ROOT/wip-run/$SLUG" && sleep infinity'],
+        ),
+    ]
+    bin_dir2, _ = _write_json_fake_docker(tmp_path / 'case2', containers_root)
+    res2 = run_script(cache, '--days', '1', path=f'{bin_dir2}:{os.environ["PATH"]}')
+    assert res2.returncode == 0, res2.stderr
+    assert (cache / 'builds/idle').exists()
+    assert (cache / 'wip-run/live-env-slot/serve-default/bin/cuteafd').exists()
+
+    # Case 3: Paused or restarting container with broad mount also fails closed (blanket-protected).
+    for label, flags in (('paused', {'paused': True}), ('restarting', {'restarting': True})):
+        c_state = _make_single_host_container(
+            '5' * 64, f'{label}-broad', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            **flags,
+        )
+        _, dk_bin = _write_json_fake_docker(tmp_path / f'case3_{label}', [c_state])
+        env_state, _, _ = gc.gather(cache, docker_bin=str(dk_bin))
+        selected_s, kept_s = chosen(cache, env_state)
+        assert 'builds/idle' not in selected_s
+        assert 'mounted by a Docker container' in kept_s['builds/idle']
+
+
+def test_single_host_stopped_broad_mount_relaxes_unrelated_while_keeping_refs_and_specific_mounts(cache, tmp_path):
+    """#805 B1/N3: A STOPPED container with a broad mount in single-host `cache-gc --days 1` does NOT
+    blanket-protect unrelated idle builds, while keeping WorkingDir, relative args, env, `/` dst,
+    nested broad mounts, and specific mounts protected."""
+    for name in ('stopped-wd', 'stopped-rel', 'stopped-env', 'stopped-root-dst', 'stopped-spec'):
+        make(cache / f'builds/{name}/target/debug/a.rlib', age=OLD)
+        backdate(cache / f'builds/{name}', age=OLD)
+
+    containers = [
+        _make_single_host_container(
+            'a' * 64, 'stopped-broad-wd-rel-env', running=False,
+            mounts=[
+                (cache.parent, '/workspace'),
+                (cache / 'builds', '/workspace/opt/cuteafd-target/'),
+                (cache / 'builds/stopped-spec/target', '/spec/target'),
+            ],
+            working_dir='/workspace/opt/cuteafd-target',
+            cmd=['python3', 'run.py', '--out=stopped-rel/out'],
+            env=['CARGO_TARGET_DIR=/workspace/opt/cuteafd-target/stopped-env'],
+        ),
+        _make_single_host_container(
+            'b' * 64, 'stopped-broad-wd-only', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target/stopped-wd',
+            cmd=['cargo', 'test'],
+        ),
+        _make_single_host_container(
+            'c' * 64, 'stopped-broad-root-dst', running=False,
+            mounts=[(cache / 'builds', '/')],
+            working_dir='/stopped-root-dst',
+            cmd=['cargo', 'test'],
+        ),
+    ]
+    bin_dir, _ = _write_json_fake_docker(tmp_path / 'stopped_sh', containers)
+    res = run_script(cache, '--days', '1', path=f'{bin_dir}:{os.environ["PATH"]}')
+    assert res.returncode == 0, res.stderr
+    assert not (cache / 'builds/idle').exists()
+    for kept_name in ('stopped-wd', 'stopped-rel', 'stopped-env', 'stopped-root-dst', 'stopped-spec'):
+        assert (cache / f'builds/{kept_name}/target/debug/a.rlib').exists(), kept_name
 
 
 def test_unrelated_mount_does_not_protect(cache):

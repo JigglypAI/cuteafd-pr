@@ -60,7 +60,7 @@ GC_SCRIPTS = {
     'scripts/dev/cache-gc': '0504bd00d6755332819c3fd92f206ab2b162ea1f1c3536fd3eae25f9a4e3a1a9',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
     'scripts/lib/cache_gc_multihost.py': '791dcbe265772b2e10b425ede76829f3db284c65dcf5288f8dbd80120ba665b6',
-    'scripts/lib/cache_gc_host_agent.py': '8baddadaa695a85e540ff5138ec05162aab44b682194f2c8f163ce321182f834',
+    'scripts/lib/cache_gc_host_agent.py': '368e36d44b29bc78a36200551c0c7b7fe1cecf730d9bb0b6b4c87a11301ae6ad',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.

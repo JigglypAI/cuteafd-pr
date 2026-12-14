@@ -57,6 +57,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import posixpath
 import re
 import shlex
 import shutil
@@ -378,6 +379,8 @@ class Environment:
     busy: list = field(default_factory=list)
     held_inodes: set = field(default_factory=set)
     pins: list = field(default_factory=list)
+    stopped_mounts: list = field(default_factory=list)
+    container_refs: list = field(default_factory=list)
 
 
 @dataclass
@@ -400,6 +403,7 @@ class ContainerInfo:
     wip_role: str = ''
     wip_instance: str = ''
     is_serving: bool = False
+    working_dir: str = ''
 
 
 @dataclass
@@ -1371,7 +1375,9 @@ def _scan_processes_detailed(
     comm_cache: dict[int, str] = {}
 
     def keep_kernel_path(text: str, pid: int):
-        # /proc/<pid>/{cwd,root,exe,fd/*,maps} are already kernel-resolved real paths on Linux.
+        # /proc/<pid>/{cwd,root,exe,fd/*,maps} are kernel-resolved paths in that process's
+        # mount namespace: they match host real paths for host processes, whereas containerized
+        # processes show container-namespace paths (protected separately via running-container mounts).
         cleaned = text.removesuffix(' (deleted)')
         if cleaned == root_str or cleaned.startswith(root_prefix):
             found.setdefault(Path(os.path.normpath(cleaned)), set()).add(pid)
@@ -1923,6 +1929,9 @@ def docker_mounts(docker_bin: str = 'docker'):
     return sorted({real(line) for line in stdout.splitlines() if line.startswith('/')})
 
 
+_DEFAULT_DOCKER_MOUNTS = docker_mounts
+
+
 def _parse_container_inspect_item(item: dict) -> ContainerInfo:
     cid = str(item.get('Id', '')).strip()
     name = str(item.get('Name', '')).lstrip('/')
@@ -1939,6 +1948,7 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
     cmd = [str(x) for x in raw_cmd] if isinstance(raw_cmd, list) else []
     raw_ep = config.get('Entrypoint')
     entrypoint = [str(x) for x in raw_ep] if isinstance(raw_ep, list) else []
+    working_dir = str(config.get('WorkingDir') or '').strip()
     env_map: dict[str, str] = {}
     for entry in (config.get('Env') or []):
         if isinstance(entry, str) and '=' in entry:
@@ -1983,6 +1993,7 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
         wip_role=wip_role,
         wip_instance=wip_instance,
         is_serving=is_serving,
+        working_dir=working_dir,
     )
 
 
@@ -2075,7 +2086,6 @@ def _query_live_docker_mounts(
     if not stdout:
         return [], ''
     mounts: list[tuple[Path, str]] = []
-    seen_srcs: set[Path] = set()
     if stdout.startswith('['):
         # JSON fallback (e.g. stateful mock docker ignoring --format).
         try:
@@ -2090,10 +2100,7 @@ def _query_live_docker_mounts(
                     if isinstance(m, dict):
                         src = str(m.get('Source', ''))
                         if src.startswith('/'):
-                            rsrc = real(src)
-                            if rsrc not in seen_srcs:
-                                seen_srcs.add(rsrc)
-                                mounts.append((rsrc, cname))
+                            mounts.append((real(src), cname))
         except ValueError as error:
             return None, f'docker inspect mounts invalid JSON: {error}'
     else:
@@ -2103,10 +2110,7 @@ def _query_live_docker_mounts(
             parts = line.split('\t', 1)
             src = parts[0]
             cname = parts[1].lstrip('/') if len(parts) > 1 else 'container'
-            rsrc = real(src)
-            if rsrc not in seen_srcs:
-                seen_srcs.add(rsrc)
-                mounts.append((rsrc, cname))
+            mounts.append((real(src), cname))
     return mounts, ''
 
 
@@ -5412,6 +5416,11 @@ def _open_path_dir_nofollow(path: Path, *, noatime: bool = False) -> int:
         raise
 
 
+def _is_cargo_target_dir_name(name: str) -> bool:
+    """True for Cargo target directories (``target`` or ``target-*``) where kache target-cleanup unlinks (#805)."""
+    return name == 'target' or name.startswith('target-')
+
+
 def scan(
     candidate: Candidate,
     cutoff: float,
@@ -5424,11 +5433,13 @@ def scan(
     """Fill newest timestamp (mtime, or max(atime, mtime) when use_atime=True), allocated bytes and inodes;
     refuse to cross st_dev mount boundaries (N1, I-A, I-R4-1).
 
-    By default (``include_dir_mtime=False``), activity age tracks non-directory entries
-    (regular files, symlinks, etc.) and falls back to directory ``st_mtime`` ONLY when the
-    tree contains zero non-directory entries. This prevents ``kache target-cleanup`` unlinking
-    stale files inside dead ``target*/`` directories from falsely refreshing grace timers
-    while keeping freshly created empty directories protected (#805).
+    Directory ``st_mtime`` counts everywhere outside Cargo ``target*/`` subtrees (so freshly created
+    directories populated with old-mtime files via ``cp -p`` / ``copy2`` / hardlinks stay protected).
+    Inside a Cargo ``target`` or ``target-*`` subtree (when ``include_dir_mtime=False``), activity age
+    tracks non-directory entries and falls back to that ``target*/`` subtree's directory ``st_mtime``
+    ONLY when that subtree contains zero non-directory entries. This prevents ``kache target-cleanup``
+    unlinking stale files inside dead ``target*/`` directories from falsely refreshing grace timers
+    while keeping brand-new empty ``target*/`` directories protected (#805).
     """
     me = os.getuid()
     root_str = str(candidate.path)
@@ -5460,18 +5471,28 @@ def scan(
             os.close(dir_fd)
         return
     root_dev = root_info.st_dev
-    has_content = False
-    dir_newest_mtime = 0.0
-    dir_newest_atime = 0.0
-    dir_newest = 0.0
+    seen: set[tuple[int, int]] = set()
 
-    def record_stat(info: os.stat_result) -> bool:
-        nonlocal has_content, dir_newest_mtime, dir_newest_atime, dir_newest
+    def _merge_empty_target_subtree(done_subtree: list) -> bool:
+        if not done_subtree[0]:
+            if done_subtree[1] > candidate.newest_mtime:
+                candidate.newest_mtime = done_subtree[1]
+            if use_atime and done_subtree[2] > candidate.newest_atime:
+                candidate.newest_atime = done_subtree[2]
+            if done_subtree[3] > candidate.newest:
+                candidate.newest = done_subtree[3]
+            return stop_early and _is_candidate_recent(
+                candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+            )
+        return False
+
+    def record_stat(info: os.stat_result, target_subtree: list | None) -> bool:
         is_dir = stat.S_ISDIR(info.st_mode)
         entry_ts = max(info.st_atime, info.st_mtime) if use_atime else info.st_mtime
-        if not is_dir or include_dir_mtime:
-            if not is_dir:
-                has_content = True
+        deferred_dir = is_dir and target_subtree is not None
+        if not deferred_dir:
+            if not is_dir and target_subtree is not None:
+                target_subtree[0] = True
             if info.st_mtime > candidate.newest_mtime:
                 candidate.newest_mtime = info.st_mtime
             if use_atime and info.st_atime > candidate.newest_atime:
@@ -5479,33 +5500,45 @@ def scan(
             if entry_ts > candidate.newest:
                 candidate.newest = entry_ts
         else:
-            if info.st_mtime > dir_newest_mtime:
-                dir_newest_mtime = info.st_mtime
-            if use_atime and info.st_atime > dir_newest_atime:
-                dir_newest_atime = info.st_atime
-            if entry_ts > dir_newest:
-                dir_newest = entry_ts
+            if info.st_mtime > target_subtree[1]:
+                target_subtree[1] = info.st_mtime
+            if use_atime and info.st_atime > target_subtree[2]:
+                target_subtree[2] = info.st_atime
+            if entry_ts > target_subtree[3]:
+                target_subtree[3] = entry_ts
         candidate.inodes.add(info.st_ino)
         key = (info.st_dev, info.st_ino)
         if key not in seen:
             seen.add(key)
             candidate.allocated += info.st_blocks * 512
-        return stop_early and (has_content or include_dir_mtime) and _is_candidate_recent(
+        return stop_early and (not deferred_dir) and _is_candidate_recent(
             candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
         )
 
-    seen: set[tuple[int, int]] = set()
-    if record_stat(root_info):
+    root_is_dir = stat.S_ISDIR(root_info.st_mode)
+    root_subtree: list | None = (
+        [False, 0.0, 0.0, 0.0]
+        if (root_is_dir and not include_dir_mtime and _is_cargo_target_dir_name(candidate.path.name))
+        else None
+    )
+    if record_stat(root_info, root_subtree):
         return
-    if not stat.S_ISDIR(root_info.st_mode):
+    if not root_is_dir:
         return
     if root_info.st_uid != me and not os.access(root_str, os.W_OK | os.X_OK):
         candidate.reason = f'directory owned by uid {root_info.st_uid} and not writable: {root_str}'
         return
 
-    stack = [root_str]
+    stack: list[tuple[str | None, list | None]] = []
+    if root_subtree is not None:
+        stack.append((None, root_subtree))
+    stack.append((root_str, root_subtree))
     while stack:
-        cur = stack.pop()
+        cur, cur_subtree = stack.pop()
+        if cur is None:
+            if cur_subtree is not None and _merge_empty_target_subtree(cur_subtree):
+                return
+            continue
         try:
             with os.scandir(cur) as entries:
                 for entry in entries:
@@ -5519,26 +5552,29 @@ def scan(
                     if info.st_dev != root_dev:
                         candidate.reason = f'crosses_filesystem_mount: {entry.path} (dev {info.st_dev} != {root_dev})'
                         return
-                    if record_stat(info):
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    started_subtree = False
+                    if cur_subtree is not None:
+                        entry_subtree = cur_subtree
+                    elif is_dir and not include_dir_mtime and _is_cargo_target_dir_name(entry.name):
+                        entry_subtree = [False, 0.0, 0.0, 0.0]
+                        started_subtree = True
+                    else:
+                        entry_subtree = None
+                    if record_stat(info, entry_subtree):
                         return
-                    if stat.S_ISDIR(info.st_mode):
+                    if is_dir:
                         if info.st_uid != me and not os.access(entry.path, os.W_OK | os.X_OK):
                             candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {entry.path}'
                             return
-                        stack.append(entry.path)
+                        if started_subtree and entry_subtree is not None:
+                            stack.append((None, entry_subtree))
+                        stack.append((entry.path, entry_subtree))
         except FileNotFoundError:
             continue
         except OSError as error:
             candidate.reason = f'unreadable: {error.filename or cur}'
             return
-
-    if not has_content and not include_dir_mtime:
-        if dir_newest_mtime > candidate.newest_mtime:
-            candidate.newest_mtime = dir_newest_mtime
-        if use_atime and dir_newest_atime > candidate.newest_atime:
-            candidate.newest_atime = dir_newest_atime
-        if dir_newest > candidate.newest:
-            candidate.newest = dir_newest
 
 
 def _scan_tree(
@@ -5577,16 +5613,29 @@ def scan_fd(
     seen: set[tuple[int, int]] = set()
     ignored = set(ignore_inodes)
     adjusted = adjusted_mtimes or {}
-    has_content = False
-    dir_newest_mtime = 0.0
-    dir_newest_atime = 0.0
-    dir_newest = 0.0
     stopped_early = False
 
-    def record(info: os.stat_result) -> bool:
-        nonlocal has_content, dir_newest_mtime, dir_newest_atime, dir_newest, stopped_early
+    def _merge_empty_target_subtree(done_subtree: list) -> bool:
+        nonlocal stopped_early
+        if not done_subtree[0]:
+            if done_subtree[1] > candidate.newest_mtime:
+                candidate.newest_mtime = done_subtree[1]
+            if use_atime and done_subtree[2] > candidate.newest_atime:
+                candidate.newest_atime = done_subtree[2]
+            if done_subtree[3] > candidate.newest:
+                candidate.newest = done_subtree[3]
+            if stop_early and _is_candidate_recent(
+                candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
+            ):
+                stopped_early = True
+                return True
+        return False
+
+    def record(info: os.stat_result, target_subtree: list | None) -> bool:
+        nonlocal stopped_early
         key = (info.st_dev, info.st_ino)
         is_dir = stat.S_ISDIR(info.st_mode)
+        deferred_dir = is_dir and target_subtree is not None
         if key not in ignored:
             mtime = info.st_mtime
             if key in adjusted:
@@ -5594,9 +5643,9 @@ def scan_fd(
                 if info.st_mtime_ns == expected_ns:
                     mtime = prior_mtime
             ts = max(info.st_atime, mtime) if use_atime else mtime
-            if not is_dir or include_dir_mtime:
-                if not is_dir:
-                    has_content = True
+            if not deferred_dir:
+                if not is_dir and target_subtree is not None:
+                    target_subtree[0] = True
                 if mtime > candidate.newest_mtime:
                     candidate.newest_mtime = mtime
                 if use_atime and info.st_atime > candidate.newest_atime:
@@ -5604,36 +5653,42 @@ def scan_fd(
                 if ts > candidate.newest:
                     candidate.newest = ts
             else:
-                if mtime > dir_newest_mtime:
-                    dir_newest_mtime = mtime
-                if use_atime and info.st_atime > dir_newest_atime:
-                    dir_newest_atime = info.st_atime
-                if ts > dir_newest:
-                    dir_newest = ts
+                if mtime > target_subtree[1]:
+                    target_subtree[1] = mtime
+                if use_atime and info.st_atime > target_subtree[2]:
+                    target_subtree[2] = info.st_atime
+                if ts > target_subtree[3]:
+                    target_subtree[3] = ts
         candidate.inodes.add(info.st_ino)
         if key not in seen:
             seen.add(key)
             candidate.allocated += info.st_blocks * 512
-        if stop_early and (has_content or include_dir_mtime) and _is_candidate_recent(
+        if stop_early and (not deferred_dir) and _is_candidate_recent(
             candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
         ):
             stopped_early = True
             return True
         return False
 
-    if record(target_stat) or target_fd is None:
+    root_is_dir = stat.S_ISDIR(target_stat.st_mode)
+    root_subtree: list | None = (
+        [False, 0.0, 0.0, 0.0]
+        if (root_is_dir and not include_dir_mtime and _is_cargo_target_dir_name(candidate.path.name))
+        else None
+    )
+    if record(target_stat, root_subtree) or target_fd is None:
         return
     if target_stat.st_uid != me and not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
         candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
         return
 
-    def walk(cur_fd: int, cur_path: Path):
+    def walk(cur_fd: int, cur_path: Path, cur_subtree: list | None):
         try:
             names = os.listdir(cur_fd)
         except OSError as error:
             candidate.reason = f'unreadable: {error.filename or cur_path}'
             return
-        child_dirs: list[tuple[str, os.stat_result]] = []
+        child_dirs: list[tuple[str, os.stat_result, list | None, bool]] = []
         for name in names:
             try:
                 info = os.lstat(name, dir_fd=cur_fd)
@@ -5645,11 +5700,18 @@ def scan_fd(
             if info.st_dev != root_dev:
                 candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {info.st_dev} != {root_dev})'
                 return
-            if record(info):
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if cur_subtree is not None:
+                entry_subtree, started_here = cur_subtree, False
+            elif is_dir and not include_dir_mtime and _is_cargo_target_dir_name(name):
+                entry_subtree, started_here = [False, 0.0, 0.0, 0.0], True
+            else:
+                entry_subtree, started_here = None, False
+            if record(info, entry_subtree):
                 return
-            if stat.S_ISDIR(info.st_mode):
-                child_dirs.append((name, info))
-        for name, info in child_dirs:
+            if is_dir:
+                child_dirs.append((name, info, entry_subtree, started_here))
+        for name, info, child_subtree, started_here in child_dirs:
             if info.st_uid != me and not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
                 candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
                 return
@@ -5666,20 +5728,18 @@ def scan_fd(
                 if child_stat.st_dev != root_dev:
                     candidate.reason = f'crosses_filesystem_mount: {cur_path / name} (dev {child_stat.st_dev} != {root_dev})'
                     return
-                walk(child_fd, cur_path / name)
+                walk(child_fd, cur_path / name, child_subtree)
             finally:
                 os.close(child_fd)
             if candidate.reason or stopped_early:
                 return
+            if started_here and child_subtree is not None:
+                if _merge_empty_target_subtree(child_subtree):
+                    return
 
-    walk(target_fd, candidate.path)
-    if not candidate.reason and not stopped_early and not has_content and not include_dir_mtime:
-        if dir_newest_mtime > candidate.newest_mtime:
-            candidate.newest_mtime = dir_newest_mtime
-        if use_atime and dir_newest_atime > candidate.newest_atime:
-            candidate.newest_atime = dir_newest_atime
-        if dir_newest > candidate.newest:
-            candidate.newest = dir_newest
+    walk(target_fd, candidate.path, root_subtree)
+    if not candidate.reason and not stopped_early and root_subtree is not None:
+        _merge_empty_target_subtree(root_subtree)
 
 
 # ------------------------- Containment, Locks & Descriptor-Bound Removal -------------------------
@@ -7601,12 +7661,19 @@ def protection(
     if pin_reason:
         return pin_reason
     target = real(candidate.path)
-    broad_roots = _broad_mount_roots(cache_root) if cache_root is not None else ()
     for source in env.mounts:
+        if related(target, source):
+            return f'mounted by a Docker container: {source}'
+    broad_roots = _broad_mount_roots(cache_root) if cache_root is not None else ()
+    for source in env.stopped_mounts:
         if broad_roots and _is_broad_mount(source, broad_roots):
             continue
         if related(target, source):
             return f'mounted by a Docker container: {source}'
+    if env.container_refs:
+        c_ref_reasons = _active_ref_reasons(env.container_refs, full_path=str(target))
+        if c_ref_reasons:
+            return c_ref_reasons[0]
     for path in env.busy:
         if inside(path, target):
             return f'in use by a process: {path}'
@@ -7659,14 +7726,86 @@ def builder_prune(days: float, dry_run: bool, *, docker_bin: str = 'docker') -> 
     return 'builder ' + (total[-1].split(':', 1)[-1].strip() if total else 'nothing') + ' reclaimed'
 
 
-def gather(root, *, now_utc=None, today=None):
+def _gather_single_host_docker(
+    root: Path,
+    *,
+    docker_bin: str = 'docker',
+) -> tuple[list[Path] | None, list[Path], list[dict]]:
+    """Single-host Docker inspection returning (protecting_mounts, stopped_mounts, container_refs).
+
+    Running/paused/restarting containers retain blanket protection on all mounts (including broad
+    mounts). Stopped containers relax broad mounts while keeping specific mounts and WorkingDir /
+    Entrypoint / Cmd / Env path references. Legacy plain-path mock docker output fails closed into
+    ``protecting_mounts`` (#805).
+    """
+    if not docker_available(docker_bin):
+        return [], [], []
+    ids, stdout, _err = _list_and_inspect(docker_bin, ps_timeout=60)
+    if stdout is None:
+        return None, [], []
+    if not ids:
+        return [], [], []
+    stripped = stdout.strip()
+    if not stripped:
+        return [], [], []
+    if stripped.startswith('['):
+        try:
+            raw_list = json.loads(stripped)
+        except ValueError:
+            return None, [], []
+        if not isinstance(raw_list, list):
+            return None, [], []
+        containers: list[ContainerInfo] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                return None, [], []
+            containers.append(_parse_container_inspect_item(item))
+        real_root = real(root)
+        broad_roots = _broad_mount_roots(real_root)
+        active_set: set[Path] = set()
+        stopped_set: set[Path] = set()
+        for c in containers:
+            is_active = _container_is_active(c)
+            for src, _dst in c.mounts:
+                rsrc = real(src)
+                is_broad = _is_broad_mount(rsrc, broad_roots)
+                if not is_broad and not inside(rsrc, real_root):
+                    continue
+                if is_active:
+                    active_set.add(rsrc)
+                elif not is_broad:
+                    stopped_set.add(rsrc)
+        stopped_set -= active_set
+        refs = _extract_container_broad_mount_refs(containers, Path(root))
+        return sorted(active_set), sorted(stopped_set), refs
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if not all(line.startswith('/') for line in lines):
+        return None, [], []
+    return sorted({real(line) for line in lines}), [], []
+
+
+def gather(root, *, now_utc=None, today=None, docker_bin: str = 'docker'):
     manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
-    mounts = docker_mounts()
+    if docker_mounts is _DEFAULT_DOCKER_MOUNTS:
+        mounts, stopped_mounts, container_refs = _gather_single_host_docker(
+            Path(root), docker_bin=docker_bin,
+        )
+    else:
+        mounts = docker_mounts() if docker_bin == 'docker' else docker_mounts(docker_bin)
+        stopped_mounts = []
+        container_refs = []
     if mounts is None:
         return None, 0, manifest
     busy, partial = process_paths(root)
     inodes = held_lock_inodes()
-    return Environment(mounts=mounts, busy=busy, held_inodes=inodes, pins=manifest.active), partial, manifest
+    return Environment(
+        mounts=mounts,
+        busy=busy,
+        held_inodes=inodes,
+        pins=manifest.active,
+        stopped_mounts=stopped_mounts,
+        container_refs=container_refs,
+    ), partial, manifest
 
 
 def collect(root, args, *, now_utc=None) -> int:
@@ -8367,15 +8506,37 @@ def _evaluate_wip_container(
 
 
 _CONTAINER_ABS_PATH_RE = re.compile(r'/(?:[^\s\'"=:,;()<>|&`]+/)*[^\s\'"=:,;()<>|&`]+')
+_CONTAINER_REL_TOKEN_SPLIT_RE = re.compile(r'[\s\'"`:,;()<>|&]+')
+
+
+def _container_is_active(c: ContainerInfo) -> bool:
+    """True for running, paused, or restarting containers (blanket broad-mount protection applies)."""
+    return bool(c.running or c.paused or c.restarting)
+
+
+def _unpack_mount_entry(entry) -> tuple[Path, str, bool]:
+    """Unpack (src, cname) or (src, cname, is_active); missing running state fails closed as active."""
+    if len(entry) >= 3:
+        return entry[0], entry[1], bool(entry[2])
+    return entry[0], entry[1], True
+
+
+def _normalize_container_dst(dst: str) -> str:
+    """Normalize an absolute POSIX container path ('/' stays '/', '//' and trailing '/' stripped)."""
+    norm = posixpath.normpath(dst)
+    if norm.startswith('//'):
+        norm = '/' + norm.lstrip('/')
+    return norm
 
 
 def _broad_mount_roots(cache_root: Path | None) -> tuple[Path, ...]:
     """Canonical broad container parent roots whose mounts do not name a specific child entry (#805).
 
-    A mount at or above ``cache_root`` (e.g. repo root, ``peerswarm.state``, ``caches``) or of
-    ``caches/builds`` itself (e.g. a placement export container mounting ``caches/builds -> /opt/cuteafd-target``)
-    must not blanket-protect unrelated ``builds/*`` entries. Specific subdir mounts, placement stores,
-    active container cmdline/env references, ``/proc`` refs, locks, and pins remain 100% protected.
+    For STOPPED containers only (``running=False, paused=False, restarting=False``), a mount at or
+    above ``cache_root`` (e.g. repo root, ``peerswarm.state``, ``caches``) or of ``caches/builds``
+    itself does not blanket-protect unrelated entries; specific mounts and WorkingDir/Entrypoint/
+    Cmd/Env references stay protected. Running/paused/restarting containers keep full blanket
+    protection on all broad mounts because host ``/proc`` cannot observe container-namespace paths.
     """
     if cache_root is None:
         return ()
@@ -8388,24 +8549,26 @@ def _is_broad_mount(src: Path, broad_roots: tuple[Path, ...]) -> bool:
 
 
 def _filter_mounts_for_cache_root(
-    surviving_mounts: list[tuple[Path, str]],
+    surviving_mounts: list[tuple[Path, str] | tuple[Path, str, bool]],
     cache_root: Path | None,
-) -> list[tuple[Path, str]]:
-    """Deduplicate mounts by source path, drop broad container roots, and keep only mounts under cache_root."""
+) -> list[tuple[Path, str, bool]]:
+    """Deduplicate protecting mounts by source path, dropping broad mounts ONLY for stopped containers."""
     real_root = real(cache_root) if cache_root is not None else None
     broad_roots = _broad_mount_roots(real_root) if real_root is not None else ()
-    out: list[tuple[Path, str]] = []
+    out: list[tuple[Path, str, bool]] = []
     seen: set[Path] = set()
-    for src, cname in surviving_mounts:
+    for entry in surviving_mounts:
+        src, cname, is_active = _unpack_mount_entry(entry)
         rsrc = real(src)
+        is_broad = bool(broad_roots and _is_broad_mount(rsrc, broad_roots))
+        if is_broad and not is_active:
+            continue
+        if not is_broad and real_root is not None and not inside(rsrc, real_root):
+            continue
         if rsrc in seen:
             continue
         seen.add(rsrc)
-        if broad_roots and _is_broad_mount(rsrc, broad_roots):
-            continue
-        if real_root is not None and not inside(rsrc, real_root):
-            continue
-        out.append((rsrc, cname))
+        out.append((rsrc, cname, is_active))
     return out
 
 
@@ -8413,61 +8576,102 @@ def _extract_container_broad_mount_refs(
     containers: list[ContainerInfo],
     cache_root: Path,
 ) -> list[dict]:
-    """Extract specific non-broad cache paths from surviving containers' entrypoint/cmd/env (#805).
+    """Extract specific non-broad cache paths from containers' WorkingDir/entrypoint/cmd/env (#805).
 
-    Translates container-side subpaths under broad mount destinations (e.g. ``/opt/cuteafd-target/foo``
-    when ``caches/builds -> /opt/cuteafd-target``) back to host paths under ``cache_root``, and also
-    captures direct host paths under ``cache_root``, while skipping broad roots themselves.
+    Translates container-side subpaths under broad mount destinations (including ``/`` and trailing
+    slashes, longest-destination-first) back to host paths under ``cache_root``, resolves relative
+    entrypoint/cmd arguments against ``WorkingDir`` when ``WorkingDir`` sits under a broad mount or
+    ``cache_root``, and captures direct host paths (including through symlinks) while skipping broad
+    roots themselves.
     """
     if not containers or not cache_root.exists():
         return []
     real_root = real(cache_root)
     broad_roots = _broad_mount_roots(real_root)
-    raw_root_str = os.fspath(cache_root).rstrip('/')
-    real_root_str = os.fspath(real_root).rstrip('/')
     refs: list[dict] = []
     for c in containers:
         broad_mounts = sorted(
             (
-                (src, dst.rstrip('/'))
+                (src, _normalize_container_dst(dst))
                 for src, dst in c.mounts
-                if _is_broad_mount(src, broad_roots) and dst.startswith('/') and dst.rstrip('/')
+                if _is_broad_mount(src, broad_roots) and dst.startswith('/')
             ),
-            key=lambda item: len(item[1]),
+            key=lambda item: (0 if item[1] == '/' else len(item[1])),
             reverse=True,
         )
-        texts: list[str] = []
-        if c.entrypoint:
-            texts.extend(c.entrypoint)
-        if c.cmd:
-            texts.extend(c.cmd)
-        if c.env:
-            texts.extend(c.env.values())
-        if not texts:
-            continue
         found_paths: set[str] = set()
-        for raw_text in texts:
+
+        def _map_container_path(raw_path: str) -> None:
+            if not raw_path or not raw_path.startswith('/'):
+                return
+            norm = _normalize_container_dst(raw_path)
+            if not norm.startswith('/'):
+                return
+            p = real(Path(norm))
+            if inside(p, real_root) and not _is_broad_mount(p, broad_roots):
+                found_paths.add(os.fspath(p))
+            for src, dst in broad_mounts:
+                if dst == '/':
+                    sub = norm[1:]
+                elif norm == dst:
+                    sub = ''
+                elif norm.startswith(dst + '/'):
+                    sub = norm[len(dst) + 1:]
+                else:
+                    continue
+                if sub and sub != '..' and not sub.startswith('../') and '/../' not in sub:
+                    mapped = real(src / sub)
+                    if inside(mapped, real_root) and not _is_broad_mount(mapped, broad_roots):
+                        found_paths.add(os.fspath(mapped))
+                break
+
+        wd_norm = _normalize_container_dst(c.working_dir) if c.working_dir.startswith('/') else ''
+        wd_in_scope = False
+        if wd_norm:
+            _map_container_path(wd_norm)
+            wd_real = real(Path(wd_norm))
+            if inside(wd_real, real_root) or _is_broad_mount(wd_real, broad_roots):
+                wd_in_scope = True
+            else:
+                for _src, dst in broad_mounts:
+                    if dst == '/' or wd_norm == dst or wd_norm.startswith(dst + '/'):
+                        wd_in_scope = True
+                        break
+
+        arg_texts: list[str] = []
+        if c.entrypoint:
+            arg_texts.extend(c.entrypoint)
+        if c.cmd:
+            arg_texts.extend(c.cmd)
+        all_texts = list(arg_texts)
+        if c.env:
+            all_texts.extend(c.env.values())
+
+        for raw_text in all_texts:
             if not raw_text or '/' not in raw_text:
                 continue
             for raw_tok in _CONTAINER_ABS_PATH_RE.findall(raw_text):
-                norm = os.path.normpath(raw_tok)
-                if not norm.startswith('/'):
+                _map_container_path(raw_tok)
+
+        if wd_in_scope and arg_texts:
+            for raw_text in arg_texts:
+                if not raw_text:
                     continue
-                if (
-                    norm.startswith(real_root_str + '/')
-                    or (raw_root_str and raw_root_str != real_root_str and norm.startswith(raw_root_str + '/'))
-                ):
-                    p = real(Path(norm))
-                    if inside(p, real_root) and not _is_broad_mount(p, broad_roots):
-                        found_paths.add(os.fspath(p))
-                for src, dst in broad_mounts:
-                    if norm.startswith(dst + '/'):
-                        sub = norm[len(dst) + 1:]
-                        if sub and sub != '..' and not sub.startswith('../') and '/../' not in sub:
-                            mapped = real(src / sub)
-                            if inside(mapped, real_root) and not _is_broad_mount(mapped, broad_roots):
-                                found_paths.add(os.fspath(mapped))
-                        break
+                for piece in _CONTAINER_REL_TOKEN_SPLIT_RE.split(raw_text):
+                    if not piece:
+                        continue
+                    candidates_tok = [piece]
+                    if '=' in piece:
+                        _, rhs = piece.split('=', 1)
+                        if rhs:
+                            candidates_tok.append(rhs)
+                    for tok in candidates_tok:
+                        if not tok or tok.startswith('/') or tok.startswith('-'):
+                            continue
+                        if tok in ('.', '..') or '$' in tok:
+                            continue
+                        _map_container_path(posixpath.join(wd_norm, tok))
+
         if found_paths:
             refs.append({
                 'label': f'container_cmd_env:{c.name}',
@@ -8484,14 +8688,18 @@ def _live_docker_protection_snapshot(
     *,
     docker_bin: str = 'docker',
     require_docker: bool = True,
-) -> tuple[list[tuple[Path, str]] | None, list[dict], str]:
-    """Single live Docker snapshot returning (filtered_specific_mounts, container_cmd_env_refs, error)."""
+) -> tuple[list[tuple[Path, str, bool]] | None, list[dict], str]:
+    """Single live Docker snapshot returning (filtered_protecting_mounts, container_cmd_env_refs, error)."""
     _, containers, err = _inspect_containers(
         docker_bin=docker_bin, require_docker=require_docker,
     )
     if containers is None:
         return None, [], err
-    raw_mounts = [(src, c.name) for c in containers for src, _dst in c.mounts]
+    raw_mounts = [
+        (src, c.name, _container_is_active(c))
+        for c in containers
+        for src, _dst in c.mounts
+    ]
     filtered = _filter_mounts_for_cache_root(raw_mounts, cache_root)
     refs = _extract_container_broad_mount_refs(containers, cache_root)
     return filtered, refs, ''
@@ -8499,13 +8707,14 @@ def _live_docker_protection_snapshot(
 
 def _mount_protection_reason(
     target: Path,
-    surviving_mounts: list[tuple[Path, str]],
+    surviving_mounts: list[tuple[Path, str] | tuple[Path, str, bool]],
     *,
     store_only_parent: Path | None = None,
     broad_roots: tuple[Path, ...] = (),
 ) -> str:
-    for src, cname in surviving_mounts:
-        if broad_roots and _is_broad_mount(src, broad_roots):
+    for entry in surviving_mounts:
+        src, cname, is_active = _unpack_mount_entry(entry)
+        if not is_active and broad_roots and _is_broad_mount(src, broad_roots):
             continue
         if store_only_parent is not None:
             if src == store_only_parent or inside(src, target):
@@ -8521,7 +8730,7 @@ def _deferred_container_reason(
     kind: str,
     wip_instance: str,
     deferred_wip_instances: dict[str, list[str]] | None,
-    deferred_wip_mounts: dict[Path, list[str]] | None,
+    deferred_wip_mounts: dict[Path, list[str] | list[tuple[str, bool]]] | None,
     *,
     store_only_parent: Path | None = None,
     broad_roots: tuple[Path, ...] = (),
@@ -8531,8 +8740,18 @@ def _deferred_container_reason(
     if wip_instance and kind in ('wip_root', 'wip_run') and deferred_wip_instances:
         cnames.update(deferred_wip_instances.get(wip_instance) or ())
     if deferred_wip_mounts:
-        for src, names in deferred_wip_mounts.items():
-            if broad_roots and _is_broad_mount(src, broad_roots):
+        for src, entries in deferred_wip_mounts.items():
+            is_broad = bool(broad_roots and _is_broad_mount(src, broad_roots))
+            eligible_names: list[str] = []
+            for item in entries:
+                if isinstance(item, tuple):
+                    cname, was_active = item[0], bool(item[1])
+                else:
+                    cname, was_active = str(item), True  # fail closed if running state unspecified
+                if is_broad and not was_active:
+                    continue
+                eligible_names.append(cname)
+            if not eligible_names:
                 continue
             matched = (
                 (src == store_only_parent or inside(src, target))
@@ -8540,7 +8759,7 @@ def _deferred_container_reason(
                 else related(target, src)
             )
             if matched:
-                cnames.update(names)
+                cnames.update(eligible_names)
     if cnames:
         return f'container_removed_this_run_defer_root:{",".join(sorted(cnames))}'
     return ''
@@ -9420,6 +9639,7 @@ def _plan_host_build_caches(
                             target_fd=bc_fd, target_stat=bc_stat,
                             stop_early=True, use_atime=True,
                             atime_lag_secs=atime_lag_secs,
+                            include_dir_mtime=True,
                         )
                         newest, allocated, inodes, scan_err = (
                             cand_bc.newest, cand_bc.allocated, cand_bc.inodes, cand_bc.reason,
@@ -9733,21 +9953,23 @@ def run_host_agent(payload: dict) -> dict:
     # 4. Classify Docker containers.
     protected_serving: list[dict] = []
     surviving_containers: list[ContainerInfo] = []
-    surviving_mounts: list[tuple[Path, str]] = []
+    surviving_mounts: list[tuple[Path, str, bool]] = []
     reclaimable_wip_mounts: dict[Path, list[str]] = {}
     planned_removed_instances: dict[str, list[str]] = {}
-    planned_removed_mounts: dict[Path, list[str]] = {}
+    planned_removed_mounts: dict[Path, list[tuple[str, bool]]] = {}
     reclaimable_container_mounts_by_id: dict[str, list[Path]] = {}
+    reclaimable_container_active_by_id: dict[str, bool] = {}
     reclaimable_containers: list[dict] = []
     reclaimable_idle_pids: set[int] = set()
     kept_containers: list[dict] = []
     scan_cache: dict[Path, tuple[float, int, set[int], str]] = {}
 
     for c in containers:
+        c_active = _container_is_active(c)
         if not c.is_wip or not include_scraps:
             surviving_containers.append(c)
             for src, _dst in c.mounts:
-                surviving_mounts.append((src, c.name))
+                surviving_mounts.append((src, c.name, c_active))
             if c.is_serving:
                 protected_serving.append({
                     'id': c.container_id[:12],
@@ -9798,7 +10020,7 @@ def run_host_agent(payload: dict) -> dict:
             kept_containers.append(entry)
             surviving_containers.append(c)
             for src, _dst in c.mounts:
-                surviving_mounts.append((src, c.name))
+                surviving_mounts.append((src, c.name, c_active))
         else:
             entry['reason'] = 'verified_idle_sleep_wip_container' if c.running else 'exited_wip_container_idle'
             reclaimable_containers.append(entry)
@@ -9808,13 +10030,20 @@ def run_host_agent(payload: dict) -> dict:
             c_mount_srcs: list[Path] = []
             if c.wip_mount is not None:
                 reclaimable_wip_mounts.setdefault(c.wip_mount, []).append(c.name)
-                planned_removed_mounts.setdefault(c.wip_mount, []).append(c.name)
+                planned_removed_mounts.setdefault(c.wip_mount, []).append((c.name, c_active))
                 c_mount_srcs.append(c.wip_mount)
             for src, _dst in c.mounts:
                 if src not in c_mount_srcs:
-                    planned_removed_mounts.setdefault(src, []).append(c.name)
+                    planned_removed_mounts.setdefault(src, []).append((c.name, c_active))
                     c_mount_srcs.append(src)
+            for ref in _extract_container_broad_mount_refs([c], cache_root):
+                for ref_path in ref.get('paths', ()):
+                    rp = Path(ref_path)
+                    if rp not in c_mount_srcs:
+                        planned_removed_mounts.setdefault(rp, []).append((c.name, c_active))
+                        c_mount_srcs.append(rp)
             reclaimable_container_mounts_by_id[c.container_id] = c_mount_srcs
+            reclaimable_container_active_by_id[c.container_id] = c_active
 
     # -------------------- PLAN MODE (STRICTLY READ-ONLY) --------------------
     if mode == 'plan':
@@ -10130,12 +10359,14 @@ def run_host_agent(payload: dict) -> dict:
         # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
         approved_cids = set(approved_container_ids) if approved_container_ids is not None else None
         removed_container_instances: dict[str, list[str]] = {}
-        removed_container_mounts: dict[Path, list[str]] = {}
+        removed_container_mounts: dict[Path, list[tuple[str, bool]]] = {}
 
         def _record_deferred_container(
             cname: str,
             wip_inst: str,
             mounts_iter,
+            *,
+            was_active: bool = True,
         ) -> None:
             if wip_inst:
                 lst = removed_container_instances.setdefault(wip_inst, [])
@@ -10146,8 +10377,9 @@ def run_host_agent(payload: dict) -> dict:
                     continue
                 rm = real(m_path)
                 mlst = removed_container_mounts.setdefault(rm, [])
-                if cname not in mlst:
-                    mlst.append(cname)
+                item = (cname, bool(was_active))
+                if item not in mlst:
+                    mlst.append(item)
 
         for idx_c, entry in enumerate(reclaimable_containers, start=1):
             cid = entry['id']
@@ -10171,6 +10403,7 @@ def run_host_agent(payload: dict) -> dict:
                     entry['target'],
                     str(entry.get('wip_instance') or ''),
                     reclaimable_container_mounts_by_id.get(cid, ()),
+                    was_active=reclaimable_container_active_by_id.get(cid, bool(entry.get('running', True))),
                 )
                 continue
             if fresh_match is None:
@@ -10323,10 +10556,13 @@ def run_host_agent(payload: dict) -> dict:
                 if fresh_match.wip_mount is not None:
                     rm_mounts.append(fresh_match.wip_mount)
                 rm_mounts.extend(src for src, _dst in fresh_match.mounts)
+                for ref in _extract_container_broad_mount_refs([fresh_match], cache_root):
+                    rm_mounts.extend(Path(p) for p in ref.get('paths', ()))
                 _record_deferred_container(
                     fresh_match.name or entry['target'],
                     fresh_match.wip_instance or str(entry.get('wip_instance') or ''),
                     rm_mounts,
+                    was_active=_container_is_active(fresh_match),
                 )
             else:
                 errors.append(result_error)
@@ -10340,8 +10576,10 @@ def run_host_agent(payload: dict) -> dict:
         )
         if post_containers is None:
             return _abort_result(f'docker_unavailable_post_container_phase: {post_derr}')
-        live_mounts: list[tuple[Path, str]] = [
-            (src, c.name) for c in post_containers for src, _dst in c.mounts
+        live_mounts: list[tuple[Path, str, bool]] = [
+            (src, c.name, _container_is_active(c))
+            for c in post_containers
+            for src, _dst in c.mounts
         ]
         post_container_refs = _extract_container_broad_mount_refs(post_containers, cache_root)
         if _process_paths is _DEFAULT_PROCESS_PATHS:
@@ -11241,6 +11479,7 @@ def run_host_agent(payload: dict) -> dict:
                             target_fd=bc_fd, target_stat=bc_stat,
                             stop_early=True, use_atime=True,
                             atime_lag_secs=atime_lag_secs,
+                            include_dir_mtime=True,
                         )
                         if fresh_bc.reason:
                             kept_out.append({**bc_item, 'reasons': [f'rechecked:{fresh_bc.reason}']})
