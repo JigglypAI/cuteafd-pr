@@ -1232,6 +1232,20 @@ builds record `slots/NAME/seed-host`; older slots are located with bounded
 instance-container probes. An explicit `--seed HOST` that conflicts with the
 source seed fails with the host and source path before cloning.
 
+Sealed `./wip.sh` slots and `--from-slot` clone destinations are immutable per
+commit. Rebuilding the exact same commit for the same `(PEERSWARM_PEER,
+PEERSWARM_ITEM_ID)` (or `CUTEAFD_WIP_TASK`) without `--from-slot` reuses the
+slot idempotently; building a different commit into an existing slot or cloning
+into an existing slot fails closed by default and prints the deterministic
+`<slot>-<sha8>` suggestion. Pass `--auto-name` to opt in to deriving immutable
+`<slot>-<sha8>` (clones still require a destination slot that does not exist
+yet). Foreign owners, different items, and pre-change legacy slots without owner
+metadata fail closed even with `--auto-name` until rebuilt under the new format.
+`--result-json FILE` atomically writes the resolved slot JSON (and live builds
+also write `<WIP_ROOT>/slot-resolve-<requested>.json` after sealing and print
+`WIP_RESOLVED_SLOT=...`); `./wip.sh --dry-run` runs the identical pure slot
+resolver without modifying `<WIP_ROOT>`.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults

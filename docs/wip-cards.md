@@ -55,9 +55,10 @@ slower arm. The same headroom and cap apply. For a known 30-minute whole turn,
 `--run-timeout CARD=SECONDS`. If an enclosing resource hold already owns the
 locks, set the limit there instead; the inner driver cannot change that lease.
 
-Dry-run prints the selected turn limit and `plan.json` records the source,
-estimate and old bound per launch, plus the resulting total and any
-override. A live `--resume` reserves only jobs that are not kept. No running
+Dry-run prints the selected turn limit (writing only to an ephemeral temporary
+directory so `--state` is never modified), and live runs record the source,
+estimate and old bound per launch, plus the resulting total and any override in
+`plan.json`. A live `--resume` reserves only jobs that are not kept. No running
 lease's release-by timestamp is edited.
 
 Fabric attribution reads each serving host's SparkNest 0.4.1 schema-1 stream.
@@ -172,16 +173,34 @@ all existing summaries in launch order using repeated `--summary` options;
 retain the kit's pinned slot/commit and family-specific correctness gates.
 
 Optional `--build baseline=REV --build candidate=REV` freezes separate commit-scoped
-source worktrees (`source-<arm>-<sha12>`), uses identical family scopes, stages
-sealed slots to the union of selected Spark hosts, and checks every card's
-local/remote seals before launch. Rebuilding a new commit under the same `--task`
-reuses its idle WIP root in place without colliding with the old commit's source
-checkout; if the WIP root is in use by a running container/active lock or owned by
-a prior task of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`, `--build` derives
-a fresh commit-scoped instance and slot (`<name>-<sha8>`) without touching the
-existing root, retires superseded idle slot registrations for GC after seal, and
-prints every resolved name in `--dry-run`. Roots owned by another owner/item still
-fail closed. Builds use `build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
+source worktrees (`source-<arm>-<sha12>`, reusing a clean legacy `source-<arm>`
+only when it already matches `REV` and never creating a mutable `source-<arm>`
+symlink), uses identical family scopes, stages sealed slots to the union of
+selected Spark hosts, and checks every card's local/remote seals and
+`.cuteafd-source-revision == build_revision` after build completion and in
+preflight on coordinator and every Spark. Sealed slots are immutable per commit:
+rebuilding the exact same commit under the same `--task` reuses the root/slot
+idempotently, whereas building a different commit against an existing root/slot
+(same task or prior task of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`)
+fails closed by default and prints the deterministic `<name>-<sha8>` suggestion.
+Pass `--auto-name` to opt in to deriving immutable `<name>-<sha8>` without
+touching the earlier slot; resolved `{slot, instance, source_dir, revision,
+requested_slot, requested_instance, auto_named, sealed}` metadata is printed and
+recorded in `<state>/build-<arm>.json` so downstream scripts read the exact
+checkout path and slot instead of assuming `source-<arm>` or a fixed slot name.
+Foreign owners, different items, and pre-change legacy roots/registrations
+without owner metadata (`.wip-card-meta.json`, `slot-owners/<slot>.meta.json`,
+or `owner` in `wip-slots`) always fail closed even with `--auto-name` until
+rebuilt under the new format. Superseded same-lineage registrations are
+annotated with `superseded_by` while preserving their original mtime, 24-hour
+grace window, and active-item protection in `cache-gc` so queued or chained jobs
+never lose their slot. Runs refuse before modifying `--state` when it already
+holds `plan.json`, `build-*.json`, `job.json`, or `matrix.json` for another
+build revision; `--dry-run` never mutates `--state` (remote Spark WIP roots are
+not probed over SSH during `--dry-run`). Each commit adds a separate
+`source-<arm>-<sha12>` checkout (~700 MB), retained for inspection and reclaimed
+by `scripts/dev/cache-gc` once unreferenced and past grace. Builds use
+`build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
 locking take the specifically mounted raptor GPU lock only during native/AOT
 work. Legacy frozen sources hold that lock for the full build instead; the
 mode is logged and recorded per arm. No scripts are overlaid into frozen arms.
