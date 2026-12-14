@@ -1055,9 +1055,12 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
                                  (3, ('fitq_t3', 'fitq_t2'), 'qwen4moe:exl3-k23-fitq')):
         local = scopes('fitq', 0, bits, codes)
         assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package, codes
-        if package != 'qwen4moe:exl3-k23-fitq':
-            with pytest.raises(ValueError, match='no Spark layout yet'):
-                scopes('fitq', 2, bits, codes)
+        for count in (1, 2, 4):
+            spark = scopes('fitq', count, bits, codes)
+            assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == package, codes
+            assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'qwen4moe={count}'
+        with pytest.raises(ValueError, match='need 1, 2 or 4 Sparks'):
+            scopes('fitq', 3, bits, codes)
     # A Q code beside the other Q pair, a SyAv code or an unknown Q name is no package (#802 review #2990).
     for codes in (('fitq_q3k3', 'fitq_q2k3'), ('fitq_q3k2', 'fitq_t2'), ('fitq_q3k3', 'fitq_q4k3'), ('fitq_q3k4',)):
         with pytest.raises(ValueError, match='must all store one FITQ Q pair'):

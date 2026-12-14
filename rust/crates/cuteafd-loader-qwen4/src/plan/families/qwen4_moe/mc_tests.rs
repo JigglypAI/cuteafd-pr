@@ -44,12 +44,12 @@ const QUANTS: [Quant; 14] = [
 
 use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
 
-/// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5), k46 (FITQ t4) and FITQ SyAv t2/t3.
+/// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5) and every FITQ one but t2p5.
 fn spark_layouts(quant: &Quant) -> bool {
-    matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && !t2p5(quant))
+    matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && quant.tiers[0] != FITQ_T2P5)
 }
 
-/// Whether a quant's package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
+/// Whether a quant's RTX package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
 /// no A8 prefill.
 fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || cuteafd_loader_io::formats::exl3_storage::fitq_q(quant.tiers[0]) }
 
@@ -377,8 +377,8 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
         assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark ranks take the K4/K5 (k45, k46) and FITQ SyAv K2/K3 packages' even worlds only (no
-        // compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 / Q have no Spark layouts yet (#630, #631).
+        // Spark ranks take the K4/K5 (k45, k46) and FITQ K2/K3 (SyAv or Q) packages' even worlds only
+        // (no compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631).
         let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
@@ -579,8 +579,8 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spark placement by format: the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take Spark
-/// ranks at 1, 2 or 4, while MCG/MUL1 K2 and FITQ t2p5 remain refused by name until their Spark
+/// Spark placement by format: the K4 packages (#614), FITQ SyAv K2/K3 (#726) and the FITQ Q
+/// pairs (#830) take Spark ranks at 1, 2 or 4, while MCG/MUL1 K2 and FITQ t2p5 remain refused by name until their Spark
 /// layouts exist (#630, #631).
 #[test]
 fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> anyhow::Result<()> {

@@ -896,10 +896,10 @@ def family_scopes(cards, config_reader):
             # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
             # expert packages. MC EXL3 quants (#610, #614, #726) add their routed
-            # exl3-qwen4moe package: K4 (MCG/MUL1 K4/K5 or FITQ t4/t6) and FITQ SyAv
-            # K2/K3 (t2/t3) run on the coordinator and, at an even Spark world (1, 2
-            # or 4: no compact storage), on the Spark workers. MCG/MUL1 K2 stay on
-            # the coordinator only (no Spark layouts yet, #630).
+            # exl3-qwen4moe package: K4 (MCG/MUL1 K4/K5 or FITQ t4/t6) and FITQ
+            # K2/K3 (SyAv t2/t3 or a Q pair, #830) run on the coordinator and, at an even
+            # Spark world (1, 2 or 4: no compact storage), on the Spark workers. MCG/MUL1 K2
+            # stay on the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
@@ -909,7 +909,8 @@ def family_scopes(cards, config_reader):
                 scopes.add(package)
                 if count:
                     if package not in ('qwen4moe:exl3-k45', 'qwen4moe:exl3-k45-mul1',
-                                       'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq'):
+                                       'qwen4moe:exl3-k46-fitq', 'qwen4moe:exl3-k23-fitq',
+                                       'qwen4moe:exl3-k23q3-fitq', 'qwen4moe:exl3-k23q2-fitq'):
                         raise ValueError(f'Qwen4 MoE MC {package} experts have no Spark layout yet (#630; Spark TP {count})')
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')

@@ -315,33 +315,37 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
         "tampered installed SM121 manifest must fail closed"
     );
 
-    // Same fail-closed installed SM121 manifest validation for FITQ SyAv K3 (TP1, FITQ_PREFILL=int8).
-    let k3_dir = tempfile::tempdir()?;
-    testing::write_qwen4_moe_mc_snapshot(k3_dir.path(), "fitq", 3);
-    testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [2, 3]);
-    let k3_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(k3_dir.path(), CoreView::Original)?, crate::FAMILIES)?;
-    let k3_root = manifest.parent().unwrap().join("exl3/exl3-qwen4moe-k23-fitq/tp1-rank0");
-    let k3_manifests = cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests(
-        "qwen4_moe",
-        cuteafd_core::ExpertGeometry::QWEN4_MOE,
-        512,
-        false,
-        cuteafd_loader_io::Exl3Codebook::Fitq,
-        Some(&[2, 3]),
-        2752,
-        Policy::Int8,
-    )?;
-    for m in k3_manifests {
-        let cap = m["capacity"].as_u64().unwrap();
-        let is_a8 = m.get("activations").and_then(|v| v.as_str()) == Some("a8");
-        let cap_dir = k3_root.join(if is_a8 { format!("m{cap}-a8") } else { format!("m{cap}") });
-        std::fs::create_dir_all(&cap_dir)?;
-        std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
+    // Same fail-closed installed SM121 manifest validation for FITQ SyAv K3 and the FITQ Q pairs
+    // (TP1, FITQ_PREFILL=int8): each package against its own census row.
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q2_TIERS, FITQ_Q3K3, FITQ_Q3_TIERS};
+    for (bits, tiers, tag) in [(3, [2, 3], "k23"), (FITQ_Q3K3, FITQ_Q3_TIERS, "k23q3"), (FITQ_Q2K3, FITQ_Q2_TIERS, "k23q2")] {
+        let k3_dir = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(k3_dir.path(), "fitq", bits);
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
+        let k3_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(k3_dir.path(), CoreView::Original)?, crate::FAMILIES)?;
+        let k3_root = manifest.parent().unwrap().join(format!("exl3/exl3-qwen4moe-{tag}-fitq/tp1-rank0"));
+        let k3_manifests = cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests(
+            "qwen4_moe",
+            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+            512,
+            false,
+            cuteafd_loader_io::Exl3Codebook::Fitq,
+            Some(&tiers),
+            2752,
+            Policy::Int8,
+        )?;
+        for m in k3_manifests {
+            let cap = m["capacity"].as_u64().unwrap();
+            let is_a8 = m.get("activations").and_then(|v| v.as_str()) == Some("a8");
+            let cap_dir = k3_root.join(if is_a8 { format!("m{cap}-a8") } else { format!("m{cap}") });
+            std::fs::create_dir_all(&cap_dir)?;
+            std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
+        }
+        let k3_valid = Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, Policy::Int8)?
+            .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Policy::Int8)?;
+        assert_eq!(k3_valid.package(), format!("qwen4moe:exl3-{tag}-fitq"));
+        assert_eq!(k3_valid.spark.as_ref().unwrap().ranks[0].width, 512);
     }
-    let k3_valid = Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, Policy::Int8)?
-        .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Policy::Int8)?;
-    assert_eq!(k3_valid.package(), "qwen4moe:exl3-k23-fitq");
-    assert_eq!(k3_valid.spark.as_ref().unwrap().ranks[0].width, 512);
     Ok(())
 }
 
@@ -375,8 +379,8 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
 /// MUL1-K2 and FITQ t2p5 remain refused by name on the layout path (#630, #631) at every even world.
 #[test]
 fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5;
-    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::Exl3Experts};
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K2, FITQ_Q2K3, FITQ_Q2_TIERS, FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
     for (codebook, bits, tiers, package) in [
         ("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
         ("mul1", 4, [4, 5], "qwen4moe:exl3-k45-mul1"),
@@ -386,6 +390,10 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
         ("fitq", 2, [2, 3], "qwen4moe:exl3-k23-fitq"),
         ("fitq", 3, [2, 3], "qwen4moe:exl3-k23-fitq"),
         ("fitq", FITQ_T2P5, [FITQ_T2P5, 3], "qwen4moe:exl3-k2p53-fitq"),
+        ("fitq", FITQ_Q3K2, FITQ_Q3_TIERS, "qwen4moe:exl3-k23q3-fitq"),
+        ("fitq", FITQ_Q3K3, FITQ_Q3_TIERS, "qwen4moe:exl3-k23q3-fitq"),
+        ("fitq", FITQ_Q2K2, FITQ_Q2_TIERS, "qwen4moe:exl3-k23q2-fitq"),
+        ("fitq", FITQ_Q2K3, FITQ_Q2_TIERS, "qwen4moe:exl3-k23q2-fitq"),
     ] {
         let label = format!("{codebook} K{bits}");
         let dir = tempfile::tempdir()?;

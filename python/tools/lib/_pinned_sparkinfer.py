@@ -285,6 +285,21 @@ def require_routed_fitq_q_a8(source: Path = SOURCE, revision: str = REVISION) ->
         raise ValueError(f"FITQ Q WS A8 requires a SparkInfer pin with SM120 Q kernels (current revision {revision})")
 
 
+def supports_routed_fitq_q_spark_a8(source: Path = SOURCE) -> bool:
+    """True when the general FITQ WS A8 kernel, the one the Spark exports use (SM121, one shared INT8 input
+    row), picks each tier's decode by its code (#830). Before it, Q tiers had INT8 prefill on SM120 only."""
+    kernel = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "fitq_ws_a8.py"
+    return kernel.is_file() and "\ndef fitq_ws_a8_code(" in kernel.read_text(encoding="utf-8")
+
+
+def require_routed_fitq_q_spark_a8(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_q_spark_a8(source):
+        raise ValueError(
+            "EXL3 FITQ Q Spark packages require a newer SparkInfer pin "
+            f"(current revision {revision} has no SM121 INT8 prefill for the Q codes)"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

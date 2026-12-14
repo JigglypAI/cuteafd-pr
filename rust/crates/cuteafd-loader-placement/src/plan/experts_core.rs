@@ -127,7 +127,7 @@ pub enum SparkRecipeRefusal {
     UnevenFitq { package: String, world: usize },
     #[error("{package} TP{world} splits the intermediate unevenly, which needs compact EXL3 storage; Qwen4 MoE Spark layouts have none, so use a Spark count that divides the H128 units evenly (1, 2 or 4)")]
     UnevenWorld { package: String, world: usize },
-    #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 and FITQ t2p5 EXL3 experts have no Spark layouts yet (#630, #631); the packager builds their even-world SM121 exports, but every routed layer stays on the RTX coordinators (--spark-ranks 0). The K4 packages and FITQ SyAv K2/K3 run on 1, 2 or 4 Sparks (#614, #726)")]
+    #[error("{package} TP{world}: Qwen4 MoE MCG/MUL1 K2/K3 and FITQ t2p5 EXL3 experts have no Spark layouts yet (#630, #631); the packager builds their even-world SM121 exports, but every routed layer stays on the RTX coordinators (--spark-ranks 0). The K4 packages, FITQ SyAv K2/K3 and the FITQ Q pairs run on 1, 2 or 4 Sparks (#614, #726, #830)")]
     Qwen4MoeK23Spark { package: String, world: usize },
 }
 
@@ -301,18 +301,18 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if key == crate::placement::shared_helpers::QWEN4_MOE_FP8_PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    // Qwen4 MoE MC MCG/MUL1 K2/K3, FITQ t2p5/t3 and FITQ Q packages have Spark exports but no Spark
-    // layouts yet (#630, #631, #796); the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take the even
-    // worlds below.
-    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq"
-        | "exl3-k23q3-fitq" | "exl3-k23q2-fitq") {
+    // Qwen4 MoE MC MCG/MUL1 K2/K3 and FITQ t2p5/t3 packages have Spark exports but no Spark layouts
+    // yet (#630, #631); the K4 packages (#614), FITQ SyAv K2/K3 (#726) and the FITQ Q pairs (#830)
+    // take the even worlds below.
+    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq") {
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     // MC-FITQ routed experts ship t4/t6 per geometry (exl3-glmf-k46-fitq, exl3-qwen4moe-k46-fitq)
-    // and Qwen4 MoE SyAv t2/t3 (exl3-qwen4moe-k23-fitq, #726).
+    // and, on Qwen4 MoE, SyAv t2/t3 (exl3-qwen4moe-k23-fitq, #726) and the Q pairs (-k23q3-fitq,
+    // -k23q2-fitq, #830).
     let fitq = (format == "exl3-k46-fitq" && matches!(family, "glmf" | "qwen4moe"))
-        || (family == "qwen4moe" && format == "exl3-k23-fitq");
+        || (family == "qwen4moe" && matches!(format, "exl3-k23-fitq" | "exl3-k23q3-fitq" | "exl3-k23q2-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     let exl3 = fitq || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))

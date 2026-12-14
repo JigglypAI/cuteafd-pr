@@ -395,13 +395,18 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                              "1022 1023) tiers over resident BF16-input weights (no compact or wire-input form)")
         if fitq_q:
             _pinned_sparkinfer.require_routed_fitq_q()
-            if row_addresses or (activations == "a16" and warp_specialized):
-                raise ValueError("FITQ Q requires cooperative A16 or packed WS A8 without row addresses")
-            if activations == "a8":
+            if row_addresses:
+                raise ValueError("FITQ Q tiers have no row-address (merged-wave) form")
+            if activations == "a8" and shared_fc1_rotation:
+                _pinned_sparkinfer.require_routed_fitq_q_spark_a8()
+                if (capacity <= 128 or output_dtype != "bf16" or route_block != 64
+                        or activation != "silu" or swiglu_limit is not None):
+                    raise ValueError("FITQ Q WS A8 with one shared FC1 row requires BF16 SiLU Spark prefill "
+                                     "with route block 64")
+            elif activations == "a8":
                 _pinned_sparkinfer.require_routed_fitq_q_a8()
-                # The shared-row producer bypasses the SM120 Q decoder and uses SyAv fragments.
-                if shared_fc1_rotation or not broadcast_suh:
-                    raise ValueError("FITQ Q WS A8 requires broadcast SUH with separate FC1 rows (no PerExpertGU)")
+                if not broadcast_suh:
+                    raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
                 if (capacity <= 128 or output_dtype != "fp32" or route_block != 64
                         or activation != "silu" or swiglu_limit is not None):
                     raise ValueError("FITQ Q WS A8 requires FP32 SiLU coordinator prefill with route block 64")
@@ -528,8 +533,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
-    if fitq_q and activations == "a8" and (props.major, props.minor) != (12, 0):
-        raise ValueError("FITQ Q WS A8 requires SM120")
+    if fitq_q and activations == "a8" and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
+        raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
         raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
@@ -589,7 +594,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if fitq_q and activations == "a8":
         expected = tuple(f"fitq_q{(key - 1000) // 10}k{key % 10}" for key in bits)
         if (getattr(launch, "fitq_q_codes", None) != expected or not launch.broadcast_suh
-                or launch.fitq_ws_a8_shared_rotation):
+                or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
             raise ValueError(f"FITQ Q WS A8 compiler did not bind {expected} with broadcast SUH")
     output.mkdir(parents=True, exist_ok=True)
     objects = []
