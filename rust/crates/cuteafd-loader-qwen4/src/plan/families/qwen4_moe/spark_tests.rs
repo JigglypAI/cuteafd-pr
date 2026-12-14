@@ -345,6 +345,28 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
             .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Policy::Int8)?;
         assert_eq!(k3_valid.package(), format!("qwen4moe:exl3-{tag}-fitq"));
         assert_eq!(k3_valid.spark.as_ref().unwrap().ranks[0].width, 512);
+        if tiers == [2, 3] {
+            continue;
+        }
+        // A standard Q package ships no A8 programs: int8 prices the A16 ones it runs (#830).
+        // A private `--fitq-q-a8` package does, and is priced by them.
+        let workspace = |policy| -> anyhow::Result<_> {
+            Ok(Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, policy)?
+                .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, policy)?
+                .spark.unwrap().ranks[0].workspace)
+        };
+        let exact = workspace(Policy::Exact)?;
+        assert_eq!(workspace(Policy::Int8)?, exact, "{tag}");
+        for mut m in cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests("qwen4_moe",
+            cuteafd_core::ExpertGeometry::QWEN4_MOE, 512, false, cuteafd_loader_io::Exl3Codebook::Fitq, Some(&[2, 3]), 2752,
+            Policy::Int8)?.into_iter().filter(|m| m["activations"] == "a8") {
+            m["bits"] = serde_json::json!(tiers);
+            let dir = k3_root.join(format!("m{}-a8", m["capacity"]));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
+        }
+        assert_ne!(workspace(Policy::Int8)?, exact, "{tag}");
+        assert_eq!(workspace(Policy::Exact)?, exact, "{tag}");
     }
     Ok(())
 }

@@ -323,16 +323,15 @@ impl<'a> Weights<'a> {
                     config.capacity as usize, remaining, ling.modules.take())?)
             }
             Self::Exl3(weights) => {
+                let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
+                let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout());
                 let execution = Exl3Worker::with_modules(
                     library,
                     weights.clone(),
-                    &{
-                        let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
-                        config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout())
-                    },
+                    &directory,
                     config.capacity,
                     remaining,
-                    config.exl3_exports(weights.first().context("EXL3 worker has no resident weights")?.layout.codebook),
+                    config.exl3_exports(plan.codebook, &directory)?,
                     epilogue,
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
@@ -975,7 +974,7 @@ pub(super) fn load_exl3<'a>(
         })?
     } else {
         let exl3_directory = config.exl3_directory(catalog)?;
-        let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
+        let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook(), &exl3_directory)?;
         Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank, exports)?;
         config.validate_exl3_residency(catalog, &exl3_directory)?;
 
