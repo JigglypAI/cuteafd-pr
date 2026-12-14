@@ -463,6 +463,7 @@ def _container_obj(
     extra_mounts: list[tuple[Path, str]] | None = None,
     wip_instance: str | None = None,
     working_dir: str = '',
+    status: str | None = None,
 ) -> dict:
     mounts = []
     if wip_mount is not None:
@@ -477,17 +478,18 @@ def _container_obj(
     }
     if working_dir:
         cfg['WorkingDir'] = working_dir
+    effective_status = status if status is not None else ('running' if running else 'exited')
     return {
         'Id': cid,
         'Name': '/' + name.lstrip('/'),
         'Created': created,
         'State': {
-            'Status': 'running' if running else 'exited',
+            'Status': effective_status,
             'Running': running,
             'Paused': False,
             'Restarting': False,
             'StartedAt': started,
-            'FinishedAt': '0001-01-01T00:00:00Z' if running else finished,
+            'FinishedAt': '0001-01-01T00:00:00Z' if (running or effective_status == 'created') else finished,
         },
         'Config': cfg,
         'Mounts': mounts,
@@ -9900,17 +9902,20 @@ def test_remote_parity_references_without_checkout(tmp_path):
 
 
 def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_stay_protected(cluster):
-    """#805 I1/I2: kache target-cleanup unlinking files inside dead Cargo target*/ subdirs bumps dir
-    st_mtime without blocking cleanup when target*/ has old artifacts, whereas:
+    """#805 I1/I2/R2-I1: kache target-cleanup unlinking files inside ANCHORED Cargo target*/ subdirs
+    (containing regular CACHEDIR.TAG or .rustc_info.json) bumps dir st_mtime without blocking cleanup
+    when target*/ has old artifacts, whereas:
+      - non-Cargo target-* directories (e.g. builds/spec-draft/target-model/layers with fresh dirs and
+        30-day-old files, no Cargo markers, or symlink CACHEDIR.TAG decoys)
       - fresh directories containing old-mtime files OUTSIDE target*/ (cp -p / copy2 / hardlinks)
-      - brand-new EMPTY target*/ directories (zero non-dir entries, standalone or nested)
-      - WIP container /wip dir activity outside target*/
-      - .gc-trash-* sweeps (include_dir_mtime=True even if containing target-kache/)
-    ALL stay protected across plan and apply."""
+      - brand-new EMPTY target*/ directories (no marker files, standalone or nested)
+      - WIP container /wip dir activity outside anchored target*/
+      - .gc-trash-* sweeps (include_dir_mtime=True even if containing anchored target-kache/)
+    ALL stay protected across plan (scan) and apply (scan_fd)."""
     root = cluster['raptor_cache']
 
-    # 1. Positive: Dead build dir whose target-cpu-gate-kache/debug/deps had a file unlinked by kache
-    #    target-cleanup (fresh dir mtime strictly inside target*/, old build root & files) -> RECLAIMABLE.
+    # 1. Positive (CACHEDIR.TAG): Dead build dir whose anchored target-cpu-gate-kache/debug/deps had a
+    #    file unlinked by kache target-cleanup (fresh dir mtime strictly inside target*/, old files) -> RECLAIMABLE.
     dead_kache = root / 'builds/dead-kache-bumped'
     _make_file(dead_kache / 'target-cpu-gate-kache/CACHEDIR.TAG', age=OLD_TS)
     _make_file(dead_kache / 'target-cpu-gate-kache/debug/deps/libold.rlib', age=OLD_TS)
@@ -9920,24 +9925,33 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
     os.utime(dead_kache / 'target-cpu-gate-kache/debug/deps', (FRESH_TS, FRESH_TS))
     os.utime(dead_kache / 'target-cpu-gate-kache', (FRESH_TS, FRESH_TS))
 
-    # 2. Positive: Dead build dir containing an old symlink inside target/ + bumped target/ dir mtime -> RECLAIMABLE.
+    # 1b. Positive (.rustc_info.json): Dead build dir whose target-kache/ is anchored by .rustc_info.json -> RECLAIMABLE.
+    dead_kache_rustc = root / 'builds/dead-kache-rustc-info'
+    _make_file(dead_kache_rustc / 'target-kache/.rustc_info.json', age=OLD_TS)
+    _make_file(dead_kache_rustc / 'target-kache/debug/deps/libold.rlib', age=OLD_TS)
+    _backdate_tree(dead_kache_rustc, age=OLD_TS)
+    os.utime(dead_kache_rustc / 'target-kache/debug/deps', (FRESH_TS, FRESH_TS))
+    os.utime(dead_kache_rustc / 'target-kache', (FRESH_TS, FRESH_TS))
+
+    # 2. Positive: Dead build dir containing an old symlink inside anchored target/ + bumped target/ dir mtime -> RECLAIMABLE.
     dead_old_link = root / 'builds/dead-old-symlink'
-    (dead_old_link / 'target').mkdir(parents=True)
+    _make_file(dead_old_link / 'target/CACHEDIR.TAG', age=OLD_TS)
     old_link = dead_old_link / 'target/old-link'
     old_link.symlink_to('/nonexistent/old')
     os.utime(old_link, (OLD_TS, OLD_TS), follow_symlinks=False)
     os.utime(dead_old_link / 'target', (FRESH_TS, FRESH_TS))
     os.utime(dead_old_link, (OLD_TS, OLD_TS))
 
-    # 3. Positive: Standalone target-cpu-gate-kache under a fresh parent build, bumped by kache target-cleanup.
+    # 3. Positive: Standalone anchored target-cpu-gate-kache (.rustc_info.json) under a fresh parent build.
     fresh_parent = root / 'builds/fresh-parent-with-dead-cg'
     _make_file(fresh_parent / 'STATUS.md', age=FRESH_TS)
     dead_standalone_cg = fresh_parent / 'head/target-cpu-gate-kache'
+    _make_file(dead_standalone_cg / '.rustc_info.json', age=OLD_TS)
     _make_file(dead_standalone_cg / 'debug/deps/old.rlib', age=OLD_TS)
     _backdate_tree(dead_standalone_cg, age=OLD_TS)
     os.utime(dead_standalone_cg / 'debug/deps', (FRESH_TS, FRESH_TS))
     os.utime(dead_standalone_cg, (FRESH_TS, FRESH_TS))
-    # Brand-new EMPTY standalone target-cpu-gate-plain under the same fresh parent -> PROTECTED.
+    # Brand-new EMPTY standalone target-cpu-gate-plain under the same fresh parent (no markers) -> PROTECTED.
     empty_standalone_cg = fresh_parent / 'head/target-cpu-gate-plain'
     empty_standalone_cg.mkdir(parents=True)
     os.utime(empty_standalone_cg, (FRESH_TS, FRESH_TS))
@@ -9947,6 +9961,24 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
     old_empty = root / 'builds/old-empty-build'
     (old_empty / 'sub').mkdir(parents=True)
     _backdate_tree(old_empty, age=OLD_TS)
+
+    # 4b. Negative (R2-I1): Non-Cargo builds/spec-draft/target-model/layers (fresh dirs + 30-day-old file,
+    #     NO CACHEDIR.TAG and NO .rustc_info.json) -> PROTECTED in BOTH scan() and scan_fd()!
+    spec_draft = root / 'builds/spec-draft'
+    _make_file(spec_draft / 'target-model/layers/weights.safetensors', age=OLD_TS)
+    _backdate_tree(spec_draft, age=OLD_TS)
+    os.utime(spec_draft / 'target-model/layers', (FRESH_TS, FRESH_TS))
+    os.utime(spec_draft / 'target-model', (FRESH_TS, FRESH_TS))
+
+    # 4c. Negative (R2-I1): Symlink CACHEDIR.TAG inside target-model/ is NOT a regular Cargo marker -> PROTECTED.
+    spec_sym_decoy = root / 'builds/spec-sym-decoy'
+    _make_file(spec_sym_decoy / 'target-model/layers/weights.bin', age=OLD_TS)
+    _backdate_tree(spec_sym_decoy, age=OLD_TS)
+    sym_tag = spec_sym_decoy / 'target-model/CACHEDIR.TAG'
+    sym_tag.symlink_to(dead_kache / 'target-cpu-gate-kache/CACHEDIR.TAG')
+    os.utime(sym_tag, (OLD_TS, OLD_TS), follow_symlinks=False)
+    os.utime(spec_sym_decoy / 'target-model/layers', (FRESH_TS, FRESH_TS))
+    os.utime(spec_sym_decoy / 'target-model', (FRESH_TS, FRESH_TS))
 
     # 5. Negative (I1): Brand-new directory populated with old-mtime files (cp -p / copy2 / hardlink) -> PROTECTED.
     seeded_from_old = root / 'builds/seeded-from-old'
@@ -9960,7 +9992,7 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
     _backdate_tree(old_root_fresh_sub, age=OLD_TS)
     os.utime(old_root_fresh_sub / 'data', (FRESH_TS, FRESH_TS))
 
-    # 7. Negative (I1): Old non-empty build containing a brand-new EMPTY target-kache/ -> PROTECTED.
+    # 7. Negative (I1): Old non-empty build containing a brand-new EMPTY target-kache/ (no markers) -> PROTECTED.
     old_with_empty_tk = root / 'builds/old-with-empty-target-kache'
     _make_file(old_with_empty_tk / 'README.md', age=OLD_TS)
     _backdate_tree(old_with_empty_tk, age=OLD_TS)
@@ -9977,6 +10009,7 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
 
     # 9. Negative: Build dir with a freshly modified regular file -> PROTECTED.
     fresh_file_dir = root / 'builds/fresh-file-build'
+    _make_file(fresh_file_dir / 'target/CACHEDIR.TAG', age=OLD_TS)
     _make_file(fresh_file_dir / 'target/old.rlib', age=OLD_TS)
     _make_file(fresh_file_dir / 'STATUS.md', age=FRESH_TS)
     os.utime(fresh_file_dir / 'target', (OLD_TS, OLD_TS))
@@ -9984,6 +10017,7 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
 
     # 10. Negative: Build dir with a freshly created dangling symlink -> PROTECTED.
     fresh_link_dir = root / 'builds/fresh-symlink-build'
+    _make_file(fresh_link_dir / 'target/CACHEDIR.TAG', age=OLD_TS)
     _make_file(fresh_link_dir / 'target/old.rlib', age=OLD_TS)
     _backdate_tree(fresh_link_dir, age=OLD_TS)
     fresh_link = fresh_link_dir / 'target/new-link'
@@ -10006,12 +10040,34 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
         wip_instance='fresh-dir-805',
     )
 
-    # 12. Negative (I1): .gc-trash-* sweep keeps include_dir_mtime=True even if renamed dir is target-kache/.
+    # 12. Negative (I1): .gc-trash-* sweep keeps include_dir_mtime=True even if renamed dir is an anchored target-kache/.
     fresh_trash = root / '.gc-trash-805-fresh'
+    _make_file(fresh_trash / 'target-kache/CACHEDIR.TAG', age=OLD_TS)
     _make_file(fresh_trash / 'target-kache/old.rlib', age=OLD_TS)
     _backdate_tree(fresh_trash, age=OLD_TS)
     os.utime(fresh_trash / 'target-kache', (FRESH_TS, FRESH_TS))
     os.utime(fresh_trash, (OLD_TS, OLD_TS))
+
+    # Direct scan() and scan_fd() verification for R2-I1 before apply removes positive targets.
+    cutoff_ts = FIXED_NOW.timestamp() - 24.0 * 3600.0
+    for probe_dir, expect_recent in (
+        (spec_draft, True),
+        (spec_draft / 'target-model', True),
+        (spec_sym_decoy, True),
+        (dead_kache, False),
+        (dead_kache_rustc, False),
+        (dead_standalone_cg, False),
+    ):
+        c_scan = agent.Candidate(probe_dir, 'build')
+        agent.scan(c_scan, cutoff_ts)
+        assert (c_scan.newest >= cutoff_ts) is expect_recent, (probe_dir, 'scan', c_scan.newest)
+        dfd = os.open(probe_dir, agent._DIR_OPEN_FLAGS)
+        try:
+            c_fd = agent.Candidate(probe_dir, 'build')
+            agent.scan_fd(c_fd, cutoff_ts, target_fd=dfd, target_stat=os.fstat(dfd))
+        finally:
+            os.close(dfd)
+        assert (c_fd.newest >= cutoff_ts) is expect_recent, (probe_dir, 'scan_fd', c_fd.newest)
 
     dk_state = cluster['tmp'] / 'dk_805_mtime.json'
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_805_mtime_bin', dk_state, [c_wip_recent])
@@ -10033,11 +10089,14 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
 
     assert {
         'builds/dead-kache-bumped',
+        'builds/dead-kache-rustc-info',
         'builds/dead-old-symlink',
         'builds/fresh-parent-with-dead-cg/head/target-cpu-gate-kache',
         'builds/old-empty-build',
     } <= planned_rels
     for protected_rel in (
+        'builds/spec-draft',
+        'builds/spec-sym-decoy',
         'builds/seeded-from-old',
         'builds/old-root-fresh-sub',
         'builds/old-with-empty-target-kache',
@@ -10065,9 +10124,12 @@ def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_s
     })
     assert apply_res['status'] == 'ok', apply_res
     assert not dead_kache.exists()
+    assert not dead_kache_rustc.exists()
     assert not dead_old_link.exists()
     assert not dead_standalone_cg.exists()
     assert not old_empty.exists()
+    assert (spec_draft / 'target-model/layers/weights.safetensors').exists()
+    assert (spec_sym_decoy / 'target-model/layers/weights.bin').exists()
     assert (seeded_from_old / 'assets/preserved.bin').exists()
     assert (old_root_fresh_sub / 'data/linked.bin').exists()
     assert (old_with_empty_tk / 'target-kache/debug').exists()
@@ -10442,6 +10504,54 @@ def test_running_broad_mount_containers_blanket_protect_all_paths_multihost(clus
         'docker_bin': str(fake_dk_b),
     })
     assert apply_b['status'] == 'ok', apply_b
+    for p in (live_wd, live_rel, live_exec, tmp_scratch, wip_run_dir, targets_dir, kh_dir, sccache_dir, trash_dir):
+        assert p.exists(), p
+
+    # Subcase C (R2-N1): A `created` container (between `docker create` and start; running=False,
+    # status='created') with a broad mount MUST also fail closed and blanket-protect paths under it!
+    c_created_root = _container_obj(
+        'f' * 64, 'created-whole-cache-root', running=False, status='created',
+        cmd=['sleep', 'infinity'],
+        extra_mounts=[(root, '/caches')],
+    )
+    dk_state_c = cluster['tmp'] / 'dk_805_created_root.json'
+    fake_dk_c = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_created_root_bin', dk_state_c,
+        [c_stopped_first, c_created_root],
+    )
+    plan_c = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_c),
+    })
+    assert plan_c['status'] == 'ok', plan_c
+    planned_c = {c.get('rel') for c in plan_c['candidates']}
+    kept_c = {k.get('rel'): k['reason_keys'] for k in plan_c['kept']}
+    for rel in expected_protected:
+        assert rel not in planned_c, rel
+        assert 'mounted_by_container' in kept_c[rel], (rel, kept_c.get(rel))
+
+    apply_c = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_c),
+    })
+    assert apply_c['status'] == 'ok', apply_c
     for p in (live_wd, live_rel, live_exec, tmp_scratch, wip_run_dir, targets_dir, kh_dir, sccache_dir, trash_dir):
         assert p.exists(), p
 

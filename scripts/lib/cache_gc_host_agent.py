@@ -1929,9 +1929,6 @@ def docker_mounts(docker_bin: str = 'docker'):
     return sorted({real(line) for line in stdout.splitlines() if line.startswith('/')})
 
 
-_DEFAULT_DOCKER_MOUNTS = docker_mounts
-
-
 def _parse_container_inspect_item(item: dict) -> ContainerInfo:
     cid = str(item.get('Id', '')).strip()
     name = str(item.get('Name', '')).lstrip('/')
@@ -5416,9 +5413,66 @@ def _open_path_dir_nofollow(path: Path, *, noatime: bool = False) -> int:
         raise
 
 
+_CARGO_TARGET_MARKERS = ('CACHEDIR.TAG', '.rustc_info.json')
+
+
 def _is_cargo_target_dir_name(name: str) -> bool:
-    """True for Cargo target directories (``target`` or ``target-*``) where kache target-cleanup unlinks (#805)."""
+    """True for Cargo target directory names (``target`` or ``target-*``) (#805)."""
     return name == 'target' or name.startswith('target-')
+
+
+def _has_cargo_target_marker_fd(dir_fd: int, *, root_dev: int | None = None) -> bool:
+    """True when an opened directory fd directly contains a regular Cargo target marker file (#805)."""
+    for marker in _CARGO_TARGET_MARKERS:
+        try:
+            st = os.lstat(marker, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and (root_dev is None or st.st_dev == root_dev):
+            return True
+    return False
+
+
+def _is_cargo_target_dir_path(dir_path: str, name: str, *, root_dev: int | None = None) -> bool:
+    """True when ``dir_path`` is a real (non-symlink) Cargo target root containing a Cargo marker (#805)."""
+    if not _is_cargo_target_dir_name(name):
+        return False
+    try:
+        dfd = _open_path_dir_nofollow(Path(dir_path))
+    except OSError:
+        return False
+    try:
+        if root_dev is not None and os.fstat(dfd).st_dev != root_dev:
+            return False
+        return _has_cargo_target_marker_fd(dfd, root_dev=root_dev)
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
+def _is_cargo_target_child_dir_fd(
+    parent_fd: int,
+    name: str,
+    *,
+    root_dev: int | None = None,
+    noatime: bool = False,
+) -> bool:
+    """Descriptor-bound check that ``parent_fd/name`` is a real Cargo target root with a Cargo marker (#805)."""
+    if not _is_cargo_target_dir_name(name):
+        return False
+    try:
+        child_fd = _open_dir_nofollow(parent_fd, name, context='traversal', noatime=noatime)
+    except (OSError, PermissionError):
+        return False
+    try:
+        if root_dev is not None and os.fstat(child_fd).st_dev != root_dev:
+            return False
+        return _has_cargo_target_marker_fd(child_fd, root_dev=root_dev)
+    except OSError:
+        return False
+    finally:
+        os.close(child_fd)
 
 
 def scan(
@@ -5433,13 +5487,15 @@ def scan(
     """Fill newest timestamp (mtime, or max(atime, mtime) when use_atime=True), allocated bytes and inodes;
     refuse to cross st_dev mount boundaries (N1, I-A, I-R4-1).
 
-    Directory ``st_mtime`` counts everywhere outside Cargo ``target*/`` subtrees (so freshly created
-    directories populated with old-mtime files via ``cp -p`` / ``copy2`` / hardlinks stay protected).
-    Inside a Cargo ``target`` or ``target-*`` subtree (when ``include_dir_mtime=False``), activity age
-    tracks non-directory entries and falls back to that ``target*/`` subtree's directory ``st_mtime``
-    ONLY when that subtree contains zero non-directory entries. This prevents ``kache target-cleanup``
-    unlinking stale files inside dead ``target*/`` directories from falsely refreshing grace timers
-    while keeping brand-new empty ``target*/`` directories protected (#805).
+    Directory ``st_mtime`` counts everywhere outside anchored Cargo target subtrees (so freshly created
+    directories populated with old-mtime files via ``cp -p`` / ``copy2`` / hardlinks — including non-Cargo
+    ``target-*`` directories like ``target-model/`` — stay protected). A ``target`` or ``target-*``
+    directory counts as a Cargo target root ONLY when it directly contains a regular ``CACHEDIR.TAG`` or
+    ``.rustc_info.json`` marker file. Inside an anchored Cargo target subtree (when
+    ``include_dir_mtime=False``), activity age tracks non-directory entries and falls back to that
+    subtree's directory ``st_mtime`` ONLY when that subtree contains zero non-directory entries. This
+    prevents ``kache target-cleanup`` unlinking stale files inside dead Cargo target directories from
+    falsely refreshing grace timers while keeping brand-new empty and non-Cargo directories protected (#805).
     """
     me = os.getuid()
     root_str = str(candidate.path)
@@ -5518,7 +5574,11 @@ def scan(
     root_is_dir = stat.S_ISDIR(root_info.st_mode)
     root_subtree: list | None = (
         [False, 0.0, 0.0, 0.0]
-        if (root_is_dir and not include_dir_mtime and _is_cargo_target_dir_name(candidate.path.name))
+        if (
+            root_is_dir
+            and not include_dir_mtime
+            and _is_cargo_target_dir_path(root_str, candidate.path.name, root_dev=root_dev)
+        )
         else None
     )
     if record_stat(root_info, root_subtree):
@@ -5556,7 +5616,11 @@ def scan(
                     started_subtree = False
                     if cur_subtree is not None:
                         entry_subtree = cur_subtree
-                    elif is_dir and not include_dir_mtime and _is_cargo_target_dir_name(entry.name):
+                    elif (
+                        is_dir
+                        and not include_dir_mtime
+                        and _is_cargo_target_dir_path(entry.path, entry.name, root_dev=root_dev)
+                    ):
                         entry_subtree = [False, 0.0, 0.0, 0.0]
                         started_subtree = True
                     else:
@@ -5673,7 +5737,13 @@ def scan_fd(
     root_is_dir = stat.S_ISDIR(target_stat.st_mode)
     root_subtree: list | None = (
         [False, 0.0, 0.0, 0.0]
-        if (root_is_dir and not include_dir_mtime and _is_cargo_target_dir_name(candidate.path.name))
+        if (
+            root_is_dir
+            and target_fd is not None
+            and not include_dir_mtime
+            and _is_cargo_target_dir_name(candidate.path.name)
+            and _has_cargo_target_marker_fd(target_fd, root_dev=root_dev)
+        )
         else None
     )
     if record(target_stat, root_subtree) or target_fd is None:
@@ -5703,7 +5773,11 @@ def scan_fd(
             is_dir = stat.S_ISDIR(info.st_mode)
             if cur_subtree is not None:
                 entry_subtree, started_here = cur_subtree, False
-            elif is_dir and not include_dir_mtime and _is_cargo_target_dir_name(name):
+            elif (
+                is_dir
+                and not include_dir_mtime
+                and _is_cargo_target_child_dir_fd(cur_fd, name, root_dev=root_dev, noatime=use_atime)
+            ):
                 entry_subtree, started_here = [False, 0.0, 0.0, 0.0], True
             else:
                 entry_subtree, started_here = None, False
@@ -7733,10 +7807,10 @@ def _gather_single_host_docker(
 ) -> tuple[list[Path] | None, list[Path], list[dict]]:
     """Single-host Docker inspection returning (protecting_mounts, stopped_mounts, container_refs).
 
-    Running/paused/restarting containers retain blanket protection on all mounts (including broad
-    mounts). Stopped containers relax broad mounts while keeping specific mounts and WorkingDir /
-    Entrypoint / Cmd / Env path references. Legacy plain-path mock docker output fails closed into
-    ``protecting_mounts`` (#805).
+    Running/paused/restarting/created containers retain blanket protection on all mounts (including
+    broad mounts). Stopped containers relax broad mounts while keeping specific mounts and
+    WorkingDir / Entrypoint / Cmd / Env path references. Legacy plain-path mock docker output fails
+    closed into ``protecting_mounts`` (#805).
     """
     if not docker_available(docker_bin):
         return [], [], []
@@ -7784,16 +7858,19 @@ def _gather_single_host_docker(
     return sorted({real(line) for line in lines}), [], []
 
 
-def gather(root, *, now_utc=None, today=None, docker_bin: str = 'docker'):
+def gather(
+    root,
+    *,
+    now_utc=None,
+    today=None,
+    docker_bin: str = 'docker',
+    docker_inspector=None,
+):
     manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
-    if docker_mounts is _DEFAULT_DOCKER_MOUNTS:
-        mounts, stopped_mounts, container_refs = _gather_single_host_docker(
-            Path(root), docker_bin=docker_bin,
-        )
-    else:
-        mounts = docker_mounts() if docker_bin == 'docker' else docker_mounts(docker_bin)
-        stopped_mounts = []
-        container_refs = []
+    inspect_docker = _gather_single_host_docker if docker_inspector is None else docker_inspector
+    mounts, stopped_mounts, container_refs = inspect_docker(
+        Path(root), docker_bin=docker_bin,
+    )
     if mounts is None:
         return None, 0, manifest
     busy, partial = process_paths(root)
@@ -7808,7 +7885,14 @@ def gather(root, *, now_utc=None, today=None, docker_bin: str = 'docker'):
     ), partial, manifest
 
 
-def collect(root, args, *, now_utc=None) -> int:
+def collect(
+    root,
+    args,
+    *,
+    now_utc=None,
+    docker_bin: str = 'docker',
+    docker_inspector=None,
+) -> int:
     """Single-host GC execution backed by the shared safety/locking/removal engine (I9)."""
     root = Path(root)
     start_dt = utc_now(now_utc)
@@ -7816,6 +7900,7 @@ def collect(root, args, *, now_utc=None) -> int:
     cutoff = now - args.days * 86400
     real.cache_clear()
     use_custom_remove = remove is not _DEFAULT_REMOVE
+    inspect_docker = _gather_single_host_docker if docker_inspector is None else docker_inspector
 
     try:
         root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
@@ -7825,12 +7910,13 @@ def collect(root, args, *, now_utc=None) -> int:
     try:
         try:
             _verify_root_identity(root, root_fd, root_stat)
-            env, partial, manifest = gather(root, now_utc=start_dt)
+            env, partial, manifest = gather(
+                root, now_utc=start_dt, docker_bin=docker_bin, docker_inspector=inspect_docker,
+            )
             _verify_root_identity(root, root_fd, root_stat)
         except (PinError, OSError) as error:
             reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
             return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
-        gathered = time.time()
         if env is None:
             reason = 'docker is installed but its containers could not be listed'
             return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
@@ -7858,13 +7944,8 @@ def collect(root, args, *, now_utc=None) -> int:
             reread_dt = start_dt if now_utc is not None else utc_now()
             try:
                 _verify_root_identity(root, root_fd, root_stat)
-                if time.time() - gathered > 60:
-                    env, _, manifest = gather(root, now_utc=reread_dt)
-                    gathered = time.time()
-                else:
-                    manifest = load_pin_manifest(root, now_utc=reread_dt)
-                    if env is not None:
-                        env.pins = manifest.active
+                manifest = load_pin_manifest(root, now_utc=reread_dt)
+                env.pins = manifest.active
                 _verify_root_identity(root, root_fd, root_stat)
                 active_pins = manifest.active
             except (PinError, OSError) as error:
@@ -7909,11 +7990,36 @@ def collect(root, args, *, now_utc=None) -> int:
                 scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat,
                         ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes)
                 own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
-                reason = 'docker query failed' if env is None else fresh.reason or (
-                    'used again' if fresh.newest >= cutoff else protection(
-                        fresh, env, skip_cpu_gate_locks=True, ignore_held_inodes=own_lock_inodes,
-                        cache_root=root,
-                    ))
+                reason = fresh.reason or ('used again' if fresh.newest >= cutoff else '')
+                if not reason:
+                    # Per-candidate live Docker + /proc + /proc/locks re-check right before deletion (#805 R2-I2).
+                    fresh_mounts, fresh_stopped_mounts, fresh_container_refs = inspect_docker(
+                        root, docker_bin=docker_bin,
+                    )
+                    if fresh_mounts is None:
+                        reason = 'docker query failed'
+                    else:
+                        fresh_env = Environment(
+                            mounts=fresh_mounts,
+                            busy=env.busy,
+                            held_inodes=held_lock_inodes(),
+                            pins=active_pins,
+                            stopped_mounts=fresh_stopped_mounts,
+                            container_refs=fresh_container_refs,
+                        )
+                        reason = protection(
+                            fresh, fresh_env, skip_cpu_gate_locks=True,
+                            ignore_held_inodes=own_lock_inodes, cache_root=root,
+                        )
+                if not reason:
+                    proc_busy, proc_unknown = _proc_check_target(
+                        candidate.path, cache_root=root,
+                    )
+                    if proc_busy:
+                        reason = f'in use by a process: {proc_busy}'
+                    elif proc_unknown:
+                        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in proc_unknown[:4])
+                        reason = f'unreadable user processes: {sample}'
                 if reason:
                     kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
                     continue
@@ -7998,7 +8104,11 @@ def collect(root, args, *, now_utc=None) -> int:
                     os.close(wip_fd)
     finally:
         os.close(root_fd)
-    docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
+    docker = (
+        'docker prune skipped'
+        if args.no_docker_prune
+        else builder_prune(args.days, args.dry_run, docker_bin=docker_bin)
+    )
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)
     end_dt = start_dt if now_utc is not None else utc_now()
@@ -8510,8 +8620,9 @@ _CONTAINER_REL_TOKEN_SPLIT_RE = re.compile(r'[\s\'"`:,;()<>|&]+')
 
 
 def _container_is_active(c: ContainerInfo) -> bool:
-    """True for running, paused, or restarting containers (blanket broad-mount protection applies)."""
-    return bool(c.running or c.paused or c.restarting)
+    """True for running, paused, restarting, or created containers (blanket broad-mount protection applies)."""
+    status = c.status.strip().lower()
+    return bool(c.running or c.paused or c.restarting or status in ('created', 'running', 'paused', 'restarting'))
 
 
 def _unpack_mount_entry(entry) -> tuple[Path, str, bool]:
@@ -8532,11 +8643,12 @@ def _normalize_container_dst(dst: str) -> str:
 def _broad_mount_roots(cache_root: Path | None) -> tuple[Path, ...]:
     """Canonical broad container parent roots whose mounts do not name a specific child entry (#805).
 
-    For STOPPED containers only (``running=False, paused=False, restarting=False``), a mount at or
+    For STOPPED containers only (not running, paused, restarting, or created), a mount at or
     above ``cache_root`` (e.g. repo root, ``peerswarm.state``, ``caches``) or of ``caches/builds``
     itself does not blanket-protect unrelated entries; specific mounts and WorkingDir/Entrypoint/
-    Cmd/Env references stay protected. Running/paused/restarting containers keep full blanket
-    protection on all broad mounts because host ``/proc`` cannot observe container-namespace paths.
+    Cmd/Env references stay protected. Active (running/paused/restarting/created) containers keep
+    full blanket protection on all broad mounts because host ``/proc`` cannot observe
+    container-namespace paths.
     """
     if cache_root is None:
         return ()
