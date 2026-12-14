@@ -2738,7 +2738,9 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
                 assert plan["required_locks"] == expected_locks
                 assert plan["topology_summary"]["label"] == f"{rtx_gpus}xRTX+4xSpark"
                 assert plan["topology_summary"]["encoding"] == encoding
-                assert plan["topology_summary"]["qualified_for_engram_auto"] is (rtx_gpus == 1)
+                assert plan["topology_summary"]["eligible_for_engram_auto"] is True
+                assert plan["topology_summary"]["verified_engram_cell"] is (rtx_gpus == 1)
+                assert plan["topology_summary"]["emits_unqualified_work_warning"] is (rtx_gpus != 1)
                 assert plan["topology_summary"]["expected_engram_bytes_per_rank"] == 50_690_260_992
                 assert plan["wip_cargo_features"] is None
 

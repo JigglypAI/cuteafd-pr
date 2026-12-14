@@ -313,9 +313,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         admission::evaluate_spark_engram_candidate(
             engram_placement,
             engram_row_bytes,
-            catalog.nvfp4().is_some(),
             catalog.exl3().is_some(),
-            ranks,
             spark_ranks,
         );
     let spark_engram_commit = policy_commit.as_ref();
@@ -458,6 +456,9 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         "engram placement: {} (requested {}; {})",
         planned_engram.status, planned_engram.requested, planned_engram.reason
     ));
+    if let Some(warning) = &host_facts.engram_unqualified_warning {
+        notes.push(warning.clone());
+    }
     report.engram_placement = Some(planned_engram);
     report.spark_remote_arena_plan = host_facts.spark_remote_arena_plan.clone();
     report.spark_leftover_bytes = (!spark_leftovers.is_empty()).then_some(spark_leftovers);

@@ -732,6 +732,11 @@ pub struct HostFacts {
     /// so admission and runtime placement can never disagree.
     pub engram_decision: cuteafd_core::remote_arena::EngramPlacementDecision,
     pub spark_engram_active: bool,
+    /// Structured `[UNQUALIFIED_WORK]` warning string when `ENGRAM_PLACEMENT=auto` promoted to
+    /// Spark RemoteArena on a feasible but not-yet-hardware-verified cell (`None` on verified
+    /// cells, local resolution, or explicit `spark`/`local` placement — zero allocation on
+    /// verified paths).
+    pub engram_unqualified_warning: Option<String>,
     /// Spark RemoteArena admission plan when Spark ranks and per-rank leftover capacities were
     /// supplied to startup admission. Reserves `remote-arena/kv` FIRST (Decision #163 A2) ONLY
     /// when `HOST_CACHE_PLACEMENT` resolves to `spark`; when `HOST_CACHE_PLACEMENT` resolves to
@@ -1048,27 +1053,85 @@ pub fn resolve_engram_placement(
     Ok(decision)
 }
 
-/// Exact `(rtx_ranks, spark_ranks)` topologies promoted for default `ENGRAM_PLACEMENT=auto`
-/// Spark RemoteArena offload (Item #570 PR 2, RFC `#425` G1–G6, Reviews `#1714` & `#1715`).
+/// Hardware-verified `(rtx_ranks, spark_ranks, encoding)` cells for default
+/// `ENGRAM_PLACEMENT=auto` Spark RemoteArena offload (Item #570 PR 2, RFC `#425` G1–G6).
 ///
-/// Only exact cells with sealed G1–G6 qualification receipts are promoted under `auto`:
-/// - Cell 1: `1x RTX + 4x Spark`, FP8 / StridedPLE (`264 B/row`, non-NVFP4, non-EXL3).
-///
-/// All unqualified topologies (`2x RTX + 4x Spark`, `1x/2x RTX + 6x Spark`, `3x Spark`,
-/// `0x Spark`) and encodings (`NVFP4`, `EXL3`) stay `Local` under `ENGRAM_PLACEMENT=auto`
-/// with an explicit typed reason until separately hardware-qualified.
-pub const QUALIFIED_AUTO_ENGRAM_TOPOLOGIES: &[(usize, usize)] = &[(1, 4)];
+/// Cells listed here have sealed G1–G6 hardware qualification receipts and promote silently under
+/// `ENGRAM_PLACEMENT=auto`. All other feasible topologies and ABI-supported encodings ALSO
+/// promote under `ENGRAM_PLACEMENT=auto` whenever Spark RAM fits after `remote-arena/kv` and
+/// every Spark commits, emitting a structured `[UNQUALIFIED_WORK]` warning via
+/// [`cuteafd_core::unqualified_work::warn_unqualified_work`] instead of blocking (Item `#810`).
+pub const VERIFIED_AUTO_ENGRAM_CELLS: &[(usize, usize, &str)] = &[
+    (1, 4, "fp8"),
+    (1, 4, "strided-ple"),
+];
+
+/// Standard detail message attached to `[UNQUALIFIED_WORK]` warnings when `ENGRAM_PLACEMENT=auto`
+/// promotes to Spark on an unverified cell.
+pub const UNVERIFIED_AUTO_ENGRAM_DETAIL: &str =
+    "ENGRAM_PLACEMENT=auto promoted to Spark on an unverified topology/cell; hardware verification pending";
+
+/// Returns `true` iff `(rtx_ranks, spark_ranks, encoding)` is a hardware-verified
+/// `ENGRAM_PLACEMENT=auto` Spark RemoteArena cell (zero-allocation check).
+pub fn is_verified_auto_engram_cell(
+    rtx_ranks: usize,
+    spark_ranks: usize,
+    encoding: &str,
+) -> bool {
+    VERIFIED_AUTO_ENGRAM_CELLS
+        .iter()
+        .any(|&(rtx, sparks, enc)| rtx == rtx_ranks && sparks == spark_ranks && enc == encoding)
+}
+
+/// Classifies the V4.1 checkpoint + Engram table encoding label used in `[UNQUALIFIED_WORK]`
+/// cell identifiers (`{rtx}xRTX+{sparks}xSpark/{encoding}`).
+pub fn v41_engram_cell_encoding(
+    config: &serde_json::Value,
+    headers: &[&crate::SafetensorsTensorMetadata],
+    row_bytes: usize,
+) -> &'static str {
+    if config
+        .get("quantization_config")
+        .is_some_and(crate::is_v41_nvfp4_publication)
+    {
+        return "nvfp4";
+    }
+    if row_bytes == cuteafd_core::remote_arena::ENGRAM_NVFP4_ROW_BYTES {
+        return "nvfp4-engram";
+    }
+    if row_bytes != cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES {
+        return "unknown";
+    }
+    let is_strided = config.get("engram_storage").is_some()
+        || headers
+            .iter()
+            .any(|h| h.name.contains(".engram.embed.strided_"));
+    if is_strided {
+        "strided-ple"
+    } else {
+        "fp8"
+    }
+}
 
 /// Single shared candidate-eligibility decision for `ENGRAM_PLACEMENT=auto|local|spark`,
 /// called verbatim by BOTH offline `cuteafd plan` (`plan/layout/v41.rs`) and live daemon
 /// startup admission (`v41_native_serve/admission.rs`) so planner and server never diverge
-/// (Item #570 PR 2, Reviews `#1714 (4)-(5)` & `#1715`).
+/// (Item #570 PR 2, Item `#810`).
+///
+/// Under `ENGRAM_PLACEMENT=auto`, ALL topologies with `spark_ranks > 0` and ABI-supported
+/// `264 B/row` FP8 / StridedPLE Engram tables (including ModelOpt NVFP4 routed-expert checkpoints,
+/// which keep standard paired FP8 `264 B/row` Engram tables) are eligible and proceed whenever
+/// physical Spark RAM fits after `remote-arena/kv`. Hard local fallbacks remain strictly for
+/// genuine ABI/format incompatibilities:
+/// - `catalog_exl3`: `read_official_v41_role_catalog` / `read_official_v41_engram_catalog` refuses
+///   EXL3 for DeepSeek V4.1 Flash.
+/// - `144 B/row` NVFP4 Engram tables (`ENGRAM_NVFP4_ROW_BYTES`): not yet wired in
+///   `OfficialV41Catalog::map_engram` (`v41_catalog.rs`) or `expected_tensors()`.
+/// - Any other unknown row width (`!= ENGRAM_FP8_ROW_BYTES`).
 pub fn evaluate_spark_engram_candidate(
     mode: cuteafd_core::remote_arena::EngramPlacementMode,
     engram_row_bytes: usize,
-    catalog_nvfp4: bool,
     catalog_exl3: bool,
-    rtx_ranks: usize,
     spark_ranks: usize,
 ) -> (
     Option<cuteafd_core::remote_arena::RemoteArenaDecision>,
@@ -1084,19 +1147,19 @@ pub fn evaluate_spark_engram_candidate(
             if spark_ranks == 0 {
                 return (None, None);
             }
-            if catalog_nvfp4 || engram_row_bytes == ENGRAM_NVFP4_ROW_BYTES {
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: NVFP4 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
-                    )),
-                );
-            }
             if catalog_exl3 {
                 return (
                     None,
                     Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: EXL3 checkpoint ({engram_row_bytes} B/row Engram) is not yet hardware-qualified"
+                        "ENGRAM_PLACEMENT=auto stays local: EXL3 V4.1 checkpoints ({engram_row_bytes} B/row Engram) are unsupported by the V4.1 Remote Engram loader"
+                    )),
+                );
+            }
+            if engram_row_bytes == ENGRAM_NVFP4_ROW_BYTES {
+                return (
+                    None,
+                    Some(format!(
+                        "ENGRAM_PLACEMENT=auto stays local: NVFP4 Engram table encoding ({engram_row_bytes} B/row) is not yet wired in OfficialV41Catalog::map_engram"
                     )),
                 );
             }
@@ -1104,20 +1167,7 @@ pub fn evaluate_spark_engram_candidate(
                 return (
                     None,
                     Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: unqualified Engram encoding ({engram_row_bytes} B/row) is not yet hardware-qualified"
-                    )),
-                );
-            }
-            if !QUALIFIED_AUTO_ENGRAM_TOPOLOGIES.contains(&(rtx_ranks, spark_ranks)) {
-                let qualified = QUALIFIED_AUTO_ENGRAM_TOPOLOGIES
-                    .iter()
-                    .map(|(rtx, sparks)| format!("{rtx}xRTX+{sparks}xSpark"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return (
-                    None,
-                    Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: {rtx_ranks}xRTX+{spark_ranks}xSpark topology is not yet hardware-qualified (qualified topologies: {qualified})"
+                        "ENGRAM_PLACEMENT=auto stays local: unsupported Engram table encoding ({engram_row_bytes} B/row; supported: {ENGRAM_FP8_ROW_BYTES} B/row FP8)"
                     )),
                 );
             }
@@ -1519,6 +1569,29 @@ impl HostFacts {
             }
         };
         let spark_engram_active = engram_decision.resolved == ResolvedEngramPlacement::Spark;
+        let engram_unqualified_warning =
+            if engram_placement == EngramPlacementMode::Auto && spark_engram_active {
+                let encoding = v41_engram_cell_encoding(config, headers, row_bytes);
+                if is_verified_auto_engram_cell(gpus, sparks, encoding) {
+                    None
+                } else {
+                    let cell = format!("{gpus}xRTX+{sparks}xSpark/{encoding}");
+                    cuteafd_core::unqualified_work::warn_unqualified_work(
+                        "engram_placement",
+                        "deepseek_v41",
+                        &cell,
+                        UNVERIFIED_AUTO_ENGRAM_DETAIL,
+                    );
+                    Some(cuteafd_core::unqualified_work::format_unqualified_work(
+                        "engram_placement",
+                        "deepseek_v41",
+                        &cell,
+                        UNVERIFIED_AUTO_ENGRAM_DETAIL,
+                    ))
+                }
+            } else {
+                None
+            };
         if spark_engram_active {
             if engram_placement == EngramPlacementMode::Auto && mapped.preloaded_bytes > 0 {
                 tracing::info!(
@@ -1603,6 +1676,7 @@ impl HostFacts {
             engram_placement,
             engram_decision,
             spark_engram_active,
+            engram_unqualified_warning,
             spark_remote_arena_plan,
         })
     }
@@ -1711,6 +1785,7 @@ pub fn apply_engram_auto_local_fallback(
         "live ENGRAM_PLACEMENT=auto fallback must remain mapped-only (preloaded_bytes=0)"
     );
     host.spark_engram_active = false;
+    host.engram_unqualified_warning = None;
     host.engram_decision = EngramPlacementDecision {
         requested: EngramPlacementMode::Auto,
         resolved: ResolvedEngramPlacement::Local,
@@ -4402,79 +4477,71 @@ mod measured_adoption_tests {
     }
 
     #[test]
-    fn evaluate_spark_engram_candidate_promotes_only_qualified_cell1() {
+    fn evaluate_spark_engram_candidate_allows_all_feasible_topologies_and_blocks_abi_gaps() {
         use cuteafd_core::remote_arena::{
             EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
         };
 
-        assert_eq!(QUALIFIED_AUTO_ENGRAM_TOPOLOGIES, &[(1, 4)]);
-
-        // Qualified Cell 1: 1xRTX + 4xSpark, FP8 / StridedPLE (264 B/row, non-NVFP4, non-EXL3).
         assert_eq!(
-            evaluate_spark_engram_candidate(
-                EngramPlacementMode::Auto,
-                ENGRAM_FP8_ROW_BYTES,
-                false,
-                false,
-                1,
-                4,
-            ),
-            (Some(RemoteArenaDecision::Commit), None)
+            VERIFIED_AUTO_ENGRAM_CELLS,
+            &[(1, 4, "fp8"), (1, 4, "strided-ple")]
         );
+        assert!(is_verified_auto_engram_cell(1, 4, "fp8"));
+        assert!(is_verified_auto_engram_cell(1, 4, "strided-ple"));
+        assert!(!is_verified_auto_engram_cell(2, 4, "fp8"));
+        assert!(!is_verified_auto_engram_cell(1, 6, "fp8"));
+        assert!(!is_verified_auto_engram_cell(2, 6, "fp8"));
+        assert!(!is_verified_auto_engram_cell(1, 4, "nvfp4"));
 
-        // Unqualified topologies stay Local with explicit typed reason.
-        for (rtx, sparks) in [(2, 4), (1, 6), (2, 6), (1, 3), (2, 3), (1, 2)] {
-            let (decision, reason) = evaluate_spark_engram_candidate(
-                EngramPlacementMode::Auto,
-                ENGRAM_FP8_ROW_BYTES,
-                false,
-                false,
-                rtx,
-                sparks,
-            );
-            assert!(decision.is_none(), "{rtx}xRTX+{sparks}xSpark must stay Local");
-            let reason = reason.expect("unqualified topology must provide explicit reason");
-            assert!(
-                reason.contains(&format!("{rtx}xRTX+{sparks}xSpark"))
-                    && reason.contains("not yet hardware-qualified")
-                    && reason.contains("1xRTX+4xSpark"),
-                "unexpected reason for {rtx}xRTX+{sparks}xSpark: {reason}"
+        // Every Spark world > 0 with supported 264 B/row FP8/StridedPLE Engram tables (including
+        // ModelOpt NVFP4 routed-expert checkpoints, which keep 264 B/row paired FP8 Engram) is
+        // eligible under ENGRAM_PLACEMENT=auto; physical Spark RAM admission decides fit.
+        for sparks in [1usize, 2, 3, 4, 5, 6, 8] {
+            assert_eq!(
+                evaluate_spark_engram_candidate(
+                    EngramPlacementMode::Auto,
+                    ENGRAM_FP8_ROW_BYTES,
+                    false,
+                    sparks,
+                ),
+                (Some(RemoteArenaDecision::Commit), None),
+                "sparks={sparks} must not be blocked by any topology allowlist"
             );
         }
 
-        // Unqualified encodings stay Local with explicit typed reason, even on 1xRTX + 4xSpark.
-        let (nvfp4_dec, nvfp4_reason) = evaluate_spark_engram_candidate(
+        // Genuine ABI incompatibilities stay Local with an explicit typed reason:
+        // 1. 144 B/row NVFP4 Engram table encoding (not yet wired in OfficialV41Catalog::map_engram).
+        let (nvfp4_tbl_dec, nvfp4_tbl_reason) = evaluate_spark_engram_candidate(
             EngramPlacementMode::Auto,
             ENGRAM_NVFP4_ROW_BYTES,
-            true,
             false,
-            1,
             4,
         );
-        assert!(nvfp4_dec.is_none());
-        assert!(nvfp4_reason.unwrap().contains("NVFP4"));
+        assert!(nvfp4_tbl_dec.is_none());
+        let nvfp4_tbl_reason = nvfp4_tbl_reason.expect("144 B/row refusal reason");
+        assert!(
+            nvfp4_tbl_reason.contains("NVFP4 Engram table encoding")
+                && nvfp4_tbl_reason.contains("map_engram"),
+            "{nvfp4_tbl_reason}"
+        );
 
+        // 2. EXL3 V4.1 checkpoints (refused by read_official_v41_role_catalog / engram catalog).
         let (exl3_dec, exl3_reason) = evaluate_spark_engram_candidate(
             EngramPlacementMode::Auto,
             ENGRAM_FP8_ROW_BYTES,
-            false,
             true,
-            1,
             4,
         );
         assert!(exl3_dec.is_none());
         assert!(exl3_reason.unwrap().contains("EXL3"));
 
-        let (odd_dec, odd_reason) = evaluate_spark_engram_candidate(
-            EngramPlacementMode::Auto,
-            512,
-            false,
-            false,
-            1,
-            4,
-        );
+        // 3. Unknown row width.
+        let (odd_dec, odd_reason) =
+            evaluate_spark_engram_candidate(EngramPlacementMode::Auto, 512, false, 4);
         assert!(odd_dec.is_none());
-        assert!(odd_reason.unwrap().contains("unqualified Engram encoding (512 B/row)"));
+        assert!(odd_reason
+            .unwrap()
+            .contains("unsupported Engram table encoding (512 B/row"));
 
         // 0 Sparks defers cleanly to resolve_engram_placement's "no Spark ranks available".
         assert_eq!(
@@ -4482,21 +4549,17 @@ mod measured_adoption_tests {
                 EngramPlacementMode::Auto,
                 ENGRAM_FP8_ROW_BYTES,
                 false,
-                false,
-                1,
                 0,
             ),
             (None, None)
         );
 
-        // Explicit Spark/Local override regardless of cell qualification.
+        // Explicit Spark/Local override regardless of cell verification.
         assert_eq!(
             evaluate_spark_engram_candidate(
                 EngramPlacementMode::Spark,
                 ENGRAM_NVFP4_ROW_BYTES,
-                true,
                 false,
-                2,
                 6,
             ),
             (Some(RemoteArenaDecision::Commit), None)
@@ -4506,11 +4569,243 @@ mod measured_adoption_tests {
                 EngramPlacementMode::Local,
                 ENGRAM_FP8_ROW_BYTES,
                 false,
-                false,
-                1,
                 4,
             ),
             (None, None)
         );
+    }
+
+    #[test]
+    fn host_facts_auto_engram_emits_unqualified_work_only_for_unverified_spark_promotions()
+    -> anyhow::Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, RemoteArenaDecision,
+            ResolvedEngramPlacement,
+        };
+        use cuteafd_core::unqualified_work::{
+            format_unqualified_work, UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Debug)]
+        struct RecordedEvent {
+            target: String,
+            level: Level,
+            fields: BTreeMap<String, String>,
+        }
+        struct Recorder<'a>(&'a mut BTreeMap<String, String>);
+        impl Visit for Recorder<'_> {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<RecordedEvent>>>);
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                let mut fields = BTreeMap::new();
+                event.record(&mut Recorder(&mut fields));
+                self.0.lock().unwrap().push(RecordedEvent {
+                    target: event.metadata().target().to_owned(),
+                    level: *event.metadata().level(),
+                    fields,
+                });
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../families/deepseek_v41/official-v41-config.json"
+        ))?;
+        let mut nvfp4_config = config.clone();
+        nvfp4_config["quantization_config"]["moe_quant_algo"] = serde_json::json!("NVFP4");
+
+        let paired_headers = [
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![384_006_168, 256],
+                byte_offset: 0,
+                byte_length: 384_006_168 * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![384_006_168, 8],
+                byte_offset: 0,
+                byte_length: 384_006_168 * 8,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![384_016_682, 256],
+                byte_offset: 0,
+                byte_length: 384_016_682 * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![384_016_682, 8],
+                byte_offset: 0,
+                byte_length: 384_016_682 * 8,
+            },
+        ];
+        let paired_refs: Vec<_> = paired_headers.iter().collect();
+        let strided_headers = [
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.strided_00000".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![384_006_168, 264],
+                byte_offset: 0,
+                byte_length: 384_006_168 * 264,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.strided_00000".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![384_016_682, 264],
+                byte_offset: 0,
+                byte_length: 384_016_682 * 264,
+            },
+        ];
+        let strided_refs: Vec<_> = strided_headers.iter().collect();
+        let prefill = PrefillShape {
+            rows: 2048,
+            waves: 2,
+        };
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let commit = RemoteArenaDecision::Commit;
+
+        // Hold a second live `Dispatch` so `tracing-core`'s `Dispatchers::has_just_one` switches
+        // off (avoiding `tracing-core` 0.1.36's `Rebuilder::JustOne` bug where a parallel test
+        // thread without a thread-local subscriber caches `Interest::never()` on a new callsite).
+        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let run_case = |cfg: &serde_json::Value,
+                        hdrs: &[&crate::SafetensorsTensorMetadata],
+                        gpus: usize,
+                        sparks: usize,
+                        leftovers: Vec<u64>,
+                        mode: EngramPlacementMode|
+         -> anyhow::Result<(HostFacts, Vec<RecordedEvent>)> {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let facts = tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+                tracing::callsite::rebuild_interest_cache();
+                HostFacts::prepare_with_spark_plan(
+                    cfg,
+                    hdrs,
+                    prefill,
+                    1,
+                    gpus,
+                    sparks,
+                    262_144,
+                    16,
+                    false,
+                    None,
+                    false,
+                    256 << 20,
+                    host_128g,
+                    0,
+                    None,
+                    HostCachePlacementMode::Auto,
+                    mode,
+                    false,
+                    (!leftovers.is_empty()).then_some(leftovers.as_slice()),
+                    Some(&commit),
+                    None,
+                )
+            })?;
+            let captured = Arc::try_unwrap(events).unwrap().into_inner().unwrap();
+            Ok((facts, captured))
+        };
+
+        // 1. Verified Cell 1 (1xRTX+4xSpark FP8 & StridedPLE): promotes to Spark silently (0 warnings).
+        for hdrs in [paired_refs.as_slice(), strided_refs.as_slice()] {
+            let (facts, evs) =
+                run_case(&config, hdrs, 1, 4, vec![70u64 << 30; 4], EngramPlacementMode::Auto)?;
+            assert_eq!(facts.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            assert!(facts.engram_unqualified_warning.is_none());
+            assert!(evs.is_empty(), "verified cell 1 must emit 0 warnings: {evs:?}");
+        }
+
+        // 2. Unverified feasible cells promoted under Auto emit exactly 1 structured [UNQUALIFIED_WORK].
+        for (cfg, hdrs, gpus, sparks, leftover_gib, expected_cell) in [
+            (&config, paired_refs.as_slice(), 2, 6, 70u64, "2xRTX+6xSpark/fp8"),
+            (&config, strided_refs.as_slice(), 2, 4, 70u64, "2xRTX+4xSpark/strided-ple"),
+            (&config, paired_refs.as_slice(), 1, 6, 70u64, "1xRTX+6xSpark/fp8"),
+            (&nvfp4_config, paired_refs.as_slice(), 1, 4, 70u64, "1xRTX+4xSpark/nvfp4"),
+        ] {
+            let (facts, evs) = run_case(
+                cfg,
+                hdrs,
+                gpus,
+                sparks,
+                vec![leftover_gib << 30; sparks],
+                EngramPlacementMode::Auto,
+            )?;
+            assert_eq!(facts.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            let expected_msg = format_unqualified_work(
+                "engram_placement",
+                "deepseek_v41",
+                expected_cell,
+                UNVERIFIED_AUTO_ENGRAM_DETAIL,
+            );
+            assert_eq!(facts.engram_unqualified_warning.as_deref(), Some(expected_msg.as_str()));
+            assert_eq!(evs.len(), 1, "expected 1 warning for {expected_cell}: {evs:?}");
+            assert_eq!(evs[0].target, UNQUALIFIED_WORK_TARGET);
+            assert_eq!(evs[0].level, Level::WARN);
+            assert_eq!(evs[0].fields.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+            assert_eq!(evs[0].fields.get("area").map(String::as_str), Some("engram_placement"));
+            assert_eq!(evs[0].fields.get("family").map(String::as_str), Some("deepseek_v41"));
+            assert_eq!(evs[0].fields.get("cell").map(String::as_str), Some(expected_cell));
+            assert_eq!(evs[0].fields.get("detail").map(String::as_str), Some(UNVERIFIED_AUTO_ENGRAM_DETAIL));
+            assert_eq!(evs[0].fields.get("message").map(String::as_str), Some(expected_msg.as_str()));
+        }
+
+        // 3. Insufficient Spark RAM (e.g. 1xRTX+3xSpark with 40 GiB leftover < 62.95 GiB required):
+        //    stays Local cleanly with ZERO [UNQUALIFIED_WORK] warnings!
+        let (tight_facts, tight_evs) = run_case(
+            &config,
+            &paired_refs,
+            1,
+            3,
+            vec![40u64 << 30; 3],
+            EngramPlacementMode::Auto,
+        )?;
+        assert_eq!(tight_facts.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(tight_facts.engram_unqualified_warning.is_none());
+        assert!(tight_evs.is_empty(), "Local fallback must not emit [UNQUALIFIED_WORK]: {tight_evs:?}");
+
+        // 4. Explicit ENGRAM_PLACEMENT=spark does not emit the Auto promotion warning.
+        let (explicit_facts, explicit_evs) = run_case(
+            &config,
+            &paired_refs,
+            2,
+            6,
+            vec![70u64 << 30; 6],
+            EngramPlacementMode::Spark,
+        )?;
+        assert_eq!(explicit_facts.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert!(explicit_facts.engram_unqualified_warning.is_none());
+        assert!(explicit_evs.is_empty());
+
+        Ok(())
     }
 }

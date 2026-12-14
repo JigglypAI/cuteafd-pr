@@ -110,11 +110,14 @@ FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
     "inject_engram_refusal",
 )
 
-# Promoted (rtx_count, spark_count) cells for default ENGRAM_PLACEMENT=auto (Item #570 PR 2).
-# Must stay in lockstep with `QUALIFIED_AUTO_ENGRAM_TOPOLOGIES` in
+# Hardware-verified (rtx_count, spark_count, encoding) cells for default ENGRAM_PLACEMENT=auto.
+# Must stay in lockstep with `VERIFIED_AUTO_ENGRAM_CELLS` in
 # `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs`.
-QUALIFIED_ENGRAM_TOPOLOGIES: tuple[tuple[int, int], ...] = (
-    (1, 4),
+# Other feasible Spark topologies/cells still promote under ENGRAM_PLACEMENT=auto when Spark RAM
+# fits after remote-arena/kv and emit a structured `[UNQUALIFIED_WORK]` warning (Item #810).
+VERIFIED_AUTO_ENGRAM_CELLS: tuple[tuple[int, int, str], ...] = (
+    (1, 4, "fp8"),
+    (1, 4, "strided-ple"),
 )
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
@@ -131,8 +134,9 @@ ENGRAM_NVFP4_ROW_BYTES = 144  # rust/crates/cuteafd-core/src/remote_arena.rs: 12
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_catalog.rs (engram_row_bytes -> 264 for strided)
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/engram_prefetch.rs (EngramTable::new_strided -> 264)
 #   - rust/crates/cuteafd-loader/src/push_load/builder/engram.rs (strided=[rows,264], fp8=(256,8), nvfp4=(128,16))
-# Full known row-byte table across all V4.1 encodings; CLI/qualification gates intentionally
-# restrict to VALID_ENGRAM_ENCODINGS (the RFC #425 qualified subset; nvfp4 stays Local/unqualified).
+# Full known row-byte table across all V4.1 encodings; CLI/qualification gates restrict to
+# VALID_ENGRAM_ENCODINGS (the 264 B/row FP8/StridedPLE Engram table encodings wired in
+# OfficialV41Catalog::map_engram; 144 B/row NVFP4 Engram tables are not yet wired in map_engram).
 ENGRAM_ENCODING_ROW_BYTES: dict[str, int] = {
     "fp8": ENGRAM_FP8_ROW_BYTES,
     "strided-ple": ENGRAM_FP8_ROW_BYTES,
@@ -1099,18 +1103,21 @@ def expected_v41_engram_bytes_per_rank(spark_count: int, encoding: str = "fp8") 
 
 
 def build_topology_summary(topology: ClusterTopology, *, encoding: str = "fp8") -> dict[str, Any]:
-    """Summarizes topology label, RFC #425 qualification eligibility, and per-rank Engram sizing."""
+    """Summarizes topology label, fit-driven auto eligibility, verification state, and Engram sizing."""
     rtx_count = len(topology.coordinator_gpus)
     spark_count = topology.spark_count
     label = f"{rtx_count}xRTX+{spark_count}xSpark"
-    qualified = (rtx_count, spark_count) in QUALIFIED_ENGRAM_TOPOLOGIES and encoding in VALID_ENGRAM_ENCODINGS
+    eligible = spark_count > 0 and encoding in VALID_ENGRAM_ENCODINGS
+    verified = (rtx_count, spark_count, encoding) in VERIFIED_AUTO_ENGRAM_CELLS
     per_rank = expected_v41_engram_bytes_per_rank(spark_count, encoding) if spark_count > 0 else None
     return {
         "label": label,
         "rtx_count": rtx_count,
         "spark_count": spark_count,
         "encoding": encoding,
-        "qualified_for_engram_auto": qualified,
+        "eligible_for_engram_auto": eligible,
+        "verified_engram_cell": verified,
+        "emits_unqualified_work_warning": eligible and not verified,
         "expected_engram_bytes_per_rank": per_rank,
         "expected_engram_gib_per_rank": round(per_rank / (1 << 30), 3) if per_rank is not None else None,
     }
