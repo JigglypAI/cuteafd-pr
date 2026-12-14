@@ -2042,6 +2042,23 @@ impl InstalledModelAdmission {
     pub fn session_id(&self) -> Option<u64> { self.session_id }
     pub fn selection(&self) -> &WorkerSelection { &self.endpoints.selection }
     pub fn acknowledge(&self, stream: &mut TcpStream) -> Result<()> {
+        // The push driver keeps its write side open through Ready. A late
+        // Commit failure can deliver our positive decision followed by FIN.
+        // TCP may still accept Ready writes after FIN, so check before the
+        // service transfers the local weight owners to its serving loop.
+        if self.selection().push_weights() {
+            use rustix::net::{recv, RecvFlags};
+            let mut byte = [0u8];
+            loop {
+                match recv(&*stream, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+                    Ok((_, 0)) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
+                        "push coordinator disconnected before Ready").into()),
+                    Ok(_) | Err(rustix::io::Errno::AGAIN) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(std::io::Error::from(error).into()),
+                }
+            }
+        }
         acknowledge_model_admission_with_session(stream, self.rank, self.selection(), self.report.as_ref(), self.session_id)
     }
     pub(crate) fn acknowledge_repeat(&self, stream: &mut TcpStream, value: serde_json::Value) -> Result<()> {
