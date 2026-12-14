@@ -762,11 +762,10 @@ pub struct HostFacts {
 /// Speed-preference policy for `HOST_CACHE_PLACEMENT=auto` when coordinator host RAM comfortably
 /// fits the resolved HostCache quota and Spark attic headroom is also available (Item `#821`).
 ///
-/// Switching between Branch A (`PreferLocalWhenHostFits`: keep pinned coordinator RAM when host
-/// RAM fits and overflow to Spark only when host RAM cannot comfortably fit the quota) and
-/// Branch B (`PreferSparkWhenAtticFits`: promote to Spark whenever Spark attic fits after
-/// protecting `ENGRAM_PLACEMENT=auto` and RDMA + GPUDirect dma-buf checks pass) is a single-line
-/// edit to [`AUTO_HOST_CACHE_SPEED_POLICY`].
+/// Branch A (`PreferLocalWhenHostFits`, active per `#17665`) keeps pinned coordinator RAM when
+/// host RAM fits and overflows to Spark `remote-arena/kv` only when host RAM cannot comfortably
+/// fit the quota. Branch B (`PreferSparkWhenAtticFits`) promotes to Spark whenever Spark attic
+/// fits after protecting `ENGRAM_PLACEMENT=auto` and RDMA + GPUDirect dma-buf checks pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoHostCacheSpeedPolicy {
     /// Keep `HOST_CACHE_PLACEMENT=auto` on coordinator pinned RAM when host RAM comfortably fits
@@ -780,21 +779,28 @@ pub enum AutoHostCacheSpeedPolicy {
     PreferSparkWhenAtticFits,
 }
 
-/// Active speed-preference hook for `HOST_CACHE_PLACEMENT=auto` (Item `#821`).
+/// Active speed-preference policy for `HOST_CACHE_PLACEMENT=auto` (Item `#821`).
 ///
-/// Change this single constant to [`AutoHostCacheSpeedPolicy::PreferSparkWhenAtticFits`] if
-/// measured `g3-hostcache` local-vs-spark hardware pairs show Spark beating or tying local with
-/// zero NIC/decode interference.
+/// Measured `g3-hostcache` hardware pair (`#17665`, `DeepSeek-V4.1-Flash-1214`, `2× RTX PRO 6000 +
+/// 6× Spark`, `26,055`-token / `24.951 MiB` KV prefix snapshot, byte-exact `64/64` tokens and `0`
+/// `other_bytes` on both arms) decisively confirms [`AutoHostCacheSpeedPolicy::PreferLocalWhenHostFits`]:
+/// coordinator-local pinned RAM restored at `19.43 GB/s` (`1.35 ms` transfer / `4.03 ms` restore
+/// TTFT) vs Spark `remote-arena/kv` at `0.21 GB/s` (`124.33 ms` transfer / `127.03 ms` restore
+/// TTFT — `92.5×` slower restore bandwidth and `31.5×` slower TTFT). On coordinator host-RAM
+/// overflow, Spark `remote-arena/kv` still delivers a `19.8×` speedup over `2.515 s` cold
+/// recompute. (`#17665` recorded `sw_power_cap` confounding on GPU0 during cold 26K–36K prefills —
+/// `74.3%` local vs `74.0%` spark, with matched `2.514 s` vs `2.515 s` cold seed TTFT and `0.0 s`
+/// thermal/brake slowdown.)
 pub const AUTO_HOST_CACHE_SPEED_POLICY: AutoHostCacheSpeedPolicy =
     AutoHostCacheSpeedPolicy::PreferLocalWhenHostFits;
 
 /// Hardware-verified `(rtx_ranks, spark_ranks, card_class)` cells for `HOST_CACHE_PLACEMENT=auto`
 /// Spark `remote-arena/kv` promotion (Item `#821`).
 ///
-/// Cells listed here have sealed real-model `g3-hostcache` hardware receipts and promote silently
-/// under `HOST_CACHE_PLACEMENT=auto`. All other feasible topologies and card classes ALSO promote
-/// under `HOST_CACHE_PLACEMENT=auto` when policy selects Spark and Spark attic + RDMA +
-/// `GpuLandingProbe` checks pass, recording a structured `[UNQUALIFIED_WORK]` warning
+/// Cells listed here have sealed, unconfounded real-model hardware qualification receipts and
+/// promote silently under `HOST_CACHE_PLACEMENT=auto`. Kept empty after `#17665` (which ran stage
+/// `g3-hostcache` only and recorded `sw_power_cap` confounding during cold prefills), so overflow
+/// promotions to Spark continue emitting a structured `[UNQUALIFIED_WORK]` warning
 /// (`area="host_cache_placement"`) instead of blocking.
 pub const VERIFIED_AUTO_HOST_CACHE_CELLS: &[(usize, usize, &str)] = &[];
 
