@@ -25,6 +25,10 @@ pub struct V41Exl3Info {
     pub sum_scalars: usize,
 }
 
+/// Tier pairs whose widths are FITQ code keys, in the exporter's tier order (`FITQ_SYAV_T2P5_BITS` and
+/// `FITQ_Q_BITS` in `export_b12x_exl3_aot.py`): t2p5/t3, and the Q3 and Q2 codes at K2/K3.
+const CODE_KEY_TIERS: [[u32; 2]; 3] = [[25, 3], [1032, 1033], [1022, 1023]];
+
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128
 /// rotation blocks of the intermediate split over the published rank counts,
 /// the first ranks owning any extra block. V4.1 (2304) includes a clean TP6
@@ -68,7 +72,7 @@ impl V41Exl3Info {
         let tier_count = words[6] as usize;
         let bits: [u32; 4] = words[11..15].try_into().unwrap();
         ensure!(
-            bits[..tier_count].iter().all(|bit| (2..=6).contains(bit))
+            (bits[..tier_count].iter().all(|bit| (2..=6).contains(bit)) || CODE_KEY_TIERS.contains(&[bits[0], bits[1]]))
                 && bits[tier_count..].iter().all(|bit| *bit == 0)
                 && bits[..tier_count]
                     .iter()
@@ -377,6 +381,45 @@ mod info_tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    /// FITQ t2p5 and Q packages name their tiers by code key (#796): exactly the exporter's ordered pairs
+    /// load, and a key in any other pair or order is refused.
+    #[test]
+    fn native_info_accepts_exactly_the_fitq_code_key_tiers() {
+        let read = |pair: [u32; 2]| V41Exl3Info::from_words_for_geometry(
+            [2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, pair[0], pair[1], 0, 0, 2], cuteafd_core::ExpertGeometry::QWEN4_MOE);
+        for pair in [[25, 3], [1032, 1033], [1022, 1023], [2, 3], [4, 6]] {
+            assert_eq!(read(pair).unwrap().bits, [pair[0], pair[1], 0, 0]);
+        }
+        for pair in [[3, 25], [25, 2], [25, 25], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
+            [1012, 1013], [1034, 1035], [1, 2], [6, 7], [0, 0]] {
+            assert!(read(pair).unwrap_err().to_string().contains("tier bits"), "{pair:?}");
+        }
+    }
+
+    /// Loads real coordinator exports, not written-out words (#802: every Q package was refused here, and no
+    /// test opened one). `CUTEAFD_TEST_EXL3_EXPORTS` lists export directories (`v41_exl3.json` beside
+    /// `libcuteafd_exl3.so`), separated by `:`, which must cover the Q3 (K2/K3) and the t2p5/t3 package.
+    #[test]
+    #[ignore = "requires CUTEAFD_TEST_EXL3_EXPORTS with real Qwen4 MoE FITQ Q3 and t2p5 exports, and CUDA"]
+    fn real_fitq_code_key_exports_load() -> Result<()> {
+        let list = std::env::var("CUTEAFD_TEST_EXL3_EXPORTS")?;
+        let mut loaded = std::collections::BTreeSet::new();
+        for directory in list.split(':').map(Path::new) {
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("v41_exl3.json"))?)?;
+            let library = unsafe { Library::new(directory.join("libcuteafd_exl3.so")) }?;
+            let kernel = unsafe { V41Exl3Kernel::from_module_library(ModuleLibrary::Path(library),
+                cuteafd_core::ExpertGeometry::QWEN4_MOE) }.with_context(|| directory.display().to_string())?;
+            let info = kernel.info();
+            let bits = &info.bits[..info.tier_count];
+            ensure!(serde_json::json!(bits) == manifest["bits"] && info.capacity as u64 == manifest["capacity"],
+                "{}: loaded {info:?}, manifest bits {}", directory.display(), manifest["bits"]);
+            println!("loaded {bits:?} m{} width {} from {}", info.capacity, info.intermediate, directory.display());
+            loaded.insert(bits.to_vec());
+        }
+        ensure!(loaded.contains(&vec![1032, 1033]) && loaded.contains(&vec![25, 3]), "only {loaded:?} loaded");
+        Ok(())
     }
 
     /// Whole-H128 disjoint shards include TP3's 768 and TP6's 384 rows;
