@@ -889,6 +889,8 @@ fn tier_weight_sources(codebook: cuteafd_loader::Exl3Codebook, tier: usize) -> [
 
 /// A FITQ Q tier's row-scale table must open with its 16-byte unit header, whose last word is the
 /// code's `fp32(unit) / 2` from the package's codes.json (positive and finite); other codes carry none.
+/// The residency holds the only copy of that word, so its value is proven where the loader writes it
+/// (`fitq_q_tiers_take_the_unit_of_their_own_code`).
 fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader::V41Exl3ResidentBuffer) -> Result<()> {
     let header = cuteafd_loader::formats::exl3_storage::fitq_srow_header_bytes(bits);
     if header == 0 {

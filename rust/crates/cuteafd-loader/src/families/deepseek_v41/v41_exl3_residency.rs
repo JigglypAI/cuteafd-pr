@@ -1357,6 +1357,55 @@ pub(super) mod tests {
         manifest
     }
 
+    /// #802: in a layer whose experts mix a Q code's K2 and K3 tiles, every projection's row scales land
+    /// behind the unit `codes.json` gives the code id of its own tiles (their `.fitq` marker), whatever
+    /// the order of the file. Two codes' units exchanged in the file exchange the headers.
+    #[test]
+    fn fitq_q_tiers_take_the_unit_of_their_own_code() -> Result<()> {
+        use crate::formats::exl3_storage::fitq_q_unit_factors;
+        let (hidden, intermediate, experts) = (4096, 2048, 8);
+        let entry = |id: usize, unit: f64| { // the K2 code, or K3 with its delta
+            let (v, k) = (id / 10 % 10, id % 10);
+            let delta = match (v, k) { (2, 3) => 6, (3, 3) => 8, _ => 0 };
+            serde_json::json!({"name": format!("fitq_q{v}k{k}"), "code_id": id, "value": format!("q{v}"), "K": k,
+                "delta": delta, "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
+        };
+        for pair in [[1032, 1033], [1022, 1023]] {
+            let mut headers = Vec::new();
+            for (units, reversed) in [([0.5, 0.25], false), ([0.5, 0.25], true), ([0.25, 0.5], false)] {
+                let mut codes = vec![entry(pair[0], units[0]), entry(pair[1], units[1])];
+                if reversed { codes.reverse(); }
+                let mut manifest = fitq_fixture(&pair, hidden, intermediate, experts);
+                assert_eq!(manifest.decoder_tiers(), &pair);
+                manifest.fitq_q_units = fitq_q_unit_factors("codes.json",
+                    &serde_json::to_vec(&serde_json::json!({"codes": codes}))?)?;
+                for (world, rank) in [(1, 0), (2, 0), (2, 1)] {
+                    let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?;
+                    assert!(plan.projection_counts.iter().all(|counts| counts.iter().all(|&n| n > 0)), "both tiers hold experts");
+                    let mut seen = std::collections::BTreeSet::new();
+                    for loads in plan.loads.chunks_exact(4) {
+                        let marker = plan.trellis_marker(&loads[0])?.unwrap().1 as usize;
+                        let unit = units[pair.iter().position(|&code| code == marker).unwrap()] as f32;
+                        let (buffer, offset) = loads[3].destinations[0];
+                        let buffer = &plan.buffers[buffer];
+                        assert_eq!(buffer.initial_words, [0, 0, 0, (unit * 0.5).to_bits() as i32], "{}", loads[3].tensor);
+                        assert!(offset >= 16 && offset + loads[3].bytes <= buffer.bytes, "{}", loads[3].tensor);
+                        seen.insert((marker, buffer.name.clone()));
+                    }
+                    assert_eq!(seen.len(), 4, "two planes of two codes");
+                    if world == 1 {
+                        headers.push(plan.buffers.iter().filter(|b| b.name.ends_with("_srow"))
+                            .map(|b| b.initial_words[3]).collect::<Vec<_>>());
+                    }
+                }
+            }
+            assert_eq!(headers[0], headers[1], "entries are found by code, not by position");
+            assert_eq!(headers[2], [headers[0][2], headers[0][3], headers[0][0], headers[0][1]]);
+            assert_ne!(headers[0], headers[2]);
+        }
+        Ok(())
+    }
+
     /// FITQ adds one `fitq_srow` load per projection and one F16 row-scale
     /// table per tier and plane; every other buffer and load matches MCG's.
     #[test]
