@@ -51,10 +51,13 @@ def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc,
     assert naming.repo_id(repo, codebook, bits, mc=mc) == f"{naming.ORGANIZATION}/{name}" == f"wrldsuksgo2mars/{name}"
 
 
-@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQ-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQ-K2-REFIT")])
+@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQp-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQp-K2-REFIT")])
 def test_a_refitted_package_says_so_after_its_width(mc, name):
     assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == name
     assert naming.repo_id("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == f"wrldsuksgo2mars/{name}"
+    # The research per-expert gate / up package spells its scales first, then the refit.
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True, fc1_scales="per-expert") == \
+        name.replace("-K2-REFIT", "-K2-PerExpertGU-REFIT")
 
 
 @pytest.mark.parametrize("codebook", ["MCG", "mc-g", "", "mul 1", "mul1/x", "fitq."])
@@ -565,7 +568,7 @@ def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch
 
 # The scale refit (#780): one pass writes every package without and with the refit, from the same encodes.
 
-REFIT = {codebook: f"glm5-flash-tiny-{codebook.upper()}-K4-REFIT-MC" for codebook in CODEBOOKS}
+REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codebook in CODEBOOKS}
 SCALE = {"mcg": "svh", "mul1": "svh", "fitq": "fitq_srow"}       # what the stand-in's refit changes
 
 
@@ -666,3 +669,22 @@ def test_packages_of_one_codebook_and_width_differ_in_their_scales():
         outputs = [calibrate.Output(codec, sink, name=f"p{index}", scales=value) for index, value in enumerate(scales)]
         with pytest.raises(ValueError, match="differ in their scales"):
             calibrate.CausalPass(None, None, None, outputs, contract=None, profile=None, device="cpu")
+
+
+def test_the_research_package_encodes_its_own_experts_and_shares_them_with_its_refit(snapshot, tmp_path):
+    """FITQp with the research per-expert gate / up scales beside the standard package, the refit on: four packages
+    from one pass. The plain and refitted packages of one kind share every encode, so they store the same routed
+    gate / up suh; the research package's experts are their own encode (no shared vector), so its routed gate / up
+    suh differ from the standard package's."""
+    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
+    _, _, output, result, _ = complete(tmp_path, snapshot, entries, workers=2, refit_scales=2)
+    research = NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC")
+    names = [NAMES["fitq"], REFIT["fitq"], research, research.replace("-K4-PerExpertGU-MC", "-K4-PerExpertGU-REFIT-MC")]
+    assert list(result["packages"]) == names
+    _, plan = plan_of(snapshot, "fitq")
+    entries = [entry for entry in plan.entries.values()
+               if entry.name.endswith((".gate_proj.suh", ".up_proj.suh")) and ".experts." in entry.name]
+    assert entries
+    for entry in entries:
+        shared, shared_refit, own, own_refit = (stored_bytes(output / name, plan, entry) for name in names)
+        assert shared == shared_refit and own == own_refit and shared != own, entry.name
