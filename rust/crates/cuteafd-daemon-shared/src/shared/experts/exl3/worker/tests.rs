@@ -1024,7 +1024,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             prefill: Some(SparkReplyFormat::I8),
             decode: Some(SparkReplyFormat::Bf16),
         },
-        transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
+        transform: Some(cuteafd_core::spark_reply::SparkReplyTransform::Off),
         experts: NativeSparkFormat::Exl3,
         sidecar: false,
         spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,

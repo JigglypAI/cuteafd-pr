@@ -854,7 +854,7 @@ mod tests {
                 prefill: Some(if format == PartialFormat::I6 { SparkReplyFormat::I6 } else { SparkReplyFormat::I8 }),
                 decode: Some(SparkReplyFormat::Bf16),
             },
-            transform,
+            transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
             sidecar: true,
             spark_exl3,

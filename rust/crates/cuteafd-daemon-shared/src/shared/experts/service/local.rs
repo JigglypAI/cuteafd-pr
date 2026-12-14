@@ -787,7 +787,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some(),
                 config.world))?);
     } else {
-        cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+        cuteafd_core::spark_reply::requested_transform().unwrap_or_default().admit(Some(family), cuteafd_core::spark_reply::requested())?;
     }
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")

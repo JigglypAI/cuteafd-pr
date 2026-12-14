@@ -973,7 +973,7 @@ mod tests {
         let phases = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve(
             cuteafd_loader::families::ergo::replies::ReplyInputs {
                 formats: cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: None },
-                transform: cuteafd_core::spark_reply::SparkReplyTransform::Off,
+                transform: None,
                 experts: cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
                 sidecar: false,
                 spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,

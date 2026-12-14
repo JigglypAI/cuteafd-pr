@@ -196,8 +196,9 @@ Field rules:
   it. Discovery never reads the sidecar.
 - The entry is not a `required_features` entry, because it does not change how
   weights are read.
-- The loader parses it and exposes it as `CheckpointView::reply_ref()`. No engine
-  path reads the file yet.
+- The loader parses it and exposes it as `CheckpointView::reply_ref()`. Ergo reads
+  the file for `SPARK_REPLY_TRANSFORM=mean`, the default of its EXL3 prefill
+  replies when the entry exists.
 - Any schema change becomes `cuteafd-reply-ref-v2`, with no v1 reader kept.
 
 Calibration corpus provenance is not duplicated in `cuteafd-mc.json` (which stays

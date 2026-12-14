@@ -2981,7 +2981,7 @@ mod tests {
         let i8 = SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::I8),
             decode: Some(cuteafd_core::SparkReplyFormat::I8) };
         let admit = |transform| {
-            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats: i8, transform,
+            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats: i8, transform: Some(transform),
                 experts: crate::families::ergo::NativeSparkFormat::Exl3, sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
             let mut budgets = (0..2u8).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
                 crate::placement::reserve::gpu("ergo"),
