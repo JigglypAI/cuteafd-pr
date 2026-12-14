@@ -26,7 +26,7 @@ import mc_package
 import mcq_glm5_flash_tiny as tiny
 
 CODEBOOKS = ("mcg", "mul1", "fitq")
-NAMES = {codebook: f"glm5-flash-tiny-{codebook.upper()}-K4-MC" for codebook in CODEBOOKS}
+NAMES = {"mcg": "glm5-flash-tiny-MCG-K4-MC", "mul1": "glm5-flash-tiny-MUL1-K4-MC", "fitq": "glm5-flash-tiny-FITQp-K4-MC"}
 SIDECAR = mc_package.mc_manifest.REPLY_REF_FILE
 # The metadata files whose bytes carry the recipe's codebook list (provenance) or digests of those.
 PROVENANCE_FILES = {"cuteafd-mc.json", "quantize_config.json", "quantize_config.k8.json", "quantize_config.k6.json"}
@@ -84,7 +84,7 @@ def test_package_names_refuse_a_codebook_that_is_not_text(codebook):
 
 @pytest.mark.parametrize("bits", [0, -4, True, 4.0, "4", None])
 def test_package_names_refuse_an_invalid_expert_width(bits):
-    with pytest.raises(ValueError, match="invalid codebook .* or expert width"):
+    with pytest.raises(ValueError, match="invalid codebook .*, expert width .* or fc1 scales"):
         naming.package_name("org/Model", "mcg", bits, mc=True)
 
 

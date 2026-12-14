@@ -161,7 +161,8 @@ def prompts(counts=PROMPTS, seed=3):
 CALLS = collections.Counter()
 
 
-def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False):
+def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
+                        fitq_input_scales=None):
     CALLS[codebook, bits] += 1
     w = weight.float().cpu()
     outputs, inputs = w.shape
@@ -177,7 +178,8 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
         inputs // 16, stored // 16, bits * 16)
     svh = torch.zeros(stored, dtype=torch.float16)
     svh[:outputs] = scale
-    packed = dict(trellis=trellis, suh=torch.ones(inputs, dtype=torch.float16), svh=svh)
+    suh = torch.ones(inputs, dtype=torch.float16) if fitq_input_scales is None else fitq_input_scales.to(torch.float16)
+    packed = dict(trellis=trellis, suh=suh, svh=svh)
     if codebook == "fitq":
         packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
         packed["fitq_srow"] = torch.ones(stored, dtype=torch.float16)

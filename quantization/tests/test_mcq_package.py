@@ -423,7 +423,7 @@ def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(bits, 
     import numpy as np
     codebook = encode.fork.codebook("fitq")
     reference = verify.engine_reference(codebook)
-    assert type(reference).__name__ == "FitqReference" and reference.code(bits).name == code
+    assert type(reference).__name__ == "FitqReference" and reference.code(bits) == code
     raw = np.random.default_rng(int(10 * bits)).integers(0, 256, int(8 * 32 * bits), dtype=np.uint8).tobytes()
     expected = reference.decode_tiles(raw, bits)
     assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)

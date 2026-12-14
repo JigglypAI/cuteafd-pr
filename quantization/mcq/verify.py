@@ -360,7 +360,7 @@ class FitqReference:
 
     def decode_tiles(self, data, bits):
         # The codebook's code at this width, by name: 32- and 48-int16 tiles are shared by several codes.
-        code = self.code(bits).name
+        code = self.code(bits)
         codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
         return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
 

@@ -477,10 +477,11 @@ def test_fork_codec_passes_a_shared_input_scale_vector_only_to_fitq(monkeypatch)
     fitq, mul1 = encode.ForkCodec("fitq"), encode.ForkCodec("mul1")
     assert fitq.shares_input_scales and not mul1.shares_input_scales
     fitq.encode_many(items, 4, "cpu", input_scales=vector)
-    assert calls[-1][:3] == ("many", 2, encode.EXPERT_BATCH) and calls[-1][3][0] == "fitq_input_scales"
-    assert calls[-1][3][1] is vector
+    many = [call for call in calls if call[0] == "many"][-1]
+    assert many[:3] == ("many", 2, encode.EXPERT_BATCH) and many[3][0] == "fitq_input_scales"
+    assert many[3][1] is vector
     fitq.encode_many(items, 4, "cpu")
-    assert calls[-1] == ("many", 2, encode.EXPERT_BATCH)
+    assert [call for call in calls if call[0] == "many"][-1] == ("many", 2, encode.EXPERT_BATCH)
     with pytest.raises(ValueError, match="stores no input scales"):
         mul1.encode_many(items, 4, "cpu", input_scales=vector)
 
@@ -502,6 +503,7 @@ def test_expert_input_scales_share_gate_and_up_only():
         encode.expert_input_scales([(1, experts[0]["down"])])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fork's batched EXL3 quantizer runs on a CUDA stream")
 def test_each_routed_down_projection_stores_its_own_input_scales():
     """Ask #264: the down stage reaches the fork with no shared vector (as ``encode_many`` sends it), so each
     expert's down ``suh`` holds the scales of its own weights, and each is encoded against its own Hessian: the
@@ -517,9 +519,9 @@ def test_each_routed_down_projection_stores_its_own_input_scales():
             torch.logspace(-1, 0.5, 128)[torch.randperm(128, generator=torch.Generator().manual_seed(200 + seed))]
         raws.append({"H": (acts.T @ acts).contiguous(), "count": 1024, "finalized": False})
     results = glm5_core.quantize_projections([(w, {**r, "H": r["H"].clone()}) for w, r in zip(downs, raws)], bits=4,
-                                             seed=encode.SEED, sigma=encode.SIGMA, device="cpu", codebook="fitq",
+                                             seed=encode.SEED, sigma=encode.SIGMA, device="cuda:0", codebook="fitq",
                                              fitq_keep=32)
-    suh = [packed["suh"].float() for packed, _, _ in results]
+    suh = [packed["suh"].float().cpu() for packed, _, _ in results]
     for weight, magnitudes in zip(downs, suh):
         assert torch.equal(magnitudes.abs(), fitq._normalized_input_scales(fitq.input_scales([weight.T])))
     assert not torch.equal(suh[0].abs(), suh[1].abs())
