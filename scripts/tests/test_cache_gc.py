@@ -95,16 +95,164 @@ def test_days_threshold(cache):
     assert selected == set()
 
 
-def test_directory_mtime_counts_too(cache):
-    touch(cache / 'builds/idle/target/debug', NOW)  # a file was just deleted there: still active
+def _no_docker_inspector(root, *, docker_bin='docker'):
+    return [], [], []
+
+
+def test_target_dir_mtime_bump_does_not_refresh_nonempty_target_but_non_target_and_empty_stay_protected(cache):
+    # #805 R2-I1: kache target-cleanup unlinking stale files bumps directory st_mtime inside ANCHORED Cargo
+    # target*/ subtrees (containing CACHEDIR.TAG or .rustc_info.json directly in the target*/ root); that
+    # dir-only bump must NOT falsely reset the grace timer while files are old, whereas:
+    #   - directory st_mtime OUTSIDE anchored Cargo target*/ (including non-Cargo target-* dirs such as
+    #     builds/spec-draft/target-model/layers holding 30-day-old files with fresh dir mtimes)
+    #   - symlink or directory CACHEDIR.TAG decoys (not regular files)
+    #   - brand-new EMPTY target*/ directories (no marker files)
+    # MUST stay protected in BOTH scan() and scan_fd().
+    # Anchor builds/idle/target with CACHEDIR.TAG and standalone target-cpu-gate with .rustc_info.json.
+    make(cache / 'builds/idle/target/CACHEDIR.TAG', age=OLD)
+    make(cache / 'builds/active/head/target-cpu-gate/.rustc_info.json', age=OLD)
+    backdate(cache / 'builds/idle', age=OLD)
+    backdate(cache / 'builds/active/head/target-cpu-gate', age=OLD)
+    touch(cache / 'builds/idle/target/debug', NOW)
+    touch(cache / 'builds/idle/target', NOW)
+    # Standalone Cargo target-cpu-gate dir (.rustc_info.json) bumped inside itself while files are old -> selectable.
+    touch(cache / 'builds/active/head/target-cpu-gate/debug/deps', NOW)
+    touch(cache / 'builds/active/head/target-cpu-gate', NOW)
+
+    # Anchored Cargo target-kache/ variants: one with CACHEDIR.TAG, one with .rustc_info.json -> BOTH reclaimable.
+    for slug, marker in (('anchored-tag', 'CACHEDIR.TAG'), ('anchored-rustc-info', '.rustc_info.json')):
+        bdir = cache / 'builds' / slug
+        make(bdir / 'target-kache' / marker, age=OLD)
+        make(bdir / 'target-kache/debug/deps/old.rlib', age=OLD)
+        backdate(bdir, age=OLD)
+        touch(bdir / 'target-kache/debug/deps', NOW)
+        touch(bdir / 'target-kache', NOW)
+
+    # R2-I1 regression: non-Cargo builds/spec-draft/target-model/layers (fresh dirs + 30-day-old file,
+    # NO CACHEDIR.TAG and NO .rustc_info.json) MUST stay protected in BOTH scan() and scan_fd()!
+    spec_layers = cache / 'builds/spec-draft/target-model/layers'
+    make(spec_layers / 'weights.safetensors', age=OLD)
+    backdate(cache / 'builds/spec-draft', age=OLD)
+    touch(spec_layers, NOW)
+    touch(cache / 'builds/spec-draft/target-model', NOW)
+
+    # Non-Cargo target-sym-marker with symlink CACHEDIR.TAG decoy (no symlink escape) -> PROTECTED.
+    sym_decoy_target = cache / 'builds/spec-sym-decoy/target-model'
+    make(sym_decoy_target / 'layers/old.bin', age=OLD)
+    backdate(cache / 'builds/spec-sym-decoy', age=OLD)
+    sym_marker = sym_decoy_target / 'CACHEDIR.TAG'
+    sym_marker.symlink_to(cache / 'builds/idle/target/CACHEDIR.TAG')
+    touch(sym_marker, OLD)
+    touch(sym_decoy_target / 'layers', NOW)
+    touch(sym_decoy_target, NOW)
+
+    # Brand-new directory populated with old-mtime files outside target*/ (cp -p / hardlink) -> PROTECTED.
+    seeded = cache / 'builds/seeded-from-old/assets'
+    make(seeded / 'preserved.bin', age=OLD)
+    touch(seeded, NOW)
+    touch(cache / 'builds/seeded-from-old', NOW)
+
+    # Old build root whose non-target* subdir has fresh dir mtime with old files -> PROTECTED.
+    sub_fresh = cache / 'builds/old-root-fresh-sub/assets'
+    make(sub_fresh / 'hardlinked.bin', age=OLD)
+    backdate(cache / 'builds/old-root-fresh-sub', age=OLD)
+    touch(sub_fresh, NOW)
+
+    # Brand-new EMPTY target-kache inside an older non-empty build (no marker files) -> PROTECTED.
+    make(cache / 'builds/old-with-empty-target/README.md', age=OLD)
+    backdate(cache / 'builds/old-with-empty-target', age=OLD)
+    empty_tk = cache / 'builds/old-with-empty-target/target-kache/debug'
+    empty_tk.mkdir(parents=True)
+    touch(empty_tk, NOW)
+    touch(cache / 'builds/old-with-empty-target/target-kache', NOW)
+    touch(cache / 'builds/old-with-empty-target', OLD)
+
+    # Brand-new EMPTY standalone target-cpu-gate-kache (no marker files) -> PROTECTED.
+    standalone_empty_tk = cache / 'builds/active/head/target-cpu-gate-kache'
+    standalone_empty_tk.mkdir(parents=True)
+    touch(standalone_empty_tk, NOW)
+
+    # Freshly created empty non-target directory tree -> PROTECTED.
+    fresh_empty = cache / 'builds/empty-fresh/sub'
+    fresh_empty.mkdir(parents=True)
+    touch(fresh_empty, NOW)
+    touch(cache / 'builds/empty-fresh', NOW)
+
+    # Old empty directory tree -> selectable.
+    old_empty = cache / 'builds/empty-old/sub'
+    old_empty.mkdir(parents=True)
+    backdate(cache / 'builds/empty-old', age=OLD)
+
+    selected, _ = chosen(cache)
+    assert 'builds/idle' in selected
+    assert 'builds/active/head/target-cpu-gate' in selected
+    assert 'builds/anchored-tag' in selected
+    assert 'builds/anchored-rustc-info' in selected
+    assert 'builds/empty-old' in selected
+    assert 'builds/spec-draft' not in selected
+    assert 'builds/spec-sym-decoy' not in selected
+    assert 'builds/seeded-from-old' not in selected
+    assert 'builds/old-root-fresh-sub' not in selected
+    assert 'builds/old-with-empty-target' not in selected
+    assert 'builds/active/head/target-cpu-gate-kache' not in selected
+    assert 'builds/empty-fresh' not in selected
+
+    # Direct scan() and scan_fd() parity on builds/spec-draft, builds/spec-draft/target-model,
+    # builds/spec-sym-decoy, and both anchored Cargo target-kache/ variants!
+    cutoff = NOW - 86400
+    for probe_path, expect_recent in (
+        (cache / 'builds/spec-draft', True),
+        (cache / 'builds/spec-draft/target-model', True),
+        (cache / 'builds/spec-sym-decoy', True),
+        (cache / 'builds/anchored-tag', False),
+        (cache / 'builds/anchored-tag/target-kache', False),
+        (cache / 'builds/anchored-rustc-info', False),
+        (cache / 'builds/anchored-rustc-info/target-kache', False),
+    ):
+        cand_path = gc.Candidate(probe_path, 'build')
+        gc.scan(cand_path, cutoff)
+        assert (cand_path.newest >= cutoff) is expect_recent, (probe_path, 'scan', cand_path.newest)
+        fd = os.open(probe_path, gc._DIR_OPEN_FLAGS)
+        try:
+            cand_fd = gc.Candidate(probe_path, 'build')
+            gc.scan_fd(cand_fd, cutoff, target_fd=fd, target_stat=os.fstat(fd))
+        finally:
+            os.close(fd)
+        assert (cand_fd.newest >= cutoff) is expect_recent, (probe_path, 'scan_fd', cand_fd.newest)
+
+    # Fresh dir mtime on the build root itself (outside target/) -> PROTECTED.
+    touch(cache / 'builds/idle', NOW)
     selected, _ = chosen(cache)
     assert 'builds/idle' not in selected
+    touch(cache / 'builds/idle', OLD)
+
+    # Freshly modified regular file inside builds/idle/target -> PROTECTED.
+    touch(cache / 'builds/idle/target/debug/big.rlib', NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' not in selected
+
+    # Backdate regular file again and add a fresh symlink (even dangling) inside target/ -> PROTECTED.
+    backdate(cache / 'builds/idle', age=OLD)
+    fresh_link = cache / 'builds/idle/target/latest-link'
+    fresh_link.symlink_to('/nonexistent/target')
+    touch(fresh_link, NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' not in selected
+
+    # Old symlink inside anchored target/ + fresh target/ dir mtime bump -> selectable.
+    touch(fresh_link, OLD)
+    touch(cache / 'builds/idle/target', NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' in selected
 
 
 @pytest.mark.parametrize('mount, protected', [
     ('builds/idle', 'builds/idle'),                       # is the mount source
     ('builds/idle/target', 'builds/idle'),                # contains the mount source
-    ('builds', 'builds/idle'),                            # inside the mount source
+    ('builds', 'builds/idle'),                            # inside a running broad mount source
+    ('.', 'builds/idle'),                                 # cache root running broad mount
+    ('..', 'builds/idle'),                                # ancestor running broad mount
+    ('builds/active', 'builds/active/head/tmp'),          # inside a specific subdir mount source
     ('builds/active/head/tmp/pytest', 'builds/active/head/tmp'),
 ])
 def test_container_mount_sources_are_never_deleted(cache, mount, protected):
@@ -112,6 +260,345 @@ def test_container_mount_sources_are_never_deleted(cache, mount, protected):
     selected, kept = chosen(cache, env)
     assert protected not in selected
     assert 'mounted by a Docker container' in kept[protected]
+
+
+@pytest.mark.parametrize('broad_rel', ['builds', '.', '..'])
+def test_stopped_broad_container_mounts_relax_while_running_broad_mounts_protect(cache, broad_rel):
+    # #805: Broad mounts (caches/builds, caches, ancestor) relax ONLY for STOPPED containers
+    # (Environment.stopped_mounts); active mounts (Environment.mounts) ALWAYS keep blanket protection.
+    broad_path = gc.real(cache / broad_rel)
+
+    env_running = gc.Environment(mounts=[broad_path])
+    selected_run, kept_run = chosen(cache, env_running)
+    assert 'builds/idle' not in selected_run
+    assert 'mounted by a Docker container' in kept_run['builds/idle']
+
+    env_stopped = gc.Environment(stopped_mounts=[broad_path])
+    selected_stop, kept_stop = chosen(cache, env_stopped)
+    assert 'builds/idle' in selected_stop
+    assert 'builds/idle' not in kept_stop
+
+    # Specific subdir mount on a stopped container alongside the broad mount stays 100% protected.
+    env_stopped_both = gc.Environment(stopped_mounts=[broad_path, gc.real(cache / 'builds/idle/target')])
+    selected2, kept2 = chosen(cache, env_stopped_both)
+    assert 'builds/idle' not in selected2
+    assert 'mounted by a Docker container' in kept2['builds/idle']
+
+
+def _write_json_fake_docker(tmp_path, containers):
+    bin_dir = tmp_path / 'json_docker_bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_file = tmp_path / 'json_docker_state.json'
+    state_file.write_text(json.dumps(containers), encoding='utf-8')
+    docker = bin_dir / 'docker'
+    docker.write_text(
+        f'#!{sys.executable}\n'
+        'import json, sys\n'
+        f'containers = json.loads(open({str(state_file)!r}, encoding="utf-8").read())\n'
+        'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+        'if cmd == "ps":\n'
+        '    for c in containers:\n'
+        '        print(c["Id"])\n'
+        '    sys.exit(0)\n'
+        'if cmd == "inspect":\n'
+        '    print(json.dumps(containers))\n'
+        '    sys.exit(0)\n'
+        'sys.exit(1)\n',
+        encoding='utf-8',
+    )
+    docker.chmod(0o755)
+    return bin_dir, docker
+
+
+def _make_single_host_container(
+    cid, name, *, running, mounts, cmd=None, env=None, working_dir='',
+    paused=False, restarting=False, status=None,
+):
+    effective_status = (
+        status
+        if status is not None
+        else ('running' if running else ('paused' if paused else ('restarting' if restarting else 'exited')))
+    )
+    return {
+        'Id': cid,
+        'Name': '/' + name.lstrip('/'),
+        'Created': '2026-12-08T00:00:00Z',
+        'State': {
+            'Status': effective_status,
+            'Running': running,
+            'Paused': paused,
+            'Restarting': restarting,
+            'StartedAt': '2026-12-08T00:00:00Z',
+            'FinishedAt': '0001-01-01T00:00:00Z' if (running or effective_status == 'created') else '2026-12-08T01:00:00Z',
+        },
+        'Config': {
+            'Entrypoint': ['/usr/local/bin/entrypoint'],
+            'Cmd': cmd if cmd is not None else ['sleep', 'infinity'],
+            'Env': env or [],
+            'WorkingDir': working_dir,
+        },
+        'Mounts': [{'Type': 'bind', 'Source': str(src), 'Destination': dst} for src, dst in mounts],
+    }
+
+
+def test_single_host_running_broad_mount_protects_workdir_relative_env_exec_and_cache_root(cache, tmp_path):
+    """#805 B1/B2/I2: Single-host scheduled path (`cache-gc --days 1`) MUST keep blanket protection for
+    RUNNING broad-mount containers (WorkingDir, relative args, env-computed paths, docker exec, paused,
+    and stopped-listed-before-running dedupe), even when all files are old."""
+    for name in ('live-via-workdir', 'live-rel', 'live-exec-only'):
+        make(cache / f'builds/{name}/target/debug/x.rlib', age=OLD)
+        backdate(cache / f'builds/{name}', age=OLD)
+
+    # Case 1: Running containers mounting caches/builds using WorkingDir, relative args, or sleep+exec,
+    # plus a STOPPED broad-mount container listed FIRST to verify dedupe never masks the running one.
+    containers_builds = [
+        _make_single_host_container(
+            '0' * 64, 'stopped-broad-first', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            cmd=['sleep', '1'],
+        ),
+        _make_single_host_container(
+            '1' * 64, 'running-workdir', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target/live-via-workdir',
+            cmd=['cargo', 'test'],
+        ),
+        _make_single_host_container(
+            '2' * 64, 'running-rel', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target',
+            cmd=['python3', 'run.py', '--out', 'live-rel/out'],
+        ),
+        _make_single_host_container(
+            '3' * 64, 'running-exec-only', running=True,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            cmd=['sleep', 'infinity'],
+        ),
+    ]
+    bin_dir, _ = _write_json_fake_docker(tmp_path / 'case1', containers_builds)
+    res = run_script(cache, '--days', '1', path=f'{bin_dir}:{os.environ["PATH"]}')
+    assert res.returncode == 0, res.stderr
+    for survived in ('builds/idle', 'builds/live-via-workdir', 'builds/live-rel', 'builds/live-exec-only'):
+        assert (cache / survived).exists(), f'{survived} was wrongly deleted under running broad mount'
+
+    # Case 2: Running container mounting whole cache_root (/caches) with env-computed path protects
+    # BOTH builds/* AND wip-run/* under single-host `cache-gc --days 1`.
+    make(cache / 'wip-run/live-env-slot/serve-default/bin/cuteafd', age=OLD)
+    backdate(cache / 'wip-run/live-env-slot', age=OLD)
+    containers_root = [
+        _make_single_host_container(
+            '4' * 64, 'running-cache-root', running=True,
+            mounts=[(cache, '/caches')],
+            env=['CUTEAFD_CACHE_ROOT=/caches'],
+            cmd=['sh', '-c', 'cd "$CUTEAFD_CACHE_ROOT/wip-run/$SLUG" && sleep infinity'],
+        ),
+    ]
+    bin_dir2, _ = _write_json_fake_docker(tmp_path / 'case2', containers_root)
+    res2 = run_script(cache, '--days', '1', path=f'{bin_dir2}:{os.environ["PATH"]}')
+    assert res2.returncode == 0, res2.stderr
+    assert (cache / 'builds/idle').exists()
+    assert (cache / 'wip-run/live-env-slot/serve-default/bin/cuteafd').exists()
+
+    # Case 3: Paused, restarting, or created container with broad mount also fails closed (blanket-protected).
+    for label, flags in (
+        ('paused', {'paused': True}),
+        ('restarting', {'restarting': True}),
+        ('created', {'status': 'created'}),
+    ):
+        c_state = _make_single_host_container(
+            '5' * 64, f'{label}-broad', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            **flags,
+        )
+        _, dk_bin = _write_json_fake_docker(tmp_path / f'case3_{label}', [c_state])
+        env_state, _, _ = gc.gather(cache, docker_bin=str(dk_bin))
+        selected_s, kept_s = chosen(cache, env_state)
+        assert 'builds/idle' not in selected_s
+        assert 'mounted by a Docker container' in kept_s['builds/idle']
+
+
+def test_single_host_collect_rechecks_docker_and_proc_before_each_delete(tmp_path, monkeypatch, capsys):
+    """#805 R2-I2 + R2-N1 + R2-N2: Single-host collect() MUST recheck Docker and candidate-scoped /proc
+    immediately before EVERY deletion (well under 60s), and gather()/collect() accept an explicit
+    docker_inspector seam without production monkeypatch checks."""
+    # Case 1: Stopped broad-mount container transitions to RUNNING mid-collect() (< 1s after gather())
+    # right after aaa_first is deleted -> bbb_started_broad MUST be kept!
+    root1 = tmp_path / 'race_docker_start'
+    for slug in ('aaa_first', 'bbb_started_broad'):
+        make(root1 / f'builds/{slug}/target/a.rlib', age=OLD)
+        backdate(root1 / f'builds/{slug}', age=OLD)
+
+    state_file_1 = tmp_path / 'dk_race1/json_docker_state.json'
+    c_stopped_broad = _make_single_host_container(
+        '1' * 64, 'stopped-then-started', running=False,
+        mounts=[(root1 / 'builds', '/opt/cuteafd-target')],
+        cmd=['sleep', 'infinity'],
+    )
+    _, dk_bin_1 = _write_json_fake_docker(tmp_path / 'dk_race1', [c_stopped_broad])
+    assert state_file_1.is_file()
+
+    real_remove_opened = gc._remove_opened_entry
+
+    def start_broad_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first':
+            c_running = _make_single_host_container(
+                '1' * 64, 'stopped-then-started', running=True,
+                mounts=[(root1 / 'builds', '/opt/cuteafd-target')],
+                cmd=['sleep', 'infinity'],
+            )
+            state_file_1.write_text(json.dumps([c_running]), encoding='utf-8')
+
+    args = type('Args', (), {'days': 1.0, 'dry_run': False, 'no_docker_prune': True})()
+    fds_before = len(os.listdir('/proc/self/fd'))
+    with monkeypatch.context() as mp:
+        mp.setattr(gc, '_remove_opened_entry', start_broad_after_first)
+        assert gc.collect(root1, args, docker_bin=str(dk_bin_1)) == 0
+    assert len(os.listdir('/proc/self/fd')) == fds_before
+    out1 = capsys.readouterr().out
+    assert not (root1 / 'builds/aaa_first').exists()
+    assert (root1 / 'builds/bbb_started_broad/target/a.rlib').is_file()
+    assert 'mounted by a Docker container' in out1
+
+    # Case 2: Mid-collect() (well under 60s):
+    #   - a new running container mounts bbb_mounted_mid
+    #   - a new host process chdirs into ccc_proc_cwd_mid
+    #   - a new host process opens a file inside ddd_proc_fd_mid
+    #   - a new `created` broad-mount container appears right before eee_created_broad
+    # All four MUST survive while aaa_first IS deleted!
+    root2 = tmp_path / 'race_docker_and_proc'
+    for slug in ('aaa_first', 'bbb_mounted_mid', 'ccc_proc_cwd_mid', 'ddd_proc_fd_mid', 'eee_created_broad'):
+        make(root2 / f'builds/{slug}/blob', age=OLD)
+        backdate(root2 / f'builds/{slug}', age=OLD)
+
+    state_file_2 = tmp_path / 'dk_race2/json_docker_state.json'
+    _, dk_bin_2 = _write_json_fake_docker(tmp_path / 'dk_race2', [])
+    procs: list[subprocess.Popen] = []
+
+    def spawn_ready(script: str, *extra_args: str, cwd: Path | None = None) -> subprocess.Popen:
+        ready = tmp_path / f'ready_{len(procs)}'
+        p = subprocess.Popen(
+            [sys.executable, '-c', script, str(ready), *extra_args],
+            cwd=str(cwd) if cwd is not None else None,
+        )
+        procs.append(p)
+        deadline = time.monotonic() + 15.0
+        while not ready.exists():
+            assert time.monotonic() < deadline and p.poll() is None
+            time.sleep(0.02)
+        return p
+
+    recheck_calls = {'n': 0}
+
+    def inject_races_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first':
+            c_new_mount = _make_single_host_container(
+                '2' * 64, 'mid-mounted-slot', running=True,
+                mounts=[(root2 / 'builds/bbb_mounted_mid', '/slot')],
+                cmd=['sleep', 'infinity'],
+            )
+            state_file_2.write_text(json.dumps([c_new_mount]), encoding='utf-8')
+            spawn_ready(
+                'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text("ok"); time.sleep(60)',
+                cwd=root2 / 'builds/ccc_proc_cwd_mid',
+            )
+            spawn_ready(
+                'import pathlib, sys, time; f = open(sys.argv[2], "rb"); '
+                'pathlib.Path(sys.argv[1]).write_text("ok"); time.sleep(60)',
+                str(root2 / 'builds/ddd_proc_fd_mid/blob'),
+            )
+
+    def inject_created_on_fifth_inspect(root_arg, *, docker_bin='docker'):
+        recheck_calls['n'] += 1
+        # Call 1 = gather(), Call 2 = aaa_first, Call 3 = bbb_mounted_mid, Call 4 = ccc_proc_cwd_mid,
+        # Call 5 = ddd_proc_fd_mid, Call 6 = eee_created_broad -> add `created` broad-mount container!
+        if recheck_calls['n'] == 6:
+            c_created = _make_single_host_container(
+                '3' * 64, 'mid-created-broad', running=False, status='created',
+                mounts=[(root2 / 'builds', '/opt/cuteafd-target')],
+                cmd=['sleep', 'infinity'],
+            )
+            state_file_2.write_text(json.dumps([c_created]), encoding='utf-8')
+        return gc._gather_single_host_docker(root_arg, docker_bin=docker_bin)
+
+    fds_before_2 = len(os.listdir('/proc/self/fd'))
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(gc, '_remove_opened_entry', inject_races_after_first)
+            rc2 = gc.collect(
+                root2, args, docker_bin=str(dk_bin_2),
+                docker_inspector=inject_created_on_fifth_inspect,
+            )
+        assert rc2 == 0
+    finally:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            p.wait(timeout=5)
+    assert len(os.listdir('/proc/self/fd')) == fds_before_2
+    out2 = capsys.readouterr().out
+    assert not (root2 / 'builds/aaa_first').exists()
+    assert (root2 / 'builds/bbb_mounted_mid/blob').is_file()
+    assert (root2 / 'builds/ccc_proc_cwd_mid/blob').is_file()
+    assert (root2 / 'builds/ddd_proc_fd_mid/blob').is_file()
+    assert (root2 / 'builds/eee_created_broad/blob').is_file()
+    assert 'bbb_mounted_mid: mounted by a Docker container' in out2
+    assert 'ccc_proc_cwd_mid: in use by a process' in out2
+    assert 'ddd_proc_fd_mid: in use by a process' in out2
+    assert 'eee_created_broad: mounted by a Docker container' in out2
+
+    # Case 3 (R2-N2): Explicit docker_inspector seam in gather() works without monkeypatching globals.
+    seen_calls: list[tuple[Path, str]] = []
+
+    def custom_inspector(r, *, docker_bin='docker'):
+        seen_calls.append((Path(r), docker_bin))
+        return [gc.real(root2 / 'builds/bbb_mounted_mid')], [], []
+
+    env_custom, _, _ = gc.gather(root2, docker_bin='custom-dk', docker_inspector=custom_inspector)
+    assert seen_calls == [(root2, 'custom-dk')]
+    assert env_custom is not None and env_custom.mounts == [gc.real(root2 / 'builds/bbb_mounted_mid')]
+
+
+def test_single_host_stopped_broad_mount_relaxes_unrelated_while_keeping_refs_and_specific_mounts(cache, tmp_path):
+    """#805 B1/N3: A STOPPED container with a broad mount in single-host `cache-gc --days 1` does NOT
+    blanket-protect unrelated idle builds, while keeping WorkingDir, relative args, env, `/` dst,
+    nested broad mounts, and specific mounts protected."""
+    for name in ('stopped-wd', 'stopped-rel', 'stopped-env', 'stopped-root-dst', 'stopped-spec'):
+        make(cache / f'builds/{name}/target/debug/a.rlib', age=OLD)
+        backdate(cache / f'builds/{name}', age=OLD)
+
+    containers = [
+        _make_single_host_container(
+            'a' * 64, 'stopped-broad-wd-rel-env', running=False,
+            mounts=[
+                (cache.parent, '/workspace'),
+                (cache / 'builds', '/workspace/opt/cuteafd-target/'),
+                (cache / 'builds/stopped-spec/target', '/spec/target'),
+            ],
+            working_dir='/workspace/opt/cuteafd-target',
+            cmd=['python3', 'run.py', '--out=stopped-rel/out'],
+            env=['CARGO_TARGET_DIR=/workspace/opt/cuteafd-target/stopped-env'],
+        ),
+        _make_single_host_container(
+            'b' * 64, 'stopped-broad-wd-only', running=False,
+            mounts=[(cache / 'builds', '/opt/cuteafd-target')],
+            working_dir='/opt/cuteafd-target/stopped-wd',
+            cmd=['cargo', 'test'],
+        ),
+        _make_single_host_container(
+            'c' * 64, 'stopped-broad-root-dst', running=False,
+            mounts=[(cache / 'builds', '/')],
+            working_dir='/stopped-root-dst',
+            cmd=['cargo', 'test'],
+        ),
+    ]
+    bin_dir, _ = _write_json_fake_docker(tmp_path / 'stopped_sh', containers)
+    res = run_script(cache, '--days', '1', path=f'{bin_dir}:{os.environ["PATH"]}')
+    assert res.returncode == 0, res.stderr
+    assert not (cache / 'builds/idle').exists()
+    for kept_name in ('stopped-wd', 'stopped-rel', 'stopped-env', 'stopped-root-dst', 'stopped-spec'):
+        assert (cache / f'builds/{kept_name}/target/debug/a.rlib').exists(), kept_name
 
 
 def test_unrelated_mount_does_not_protect(cache):
@@ -372,7 +859,7 @@ def test_utc_expiry_warning_grace_boundaries_and_max_ttl(cache, monkeypatch):
     t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
     backdate(cache / 'builds/idle', age=t_grace_last.timestamp() - 30 * 86400)
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
     args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
@@ -437,7 +924,7 @@ def test_mid_run_manifest_reread_honors_new_pin_and_aborts_on_corruption(tmp_pat
     backdate(root1 / 'builds/bbb')
     future = (utc_today() + dt.timedelta(days=10)).isoformat()
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
     real_remove = gc.remove
@@ -526,7 +1013,7 @@ def test_expired_pin_skips_symlink_resolution_while_grace_enforces_it(cache, tmp
     t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
     backdate(cache / 'builds/idle', age=t_grace_last.timestamp() - 30 * 86400)
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
     args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
@@ -597,7 +1084,7 @@ assert dt.datetime.fromtimestamp(t_grace.timestamp()).date() == dt.date(2026, 12
 t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
 
 # Fake Docker/PRs/proc for both modules.
-gc_mod.docker_mounts = lambda: []
+gc_mod._gather_single_host_docker = lambda root, *, docker_bin='docker': ([], [], [])
 gc_mod.process_paths = lambda r, ignore_own_cmdline=False: ([], 0)
 gc_mod.held_lock_inodes = lambda: set()
 prune_mod.GC.PLACEMENT_MIGRATION_FREEZE = False  # exercise legacy grace logic
@@ -648,7 +1135,7 @@ def test_mid_run_abort_preserves_error_count_and_prints_kept_entries(tmp_path, m
         {'path': 'builds/aaa_pinned', 'owner': 'agy', 'expires': future, 'reason': 'Pinned before abort'},
     ])
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -701,7 +1188,7 @@ def test_permission_error_and_eio_across_all_pin_commands_and_mid_run_reread(cac
         return orig_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'stat', fail_eio)
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
     args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
@@ -840,7 +1327,7 @@ def test_mid_run_toctou_symlink_swap_and_remove_containment_refuse_escape(tmp_pa
     backdate(root / 'builds/bbb_task/head')
     backdate(root / 'builds/bbb_task/base')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -908,7 +1395,7 @@ def test_post_validation_toctou_swap_inside_remove_blocked_by_dir_fd(tmp_path, m
     make(root / 'builds/task_subdir_swap/head/target-cpu-gate-release/sub/old')
     backdate(root / 'builds/task_subdir_swap/head')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -968,7 +1455,7 @@ def test_prune_empty_toctou_symlink_swap_on_wip_run_and_child_blocked_by_dir_fd(
     (root_a / 'wip-run').mkdir(parents=True)
     backdate(root_a / 'wip-run')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1084,7 +1571,7 @@ def test_search_only_0300_ancestor_and_owned_unreadable_dir_removal(tmp_path, mo
     make(root / 'builds/task_0300/head/tmp/old_blob')
     backdate(root / 'builds/task_0300/head')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1123,7 +1610,7 @@ def test_collect_candidate_replaced_with_new_real_dir_refuses_final_rmdir(tmp_pa
     make(root / 'builds/task_swap_real/head/tmp/old_blob')
     backdate(root / 'builds/task_swap_real/head')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1171,7 +1658,7 @@ def test_collect_root_replaced_mid_run_aborts_fail_closed(tmp_path, monkeypatch,
     make(root / 'builds/ccc_after_swap/blob')
     backdate(root / 'builds/ccc_after_swap')
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1241,7 +1728,7 @@ def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monke
     backdate(target_a, age=old_36h)
     make(lock_a, age=old_36h, size=0)
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1269,7 +1756,7 @@ def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monke
     assert (target_a / 'debug/a.rlib').is_file()
     assert 'locked by active cpu-gate (.target-cpu-gate-kache.lock)' in capsys.readouterr().out
 
-    # Case B: retry locked, refreshed mtime, and released lock AFTER plan() -> post-lock scan_fd sees 'used again'.
+    # Case B: retry locked, refreshed file mtime, and released lock AFTER plan() -> post-lock scan_fd sees 'used again'.
     root_b = tmp_path / 'race_refreshed'
     make(root_b / 'builds/aaa_first/blob', age=old_36h)
     backdate(root_b / 'builds/aaa_first', age=old_36h)
@@ -1286,7 +1773,7 @@ def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monke
             fd = os.open(lock_b, os.O_RDWR | os.O_CLOEXEC)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                touch(target_b, time.time())
+                touch(target_b / 'debug/b.rlib', time.time())
             finally:
                 os.close(fd)
 
@@ -1351,7 +1838,7 @@ def test_flock_rdwr_open_ro_fallback_and_fail_closed_on_ebadf_eopnotsupp(tmp_pat
     make(task_nested / 'head/.tmp.lock', age=old_36h, size=0)
     backdate(nested_tmp, age=old_36h)
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, '_gather_single_host_docker', _no_docker_inspector)
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
 
@@ -1521,7 +2008,10 @@ def test_single_host_prune_empty_preserves_empty_dirs_inside_kept_wip_layouts(tm
     digest_mounted_before = _release_wip_tree_digest(kept_mounted)
     digest_recent_before = _release_wip_tree_digest(kept_recent)
 
-    monkeypatch.setattr(gc, 'docker_mounts', lambda: [gc.real(kept_mounted)])
+    monkeypatch.setattr(
+        gc, '_gather_single_host_docker',
+        lambda root, *, docker_bin='docker': ([gc.real(kept_mounted)], [], []),
+    )
     monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
     monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
     seen_protected: list[Path] = []
