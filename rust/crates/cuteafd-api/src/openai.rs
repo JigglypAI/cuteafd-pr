@@ -1279,7 +1279,11 @@ fn build_shielded(
             let tool_names = if offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>() }
                 else { Vec::new() };
             let prompt = encoding.render_literals(&raw, thinking.enabled, &tool_names,
-                &mut |text| shield.literal(text, &profile.literal_tokens)).map_err(Rejection::bad)?;
+                &mut |text, json| if json {
+                    shield.literal_json(text, &profile.literal_tokens)
+                } else {
+                    shield.literal(text, &profile.literal_tokens)
+                }).map_err(Rejection::bad)?;
             let parser = ergo::ErgoOutputParser::with_stream_args(ergo::ErgoParserOptions {
                 thinking: thinking.enabled,
                 tools: offered.then(|| converted.conversation.tools.clone()),
@@ -1353,7 +1357,11 @@ fn build_shielded(
                     else { Vec::new() },
             };
             let prompt = if expanded_media_probe { String::new() } else {
-                encoding.render_literals(&raw, &options, &mut |text| shield.literal(text, &profile.literal_tokens))
+                encoding.render_literals(&raw, &options, &mut |text, json| if json {
+                    shield.literal_json(text, &profile.literal_tokens)
+                } else {
+                    shield.literal(text, &profile.literal_tokens)
+                })
                     .map_err(Rejection::bad)?
             };
             let parser = glm5::GlmOutputParser::with_stream_args(glm5::GlmParserOptions {

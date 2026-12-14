@@ -73,12 +73,15 @@ impl ErgoEncoding {
     }
 
     pub fn render(&self, body: &Value, thinking: bool, tool_names: &[String]) -> Result<String, String> {
-        self.render_literals(body, thinking, tool_names, &mut str::to_owned)
+        self.render_literals(body, thinking, tool_names, &mut |text, _| text.to_owned())
     }
 
     /// Keep caller literals distinct from the template's structural control tokens.
+    /// `literal(text, json)` uses non-whitespace JSON-safe shielding when `json` is
+    /// true (for inputs passed through `tojson` or JSON tool arguments) so
+    /// whitespace-only added tokens (`\n`, `\t` runs) remain escaped inside JSON strings.
     pub(crate) fn render_literals(&self, body: &Value, thinking: bool, tool_names: &[String],
-        literal: &mut impl FnMut(&str) -> String) -> Result<String, String> {
+        literal: &mut impl FnMut(&str, bool) -> String) -> Result<String, String> {
         let mut messages = body["messages"].as_array().ok_or("messages must be an array")?.clone();
         if messages.is_empty() { return Err("messages must not be empty".into()); }
         for message in &mut messages {
@@ -86,11 +89,11 @@ impl ErgoEncoding {
             for field in ["content", "reasoning_content"] {
                 if let Some(value) = object.get_mut(field) {
                     match value {
-                        Value::String(text) => *text = literal(text),
+                        Value::String(text) => *text = literal(text, false),
                         Value::Array(parts) => for part in parts {
-                            if let Value::String(text) = part { *text = literal(text); }
+                            if let Value::String(text) = part { *text = literal(text, false); }
                             else if part["type"] == "text" {
-                                if let Some(Value::String(text)) = part.get_mut("text") { *text = literal(text); }
+                                if let Some(Value::String(text)) = part.get_mut("text") { *text = literal(text, false); }
                             }
                         },
                         _ => {}
@@ -101,16 +104,16 @@ impl ErgoEncoding {
                 for call in calls.as_array_mut().ok_or("tool_calls must be an array")? {
                     let function = call.get_mut("function").and_then(Value::as_object_mut).ok_or("tool call function must be an object")?;
                     // Leave call ids untouched: the template reorders results by id.
-                    if let Some(Value::String(name)) = function.get_mut("name") { *name = literal(name); }
+                    if let Some(Value::String(name)) = function.get_mut("name") { *name = literal(name, true); }
                     if let Some(args) = function.get_mut("arguments") {
-                        // The template keeps JSON strings verbatim.
+                        // The template keeps JSON strings verbatim and serializes objects via `tojson`.
                         if let Value::String(text) = args {
                             if !text.is_empty() {
                                 let parsed: Value = serde_json::from_str(text).map_err(|e| format!("Ergo tool arguments: {e}"))?;
                                 if !parsed.is_object() { return Err("Ergo tool arguments must be a JSON object".into()); }
-                                *text = literal(text);
+                                *text = literal(text, true);
                             }
-                        } else if args.is_object() { shield_json(args, literal); }
+                        } else if args.is_object() { shield_json(args, &mut |text| literal(text, true)); }
                         else if !args.is_null() { return Err("Ergo tool arguments must be a JSON object".into()); }
                     }
                 }
@@ -119,7 +122,7 @@ impl ErgoEncoding {
         let mut tools: Vec<_> = body["tools"].as_array().into_iter().flatten().filter(|tool| {
             tool["function"]["name"].as_str().is_some_and(|name| tool_names.iter().any(|n| n == name))
         }).cloned().collect();
-        for tool in &mut tools { shield_json(tool, literal); }
+        for tool in &mut tools { shield_json(tool, &mut |text| literal(text, true)); }
         self.template.render(&json!({"messages": messages, "tools": tools,
             "enable_thinking": thinking, "add_generation_prompt": true}))
             .map_err(|error| format!("Ergo chat template: {error:#}"))

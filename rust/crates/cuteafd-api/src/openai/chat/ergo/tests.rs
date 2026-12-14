@@ -273,3 +273,56 @@ fn stream_args_handles_undeclared_names_and_truncated_calls_safely() {
         }
     }
 }
+
+#[test]
+fn multiline_tool_descriptions_and_whitespace_added_tokens_keep_valid_json() {
+    let encoding = Arc::new(encoding());
+    let mut profile = ModelProfile::new("ergo-test", ModelEncoding::Ergo(encoding.clone()));
+    profile.literal_tokens = Arc::new(cuteafd_loader::LiteralTokens::new(
+        ["\n", "\n\n", "\t", "\t\t", TURN, THINK, THINK_CLOSE, CALL, CALL_CLOSE, END, EOS]
+            .into_iter()
+            .map(str::to_owned),
+    ));
+    let body = json!({
+        "model": "ergo-test",
+        "enable_thinking": false,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "First line.\nSecond line.\n\n\t\tIndented <ctrl4>",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Param line 1\nParam line 2",
+                            "enum": ["a\nb", "c\t\td"],
+                            "default": "a\nb"
+                        }
+                    }
+                }
+            }
+        }],
+        "messages": [{"role": "user", "content": "Look up."}]
+    });
+    let expected = encoding.render(&body, false, &["lookup".to_owned()]).unwrap();
+    let built = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(built.prompt(), expected);
+    let json_block = built
+        .prompt()
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map(|(block, _)| block)
+        .expect("Ergo tool JSON fence");
+    let parsed: Value = serde_json::from_str(json_block).expect("tool definition must be valid JSON");
+    assert_eq!(
+        parsed[0]["function"]["description"],
+        "First line.\nSecond line.\n\n\t\tIndented <ctrl4>"
+    );
+    assert_eq!(
+        built.literal_spans().iter().map(|r| &built.prompt()[r.clone()]).collect::<Vec<_>>(),
+        vec!["<ctrl4>"]
+    );
+}

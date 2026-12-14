@@ -89,10 +89,10 @@ impl Shield {
         marker
     }
 
-    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
+    fn replace_spans(&mut self, text: &mut String, spans: LiteralSpans) -> bool {
         let mut start = 0;
         let mut out = String::new();
-        for span in tokens.spans(text, media_only) {
+        for span in spans {
             out.push_str(&text[start..span.start]);
             let marker = self.marker(&text[span.clone()]);
             out.push_str(&marker);
@@ -105,6 +105,19 @@ impl Shield {
         } else {
             false
         }
+    }
+
+    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
+        let spans = tokens.spans(text, media_only);
+        self.replace_spans(text, spans)
+    }
+
+    /// Shield a string that will pass through JSON serialization (`tojson` /
+    /// `serde_json`), excluding whitespace-only added tokens so `\n` and `\t`
+    /// remain JSON-escaped instead of restoring raw whitespace inside strings.
+    fn text_json(&mut self, text: &mut String, tokens: &LiteralTokens) -> bool {
+        let spans = tokens.json_spans(text);
+        self.replace_spans(text, spans)
     }
 
     fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, media_only: bool) -> bool {
@@ -131,6 +144,30 @@ impl Shield {
         }
     }
 
+    fn json_value(&mut self, value: &mut Value, tokens: &LiteralTokens) -> bool {
+        match value {
+            Value::String(text) => self.text_json(text, tokens),
+            Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= self.json_value(item, tokens);
+                }
+                changed
+            }
+            Value::Object(fields) => {
+                let mut changed = false;
+                let old = std::mem::take(fields);
+                for (mut key, mut value) in old {
+                    changed |= self.text_json(&mut key, tokens);
+                    changed |= self.json_value(&mut value, tokens);
+                    fields.insert(key, value);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
     /// Decode JSON tool-call arguments before shielding so `\u`-escaped control
     /// or media spellings cannot materialize when a template decodes them.
     /// Double-encoded JSON object decoding is scoped strictly to DeepSeek V4.1
@@ -147,10 +184,10 @@ impl Shield {
         let changed = match &mut args {
             Value::String(inner) => match mode {
                 JsonArgMode::ObjectOnly => return,
-                JsonArgMode::StringAndObject => self.text(inner, tokens, false),
+                JsonArgMode::StringAndObject => self.text_json(inner, tokens),
                 JsonArgMode::DoubleEncodedObject => match serde_json::from_str::<Value>(inner) {
                     Ok(mut object @ Value::Object(_)) => {
-                        let changed = self.value(&mut object, tokens, false);
+                        let changed = self.json_value(&mut object, tokens);
                         if changed {
                             *inner = object.to_string();
                         }
@@ -159,7 +196,7 @@ impl Shield {
                     _ => return,
                 },
             },
-            _ => self.value(&mut args, tokens, false),
+            _ => self.json_value(&mut args, tokens),
         };
         if changed {
             *text = args.to_string();
@@ -184,8 +221,8 @@ impl Shield {
                         self.value(&mut value, tokens, assistant);
                         fields.insert(key, value);
                     } else {
-                        self.text(&mut key, tokens, false);
-                        self.value(&mut value, tokens, false);
+                        self.text_json(&mut key, tokens);
+                        self.json_value(&mut value, tokens);
                         fields.insert(key, value);
                     }
                 }
@@ -201,11 +238,19 @@ impl Shield {
         text
     }
 
+    /// Shield a string that will be JSON-serialized (`tojson` / `serde_json`),
+    /// leaving whitespace-only added tokens untouched so JSON escaping remains valid.
+    pub(super) fn literal_json(&mut self, text: &str, tokens: &LiteralTokens) -> String {
+        let mut text = text.to_owned();
+        self.text_json(&mut text, tokens);
+        text
+    }
+
     /// Shield tool schemas on a prompt-rendering copy only, after validation,
     /// `ToolConstraints`, and output parsers have captured the original schemas.
     pub(super) fn tools(&mut self, body: &mut Value, tokens: &LiteralTokens) {
         if let Some(tools) = body.get_mut("tools") {
-            self.value(tools, tokens, false);
+            self.json_value(tools, tokens);
         }
     }
 
@@ -217,11 +262,11 @@ impl Shield {
         tokens: &LiteralTokens,
     ) {
         for tool in tools {
-            self.text(&mut tool.name, tokens, false);
+            self.text_json(&mut tool.name, tokens);
             if let Some(description) = tool.description.as_mut() {
-                self.text(description, tokens, false);
+                self.text_json(description, tokens);
             }
-            self.value(&mut tool.parameters, tokens, false);
+            self.json_value(&mut tool.parameters, tokens);
         }
     }
 
@@ -229,7 +274,7 @@ impl Shield {
     /// constraints and response validators have captured the original schema.
     pub(super) fn response_format(&mut self, format: &mut Option<Value>, tokens: &LiteralTokens) {
         if let Some(format) = format {
-            self.value(format, tokens, false);
+            self.json_value(format, tokens);
         }
     }
 
@@ -281,7 +326,7 @@ impl Shield {
                         self.shield_json_argument(text, tokens, arg_mode);
                     }
                 }
-                self.value(calls, tokens, false);
+                self.json_value(calls, tokens);
             }
             for field in ["name", "tool_call_id"] {
                 if let Some(value) = message.get_mut(field) {
@@ -2301,6 +2346,299 @@ mod tests {
                     count_token(&base_c_ids, primary_id) + 1,
                     "{}: assistant content must preserve deliberate control-token identity for {primary}",
                     case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_only_added_tokens_do_not_corrupt_json_across_shield_families() {
+        use crate::openai::chat::{ergo, ling3, mistral};
+        let extra = ["\n", "\n\n", "\t", "\t\t", "   ", "<ctrl100>", "<ctrl4>", "</s>", "<|role_end|>", "｜DSML｜"];
+        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
+        let dir = {
+            let mut vocab = serde_json::Map::new();
+            let mut next = 256;
+            for byte in 0..=255u32 {
+                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
+                    char::from_u32(byte).unwrap()
+                } else {
+                    next += 1;
+                    char::from_u32(next - 1).unwrap()
+                };
+                vocab.insert(c.to_string(), json!(byte));
+            }
+            let added: Vec<_> = all_markers
+                .iter()
+                .enumerate()
+                .map(|(i, spelling)| {
+                    json!({"id": 256 + i, "content": spelling, "single_word": false,
+                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+                })
+                .collect();
+            let value = json!({"version":"1.0","added_tokens":added,
+                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
+            dir
+        };
+        let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let id_of = |spelling: &str| {
+            256 + all_markers
+                .iter()
+                .position(|&s| s == spelling)
+                .unwrap() as u32
+        };
+
+        let cases: Vec<(ModelProfile, &str)> = vec![
+            (
+                ModelProfile::new("ergo", ModelEncoding::Ergo(Arc::new(ergo::fixtures::encoding()))),
+                "<ctrl4>",
+            ),
+            (
+                ModelProfile::new("ling3", ModelEncoding::Ling3(Arc::new(ling3::tests::encoding()))),
+                "<|role_end|>",
+            ),
+            (
+                ModelProfile::new("mistral", ModelEncoding::Mistral(Arc::new(mistral::fixtures::encoding()))),
+                "</s>",
+            ),
+            (
+                ModelProfile::new(
+                    "glm",
+                    ModelEncoding::Glm(Arc::new(
+                        glm5::GlmEncoding::new(
+                            include_str!("fixtures/glm53_flash.jinja"),
+                            glm5::GlmTokenIds::glm5(),
+                        )
+                        .unwrap(),
+                    )),
+                ),
+                "<|user|>",
+            ),
+            (ModelProfile::default(), "<｜User｜>"),
+        ];
+
+        for (base_profile, ctrl) in cases {
+            let shielded = base_profile.clone().with_tokenizer(dir.path()).unwrap();
+            let mut unshielded = base_profile.clone();
+            unshielded.literal_tokens = Arc::new(LiteralTokens::new([]));
+
+            let desc = format!("First line.\nSecond line.\n\n\tIndented\t\t{ctrl}");
+            let body = json!({
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": desc,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": "string",
+                                    "description": "Line 1\n\nLine 2\t\tTabbed",
+                                    "enum": ["a\nb", "c\t\td"],
+                                    "default": "a\nb"
+                                }
+                            }
+                        }
+                    }
+                }],
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\n  \"mode\": \"a\\nb\"\n}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                    {"role": "user", "content": "next"}
+                ]
+            });
+
+            let got = render(&shielded, body.clone());
+            let expected = render(&unshielded, body);
+            assert_eq!(
+                got.prompt, expected.prompt,
+                "{}: whitespace-only added tokens altered rendered JSON prompt",
+                base_profile.id
+            );
+            assert!(
+                got.prompt.contains(r#"First line.\nSecond line.\n\n\tIndented\t\t"#),
+                "{}: escaped multi-line description missing from prompt: {}",
+                base_profile.id,
+                got.prompt
+            );
+            assert!(
+                got.prompt.contains(r#"["a\nb""#) || got.prompt.contains(r#""a\nb""#),
+                "{}: escaped enum/default missing from prompt: {}",
+                base_profile.id,
+                got.prompt
+            );
+            // Real control token inside the same multi-line description is still shielded.
+            let got_ids = tokenizer
+                .encode_prompt(&got.prompt, &got.literal_spans)
+                .unwrap();
+            let unshielded_ids = tokenizer.encode_ids(&expected.prompt).unwrap();
+            assert_eq!(
+                count_token(&got_ids, id_of(ctrl)) + 1,
+                count_token(&unshielded_ids, id_of(ctrl)),
+                "{}: control token {ctrl} inside multi-line JSON string was not shielded",
+                base_profile.id
+            );
+        }
+    }
+
+    #[test]
+    fn real_ergo_multiline_tool_schemas_render_valid_json_matching_checkpoint_template() {
+        use crate::openai::chat::ergo;
+        let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
+            eprintln!(
+                "SKIP real_ergo_multiline_tool_schemas_render_valid_json_matching_checkpoint_template: \
+                 CUTEAFD_DEPLOYMENT_TEST_HF_HOME is unset"
+            );
+            return;
+        };
+        let hub = std::path::PathBuf::from(hf_home).join("hub");
+        let snapshots = [
+            "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
+            "models--Amazon-FMR--Ergo-bf16/snapshots/f47e685ec4b5095a0880e05cc514a4026859f9ed",
+        ];
+        for rel in snapshots {
+            let snap = hub.join(rel);
+            assert!(snap.is_dir(), "missing Ergo snapshot {}", snap.display());
+            let tok = LoadedTokenizer::from_snapshot(&snap).unwrap();
+            let encoding = Arc::new(ergo::ErgoEncoding::from_snapshot(&snap).unwrap());
+            let profile = ModelProfile::new("Amazon-FMR/Ergo", ModelEncoding::Ergo(encoding.clone()))
+                .with_tokenizer(&snap)
+                .unwrap();
+
+            // 1. Multi-line tool description, parameter description, enum, and default
+            //    without any control spelling must match checkpoint template byte-for-byte
+            //    and encode bit-for-bit identically to the unshielded checkpoint prompt.
+            let plain_desc = "First line.\nSecond line.\n\n\tIndented\n\t\tDouble tabbed";
+            let plain_body = json!({
+                "model": "Amazon-FMR/Ergo",
+                "enable_thinking": false,
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": plain_desc,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": "string",
+                                    "description": "Choose:\n- fast\n\t\t- thorough",
+                                    "enum": ["line1\nline2", "tab1\t\ttab2"],
+                                    "default": "line1\n\nline2\tIndented"
+                                }
+                            },
+                            "required": ["mode"]
+                        }
+                    }
+                }],
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let reference = encoding
+                .render(&plain_body, false, &["lookup".to_owned()])
+                .unwrap();
+            let built = render(&profile, plain_body);
+            assert_eq!(
+                built.prompt, reference,
+                "{rel}: shielded Ergo prompt diverged from checkpoint template"
+            );
+            let json_block = built
+                .prompt
+                .split_once("```json\n")
+                .and_then(|(_, rest)| rest.split_once("\n```"))
+                .map(|(block, _)| block)
+                .expect("Ergo tool definition JSON fence");
+            let parsed: Value = serde_json::from_str(json_block).unwrap_or_else(|err| {
+                panic!("{rel}: rendered Ergo tool JSON is invalid ({err}):\n{json_block}")
+            });
+            assert_eq!(parsed[0]["function"]["description"], plain_desc);
+            assert_eq!(
+                parsed[0]["function"]["parameters"]["properties"]["mode"]["enum"],
+                json!(["line1\nline2", "tab1\t\ttab2"])
+            );
+            assert_eq!(
+                parsed[0]["function"]["parameters"]["properties"]["mode"]["default"],
+                "line1\n\nline2\tIndented"
+            );
+            assert!(
+                built
+                    .prompt
+                    .contains(r#""description":"First line.\nSecond line.\n\n\tIndented\n\t\tDouble tabbed""#),
+                "{rel}: expected JSON-escaped newlines/tabs in prompt: {}",
+                built.prompt
+            );
+            assert_eq!(
+                tok.encode_prompt(&built.prompt, &built.literal_spans)
+                    .unwrap(),
+                tok.encode_ids(&reference).unwrap(),
+                "{rel}: plain multi-line Ergo prompt token IDs diverged from checkpoint"
+            );
+
+            // 2. Multi-line tool schema ALSO containing real Ergo control tokens must
+            //    still produce 100% valid JSON matching the checkpoint template verbatim
+            //    while shielding `<ctrl4>`, `<ctrl100>`, and `<eos>` from tokenizing as controls.
+            let ctrl_desc = "First line.\nSecond line <ctrl4>.\n\n\t\tEnd <ctrl100> <eos>";
+            let ctrl_body = json!({
+                "model": "Amazon-FMR/Ergo",
+                "enable_thinking": false,
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": ctrl_desc,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["a\nb<ctrl4>", "c\t\td"],
+                                    "default": "a\nb<ctrl4>"
+                                }
+                            }
+                        }
+                    }
+                }],
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let ctrl_reference = encoding
+                .render(&ctrl_body, false, &["lookup".to_owned()])
+                .unwrap();
+            let ctrl_built = render(&profile, ctrl_body);
+            assert_eq!(
+                ctrl_built.prompt, ctrl_reference,
+                "{rel}: Ergo multi-line + control token prompt diverged from checkpoint template"
+            );
+            let ctrl_block = ctrl_built
+                .prompt
+                .split_once("```json\n")
+                .and_then(|(_, rest)| rest.split_once("\n```"))
+                .map(|(block, _)| block)
+                .expect("Ergo tool definition JSON fence");
+            let ctrl_parsed: Value = serde_json::from_str(ctrl_block).unwrap_or_else(|err| {
+                panic!("{rel}: rendered Ergo ctrl tool JSON is invalid ({err}):\n{ctrl_block}")
+            });
+            assert_eq!(ctrl_parsed[0]["function"]["description"], ctrl_desc);
+
+            let plain_ids = tok
+                .encode_prompt(&built.prompt, &built.literal_spans)
+                .unwrap();
+            let ctrl_ids = tok
+                .encode_prompt(&ctrl_built.prompt, &ctrl_built.literal_spans)
+                .unwrap();
+            for spelling in ["<ctrl4>", "<ctrl100>", "<eos>"] {
+                let tid = tok.added_token_ids(&[spelling])[0];
+                assert_eq!(
+                    count_token(&ctrl_ids, tid),
+                    count_token(&plain_ids, tid),
+                    "{rel}: Ergo multi-line tool schema injected {spelling} (id {tid})"
                 );
             }
         }
