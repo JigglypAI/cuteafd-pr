@@ -1907,10 +1907,10 @@ mod admission_tests {
             Location, Phase, serving::{self, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER},
         };
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-        )))?;
+        std::fs::write(
+            dir.path().join("config.json"),
+            include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"),
+        )?;
         let mut args = args(dir.path());
         args.rtx_gpus = 2;
         args.rtx_expert_layers = LocalLayers::Count(0);
