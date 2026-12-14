@@ -147,9 +147,9 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False, t2p5_pin=True):
+                      codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False):
         args = argparse.Namespace(
-            output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
+            fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
@@ -231,7 +231,8 @@ class PackageProfileTests(unittest.TestCase):
                 if options.get('shared_fc1_rotation'):
                     meta['fitq_ws_a8']['shared_fc1_rotation'] = True
                 if options.get('broadcast_suh'):
-                    meta['fitq_ws_a8']['broadcast_suh'] = True
+                    meta['fitq_ws_a8'].update(broadcast_suh=True, prerotate=True, accum_bits=32,
+                                               in_kernel_finalize=False)
             if options.get('compact_weights'):
                 self.assertEqual(len(tiers), 2)
                 meta.update(descriptor_rows=7, native_info_version=3)
@@ -2214,6 +2215,18 @@ class PackageProfileTests(unittest.TestCase):
         # The k23 SyAv package keeps its WS prefill and A8 siblings beside it.
         self.assertTrue(package.warp_specialized('qwen4moe', 'coordinator', 512, 1024))
 
+    def test_fitq_q_default_is_exact_even_with_an_a8_capable_pin(self):
+        for bits in ((1032, 1033), (1022, 1023)):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(Path(root), 'coordinator', bits,
+                    geometry='qwen4moe', capacities=(128, 256, 4096), codebook='fitq')
+                self.assertTrue(calls)
+                self.assertEqual({v['directory'] for v in manifest['variants']},
+                                 {f'rtx-tp{tp}/m{m}' for tp in (1, 2) for m in (128, 256, 4096)})
+                self.assertFalse(any(call.kwargs.get('warp_specialized') for call in calls))
+                self.pinned.require_routed_fitq_q_a8.assert_not_called()
+                package.verify(out)
+
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
         for bits, tag in (((1032, 1033), '23q3'), ((1022, 1023), '23q2')):
@@ -2223,7 +2236,7 @@ class PackageProfileTests(unittest.TestCase):
                 with self.subTest(bits=bits, role=role), tempfile.TemporaryDirectory() as root:
                     out, manifest, calls, _ = self.build_fixture(
                         Path(root), role, bits, geometry='qwen4moe', capacities=capacities, codebook='fitq',
-                        profiles=profiles)
+                        profiles=profiles, fitq_q_a8=role == 'coordinator')
                     self.assertEqual(package.package_name('qwen4moe', list(bits), 'fitq'), f'exl3-qwen4moe-k{tag}-fitq')
                     self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
                     self.assertTrue(all(tuple(c.args[4]) == bits for c in calls))
@@ -2270,7 +2283,7 @@ class PackageProfileTests(unittest.TestCase):
     def test_fitq_q_ws_a8_refuses_mismatched_siblings_and_wrong_rotation(self):
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', (1032, 1033),
-                geometry='qwen4moe', capacities=(16, 256), codebook='fitq')
+                geometry='qwen4moe', capacities=(16, 256), codebook='fitq', fitq_q_a8=True)
             directory = 'rtx-tp2/m256-a8'
             path = out / directory / 'v41_exl3.json'
             original = json.loads(path.read_text())
@@ -2278,6 +2291,8 @@ class PackageProfileTests(unittest.TestCase):
                     ({'bits': [1022, 1023]}, 'matched A16 and A8 siblings'),
                     ({'fitq_ws_a8': {**original['fitq_ws_a8'], 'broadcast_suh': False}}, 'PerExpertGU'),
                     ({'fitq_ws_a8': {**original['fitq_ws_a8'], 'shared_fc1_rotation': True}}, 'PerExpertGU'),
+                    ({'fitq_ws_a8': {**original['fitq_ws_a8'], 'accum_bits': 64}}, 'packed broadcast SUH'),
+                    ({'fitq_ws_a8': {**original['fitq_ws_a8'], 'prerotate': False}}, 'packed broadcast SUH'),
                     ({'direct': True}, 'packed broadcast SUH')):
                 path.write_text(json.dumps({**original, **change}))
                 signed = json.loads(json.dumps(manifest))

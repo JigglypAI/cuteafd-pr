@@ -112,6 +112,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or meta.get('direct') is not False or not meta.get('requires_route_preparation')
                         or not meta.get('warp_specialized') or meta.get('route_block') != 64
                         or contract.get('schedule') != 'fused' or not contract.get('prefill_only')
+                        or meta['capacity'] <= 128 or meta['output_dtype'] != 'fp32'
+                        or contract.get('prerotate') is not True or contract.get('accum_bits') != 32
+                        or contract.get('in_kernel_finalize') is not False
                         or contract.get('broadcast_suh') is not True or contract.get('shared_fc1_rotation')
                         or (meta['intermediate'], meta['experts'], meta['top_k']) not in ((512, 256, 8), (256, 256, 8))
                         or meta.get('swiglu_limit') is not None or meta.get('activation', 'silu') != 'silu'):
@@ -1849,9 +1852,14 @@ def build(args: argparse.Namespace) -> None:
         pinned_sparkinfer.require_routed_fitq_syav()
         pinned_sparkinfer.require_routed_fitq_t2p5()
     q = fitq_q(codebook, args.bits)
+    # Shipping siblings also enables them under the normal int8 policy. Keep Q
+    # packages exact until the private A8 path passes quality qualification.
+    q_a8 = getattr(args, 'fitq_q_a8', False)
+    if q_a8 and not (q and args.role == 'coordinator'):
+        raise ValueError('--fitq-q-a8 requires a coordinator FITQ Q pair')
     if q:
         pinned_sparkinfer.require_routed_fitq_q()
-        if args.role == 'coordinator' and any(capacity > 128 for capacity in capacities):
+        if q_a8 and any(capacity > 128 for capacity in capacities):
             pinned_sparkinfer.require_routed_fitq_q_a8()
     # Only the exact program uses the cooperative Q route-block policy.
     cooperative_only = t2p5 or q
@@ -1927,13 +1935,13 @@ def build(args: argparse.Namespace) -> None:
                 for schedule, schedule_options in ([] if compact or codebook == 'fitq' else decode_schedule_variants(
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
-                if q and args.role == 'coordinator' and capacity > 128:
+                if q_a8 and capacity > 128:
                     # One SUH for all experts, separate gate/up INT8 rows. The pin's
                     # shared-row producer bypasses the SM120 Q decoder.
                     exports.append(('a8', dict(hidden=hidden, codebook=codebook, swiglu_limit=swiglu_limit(geometry),
                                                warp_specialized=True, route_block=64, ws_dynamic_tiles=True,
                                                activations='a8', broadcast_suh=True)))
-                elif fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
+                elif not q and fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
                     exports.append(('a8', fitq_ws_a8_options(
                         args.role, default_options, geometry=geometry, width=width,
                         capacity=capacity, bits=args.bits)))
@@ -2103,6 +2111,8 @@ def main() -> None:
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
+    create.add_argument('--fitq-q-a8', action='store_true',
+                        help='include experimental SM120 FITQ Q prefill siblings for private qualification')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

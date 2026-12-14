@@ -2771,8 +2771,6 @@ mod tests {
         Ok(())
     }
 
-    /// FITQ WS A8 exports carry their own decoder tiers (#680): a qwen4moe k23 (SyAv t2/t3,
-    /// #629) `a8` export validates like a k46 one; tiers the kernel cannot certify do not.
     #[test]
     #[ignore = "requires offline Q2/Q3 SM120 exports and rejected shared-FC1 controls"]
     fn installed_fitq_q_exl3_exports() -> Result<()> {
@@ -2792,14 +2790,38 @@ mod tests {
             let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
             for world in [1, 2] {
                 let path = format!("exl3-qwen4moe-k23q{q}-fitq/rtx-tp{world}");
-                for mode in [Exl3Prefill::A16, Exl3Prefill::A8] {
+                use cuteafd_loader::{placement::rtx_onboard::exl3_routed_prefill, plan::fitq_prefill::Policy};
+                // First stage only the standard package's exact programs. Then
+                // add the private siblings and exercise both arms on that image.
+                let image = tempfile::tempdir()?;
+                let programs = image.path().join("PROGRAMS.json");
+                let rank_root = image.path().join("exl3").join(&path);
+                let resolve = |request| -> Result<Exl3Prefill> {
+                    let policy = exl3_routed_prefill(&catalog, Some(&programs), world, request)?;
+                    Ok(Exl3Prefill::for_checkpoint(policy, catalog.exl3().unwrap().codebook()))
+                };
+                for dir in ["m16", "m256", "m1024", "m256-a8", "m1024-a8"] {
+                    if dir == "m256-a8" {
+                        assert_eq!(resolve(Policy::default())?, Exl3Prefill::A16);
+                        assert_eq!(resolve(Policy::Int8)?, Exl3Prefill::A16);
+                    }
+                    let staged = rank_root.join(dir);
+                    std::fs::create_dir_all(&staged)?;
+                    std::fs::copy(exports.join(&path).join(dir).join("v41_exl3.json"), staged.join("v41_exl3.json"))?;
+                }
+                assert_eq!(resolve(Policy::default())?, Exl3Prefill::A8);
+                for (request, expected) in [(Policy::Exact, Exl3Prefill::A16), (Policy::Int8, Exl3Prefill::A8)] {
+                    let mode = resolve(request)?;
+                    assert_eq!(mode, expected);
+                    assert!(!mode.a8(128));
+                    assert_eq!(mode.a8(256), request == Policy::Int8);
                     let mut bank = Vec::new();
                     for capacity in [16, 256, 1024] {
                         let read = |root: &Path| -> Result<serde_json::Value> {
                             let file = mode.directory(&root.join(&path), capacity).join("v41_exl3.json");
                             Ok(serde_json::from_slice(&std::fs::read(&file).with_context(|| file.display().to_string())?)?)
                         };
-                        let value = read(&exports)?;
+                        let value = read(&image.path().join("exl3"))?;
                         mode.check_export(capacity, &value)?;
                         let meta: Manifest = serde_json::from_value(value.clone())?;
                         assert_eq!(meta.capacity, capacity as usize);
@@ -2824,6 +2846,8 @@ mod tests {
         Ok(())
     }
 
+    /// FITQ WS A8 exports carry their own decoder tiers (#680): a qwen4moe k23 (SyAv t2/t3,
+    /// #629) `a8` export validates like a k46 one; tiers the kernel cannot certify do not.
     #[test]
     fn fitq_ws_a8_exports_take_their_packaged_tiers() {
         let manifest = |bits: &[usize]| serde_json::json!({
