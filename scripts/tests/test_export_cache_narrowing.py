@@ -1454,3 +1454,182 @@ if __name__ == "__main__":
     assert _tree_hashes(warm_out) == _tree_hashes(cold_out)
 
 
+def test_standalone_program_cache_suppressed_across_runpy_and_spawn_children_without_key_pollution(tmp_path):
+    """#803: standalone_program_cache_disabled() blocks ProgramCache across runpy (with or without
+    init_globals) and spawned multiprocessing children, keeps export-cache.py invocations cacheable
+    with zero env-check pollution, and preserves standalone ProgramCache hits."""
+    source = tmp_path / "source"
+    _copy_cache_plumbing(source)
+    (source / "third_party/sparkinfer/b12x/_lib").mkdir(parents=True)
+    (source / "third_party/sparkinfer/b12x/__init__.py").write_text("")
+    (source / "third_party/sparkinfer/b12x/_lib/__init__.py").write_text("")
+    aot = source / "python/tools/aot"
+    aot.mkdir(parents=True)
+
+    exporter = aot / "export_standalone_probe.py"
+    exporter.write_text('''
+import argparse, contextlib, json, sys
+from pathlib import Path
+
+_ec = sys.modules.get("_export_cache")
+
+def unrelated():
+    return "v1"
+
+def build_kernel():
+    return "compiled-payload"
+
+def spawn_probe(output_dir: str) -> dict:
+    ec = sys.modules.get("_export_cache")
+    pc = ec.standalone_program_cache(Path(output_dir)) if ec else None
+    is_none = pc is None
+    if pc is not None:
+        pc.close()
+    return {"ec_loaded": ec is not None, "pc_is_none": is_none}
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    pc = _ec.standalone_program_cache(a.output_dir) if _ec else None
+    identity = {"exporter": "standalone_probe", "stem": "k0"}
+    reused = pc.lookup(identity) if pc is not None else None
+    compiled = False
+    if reused is None:
+        with (pc.scope(recipe=build_kernel) if pc is not None else contextlib.nullcontext()) as scope:
+            payload = build_kernel()
+            (a.output_dir / "k0.o").write_text(payload)
+            compiled = True
+        if pc is not None:
+            pc.store_program(identity, scope, ["k0.o"], {"len": len(payload)})
+    hits = pc.hits if pc is not None else 0
+    if pc is not None:
+        pc.report()
+        pc.close()
+    (a.output_dir / "probe.json").write_text(json.dumps({
+        "pc_is_none": pc is None, "compiled": compiled, "hits": hits,
+    }))
+
+if __name__ == "__main__":
+    main()
+''')
+
+    launcher = aot / "run_like_placement.py"
+    launcher.write_text('''
+import argparse, json, multiprocessing, os, runpy, sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--exporter", type=Path, required=True)
+    a = p.parse_args()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    os.chdir(a.exporter.parents[3])
+    sys.path.insert(0, str(a.exporter.parent))
+    import export_standalone_probe as probe_mod
+    ec = sys.modules.get("_export_cache")
+    assert ec is not None
+    results = {}
+    with ec.standalone_program_cache_disabled():
+        # 1. runpy with init_globals (like v41_fp8 / slices)
+        out_with = a.output_dir / "with_globals"
+        sys.argv = [str(a.exporter), "--output-dir", str(out_with)]
+        runpy.run_path(str(a.exporter), run_name="__main__", init_globals={"_program_records": object()})
+        results["with_globals"] = json.loads((out_with / "probe.json").read_text())
+
+        # 2. runpy WITHOUT init_globals (like audio / vision)
+        out_without = a.output_dir / "without_globals"
+        sys.argv = [str(a.exporter), "--output-dir", str(out_without)]
+        runpy.run_path(str(a.exporter), run_name="__main__")
+        results["without_globals"] = json.loads((out_without / "probe.json").read_text())
+
+        # 3. Spawned multiprocessing child (like package_exl3_aot.compile_variant)
+        out_spawn = a.output_dir / "spawn_child"
+        out_spawn.mkdir(parents=True, exist_ok=True)
+        ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+            results["spawn_child"] = pool.submit(probe_mod.spawn_probe, str(out_spawn)).result()
+
+    (a.output_dir / "summary.json").write_text(json.dumps(results, sort_keys=True))
+
+if __name__ == "__main__":
+    main()
+''')
+
+    build, store, stats = tmp_path / "build", tmp_path / "store", tmp_path / "stats.jsonl"
+    build.mkdir()
+    standalone_out = build / "standalone"
+    placement_out = build / "placement"
+
+    # 1. Seed warm ProgramCache via standalone invocation.
+    _, (ev0, _), prog0 = _run_cached(
+        source, build, store, stats, "python/tools/aot/export_standalone_probe.py", "--output-dir", str(standalone_out),
+    )
+    assert ev0 == "miss" and _parse_kv(prog0)["misses"] == "1"
+    assert json.loads((standalone_out / "probe.json").read_text()) == {
+        "pc_is_none": False, "compiled": True, "hits": 0,
+    }
+
+    # 2. Run placement-style launcher through export-cache.py with warm ProgramCache present.
+    _, (ev_place, detail_place), prog_place = _run_cached(
+        source, build, store, stats,
+        "python/tools/aot/run_like_placement.py",
+        "--output-dir", str(placement_out),
+        "--exporter", str(exporter),
+    )
+    assert ev_place == "miss", detail_place
+    assert prog_place == "", f"unexpected ProgramCache report inside placement wrapper: {prog_place}"
+    summary = json.loads((placement_out / "summary.json").read_text())
+    assert summary["with_globals"] == {"pc_is_none": True, "compiled": True, "hits": 0}
+    assert summary["without_globals"] == {"pc_is_none": True, "compiled": True, "hits": 0}
+    assert summary["spawn_child"] == {"ec_loaded": True, "pc_is_none": True}
+
+    # Verify DISABLE_STANDALONE_PROGRAM_CACHE_ENV never enters any recorded check set.
+    ec = _load_export_cache_module()
+    for candidate in (store / "identities").rglob("*.json"):
+        recorded = json.loads(candidate.read_text())
+        assert f"env|{ec.DISABLE_STANDALONE_PROGRAM_CACHE_ENV}" not in recorded.get("checks", {}), candidate
+
+    # 3. Standalone run after an unrelated edit STILL hits ProgramCache (1/1 hit)!
+    exporter.write_text(exporter.read_text().replace('return "v1"', 'return "v2"'))
+    shutil.rmtree(standalone_out)
+    _, (ev1, _), prog1 = _run_cached(
+        source, build, store, stats, "python/tools/aot/export_standalone_probe.py", "--output-dir", str(standalone_out),
+    )
+    assert ev1 == "miss"
+    assert _parse_kv(prog1)["hits"] == "1" and _parse_kv(prog1)["misses"] == "0"
+    assert json.loads((standalone_out / "probe.json").read_text()) == {
+        "pc_is_none": False, "compiled": False, "hits": 1,
+    }
+
+
+def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypatch):
+    """Scanning sys.modules in standalone_program_cache() must never invoke PEP 562 __getattr__."""
+    import types
+
+    ec = _load_export_cache_module()
+    build = tmp_path / "build"
+    out = build / "out"
+    out.mkdir(parents=True)
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(tmp_path / "store"))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = ec.Recorder(ec.Roots(ROOT, build))
+    recorder.active = True
+    monkeypatch.setattr(ec, "ACTIVE", recorder)
+
+    lazy_mod = types.ModuleType("_test_pep562_lazy_module")
+    lazy_mod.__file__ = None
+    def _boom(name):
+        raise AssertionError(f"unexpected PEP 562 __getattr__({name!r})")
+    lazy_mod.__getattr__ = _boom
+    monkeypatch.setitem(sys.modules, "_test_pep562_lazy_module", lazy_mod)
+
+    pc = ec.standalone_program_cache(out)
+    assert pc is not None and pc.enabled
+    pc.close()
+
+
+

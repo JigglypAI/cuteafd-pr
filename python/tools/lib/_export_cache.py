@@ -38,6 +38,7 @@ SCHEMA = 3
 READS_ENV = "CUTEAFD_EXPORT_CACHE_READS"
 ROOT_ENV = "CUTEAFD_EXPORT_CACHE_SOURCE_ROOT"
 BUILD_ENV = "CUTEAFD_EXPORT_CACHE_BUILD_DIR"
+DISABLE_STANDALONE_PROGRAM_CACHE_ENV = "CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS"
 # Compilers and linkers whose inputs and outputs are named on their command
 # line (scanned below); every other program makes the read set unknown.
 COMPILERS = frozenset({"c++", "g++", "gcc", "cc", "clang", "clang++", "nvcc", "ptxas",
@@ -53,6 +54,7 @@ CUTEAFD_EXPORT_GPU_SLOT_DIR CUTEAFD_EXPORT_GPU_BUDGET_MIB CUTEAFD_EXPORT_WORKER_
 CUTEAFD_EXPORT_WORKER_RAM_MIB CUTEAFD_EXPORT_CONTEXT_SPACING_S CUTEAFD_EXPORT_GPU
 CUTEAFD_EXPORT_CACHE CUTEAFD_EXPORT_CACHE_READS CUTEAFD_EXPORT_CACHE_SOURCE_ROOT
 CUTEAFD_EXPORT_CACHE_BUILD_DIR CUTEAFD_EXPORT_CACHE_STATS CUTEAFD_EXPORT_CACHE_REQUIRE_HIT CUTEAFD_EXPORT_CACHE_OUTPUTS CUTEAFD_EXPORT_CACHE_TRACE
+CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS
 CUTEAFD_EXPORT_IMAGE_ID CUTEAFD_SOURCE_ROOT CUTEAFD_SPARKINFER_SOURCE_DIR CUTEAFD_SPARKINFER_LOCK_FILE
 CUTEAFD_BUILD_CACHES CUTEAFD_BUILD_COMMIT CUTEAFD_BUILD_DIRTY CUTEAFD_BUILD_ROOT CUTEAFD_CACHE_ROOT
 CUTEAFD_MODEL_ID CUTEAFD_MODEL_REVISION
@@ -2321,7 +2323,10 @@ class ProgramCache:
         self.recorder = ACTIVE if ACTIVE is not None and ACTIVE.active else None
         self.store = store_from_environment() if self.recorder else None
         self.toolchain = toolchain_identity() if self.store else None
-        self.enabled = bool(self.recorder and self.store and self.toolchain)
+        self.enabled = bool(
+            self.recorder and self.store and self.toolchain
+            and not _kernel_records_active()
+        )
         self.output = Path(output_dir).resolve()
         self.prelude: set[str] = set()
         self.hits = self.misses = self.uncacheable = 0
@@ -2579,10 +2584,75 @@ class ProgramCache:
                   unidentified=len(self.unidentified), **extra)
 
 
+_STANDALONE_PROGRAM_CACHE_LOCK = threading.Lock()
+_STANDALONE_PROGRAM_CACHE_DISABLED = 0
+_STANDALONE_PROGRAM_CACHE_PREV_ENV: str | None = None
+
+
+def _kernel_records_active() -> bool:
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is None:
+        return False
+    return any(monitoring.get_tool(tool_id) == "cuteafd-kernel-records" for tool_id in range(6))
+
+
+def _module_dict(module) -> dict:
+    try:
+        data = object.__getattribute__(module, "__dict__")
+    except AttributeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _standalone_program_cache_suppressed() -> bool:
+    if _STANDALONE_PROGRAM_CACHE_DISABLED > 0 or _kernel_records_active():
+        return True
+    with paused():
+        if os.environ.get(DISABLE_STANDALONE_PROGRAM_CACHE_ENV) == "1":
+            return True
+    main_dict = _module_dict(sys.modules.get("__main__"))
+    if (main_dict.get("PROGRAM_RECORDER") is not None
+            or main_dict.get("PROGRAM_PLANS") is not None
+            or main_dict.get("_disable_program_cache")
+            or main_dict.get("_program_records") is not None
+            or main_dict.get("_placement_mode")):
+        return True
+    for module in list(sys.modules.values()):
+        mod_dict = _module_dict(module)
+        if mod_dict.get("PROGRAM_RECORDER") is not None or mod_dict.get("PROGRAM_PLANS") is not None:
+            return True
+    return False
+
+
+class standalone_program_cache_disabled:
+    """Disable standalone_program_cache() in this process and any spawned children."""
+
+    def __enter__(self):
+        global _STANDALONE_PROGRAM_CACHE_DISABLED, _STANDALONE_PROGRAM_CACHE_PREV_ENV
+        with _STANDALONE_PROGRAM_CACHE_LOCK:
+            if _STANDALONE_PROGRAM_CACHE_DISABLED == 0:
+                with paused():
+                    _STANDALONE_PROGRAM_CACHE_PREV_ENV = os.environ.get(DISABLE_STANDALONE_PROGRAM_CACHE_ENV)
+                    os.environ[DISABLE_STANDALONE_PROGRAM_CACHE_ENV] = "1"
+            _STANDALONE_PROGRAM_CACHE_DISABLED += 1
+        return self
+
+    def __exit__(self, *exc):
+        global _STANDALONE_PROGRAM_CACHE_DISABLED, _STANDALONE_PROGRAM_CACHE_PREV_ENV
+        with _STANDALONE_PROGRAM_CACHE_LOCK:
+            _STANDALONE_PROGRAM_CACHE_DISABLED -= 1
+            if _STANDALONE_PROGRAM_CACHE_DISABLED == 0:
+                with paused():
+                    if _STANDALONE_PROGRAM_CACHE_PREV_ENV is None:
+                        os.environ.pop(DISABLE_STANDALONE_PROGRAM_CACHE_ENV, None)
+                    else:
+                        os.environ[DISABLE_STANDALONE_PROGRAM_CACHE_ENV] = _STANDALONE_PROGRAM_CACHE_PREV_ENV
+                _STANDALONE_PROGRAM_CACHE_PREV_ENV = None
+
+
 def standalone_program_cache(output_dir) -> ProgramCache | None:
     """Return a started ProgramCache for standalone exporters outside compare-sm-exports.py."""
-    main_mod = sys.modules.get("__main__")
-    if getattr(main_mod, "PROGRAM_RECORDER", None) is not None or getattr(main_mod, "PROGRAM_PLANS", None) is not None:
+    if _standalone_program_cache_suppressed():
         return None
     cache = ProgramCache(output_dir)
     if not cache.enabled:
