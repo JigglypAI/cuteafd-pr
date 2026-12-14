@@ -818,12 +818,22 @@ fn max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget(input: &t
     assert!(refused.hints.iter().any(|h| h.what.contains("budget")), "{:?}", refused.hints);
 }
 
+// Match the max config's automatic pool and RTX expert onboarding under a fixed Spark cap.
+fn release_text_options() -> PlanOptions {
+    let mut options = with_layout(6, Some(108 << 30));
+    options.vision = MediaMode::Off;
+    options.audio = MediaMode::Off;
+    options.draft_ownership = Some(spec::DraftOwnership::None);
+    options
+}
+
 #[test]
 #[ignore = "requires CUTEAFD_KIMI_EXL3_SNAPSHOT; reads real headers only in a manifest-free process"]
 fn mounted_release_plan_is_manifest_independent_and_serving() -> anyhow::Result<()> {
     let snapshot = std::env::var_os("CUTEAFD_KIMI_EXL3_SNAPSHOT").context("Kimi snapshot required")?;
     ensure!(std::env::var_os("CUTEAFD_PROGRAM_MANIFEST").is_none(), "run with no installed manifest environment");
-    let checkpoint = Checkpoint::open(std::path::Path::new(&snapshot))?;
+    let input = testing::BudgetedPlanInput::open(std::path::Path::new(&snapshot))?;
+    let checkpoint = input.checkpoint();
     let stem = format!("{TEXT}layers.1.block_sparse_moe.experts.0.w1");
     let members = checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with(&format!("{stem}.")))
         .cloned().collect::<Vec<_>>();
@@ -831,20 +841,13 @@ fn mounted_release_plan_is_manifest_independent_and_serving() -> anyhow::Result<
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     assert_eq!(operand.exl3_bits(), Some(2));
     assert_eq!(operand.logical, [3072, 3584]);
-    let model = Model::open(&checkpoint)?;
+    let model = Model::open(checkpoint)?;
     model.accepts(&TensorRole::expert(Component::RoutedExpert, 1, 0), &stem, &mut operand)
         .map_err(anyhow::Error::msg)?;
     assert_eq!(model.experts(&operand).context("K2 package")?.package, PACKAGE);
-    drop(checkpoint);
-    let mut options = with_layout(6, Some(108 << 30));
-    options.vision = MediaMode::Off;
-    options.audio = MediaMode::Off;
-    options.draft_ownership = Some(spec::DraftOwnership::None);
-    let layout = options.layout.as_mut().unwrap();
-    layout.onboard = Some(crate::placement::OnboardSetting::Layers(5));
-    // Match the serving card's automatic pool, not a forced 2M allocation.
-    layout.pool_tokens = None;
-    let report = testing::plan(std::path::Path::new(&snapshot), &options)?;
+    drop(model);
+    let options = release_text_options();
+    let report = input.plan(&options)?;
     assert_eq!(report.experts.as_ref().context("deployment expert package")?.package, PACKAGE);
     assert!(report.fits && report.placement_supported && report.wip_launchable(), "{:#?}", report.hints);
     assert!(report.executable(), "{:#?}", report.hints);
@@ -1342,6 +1345,37 @@ fn k31_bf16_header_plan_charges_index_records_once() -> Result<()> {
     assert!(report.native_serving_admitted);
     assert_eq!(report.runtime, Some(crate::plan::RuntimeStatus::Serving));
     check_k31_index_records(&report)?;
+
+    check_k31_spark_cap(&input, release_text_options())
+}
+
+#[test]
+#[ignore = "requires published Kimi K3.1 MC headers and CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
+fn installed_k31_original_spark_cap() -> Result<()> {
+    let input = testing::BudgetedPlanInput::open(&installed_k31_mc_snapshot()?)?;
+    let mut options = release_text_options();
+    options.layout.as_mut().unwrap().workspace_manifest = Some(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+        .context("Kimi installed check requires CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?.into());
+    check_k31_spark_cap(&input, options)
+}
+
+fn check_k31_spark_cap(input: &testing::BudgetedPlanInput, mut options: PlanOptions) -> Result<()> {
+    // Five RTX layers leave too many routed weights on each Spark at this cap.
+    // Auto onboarding must move enough layers without relaxing the worker budget.
+    let auto = input.plan(&options)?;
+    let placed = auto.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", auto.hints));
+    assert!(auto.fits && placed.onboard_layers > 5, "{:?}", auto.hints);
+    let sparks = device(auto.memory_layout.as_ref().unwrap(), cuteafd_core::memory_layout::DeviceKind::Spark);
+    assert_eq!(sparks.len(), 6);
+    for spark in sparks {
+        assert_eq!(spark.worker_budget_bytes, 108 << 30);
+        assert!(spark.used_bytes() <= spark.worker_budget_bytes);
+    }
+    options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(5));
+    let pinned = input.plan(&options)?;
+    assert!(!pinned.fits);
+    assert!(pinned.hints.iter().any(|hint| hint.what.contains("memory budget 'spark0' during checkpoint loading")
+        && hint.what.contains("115964116992 bytes available")), "{:?}", pinned.hints);
     Ok(())
 }
 
