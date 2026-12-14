@@ -60,6 +60,8 @@ impl VerbsHostProtocolV2PersistentClientSession {
     /// whole host pages and registered on first use. The registration lasts
     /// as long as the session, so a link sends from a fixed set of planes.
     fn device_payload_region(&mut self, payload: crate::DevicePayload) -> Result<(u32, usize)> {
+        anyhow::ensure!(self.endpoint.info.max_sge >= 2,
+            "this session sends one segment per request; a device payload needs a GPU landing or registered egress");
         let page = 4096u64;
         let first = payload.plane / page * page;
         let end = payload.plane.checked_add(payload.plane_bytes as u64).and_then(|end| end.checked_next_multiple_of(page))

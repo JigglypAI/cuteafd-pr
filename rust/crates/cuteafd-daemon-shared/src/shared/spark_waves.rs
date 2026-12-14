@@ -1442,8 +1442,8 @@ impl<'a> Waves<'a> {
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
             staging_bytes = arenas.first().map_or(0, StagingArena::bytes), "Spark exchange worker started");
         // A link that fell back to a pinned intake stages every request on the host.
-        tracing::info!(source = if in_place { "device memory" } else { "host staging" },
-            min_bytes = IN_PLACE_MIN_BYTES, "Spark requests sent in place (families that ask for it) read their rows from");
+        tracing::info!(rows_from = if in_place { "device memory" } else { "host staging" },
+            min_bytes = IN_PLACE_MIN_BYTES, "Spark in-place request source");
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("spark-exchange".into()).spawn(move || {
             // Short sleeps between a wave's post and its expected completion

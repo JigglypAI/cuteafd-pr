@@ -1447,7 +1447,8 @@ mod tests {
     /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR` and a CUDA
     /// device). Requests whose payload stays in a device plane
     /// ([`crate::DevicePayload`]) reach the worker byte-exact: every size,
-    /// with host receives and with a GPU landing, from planes that do not
+    /// with registered egress and with a GPU landing (either gives the
+    /// session its second send segment), from planes that do not
     /// start on a host page, each rewritten for every wave it carries while
     /// the other planes' requests are outstanding.
     #[test]
@@ -1479,6 +1480,7 @@ mod tests {
                     timing: false, timeout: Duration::from_secs(30), max_frame_bytes: 64 << 20 }, 0);
                 client.set_max_waves(waves)?;
                 let mut landed_in = None;
+                if !landing { client.enable_egress(plane_bytes)?; }
                 if landing {
                     let buffer = library.alloc_device_buffer(plane_bytes * waves, TEST)?;
                     client.set_landing(vec![Some(DeviceLanding::with_slots(buffer, waves)?)])?;
