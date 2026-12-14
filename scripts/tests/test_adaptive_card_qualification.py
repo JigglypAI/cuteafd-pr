@@ -20,11 +20,12 @@ POLICY = dict(cards=['card'], levels=[1, 8], baseline='dev', candidate='cand', b
 
 def window(value, index, prompt):
     return dict(window=index, aggregate_tok_s=value, errors=0, contaminated=False,
-                window_health=dict(dirty=False, effective_cpu_psi_pct=1.5, graph_captures_delta=0),
+                window_health=dict(dirty=False, window_wall_s=2.1, effective_cpu_psi_pct=1.5, graph_captures_delta=0),
                 graph=dict(available=True, devices=[dict(totals=dict(evictions=0))]),
                 throttle=dict(verdict='clean', covered_s=2.0, reason_covered_s=2.0, throttle_s=0.0),
-                thermal=dict(gpus=[dict(index=0, interval=dict(power_limit_mean_w=425)),
-                                    dict(index=1, interval=dict(power_limit_mean_w=425))]),
+                thermal=dict(from_s=0, to_s=2, gpus=[
+                    dict(index=0, interval=dict(power_limit_mean_w=425)),
+                    dict(index=1, interval=dict(power_limit_mean_w=425))]),
                 selected_attempt=0, prompt_sha256=prompt, output_sha256=prompt + '-out')
 
 
@@ -229,12 +230,33 @@ def test_runner_withholds_all_comparisons_after_dirty_level(tmp_path, capsys):
     assert 'Adaptive comparisons withheld' in (tmp_path / 'summary.md').read_text()
 
 
-def test_complete_below_bar_preserves_medians_and_continue_withholds():
-    rows = pair(1, (.91, .91)) + pair(2, (.92, .92))
-    assert all(level['median'] is None for level in decide(rows, 2)['levels'])
-    result = decide(rows + pair(3, (.93, .93)), 3)
+def test_complete_below_bar_preserves_medians_and_continue_withholds(tmp_path):
+    rows = pair(1, (.91, .91)) + pair(2, (.92, .92)) + pair(3, (.93, .93))
+    for row in rows:
+        first = row['sweep'][0]['windows'][0]
+        row['sweep C1'] = first['aggregate_tok_s']
+        row['prompt_identity'] = {'sweep C1': first['prompt_sha256']}
+    arms = {'dev': {}, 'cand': {}}
+    for count in (4, 5):
+        result = runner.write_summary(tmp_path, rows[:count], arms, qualification=POLICY)
+        if count == 4:
+            assert result['decision'] == 'continue'
+            assert all(level['median'] is None for level in result['levels'])
+        else:
+            assert result is None
+        summary = json.loads((tmp_path / 'summary.json').read_text())
+        assert not summary['medians'] and not summary['paired_deltas']
+        assert 'Adaptive comparisons withheld' in (tmp_path / 'summary.md').read_text()
+
+    result = runner.write_summary(tmp_path, rows, arms, qualification=POLICY)
     assert result['decision'] == 'fail'
     assert all(level['median'] == pytest.approx(.92) for level in result['levels'])
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert [m['sweep C1'] for m in summary['medians']] == [100, 92]
+    delta, = summary['paired_deltas']
+    assert delta['pairs'] == 3 and delta['median_percent'] == pytest.approx(-8)
+    markdown = (tmp_path / 'summary.md').read_text()
+    assert 'Adaptive comparisons withheld' not in markdown and '| card | sweep C1 |' in markdown
 
 
 def test_selected_attempt_cannot_borrow_discarded_timing():
@@ -274,3 +296,75 @@ def test_each_attempt_keeps_its_own_time_and_selection():
     band, = runner.sweep_window_rows({'points': [p]})
     attempts = band['windows'][0]['attempts']
     assert [(a['selected'], a['window_wall_s']) for a in attempts] == [(False, 1.5), (True, 2.5)]
+
+
+def test_single_window_decode_and_prefill_keep_attempt_telemetry():
+    attempts = []
+    for i in (0, 1):
+        port = dict(host='coordinator', device='mlx5_0', port=1, sampled_start_s=i, sampled_end_s=i + .9,
+                    engine_sent_bytes=12, state='DOWN' if i == 0 else 'ACTIVE')
+        attempts.append(dict(attempt=i, aggregate_tok_s=100 + i, tok_s=500 + i,
+                             thermal=dict(from_s=i + .1, to_s=i + .8),
+                             fabric=dict(timed=True, name='wave', ports=[port])))
+    point = dict(selected_attempt=1, attempts=attempts)
+    decode, prefill = runner.sweep_window_rows(dict(points=[dict(point, c=1)], prefill=[dict(point, length=8192)]))
+    for band, base in ((decode, 100), (prefill, 500)):
+        assert [(a['selected'], a['value']) for a in band['attempts']] == [(False, base), (True, base + 1)]
+        for i, a in enumerate(band['attempts']):
+            assert a['thermal_bounds'] == attempts[i]['thermal']
+            assert a['fabric_samples'] == [dict(host='coordinator', device='mlx5_0', port=1,
+                                                sampled_start_s=i, sampled_end_s=i + .9)]
+            assert a['fabric_rerun_reasons'] == (['wave: port down while used: coordinator mlx5_0/1'] if i == 0 else [])
+
+
+@pytest.mark.parametrize('fields', [{}, dict(attempt=None, fabric=dict(timed=True, ports=None))])
+def test_missing_attempt_identity_is_neither_selected_nor_discarded(fields):
+    w = window(100, 1, 'prompt')
+    w['attempts'] = [dict(w, **fields)]
+    band, = runner.sweep_window_rows(dict(points=[dict(w, c=1)]))
+    attempt, = band['attempts']
+    assert attempt['selected'] is None and attempt['fabric_samples'] == []
+    assert not qual.selected_attempt_matches(w)
+
+
+@pytest.mark.parametrize('change', [
+    lambda w: w['window_health'].pop('window_wall_s'),
+    lambda w: w['window_health'].update(window_wall_s=None),
+    lambda w: w['window_health'].update(window_wall_s=False),
+    lambda w: w['window_health'].update(window_wall_s=0),
+    lambda w: w['window_health'].update(window_wall_s=-1),
+    lambda w: w['window_health'].update(window_wall_s=float('inf')),
+    lambda w: w['thermal'].pop('from_s'),
+    lambda w: w['thermal'].update(from_s=None),
+    lambda w: w['thermal'].update(from_s=2),
+    lambda w: w['thermal'].update(from_s=3),
+    lambda w: w['thermal'].update(to_s=None),
+    lambda w: w['thermal'].update(to_s=float('nan')),
+])
+def test_invalid_selected_timing_cannot_pass_even_when_history_agrees(change):
+    rows = pair(1)
+    w = rows[1]['sweep'][0]['windows'][0]
+    change(w)
+    w['attempts'] = [dict(w, attempt=0)]
+    assert qual.selected_attempt_matches(w)
+    assert decide(rows, 1)['decision'] == 'continue'
+    verdict = decide(rows + pair(2) + pair(3), 3)
+    assert verdict['decision'] == 'fail'
+    assert [(level['n'], level['median']) for level in verdict['levels']] == [(2, None), (3, None)]
+    assert 'wall duration or thermal interval' in verdict['levels'][0]['evidence'][0]['reason']
+
+
+def test_missing_single_window_duration_withholds_adaptive_report(tmp_path, capsys):
+    rows = pair(1) + pair(2) + pair(3)
+    for row in rows:
+        point = row['sweep'][0]
+        w = point['windows'][0]
+        row['sweep'][0] = dict(w, c=1)
+        row['sweep C1'] = w['aggregate_tok_s']
+        row['prompt_identity'] = {'sweep C1': w['prompt_sha256']}
+    rows[0]['sweep'][0]['window_health'].pop('window_wall_s')
+    assert runner.record_outcomes(tmp_path, [], {'dev': {}, 'cand': {}}, iter(rows), POLICY) == 1
+    assert 'median=' not in capsys.readouterr().out
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert len(summary['rows']) == 6 and not summary['medians'] and not summary['paired_deltas']
+    assert 'Adaptive comparisons withheld' in (tmp_path / 'summary.md').read_text()

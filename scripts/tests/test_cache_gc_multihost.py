@@ -462,6 +462,8 @@ def _container_obj(
     wip_mount: Path | None = None,
     extra_mounts: list[tuple[Path, str]] | None = None,
     wip_instance: str | None = None,
+    working_dir: str = '',
+    status: str | None = None,
 ) -> dict:
     mounts = []
     if wip_mount is not None:
@@ -469,23 +471,27 @@ def _container_obj(
     for src, dst in (extra_mounts or []):
         mounts.append({'Type': 'bind', 'Source': str(src), 'Destination': dst})
     env = [f'WIP_INSTANCE={wip_instance}'] if wip_instance is not None else []
+    cfg = {
+        'Entrypoint': ['/usr/local/bin/cuteafd-entrypoint'],
+        'Cmd': cmd if cmd is not None else ['sleep', 'infinity'],
+        'Env': env,
+    }
+    if working_dir:
+        cfg['WorkingDir'] = working_dir
+    effective_status = status if status is not None else ('running' if running else 'exited')
     return {
         'Id': cid,
         'Name': '/' + name.lstrip('/'),
         'Created': created,
         'State': {
-            'Status': 'running' if running else 'exited',
+            'Status': effective_status,
             'Running': running,
             'Paused': False,
             'Restarting': False,
             'StartedAt': started,
-            'FinishedAt': '0001-01-01T00:00:00Z' if running else finished,
+            'FinishedAt': '0001-01-01T00:00:00Z' if (running or effective_status == 'created') else finished,
         },
-        'Config': {
-            'Entrypoint': ['/usr/local/bin/cuteafd-entrypoint'],
-            'Cmd': cmd if cmd is not None else ['sleep', 'infinity'],
-            'Env': env,
-        },
+        'Config': cfg,
         'Mounts': mounts,
     }
 
@@ -9893,3 +9899,877 @@ def test_remote_parity_references_without_checkout(tmp_path):
     assert {c.kind for c in kept if any(r.startswith('parity archive B') for r in c.reasons)} == {
         'placement_publication', 'placement_staging',
     }
+
+
+def test_kache_dir_mtime_bump_does_not_block_dead_builds_while_empty_and_fresh_stay_protected(cluster):
+    """#805 I1/I2/R2-I1: kache target-cleanup unlinking files inside ANCHORED Cargo target*/ subdirs
+    (containing regular CACHEDIR.TAG or .rustc_info.json) bumps dir st_mtime without blocking cleanup
+    when target*/ has old artifacts, whereas:
+      - non-Cargo target-* directories (e.g. builds/spec-draft/target-model/layers with fresh dirs and
+        30-day-old files, no Cargo markers, or symlink CACHEDIR.TAG decoys)
+      - fresh directories containing old-mtime files OUTSIDE target*/ (cp -p / copy2 / hardlinks)
+      - brand-new EMPTY target*/ directories (no marker files, standalone or nested)
+      - WIP container /wip dir activity outside anchored target*/
+      - .gc-trash-* sweeps (include_dir_mtime=True even if containing anchored target-kache/)
+    ALL stay protected across plan (scan) and apply (scan_fd)."""
+    root = cluster['raptor_cache']
+
+    # 1. Positive (CACHEDIR.TAG): Dead build dir whose anchored target-cpu-gate-kache/debug/deps had a
+    #    file unlinked by kache target-cleanup (fresh dir mtime strictly inside target*/, old files) -> RECLAIMABLE.
+    dead_kache = root / 'builds/dead-kache-bumped'
+    _make_file(dead_kache / 'target-cpu-gate-kache/CACHEDIR.TAG', age=OLD_TS)
+    _make_file(dead_kache / 'target-cpu-gate-kache/debug/deps/libold.rlib', age=OLD_TS)
+    tmp_unlinked = _make_file(dead_kache / 'target-cpu-gate-kache/debug/deps/stale.rmeta', age=OLD_TS)
+    _backdate_tree(dead_kache, age=OLD_TS)
+    tmp_unlinked.unlink()  # POSIX bumps deps/ dir st_mtime to now
+    os.utime(dead_kache / 'target-cpu-gate-kache/debug/deps', (FRESH_TS, FRESH_TS))
+    os.utime(dead_kache / 'target-cpu-gate-kache', (FRESH_TS, FRESH_TS))
+
+    # 1b. Positive (.rustc_info.json): Dead build dir whose target-kache/ is anchored by .rustc_info.json -> RECLAIMABLE.
+    dead_kache_rustc = root / 'builds/dead-kache-rustc-info'
+    _make_file(dead_kache_rustc / 'target-kache/.rustc_info.json', age=OLD_TS)
+    _make_file(dead_kache_rustc / 'target-kache/debug/deps/libold.rlib', age=OLD_TS)
+    _backdate_tree(dead_kache_rustc, age=OLD_TS)
+    os.utime(dead_kache_rustc / 'target-kache/debug/deps', (FRESH_TS, FRESH_TS))
+    os.utime(dead_kache_rustc / 'target-kache', (FRESH_TS, FRESH_TS))
+
+    # 2. Positive: Dead build dir containing an old symlink inside anchored target/ + bumped target/ dir mtime -> RECLAIMABLE.
+    dead_old_link = root / 'builds/dead-old-symlink'
+    _make_file(dead_old_link / 'target/CACHEDIR.TAG', age=OLD_TS)
+    old_link = dead_old_link / 'target/old-link'
+    old_link.symlink_to('/nonexistent/old')
+    os.utime(old_link, (OLD_TS, OLD_TS), follow_symlinks=False)
+    os.utime(dead_old_link / 'target', (FRESH_TS, FRESH_TS))
+    os.utime(dead_old_link, (OLD_TS, OLD_TS))
+
+    # 3. Positive: Standalone anchored target-cpu-gate-kache (.rustc_info.json) under a fresh parent build.
+    fresh_parent = root / 'builds/fresh-parent-with-dead-cg'
+    _make_file(fresh_parent / 'STATUS.md', age=FRESH_TS)
+    dead_standalone_cg = fresh_parent / 'head/target-cpu-gate-kache'
+    _make_file(dead_standalone_cg / '.rustc_info.json', age=OLD_TS)
+    _make_file(dead_standalone_cg / 'debug/deps/old.rlib', age=OLD_TS)
+    _backdate_tree(dead_standalone_cg, age=OLD_TS)
+    os.utime(dead_standalone_cg / 'debug/deps', (FRESH_TS, FRESH_TS))
+    os.utime(dead_standalone_cg, (FRESH_TS, FRESH_TS))
+    # Brand-new EMPTY standalone target-cpu-gate-plain under the same fresh parent (no markers) -> PROTECTED.
+    empty_standalone_cg = fresh_parent / 'head/target-cpu-gate-plain'
+    empty_standalone_cg.mkdir(parents=True)
+    os.utime(empty_standalone_cg, (FRESH_TS, FRESH_TS))
+
+    # 4. Positive: Old empty directory tree (zero files/symlinks, old dir mtime) -> removable across BOTH
+    #    plan and apply even after _open_candidate_fd creates .cpu-gate.lock (created_inodes + adjusted_mtimes).
+    old_empty = root / 'builds/old-empty-build'
+    (old_empty / 'sub').mkdir(parents=True)
+    _backdate_tree(old_empty, age=OLD_TS)
+
+    # 4b. Negative (R2-I1): Non-Cargo builds/spec-draft/target-model/layers (fresh dirs + 30-day-old file,
+    #     NO CACHEDIR.TAG and NO .rustc_info.json) -> PROTECTED in BOTH scan() and scan_fd()!
+    spec_draft = root / 'builds/spec-draft'
+    _make_file(spec_draft / 'target-model/layers/weights.safetensors', age=OLD_TS)
+    _backdate_tree(spec_draft, age=OLD_TS)
+    os.utime(spec_draft / 'target-model/layers', (FRESH_TS, FRESH_TS))
+    os.utime(spec_draft / 'target-model', (FRESH_TS, FRESH_TS))
+
+    # 4c. Negative (R2-I1): Symlink CACHEDIR.TAG inside target-model/ is NOT a regular Cargo marker -> PROTECTED.
+    spec_sym_decoy = root / 'builds/spec-sym-decoy'
+    _make_file(spec_sym_decoy / 'target-model/layers/weights.bin', age=OLD_TS)
+    _backdate_tree(spec_sym_decoy, age=OLD_TS)
+    sym_tag = spec_sym_decoy / 'target-model/CACHEDIR.TAG'
+    sym_tag.symlink_to(dead_kache / 'target-cpu-gate-kache/CACHEDIR.TAG')
+    os.utime(sym_tag, (OLD_TS, OLD_TS), follow_symlinks=False)
+    os.utime(spec_sym_decoy / 'target-model/layers', (FRESH_TS, FRESH_TS))
+    os.utime(spec_sym_decoy / 'target-model', (FRESH_TS, FRESH_TS))
+
+    # 5. Negative (I1): Brand-new directory populated with old-mtime files (cp -p / copy2 / hardlink) -> PROTECTED.
+    seeded_from_old = root / 'builds/seeded-from-old'
+    _make_file(seeded_from_old / 'assets/preserved.bin', age=OLD_TS)
+    os.utime(seeded_from_old / 'assets', (FRESH_TS, FRESH_TS))
+    os.utime(seeded_from_old, (FRESH_TS, FRESH_TS))
+
+    # 6. Negative (I1): Old build root with a fresh non-target* subdir holding old hardlinked files -> PROTECTED.
+    old_root_fresh_sub = root / 'builds/old-root-fresh-sub'
+    _make_file(old_root_fresh_sub / 'data/linked.bin', age=OLD_TS)
+    _backdate_tree(old_root_fresh_sub, age=OLD_TS)
+    os.utime(old_root_fresh_sub / 'data', (FRESH_TS, FRESH_TS))
+
+    # 7. Negative (I1): Old non-empty build containing a brand-new EMPTY target-kache/ (no markers) -> PROTECTED.
+    old_with_empty_tk = root / 'builds/old-with-empty-target-kache'
+    _make_file(old_with_empty_tk / 'README.md', age=OLD_TS)
+    _backdate_tree(old_with_empty_tk, age=OLD_TS)
+    (old_with_empty_tk / 'target-kache/debug').mkdir(parents=True)
+    os.utime(old_with_empty_tk / 'target-kache/debug', (FRESH_TS, FRESH_TS))
+    os.utime(old_with_empty_tk / 'target-kache', (FRESH_TS, FRESH_TS))
+    os.utime(old_with_empty_tk, (OLD_TS, OLD_TS))
+
+    # 8. Negative: Freshly created empty directory tree -> PROTECTED.
+    fresh_empty = root / 'builds/fresh-empty-build'
+    (fresh_empty / 'sub').mkdir(parents=True)
+    os.utime(fresh_empty / 'sub', (FRESH_TS, FRESH_TS))
+    os.utime(fresh_empty, (FRESH_TS, FRESH_TS))
+
+    # 9. Negative: Build dir with a freshly modified regular file -> PROTECTED.
+    fresh_file_dir = root / 'builds/fresh-file-build'
+    _make_file(fresh_file_dir / 'target/CACHEDIR.TAG', age=OLD_TS)
+    _make_file(fresh_file_dir / 'target/old.rlib', age=OLD_TS)
+    _make_file(fresh_file_dir / 'STATUS.md', age=FRESH_TS)
+    os.utime(fresh_file_dir / 'target', (OLD_TS, OLD_TS))
+    os.utime(fresh_file_dir, (OLD_TS, OLD_TS))
+
+    # 10. Negative: Build dir with a freshly created dangling symlink -> PROTECTED.
+    fresh_link_dir = root / 'builds/fresh-symlink-build'
+    _make_file(fresh_link_dir / 'target/CACHEDIR.TAG', age=OLD_TS)
+    _make_file(fresh_link_dir / 'target/old.rlib', age=OLD_TS)
+    _backdate_tree(fresh_link_dir, age=OLD_TS)
+    fresh_link = fresh_link_dir / 'target/new-link'
+    fresh_link.symlink_to('/nonexistent/new')
+    os.utime(fresh_link, (FRESH_TS, FRESH_TS), follow_symlinks=False)
+    os.utime(fresh_link_dir / 'target', (OLD_TS, OLD_TS))
+    os.utime(fresh_link_dir, (OLD_TS, OLD_TS))
+
+    # 11. Negative (I1): Exited WIP container whose /wip had a fresh mkdir/rm outside target*/ -> PROTECTED
+    #     by wip_mount_recently_modified even though all regular files inside /wip are old!
+    wip_mkdir_dir = root / 'builds/wip-fresh-dir-805'
+    _make_file(wip_mkdir_dir / 'slot/old.txt', age=OLD_TS)
+    _backdate_tree(wip_mkdir_dir, age=OLD_TS)
+    os.utime(wip_mkdir_dir / 'slot', (FRESH_TS, FRESH_TS))
+    c_wip_recent = _container_obj(
+        'e' * 64,
+        'cuteafd-coordinator-wip-fresh-dir-805',
+        running=False,
+        wip_mount=wip_mkdir_dir,
+        wip_instance='fresh-dir-805',
+    )
+
+    # 12. Negative (I1): .gc-trash-* sweep keeps include_dir_mtime=True even if renamed dir is an anchored target-kache/.
+    fresh_trash = root / '.gc-trash-805-fresh'
+    _make_file(fresh_trash / 'target-kache/CACHEDIR.TAG', age=OLD_TS)
+    _make_file(fresh_trash / 'target-kache/old.rlib', age=OLD_TS)
+    _backdate_tree(fresh_trash, age=OLD_TS)
+    os.utime(fresh_trash / 'target-kache', (FRESH_TS, FRESH_TS))
+    os.utime(fresh_trash, (OLD_TS, OLD_TS))
+
+    # Direct scan() and scan_fd() verification for R2-I1 before apply removes positive targets.
+    cutoff_ts = FIXED_NOW.timestamp() - 24.0 * 3600.0
+    for probe_dir, expect_recent in (
+        (spec_draft, True),
+        (spec_draft / 'target-model', True),
+        (spec_sym_decoy, True),
+        (dead_kache, False),
+        (dead_kache_rustc, False),
+        (dead_standalone_cg, False),
+    ):
+        c_scan = agent.Candidate(probe_dir, 'build')
+        agent.scan(c_scan, cutoff_ts)
+        assert (c_scan.newest >= cutoff_ts) is expect_recent, (probe_dir, 'scan', c_scan.newest)
+        dfd = os.open(probe_dir, agent._DIR_OPEN_FLAGS)
+        try:
+            c_fd = agent.Candidate(probe_dir, 'build')
+            agent.scan_fd(c_fd, cutoff_ts, target_fd=dfd, target_stat=os.fstat(dfd))
+        finally:
+            os.close(dfd)
+        assert (c_fd.newest >= cutoff_ts) is expect_recent, (probe_dir, 'scan_fd', c_fd.newest)
+
+    dk_state = cluster['tmp'] / 'dk_805_mtime.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_805_mtime_bin', dk_state, [c_wip_recent])
+
+    plan_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+    })
+    assert plan_res['status'] == 'ok', plan_res
+    planned_rels = {c.get('rel') for c in plan_res['candidates']}
+    kept_by_rel = {k.get('rel'): k['reason_keys'] for k in plan_res['kept']}
+    kept_by_target = {k.get('target'): k['reason_keys'] for k in plan_res['kept']}
+
+    assert {
+        'builds/dead-kache-bumped',
+        'builds/dead-kache-rustc-info',
+        'builds/dead-old-symlink',
+        'builds/fresh-parent-with-dead-cg/head/target-cpu-gate-kache',
+        'builds/old-empty-build',
+    } <= planned_rels
+    for protected_rel in (
+        'builds/spec-draft',
+        'builds/spec-sym-decoy',
+        'builds/seeded-from-old',
+        'builds/old-root-fresh-sub',
+        'builds/old-with-empty-target-kache',
+        'builds/fresh-parent-with-dead-cg/head/target-cpu-gate-plain',
+        'builds/fresh-empty-build',
+        'builds/fresh-file-build',
+        'builds/fresh-symlink-build',
+    ):
+        assert protected_rel not in planned_rels, protected_rel
+        assert 'within_grace_window' in kept_by_rel[protected_rel], protected_rel
+    assert '.gc-trash-805-fresh' not in planned_rels
+    assert 'within_gc_trash_grace_window' in kept_by_rel['.gc-trash-805-fresh']
+    assert 'wip_mount_recently_modified' in kept_by_target['cuteafd-coordinator-wip-fresh-dir-805']
+
+    apply_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+    })
+    assert apply_res['status'] == 'ok', apply_res
+    assert not dead_kache.exists()
+    assert not dead_kache_rustc.exists()
+    assert not dead_old_link.exists()
+    assert not dead_standalone_cg.exists()
+    assert not old_empty.exists()
+    assert (spec_draft / 'target-model/layers/weights.safetensors').exists()
+    assert (spec_sym_decoy / 'target-model/layers/weights.bin').exists()
+    assert (seeded_from_old / 'assets/preserved.bin').exists()
+    assert (old_root_fresh_sub / 'data/linked.bin').exists()
+    assert (old_with_empty_tk / 'target-kache/debug').exists()
+    assert empty_standalone_cg.exists()
+    assert fresh_empty.exists()
+    assert (fresh_file_dir / 'STATUS.md').exists()
+    assert (fresh_link_dir / 'target/new-link').is_symlink()
+    assert (fresh_trash / 'target-kache/old.rlib').exists()
+    assert (wip_mkdir_dir / 'slot/old.txt').exists()
+
+
+def test_broad_caches_builds_mount_does_not_blanket_protect_unrelated_subdirs(cluster, monkeypatch):
+    """#805 B2/I2: A STOPPED container bind-mounting caches/builds -> /opt/cuteafd-target (or an ancestor
+    like repo/state root) must NOT blanket-protect unrelated dead builds/* subdirs, while placement stores,
+    specific subdir mounts, stopped container WorkingDir/relative/cmd/env refs, evidence pins, active jobs,
+    wip-*, and dev-targets stay 100% protected; and a RUNNING broad-mount container starting mid-Phase-2
+    (even with sleep infinity and zero cmd/env refs) MUST immediately protect remaining candidates."""
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+
+    # Placement stores (both generations, frozen by PLACEMENT_MIGRATION_FREEZE=True).
+    assert agent.PLACEMENT_MIGRATION_FREEZE is True
+    for store, pub in (('placement-inputs', 'pub-20261214'), ('v4-placement-inputs', 'v4-pub-20261214')):
+        pub_dir = builds / store / pub
+        _make_file(pub_dir / 'INPUTS.json', age=OLD_TS, content=json.dumps({'files': {}}).encode())
+        _backdate_tree(pub_dir, age=OLD_TS)
+        cur_link = builds / store / 'current'
+        if cur_link.is_symlink() or cur_link.exists():
+            cur_link.unlink()
+        cur_link.symlink_to(pub)
+
+    # Unrelated dead builds (must be reclaimable despite STOPPED broad caches/builds mount).
+    dead_1 = _make_file(builds / 'aaa-unrelated-dead-1/target/a.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(dead_1, age=OLD_TS)
+    dead_2 = _make_file(builds / 'mmm-unrelated-dead-2/target/b.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(dead_2, age=OLD_TS)
+    dead_3 = _make_file(builds / 'zzz-unrelated-dead-3/target/c.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(dead_3, age=OLD_TS)
+
+    # Protected via stopped broad-mount container WorkingDir / relative arg / env / cmd (including nested cpu-gate scratch).
+    env_active = _make_file(builds / 'active-via-env/target/env.rlib', age=OLD_TS).parents[1]
+    _make_file(env_active / 'head/tmp/scratch.bin', age=OLD_TS)
+    _backdate_tree(env_active, age=OLD_TS)
+    cmd_active = _make_file(builds / 'active-via-cmd/out/result.json', age=OLD_TS).parents[1]
+    _backdate_tree(cmd_active, age=OLD_TS)
+    wd_active = _make_file(builds / 'active-via-workdir/target/wd.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(wd_active, age=OLD_TS)
+    rel_active = _make_file(builds / 'active-via-rel/out/rel.bin', age=OLD_TS).parents[1]
+    _backdate_tree(rel_active, age=OLD_TS)
+
+    # Protected via specific subdir mounts, wip-*, dev-targets, pins, and active jobs.
+    spec_mounted = _make_file(builds / 'specific-mounted/target/x.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(spec_mounted, age=OLD_TS)
+    wip_live = _make_file(builds / 'wip-live-mounted/slot', age=OLD_TS).parent
+    _backdate_tree(wip_live, age=OLD_TS)
+    dev_target_live = _make_file(builds / 'dev-targets/checkout-live/kache/debug/bin', age=OLD_TS).parents[2]
+    _backdate_tree(dev_target_live, age=OLD_TS)
+    pinned_dir = _make_file(builds / 'pinned-evidence/report.json', age=OLD_TS).parent
+    _backdate_tree(pinned_dir, age=OLD_TS)
+    active_job_dir = _make_file(builds / 'active-job-build/target/job.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(active_job_dir, age=OLD_TS)
+
+    # Write active evidence pin for builds/pinned-evidence.
+    (root / 'evidence-pins.json').write_text(json.dumps({
+        'schema': 1,
+        'pins': [{
+            'path': 'builds/pinned-evidence',
+            'owner': 'agy',
+            'expires': '2026-12-31',
+            'reason': 'regression test pin',
+        }],
+    }), encoding='utf-8')
+
+    # STOPPED containers mounting broad caches/builds -> /opt/cuteafd-target and ancestor -> /workspace/cuteafd.
+    c_broad_stopped = _container_obj(
+        '1' * 64,
+        'cuteafd-placement-export-805-stopped',
+        running=False,
+        working_dir='/opt/cuteafd-target',
+        cmd=[
+            'python3', 'scripts/build/export-placement-inputs.py',
+            '--out=/opt/cuteafd-target/active-via-cmd/out',
+            '--rel', 'active-via-rel/out',
+        ],
+        extra_mounts=[
+            (builds, '/opt/cuteafd-target'),
+            (root.parent, '/workspace/cuteafd'),
+        ],
+    )
+    c_broad_stopped['Config']['Env'] = [
+        'CARGO_TARGET_DIR=/opt/cuteafd-target/active-via-env',
+        'CUTEAFD_BUILD_ROOT=/opt/cuteafd-target',  # exact broad dst must NOT re-trigger blanket protection on stopped container
+        f'CUTEAFD_CACHE_ROOT={root}',              # broad cache_root must NOT re-trigger blanket protection on stopped container
+    ]
+    c_broad_stopped_wd = _container_obj(
+        '5' * 64,
+        'cuteafd-stopped-workdir-805',
+        running=False,
+        working_dir='/opt/cuteafd-target/active-via-workdir',
+        cmd=['cargo', 'test'],
+        extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+
+    # Container holding specific subdir mounts for specific-mounted, wip-live-mounted, and dev-targets/checkout-live.
+    c_specific = _container_obj(
+        '2' * 64,
+        'cuteafd-dev-specific-805',
+        running=True,
+        cmd=['cargo', 'test'],
+        extra_mounts=[
+            (spec_mounted / 'target', '/work/target'),
+            (wip_live, '/wip'),
+            (dev_target_live / 'kache', '/opt/cuteafd-target'),
+        ],
+    )
+
+    dk_state = cluster['tmp'] / 'dk_805_broad.json'
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_broad_bin', dk_state,
+        [c_broad_stopped, c_broad_stopped_wd, c_specific],
+    )
+    job_refs = [{
+        'label': 'active_peerswarm_job:export-805',
+        'paths': [str(agent.real(active_job_dir))],
+        'tokens': ('active-job-build',),
+        'text': f'--build-dir {active_job_dir}',
+    }]
+
+    plan_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+        'active_refs': job_refs,
+    })
+    assert plan_res['status'] == 'ok', plan_res
+    planned_rels = {c['rel'] for c in plan_res['candidates']}
+    kept_by_rel = {k['rel']: k['reason_keys'] for k in plan_res['kept']}
+
+    assert {'builds/aaa-unrelated-dead-1', 'builds/mmm-unrelated-dead-2', 'builds/zzz-unrelated-dead-3'} <= planned_rels
+    for protected_rel in (
+        'builds/active-via-env',
+        'builds/active-via-env/head/tmp',
+        'builds/active-via-cmd',
+        'builds/active-via-workdir',
+        'builds/active-via-rel',
+        'builds/specific-mounted',
+        'builds/wip-live-mounted',
+        'builds/dev-targets/checkout-live',
+        'builds/pinned-evidence',
+        'builds/active-job-build',
+    ):
+        assert protected_rel not in planned_rels, protected_rel
+    assert 'referenced_by_container_cmd_env' in kept_by_rel['builds/active-via-env']
+    assert 'referenced_by_container_cmd_env' in kept_by_rel['builds/active-via-env/head/tmp']
+    assert 'referenced_by_container_cmd_env' in kept_by_rel['builds/active-via-cmd']
+    assert 'referenced_by_container_cmd_env' in kept_by_rel['builds/active-via-workdir']
+    assert 'referenced_by_container_cmd_env' in kept_by_rel['builds/active-via-rel']
+    assert 'mounted_by_container' in kept_by_rel['builds/specific-mounted']
+    assert 'mounted_by_container' in kept_by_rel['builds/wip-live-mounted']
+    assert 'mounted_by_container' in kept_by_rel['builds/dev-targets/checkout-live']
+    assert 'evidence_pin' in kept_by_rel['builds/pinned-evidence']
+    assert 'referenced_by_active_peerswarm_job' in kept_by_rel['builds/active-job-build']
+
+    # Mid-Phase-2 races:
+    # 1) After aaa-unrelated-dead-1 is removed, a STOPPED broad-mount container appears with
+    #    WorkingDir=/opt/cuteafd-target/mmm-unrelated-dead-2 -> Phase 2 re-check protects dead_2 via ref!
+    # 2) Right before zzz-unrelated-dead-3, a RUNNING broad-mount container starts with ONLY sleep infinity
+    #    (zero cmd/env/workdir refs) -> Phase 2 re-check protects dead_3 via blanket running mount!
+    real_remove_opened = agent._remove_opened_entry
+
+    def start_containers_mid_loop(parent_fd, name, target_fd, target_stat, **kw):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, **kw)
+        if name == 'aaa-unrelated-dead-1':
+            st = json.loads(dk_state.read_text())
+            c_mid_stopped = _container_obj(
+                '3' * 64,
+                'cuteafd-midloop-stopped-wd-805',
+                running=False,
+                working_dir='/opt/cuteafd-target/mmm-unrelated-dead-2',
+                cmd=['cargo', 'test'],
+                extra_mounts=[(builds, '/opt/cuteafd-target')],
+            )
+            st['containers'].append(c_mid_stopped)
+            dk_state.write_text(json.dumps(st, indent=2))
+
+    real_snap = agent._live_docker_protection_snapshot
+    snap_calls = {'n': 0}
+
+    def snap_with_running_before_dead3(*args, **kwargs):
+        snap_calls['n'] += 1
+        # Call 1 = aaa-unrelated-dead-1, Call 2 = mmm-unrelated-dead-2 (kept via stopped WorkingDir),
+        # Call 3 = zzz-unrelated-dead-3 -> inject RUNNING exec-only broad-mount container!
+        if snap_calls['n'] == 3:
+            st = json.loads(dk_state.read_text())
+            c_mid_running = _container_obj(
+                '6' * 64,
+                'cuteafd-midloop-running-broad-805',
+                running=True,
+                cmd=['sleep', 'infinity'],
+                extra_mounts=[(builds, '/opt/cuteafd-target')],
+            )
+            st['containers'].append(c_mid_running)
+            dk_state.write_text(json.dumps(st, indent=2))
+        return real_snap(*args, **kwargs)
+
+    monkeypatch.setattr(agent, '_remove_opened_entry', start_containers_mid_loop)
+    monkeypatch.setattr(agent, '_live_docker_protection_snapshot', snap_with_running_before_dead3)
+
+    apply_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+        'active_refs': job_refs,
+    })
+    assert apply_res['status'] == 'ok', apply_res
+    assert not dead_1.exists()
+    assert (dead_2 / 'target/b.rlib').exists()
+    assert (dead_3 / 'target/c.rlib').exists()
+    kept_apply = {k['rel']: k['reason_keys'] for k in apply_res['kept']}
+    assert 'rechecked_referenced_by_container_cmd_env' in kept_apply['builds/mmm-unrelated-dead-2']
+    assert 'rechecked_mounted_by_container' in kept_apply['builds/zzz-unrelated-dead-3']
+    # Every protected build & placement store survived intact.
+    assert (builds / 'placement-inputs/pub-20261214/INPUTS.json').exists()
+    assert (builds / 'v4-placement-inputs/v4-pub-20261214/INPUTS.json').exists()
+    assert (env_active / 'head/tmp/scratch.bin').exists()
+    assert (cmd_active / 'out/result.json').exists()
+    assert (wd_active / 'target/wd.rlib').exists()
+    assert (rel_active / 'out/rel.bin').exists()
+    assert (spec_mounted / 'target/x.rlib').exists()
+    assert (wip_live / 'slot').exists()
+    assert (dev_target_live / 'kache/debug/bin').exists()
+    assert (pinned_dir / 'report.json').exists()
+    assert (active_job_dir / 'target/job.rlib').exists()
+
+
+def test_running_broad_mount_containers_blanket_protect_all_paths_multihost(cluster):
+    """#805 B2/I2: RUNNING containers with broad mounts (caches/builds or whole cache_root) MUST
+    keep blanket protection in multi-host plan + apply for WorkingDir, relative args, env-computed
+    paths, docker exec-only containers, tmp/, wip-run/, targets/, kache-helper-*, build caches, and
+    .gc-trash-*, including when a stopped container sharing the same broad mount is listed first."""
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+
+    live_wd = _make_file(builds / 'live-via-workdir/target/a.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(live_wd, age=OLD_TS)
+    live_rel = _make_file(builds / 'live-rel/out/b.bin', age=OLD_TS).parents[1]
+    _backdate_tree(live_rel, age=OLD_TS)
+    live_exec = _make_file(builds / 'live-exec-only/target/c.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(live_exec, age=OLD_TS)
+    tmp_scratch = _make_file(root / 'tmp/job-scratch/data.bin', age=OLD_TS).parent
+    _backdate_tree(tmp_scratch, age=OLD_TS)
+    wip_run_dir = _make_file(root / 'wip-run/slot-live/serve-default/bin/cuteafd', age=OLD_TS).parents[1]
+    _backdate_tree(root / 'wip-run/slot-live', age=OLD_TS)
+    targets_dir = _make_file(root / 'targets/live-target/debug/bin', age=OLD_TS).parents[1]
+    _backdate_tree(targets_dir, age=OLD_TS)
+    kh_dir = _make_file(root / 'kache-helper-oldinst/sock', age=OLD_TS).parent
+    _backdate_tree(kh_dir, age=OLD_TS)
+    sccache_dir = _make_file(root / 'sccache/obj.o', age=OLD_TS).parent
+    _backdate_tree(sccache_dir, age=OLD_TS)
+    trash_dir = _make_file(root / '.gc-trash-805-old/blob', age=OLD_TS).parent
+    _backdate_tree(trash_dir, age=OLD_TS)
+
+    # Subcase A: Running broad caches/builds containers (WorkingDir, relative args, sleep+exec),
+    # with a STOPPED broad caches/builds container listed FIRST to prove dedupe never drops the running one.
+    c_stopped_first = _container_obj(
+        'a' * 64, 'stopped-broad-first', running=False,
+        cmd=['sleep', '1'], extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    c_run_wd = _container_obj(
+        'b' * 64, 'running-broad-workdir', running=True,
+        working_dir='/opt/cuteafd-target/live-via-workdir',
+        cmd=['cargo', 'test'], extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    c_run_rel = _container_obj(
+        'c' * 64, 'running-broad-rel', running=True,
+        working_dir='/opt/cuteafd-target',
+        cmd=['python3', 'run.py', '--out', 'live-rel/out'],
+        extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    c_run_exec = _container_obj(
+        'd' * 64, 'running-broad-exec-only', running=True,
+        cmd=['sleep', 'infinity'], extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    dk_state_a = cluster['tmp'] / 'dk_805_run_builds.json'
+    fake_dk_a = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_run_builds_bin', dk_state_a,
+        [c_stopped_first, c_run_wd, c_run_rel, c_run_exec],
+    )
+    plan_a = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_a),
+    })
+    assert plan_a['status'] == 'ok', plan_a
+    planned_a = {c.get('rel') for c in plan_a['candidates']}
+    kept_a = {k.get('rel'): k['reason_keys'] for k in plan_a['kept']}
+    for rel in ('builds/live-via-workdir', 'builds/live-rel', 'builds/live-exec-only'):
+        assert rel not in planned_a, rel
+        assert 'mounted_by_container' in kept_a[rel], rel
+
+    # Subcase B: Running container mounting whole cache_root (/caches) with env-computed path
+    # protects builds/*, tmp/*, wip-run/*, targets/*, kache-helper-*, build caches, and .gc-trash-*
+    # across BOTH plan and apply (--class all)!
+    c_run_root = _container_obj(
+        'e' * 64, 'running-whole-cache-root', running=True,
+        cmd=['sh', '-c', 'cd "$CUTEAFD_CACHE_ROOT/tmp/$SLUG" && sleep infinity'],
+        extra_mounts=[(root, '/caches')],
+    )
+    c_run_root['Config']['Env'] = ['CUTEAFD_CACHE_ROOT=/caches']
+    dk_state_b = cluster['tmp'] / 'dk_805_run_root.json'
+    fake_dk_b = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_run_root_bin', dk_state_b,
+        [c_stopped_first, c_run_root],
+    )
+    plan_b = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_b),
+    })
+    assert plan_b['status'] == 'ok', plan_b
+    planned_b = {c.get('rel') for c in plan_b['candidates']}
+    kept_b = {k.get('rel'): k['reason_keys'] for k in plan_b['kept']}
+    expected_protected = (
+        'builds/live-via-workdir',
+        'builds/live-rel',
+        'builds/live-exec-only',
+        'tmp/job-scratch',
+        'wip-run/slot-live/serve-default',
+        'targets/live-target',
+        'kache-helper-oldinst',
+        'sccache',
+        '.gc-trash-805-old',
+    )
+    for rel in expected_protected:
+        assert rel not in planned_b, rel
+        assert 'mounted_by_container' in kept_b[rel], (rel, kept_b.get(rel))
+
+    apply_b = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_b),
+    })
+    assert apply_b['status'] == 'ok', apply_b
+    for p in (live_wd, live_rel, live_exec, tmp_scratch, wip_run_dir, targets_dir, kh_dir, sccache_dir, trash_dir):
+        assert p.exists(), p
+
+    # Subcase C (R2-N1): A `created` container (between `docker create` and start; running=False,
+    # status='created') with a broad mount MUST also fail closed and blanket-protect paths under it!
+    c_created_root = _container_obj(
+        'f' * 64, 'created-whole-cache-root', running=False, status='created',
+        cmd=['sleep', 'infinity'],
+        extra_mounts=[(root, '/caches')],
+    )
+    dk_state_c = cluster['tmp'] / 'dk_805_created_root.json'
+    fake_dk_c = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_created_root_bin', dk_state_c,
+        [c_stopped_first, c_created_root],
+    )
+    plan_c = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_c),
+    })
+    assert plan_c['status'] == 'ok', plan_c
+    planned_c = {c.get('rel') for c in plan_c['candidates']}
+    kept_c = {k.get('rel'): k['reason_keys'] for k in plan_c['kept']}
+    for rel in expected_protected:
+        assert rel not in planned_c, rel
+        assert 'mounted_by_container' in kept_c[rel], (rel, kept_c.get(rel))
+
+    apply_c = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'cleanup_class': 'all',
+        'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_c),
+    })
+    assert apply_c['status'] == 'ok', apply_c
+    for p in (live_wd, live_rel, live_exec, tmp_scratch, wip_run_dir, targets_dir, kh_dir, sccache_dir, trash_dir):
+        assert p.exists(), p
+
+
+def test_nested_symlinked_and_root_dst_broad_mounts(cluster):
+    """#805 I2/N3: Nested broad mounts (longest-destination-first + trailing slash), symlinked broad
+    mount sources / cache_root, and root destination `/` translation edge case for both running
+    (blanket-protected) and stopped (specific refs protected, unrelated dead builds reclaimed) containers."""
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+
+    slot_inner = _make_file(builds / 'slot-inner/out/a.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_inner, age=OLD_TS)
+    slot_outer = _make_file(builds / 'slot-outer/out/b.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_outer, age=OLD_TS)
+    tmp_outer = _make_file(root / 'tmp/scratch-outer/c.bin', age=OLD_TS).parent
+    _backdate_tree(tmp_outer, age=OLD_TS)
+    slot_sym_env = _make_file(builds / 'slot-sym-env/out/d.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_sym_env, age=OLD_TS)
+    slot_root_wd = _make_file(builds / 'slot-root-wd/out/e.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_root_wd, age=OLD_TS)
+    slot_root_cmd = _make_file(builds / 'slot-root-cmd/out/f.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_root_cmd, age=OLD_TS)
+    slot_root_rel = _make_file(builds / 'slot-root-rel/out/g.bin', age=OLD_TS).parents[1]
+    _backdate_tree(slot_root_rel, age=OLD_TS)
+    dead_unrel = _make_file(builds / 'dead-unrelated-nested/target/z.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(dead_unrel, age=OLD_TS)
+
+    # Symlink pointing to caches/builds.
+    sym_builds = cluster['tmp'] / 'sym_builds'
+    sym_builds.symlink_to(builds)
+    # Symlink pointing to caches root (used in direct host-path ref).
+    sym_root = cluster['tmp'] / 'sym_caches'
+    sym_root.symlink_to(root)
+
+    # Part 1: Running container mounting symlinked broad source keeps blanket protection!
+    c_run_sym = _container_obj(
+        '1' * 64, 'running-symlinked-broad', running=True,
+        cmd=['sleep', 'infinity'], extra_mounts=[(sym_builds, '/opt/cuteafd-target/')],
+    )
+    dk_sym_run = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_sym_run_bin', cluster['tmp'] / 'dk_805_sym_run.json', [c_run_sym],
+    )
+    plan_run = agent.run_host_agent({
+        'host': 'raptor', 'role': 'coordinator', 'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0, 'no_placement_prune': True,
+        'cache_root': str(root), 'docker_bin': str(dk_sym_run),
+    })
+    assert plan_run['status'] == 'ok', plan_run
+    assert 'builds/dead-unrelated-nested' not in {c.get('rel') for c in plan_run['candidates']}
+
+    # Part 2: Stopped containers with (a) nested broad mounts + trailing slash, (b) symlinked mount
+    # + symlinked host path, and (c) root destination `/` translation (WorkingDir, Cmd, relative arg).
+    c_stopped_nested = _container_obj(
+        '2' * 64, 'stopped-nested-broad', running=False,
+        cmd=[
+            'python3', 'run.py',
+            '--inner=/workspace/opt/cuteafd-target/slot-inner/out',
+            '--outer=/workspace/peerswarm.state/caches/builds/slot-outer/out',
+            '--tmp=/workspace/peerswarm.state/caches/tmp/scratch-outer',
+        ],
+        extra_mounts=[
+            (cluster['repo'], '/workspace'),
+            (sym_builds, '/workspace/opt/cuteafd-target/'),
+        ],
+    )
+    c_stopped_nested['Config']['Env'] = [f'SYM_OUT={sym_root}/builds/slot-sym-env/out']
+
+    c_stopped_root_dst_1 = _container_obj(
+        '3' * 64, 'stopped-root-dst-wd-cmd', running=False,
+        working_dir='/slot-root-wd',
+        cmd=['python3', 'run.py', '--out=/slot-root-cmd/out'],
+        extra_mounts=[(builds, '/')],
+    )
+    c_stopped_root_dst_2 = _container_obj(
+        '4' * 64, 'stopped-root-dst-rel', running=False,
+        working_dir='/',
+        cmd=['cat', 'slot-root-rel/out/g.bin'],
+        extra_mounts=[(builds, '/')],
+    )
+    dk_stopped = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_nested_stop_bin', cluster['tmp'] / 'dk_805_nested_stop.json',
+        [c_stopped_nested, c_stopped_root_dst_1, c_stopped_root_dst_2],
+    )
+    plan_stop = agent.run_host_agent({
+        'host': 'raptor', 'role': 'coordinator', 'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0, 'no_placement_prune': True,
+        'cache_root': str(root), 'docker_bin': str(dk_stopped),
+    })
+    assert plan_stop['status'] == 'ok', plan_stop
+    planned_stop = {c.get('rel') for c in plan_stop['candidates']}
+    kept_stop = {k.get('rel'): k['reason_keys'] for k in plan_stop['kept']}
+    assert 'builds/dead-unrelated-nested' in planned_stop
+    for protected_rel in (
+        'builds/slot-inner',
+        'builds/slot-outer',
+        'tmp/scratch-outer',
+        'builds/slot-sym-env',
+        'builds/slot-root-wd',
+        'builds/slot-root-cmd',
+        'builds/slot-root-rel',
+    ):
+        assert protected_rel not in planned_stop, protected_rel
+        assert 'referenced_by_container_cmd_env' in kept_stop[protected_rel], (protected_rel, kept_stop.get(protected_rel))
+
+
+def test_broad_mount_on_reclaimable_wip_container_does_not_defer_unrelated_builds(cluster):
+    """#805 B2: Removing a STOPPED idle WIP container that mounted broad caches/builds defers its own
+    wip_instance, specific mounts, and WorkingDir/cmd/env broad-mount refs — NOT unrelated dead builds/*
+    directories; while a RUNNING idle-sleep WIP container with a broad mount still fails closed (defers
+    its broad mount for the run in which it is stopped/removed)."""
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+    wip_old = _make_file(builds / 'wip-old-broad-805/slot', age=OLD_TS).parent
+    _backdate_tree(wip_old, age=OLD_TS)
+    wip_extra_wd = _make_file(builds / 'wip-extra-wd-805/target/y.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(wip_extra_wd, age=OLD_TS)
+    unrelated_dead = _make_file(builds / 'unrelated-dead-defer/target/x.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(unrelated_dead, age=OLD_TS)
+
+    # Case 1: STOPPED reclaimable WIP container with broad mount + specific WorkingDir ref.
+    c_idle = _container_obj(
+        '4' * 64,
+        'cuteafd-coordinator-wip-old-broad-805',
+        running=False,
+        wip_mount=wip_old,
+        wip_instance='old-broad-805',
+        working_dir='/opt/cuteafd-target/wip-extra-wd-805',
+        extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    dk_state = cluster['tmp'] / 'dk_805_defer.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_805_defer_bin', dk_state, [c_idle])
+
+    plan_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+    })
+    assert plan_res['status'] == 'ok', plan_res
+    planned_rels = {c.get('rel') for c in plan_res['candidates']}
+    kept_plan = {k.get('rel'): k['reason_keys'] for k in plan_res['kept']}
+    assert 'builds/unrelated-dead-defer' in planned_rels
+    assert 'builds/wip-old-broad-805' not in planned_rels
+    assert 'builds/wip-extra-wd-805' not in planned_rels
+    assert 'container_removed_this_run_defer_root' in kept_plan['builds/wip-old-broad-805']
+    assert 'container_removed_this_run_defer_root' in kept_plan['builds/wip-extra-wd-805']
+
+    apply_res = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk),
+    })
+    assert apply_res['status'] == 'ok', apply_res
+    assert not unrelated_dead.exists()
+    assert (wip_old / 'slot').exists()
+    assert (wip_extra_wd / 'target/y.rlib').exists()
+    kept_apply = {k.get('rel'): k['reason_keys'] for k in apply_res['kept']}
+    assert 'container_removed_this_run_defer_root' in kept_apply['builds/wip-old-broad-805']
+    assert 'container_removed_this_run_defer_root' in kept_apply['builds/wip-extra-wd-805']
+
+    # Case 2: RUNNING idle-sleep reclaimable WIP container with a broad mount fails closed and defers
+    # broad-mounted builds during the run in which it is stopped/removed.
+    unrelated_dead_2 = _make_file(builds / 'unrelated-dead-defer-run/target/z.rlib', age=OLD_TS).parents[1]
+    _backdate_tree(unrelated_dead_2, age=OLD_TS)
+    c_run_idle = _container_obj(
+        '7' * 64,
+        'cuteafd-coordinator-wip-run-broad-805',
+        running=True,
+        wip_mount=wip_old,
+        wip_instance='run-broad-805',
+        cmd=['sleep', 'infinity'],
+        extra_mounts=[(builds, '/opt/cuteafd-target')],
+    )
+    dk_state_run = cluster['tmp'] / 'dk_805_defer_run.json'
+    fake_dk_run = _make_fake_docker(
+        cluster['tmp'] / 'dk_805_defer_run_bin', dk_state_run, [c_run_idle],
+        top_map={'7' * 64: [0, 'PID PPID COMMAND ARGS\n2120099 2120031 sleep sleep infinity\n']},
+    )
+    plan_run = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'plan',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_run),
+    })
+    assert plan_run['status'] == 'ok', plan_run
+    kept_run = {k.get('rel'): k['reason_keys'] for k in plan_run['kept']}
+    assert 'builds/unrelated-dead-defer-run' not in {c.get('rel') for c in plan_run['candidates']}
+    assert 'container_removed_this_run_defer_root' in kept_run['builds/unrelated-dead-defer-run']
+
+    apply_run = agent.run_host_agent({
+        'host': 'raptor',
+        'role': 'coordinator',
+        'mode': 'apply',
+        'actor': 'agy',
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0,
+        'no_placement_prune': True,
+        'cache_root': str(root),
+        'docker_bin': str(fake_dk_run),
+    })
+    assert apply_run['status'] == 'ok', apply_run
+    assert (unrelated_dead_2 / 'target/z.rlib').exists()
+    kept_apply_run = {k.get('rel'): k['reason_keys'] for k in apply_run['kept']}
+    assert 'container_removed_this_run_defer_root' in kept_apply_run['builds/unrelated-dead-defer-run']

@@ -229,6 +229,81 @@ pub fn startup() -> Result<Startup> {
     Ok(Startup { selection, fallback })
 }
 
+/// Override for the standalone baseline kernel DSO (`libcuteafd_kernels.so`).
+/// When set and non-empty, only this exact path is loaded (fail-closed if absent).
+pub const KERNELS_LIB_ENV: &str = "CUTEAFD_KERNELS_LIB";
+/// Filename of the standalone baseline kernel DSO shared across host-ISA variants.
+pub const KERNELS_LIB_NAME: &str = "libcuteafd_kernels.so";
+
+/// Outcome of resolving `libcuteafd_kernels.so` for a loaded native library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelsLibraryPath {
+    /// Explicitly configured via `CUTEAFD_KERNELS_LIB`.
+    Explicit(PathBuf),
+    /// Discovered beside the loaded native library or in its shared base directory.
+    Discovered(PathBuf),
+    /// Not found at any candidate location.
+    Absent { searched: Vec<PathBuf> },
+}
+
+/// Ordered candidate paths for `libcuteafd_kernels.so` given the requested and
+/// host-ISA-resolved paths of `libcuteafd_native.so`.
+///
+/// Coordinator releases install ONE baseline `x86-64` `libcuteafd_kernels.so`
+/// beside the base `libcuteafd_native.so` (never duplicated under `x86-64-v4/`),
+/// so when `loaded_native` lives under `<base>/x86-64-v4/` or
+/// `<base>/lib-variants/x86-64-v4/`, we also probe the shared `<base>/` directory.
+pub fn kernels_library_candidates(requested_native: &Path, loaded_native: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    for path in [loaded_native, requested_native] {
+        let Some(dir) = path.parent() else { continue };
+        push_unique(dir.join(KERNELS_LIB_NAME));
+        if dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == X86_64_V2 || name == X86_64_V4)
+        {
+            if let Some(parent) = dir.parent() {
+                push_unique(parent.join(KERNELS_LIB_NAME));
+                if parent.file_name().and_then(|name| name.to_str()) == Some("lib-variants") {
+                    if let Some(root) = parent.parent() {
+                        push_unique(root.join(KERNELS_LIB_NAME));
+                    }
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Resolve `libcuteafd_kernels.so` from an explicit `CUTEAFD_KERNELS_LIB`
+/// override (failing closed if missing) or by probing sibling/base paths.
+pub fn resolve_kernels_library(
+    requested_native: &Path,
+    loaded_native: &Path,
+    env_override: Option<&std::ffi::OsStr>,
+) -> Result<KernelsLibraryPath> {
+    if let Some(raw) = env_override {
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            if !path.is_file() {
+                bail!("{KERNELS_LIB_ENV}={} does not exist or is not a regular file", path.display());
+            }
+            return Ok(KernelsLibraryPath::Explicit(path));
+        }
+    }
+    let searched = kernels_library_candidates(requested_native, loaded_native);
+    if let Some(found) = searched.iter().find(|candidate| candidate.is_file()) {
+        return Ok(KernelsLibraryPath::Discovered(found.clone()));
+    }
+    Ok(KernelsLibraryPath::Absent { searched })
+}
+
 /// The native library to dlopen for `path`: its variant for this process's
 /// selection when installed (`<dir>/<isa>/<file>`), else `path`. Every load of
 /// `libcuteafd_native.so` goes through here so one process maps one copy.
@@ -338,5 +413,64 @@ mod tests {
             variant_path(Path::new("/opt/cuteafd/lib/libcuteafd_native.so"), X86_64_V4),
             Some(PathBuf::from("/opt/cuteafd/lib/x86-64-v4/libcuteafd_native.so"))
         );
+    }
+
+    #[test]
+    fn kernels_library_resolution_shares_one_baseline_across_v2_and_v4_and_honors_override() {
+        let root = tempfile::tempdir().unwrap();
+        let lib_dir = root.path().join("lib");
+        let v4_dir = lib_dir.join(X86_64_V4);
+        let variants_v4 = root.path().join("lib-variants").join(X86_64_V4);
+        std::fs::create_dir_all(&v4_dir).unwrap();
+        std::fs::create_dir_all(&variants_v4).unwrap();
+        let base_native = lib_dir.join("libcuteafd_native.so");
+        let v4_native = v4_dir.join("libcuteafd_native.so");
+        let variants_v4_native = variants_v4.join("libcuteafd_native.so");
+        std::fs::write(&base_native, b"").unwrap();
+        std::fs::write(&v4_native, b"").unwrap();
+        std::fs::write(&variants_v4_native, b"").unwrap();
+
+        // Absent before libcuteafd_kernels.so exists.
+        match resolve_kernels_library(&base_native, &v4_native, None).unwrap() {
+            KernelsLibraryPath::Absent { searched } => {
+                assert_eq!(searched, vec![v4_dir.join(KERNELS_LIB_NAME), lib_dir.join(KERNELS_LIB_NAME)]);
+            }
+            other => panic!("expected Absent, got {other:?}"),
+        }
+
+        // Single shared libcuteafd_kernels.so in lib/ serves both v2 and v4 (requested or direct).
+        let shared_kernels = lib_dir.join(KERNELS_LIB_NAME);
+        std::fs::write(&shared_kernels, b"").unwrap();
+        assert_eq!(
+            resolve_kernels_library(&base_native, &base_native, None).unwrap(),
+            KernelsLibraryPath::Discovered(shared_kernels.clone())
+        );
+        assert_eq!(
+            resolve_kernels_library(&base_native, &v4_native, None).unwrap(),
+            KernelsLibraryPath::Discovered(shared_kernels.clone())
+        );
+        assert_eq!(
+            resolve_kernels_library(&v4_native, &v4_native, None).unwrap(),
+            KernelsLibraryPath::Discovered(shared_kernels.clone())
+        );
+
+        // Pre-staged output layout: lib-variants/x86-64-v4/libcuteafd_native.so finds root/libcuteafd_kernels.so.
+        let root_kernels = root.path().join(KERNELS_LIB_NAME);
+        std::fs::write(&root_kernels, b"").unwrap();
+        assert_eq!(
+            resolve_kernels_library(&variants_v4_native, &variants_v4_native, None).unwrap(),
+            KernelsLibraryPath::Discovered(root_kernels.clone())
+        );
+
+        // Explicit CUTEAFD_KERNELS_LIB wins over sibling and fails closed when missing.
+        let custom_kernels = root.path().join("custom_kernels.so");
+        std::fs::write(&custom_kernels, b"").unwrap();
+        assert_eq!(
+            resolve_kernels_library(&base_native, &v4_native, Some(custom_kernels.as_os_str())).unwrap(),
+            KernelsLibraryPath::Explicit(custom_kernels)
+        );
+        let missing = root.path().join("missing_kernels.so");
+        let err = resolve_kernels_library(&base_native, &v4_native, Some(missing.as_os_str())).unwrap_err();
+        assert!(err.to_string().contains(KERNELS_LIB_ENV), "{err}");
     }
 }

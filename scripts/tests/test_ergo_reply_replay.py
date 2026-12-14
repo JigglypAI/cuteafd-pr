@@ -1170,6 +1170,31 @@ class ErgoReplyReplayRunnerTests(unittest.TestCase):
         )
         self.assertIn("warning: kill failed: EPERM", stderr_buf.getvalue())
 
+    def test_spark_image_mounts_companion_kernels_dso(self) -> None:
+        target = runner.SparkTarget(
+            rank=0,
+            host="ostrich",
+            fabric_ip="10.55.0.11",
+            port=21000,
+            container_name="cuteafd-ergo-replay-sess-r0",
+            pidfile="/tmp/ergo-replay-sess-r0.pid",
+        )
+        launch, _ = runner.build_spark_ssh_command(
+            target=target,
+            world=4,
+            session_id="sess",
+            spark_bin="/opt/bin/arm64/ergo-reply-replay",
+            spark_native_lib="/opt/lib/arm64/libcuteafd_native.so",
+            wire_format="fp8",
+            max_rows=4096,
+            watchdog_seconds=120,
+            spark_image="cuteafd-spark:test",
+        )
+        remote_cmd = launch[-1]
+        self.assertIn("/opt/lib/arm64/libcuteafd_native.so:/opt/cuteafd/lib/libcuteafd_native.so:ro", remote_cmd)
+        self.assertIn("/opt/lib/arm64/libcuteafd_kernels.so:/opt/cuteafd/lib/libcuteafd_kernels.so:ro", remote_cmd)
+        self.assertIn("test -f /opt/lib/arm64/libcuteafd_kernels.so", remote_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

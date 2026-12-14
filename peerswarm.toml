@@ -312,8 +312,8 @@ description = "maxq WSL2 SM120 GPU lock (quants, GPU numerics, single-GPU correc
 ssh_host = "maxq"
 
 [resources.definitions.maxq-build]
-capacity = 3
-description = "maxq concurrent CPU compile/gate slots (capped at 8 cargo jobs/slot, PSI pressure-gated)"
+capacity = 2
+description = "maxq concurrent CPU compile/gate slots (2 slots, capped at 8 cargo jobs/slot, PSI pressure-gated)"
 ssh_host = "maxq"
 default_build_jobs = 8
 pressure_check = true

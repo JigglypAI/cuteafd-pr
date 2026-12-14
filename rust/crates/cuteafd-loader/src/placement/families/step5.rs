@@ -69,7 +69,7 @@ impl Figures {
         let weights = self.weights.iter().chain(&self.granularity).chain(&self.runtime).filter(|component| match &component.kind {
             ComponentKind::Allocation { template, .. } => template.location == Location::coordinator(rank),
             ComponentKind::AllocationGranularity(owner) => owner.location == Location::coordinator(rank),
-            ComponentKind::Allowance(owner) => owner.location == Location::coordinator(rank)
+            ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) => owner.location == Location::coordinator(rank)
                 && owner.lifetime.contains(Phase::Growth, PhaseOrder::TARGET_THEN_DRAFT),
             _ => false,
         }).try_fold(0u64, |sum, component| -> Result<u64> {
@@ -559,7 +559,7 @@ impl<'a> Step5Recipe<'a> {
             // Slab residency survives delivery-stream retirement. This is not
             // a cudaMalloc request, so it receives no allocation-tail charge.
             runtime.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(rank as u8), bytes,
+                kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(rank as u8), bytes,
                     lifetime: Lifetime::RESIDENT, assumed: false,
                     source: format!("step5/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)") }) });
         }

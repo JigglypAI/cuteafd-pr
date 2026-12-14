@@ -112,10 +112,28 @@ class ProgramInfo(ct.Structure):
 def check(baseline_path: str, candidate_path: str, fixture: Path):
     # Establish the current device context before an AOT program load.
     source = load_file(str(fixture), device="cuda")
+    baseline_file = Path(baseline_path)
+    kernels_env = os.environ.get("CUTEAFD_KERNELS_LIB", "").strip()
+    if kernels_env:
+        kernels_file = Path(kernels_env)
+    else:
+        kernels_file = baseline_file.with_name("libcuteafd_kernels.so")
+        if not kernels_file.is_file() and baseline_file.parent.name in ("x86-64-v2", "x86-64-v4"):
+            kernels_file = baseline_file.parent.parent / "libcuteafd_kernels.so"
+    if not kernels_file.is_file():
+        raise FileNotFoundError(
+            f"missing kernel library {kernels_file} beside {baseline_file} (set CUTEAFD_KERNELS_LIB)"
+        )
     baseline, candidate = ct.CDLL(baseline_path), ct.CDLL(candidate_path)
-    baseline.cuteafd_dsv4_program_info.argtypes = [ct.c_uint32, ct.POINTER(ProgramInfo)]
-    baseline.cuteafd_dsv4_program_load.argtypes = [ct.c_uint32]
-    baseline.cuteafd_dsv4_program_launch.argtypes = [
+    kernels = ct.CDLL(str(kernels_file))
+    count_fn = kernels.cuteafd_kernels_program_count
+    info_fn = kernels.cuteafd_kernels_program_info
+    load_fn = kernels.cuteafd_kernels_program_load
+    launch_fn = kernels.cuteafd_kernels_program_launch
+    count_fn.restype = ct.c_uint32
+    info_fn.argtypes = [ct.c_uint32, ct.POINTER(ProgramInfo)]
+    load_fn.argtypes = [ct.c_uint32]
+    launch_fn.argtypes = [
         ct.c_uint32, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_uint64), ct.c_void_p,
     ]
     add = baseline.cuteafd_add_tp2_shared_async
@@ -123,15 +141,15 @@ def check(baseline_path: str, candidate_path: str, fixture: Path):
     fused = candidate.cuteafd_ernie55_target_moe_post
     fused.argtypes = [ct.c_void_p] * 6 + [ct.c_int, ct.c_void_p]
     indices = []
-    for i in range(baseline.cuteafd_dsv4_program_count()):
+    for i in range(count_fn()):
         info = ProgramInfo()
-        assert baseline.cuteafd_dsv4_program_info(i, ct.byref(info)) == 0
+        assert info_fn(i, ct.byref(info)) == 0
         if info.name == b"ernie55f_mhc_post":
             assert (info.pointers, info.scalars, info.scalar_kinds) == (5, 1, b"i")
             indices.append(i)
     assert len(indices) == 1
     index, = indices
-    assert baseline.cuteafd_dsv4_program_load(index) == 0
+    assert load_fn(index) == 0
     assert all(t.isfinite().all() for t in source.values())
     n = source["routed"].shape[0]
     assert all(t.shape[0] == n for t in source.values())
@@ -152,7 +170,7 @@ def check(baseline_path: str, candidate_path: str, fixture: Path):
         def previous():
             stream = torch.cuda.current_stream().cuda_stream
             assert add(routed.data_ptr(), shared.data_ptr(), delta.data_ptr(), rows * 4096, stream) == 0
-            assert baseline.cuteafd_dsv4_program_launch(index, args, scalar, stream) == 0
+            assert launch_fn(index, args, scalar, stream) == 0
 
         def current():
             stream = torch.cuda.current_stream().cuda_stream

@@ -182,9 +182,12 @@ pub fn card_svg(report: &Report) -> String {
     }
     doc.text(pad, 560.0 + shift, Font::new(13.0, t.ink2), &fit(&r.capacity_line(), 13.0, WIDTH - 2.0 * pad));
     // Publication evidence belongs in the full report, not the fixed-height option strip.
+    // When the capacity line states the served Engram style (#809), it replaces the option chip.
+    let engram_line = r.server.engram_tables().is_some();
     let mut settings: Vec<_> = c.non_default().filter(|s| !DEPLOYMENT.contains(&s.name.as_str())
         && !s.name.starts_with("provenance.") && !s.name.starts_with("qualification.")
         && !(s.name == "pool-tokens" && matches!(s.value.as_deref(), Some("0" | "auto")))
+        && !(engram_line && s.name == "engram-placement")
         && !matches!(s.name.as_str(), "supersedes-checkpoint" | "rtx-expert-layers" | "draft-mode" | "draft-length"))
         .collect();
     settings.sort_by_key(|s| chip_priority(s));

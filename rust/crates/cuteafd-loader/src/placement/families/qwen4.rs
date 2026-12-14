@@ -11,13 +11,13 @@ use crate::placement::planner::{
     solve_prepared, Activation, Allocation, Allowance, Baseline as PlanBaseline, Budget, ByteCurve, BytePiece,
     Component, ComponentKind, Contract, Lifetime as PlanLifetime, Location, Operation, Phase, PhaseOrder,
     Pin, PrefillShape as PlanPrefill, Recipe, Refusal, Request, ResidentWeight, ResolvedPlan, Variable,
-    exact_owner_tail, pooled_small_request_selections, request_list_tail, weight_arena_components,
+    exact_owner_tail, request_list_tail, serving::{SelectorOwners, ServingOwners}, weight_arena_components,
     SM120_ALLOCATION_GRANULARITY_BYTES,
 };
 use crate::placement::*;
 use crate::serving_capacity::qwen_graphs::{
     qwen_admission, qwen_admission_bms_candidate, qwen_admission_step_requests, qwen_resolve_reserve, QwenAdmission,
-    QwenAdmissionInputs, QwenGraphShapeKey, QWEN_DECODE_ROWS, QWEN_UNIT_ROWS,
+    QwenAdmissionInputs, QwenGraphShapeKey, QWEN_UNIT_ROWS,
 };
 use crate::serving_capacity::Exl3Epilogue;
 use cuteafd_core::memory_layout::{Basis, Category};
@@ -166,16 +166,6 @@ fn owner(id: impl Into<String>, location: Location, bytes: u64, category: Catego
     lifetime: PlanLifetime, maximum: u64) -> Component {
     Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
         ByteCurve::fixed(bytes, maximum), false, maximum)
-}
-
-/// An owner whose extent is exactly `per_unit` bytes per 256-token pool unit.
-fn pooled(id: impl Into<String>, location: Location, per_unit: u64, category: Category, group: &str,
-    maximum: u64) -> Result<Component, Refusal> {
-    let curve = ByteCurve::linear(per_unit, per_unit, maximum);
-    let mut component = Component::allocation(Allocation::buffer(id, location, per_unit,
-        PlanLifetime::TARGET, category, group), curve.clone(), false, maximum);
-    component.byte_extent(curve)?;
-    Ok(component)
 }
 
 /// A pooled record set whose charge is its physical cudaMalloc. The engine
@@ -367,6 +357,38 @@ impl<'a> QwenSingle<'a> {
 }
 
 
+/// Exact per-buffer device requests behind `qwen_admission`'s aggregated `"state"`
+/// item on a single owner (`Qwen4Engine::new_placed_with_decode_rows` + `GdnBank`).
+fn qwen_single_state_requests(a: &QwenAdmissionInputs<'_>) -> Result<Vec<u64>, Refusal> {
+    let cfg = a.cfg;
+    let full = cfg.attention[..a.layers].iter().filter(|&&k| k == Qwen4Attention::Full).count() as u64;
+    let gdn = a.layers as u64 - full;
+    let g = cfg.gdn_geometry();
+    let cap = a.decode_capacity() as u64;
+    let conv_slot = ((g.conv_kernel - 1) * g.conv_width() * 2) as u64;
+    let recurrent_slot = (g.value_width() * g.key_dim * 4) as u64;
+    let hc_width = (cfg.hc_count * cfg.hidden) as u64;
+    let has_ple = cfg.ple_layers.first().is_some_and(|&first| first < a.layers);
+    let ple_slot = if has_ple { 9 * hc_width * 2 } else { 0 };
+    let mtp_pending_slot = if a.mtp { 64 * hc_width * 2 } else { 0 };
+    let replay_row = (g.key_heads * g.key_dim * 4 + g.value_width() * 4
+        + g.value_heads * 8 + g.conv_width() * 2) as u64;
+    let gdn_replay = (replay_row * cap).div_ceil(1024) * 1024 * gdn;
+    let ple_replay = if has_ple { cap * hc_width * 2 } else { 0 };
+    let mut requests = vec![
+        gdn.checked_mul(conv_slot).and_then(|n| n.checked_mul(a.slots)).ok_or(Refusal::Overflow("GDN conv"))?,
+        gdn.checked_mul(recurrent_slot).and_then(|n| n.checked_mul(a.slots)).ok_or(Refusal::Overflow("GDN state"))?,
+        ple_slot.checked_mul(a.slots).ok_or(Refusal::Overflow("PLE state"))?,
+        mtp_pending_slot.checked_mul(a.slots).ok_or(Refusal::Overflow("MTP pending"))?,
+        gdn_replay,
+        ple_replay,
+        3 * cap * 4,
+        if a.mtp { 64 * cap * 4 } else { 0 },
+    ];
+    requests.retain(|&bytes| bytes > 0);
+    Ok(requests)
+}
+
 impl Recipe for QwenSingle<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         let inputs = self.inputs;
@@ -421,7 +443,7 @@ impl Recipe for QwenSingle<'_> {
         let tables = overhead.checked_sub(mtp_records)
             .ok_or_else(|| Refusal::InvalidFact("Qwen pool total is below its record arenas".into()))?;
         if tables > 0 {
-            components.push(pooled("qwen.records.metadata", gpu, tables, Category::Kv, "records",
+            components.push(pooled_backing("qwen.records.metadata", gpu, tables, Category::Kv, "records",
                 self.maximum_pages)?);
         }
         let steps = qwen_admission_step_requests(a);
@@ -429,11 +451,17 @@ impl Recipe for QwenSingle<'_> {
             let id = format!("qwen.admission.{index}");
             components.push(owner(id.clone(), gpu, bytes, category, group,
                 PlanLifetime::RESIDENT, self.maximum_pages));
-            // A step workspace is one cudaMalloc per buffer: its tail rounds each
-            // above 1 MiB and hands the rest to the device's sub-MiB pool below.
+            // A step workspace or state bank is one cudaMalloc per buffer: its tail
+            // rounds each above 1 MiB and hands sub-MiB pieces to the shared pool.
             if let Some((_, step)) = steps.iter().find(|(name, _)| *name == group) {
                 components.extend(request_list_tail(&id, gpu, PlanLifetime::RESIDENT, step.requests(),
                     self.maximum_pages)?);
+            } else if group == "state" {
+                components.extend(request_list_tail(&id, gpu, PlanLifetime::RESIDENT,
+                    qwen_single_state_requests(a)?, self.maximum_pages)?);
+            } else if group == "marks" {
+                components.extend(exact_owner_tail(format!("{id}.tail"), id, gpu,
+                    PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
             }
         }
         if inputs.pending_code_bytes > 0 {
@@ -483,13 +511,16 @@ impl Recipe for QwenSingle<'_> {
         }
         if inputs.spark_ranks > 0 && (inputs.preallocation || matches!(inputs.baseline, Baseline::Planned { .. })) {
             // A pre-weight sample cannot already include the future SparkLink.
-            let bytes = crate::serving_capacity::prefill_return_bytes_with_format(
+            let requests = crate::serving_capacity::prefill_return_requests_with_format(
                 a.prefill_shape.map_or(1, |shape| shape.waves),
                 a.prefill_shape.map_or(a.prefill_rows.max(64), |shape| shape.unit_rows),
                 inputs.spark_ranks as u64, cfg.hidden as u64, inputs.spark_reply_format)
                 .map_err(|error| Refusal::InvalidFact(format!("Qwen Spark intake: {error:#}")))?;
+            let bytes = requests.iter().copied().sum();
             components.push(owner("qwen.spark.intake", gpu, bytes, Category::Transport,
                 "Spark intake planes", PlanLifetime::RESIDENT, self.maximum_pages));
+            components.extend(request_list_tail("qwen.spark.intake", gpu, PlanLifetime::RESIDENT,
+                requests, self.maximum_pages)?);
         }
         // The graph reserve is one owner, charged before KV sizing: the family's
         // measured bootstrap high-water plus one in-flight capture's headroom.
@@ -542,16 +573,27 @@ impl Recipe for QwenSingle<'_> {
             requires.extend(experts.requirements(inputs.spark_ranks, variable));
         }
         inputs.encoders.extend(&mut variables, &mut components, 1, inputs.blas_head, false, self.maximum_pages)?;
-        // Sub-MiB requests share driver blocks across owners: one rounding per
-        // selection, phase and device over every small request it keeps live.
-        let pooled = pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT,
-            self.maximum_pages)?;
-        components.extend(pooled);
-        Ok(Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+        for allocation in (SelectorOwners {
+            location: gpu,
+            capacity: a.decode_capacity(),
+            vocab: cfg.vocab_size,
+            device_sampling: false,
+        })
+        .allocations("qwen.selector", ServingOwners::LIFETIME)?
+        {
+            let bytes = allocation.bytes;
+            components.push(Component::allocation(allocation, ByteCurve::fixed(bytes, self.maximum_pages),
+                false, self.maximum_pages));
+        }
+        let mut contract = Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (inputs.spark_ranks > 0)
                 .then(|| reply_formats(inputs.spark_reply_format, inputs.spark_ranks)),
             resident_weight_limit: request.resident_weight_limit, page_rows: page, pool_page_multiple: 1,
-            maximum_pages: self.maximum_pages, gpus: 1, variables, requires, components })
+            maximum_pages: self.maximum_pages, gpus: 1, variables, requires, components };
+        // Sub-MiB requests share driver blocks across owners: one dynamic rounding per
+        // phase and device over every live small request (fixed and page-scaled).
+        contract.add_small_request_pool();
+        Ok(contract)
     }
 }
 
@@ -982,7 +1024,7 @@ pub struct QwenDual<'a> {
     arena: [u64; 2],
     resident: [u64; 2],
     hop_spec: HopSpec,
-    hop_bytes: [u64; 2],
+    hop_layout: HopLinkLayout,
     allow_rotated_i4mr: bool,
 }
 
@@ -1056,9 +1098,8 @@ impl<'a> QwenDual<'a> {
             entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
         let hops = plan_hops(&modes, &hop_spec)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        let hop_bytes: [u64; 2] = hop_buffer_bytes(&hops, &hop_spec, 2)
-            .ok_or(Refusal::Overflow("Qwen residual hop buffers"))?
-            .try_into().map_err(|_| Refusal::InvalidFact("Qwen hop owner count".into()))?;
+        let hop_layout = HopLinkLayout::new(&hops, &hop_spec)
+            .ok_or(Refusal::Overflow("Qwen residual hop buffers"))?;
         let (arena, resident) = tp2_arena(inputs)?;
         if let Some(tokens) = inputs.requested_pool.filter(|&tokens| tokens > 0 && tokens < inputs.context.required()) {
             return Err(Refusal::PoolBelowContext { tokens, context: inputs.context.required() });
@@ -1119,7 +1160,7 @@ impl<'a> QwenDual<'a> {
             return Err(Refusal::InvalidFact("invalid Qwen dual pool extent".into()));
         }
         Ok(Self { inputs, owners, pool: policy, context: policy.compiled_context(), maximum_pages, arena, resident,
-            hop_spec, hop_bytes, allow_rotated_i4mr })
+            hop_spec, hop_layout, allow_rotated_i4mr })
     }
 
     pub fn request(&self) -> Result<Request, Refusal> {
@@ -1279,12 +1320,7 @@ impl Recipe for QwenDual<'_> {
         // metadata, the MTP record arena and pending rows, and the deferred MTP
         // id buffer. The MTP arena is priced as its own physical backing.
         let tables = (1 + decode_cap) * 5 * 4;
-        let hops = plan_hops(&self.owners.iter().map(|&gpu|
-            LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect::<Vec<_>>(), &self.hop_spec)
-            .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        let layout = crate::placement::HopLinkLayout::new(&hops, &self.hop_spec)
-            .ok_or(Refusal::Overflow("Qwen hop control"))?;
-        components.extend(layout.control_components("qwen.hops", PlanLifetime::RESIDENT, self.maximum_pages));
+        components.extend(self.hop_layout.control_components("qwen.hops", PlanLifetime::RESIDENT, self.maximum_pages));
         let mut overhead = [tables, tables];
         let mtp_records = if a.mtp {
             complete.persistent_unit_bytes
@@ -1306,7 +1342,7 @@ impl Recipe for QwenDual<'_> {
         }
         for gpu in 0..2 {
             let location = Location::coordinator(gpu as u8);
-            components.push(pooled(format!("qwen.owner{gpu}.records.metadata"), location,
+            components.push(pooled_backing(format!("qwen.owner{gpu}.records.metadata"), location,
                 overhead[gpu], Category::Kv, "records", self.maximum_pages)?);
             components.push(owner(format!("qwen.owner{gpu}.commit"), location,
                 3 * decode_cap * 4, Category::Kv, "owner commit tables",
@@ -1314,8 +1350,12 @@ impl Recipe for QwenDual<'_> {
             components.push(owner(format!("qwen.owner{gpu}.code"), location,
                 inputs.pending_code_bytes[gpu], Category::Runtime, "loaded code",
                 PlanLifetime::RESIDENT, self.maximum_pages));
-            components.push(owner(format!("qwen.owner{gpu}.hops"), location, self.hop_bytes[gpu],
+            let hops_id = format!("qwen.owner{gpu}.hops");
+            let hop_bytes: u64 = self.hop_layout.receive[gpu].iter().copied().sum();
+            components.push(owner(hops_id.clone(), location, hop_bytes,
                 Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
+            components.extend(request_list_tail(&hops_id, location, PlanLifetime::RESIDENT,
+                self.hop_layout.receive[gpu].clone(), self.maximum_pages)?);
             let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
             if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
                 cfg, &self.owners, gpu, a.slots as usize, unit_rows, a.prefill_rows as usize, a.decode_rows, a.kv_format,
@@ -1379,7 +1419,7 @@ impl Recipe for QwenDual<'_> {
                 // payload is their sum, and its SM120 tail rounds each one above 1 MiB.
                 let (_, step) = steps.iter().find(|(name, _)| *name == group)
                     .ok_or_else(|| Refusal::InvalidFact(format!("Qwen {group} has no request list")))?;
-                components.extend(exact_owner_tail(format!("{id}.tail"), id, location,
+                components.extend(request_list_tail(&id, location,
                     PlanLifetime::RESIDENT, step.requests(), self.maximum_pages)?);
             }
             if inputs.experts.is_none() {
@@ -1390,12 +1430,16 @@ impl Recipe for QwenDual<'_> {
                     ResidentWeights(self.resident[gpu]), self.maximum_pages));
             }
             if inputs.spark_ranks > 0 && gpu == 0 {
-                let bytes = crate::serving_capacity::prefill_return_bytes_with_format(
+                let requests = crate::serving_capacity::prefill_return_requests_with_format(
                     prefill_of(a).waves, prefill_of(a).rows, inputs.spark_ranks as u64,
                     cfg.hidden as u64, SparkReplyFormat::Bf16)
                     .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-                components.push(owner(format!("qwen.spark.intake.{gpu}"), location, bytes,
+                let bytes = requests.iter().copied().sum();
+                let intake_id = format!("qwen.spark.intake.{gpu}");
+                components.push(owner(intake_id.clone(), location, bytes,
                     Category::Transport, "Spark intake planes", PlanLifetime::RESIDENT, self.maximum_pages));
+                components.extend(request_list_tail(&intake_id, location, PlanLifetime::RESIDENT,
+                    requests, self.maximum_pages)?);
             }
             components.push(graph_reserve_owner(inputs.decode_graphs,
                 QwenGraphShapeKey::resolve(2, inputs.spark_ranks > 0), gpu, location,
@@ -1422,17 +1466,25 @@ impl Recipe for QwenDual<'_> {
                 components.push(weights(id, location, demand.resident_weights, self.maximum_pages));
             }
         }
-        let pending = complete.active_state_per_sequence_bytes
+        let mtp_seq_pending = complete.active_state_per_sequence_bytes
             .checked_sub(previous.active_state_per_sequence_bytes)
             .and_then(|bytes| bytes.checked_mul(a.slots))
-            .and_then(|bytes| bytes.checked_add(complete.fixed_state_bytes
-                .checked_sub(3 * QWEN_DECODE_ROWS as u64 * 4)?))
-            .ok_or(Refusal::Overflow("Qwen MTP state"))?;
+            .ok_or(Refusal::Overflow("Qwen MTP pending state"))?;
+        let mtp_drafts = complete.fixed_state_bytes
+            .checked_sub(3 * decode_cap * 4)
+            .ok_or(Refusal::Overflow("Qwen MTP drafts"))?;
+        let pending = mtp_seq_pending.checked_add(mtp_drafts).ok_or(Refusal::Overflow("Qwen MTP state"))?;
         // The MTP layer reads the head owner's pre-mixer streams every step and
         // shares its head and embedding, so it stays on owner0; its MTP KV
         // record stays in that owner's pool unit.
-        components.push(owner("qwen.owner0.mtp.pending", Location::coordinator(0), pending,
-            Category::Kv, "owner0 MTP pending", PlanLifetime::RESIDENT, self.maximum_pages));
+        if pending > 0 {
+            components.push(owner("qwen.owner0.mtp.pending", Location::coordinator(0), pending,
+                Category::Kv, "owner0 MTP pending", PlanLifetime::RESIDENT, self.maximum_pages));
+            let mut pending_requests = vec![mtp_seq_pending, mtp_drafts];
+            pending_requests.retain(|&bytes| bytes > 0);
+            components.extend(request_list_tail("qwen.owner0.mtp.pending", Location::coordinator(0),
+                PlanLifetime::RESIDENT, pending_requests, self.maximum_pages)?);
+        }
         if inputs.host.uploads.len() != 2 {
             return Err(Refusal::InvalidFact("Qwen dual host owners must name both upload owners".into()));
         }
@@ -1454,10 +1506,24 @@ impl Recipe for QwenDual<'_> {
                 destination: vec![0, 1], counts: vec![a.layers] });
         }
         inputs.encoders.extend(&mut variables, &mut components, 2, inputs.blas_head, false, self.maximum_pages)?;
-        Ok(Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+        for allocation in (SelectorOwners {
+            location: Location::coordinator(0),
+            capacity: a.decode_capacity(),
+            vocab: cfg.vocab_size,
+            device_sampling: false,
+        })
+        .allocations("qwen.selector", ServingOwners::LIFETIME)?
+        {
+            let bytes = allocation.bytes;
+            components.push(Component::allocation(allocation, ByteCurve::fixed(bytes, self.maximum_pages),
+                false, self.maximum_pages));
+        }
+        let mut contract = Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (inputs.spark_ranks > 0).then(|| reply_formats(SparkReplyFormat::Bf16, inputs.spark_ranks)),
             resident_weight_limit: request.resident_weight_limit, page_rows: page, pool_page_multiple: 1,
-            maximum_pages: self.maximum_pages, gpus: 2, variables, requires, components })
+            maximum_pages: self.maximum_pages, gpus: 2, variables, requires, components };
+        contract.add_small_request_pool();
+        Ok(contract)
     }
 }
 
@@ -2687,6 +2753,33 @@ mod tests {
     }
 
     #[test]
+    fn pooled_sub_mib_rounding_persists_under_gpu_reserve_override() {
+        use crate::placement::planner::SUB_MIB_POOL_GROUP;
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(4)).unwrap();
+        let baseline_inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: 96 << 30 }, 0, Some(131072),
+            ResidentWeights(0), None);
+        let baseline = admitted(&baseline_inputs).unwrap().1;
+        let pooled_rows = |plan: &ResolvedPlan| -> Vec<(Location, PlanLifetime, String, u64)> {
+            plan.facts.allowances.iter()
+                .filter(|owner| owner.source.starts_with(SUB_MIB_POOL_GROUP))
+                .map(|owner| (owner.location, owner.lifetime, owner.source.clone(), owner.bytes))
+                .collect()
+        };
+        let expected = pooled_rows(&baseline);
+        assert!(!expected.is_empty());
+        for reserve in [0u64, 256 << 20] {
+            let solved = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }.scoped(|| {
+                let inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: 96 << 30 }, 0, Some(131072),
+                    ResidentWeights(0), None);
+                admitted(&inputs).unwrap().1
+            });
+            assert_eq!(solved.budgets[0].headroom, reserve);
+            assert_eq!(pooled_rows(&solved), expected, "reserve={reserve}");
+        }
+    }
+
+    #[test]
     fn dual_rank_ple_workspace_gates_scratch_and_staging_on_ple_owner() {
         let mut config = crate::plan::testing::qwen4_config(4);
         config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
@@ -2965,5 +3058,202 @@ mod tests {
                 .sum::<u64>(),
             6_144
         );
+    }
+
+    /// Regression for #792 on FlashNext (`QwenSingle` and `QwenDual`): state/marks
+    /// (with MTP-off omitting `qwen4/mtp-drafts` and `decode_rows=128` scaling
+    /// commit + drafts without constant-64 misattribution), per-rank Spark intake,
+    /// dual residual hops, RTX vision weights/scratch, `qwen.selector.output`,
+    /// and dynamic pooled sub-MiB rounding on both GPUs.
+    #[test]
+    fn single_and_dual_granularity_covers_transport_state_marks_vision_and_sub_mib_pool() {
+        use crate::placement::planner::{
+            independent_backing_slack, SM120_ALLOCATION_GRANULARITY_BYTES as PAGE,
+            SM120_SHARED_REQUEST_BYTES as SMALL, SUB_MIB_POOL_GROUP,
+        };
+        let config = crate::plan::testing::qwen4_config(4);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        let vis_w = encoder::qwen_vision_weight_bytes(cfg.hidden);
+        let vis_s = encoder::qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, cfg.hidden);
+
+        // 1. QwenSingle: 1× RTX + 2 Sparks + marks + RTX vision (MTP off).
+        let mut s_inputs = single_inputs(&cfg, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+            2, Some(131_072), ResidentWeights(0), None);
+        s_inputs.admission.prefill_rows = 2752;
+        s_inputs.admission.mark_bytes = 51_838_976; // non-2 MiB multiple
+        s_inputs.encoders = QwenEncoders {
+            candidates: vec![crate::plan::encoder::EncoderPlacement {
+                kind: crate::plan::encoder::EncoderKind::Rtx { gpu: 0 },
+                weights: vis_w, scratch: vis_s, replicas: vec![], reason: "rtx0".into(), shortfall: 0,
+            }],
+            media_cache: 0, spark_budgets: vec![],
+        };
+        let s_solved = admitted(&s_inputs).unwrap().1;
+        let find_tail = |plan: &ResolvedPlan, id: &str| plan.facts.allocation_granularity.iter()
+            .find(|g| g.id == id).map(|g| g.bytes().unwrap());
+        // Pin exact `state` request list when MTP is off: NO phantom 16 KiB `qwen4/mtp-drafts`!
+        let state_owner = s_solved.facts.allocations.iter().find(|a| a.group == "state").unwrap();
+        let expected_state_reqs = qwen_single_state_requests(&s_inputs.admission).unwrap();
+        assert!(!expected_state_reqs.contains(&(64 * 64 * 4)),
+            "MTP-off QwenSingle state requests must omit 16 KiB mtp-drafts: {expected_state_reqs:?}");
+        assert!(expected_state_reqs.contains(&(3 * 64 * 4)), "commit tables (768 B) present");
+        assert_eq!(expected_state_reqs.iter().sum::<u64>(), state_owner.bytes);
+        let state_tail = s_solved.facts.allocation_granularity.iter()
+            .find(|g| g.id == format!("{}.tail", state_owner.id))
+            .expect("QwenSingle state request list tail");
+        assert_eq!(state_tail.requests(), expected_state_reqs);
+        assert_eq!(state_tail.bytes().unwrap(), independent_backing_slack(expected_state_reqs.iter().copied()).unwrap());
+        assert_eq!(find_tail(&s_solved, "qwen.spark.intake.tail"),
+            Some(independent_backing_slack(
+                crate::serving_capacity::prefill_return_requests_with_format(
+                    1, 2752, 2, cfg.hidden as u64, SparkReplyFormat::Bf16).unwrap()
+            ).unwrap()));
+        assert_eq!(find_tail(&s_solved, "qwen.encoder.0.weights.tail"), Some(independent_backing_slack([vis_w]).unwrap()));
+        assert_eq!(find_tail(&s_solved, "qwen.encoder.0.scratch.tail"), Some(independent_backing_slack([vis_s]).unwrap()));
+        let marks_owner = s_solved.facts.allocations.iter().find(|a| a.group == "marks").unwrap();
+        assert_eq!(find_tail(&s_solved, &format!("{}.tail", marks_owner.id)),
+            Some(independent_backing_slack([51_838_976]).unwrap()));
+        assert!(s_solved.facts.allocations.iter().any(|a| a.id == "qwen.selector.output" && a.bytes == 64 * 12));
+        // Pin exact Ready sub-MiB pool requested sum and tail bytes on QwenSingle.
+        let s_pool = s_solved.facts.allowances.iter().find(|a|
+            a.location == Location::coordinator(0)
+                && a.lifetime == PlanLifetime { first: Phase::Ready, last: Phase::Ready }
+                && a.source.starts_with(SUB_MIB_POOL_GROUP))
+            .expect("QwenSingle Ready sub-MiB pool");
+        let s_backed: std::collections::BTreeSet<&str> = s_solved.facts.allocation_granularity.iter()
+            .filter(|g| g.location == Location::coordinator(0))
+            .flat_map(|g| g.backings.iter().map(|b| b.backing.as_str()))
+            .collect();
+        let s_small_from_tails: u64 = s_solved.facts.allocation_granularity.iter()
+            .filter(|g| g.location == Location::coordinator(0)
+                && g.evidence == crate::placement::planner::GranularityEvidence::IndependentLarge)
+            .flat_map(|g| g.requests().into_iter().filter(|&b| b <= SMALL))
+            .sum();
+        let s_small_unbacked: u64 = s_solved.facts.allocations.iter()
+            .filter(|a| a.view.is_none()
+                && a.location == Location::coordinator(0)
+                && !matches!(a.category, Category::Runtime | Category::Reserved)
+                && !s_backed.contains(a.id.as_str())
+                && a.bytes <= SMALL)
+            .map(|a| a.bytes)
+            .sum();
+        let s_expected_small = s_small_from_tails + s_small_unbacked;
+        let s_expected_tail = s_expected_small.div_ceil(PAGE) * PAGE - s_expected_small;
+        assert_eq!(s_pool.bytes, s_expected_tail, "QwenSingle Ready pool tail ({})", s_pool.source);
+        assert!(s_pool.source.contains(&format!(", {s_expected_small} B;")),
+            "QwenSingle Ready pool requested sum: {}", s_pool.source);
+
+        // 1b. QwenSingle with MTP enabled includes `64 * cap * 4` (`16,384 B`) in state requests.
+        let mut mtp_config = crate::plan::testing::qwen4_config(4);
+        mtp_config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
+        let mtp_cfg = Qwen4Config::from_hf(&mtp_config).unwrap();
+        let mut s_mtp_inputs = single_inputs(&mtp_cfg, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
+            0, Some(131_072), ResidentWeights(0), None);
+        s_mtp_inputs.admission.mtp = true;
+        let s_mtp_reqs = qwen_single_state_requests(&s_mtp_inputs.admission).unwrap();
+        assert!(s_mtp_reqs.contains(&(64 * 64 * 4)), "MTP-on QwenSingle includes 16 KiB mtp-drafts");
+        let s_mtp_solved = admitted(&s_mtp_inputs).unwrap().1;
+        let s_mtp_state = s_mtp_solved.facts.allocations.iter().find(|a| a.group == "state").unwrap();
+        assert_eq!(s_mtp_reqs.iter().sum::<u64>(), s_mtp_state.bytes);
+
+        // 2. QwenDual: 2× RTX + 2 Sparks at 2752 rows (MTP off: no phantom `owner0.mtp.pending`,
+        // nonzero hop & spark-intake tails + both GPUs pooled).
+        let (_dir, arenas) = dual_fixture(&config, false);
+        let extra = vec![Vec::new(); 4];
+        let experts = vec![None; 4];
+        let gib = 1u64 << 30;
+        let d_inputs = QwenDualInputs {
+            decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
+            blas_head: crate::placement::planner::serving::BlasHead::Native,
+            resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
+            admission: QwenAdmissionInputs {
+                prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
+                kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 2752, slots: 16,
+                mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64,
+            },
+            owner_manifests: [None; 2],
+            gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+            arenas: &arenas, layer_experts: &experts, layer_extra: &extra, fixed: Vec::new(),
+            tp2_workspace: [1 << 20; 2], pending_code_bytes: [0; 2], mark_slots: 18,
+            max_context: 131_072, requested_pool: Some(131_072), spark_ranks: 2, onboard: Onboard::Auto,
+            host: QwenHost::ample(&cfg, 2, 2752).unwrap(),
+            encoders: QwenEncoders {
+                candidates: vec![crate::plan::encoder::EncoderPlacement {
+                    kind: crate::plan::encoder::EncoderKind::Rtx { gpu: 1 },
+                    weights: vis_w, scratch: vis_s, replicas: vec![], reason: "rtx1".into(), shortfall: 0,
+                }],
+                media_cache: 0, spark_budgets: vec![],
+            },
+        };
+        let d_solved = dual_admitted(&d_inputs).unwrap().1;
+        assert!(d_solved.facts.allocations.iter().all(|a| a.id != "qwen.owner0.mtp.pending"),
+            "MTP-off QwenDual must not emit phantom qwen.owner0.mtp.pending");
+        assert!(d_solved.facts.allocation_granularity.iter().all(|g| g.id != "qwen.owner0.mtp.pending.tail"),
+            "MTP-off QwenDual must not emit phantom qwen.owner0.mtp.pending.tail");
+        for gpu in 0..2 {
+            assert!(find_tail(&d_solved, &format!("qwen.owner{gpu}.hops.tail")).is_some_and(|b| b > 0),
+                "dual 2752-row residual hops tail on rtx{gpu}");
+            let pool = d_solved.facts.allowances.iter().find(|a|
+                a.location == Location::coordinator(gpu as u8)
+                    && a.lifetime == PlanLifetime { first: Phase::Ready, last: Phase::Ready }
+                    && a.source.starts_with(SUB_MIB_POOL_GROUP))
+                .expect("dual Ready sub-MiB pool on both ranks");
+            let requested: u64 = pool.source.split(" requests, ").nth(1).unwrap()
+                .split(" B;").next().unwrap().parse().unwrap();
+            assert_eq!(pool.bytes, requested.div_ceil(PAGE) * PAGE - requested);
+        }
+        assert_eq!(find_tail(&d_solved, "qwen.spark.intake.0.tail"),
+            Some(independent_backing_slack(
+                crate::serving_capacity::prefill_return_requests_with_format(
+                    1, 2752, 2, cfg.hidden as u64, SparkReplyFormat::Bf16).unwrap()
+            ).unwrap()));
+        assert_eq!(find_tail(&d_solved, "qwen.encoder.0.weights.tail"), Some(independent_backing_slack([vis_w]).unwrap()));
+        assert_eq!(find_tail(&d_solved, "qwen.encoder.0.scratch.tail"), Some(independent_backing_slack([vis_s]).unwrap()));
+        assert!(d_solved.facts.allocations.iter().any(|a| a.id == "qwen.selector.output" && a.bytes == 64 * 12));
+
+        // 3. QwenDual at `decode_rows = 128` (MTP off AND MTP on):
+        // verifies commit tables scale to `3 * 128 * 4 = 1,536 B` without subtracting constant 64
+        // (no 768 B misattribution into `mtp_drafts`).
+        let mut d128_off = d_inputs;
+        d128_off.admission.decode_rows = 128;
+        let d128_off_solved = dual_admitted(&d128_off).unwrap().1;
+        assert!(d128_off_solved.facts.allocations.iter().all(|a| a.id != "qwen.owner0.mtp.pending"),
+            "MTP-off QwenDual at 128 decode rows must not emit 768 B phantom mtp.pending");
+        for gpu in 0..2 {
+            assert!(d128_off_solved.facts.allocations.iter()
+                .any(|a| a.id == format!("qwen.owner{gpu}.commit") && a.bytes == 3 * 128 * 4));
+        }
+
+        let (_mtp_dir, mtp_arenas) = dual_fixture(&mtp_config, true);
+        let d128_mtp = QwenDualInputs {
+            decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
+            blas_head: crate::placement::planner::serving::BlasHead::Native,
+            resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
+            admission: QwenAdmissionInputs {
+                prefill_shape: None, cfg: &mtp_cfg, layers: 4, mtp: true,
+                kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 2752, slots: 16,
+                mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 128,
+            },
+            owner_manifests: [None; 2],
+            gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+            arenas: &mtp_arenas, layer_experts: &experts, layer_extra: &extra, fixed: Vec::new(),
+            tp2_workspace: [1 << 20; 2], pending_code_bytes: [0; 2], mark_slots: 18,
+            max_context: 131_072, requested_pool: Some(131_072), spark_ranks: 2, onboard: Onboard::Auto,
+            host: QwenHost::ample(&mtp_cfg, 2, 2752).unwrap(),
+            encoders: QwenEncoders::default(),
+        };
+        let d128_mtp_solved = dual_admitted(&d128_mtp).unwrap().1;
+        let expected_seq_pending = 64 * (mtp_cfg.hc_count * mtp_cfg.hidden) as u64 * 2 * 16;
+        let expected_drafts = 64 * 128 * 4; // 32,768 B (NOT 33,536 B!)
+        let mtp_pending_owner = d128_mtp_solved.facts.allocations.iter()
+            .find(|a| a.id == "qwen.owner0.mtp.pending")
+            .expect("MTP-on QwenDual 128-row mtp.pending");
+        assert_eq!(mtp_pending_owner.bytes, expected_seq_pending + expected_drafts);
+        let mtp_pending_tail = d128_mtp_solved.facts.allocation_granularity.iter()
+            .find(|g| g.id == "qwen.owner0.mtp.pending.tail")
+            .expect("MTP-on QwenDual 128-row mtp.pending.tail");
+        assert_eq!(mtp_pending_tail.requests(), vec![expected_seq_pending, expected_drafts]);
     }
 }

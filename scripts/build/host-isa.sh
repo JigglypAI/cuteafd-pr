@@ -95,9 +95,10 @@ cuteafd_host_isa_daemon() {
 }
 
 # cuteafd_host_isa_install OUTPUT NATIVE_BUILD TARGET_DIR_BASE ISA...: install the
-# base daemon and library at OUTPUT and every further ISA under
-# OUTPUT/{bin,lib}-variants/<isa>/. Both directories always exist, so an image
-# can COPY them unconditionally.
+# base daemon and library at OUTPUT, the single baseline kernel DSO (when built)
+# at OUTPUT/libcuteafd_kernels.so (never duplicated per ISA variant), and every
+# further ISA under OUTPUT/{bin,lib}-variants/<isa>/. Both directories always
+# exist, so an image can COPY them unconditionally.
 cuteafd_host_isa_install() {
   local output="$1" native="$2" target="$3"; shift 3
   local base="$1" isa
@@ -105,6 +106,10 @@ cuteafd_host_isa_install() {
   mkdir -p "$output/bin-variants" "$output/lib-variants"
   install -m 0755 "$(cuteafd_host_isa_daemon "$target" "$base")" "$output/cuteafd"
   install -m 0755 "$native/libcuteafd_native.so" "$output/libcuteafd_native.so"
+  rm -f "$output/libcuteafd_kernels.so"
+  if [[ -f "$native/libcuteafd_kernels.so" ]]; then
+    install -m 0755 "$native/libcuteafd_kernels.so" "$output/libcuteafd_kernels.so"
+  fi
   shift
   for isa in "$@"; do
     install -D -m 0755 "$(cuteafd_host_isa_daemon "$target" "$isa")" "$output/bin-variants/$isa/cuteafd"

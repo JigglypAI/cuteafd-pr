@@ -1237,6 +1237,7 @@ release_known_key() {
     EXLR8_MANIFEST|EXLR8_PREFILL_ACTIVATIONS) return 0 ;; # Published native EXLR8 selection and opt-in prefill numerics.
     FITQ_PREFILL) return 0 ;; # GLM Flash / Qwen4 MoE FITQ prefill precision: int8 (default) or exact.
     ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.
+    ERGO_EXPERT_INPUT) return 0 ;; # Ergo Spark request rows: fp8 (default) or bf16 (EXL3 only).
     ERGO_SPARK_EXL3) return 0 ;; # Ergo Spark EXL3 backend: grouped (default at TP6 EXL3 MUL1 K45) or rank (opt-out / non-TP6).
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
@@ -2713,6 +2714,12 @@ release_stage_wip_tree() {
     RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role library libcuteafd_native.so"
     return 1
   }
+  if [[ -f "$raw/libcuteafd_kernels.so" ]]; then
+    mv "$raw/libcuteafd_kernels.so" "$dest/lib/" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage libcuteafd_kernels.so for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
   # Host-ISA variants (scripts/build/host-isa.sh): bin/<isa>/cuteafd, lib/<isa>/libcuteafd_native.so.
   if [[ -d "$raw/bin-variants" ]]; then
     cp -a "$raw/bin-variants/." "$dest/bin/" && rm -rf "$raw/bin-variants" || {

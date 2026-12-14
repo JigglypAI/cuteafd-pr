@@ -68,6 +68,7 @@ class ChatRenderer:
         self.template_date = template_date
         self.native = getattr(tokenizer, "_fidelity_identity", None)
         self.encoder = getattr(tokenizer, "_fidelity_encode_messages", None)
+        self.prompt_tokenizer = getattr(tokenizer, "_fidelity_tokenize_prompt", None)
         self.segment_renderer = getattr(tokenizer, "_fidelity_render_chat", None)
         if template_date is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", template_date):
             raise ValueError("template date must be YYYY-MM-DD")
@@ -145,11 +146,22 @@ class ChatRenderer:
                     messages.insert(0, {"role": "system", "content": ""})
                 messages[0]["tools"] = copy.deepcopy(body["tools"])
             mode = "chat" if body.get("thinking", {}).get("type") == "disabled" else "thinking"
+            # Preserve 1017/1214 fidelity-recipe rendering:
+            # - response_format is intentionally omitted here because EngineClient.generate
+            #   drops response_format on the wire (window prompts carry their own JSON
+            #   instruction), whereas the live OpenAI server renders a Response Format section.
+            # - reasoning_effort defaults to official encoding.py's "high" (75; the live server
+            #   maps named "high" to 50). Windows carry explicit prompt_ids, so KL is unaffected.
             return self.encoder(messages, thinking_mode=mode,
                                 reasoning_effort=body.get("reasoning_effort", "high"))
         return self.tokenizer.apply_chat_template(
             messages, tools=body.get("tools"), tokenize=False,
             add_generation_prompt=assistant is None, **self.template_options(body))
+
+    def _encode_prompt(self, rendered):
+        if self.prompt_tokenizer is not None:
+            return list(self.prompt_tokenizer(rendered, self.tokenizer))
+        return token_ids(self.tokenizer, rendered)
 
     def conversation_ids(self, body, messages):
         """Render a full conversation (no generation prompt) to checkpoint token ids."""
@@ -175,7 +187,7 @@ class ChatRenderer:
             return ids
         if self.encoder:
             text = self.render(rendered)
-            ids = token_ids(self.tokenizer, text)
+            ids = self._encode_prompt(text)
             if self.tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False) != text:
                 raise ValueError("conversation does not re-tokenize losslessly")
             return ids
@@ -195,6 +207,8 @@ class ChatRenderer:
             return list(self.tokenizer.apply_chat_template(
                 normalized_messages(body["messages"]), tools=body.get("tools"),
                 tokenize=True, add_generation_prompt=True, **self.template_options(body)))
+        if self.encoder:
+            return self._encode_prompt(self.render(body))
         return token_ids(self.tokenizer, self.render(body))
 
     def completion(self, body, assistant):
@@ -213,6 +227,11 @@ class ChatRenderer:
             full_ids = list(self.tokenizer.apply_chat_template(
                 normalized_messages(body["messages"] + [assistant]), tools=body.get("tools"),
                 tokenize=True, add_generation_prompt=False, **self.template_options(body)))
+            if full_ids[:len(prompt_ids)] != prompt_ids:
+                raise ValueError("checkpoint tokenizer rewrites the generation prefix")
+            generated = full_ids[len(prompt_ids):]
+        elif self.prompt_tokenizer:
+            full_ids = self._encode_prompt(full)
             if full_ids[:len(prompt_ids)] != prompt_ids:
                 raise ValueError("checkpoint tokenizer rewrites the generation prefix")
             generated = full_ids[len(prompt_ids):]

@@ -100,7 +100,7 @@ fn namespace(component: &mut Component, rank: u8) {
             location(&mut template.location);
             if let Some(view) = &mut template.view { view.backing = name(&view.backing); }
         }
-        ComponentKind::Allowance(owner) => {
+        ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) => {
             location(&mut owner.location);
             if crate::placement::graph_reserve::is_source(&owner.source) {
                 owner.source = crate::placement::graph_reserve::source(&format!("qwen3_5.graphs.{rank}"));
@@ -174,7 +174,7 @@ fn prepare_inner(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLay
             ComponentKind::DriverPageTables { .. } => false,
             ComponentKind::Allocation { template, .. } if rank == 1 && template.id == "weights.upload" => false,
             ComponentKind::Allowance(owner) if rank == 1 && owner.location == Location::HOST => false,
-            ComponentKind::Allowance(owner) if owner.source.starts_with("dense Qwen driver stream slabs (") => false,
+            ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) if owner.source.starts_with("dense Qwen driver stream slabs (") => false,
             _ => true,
         });
         // Each rank has its execution stream and PrefixCopies stream. The
@@ -184,7 +184,7 @@ fn prepare_inner(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLay
         let slabs = cuda_stream_slab_bytes(peak)?;
         contract.components.push(Component { activation: Activation::always(),
             bytes: ByteCurve::fixed(slabs, maximum),
-            kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(0),
+            kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(0),
                 bytes: slabs, lifetime: Lifetime::RESIDENT, assumed: false,
                 source: format!("dense Qwen driver stream slabs ({peak} peak live streams, \
                     SM120 driver/runtime13020 LAZY, #1511 2026-11-08)") }) });
@@ -243,7 +243,7 @@ mod tests {
             assert_eq!(created, if host { 6 } else { 2 });
             for rank in [0, 1] {
                 let slabs = contract.components.iter().filter_map(|component| match &component.kind {
-                    ComponentKind::Allowance(owner) if owner.location == Location::coordinator(rank)
+                    ComponentKind::PhysicalAllowance(owner) if owner.location == Location::coordinator(rank)
                         && owner.source.starts_with("dense Qwen driver stream slabs (") => Some((component, owner)),
                     _ => None,
                 }).collect::<Vec<_>>();

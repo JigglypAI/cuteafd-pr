@@ -1622,7 +1622,7 @@ def test_pmul_replays_verified_generic_without_original_staging(tmp_path, monkey
     "export_b12x_vision_aot.py",
 ])
 def test_compare_sm_worker_disables_standalone_program_cache_under_non_main_load(
-    tmp_path, monkeypatch, fake_cutlass, exporter_name,
+    tmp_path, monkeypatch, fake_cutlass, exporter_name, export_source_root,
 ):
     """#803: compare-sm-exports.py loaded as placement_compare (not __main__) running
     runpy exporters with a warm ProgramCache must disable standalone_program_cache() so
@@ -1660,7 +1660,7 @@ def test_compare_sm_worker_disables_standalone_program_cache_under_non_main_load
     ):
         monkeypatch.setenv(key, val)
 
-    ec_recorder = ec.Recorder(ec.Roots(ROOT, tmp_path))
+    ec_recorder = ec.Recorder(ec.Roots(export_source_root, tmp_path))
     ec_recorder.active = True
     monkeypatch.setattr(ec, "ACTIVE", ec_recorder)
     monkeypatch.setitem(sys.modules, "_export_cache", ec)
@@ -1769,7 +1769,7 @@ def test_compare_sm_worker_disables_standalone_program_cache_under_non_main_load
 
 
 def test_direct_program_cache_disabled_while_kernel_records_recorder_active(
-    tmp_path, monkeypatch, fake_cutlass,
+    tmp_path, monkeypatch, fake_cutlass, export_source_root,
 ):
     """While kernel_records.Recorder is installed, both ProgramCache and standalone_program_cache()
     stay disabled even without compare-sm-exports.py, then re-enable once recording stops."""
@@ -1800,7 +1800,7 @@ def test_direct_program_cache_disabled_while_kernel_records_recorder_active(
         ("TRITON_CACHE_DIR", str(build / ".triton-cache")),
     ):
         monkeypatch.setenv(key, val)
-    ec_recorder = ec.Recorder(ec.Roots(ROOT, tmp_path))
+    ec_recorder = ec.Recorder(ec.Roots(export_source_root, tmp_path))
     ec_recorder.active = True
     monkeypatch.setattr(ec, "ACTIVE", ec_recorder)
 

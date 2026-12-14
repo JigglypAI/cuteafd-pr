@@ -23,13 +23,23 @@ typedef struct {
  * This is an engine contract error, not a CUDA runtime status. */
 #define CUTEAFD_DSV4_ERROR_INSUFFICIENT_RESIDENT_SMS (-12001)
 
-uint32_t cuteafd_dsv4_program_count(void);
-int32_t cuteafd_dsv4_program_info(uint32_t index, cuteafd_dsv4_program_info_t* out);
+/* Explicit per-handle entry points exported by libcuteafd_kernels.so
+ * (loaded via dlopen with RTLD_NOW | RTLD_LOCAL; individual AOT stubs are
+ * hidden). No build/commit handshake exists between libcuteafd_native.so and
+ * libcuteafd_kernels.so: a missing kernel fails closed by name. */
+typedef uint32_t (*cuteafd_kernels_program_count_fn)(void);
+typedef int32_t (*cuteafd_kernels_program_info_fn)(uint32_t index, cuteafd_dsv4_program_info_t* out);
 /* Loads the program's kernels on the current device; idempotent per device. */
-int32_t cuteafd_dsv4_program_load(uint32_t index);
+typedef int32_t (*cuteafd_kernels_program_load_fn)(uint32_t index);
 /* Scalars travel as 64-bit slots: integers by value, float32 as its bits in
  * the low word. Returns the program's status. */
-int32_t cuteafd_dsv4_program_launch(uint32_t index, void* const* pointers,
+typedef int32_t (*cuteafd_kernels_program_launch_fn)(uint32_t index, void* const* pointers,
+    const uint64_t* scalars, void* stream);
+
+uint32_t cuteafd_kernels_program_count(void);
+int32_t cuteafd_kernels_program_info(uint32_t index, cuteafd_dsv4_program_info_t* out);
+int32_t cuteafd_kernels_program_load(uint32_t index);
+int32_t cuteafd_kernels_program_launch(uint32_t index, void* const* pointers,
     const uint64_t* scalars, void* stream);
 
 #ifdef __cplusplus

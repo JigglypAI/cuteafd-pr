@@ -480,11 +480,12 @@ pub fn exl3_rank_scratch_extents(width: usize, rows: usize) -> Result<[usize; 9]
 /// Persistent per-owner I/O extents for the exact per-expert rank dispatch.
 /// Route tables are IDs, distinct flattened slots and ascending row map.
 /// The complete restored-F32 route plane is separate from the per-expert
-/// gather/restored output, and optional wire decoding retains its input.
+/// gather/restored output. Requests land in an aligned device plane when they
+/// cannot be read in place; FP8 rows also need their decoded BF16 plane.
 pub fn exl3_rank_io_bytes(rows: usize, fp8_ingress: bool) -> Result<usize> {
     ensure!((1..=MAX_ROWS).contains(&rows), "invalid Ergo EXL3 owner rows");
     let per_row = (2 * TOPK + 1) * 4 + HIDDEN * (2 + 4 + TOPK * 4)
-        + if fp8_ingress { HIDDEN * 33 / 32 + HIDDEN * 2 } else { 0 };
+        + HIDDEN * 2 + if fp8_ingress { HIDDEN * 33 / 32 } else { 0 };
     rows.checked_mul(per_row).context("Ergo EXL3 owner I/O overflow")
 }
 

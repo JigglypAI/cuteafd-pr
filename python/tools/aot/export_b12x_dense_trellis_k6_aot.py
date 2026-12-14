@@ -604,12 +604,13 @@ def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_output
     """
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
 
+    built = tuple(f for f in families if f != "ergo")
     glmf_keys = {_key(item) for item in shapes_for(("glmf",)) if _bits(item) == 8}
-    shared = shared_codebooks(families)
+    shared = shared_codebooks(built)
     result = []
     seen = set()
     fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
-    for item in shapes_for(families):
+    for item in shapes_for(built):
         if _key(item) not in glmf_keys:
             continue
         name, k, n, side = item[:4]

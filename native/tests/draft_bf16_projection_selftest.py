@@ -7,6 +7,7 @@ Each family contributes its context FC, QKV, context KV, O, gate/up and down.
 import argparse
 import ctypes as ct
 import json
+import os
 from pathlib import Path
 import sys
 import warnings
@@ -103,17 +104,32 @@ def main():
     library.cuteafd_cuda_prepare_cublas_handle.restype = ct.c_int
     assert library.cuteafd_cuda_prepare_cublas_handle() == 0
     indices = {}
+    kernels_lib = None
     if not (args.screen or args.skinny_screen):
         class Info(ct.Structure):
             _fields_ = [("name", ct.c_char * 128), ("pointers", ct.c_uint32),
                         ("scalars", ct.c_uint32), ("scalar_kinds", ct.c_char * 16)]
-        library.cuteafd_dsv4_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]
-        library.cuteafd_dsv4_program_load.argtypes = [ct.c_uint32]
-        library.cuteafd_dsv4_program_launch.argtypes = [ct.c_uint32, ct.POINTER(ct.c_void_p),
-                                                       ct.POINTER(ct.c_uint64), ct.c_void_p]
-        for index in range(library.cuteafd_dsv4_program_count()):
+        lib_path = Path(args.library)
+        kernels_env = os.environ.get("CUTEAFD_KERNELS_LIB", "").strip()
+        if kernels_env:
+            kernels_path = Path(kernels_env)
+        else:
+            kernels_path = lib_path.with_name("libcuteafd_kernels.so")
+            if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
+                kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        if not kernels_path.is_file():
+            raise FileNotFoundError(
+                f"missing kernel library {kernels_path} beside {lib_path} (set CUTEAFD_KERNELS_LIB)"
+            )
+        kernels_lib = ct.CDLL(str(kernels_path))
+        kernels_lib.cuteafd_kernels_program_count.restype = ct.c_uint32
+        kernels_lib.cuteafd_kernels_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]
+        kernels_lib.cuteafd_kernels_program_load.argtypes = [ct.c_uint32]
+        kernels_lib.cuteafd_kernels_program_launch.argtypes = [ct.c_uint32, ct.POINTER(ct.c_void_p),
+                                                               ct.POINTER(ct.c_uint64), ct.c_void_p]
+        for index in range(kernels_lib.cuteafd_kernels_program_count()):
             info = Info()
-            assert library.cuteafd_dsv4_program_info(index, ct.byref(info)) == 0
+            assert kernels_lib.cuteafd_kernels_program_info(index, ct.byref(info)) == 0
             if info.name.startswith(b"draft_bf16_"):
                 assert (info.pointers, info.scalars, info.scalar_kinds) == (3, 1, b"i")
                 indices[info.name.decode()] = index
@@ -140,7 +156,7 @@ def main():
             if not (args.screen or args.skinny_screen):
                 suffix = "_f32" if args.out_dtype == "f32" else ""
                 program_index = indices[f"draft_bf16_k{k}_n{n}{suffix}"]
-                assert library.cuteafd_dsv4_program_load(program_index) == 0
+                assert kernels_lib.cuteafd_kernels_program_load(program_index) == 0
 
             def run(input_, output):
                 if args.screen or args.skinny_screen:
@@ -149,8 +165,8 @@ def main():
                 else:
                     pointers = (ct.c_void_p * 3)(input_.data_ptr(), w.data_ptr(), output.data_ptr())
                     scalars = (ct.c_uint64 * 1)(input_.shape[0])
-                    status = library.cuteafd_dsv4_program_launch(program_index, pointers, scalars,
-                                                                torch.cuda.current_stream().cuda_stream)
+                    status = kernels_lib.cuteafd_kernels_program_launch(program_index, pointers, scalars,
+                                                                        torch.cuda.current_stream().cuda_stream)
                 assert status == 0, (k, n, input_.shape[0], status)
 
             def default(input_, output):

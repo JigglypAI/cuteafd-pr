@@ -606,7 +606,8 @@ impl KimiRecipe {
             return Err(invalid("invalid BLAS physical rank or lane geometry"));
         }
         if self.owners.iter().any(|component| matches!(&component.kind,
-            ComponentKind::Allowance(owner) if owner.source.starts_with("BLAS device initialization") || owner.source.contains("kimi/blas/"))) {
+            ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
+                if owner.source.starts_with("BLAS device initialization") || owner.source.contains("kimi/blas/"))) {
             return Err(invalid("BLAS owners already prepared"));
         }
         let location = Location::coordinator((self.gpus - 1) as u8);
@@ -697,9 +698,25 @@ impl Recipe for KimiRecipe {
             contract.components.extend(crate::placement::expert_usage::components(
                 geometry, &usage_devices(geometry, self.gpus), self.maximum_pages)?);
         }
-        // Intake GPU planes are already fixed owners. Only the transport's
-        // future host/pinned storage joins the shared physical RAM budget here.
-        for link in &self.links {
+        // A lane has one fixed payload, but SparkIntake::with_waves allocates
+        // a separate plane per rank. Bind the physical requests to that payload
+        // before fixed_request_tails can round the aggregate a second time.
+        for (lane, link) in self.links.iter().enumerate() {
+            let group = allocation::spark_intake_group(lane);
+            let fixed = self.fixed.iter().find(|owner| owner.group == group)
+                .ok_or_else(|| invalid(&format!("missing Spark intake owner for lane {lane}")))?;
+            let intake = link.geometry().intake;
+            let location = Location::coordinator(fixed.rank);
+            let requests = intake.allocations(&group, fixed.lifetime)?.into_iter()
+                .filter(|plane| plane.location == location).map(|plane| plane.bytes).collect::<Vec<_>>();
+            let bytes = requests.iter().try_fold(0u64, |sum, n| sum.checked_add(*n));
+            if requests.len() != intake.ranks || bytes != Some(fixed.bytes) {
+                return Err(invalid("Spark intake planes differ from the fixed lane owner"));
+            }
+            let id = format!("{group}.{}", fixed.rank);
+            contract.components.extend(request_list_tail(&id, location, fixed.lifetime, requests, self.maximum_pages)?);
+            // The payload itself stays with the lane. Only host/pinned storage
+            // comes from the transport envelope.
             contract.components.extend(link.components(self.maximum_pages)?.into_iter().filter(|component|
                 matches!(&component.kind, ComponentKind::Allowance(owner)
                     if matches!(owner.location, Location::HOST | Location::PINNED))));
@@ -809,7 +826,7 @@ impl Recipe for KimiRecipe {
                 if fixed.bytes == 0 { continue; }
                 contract.components.push(Component { activation: Activation::always(),
                     bytes: ByteCurve::fixed(fixed.bytes, self.maximum_pages),
-                    kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(fixed.rank),
+                    kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(fixed.rank),
                         bytes: fixed.bytes, lifetime: fixed.lifetime, assumed: true,
                         source: fixed.group.clone() }) });
                 continue;
@@ -1103,7 +1120,7 @@ pub fn stream_slab_owners_with_block(ranks:usize,maximum:u64,block_tp2:bool)->Re
     let bytes=cuda_stream_slab_bytes(peak)?;
     Ok(Component {
         activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(rank as u8),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(rank as u8),
             bytes, lifetime: Lifetime::RESIDENT, assumed: false,
             source: format!("kimi/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 driver/runtime 13020 LAZY, #1511 2026-11-08)") }),
     }) }).collect()
@@ -1452,7 +1469,7 @@ mod tests {
                         recipe.owners.clear();
                         recipe.blas_owners(head).unwrap();
                         let owners = recipe.owners.iter().map(|component| {
-                            let ComponentKind::Allowance(owner) = &component.kind else { panic!("BLAS is opaque") };
+                            let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("BLAS is opaque") };
                             assert!(!owner.assumed);
                             assert_eq!(owner.location, Location::coordinator((gpus - 1) as u8));
                             owner
@@ -1490,7 +1507,7 @@ mod tests {
         recipe.fixed.push(owner.clone());
         let contract = recipe.prepare(&single()).unwrap();
         let code = contract.components.iter().filter_map(|component| match &component.kind {
-            ComponentKind::Allowance(value) if value.source == allocation::CODE_OWNER => Some(value),
+            ComponentKind::PhysicalAllowance(value) if value.source == allocation::CODE_OWNER => Some(value),
             _ => None,
         }).collect::<Vec<_>>();
         assert_eq!(code.len(), 1);
@@ -1508,6 +1525,50 @@ mod tests {
     }
 
     #[test]
+    fn intake_tail_tracks_rank_planes_instead_of_the_lane_total() {
+        let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
+            slot_bytes: 8 << 20, alignment: 4096 };
+        // #16348 measured six 59,183,104-byte requests, each spanning all three waves.
+        for (rows, waves, ranks, plane, tail) in [
+            (2752, 3, 6, 59_183_104, 9_805_824),
+            (2752, 3, 1, 59_183_104, 1_634_304),
+            (128, 1, 6, 921_600, 0), // shared small requests, even when the lane exceeds 1 MiB
+            (192, 1, 2, 1_380_352, 1_433_600),
+        ] {
+            let mut recipe = recipe();
+            let shape = crate::serving_capacity::PrefillShape { unit_rows: rows, waves };
+            let demand = allocation::spark_demand_on(shape, 0, ranks, 0, cuteafd_core::SparkReplyFormat::Bf16).unwrap();
+            assert_eq!(demand.bytes, plane * ranks as u64);
+            recipe.fixed.push(FixedOwner::ready(&demand));
+            recipe.links = production_links(0, ranks, 1, PrefillShape { rows, waves },
+                rings, SparkReplyFormats::default()).unwrap();
+            let contract = recipe.prepare(&single()).unwrap();
+            let id = format!("{}.0", demand.group);
+            let tails = contract.components.iter().filter_map(|component| match &component.kind {
+                ComponentKind::AllocationGranularity(owner) if owner.backings.iter()
+                    .any(|b| b.backing == id) => Some(owner),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(tails.len(), 1);
+            assert_eq!(tails[0].bytes().unwrap(), tail);
+            assert_eq!(tails[0].requests(), vec![plane; ranks]);
+
+            let facts = contract.facts(&[0, 0, 0, 0, 0], 1).unwrap();
+            let mut limits = budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[]).unwrap();
+            limits.push(host_budget(64 << 30, 64 << 30));
+            let peak = evaluate(&facts, &limits).unwrap().into_iter()
+                .filter(|row| row.budget == "rtx0").map(|row| row.owned + row.opaque).max().unwrap();
+            limits[0].logical_bytes = peak;
+            evaluate(&facts, &limits).unwrap();
+            limits[0].logical_bytes -= 1;
+            assert!(matches!(evaluate(&facts, &limits), Err(Refusal::Capacity { .. })));
+
+            recipe.fixed.last_mut().unwrap().bytes -= 1;
+            assert!(recipe.prepare(&single()).is_err());
+        }
+    }
+
+    #[test]
     fn transport_host_receipts_share_capacity_without_duplicate_device_intake() {
         let mut recipe = recipe();
         let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
@@ -1519,9 +1580,14 @@ mod tests {
         assert!(host_bytes >= 1_466_499_072, "host envelope: {host_bytes}");
         let before = recipe.prepare(&single()).unwrap();
         recipe.links = links;
+        assert!(matches!(recipe.prepare(&single()), Err(Refusal::InvalidFact(reason))
+            if reason.contains("missing Spark intake owner")));
+        let shape = crate::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 };
+        let demand = allocation::spark_demand_on(shape, 0, 6, 0, cuteafd_core::SparkReplyFormat::Bf16).unwrap();
+        recipe.fixed.push(FixedOwner::ready(&demand));
         let contract = recipe.prepare(&single()).unwrap();
         let device_allowances = |contract: &Contract| contract.components.iter().filter(|component|
-            matches!(&component.kind, ComponentKind::Allowance(owner)
+            matches!(&component.kind, ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
                 if owner.location == Location::coordinator(0))).count();
         assert_eq!(device_allowances(&contract), device_allowances(&before));
         let mut budgets = budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[]).unwrap();
@@ -1602,7 +1668,7 @@ mod tests {
         let owners = stream_slab_owners(2, 4).unwrap();
         assert_eq!(owners.len(), 2);
         for (rank, component) in owners.iter().enumerate() {
-            let ComponentKind::Allowance(owner) = &component.kind else { panic!("stream slabs are one allowance") };
+            let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("stream slabs are one allowance") };
             assert!(!owner.assumed);
             assert_eq!(owner.location, Location::coordinator(rank as u8));
             assert_eq!(owner.bytes, bytes);

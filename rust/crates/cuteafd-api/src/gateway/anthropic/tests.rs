@@ -767,7 +767,7 @@ async fn scripted_sdk_smoke() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
     let python = std::env::var("ANTHROPIC_SDK_PYTHON").expect("set ANTHROPIC_SDK_PYTHON");
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let script = cuteafd_core::paths::crate_manifest_dir("cuteafd-api")
         .join("../../../scripts/gateway/anthropic-sdk-smoke.py");
     let result = tokio::process::Command::new(python)
         .arg(script)

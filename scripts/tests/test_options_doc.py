@@ -612,7 +612,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             ok = run_bash(f'release_check_decode_graph_buckets {qualified_family} on "{value}"')
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
-    # Wired families (Ergo, LFM3, Inkling 2 #650) let the Rust planner and daemon resolve the launch profile.
+    # Wired families (LFM3, Hy4-Flash #648, Inkling 2 Mini #650, Ling #506) let the Rust planner and daemon resolve the launch profile.
     for wired_family in wired_families:
         assert run_bash(f"family_supports_decode_graph_buckets {wired_family}").returncode != 0
         assert run_bash(f"family_wires_decode_graph_buckets {wired_family}").returncode == 0
@@ -959,8 +959,8 @@ def test_qwen4_and_dense_qwen_bms_pages_are_opt_in_with_defaults_unchanged():
             assert res.returncode == 2, (family, rotated, res.stdout, res.stderr)
     prose = " ".join(DOC.read_text().split())
     assert "Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1–2× RTX, 0–8 Sparks Qwen4-MoE; below) and dense Qwen (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below)" in prose
-    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` across `1..=2` RTX and `0..=8` Sparks (`DECODE_ROWS <= 64`, `SPECULATOR=auto` resolving `off` or explicit `dflash2`/`off`, `DECODE_GRAPH_BUCKETS != on`)" in prose
-    assert "BMS (`i4m`, `i8:i4m`, `i4mr`) and Spark-expert layouts keep the planner's own `auto` (`off`) until hardware `spec == decode` lossless qualification passes, while explicit `SPECULATOR=dflash2` is accepted on 1×/2× RTX with `0..=8` Sparks across non-BMS and BMS KV caches" in prose
+    assert "the `qwen4_moe` launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` across `1..=2` RTX and `0..=8` Sparks (`DECODE_ROWS <= 64`, `SPECULATOR=auto` resolving `dflash2` on 0-Spark layouts and `off` with Sparks, or explicit `dflash2`/`off`, `DECODE_GRAPH_BUCKETS != on`)" in prose
+    assert "BMS (`i4m`, `i8:i4m`, `i4mr`) launches resolve `SPECULATOR=auto` to `dflash2` on qualified `1..=2` RTX / `0`-Spark layouts (refusing a missing drafter checkpoint with its download command rather than serving without speculation, and never selecting native MTP), while BMS Spark-expert layouts (`1..=8` Sparks) resolve to `off`. Explicit `SPECULATOR=dflash2` is accepted on 1×/2× RTX with `0..=8` Sparks across non-BMS and BMS KV caches" in prose
     assert "and the dense Qwen launcher additionally accepts opt-in rotated BMS `GQA_KV_CACHE=i4mr` for `1× RTX` Qwen3.8-27B and Qwen3.5-9B" in prose
     assert "Qwen4 / Qwen4-MoE BMS entries have no `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row." in prose
     assert "BmsEngineNotWired" not in prose

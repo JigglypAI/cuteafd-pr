@@ -318,5 +318,7 @@ def test_spark_image_command_passes_gpus_all_and_infiniband(tmp_path: Path):
     assert "docker run --rm --name cuteafd-g0-sess42-r0" in ostrich_cmd
     assert "--gpus all" in ostrich_cmd
     assert "--device=/dev/infiniband" in ostrich_cmd
+    assert "/libcuteafd_kernels.so:/opt/cuteafd/lib/libcuteafd_kernels.so:ro" in ostrich_cmd
+    assert "test -f /caches/wip-roots/agy-m2a-hw-460/expert/workspace/.cuteafd-wip/libcuteafd_kernels.so" in ostrich_cmd
     assert "docker rm -f cuteafd-g0-sess42-r0" in plan.spark_cleanup_commands["ostrich"][-1]
 

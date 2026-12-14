@@ -1,0 +1,9 @@
+{
+  global:
+    cuteafd_kernels_program_count;
+    cuteafd_kernels_program_info;
+    cuteafd_kernels_program_load;
+    cuteafd_kernels_program_launch;
+  local:
+    *;
+};

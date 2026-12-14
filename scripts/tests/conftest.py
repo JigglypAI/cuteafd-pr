@@ -310,6 +310,18 @@ def _assert_private_cache_root(home: Path) -> None:
 
 
 @pytest.fixture
+def export_source_root():
+    """Record both mounts of this checkout, as the placement worker does."""
+    source = os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR")
+    if source:
+        root = Path(source).resolve().parent.parent
+        if root.samefile(SCRIPTS.parent):
+            # Roots recognizes /workspace/cuteafd as an alias of the real path.
+            return root
+    return SCRIPTS.parent
+
+
+@pytest.fixture
 def tmp_build_root(tmp_path, monkeypatch):
     root = tmp_path / "builds"
     root.mkdir()
@@ -361,7 +373,7 @@ def launcher_capture():
             # Captures outlive a function's tmp_path on xdist workers. Normalize
             # their private roots so later assertions never reference deleted dirs.
             import re
-            root = re.search(r"(/[^\s]+/test_[^/\s]+[0-9]+(?:/example)?)/hf/", result.stderr)
+            root = re.search(r"(/[^\s:'\"]+/test_[^/\s:'\"]+[0-9]+(?:/example)?)/hf/", result.stderr)
             if root:
                 result = type(result)(result.args, result.returncode,
                     result.stdout.replace(root[1], "<root>"), result.stderr.replace(root[1], "<root>"))

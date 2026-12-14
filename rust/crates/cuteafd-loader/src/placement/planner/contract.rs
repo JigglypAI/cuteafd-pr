@@ -156,7 +156,7 @@ impl BytePiece {
             .ok_or(Refusal::Overflow("component curve"))
     }
     /// One backing's requested bytes, or `None` when the split is not exact.
-    fn request(&self, raw: u64) -> Option<u64> {
+    pub(super) fn request(&self, raw: u64) -> Option<u64> {
         if self.backings == 0 || raw % self.backings != 0 { None } else { Some(raw / self.backings) }
     }
     /// Whether every page count of this affine interval splits into whole
@@ -307,6 +307,11 @@ pub enum ComponentKind {
     /// Weight residency can outlive or precede the future allocation ledger.
     ResidentWeight(ResidentWeight),
     AllocationGranularity(AllocationGranularity),
+    /// Dynamic SM120 shared-block rounding over every live coordinator sub-MiB
+    /// direct `cudaMalloc` request (`<= SM120_SHARED_REQUEST_BYTES`) at the
+    /// active selection and pool page count. Covers both fixed and page-scaled
+    /// backings without enumerating the selection Cartesian product.
+    SmallRequestPool { location: Location },
 }
 #[derive(Debug, Clone)]
 pub struct Component {
@@ -379,7 +384,7 @@ impl Component {
             ComponentKind::Reservation(r) => Some((r.location, r.lifetime, false)),
             ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => Some((a.location, a.lifetime, true)),
             ComponentKind::DriverPageTables { location, lifetime, .. } => Some((*location, *lifetime, true)),
-            ComponentKind::ResidentWeight(_) => None,
+            ComponentKind::ResidentWeight(_) | ComponentKind::SmallRequestPool { .. } => None,
             ComponentKind::AllocationGranularity(owner) => Some((owner.location, owner.lifetime, true)),
         }
     }
@@ -513,6 +518,20 @@ impl Contract {
         }
         self.components.extend(mappings);
     }
+    /// Charge each coordinator GPU's SM120 shared-block rounding (`round_2M(S) - S`)
+    /// dynamically over every live sub-MiB request (`<= 1 MiB`) at the active
+    /// placement selection and pool page count, covering both fixed and
+    /// page-scaled allocations without enumerating selection combinations.
+    pub fn add_small_request_pool(&mut self) {
+        self.components.retain(|component| !matches!(component.kind, ComponentKind::SmallRequestPool { .. }));
+        for gpu in 0..self.gpus {
+            self.components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(0, self.maximum_pages),
+                kind: ComponentKind::SmallRequestPool { location: Location::coordinator(gpu as u8) },
+            });
+        }
+    }
     pub fn facts(&self, selected: &[usize], pages: u64) -> Result<Facts, Refusal> {
         self.decisions(selected)?;
         let mut result = Facts { allocation_granularity: vec![], driver_page_tables: vec![], resident_weights: vec![],
@@ -527,7 +546,10 @@ impl Contract {
                 continue;
             }
             let bytes = component.bytes.at(pages)?;
-            if bytes == 0 && !matches!(component.kind, ComponentKind::ResidentWeight(_) | ComponentKind::AllocationGranularity(_)) {
+            if bytes == 0 && !matches!(component.kind,
+                ComponentKind::ResidentWeight(_)
+                | ComponentKind::AllocationGranularity(_)
+                | ComponentKind::SmallRequestPool { .. }) {
                 continue;
             }
             match &component.kind {
@@ -585,6 +607,11 @@ impl Contract {
                     let mut owner = template.clone();
                     owner.weights = ResidentWeights(bytes);
                     result.resident_weights.push(owner);
+                }
+                ComponentKind::SmallRequestPool { location } => {
+                    result.allowances.extend(super::granularity::pooled_small_requests_at(
+                        &self.components, selected, pages, *location, self.phase_order,
+                    )?);
                 }
             }
         }
@@ -714,6 +741,11 @@ impl Contract {
             if let ComponentKind::ResidentWeight(owner) = &component.kind {
                 if !covered(owner.location) {
                     return Err(Refusal::InvalidFact(format!("resident weight {} has no physical budget", owner.id)));
+                }
+            }
+            if let ComponentKind::SmallRequestPool { location } = &component.kind {
+                if !covered(*location) {
+                    return Err(Refusal::InvalidFact("small-request pool has no physical budget".into()));
                 }
             }
         }
@@ -920,6 +952,14 @@ impl Contract {
                     return Err(Refusal::InvalidFact("variable cudaMalloc granularity inventory".into()));
                 }
             }
+            if let ComponentKind::SmallRequestPool { location } = &component.kind {
+                if !matches!(location, Location { device: Device::Coordinator(gpu), domain: Domain::Device }
+                    if usize::from(*gpu) < self.gpus)
+                    || component.bytes != ByteCurve::fixed(0, self.maximum_pages)
+                {
+                    return Err(Refusal::InvalidFact("invalid SM120 sub-MiB request pool component".into()));
+                }
+            }
             if let ComponentKind::Reservation(reservation) = &component.kind {
                 let facts = Facts { allocation_granularity: vec![], driver_page_tables: vec![], resident_weights: vec![], phase_order: self.phase_order, allocations: vec![], deferred: vec![],
                     sequential: vec![], reservations: vec![reservation.clone()], allowances: vec![] };
@@ -958,6 +998,38 @@ impl Contract {
                     {
                         return Err(Refusal::InvalidFact(format!("resident weight {} is not a physical backing", owner.id)));
                     }
+                }
+            }
+        }
+        let mut small_pools = BTreeMap::<Location, Vec<&Component>>::new();
+        for component in &self.components {
+            let ComponentKind::SmallRequestPool { location } = &component.kind else { continue };
+            let peers = small_pools.entry(*location).or_default();
+            if peers.iter().any(|other| component.activation.overlaps(&other.activation)) {
+                return Err(Refusal::InvalidFact("overlapping SM120 sub-MiB request pool".into()));
+            }
+            peers.push(component);
+        }
+        if !small_pools.is_empty() {
+            for component in &self.components {
+                match &component.kind {
+                    ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) => {
+                        if owner.source.starts_with(SUB_MIB_POOL_GROUP)
+                            && small_pools.get(&owner.location).into_iter().flatten()
+                                .any(|pool| component.activation.overlaps(&pool.activation))
+                        {
+                            return Err(Refusal::InvalidFact("duplicate static and dynamic SM120 sub-MiB request pools".into()));
+                        }
+                    }
+                    ComponentKind::Allocation { template, offset: None, deferred: false, .. } => {
+                        if super::granularity::small_pool_allocation_eligible(template, template.location)
+                            && small_pools.get(&template.location).into_iter().flatten()
+                                .any(|pool| component.activation.overlaps(&pool.activation))
+                        {
+                            super::granularity::validate_small_pool_curve_monotonicity(&template.id, &component.bytes)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

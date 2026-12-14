@@ -5,7 +5,7 @@ Goal (TJ, issue #948): before the loop abort is on by default, show the detector
 never fires on good output from the fidelity dataset.
 
 This is a faithful Python port of
-`rust/crates/cuteafd-daemon/src/shared/repeat_guard.rs` (rules R and F). It is
+`rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard.rs` (rules R and F). It is
 NOT the shipped detector; it exists so the evidence run can be done without a
 GPU or a live engine. The port is validated against the crate's own fixture
 (`repeat_guard_fixture.json`) by `--fixture`.
@@ -394,10 +394,10 @@ def run_registered(cache: pathlib.Path, output: pathlib.Path) -> int:
         print(config, json.dumps(metrics, sort_keys=True), flush=True)
         configs.append(dict(config=config, revision=revision,
                             windows_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), **metrics))
-    fixture = root / "rust/crates/cuteafd-daemon/src/shared/repeat_guard_fixture.json"
+    fixture = root / "rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard_fixture.json"
     if run_fixture(fixture):
         return 1
-    detector = root / "rust/crates/cuteafd-daemon/src/shared/repeat_guard.rs"
+    detector = root / "rust/crates/cuteafd-daemon-shared/src/shared/repeat_guard.rs"
     evidence = {
         "schema": "cuteafd.loop_abort.fidelity_evidence/2",
         "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(),

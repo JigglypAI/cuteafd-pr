@@ -1300,7 +1300,7 @@ mod tests {
     fn ernie55_flash_is_named_and_has_its_publication_page() {
         assert_eq!(super::family_title("ernie55_flash"), "ERNIE 5.5 Flash");
         assert!(super::FAMILIES.contains(&"ernie55_flash"));
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
         assert!(root.join("docs/models/ernie55_flash.md").is_file());
     }
 
@@ -1337,7 +1337,7 @@ mod tests {
 
     #[test]
     fn release_smoke_families_have_named_publication_pages() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
         let smoke: Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
         let families: BTreeSet<_> = smoke["entries"].as_array().unwrap().iter()
@@ -1943,7 +1943,7 @@ mod tests {
 
     #[test]
     fn current_exports_dry_render_matches_the_published_results() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
         let matrix = Matrix::load(&root.join(MATRIX_FILE)).unwrap();
         let old: crate::smoke::Matrix = serde_json::from_str(&std::fs::read_to_string(
             root.join("scripts/bench/release-smoke-v4.json")).unwrap()).unwrap();
@@ -2809,7 +2809,7 @@ mod tests {
     /// change byte-identical, on a host that has none of the checkpoints.
     #[test]
     fn placing_committed_reports_rewrites_nothing() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../benchmarks");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../../benchmarks");
         let tmp = tempfile::tempdir().unwrap();
         let mut count = 0;
         let mut stack = vec![root];

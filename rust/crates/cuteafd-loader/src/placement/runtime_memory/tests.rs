@@ -11,10 +11,7 @@ fn fixture() -> (
     BTreeMap<String, RuntimeBuildIdentity>,
     BTreeMap<String, String>,
 ) {
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"
-    )))
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))
     .unwrap();
     let reference = InputFile {
         path: "evidence/startup.jsonl".into(),

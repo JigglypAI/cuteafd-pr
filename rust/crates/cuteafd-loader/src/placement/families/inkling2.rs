@@ -284,6 +284,12 @@ fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String,
         kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
 }
 
+fn physical_allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64)
+    -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime, source, assumed }) })
+}
+
 fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
     for component in &mut components { component.activation = activation.clone(); }
     components
@@ -536,10 +542,10 @@ impl InklingInputs {
         }
         out.extend(allowance(location, self.graph_reserve[gpu], Lifetime { first: Phase::Warmup, last: Phase::Growth },
             crate::placement::graph_reserve::source(&format!("inkling2.graphs.{gpu}")), true, maximum));
-        out.extend(allowance(location, self.code[gpu], Lifetime::RESIDENT,
+        out.extend(physical_allowance(location, self.code[gpu], Lifetime::RESIDENT,
             "Inkling 2 selected-program loaded code (estimated module residency)".into(), true, maximum));
         let peak = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
-        out.extend(allowance(location, cuda_stream_slab_bytes(peak)?, Lifetime::RESIDENT,
+        out.extend(physical_allowance(location, cuda_stream_slab_bytes(peak)?, Lifetime::RESIDENT,
             format!("inkling2/driver-stream-slabs/gpu{gpu} ({peak} peak live streams: model + push copies + conv)"),
             false, maximum));
         if !self.push_required {

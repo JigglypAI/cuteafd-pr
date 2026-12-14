@@ -158,6 +158,8 @@ pub fn vision_input_enabled() -> bool {
 /// The served model's public id, prompt encoding and EOS token ids.
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
+    /// Carry a server-generated receipt to engines that trace first prefill dispatch.
+    pub trace_prefill: bool,
     /// Process diagnostics collected only by `/v1/stats` on a blocking worker.
     pub stats_diagnostics: Option<fn(&mut Value)>,
     pub expert_usage: cuteafd_core::expert_usage::Reader,
@@ -212,11 +214,11 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
-        Self { stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
-                "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>",
+                "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜",
                 "<|image_pad|>", "<|image|>", "<|audio_pad|>", "<|im_start|>", "<|im_end|>",
                 kimi::OPEN, kimi::CLOSE, kimi::SEP, kimi::END,
             ].into_iter().map(str::to_owned))) }
@@ -310,6 +312,9 @@ pub mod auth;
 pub mod health;
 mod limits;
 mod admission;
+mod prefill_timing;
+pub use prefill_timing::{first_prefill, PrefillTiming};
+use prefill_timing::{ChatReceipt, Receipt};
 mod constraints;
 mod tools;
 pub mod chat;
@@ -420,6 +425,7 @@ impl FinishDetail {
 }
 
 pub struct NativeRequest {
+    pub prefill_timing: Option<Box<PrefillTiming>>,
     pub prompt: String,
     pub literal_spans: cuteafd_loader::LiteralSpans,
     pub constraint: Option<NativeConstraint>,
@@ -900,6 +906,7 @@ struct MediaWork {
 /// the engine needs, before admission. Built only by [`build`], shared by the
 /// chat route and the gateway engine backend.
 pub(crate) struct Built {
+    receipt: Option<Receipt>,
     prompt: String,
     literal_spans: cuteafd_loader::LiteralSpans,
     constraint: Option<NativeConstraint>,
@@ -924,6 +931,9 @@ pub(crate) struct Built {
 impl Built {
     /// The rendered prompt text (before media placeholder expansion).
     pub(crate) fn prompt(&self) -> &str { &self.prompt }
+    /// Byte spans encoded without the added-token vocabulary.
+    #[cfg(test)]
+    pub(crate) fn literal_spans(&self) -> &[std::ops::Range<usize>] { &self.literal_spans }
     /// Whether any image or audio source must be prepared.
     pub(crate) fn has_media(&self) -> bool {
         !self.work.images.is_empty() || !self.work.media.is_empty() || !self.work.audio.is_empty()
@@ -932,8 +942,13 @@ impl Built {
 
 /// Validate and render one chat request body for `profile`. Synchronous and
 /// free of side effects except claiming a benchmark probe.
-pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value)
+pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, body: Value)
     -> Result<Built, Rejection> {
+    build_with_receipt(profile, limits, headers, body, None)
+}
+
+fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value,
+    receipt: Option<Receipt>) -> Result<Built, Rejection> {
     if matches!(profile.encoding, ModelEncoding::Ernie55Flash(_)) {
         ernie55_flash::prepare_request(&mut body).map_err(Rejection::bad)?;
     }
@@ -944,7 +959,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
     }
-    images::guard_content(&body, profile.capabilities).map_err(Rejection::bad)?;
+    images::guard_content(&mut body, profile.capabilities).map_err(Rejection::bad)?;
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());
@@ -972,14 +987,45 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             return Err(Rejection::bad("probe audio requires a loaded encoder"));
         }
     }
+    let v41_isolated = matches!(profile.encoding, ModelEncoding::DeepseekV41)
+        && profile.v41_turns.isolates_control_tokens();
     let mut shield = literals::Shield::new(&body);
-    // Kimi shields while rendering. ERNIE's renderer keeps every caller-sourced
-    // string (text, tool names, arguments, results and declarations) one
-    // literal run, as the checkpoint encodes it; marker-only spans would split
-    // those BPE runs at marker boundaries. Ergo shields the final template inputs,
-    // including tool definitions, without touching tool-result ids.
-    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
-        shield.messages(&mut body, &profile.literal_tokens);
+    build_shielded(profile, limits, probe, body, v41_isolated, &mut shield, receipt).map_err(|mut err| {
+        err.message = shield.unescape(&err.message);
+        err
+    })
+}
+
+fn build_shielded(
+    profile: &ModelProfile,
+    limits: NativeLimits,
+    probe: Option<Arc<probe::Probe>>,
+    mut body: Value,
+    v41_isolated: bool,
+    shield: &mut literals::Shield,
+    receipt: Option<Receipt>,
+) -> Result<Built, Rejection> {
+    let v41_image_escape = if v41_isolated {
+        deepseek::v41_turns::escape_recipe_image_token(&mut body)
+    } else {
+        None
+    };
+    let arg_mode = match &profile.encoding {
+        ModelEncoding::DeepseekV41
+            if profile.v41_turns == deepseek::v41_turns::V41Turns::DropCompleted =>
+        {
+            literals::JsonArgMode::DoubleEncodedObject
+        }
+        ModelEncoding::Mistral(_) => literals::JsonArgMode::StringAndObject,
+        _ => literals::JsonArgMode::ObjectOnly,
+    };
+    // Kimi shields while rendering. ERNIE's renderer and DeepSeek V4.1 1214's
+    // isolated renderer keep every non-control segment one uninterrupted
+    // literal run, as their checkpoints encode it; marker-only spans would
+    // split those BPE runs at marker boundaries. Ergo shields the final
+    // template inputs, including tool definitions, without touching tool-result ids.
+    if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
+        shield.messages(&mut body, &profile.literal_tokens, arg_mode);
     }
     let audio_sources = if profile.capabilities.audio {
         if profile.audio_preparer.is_none() { return Err(Rejection::unavailable("audio processor unavailable")); }
@@ -1126,6 +1172,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // thinking/effort settings retain the official conversion precedence.
     let mut converted = parsed.convert(ConversionOptions::default().with_default_thinking_mode(true))
         .map_err(Rejection::bad)?;
+    if let Some(marker) = v41_image_escape.as_deref() {
+        deepseek::v41_turns::unescape_recipe_image_token_tools(&mut converted.conversation.tools, marker);
+    }
     selection.apply(&mut converted.conversation.tools).map_err(Rejection::bad)?;
     if let Some((_, _, thinking)) = &glm_request {
         converted.conversation.thinking_mode = thinking.enabled;
@@ -1200,7 +1249,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // atomically until complete and validated.
     let stream_args = streaming;
     let stop_sequences = converted.parsing_options.stop_sequences.clone();
-    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let id = receipt.as_ref().map_or_else(prefill_timing::completion_id, |r| r.id().to_owned());
     let tap = Arc::new(Mutex::new(Tap::default()));
     // Created here so the engine and the response renderer share one handle.
     let finish_detail = FinishDetail::default();
@@ -1208,6 +1257,35 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         .with_include_usage(!streaming || include_usage), tap: tap.clone() };
     let expanded_media_probe = probe.as_ref().is_some_and(|p| !p.spec.media.is_empty() || !p.spec.audio.is_empty());
     let mut direct_literals = None;
+    let mut glm_request = glm_request;
+    let mut response_format = response_format;
+    // Shield tool schemas and response_format on prompt-rendering copies only,
+    // after validation, ToolConstraints, and output parsers captured originals.
+    // Ergo, Kimi, and Ling3 shield them in render_literals; ERNIE and Qwen4Moe
+    // emit direct literal spans.
+    let prompt_tools_shielded = glm_request.as_mut().is_some_and(|(encoding, raw, _)| {
+        if matches!(
+            encoding,
+            Templated::Ergo(_)
+                | Templated::Ernie55Flash(_)
+                | Templated::Qwen4Moe(_)
+                | Templated::Kimi(_)
+                | Templated::Ling3(_)
+        ) {
+            return false;
+        }
+        shield.tools(raw, &profile.literal_tokens);
+        shield.response_format(&mut response_format, &profile.literal_tokens);
+        true
+    });
+    let prompt_tool_names: Vec<String> = if prompt_tools_shielded {
+        converted.conversation.tools.iter().map(|tool| shield.literal(&tool.name, &profile.literal_tokens)).collect()
+    } else {
+        converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect()
+    };
+    let prompt_selected_name = selection.name().map(|name| {
+        if prompt_tools_shielded { shield.literal(name, &profile.literal_tokens) } else { name.to_owned() }
+    });
     let (prompt, image_sources, processor) = match glm_request {
         Some((Templated::Ergo(encoding), raw, thinking)) => {
             let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
@@ -1297,13 +1375,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
                 (None, true) => glm5::GlmToolChoice::Required,
                 (None, false) => glm5::GlmToolChoice::Auto,
             };
             let options = glm5::GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1315,13 +1393,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => step5::Step5ToolChoice::Named(name.to_owned()),
                 (None, true) => step5::Step5ToolChoice::Required,
                 (None, false) => step5::Step5ToolChoice::Auto,
             };
             let options = step5::Step5PromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1332,13 +1410,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => muse::MuseToolChoice::Named(name.to_owned()),
                 (None, true) => muse::MuseToolChoice::Required,
                 (None, false) => muse::MuseToolChoice::Auto,
             };
             let options = muse::MusePromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1352,7 +1430,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Mistral(encoding), raw, _thinking)) => {
             let options = mistral::MistralPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1364,7 +1442,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Inkling(encoding), raw, _thinking)) => {
             let options = inkling2::InklingPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = encoding.render(&raw, &options).map_err(Rejection::bad)?;
             let parser = inkling2::InklingOutputParser::with_stream_args(inkling2::InklingParserOptions {
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
@@ -1374,7 +1452,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Hy4Flash(encoding), raw, thinking)) => {
             let options = hy4_flash::Hy4PromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };
@@ -1388,7 +1466,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::MiniMax(encoding), raw, _thinking)) => {
             let options = minimax::MiniMaxPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = encoding.render(&raw, &options).map_err(Rejection::bad)?;
             let parser = minimax::MiniMaxOutputParser::new(minimax::MiniMaxParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
@@ -1396,13 +1474,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::MiniMax(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => qwen4::prompt::QwenToolChoice::Named(name.to_owned()),
                 (None, true) => qwen4::prompt::QwenToolChoice::Required,
                 (None, false) => qwen4::prompt::QwenToolChoice::Auto,
             };
             let options = qwen4::QwenPromptOptions { thinking: thinking.enabled,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1414,13 +1492,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => lfm3::Lfm3ToolChoice::Named(name.to_owned()),
                 (None, true) => lfm3::Lfm3ToolChoice::Required,
                 (None, false) => lfm3::Lfm3ToolChoice::Auto,
             };
             let options = lfm3::Lfm3PromptOptions { thinking: thinking.enabled,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1435,8 +1513,25 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 // Supplied native ids already contain image rows; do not render another prompt.
                 (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args))))
             } else {
+            if !v41_isolated {
+                shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
+            }
             let rendered = if matches!(profile.encoding, ModelEncoding::DeepseekV4) {
                 DeepseekV4Encoding::new().render_conversation(&converted.conversation)
+            } else if v41_isolated {
+                let budget = converted.conversation.thinking_mode.then(|| {
+                    v41_budget.unwrap_or_else(|| v41_effort_budget(converted.conversation.reasoning_effort))
+                });
+                let isolated = deepseek::v41_turns::render_isolated(
+                    &converted.conversation,
+                    budget,
+                    v41_image_escape.as_deref(),
+                );
+                direct_literals = Some(isolated.literal_spans);
+                deepseek_recipe_encoding::RenderedPrompt {
+                    prompt: isolated.prompt,
+                    image_sources: isolated.image_sources,
+                }
             } else {
                 let mut rendered = deepseek::v41_turns::render(&converted.conversation, profile.v41_turns)
                     .map_err(Rejection::bad)?;
@@ -1463,7 +1558,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
-    Ok(Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
+    Ok(Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
 }
@@ -1600,7 +1695,7 @@ impl Submitter {
     /// handle; the gateway accounts its own turns from their events instead.
     pub(crate) async fn submit(&self, profile: &ModelProfile, built: Built, usage: Option<crate::usage::UsageHandle>,
         chat_accounting: bool) -> Result<Running, Rejection> {
-        let Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
+        let Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
             streaming, include_usage, id, model, tap, finish_detail, .. } = built;
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
@@ -1627,7 +1722,8 @@ impl Submitter {
                 return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue wait budget expired").retry());
             }
         };
-        if let Some(scope) = &usage { scope.queued(queue_started.elapsed().as_secs_f64() * 1000.); }
+        let permit_wait = queue_started.elapsed();
+        if let Some(scope) = &usage { scope.queued(permit_wait.as_secs_f64() * 1000.); }
         let prepared = prepare_media(profile, &self.images, work, probe.as_ref()).await?;
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
@@ -1640,6 +1736,7 @@ impl Submitter {
         let prefix_cache_source = PrefixCacheSource::default();
         if let Some(scope) = &usage { scope.finish_detail(finish_detail.clone()); }
         let job = NativeRequest {
+            prefill_timing: receipt.map(|r| r.enqueue(permit_wait)),
             prefix_cache_source: prefix_cache_source.clone(),
             finish_detail: finish_detail.clone(),
             audio: prepared.audio,
@@ -1800,7 +1897,7 @@ async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std
     u32::try_from(count).map_err(|_| Rejection::bad("prompt too long"))
 }
 
-async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
+async fn chat(ChatReceipt(receipt): ChatReceipt, State(state): State<NativeState>, headers: axum::http::HeaderMap,
     usage: Option<crate::usage::UsageHandle>, Json(body): Json<Value>) -> Response {
     if let Some(usage) = &usage {
         usage.details(crate::usage::Details {
@@ -1817,7 +1914,7 @@ async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
             usage.cache_session(key);
         }
     }
-    let built = match build(&state.profile, state.limits, &headers, body) {
+    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, receipt) {
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };

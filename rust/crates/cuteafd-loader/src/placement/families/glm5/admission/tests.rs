@@ -1646,7 +1646,7 @@ fn device_stage_rows_partition_each_reference_census_delta_exactly_once() {
         assert_eq!(actual, rows);
         assert_eq!(figures.components(32768).unwrap().len(), 2 * gpus + figures.stages().len());
         for component in figures.components(32768).unwrap() {
-            let ComponentKind::Allowance(owner) = &component.kind else {
+            let (ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)) = &component.kind else {
                 panic!("a census stage is not a physical allocation")
             };
             assert!(!owner.assumed);
@@ -1655,9 +1655,12 @@ fn device_stage_rows_partition_each_reference_census_delta_exactly_once() {
             assert_eq!(component.bytes.at(1).unwrap(), owner.bytes);
         }
         let phase_order = PhaseOrder::DRAFT_THEN_TARGET;
+        let components = figures.components(32768).unwrap();
         for (index, row) in figures.stages().iter().enumerate() {
-            let ComponentKind::Allowance(owner) = &figures.components(32768).unwrap()[2 * gpus + index].kind else {
-                panic!("stage rows stay allowance owners")
+            let owner = match (&components[2 * gpus + index].kind, row.physical) {
+                (ComponentKind::PhysicalAllowance(owner), true) => owner,
+                (ComponentKind::Allowance(owner), false) => owner,
+                (kind, physical) => panic!("stage '{}' physical={physical} emitted unexpected kind {kind:?}", row.label),
             };
             assert_eq!(owner.bytes, row.bytes);
             assert_eq!(owner.location, Location::coordinator(row.rank as u8));
@@ -1669,15 +1672,15 @@ fn device_stage_rows_partition_each_reference_census_delta_exactly_once() {
         for rank in 0..gpus {
             let peak = startup_peak_live_streams(rank, false, false);
             assert_eq!(slabs[rank], crate::placement::planner::cuda_stream_slab_bytes(peak).unwrap());
-            let ComponentKind::Allowance(owner) = &figures.components(32768).unwrap()[gpus + rank].kind else {
-                panic!("stream slabs stay an allowance owner")
+            let ComponentKind::PhysicalAllowance(owner) = &figures.components(32768).unwrap()[gpus + rank].kind else {
+                panic!("stream slabs stay a physical allowance owner")
             };
             assert_eq!(owner.bytes, slabs[rank]);
             assert_eq!(owner.lifetime, Lifetime::RESIDENT);
             assert!(!owner.assumed);
             assert!(owner.source.contains(&format!("{peak} peak live streams")));
-            let ComponentKind::Allowance(context) = &figures.components(32768).unwrap()[rank].kind else {
-                panic!("the context row stays an allowance owner")
+            let ComponentKind::PhysicalAllowance(context) = &figures.components(32768).unwrap()[rank].kind else {
+                panic!("the context row stays a physical allowance owner")
             };
             assert_eq!(context.bytes, figures.context()[rank].bytes - slabs[rank]);
         }
@@ -2492,7 +2495,8 @@ fn sampled_preweight_replaces_census_context_once_and_preserves_capacity() {
                 // context slice, retain startup stream growth and all stages.
                 for case in &mut reference.recipe.owners {
                     case.value.retain(|component| !matches!(&component.kind,
-                        ComponentKind::Allowance(owner) if owner.source.starts_with("GLM context and selected modules:")));
+                        ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
+                            if owner.source.starts_with("GLM context and selected modules:")));
                 }
                 // The same sample left budget-side: the reference the named owner must match.
                 for (rank, budget) in reference.budgets.iter_mut().take(gpus).enumerate() {
@@ -2536,9 +2540,65 @@ fn sampled_preweight_replaces_census_context_once_and_preserves_capacity() {
         assert!(!components.iter().any(|component| matches!(&component.kind,
             ComponentKind::Allowance(owner) if crate::placement::sampled_baseline::is_source(&owner.source))));
         (0..gpus).map(|rank| components[..2 * gpus].iter().filter_map(|component| match &component.kind {
-            ComponentKind::Allowance(owner) if owner.location == Location::coordinator(rank as u8) => Some(owner.bytes),
+            ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
+                if owner.location == Location::coordinator(rank as u8) => Some(owner.bytes),
             _ => None,
         }).sum()).collect()
+    }
+}
+
+#[test]
+fn offline_context_stream_slabs_and_module_touches_persist_while_staging_yields_to_gpu_reserve() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let cfg = cfg();
+    let mut req = request();
+    req.pool = Pin::Auto;
+    for (gpus, expected_ready_module_bytes) in [(1usize, vec![72_615_168 + 69_045_248]), (2, vec![69_045_248, 71_303_168])] {
+        let pool = crate::placement::prepare_pool(pool_facts(
+            &cfg, &vec![96 << 30; gpus], req.context, None, if gpus == 2 { 128 } else { 64 })).unwrap();
+        let make = || {
+            let mut input = production_input(&cfg, gpus, 4, PrefillShape { rows: 128, waves: 3 });
+            input.pool = pool;
+            input
+        };
+        let baseline = make().prepare().unwrap().admit(req.clone()).unwrap().solved;
+        let base_context: Vec<_> = baseline.facts.allowances.iter()
+            .filter(|a| a.source.starts_with("GLM context and selected modules:")).cloned().collect();
+        let base_slabs: Vec<_> = baseline.facts.allowances.iter()
+            .filter(|a| a.source.starts_with("glm/driver-stream-slabs/")).cloned().collect();
+        let base_modules: Vec<_> = baseline.facts.allowances.iter()
+            .filter(|a| a.source.contains("module first touch") || a.source.contains("CUDA module touch"))
+            .cloned().collect();
+        assert_eq!(base_context.len(), gpus);
+        assert_eq!(base_slabs.len(), gpus);
+        assert!(!base_modules.is_empty());
+        assert!(baseline.facts.allowances.iter().any(|a| a.source.contains("device staging")));
+        for reserve in [0u64, 200 << 20] {
+            let solved = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+                .scoped(|| make().prepare().unwrap().admit(req.clone()).unwrap().solved);
+            for rank in 0..gpus {
+                assert_eq!(solved.budgets[rank].headroom, reserve);
+                let ready_modules: u64 = solved.facts.allowances.iter()
+                    .filter(|a| a.location == Location::coordinator(rank as u8)
+                        && a.lifetime.contains(Phase::Ready, solved.facts.phase_order)
+                        && (a.source.contains("module first touch") || a.source.contains("CUDA module touch")))
+                    .map(|a| a.bytes).sum();
+                assert_eq!(ready_modules, expected_ready_module_bytes[rank],
+                    "gpus={gpus} rank={rank} GPU_RESERVE={reserve}: lazy CUDA module touches must persist at Ready");
+            }
+            let context: Vec<_> = solved.facts.allowances.iter()
+                .filter(|a| a.source.starts_with("GLM context and selected modules:")).cloned().collect();
+            let slabs: Vec<_> = solved.facts.allowances.iter()
+                .filter(|a| a.source.starts_with("glm/driver-stream-slabs/")).cloned().collect();
+            let modules: Vec<_> = solved.facts.allowances.iter()
+                .filter(|a| a.source.contains("module first touch") || a.source.contains("CUDA module touch"))
+                .cloned().collect();
+            assert_eq!(context, base_context, "gpus={gpus}: offline context must persist under GPU_RESERVE={reserve}");
+            assert_eq!(slabs, base_slabs, "gpus={gpus}: driver stream slabs must persist under GPU_RESERVE={reserve}");
+            assert_eq!(modules, base_modules, "gpus={gpus}: CUDA module touch rows must persist under GPU_RESERVE={reserve}");
+            assert!(!solved.facts.allowances.iter().any(|a| a.source.contains("device staging")),
+                "gpus={gpus}: transient Load/transport device staging deltas must yield under GPU_RESERVE={reserve}");
+        }
     }
 }
 

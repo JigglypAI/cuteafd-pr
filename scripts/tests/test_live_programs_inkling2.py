@@ -53,6 +53,8 @@ def inkling(monkeypatch):
     stub("b12x")
     stub("b12x.integration")
     stub("b12x.integration.cuteafd", INKLING2_SMALL=_Geometry())
+    stub("b12x.integration.cuteafd.trellis_linear", "compile_trellis_linear_aot", "compile_trellis_linear_fused_aot")
+    stub("b12x.integration.cuteafd.trellis_transform", "compile_trellis_input_aot", "compile_trellis_output_aot")
     stub("b12x.integration.cuteafd.inkling2_attention", "compile_inkling2_attention_aot",
          "compile_inkling2_bms_seal_aot", "compile_inkling2_bms_seal_from_launch_rows_aot")
     stub("b12x.attention")
@@ -194,6 +196,31 @@ def test_inkling2_shared_twins_exclude_the_head_and_relative_bias(inkling):
     assert "draft_bf16_k9728_n768_f32_live" not in names, "drafter projections run eager"
     assert {"native_attention_n6144_k4608_m64_f32_live", "native_attention_n4608_k6144_m64_f32_live"} <= names
     assert not any("m4096" in name or "201088" in name or "100608" in name for name in names)
+
+
+def test_inkling2_fused_target_twins_match_the_exact_k8_route(inkling, monkeypatch):
+    _, live = inkling
+    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
+    import export_b12x_dense_trellis_k6_aot as dense
+
+    work = [("dense_trellis_k6", *entry) for entry in dense.programs(families=("inkling2",), input_dtype="bf16")]
+    exact = {suffix: params for _, suffix, _, params, _ in work}
+    before = len(work)
+    ctx = _context(("inkling2", "dense_trellis_k6"))
+    live.append_live_work(work, ctx)
+    twins = {suffix: (params, factory) for _, suffix, op, params, factory in work[before:]
+             if op == "trellis_linear_fused"}
+    assert set(twins) == {
+        f"trellis_inkling_{projection}_{book}_k8_fused{'' if projection == 'o_tp2' else '_f32'}_live"
+        for projection in ("q", "kv", "rel", "o", "q_tp2", "kv_tp2", "rel_tp2", "o_tp2")
+        for book in ("mcg", "mul1")
+    }
+    for suffix, (params, factory) in twins.items():
+        assert params == dict(exact[suffix.removesuffix("_live")], live_rows=True)
+        assert factory() == ("compile_trellis_linear_fused_aot", (), params)
+    once = list(work)
+    live.append_live_work(work, ctx)
+    assert work == once
 
 
 def _context(geometries):
