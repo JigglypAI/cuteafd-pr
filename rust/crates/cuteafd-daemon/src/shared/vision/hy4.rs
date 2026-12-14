@@ -152,8 +152,7 @@ pub(crate) mod tests {
     /// Header-only Hy4 snapshot: real config, synthetic sparse `vit.*` shard.
     pub(crate) fn snapshot() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let cfg: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json"))).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json")).unwrap();
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
         let contract = VisionContract::from_config(&cfg).unwrap();
         let mut header = serde_json::Map::new();

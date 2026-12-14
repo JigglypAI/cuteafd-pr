@@ -140,10 +140,7 @@ impl Fixtures {
         // Read pinned JSON once; selected inventory validates its actual ABI.
         let manifest =
             read_pinned_json(&manifest_path, &digest_env("LFM3_BMS_MANIFEST_SHA256", 64)?)?;
-        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../third_party/sparkinfer.lock.json"
-        )))?;
+        let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
         let pinned = digest_env("LFM3_BMS_PIN", 40)?;
         ensure!(
             manifest["sparkinfer_revision"] == pinned && lock["revision"] == pinned,

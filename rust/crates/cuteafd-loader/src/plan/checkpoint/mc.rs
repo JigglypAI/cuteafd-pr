@@ -486,7 +486,7 @@ mod tests {
     use crate::plan::checkpoint::CheckpointView;
 
     fn fixture() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/tests/fixtures/mc-v1")
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../../scripts/tests/fixtures/mc-v1")
     }
     pub(super) fn copy_fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -1397,7 +1397,7 @@ mod family_tests {
     fn installed_ergo_mc_reply_ref_sidecar_at_pinned_revision() -> Result<()> {
         const REVISION: &str = "d3406adb334406347a1360670d5501c3f89fb84d";
         const SHA256: &str = "844b46e3dcfefb99f8fa943a82debb0c70936e69b7b4a850d30d26ff2f6e43cd";
-        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/configs");
+        let examples = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../../examples/configs");
         for profile in ["min", "max"] {
             let config = std::fs::read_to_string(examples.join(format!("ergo-exl3-k4-mc-{profile}.config")))?;
             assert!(config.lines().any(|line| line == format!("MODEL_REVISION={REVISION}")), "{profile} pin");

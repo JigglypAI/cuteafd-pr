@@ -211,8 +211,7 @@ pub(super) mod tests {
     }
 
     pub(crate) fn config() -> Ling3Config {
-        Ling3Config::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/ling3/fixtures/config.json"))).unwrap()).unwrap()
+        Ling3Config::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap()
     }
 
     fn args(flags: &[&str]) -> Args {

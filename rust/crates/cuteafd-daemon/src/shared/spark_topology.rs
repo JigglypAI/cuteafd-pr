@@ -289,7 +289,7 @@ mod tests {
         use clap::Parser;
         use cuteafd_loader::plan::{testing, ExpertPlacement, PlanOptions,
             deployment::{DeploymentOptions, DeploymentSpec}, layout::LayoutOptions};
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
         let data: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../scripts/build/spark-package-ranges.json"))?;
         let python = std::env::var_os("CUTEAFD_TEST_PYTHON").map(std::path::PathBuf::from)
@@ -1097,7 +1097,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
     /// The launcher carries no Spark topology keys: every count passes its
     /// shell validation and checkpoint recipes are checked by serve.
     fn launch_check() -> Result<()> {
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
         let output = cuteafd_loader::plan::testing::process::test_process("bash")
             .args(["-c", "source \"$1/scripts/lib/release-common.sh\"; for SPARK_COUNT in {1..8}; do release_validate_spark_count || exit; done", "launch-test"])
             .arg(source).output()?;

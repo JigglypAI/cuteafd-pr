@@ -278,7 +278,7 @@ mod tests {
     /// itself.
     #[test]
     fn every_bms_family_allocates_its_storage_through_the_owned_path() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families");
         let mut files = Vec::new();
         sources(&root, &mut files);
         let mut problems = Vec::new();

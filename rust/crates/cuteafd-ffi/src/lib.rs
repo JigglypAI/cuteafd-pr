@@ -6684,8 +6684,8 @@ mod tests {
         if env::var_os("CUTEAFD_DISABLE_NATIVE_AUTO_DISCOVERY").is_some() {
             return None;
         }
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../..")
+        let path = cuteafd_core::paths::try_repo_root()
+            .ok()?
             .join("native/build/libcuteafd_native.so");
         path.exists().then_some(path)
     }

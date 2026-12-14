@@ -3557,7 +3557,7 @@ mod tests {
         assert_eq!(pass_str, "PASS_PROCEED_PHASE1A");
         assert_eq!(stop_str, "STOP_REPLAN_WIRE_CODECS");
 
-        let py_runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let py_runner = cuteafd_core::paths::crate_manifest_dir("cuteafd-transport")
             .join("../../../scripts/bench/ergo-reply-replay.py");
         let py_src = std::fs::read_to_string(&py_runner)
             .with_context(|| format!("reading {}", py_runner.display()))?;

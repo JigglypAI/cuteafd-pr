@@ -1703,10 +1703,7 @@ mod admission_tests {
     #[test]
     fn all_pins_every_routed_expert_layer_and_refuses_when_short() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-        )))?;
+        std::fs::write(dir.path().join("config.json"), include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))?;
         for ranks in [1, 2] {
             let mut args = args(dir.path());
             args.rtx_gpus = ranks as u32;
@@ -1738,10 +1735,7 @@ mod admission_tests {
         use cuteafd_core::memory_layout::{Basis, Category};
         use families::deepseek_v41::DraftInventory;
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-        )))?;
+        std::fs::write(dir.path().join("config.json"), include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))?;
         for ranks in [1, 2] {
             let mut args = args(dir.path());
             args.rtx_gpus = ranks as u32;
@@ -1872,10 +1866,7 @@ mod admission_tests {
         use cuteafd_core::memory_policy::MemoryPolicy;
         use families::deepseek_v41::admission::{CONTEXT_OWNER, MODULE_OWNER};
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-        )))?;
+        std::fs::write(dir.path().join("config.json"), include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))?;
         let mut args = args(dir.path());
         args.rtx_gpus = 2;
         args.rtx_expert_layers = LocalLayers::Count(0);
@@ -1962,10 +1953,7 @@ mod admission_tests {
     #[test]
     fn explicit_byte_pool_must_cover_fixed_context_after_snapshot_tails() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-        )))?;
+        std::fs::write(dir.path().join("config.json"), include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))?;
         let mut args = args(dir.path());
         args.max_context_tokens = 131_072;
         args.rtx_expert_layers = LocalLayers::Count(0);
@@ -2030,10 +2018,7 @@ mod admission_tests {
             let dir = tempfile::tempdir()?;
             std::fs::write(
                 dir.path().join("config.json"),
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-                )),
+                include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"),
             )?;
             for (ranks, replicas) in [(1, false), (2, false), (2, true)] {
                 let mut args = args(dir.path());
@@ -2075,10 +2060,7 @@ mod admission_tests {
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.json"),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-            )),
+            include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"),
         )?;
         // The sample is already capped (`GPU_MEMORY_CAP` via cuda_memory_info);
         // an odd byte cap checks that no rounding admits past it.
@@ -2161,10 +2143,7 @@ mod admission_tests {
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.json"),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-            )),
+            include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"),
         )?;
         let mut args = args(dir.path());
         args.rtx_expert_layers = LocalLayers::Count(3);
@@ -2275,10 +2254,7 @@ mod admission_tests {
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("config.json"),
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
-            )),
+            include_str!("../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"),
         )?;
         let mut args = args(dir.path());
         args.rtx_expert_layers = LocalLayers::Count(0);

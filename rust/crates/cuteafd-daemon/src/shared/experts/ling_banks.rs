@@ -207,8 +207,7 @@ pub(crate) mod tests {
         plan::experts::{ling_bank_recipe, LingHome, LingRankBanks}};
 
     pub(crate) fn official() -> Ling3Config {
-        Ling3Config::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/ling3/fixtures/config.json"))).unwrap()).unwrap()
+        Ling3Config::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap()
     }
 
     /// The rank-0 bank table of a home that owns every routed layer.

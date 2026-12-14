@@ -275,10 +275,8 @@ fn snapshot_identity(view: &CheckpointView) -> Result<serde_json::Value> {
     }
     // Compile the actual locked transformer module into the diagnostic identity;
     // serving images do not need an invented modeling file in the HF snapshot.
-    identity["modeling_sha256"] = format!("{:x}", Sha256::digest(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/transformers/src/transformers/models/glm5_next/modeling_glm5_next.py")))).into();
-    identity["image_processing_sha256"] = format!("{:x}", Sha256::digest(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/transformers/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py")))).into();
+    identity["modeling_sha256"] = format!("{:x}", Sha256::digest(include_bytes!("../../../../../../third_party/transformers/src/transformers/models/glm5_next/modeling_glm5_next.py"))).into();
+    identity["image_processing_sha256"] = format!("{:x}", Sha256::digest(include_bytes!("../../../../../../third_party/transformers/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py"))).into();
     Ok(identity)
 }
 

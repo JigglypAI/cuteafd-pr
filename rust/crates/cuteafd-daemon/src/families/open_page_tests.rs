@@ -51,7 +51,7 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<String>) {
 
 #[test]
 fn every_bms_family_declares_where_its_open_page_rows_live() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src");
     let mut files = Vec::new();
     sources(&root, &root, &mut files);
     // A family writes BMS pages through the shared write frontier (by any path or import of

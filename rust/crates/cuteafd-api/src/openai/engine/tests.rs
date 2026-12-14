@@ -1111,7 +1111,7 @@ async fn cross_origin_sockets_need_the_key_or_an_allowed_origin() {
 #[tokio::test]
 async fn responses_history_follows_the_1017_drop_thinking_rule() {
     use crate::openai::chat::deepseek::v41_turns::{V41Turns, V41_1017_MODEL_ID};
-    let fixture: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture: Value = serde_json::from_slice(&std::fs::read(cuteafd_core::paths::crate_manifest_dir("cuteafd-api")
         .join("tests/fixtures/v41-encoding/deepseek-v4.1-flash-1017.json")).unwrap()).unwrap();
     let expected = |id: &str| fixture["cases"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["prompt"]
         .as_str().unwrap().to_owned();

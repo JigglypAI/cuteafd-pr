@@ -131,8 +131,7 @@ fn verify_kit(args: &EngineArgs, ticket: &Ticket, plan: &MoeStartupPlan, physica
         && core.receipt_sha256() == ticket.core_receipt_sha256,
         "qualification role/core receipt differs from ticket");
     if physical {
-        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+        let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
         ensure!(lock["revision"].as_str() == Some(ticket.sparkinfer_revision.as_str())
             && lock["source_tree_sha256"].as_str() == Some(ticket.sparkinfer_source_tree_sha256.as_str()),
             "physical qualification requires the test binary's exact pinned SparkInfer source");

@@ -179,7 +179,7 @@ pub(crate) mod testing {
             }
         }
         let mut source = String::new();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families").join(family), &mut source);
+        walk(&cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families").join(family), &mut source);
         source
     }
 

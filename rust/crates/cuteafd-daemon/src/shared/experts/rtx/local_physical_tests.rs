@@ -139,8 +139,7 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
     fixture.peer_abort_initialization(&library)?;
     fixture.strict_device_free(&library, true)?;
     for rank in 0..2 { fixture.configure_memory(&library, rank, 1usize << 30)?; }
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json"))?;
     for world in [1, 2] {
         let package = root.path().join(format!("tp{world}"));
         for capacity in cuteafd_core::Exl3RowPolicy::Nearest.capacities(256)? {

@@ -229,8 +229,8 @@ fn reference_identity(snapshot: &Path) -> Result<serde_json::Value> {
         "modeling_muse_spark_sha256": "969ef27d0187c6f59dc2c8511449d739c790bc0adf4059d88e1d999f48b155d5",
         "configuration_muse_spark_sha256": "9320c4cb5c89f5b42f2d8cb61d835ad92c3659d045429c84bf5e0a699dbdad1f",
         "masking_utils_sha256": "931b92cf0deeb7a4925259a30c905bbf4d645fda88c6eebbc9e61770f5abaa89",
-        "reference_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../python/reference/families/muse_spark/model.py")))),
-        "media_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../python/reference/muse_spark_media.py")))),
+        "reference_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/families/muse_spark/model.py"))),
+        "media_adapter_sha256": format!("{:x}", Sha256::digest(include_bytes!("../../../../../../python/reference/muse_spark_media.py"))),
         "media_sources_sha256": {
             "models/muse_spark/feature_extraction_muse_spark.py": "ea6791c32a840d3bfc62aa61b4193a6865dfa7d05d45068a462580feee76adcf",
             "models/muse_spark/processing_muse_spark.py": "880a4f2328605018ccfbee7a7aef564d32781c308c34df0d145f8ce939e80d78",

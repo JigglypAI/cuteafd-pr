@@ -1577,8 +1577,7 @@ mod tests {
         let fixture = [("gate",1536,128),("up",1536,128),("down",128,1536)].map(|(p,n,k)|
             t(format!("model.layers.0.moe.{p}_proj.weight"),"BF16",&[2,n,k]));
         // A real declaration supplies the activation independently of this reduced test geometry.
-        let source: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"))).unwrap();
+        let source: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json")).unwrap();
         write_snapshot(dir.path(),&source["config"],&fixture,None);
         let tensors = Fp8ExpertTensors::read(dir.path(),shape).unwrap();
         let info = Fp8MoeInfo {hidden:128,slice:256,experts:2,topk:1,intermediate:1536,tp:6,

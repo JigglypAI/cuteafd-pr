@@ -2554,7 +2554,7 @@ mod tests {
     #[test]
     fn release_smoke_entries_all_serve_an_api_key() {
         use super::*;
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
         for matrix in ["scripts/bench/release-smoke-v3.json", "scripts/bench/release-smoke-v4.json", "scripts/bench/release-smoke.example.json"] {
             let matrix: Matrix = serde_json::from_str(&std::fs::read_to_string(root.join(matrix)).unwrap()).unwrap();
             let mut entries: Vec<Entry> = matrix.entries.iter().map(|e| e.merged(&matrix.defaults)).collect();

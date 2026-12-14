@@ -347,7 +347,7 @@ mod tests {
     /// Regenerate with CUTEAFD_WRITE_LOAD_QUANT_FIXTURE=1.
     #[test]
     fn native_load_quant_fixture_matches_host_rule() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/fp8_load_quant.bin");
         let fixture = load_quant_fixture();
         if std::env::var_os("CUTEAFD_WRITE_LOAD_QUANT_FIXTURE").is_some() {

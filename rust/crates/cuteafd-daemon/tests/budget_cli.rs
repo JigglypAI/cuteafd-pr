@@ -166,7 +166,7 @@ fn mimo_automatic_drafter_uses_contents_not_repository_identity() {
 #[test]
 fn speculator_model_override_resolves_one_drafter_snapshot_in_launcher_and_plan() {
     use cuteafd_loader::plan::testing;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let checkpoint = tempfile::tempdir().unwrap();
     testing::write_snapshot(checkpoint.path(), &testing::mimo_flash_config(), &testing::mimo_flash_tensors(), None);
     std::fs::create_dir(checkpoint.path().join("dflash")).unwrap();
@@ -631,7 +631,7 @@ fn installed_example_inventory_detects_absent_checkpoints_and_revisions() {
 fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &std::path::Path) -> std::path::PathBuf {
     let manifest = override_path.unwrap_or_else(|| {
         let same_home = std::env::var_os("HOME").as_deref() == Some(home.as_os_str());
-        cuteafd_core::paths::builds_root_with(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), |key| {
+        cuteafd_core::paths::builds_root_with(&cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon"), |key| {
             if key == "HOME" {
                 Some(home.as_os_str().to_os_string())
             } else if same_home {
@@ -1003,7 +1003,7 @@ fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::P
 
 #[test]
 fn v41_sim5090_overlay_uses_uniform_target_and_memory_pool_for_all_and_packed() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let snapshot = tempfile::tempdir().unwrap();
     cuteafd_loader::plan::testing::write_v41_snapshot(snapshot.path());
     let programs = cuteafd_loader::plan::testing::write_v41_workspaces(snapshot.path());
@@ -1017,7 +1017,7 @@ fn installed_mimo_min_onboarding_is_eligible() {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into), &home);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let example = root.join("examples/configs/mimo-v26-flash-mxfp4-min.config");
     let raw = std::fs::read_to_string(&example).unwrap();
     let config = raw.lines().filter_map(|line| line.split_once('='))
@@ -1063,7 +1063,7 @@ printf '%s %s' "$cap" "$(release_gib "$cap")"
 
 #[test]
 fn installed_example_memory_args_share_launcher_profile_and_weight_budget() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let physical = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
     for (configured, expected) in [("", physical), ("32GiB", 32u64 << 30), ("128GiB", physical)] {
         let args = installed_launcher_memory_args(&root, configured, "glm5");
@@ -1085,7 +1085,7 @@ fn installed_moe_launcher_and_direct_config_resolver_parity() {
 }
 
 fn installed_resolver_parity(names: &[&str]) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let hf_home = require_installed_hf_home("installed_launcher_and_direct_config_resolver_parity",
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
     let programs = installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
@@ -1283,7 +1283,7 @@ if args[1].name == "qwen38-exl3-min.config":
 #[test]
 fn installed_example_deployments_publish_executable_prefill_shapes() {
     // cpu-gate --full enables the installed inventory; sparse fixtures always run.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     run_installed_example_deployments(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"),
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
@@ -1450,7 +1450,7 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let snapshot = require_installed_snapshot("K3.1 integer records", "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
         Some("1455b31b0acc53f36df916864fb541d9f536b3f8"), &hf_home);
     let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
@@ -1552,7 +1552,7 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let mut base: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
     base["programs"].as_array_mut().unwrap()
         .retain(|entry| fp8_base_record(entry["name"].as_str().unwrap()) == MlaKvLayout::Fp8);
@@ -1709,7 +1709,7 @@ fn installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports() {
 
 #[test]
 fn installed_release_matrix_recipe_ids_parse_from_checkpoint_headers() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let matrix: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../benchmarks/current-matrix.json")).unwrap();
     run_installed_release_matrix_recipes(
@@ -1741,7 +1741,7 @@ fn installed_inventory_filters_retired_examples_but_keeps_live_release_cells() {
 #[test]
 fn installed_checkpoint_runners_fail_on_missing_hf_home_checkpoints_or_programs() {
     let temp = tempfile::tempdir().unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let matrix = serde_json::json!({"cells": [], "retired": []});
     for missing_hf in [None, Some( std::ffi::OsString::from("") ),
         Some(temp.path().join("missing-hf").into_os_string())] {

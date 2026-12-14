@@ -63,9 +63,7 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
         write_snapshot(dest, &config, &tensors, None);
     });
 
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json"
-    ))).unwrap();
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json")).unwrap();
     let ptrs = |names: &[&str]| names.iter().map(|&n| serde_json::json!({"name": n})).collect::<Vec<_>>();
     let scalars = |kinds: &[u8]| kinds.iter().map(|&k| serde_json::json!({
         "type": match k { b'i' => "int32", b'l' => "int64", b'f' => "float32", _ => unreachable!() }

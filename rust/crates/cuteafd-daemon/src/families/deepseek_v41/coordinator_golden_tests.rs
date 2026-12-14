@@ -263,7 +263,7 @@ pub(crate) fn mount_one_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::O
 /// source predates them), else the checked-in file.
 pub(crate) fn path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_V41_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families/deepseek_v41/coordinator_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/deepseek_v41/coordinator_golden.json"))
 }
 
 /// Fails the test before a runaway host allocation can pressure a shared host.

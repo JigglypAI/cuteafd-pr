@@ -869,8 +869,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
     };
     #[derive(Parser)]
     struct Args { #[command(flatten)] prefix: PrefixArgs }
-    let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")))? )?;
+    let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))? )?;
     // Retained host off, automatic and fixed; the planner and the scheduler
     // resolve the same two staging marks and keep automatic placement.
     for ((gpus, sparks, drafter, decode_rows, unit_rows, waves, entries, mark_mib), host) in [

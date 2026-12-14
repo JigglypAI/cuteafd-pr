@@ -32,7 +32,7 @@ fn main() {
         "scripts/build/mxfp4-layouts.json",
         "scripts/build/assert-build-filesystem.py",
     ] {
-        println!("cargo:rerun-if-changed={}", repo.join(input).display());
+        println!("cargo:rerun-if-changed=../../../{input}");
     }
     run(Command::new("python3")
         .arg(repo.join("scripts/build/assert-build-filesystem.py")).arg(&out));
@@ -47,15 +47,29 @@ fn main() {
         command
     };
     let fixtures = manifest.join("tests/fixtures");
+    // Use relative source names, prefix remapping, and no build-id so
+    // liblifetime_fixture.so (embedded via include_bytes!) is byte-identical
+    // across different checkout/worktree/jNNNN paths and never busts kache
+    // for cuteafd-ffi and its downstream crates (#738).
+    let out_canon = std::fs::canonicalize(&out).unwrap_or_else(|_| out.clone());
+    let repo_canon = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    let out_remap = format!("-ffile-prefix-map={}={}", out_canon.display(), "OUT_DIR");
+    let repo_remap = format!("-ffile-prefix-map={}={}", repo_canon.display(), "REPO_ROOT");
     run(compiler("cc")
-        .args(["-c", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror"])
-        .arg(fixtures.join("native_library_lifetime.c"))
+        .current_dir(&fixtures)
+        .args(["-c", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror", "-frandom-seed=cuteafd-ffi-fixture"])
+        .arg(&out_remap)
+        .arg(&repo_remap)
+        .arg("native_library_lifetime.c")
         .arg("-I").arg(&out).arg("-o").arg(out.join("fixture.o")));
     run(compiler("c++")
-        .args(["-std=c++17", "-c", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror"])
-        .arg(fixtures.join("native_library_kernels.cc"))
+        .current_dir(&fixtures)
+        .args(["-std=c++17", "-c", "-fPIC", "-O1", "-Wall", "-Wextra", "-Werror", "-frandom-seed=cuteafd-ffi-kernels"])
+        .arg(&out_remap)
+        .arg(&repo_remap)
+        .arg("native_library_kernels.cc")
         .arg("-o").arg(out.join("kernels.o")));
-    run(compiler("c++").args(["-shared", "-fPIC"])
+    run(compiler("c++").args(["-shared", "-fPIC", "-Wl,--build-id=none"])
         .arg(out.join("fixture.o")).arg(out.join("kernels.o"))
         .arg("-o").arg(out.join("liblifetime_fixture.so")));
 }

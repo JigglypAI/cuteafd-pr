@@ -74,8 +74,7 @@ mod tests {
     use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
 
     fn contract() -> (serde_json::Value, VisionContract) {
-        let cfg: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json"))).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json")).unwrap();
         let contract = VisionContract::from_config(&cfg).unwrap();
         (cfg, contract)
     }

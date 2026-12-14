@@ -1354,8 +1354,7 @@ mod tests {
         use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
         use cuteafd_core::BmsPreparedSealBanks;
 
-        let hf = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")))?;
+        let hf = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
         let full = cfg.attention.iter().map(|&layer| layer == Qwen4Attention::Full).collect::<Vec<_>>();
         let first_full = full.iter().position(|has| *has).context("real MoE full layer")?;

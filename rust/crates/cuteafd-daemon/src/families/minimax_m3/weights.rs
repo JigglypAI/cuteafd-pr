@@ -323,8 +323,7 @@ mod tests {
             let dir = tempfile::tempdir_in(fixture.directory())?;
             let tensors = vec![(EMBEDDING.into(), "BF16", vec![4, 128]),
                 ("norm.weight".into(), "BF16", vec![128])];
-            let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/minimax_m3/fixtures/config.json")))?;
+            let mut config: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?;
             config.as_object_mut().unwrap().remove("vision_config");
             let text = &mut config["text_config"];
             for (key, value) in [("vocab_size", 4), ("hidden_size", 128), ("num_hidden_layers", 1),

@@ -725,8 +725,7 @@ fn mixed_tp4_native_admission_equals_physical_arena_with_scalar_tails() -> Resul
     use cuteafd_loader::plan::testing::t;
     use cuteafd_loader::serving_capacity::{fp8_expert_regions, WeightArenaLayout};
     let root = tempfile::tempdir()?;
-    let mut config: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/inkling2/fixtures/config.json")))?;
+    let mut config: serde_json::Value = serde_json::from_str(include_str!("../../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?;
     config["text_config"]["num_hidden_layers"] = 4.into();
     config["text_config"]["local_layer_ids"] = serde_json::json!([0, 1, 2]);
     config["text_config"]["n_layers_per_attn_res_block"] = 2.into();

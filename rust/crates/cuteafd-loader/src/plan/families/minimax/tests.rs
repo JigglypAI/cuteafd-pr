@@ -318,8 +318,8 @@ fn concurrency_snapshot(two_routed: bool) -> (tempfile::TempDir, std::path::Path
     let weights = CoordinatorWeights::plan(&checkpoint, &cfg, 1, &[0; 4]).unwrap();
     let mut programs = dense_manifest(&weights[0])["programs"].as_array().unwrap().clone();
     for name in ["minimax_msa_programs", "minimax_producer_programs", "minimax_forward_programs"] {
-        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!(
-            "{}/../cuteafd-ffi/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            cuteafd_core::paths::crate_manifest_dir("cuteafd-ffi").join(format!("tests/fixtures/{name}.json"))).unwrap()).unwrap();
         programs.extend(fixture["programs"].as_array().unwrap().clone());
     }
     let split = crate::families::minimax_m3::weight_layout::SplitFfnWeights::plan(&checkpoint, &cfg,
@@ -819,7 +819,7 @@ fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minim
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let cfg = MiniMaxM3Config::from_hf(&small).unwrap();
     let fixture = |name: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(
-        format!("{}/../cuteafd-ffi/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap() };
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-ffi").join(format!("tests/fixtures/{name}.json"))).unwrap()).unwrap() };
     let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
     let owners = shared::layer_owners(cfg.layers, gpus);
     let (targets, mount) = if gpus == 2 {
