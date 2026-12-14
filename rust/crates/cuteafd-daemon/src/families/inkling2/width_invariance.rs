@@ -634,6 +634,38 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
     ensure!(args.prefix.prefix_cache_entries>0,"width oracle requires exact prefix staging marks");
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::INKLING2)
         .map_err(|previous|anyhow::anyhow!("Inkling width oracle requires isolated process geometry, found {previous:?}"))?;
+    // The sealed golden runner always preflights the exact width argv with
+    // --check-headers in a CPU-only, network-isolated container. Stop before
+    // loading CUDA, probing peers or opening a Spark transaction.
+    if args.check_headers {
+        use cuteafd_loader::{families::inkling2::{self, admission::SelectedWeights,
+            bms_admission::CandidateAdmission, bms_plan}, placement::AttentionPlacement};
+        cfg.release_geometry()?;
+        let ranks = 1 + usize::from(args.split_device.is_some());
+        let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
+        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        ensure!(catalog.routed_experts().geometry()? == cuteafd_core::ExpertGeometry::INKLING2,
+            "Inkling width expert geometry differs");
+        let selected = SelectedWeights::new(&checkpoint, &cfg, ranks, AttentionPlacement::Heads, true)?;
+        for rank in 0..ranks {
+            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize))?;
+        }
+        if oracle.is_some() {
+            ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                "Small BMS commit verification requires the original MC view");
+            let layout = args.kv_format.bms_layout().context("missing BMS format")?;
+            let prefill = PrefillShape { rows: args.prefill_rows as u64, waves: args.prefill_waves };
+            let shape = bms_plan::shape(args.max_sequences as u64, cfg.max_position as u64,
+                args.decode_rows, prefill, 0, 1)?;
+            let candidate = CandidateAdmission::small(&cfg, ranks, layout, args.swa_format, shape)?;
+            bms_plan::validate_manifest(&candidate, Some(&manifest), &bms_plan::pinned_revision()?)?;
+        } else {
+            inkling2::validate_integer_target_records(Some(&manifest), false, ranks,
+                args.decode_rows as usize, args.kv_format, args.swa_format)?;
+        }
+        println!("Inkling width headers verified ranks={ranks} format={:?} extent={extent}", args.kv_format);
+        return Ok(());
+    }
     // SAFETY: all runtime/native owners are destroyed before this library and its programs.
     let library=Arc::new(unsafe{cuteafd_ffi::NativeLibrary::load(&args.native_lib)?});
     library.cuda_set_device(args.device)?;

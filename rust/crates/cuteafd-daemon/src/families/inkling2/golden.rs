@@ -30,7 +30,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long)] nll: bool,
     /// Optional raw FP32 matching partial-prefix reference logits.
     #[arg(long)] golden: Option<PathBuf>,
-    #[arg(long)] check_headers: bool,
+    #[arg(long)] pub(super) check_headers: bool,
     /// Diagnostic native hidden/routes/logits at selected zero-based layers.
     #[arg(long, value_delimiter=',')] tap_layers: Vec<usize>,
     /// Compare the actual served target's teacher-forced decode/verify widths.
@@ -69,7 +69,7 @@ impl GoldenArgs {
         }
         ensure!(self.commit_invariance && !self.width_invariance.is_empty()
             && !self.wide_batch && !self.graph_parity && !self.nll && self.golden.is_none()
-            && !self.check_headers && self.last_layer == 0 && self.tap_layers.is_empty()
+            && self.last_layer == 0 && self.tap_layers.is_empty()
             && self.decode_graph_buckets == DecodeGraphBuckets::Off,
             "Small BMS requires eager --width-invariance with --commit-invariance");
         ensure!(self.swa_format == cuteafd_core::GqaRowServingLayout::I8
@@ -409,6 +409,7 @@ fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
         let crate::cli::Commands::Inkling2Golden(mut args) = cli.command else { anyhow::bail!("wrong command") };
         assert!(args.bms_oracle()?.is_some());
         args.split_device = Some(1);
+        args.check_headers = true;
         assert!(args.bms_oracle()?.is_some());
         macro_rules! refuse {
             ($field:ident, $value:expr) => {{
