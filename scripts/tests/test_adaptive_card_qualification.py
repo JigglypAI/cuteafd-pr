@@ -20,11 +20,12 @@ POLICY = dict(cards=['card'], levels=[1, 8], baseline='dev', candidate='cand', b
 
 def window(value, index, prompt):
     return dict(window=index, aggregate_tok_s=value, errors=0, contaminated=False,
-                window_health=dict(dirty=False, effective_cpu_psi_pct=1.5, graph_captures_delta=0),
+                window_health=dict(dirty=False, window_wall_s=2.1, effective_cpu_psi_pct=1.5, graph_captures_delta=0),
                 graph=dict(available=True, devices=[dict(totals=dict(evictions=0))]),
                 throttle=dict(verdict='clean', covered_s=2.0, reason_covered_s=2.0, throttle_s=0.0),
-                thermal=dict(gpus=[dict(index=0, interval=dict(power_limit_mean_w=425)),
-                                    dict(index=1, interval=dict(power_limit_mean_w=425))]),
+                thermal=dict(from_s=0, to_s=2, gpus=[
+                    dict(index=0, interval=dict(power_limit_mean_w=425)),
+                    dict(index=1, interval=dict(power_limit_mean_w=425))]),
                 selected_attempt=0, prompt_sha256=prompt, output_sha256=prompt + '-out')
 
 
@@ -324,3 +325,46 @@ def test_missing_attempt_identity_is_neither_selected_nor_discarded(fields):
     attempt, = band['attempts']
     assert attempt['selected'] is None and attempt['fabric_samples'] == []
     assert not qual.selected_attempt_matches(w)
+
+
+@pytest.mark.parametrize('change', [
+    lambda w: w['window_health'].pop('window_wall_s'),
+    lambda w: w['window_health'].update(window_wall_s=None),
+    lambda w: w['window_health'].update(window_wall_s=False),
+    lambda w: w['window_health'].update(window_wall_s=0),
+    lambda w: w['window_health'].update(window_wall_s=-1),
+    lambda w: w['window_health'].update(window_wall_s=float('inf')),
+    lambda w: w['thermal'].pop('from_s'),
+    lambda w: w['thermal'].update(from_s=None),
+    lambda w: w['thermal'].update(from_s=2),
+    lambda w: w['thermal'].update(from_s=3),
+    lambda w: w['thermal'].update(to_s=None),
+    lambda w: w['thermal'].update(to_s=float('nan')),
+])
+def test_invalid_selected_timing_cannot_pass_even_when_history_agrees(change):
+    rows = pair(1)
+    w = rows[1]['sweep'][0]['windows'][0]
+    change(w)
+    w['attempts'] = [dict(w, attempt=0)]
+    assert qual.selected_attempt_matches(w)
+    assert decide(rows, 1)['decision'] == 'continue'
+    verdict = decide(rows + pair(2) + pair(3), 3)
+    assert verdict['decision'] == 'fail'
+    assert [(level['n'], level['median']) for level in verdict['levels']] == [(2, None), (3, None)]
+    assert 'wall duration or thermal interval' in verdict['levels'][0]['evidence'][0]['reason']
+
+
+def test_missing_single_window_duration_withholds_adaptive_report(tmp_path, capsys):
+    rows = pair(1) + pair(2) + pair(3)
+    for row in rows:
+        point = row['sweep'][0]
+        w = point['windows'][0]
+        row['sweep'][0] = dict(w, c=1)
+        row['sweep C1'] = w['aggregate_tok_s']
+        row['prompt_identity'] = {'sweep C1': w['prompt_sha256']}
+    rows[0]['sweep'][0]['window_health'].pop('window_wall_s')
+    assert runner.record_outcomes(tmp_path, [], {'dev': {}, 'cand': {}}, iter(rows), POLICY) == 1
+    assert 'median=' not in capsys.readouterr().out
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert len(summary['rows']) == 6 and not summary['medians'] and not summary['paired_deltas']
+    assert 'Adaptive comparisons withheld' in (tmp_path / 'summary.md').read_text()

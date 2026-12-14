@@ -340,6 +340,8 @@ ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
 case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
 ergo_spark_exl3="$(get ERGO_SPARK_EXL3 "")"
 case "$ergo_spark_exl3" in ""|rank|grouped) ;; *) release_die "ERGO_SPARK_EXL3 must be rank or grouped" ;; esac
+ergo_expert_input="$(get ERGO_EXPERT_INPUT "")"
+case "$ergo_expert_input" in ""|fp8|bf16) ;; *) release_die "ERGO_EXPERT_INPUT must be fp8 or bf16" ;; esac
 # The reference transform on compressed partial replies; checked before any container below.
 spark_reply_transform="$(get SPARK_REPLY_TRANSFORM "")"
 attention_plan_rows="$(get ATTENTION_PLAN_ROWS auto)"
@@ -368,6 +370,9 @@ if [[ -n $ergo_expert_activations ]]; then
 fi
 if [[ -n $ergo_spark_exl3 ]]; then
   shared_env_args+=(-e "CUTEAFD_ERGO_SPARK_EXL3=$ergo_spark_exl3")
+fi
+if [[ -n $ergo_expert_input ]]; then
+  shared_env_args+=(-e "CUTEAFD_ERGO_EXPERT_INPUT=$ergo_expert_input")
 fi
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
@@ -401,6 +406,9 @@ if [[ -n $ergo_expert_activations ]]; then
 fi
 if [[ -n $ergo_spark_exl3 ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_ERGO_SPARK_EXL3=$ergo_spark_exl3")
+fi
+if [[ -n $ergo_expert_input ]]; then
+  shared_worker_env_args+=(-e "CUTEAFD_ERGO_EXPERT_INPUT=$ergo_expert_input")
 fi
 if [[ -n $spark_reply_transform ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_SPARK_REPLY_TRANSFORM=$spark_reply_transform")
@@ -3362,7 +3370,7 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$ergo_kv" --swa-kv-cache "$ergo_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     # The server's and the workers' own keys that change memory or the Spark backend.
-    for pair in ERGO_SPARK_EXL3:--ergo-spark-exl3 ERGO_EXPERT_ACTIVATIONS:--ergo-expert-activations; do
+    for pair in ERGO_SPARK_EXL3:--ergo-spark-exl3 ERGO_EXPERT_INPUT:--ergo-expert-input ERGO_EXPERT_ACTIVATIONS:--ergo-expert-activations; do
       [[ -z "$(get "${pair%%:*}")" ]] || plan_draft_args+=("${pair#*:}" "$(get "${pair%%:*}")")
     done
     [[ "$speculator" != dspark ]] || plan_draft_args+=(--draft-kv-cache "$ergo_draft_kv")

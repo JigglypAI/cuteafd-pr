@@ -381,10 +381,15 @@ pub(super) fn admit_spark(
     let catalog = input.expert_catalog()?;
     let is_exl3 = catalog.exl3().is_some();
     let exl3_mode = cuteafd_core::resolve_ergo_spark_exl3_mode(is_exl3, peers.len())?;
+    let input_rows = cuteafd_core::ergo_expert_input();
+    input_rows.validate(is_exl3).map_err(anyhow::Error::msg)?;
     let geometry = ExpertGeometry::ERGO;
     let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len(), intake_home)?;
     let spec = prepared.geometry();
     let endpoint = spec.endpoints.endpoint;
+    tracing::info!(expert_input = input_rows.label(), ingress = ?endpoint.ingress,
+        request_row_bytes = endpoint.ingress.request_row_bytes(geometry.hidden as usize),
+        "Ergo Spark request rows");
     let executions = fit::spark_executions_for_rows(
         is_exl3,
         prefill.waves,
@@ -502,7 +507,7 @@ pub(super) fn link_spark_for_backend<'a>(
     let mut shape = SparkSessionShape::for_geometry(
         endpoint.capacity,
         geometry,
-        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        super::exchange::request_dtype(cuteafd_core::ergo_expert_input()),
     )?;
     shape.flags |= cuteafd_transport::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
     let (send, recv) = endpoint
@@ -767,9 +772,7 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    // The omitted prefill format depends on the experts, which the bench capture cannot see.
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format",
-        &cuteafd_core::SparkReplyFormat::from(policy.prefill.format).to_string());
+    publish_replies(policy, reply_formats);
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -1262,6 +1265,15 @@ pub(super) fn with_runtime<T>(
     )
 }
 
+/// The omitted prefill format depends on the experts, which the bench capture cannot see:
+/// publish and log the served pair here.
+fn publish_replies(phases: ErgoPhases, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+    let [prefill, decode] = [phases.prefill, phases.decode]
+        .map(|phase| cuteafd_core::SparkReplyFormat::from(phase.format).to_string());
+    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &prefill);
+    crate::commands::bench::log_reply_formats(&prefill, &decode, formats);
+}
+
 /// Ergo's target logits always run its native head program (`core_ops.rs`
 /// logits), never the shared BF16 cuBLAS head, so the diagnostic exact
 /// route cannot be honoured. Refuse it instead of silently ignoring it.
@@ -1424,6 +1436,43 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// #812: runs with i8 prefill replies logged prefill=bf16.
+    #[test]
+    fn startup_log_names_the_served_reply_formats() {
+        use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
+        use cuteafd_loader::families::ergo::NativeSparkFormat::{Exl3, Mxfp4};
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let explicit = SparkReplyFormats { prefill: Some(Bf16), decode: None };
+        for (formats, experts, prefill) in [
+            (SparkReplyFormats::default(), Exl3, "i8"),
+            (SparkReplyFormats::default(), Mxfp4, "i8"),
+            (explicit, Exl3, "bf16"),
+        ] {
+            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats, experts,
+                transform: cuteafd_core::spark_reply::SparkReplyTransform::Off, sidecar: false,
+                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+            let (_, published) = tracing::subscriber::with_default(subscriber, || {
+                cuteafd_bench::context::capture_resolved(|| publish_replies(phases, formats))
+            });
+            assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned())]);
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let line = format!("resolved Spark reply phase formats prefill={prefill} decode=bf16 prefill_explicit={}",
+                formats.prefill.is_some());
+            assert!(text.contains(&line), "{text}");
+        }
+    }
+
     #[derive(clap::Parser)]
     struct Cmd {
         #[command(flatten)]

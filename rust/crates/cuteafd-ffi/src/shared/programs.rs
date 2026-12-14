@@ -1672,9 +1672,76 @@ void mock_fail(int status) {{ fail = status; }}
         }
     }
 
+    // Check the native index actually loaded, independently of the reader's scratch size.
+    fn check_inkling_local_readers(mock: &RecordMock, library: &NativeLibrary, programs: &Programs<'_>,
+        format: cuteafd_core::GqaRowServingLayout, present: bool) -> Result<()> {
+        use crate::inkling2::{Attention, Kind::Local, Route::{Decode, Prefill}};
+        use cuteafd_core::GqaRowServingLayout::{Fp8, I8};
+        let tag = match format { Fp8 => "fp8", I8 => "i8", _ => unreachable!() };
+        for (route, label, rows) in [(Decode, "decode", 64), (Decode, "decode", 128), (Prefill, "prefill", 4096)] {
+            for (family, parts, suffix) in [("inkling2", 1, ""), ("inkling2", 2, "_tp2"), ("inkling2_mini", 1, "")] {
+                let name = format!("{family}_local_attention_{label}_{tag}_v2_m{rows}{suffix}");
+                let result = if family == "inkling2" {
+                    Attention::load_rank_rows(programs, Local, route, format, parts, rows).map(|r| r.scratch_bytes())
+                } else {
+                    crate::inkling2_mini::Attention::load_rows(programs, Local, route, format, rows).map(|r| r.scratch_bytes())
+                };
+                if present {
+                    assert_eq!(result?, 1024);
+                    assert_eq!(mock.last(library, b"mock_loaded"), name);
+                } else {
+                    assert!(programs.spec_optional(&name)?.is_none());
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(&name), "{name}: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_batch24_local_readers_require_matching_native_exports() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{Fp8, I8};
+        use serde_json::{Value, json};
+
+        // Batch 24 c3ae89005834, share/PROGRAMS.json (i8 local readers and FP8 packers)
+        // and the entire share/PROGRAMS.spark.json. The SM121 worker has no Inkling programs.
+        let roles: Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling_ring_batch24.json"))?;
+        let coordinator = roles["sm120"].as_array().unwrap();
+        let worker = roles["sm121"].as_array().unwrap();
+        assert_eq!((coordinator.len(), worker.len()), (15, 10));
+        let dev: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/inkling_fp8_ring_sm120.json"))?;
+        let readers: Vec<_> = dev.iter().map(|e| e["name"].as_str().unwrap().to_owned())
+            .filter(|name| name.contains("_local_attention_")).collect();
+        assert_eq!(readers.len(), 9);
+        for (entries, has_i8) in [(coordinator, true), (worker, false)] {
+            let mock = RecordMock::new(entries);
+            let library = mock.library();
+            let programs = library.programs()?.with_manifest(&mock.manifest)?;
+            check_inkling_local_readers(&mock, &library, &programs, I8, has_i8)?;
+            check_inkling_local_readers(&mock, &library, &programs, Fp8, false)?;
+            let error = library.programs()?.with_selected_manifest_value(json!({"programs": entries}), &readers)
+                .err().expect("missing FP8 readers selected");
+            assert!(error.to_string().contains("active program missing"), "{error:#}");
+            if has_i8 {
+                // Same table size and FP8 packers. Swapping a single real reader
+                // must fail before loading, even when the other eight still match.
+                for reader in &readers {
+                    let mut swapped = coordinator.clone();
+                    let slot = swapped.iter_mut().find(|e| e["name"] == reader.replace("_fp8_", "_i8_")).unwrap();
+                    *slot = dev.iter().find(|e| e["name"] == *reader).unwrap().clone();
+                    let error = library.programs()?.with_manifest_value(json!({"programs": swapped}))
+                        .err().expect("manifest-only FP8 reader accepted");
+                    assert!(error.to_string().contains(reader), "{error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn inkling_fp8_ring_binds_compiled_records_and_rejects_corrupt_operands() -> Result<()> {
-        use crate::inkling2::{Attention, Kind::Local, Route::{Decode, Prefill}, producers::{self, Precision}};
+        use crate::inkling2::{Attention, Kind::Local, Route::Decode, producers::{self, Precision}};
         use crate::inkling2_mini as mini;
         use cuteafd_core::GqaRowServingLayout::Fp8;
         use serde_json::{Value, json};
@@ -1697,14 +1764,7 @@ void mock_fail(int status) {{ fail = status; }}
             mini::producers::Producer::load(&programs, op)?;
             assert_eq!(mock.last(&library, b"mock_loaded"), op.name()?);
         }
-        for (route, rows) in [(Decode, 64), (Decode, 128), (Prefill, 4096)] {
-            for parts in [1, 2] {
-                let reader = Attention::load_rank_rows(&programs, Local, route, Fp8, parts, rows)?;
-                assert_eq!(reader.scratch_bytes(), 1024);
-            }
-            let reader = mini::Attention::load_rows(&programs, Local, route, Fp8, rows)?;
-            assert_eq!(reader.scratch_bytes(), 1024);
-        }
+        check_inkling_local_readers(&mock, &library, &programs, Fp8, true)?;
 
         for entry in &entries {
             let name = entry["name"].as_str().unwrap();

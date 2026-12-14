@@ -656,3 +656,35 @@ fn every_family_media_marker_is_a_media_literal() {
     let found: Vec<_> = tokens.spans(&text, true).into_iter().map(|span| text[span].to_owned()).collect();
     assert_eq!(found, media.map(str::to_owned));
 }
+
+#[test]
+fn literal_tokens_skip_whitespace_only_tokens_but_keep_control_and_spaced_tokens() {
+    let tokens = LiteralTokens::new(
+        [
+            "\n",
+            "\n\n",
+            "\t",
+            "\t\t",
+            "   ",
+            "<ctrl4>",
+            "<ctrl100>",
+            "]<]start of image[>[",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let text = "First line.\nSecond line.\n\n\t\t   Indented\n<ctrl4> and ]<]start of image[>[ <ctrl100>";
+    let all_matches: Vec<_> = tokens
+        .spans(text, false)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect();
+    assert_eq!(all_matches, vec!["<ctrl4>", "]<]start of image[>[", "<ctrl100>"]);
+
+    let media_matches: Vec<_> = tokens
+        .spans(text, true)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect();
+    assert_eq!(media_matches, vec!["]<]start of image[>["]);
+}

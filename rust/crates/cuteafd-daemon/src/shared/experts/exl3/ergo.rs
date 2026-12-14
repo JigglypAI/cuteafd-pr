@@ -386,7 +386,7 @@ pub(crate) struct ErgoRank<'a> {
     wire: Option<V41Exl3Wire<'a>>,
     scratch: Vec<DeviceAllocation<'a>>,
     route_tables: DeviceAllocation<'a>,
-    input: Option<DeviceAllocation<'a>>,
+    input: DeviceAllocation<'a>,
     decoded: Option<DeviceAllocation<'a>>,
     gathered: DeviceAllocation<'a>,
     restored: DeviceAllocation<'a>,
@@ -529,14 +529,14 @@ impl<'a> ErgoRank<'a> {
             RouteStaging::bytes(capacity),
             Tag::workspace("experts/ergo-exl3-route-tables"),
         )?;
-        let (wire, input, decoded) = if fp8 {
+        let input = DeviceAllocation::new(
+            library,
+            capacity * ingress.request_row_bytes(HIDDEN),
+            Tag::workspace("experts/ergo-exl3-wire-input"),
+        )?;
+        let (wire, decoded) = if fp8 {
             (
                 Some(library.v41_exl3_wire()?),
-                Some(DeviceAllocation::new(
-                    library,
-                    capacity * HIDDEN * 33 / 32,
-                    Tag::workspace("experts/ergo-exl3-wire-input"),
-                )?),
                 Some(DeviceAllocation::new(
                     library,
                     capacity * HIDDEN * 2,
@@ -544,7 +544,7 @@ impl<'a> ErgoRank<'a> {
                 )?),
             )
         } else {
-            (None, None, None)
+            (None, None)
         };
         Ok(Self {
             library,
@@ -617,39 +617,40 @@ impl<'a> ErgoRank<'a> {
                 && output.bytes >= rows * TOPK * partial.record_bytes(),
             "Ergo rank output/input device/extent contract violated"
         );
+        let bytes = rows
+            * if self.wire.is_some() {
+                SparkIngress::Fp8K32
+            } else {
+                SparkIngress::Bf16
+            }
+            .request_row_bytes(HIDDEN);
+        ensure!(
+            input.bytes >= bytes,
+            "Ergo rank input shorter than request extent"
+        );
+        // Prefer a direct native device input. A mapped request's flags
+        // or alignment can require a stream-ordered device copy.
+        let native = if input.flags == 0 && input.ptr as usize % 16 == 0 {
+            input
+        } else {
+            unsafe {
+                self.library
+                    .copy_d2d_async(self.input.buffer, input, bytes, stream)?;
+            }
+            self.input.buffer
+        };
         let x = if let Some(wire) = &self.wire {
-            let bytes = rows * HIDDEN * 33 / 32;
-            ensure!(
-                input.bytes >= bytes,
-                "Ergo FP8 input shorter than request extent"
-            );
-            let wire_input = self
-                .input
-                .as_ref()
-                .context("Ergo wire owner missing")?
-                .buffer;
             let decoded = self
                 .decoded
                 .as_ref()
                 .context("Ergo decoded owner missing")?
                 .buffer;
-            // Prefer a direct native device input. A mapped request's flags
-            // or alignment can require a stream-ordered device copy.
-            let native = if input.flags == 0 && input.ptr as usize % 16 == 0 {
-                input
-            } else {
-                unsafe {
-                    self.library
-                        .copy_d2d_async(wire_input, input, bytes, stream)?;
-                }
-                wire_input
-            };
             unsafe {
                 wire.decode(native, decoded, rows, stream)?;
             }
             decoded
         } else {
-            input
+            native
         };
 
         let (ids, slots, row_map) =
@@ -758,6 +759,7 @@ pub(crate) struct SparkWorker<'w, 'a> {
     /// Per resident layer, its `[256][8192]` BF16 directions when this phase is referenced.
     directions: Option<Vec<Buffer>>,
     _table: Option<&'w super::reply_ref::DirectionTable<'a>>,
+    request_dtype: cuteafd_transport::ExpertV2Dtype,
 }
 
 impl<'w, 'a> SparkWorker<'w, 'a> {
@@ -769,6 +771,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         table: Option<&'w super::reply_ref::DirectionTable<'a>>,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
+        input: cuteafd_core::ErgoExpertInput,
         admitted: usize,
     ) -> Result<Self> {
         ensure!(
@@ -793,7 +796,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             library,
             world,
             extent.capacity as usize,
-            SparkIngress::Fp8K32,
+            input.ingress(),
             &[(format, reply.reference())],
             library
                 .sm_count()?
@@ -829,6 +832,12 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             format,
             directions,
             _table: table,
+            request_dtype: match input {
+                cuteafd_core::ErgoExpertInput::Fp8 => {
+                    cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32
+                }
+                cuteafd_core::ErgoExpertInput::Bf16 => cuteafd_transport::ExpertV2Dtype::Bf16,
+            },
         })
     }
 
@@ -892,7 +901,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             if layer == request.layer() as usize),
             "Ergo request layer/weight mismatch"
         );
-        request.require_input_dtype(cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32 as u32)?;
+        request.require_input_dtype(self.request_dtype as u32)?;
         let rows = request.rows() as usize;
         ensure!(
             rows <= self.extent.capacity as usize && rows <= self.extent.staging_rows as usize,

@@ -88,12 +88,15 @@ struct Case {
     decode: Option<cuteafd_core::SparkReplyFormat>,
     /// `SPARK_REPLY_TRANSFORM=mean` against a published sidecar, instead of `off`.
     mean: bool,
+    /// `ERGO_EXPERT_INPUT`.
+    input: cuteafd_core::ErgoExpertInput,
 }
 
 impl Case {
     /// TP4 with the default replies: the witness kit's shape.
     const fn witness(package: Package, onboard: usize) -> Self {
-        Self { package, world: 4, onboard, decode_rows: None, prefill: None, decode: None, mean: false }
+        Self { package, world: 4, onboard, decode_rows: None, prefill: None, decode: None, mean: false,
+            input: cuteafd_core::ErgoExpertInput::Fp8 }
     }
 
     /// Applies the reply keys as `main` does, once per process, on the rank EXL3 backend (the
@@ -452,6 +455,8 @@ fn dry_run(case: Case) -> Result<()> {
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
+        // Set in the coordinator only: workers learn the rows from their admission.
+        cuteafd_core::set_ergo_expert_input(case.input).map_err(anyhow::Error::msg)?;
         let policy = super::reply_phases(input.checkpoint(), package.experts(), world)?;
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
@@ -513,6 +518,12 @@ fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<(
     dry_run(Case::witness(Package::Exl3K4Mc, 61))
 }
 
+/// The TP4 EXL3 rank path with `ERGO_EXPERT_INPUT=bf16` (#819).
+#[test]
+fn ergo_exl3_k4_mc_spark_workers_admit_bf16_requests_on_cpu() -> Result<()> {
+    dry_run(Case { input: cuteafd_core::ErgoExpertInput::Bf16, ..Case::witness(Package::Exl3K4Mc, 61) })
+}
+
 /// Runs every case in its own process tree: the reply keys and the geometry are process-global.
 fn dry_run_cases(cases: &[Case]) -> Result<()> {
     const INDEX: &str = "CUTEAFD_ERGO_DRY_RUN_CASE";
@@ -533,7 +544,7 @@ fn dry_run_cases(cases: &[Case]) -> Result<()> {
 /// The card's TP6 Spark shape with `onboard` RTX layers.
 const fn card(onboard: usize, decode_rows: usize, prefill: cuteafd_core::SparkReplyFormat, mean: bool) -> Case {
     Case { package: Package::Exl3K4Mc, world: 6, onboard, decode_rows: Some(decode_rows), prefill: Some(prefill),
-        decode: None, mean }
+        decode: None, mean, input: cuteafd_core::ErgoExpertInput::Fp8 }
 }
 
 /// Merge gate: the coordinator's exact workspace receipt covers the reply reference's
@@ -679,7 +690,8 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     Ok(())
 }
 
-/// Merge gate: one unit of every reply format and transform, in every row kind, through the
+/// Merge gate: one unit of every reply format and transform, in every row kind and from both
+/// request formats (#819), through the
 /// real wire code of both sides: the coordinator's request builder and validation, the
 /// worker's parse, the production `SparkWorker` over loaded weights, and the coordinator's
 /// reply receiver. The startup dry-runs dispatch no wave, so a flag or a size that only one
@@ -705,6 +717,7 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
     use cuteafd_transport::{EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE as REFERENCE,
         EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN as PREFIX, ExpertProtocolV2ResponseRef, ExpertProtocolV2RouteEntry,
         ExpertV2SourceKind::{self, Decode, MtpVerify, Prefill}, expert::{BackboneRequest, V41Tp4ChunkReceiver}};
+    use cuteafd_core::ErgoExpertInput::{Bf16 as Bf16Rows, Fp8 as Fp8Rows};
     const ROWS: usize = 5;
     const WORLD: usize = 6;
     const LAYER: usize = 63;
@@ -744,14 +757,16 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
             formats: SparkReplyFormats { prefill: Some(format), decode: Some(format) }, transform,
             experts: Package::Exl3K4Mc.experts(), sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })?;
-        for kind in [Prefill, Decode, MtpVerify] {
-            let case = format!("{format} {transform} {kind:?}");
+        for (input_rows, kind) in [Fp8Rows, Bf16Rows].into_iter()
+            .flat_map(|input| [Prefill, Decode, MtpVerify].map(|kind| (input, kind))) {
+            let case = format!("{format} {transform} {kind:?} from {} requests", input_rows.label());
             let prefill = matches!(kind, ExpertV2SourceKind::Prefill);
             let extent = OwnerExtent {
                 owner: if prefill { ExecutionOwner::Prefill } else { ExecutionOwner::Decode(0) },
                 capacity: 64, compiled: 4096, staging_rows: 64, buffered_units: 1,
             };
-            let mut worker = SparkWorker::new(&programs, &library, &weights, phases, Some(&table), WORLD, extent, BUDGET)
+            let mut worker = SparkWorker::new(&programs, &library, &weights, phases, Some(&table), WORLD, extent,
+                input_rows, BUDGET)
                 .with_context(|| case.clone())?;
             let reply = Reply::spark(phases, prefill);
             let referenced = prefill && matches!(transform, Mean);
@@ -761,8 +776,8 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
             let origins: Vec<Origin> = (0..ROWS).map(|i| Origin { request: 11, position: 700 + i as u64 }).collect();
             let routes = (0..ROWS * TOPK).map(|i| ExpertProtocolV2RouteEntry { row_index: (i / TOPK) as u32,
                 expert_id: (i % TOPK * 31) as u32, gate_weight: 0.125 }).collect();
-            let hidden_bytes = ROWS * (HIDDEN + HIDDEN / 32);
-            let sent = request(1, 17, LAYER, kind, &origins, reply, routes, vec![0u8; hidden_bytes].into())?;
+            let hidden_bytes = ROWS * input_rows.ingress().request_row_bytes(HIDDEN);
+            let sent = request(1, 17, LAYER, kind, input_rows, &origins, reply, routes, vec![0u8; hidden_bytes].into())?;
             BackboneRequest::validate_owned(&sent, ROWS as u32).with_context(|| format!("{case}: coordinator dispatch"))?;
             let frame = sent.encode()?;
 
@@ -814,6 +829,6 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
             units += 1;
         }
     }
-    ensure!(units == 21, "{units} units ran");
+    ensure!(units == 42, "{units} units ran");
     Ok(())
 }

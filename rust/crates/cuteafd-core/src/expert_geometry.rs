@@ -864,6 +864,64 @@ pub fn ergo_spark_exl3_mode() -> ErgoSparkExl3Mode {
     ERGO_SPARK_EXL3_MODE.get().copied().unwrap_or_default()
 }
 
+/// Ergo Spark request rows (`ERGO_EXPERT_INPUT`, #819): `fp8` (default, FP8 K32,
+/// 8,448 bytes) or `bf16` (the normed rows as they are, 16,384 bytes; EXL3 only,
+/// whose grouped and rank programs both read BF16 rows and need no other export).
+/// The coordinator's plan and link read it; workers learn it from the endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErgoExpertInput {
+    #[default]
+    Fp8,
+    Bf16,
+}
+
+impl ErgoExpertInput {
+    pub const fn label(self) -> &'static str {
+        match self { Self::Fp8 => "fp8", Self::Bf16 => "bf16" }
+    }
+
+    pub const fn ingress(self) -> SparkIngress {
+        match self { Self::Fp8 => SparkIngress::Fp8K32, Self::Bf16 => SparkIngress::Bf16 }
+    }
+
+    /// The Sparks' MXFP4 programs are exported for FP8 K32 rows only.
+    pub fn validate(self, exl3: bool) -> Result<(), String> {
+        if self == Self::Bf16 && !exl3 {
+            return Err("ERGO_EXPERT_INPUT=bf16 needs an EXL3 checkpoint; the Spark MXFP4 programs read fp8 rows only".into());
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for ErgoExpertInput {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "fp8" => Ok(Self::Fp8),
+            "bf16" => Ok(Self::Bf16),
+            other => Err(format!("ERGO_EXPERT_INPUT must be fp8 or bf16, got {other:?}")),
+        }
+    }
+}
+
+static ERGO_EXPERT_INPUT: OnceLock<ErgoExpertInput> = OnceLock::new();
+
+/// Fixes the process's Ergo request rows; a second differing selection is refused.
+pub fn set_ergo_expert_input(value: ErgoExpertInput) -> Result<(), String> {
+    let set = *ERGO_EXPERT_INPUT.get_or_init(|| value);
+    if set != value {
+        return Err(format!("Ergo expert input already fixed to {}", set.label()));
+    }
+    Ok(())
+}
+
+/// The process's Ergo request rows (`Fp8` unless selected).
+pub fn ergo_expert_input() -> ErgoExpertInput {
+    ERGO_EXPERT_INPUT.get().copied().unwrap_or_default()
+}
+
 /// Fixes the process geometry. Allowed once, before first use; setting the
 /// value it already has is a no-op.
 pub fn set_expert_geometry(geometry: ExpertGeometry) -> Result<(), ExpertGeometry> {

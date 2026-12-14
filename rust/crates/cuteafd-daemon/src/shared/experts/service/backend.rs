@@ -315,7 +315,7 @@ impl<'a> Weights<'a> {
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ergo_unit_major) => {
                 Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
                     modules.ergo_exl3()?, library, weights, config.ergo_replies()?, directions, config.world, extent,
-                    remaining)?)
+                    ergo_rank_input(config)?, remaining)?)
             }
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ling_slice.is_some()) => {
                 let ling = modules.ling_exl3()?;
@@ -938,6 +938,15 @@ pub(super) fn load_fp8<'a>(
     Ok((Weights::Fp8(owners.into_iter().map(Rc::new).collect()), config.device_budget - resident))
 }
 
+/// The request rows the coordinator admitted for the Ergo EXL3 rank worker.
+fn ergo_rank_input(config: &NativeExpertServiceConfig) -> Result<cuteafd_core::ErgoExpertInput> {
+    use super::super::exl3::execution::Exl3InputFormat;
+    Ok(match Exl3Worker::input_format(config.model_admission.as_ref())? {
+        Exl3InputFormat::Bf16 => cuteafd_core::ErgoExpertInput::Bf16,
+        Exl3InputFormat::Fp8K32 => cuteafd_core::ErgoExpertInput::Fp8,
+    })
+}
+
 pub(super) fn load_exl3<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
@@ -958,9 +967,10 @@ pub(super) fn load_exl3<'a>(
     } else if ergo && !ergo_grouped {
         // The warmup already validated every required source-locked program.
         // Use the identical placement physical owner census, including the
-        // entire F32 route plane.
+        // entire F32 route plane and the admitted request rows.
+        let input = ergo_rank_input(config)?;
         spark_execution_workspace(config, |_, _, _, extent| {
-            let bytes = cuteafd_loader::placement::families::ergo::owner_bytes(true, config.world, extent)?;
+            let bytes = cuteafd_loader::placement::families::ergo::owner_bytes_for(true, config.world, extent, input)?;
             Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
         })?
     } else {

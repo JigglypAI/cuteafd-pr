@@ -1642,8 +1642,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     let mut input_address = 0;
                     let launched = connections[index].begin_deferred(wait, deferred_limit, |view, mapped| {
                         input_address = mapped.hidden_payload.ptr as usize;
-                        let owner = execution_owner(&owners, view, mapped.execution_lane)?;
+                        let (owner, kinds) = execution_owner(&owners, view, mapped.execution_lane)?;
                         queues.admit(owner)?;
+                        log_request_rows(config.rank, view, kinds);
                         serve.launch(&mut executions[owner], view, mapped).map(|launched| {
                             (owner, launched)
                         }).map_err(|failure| {
@@ -1868,18 +1869,55 @@ enum ExecutionProtocolError {
 }
 
 fn execution_owner(owners: &cuteafd_transport::worker_selection::SparkExecutions,
-    view: &cuteafd_transport::ExpertProtocolV2RequestView<'_>, lane: u32) -> Result<usize> {
+    view: &cuteafd_transport::ExpertProtocolV2RequestView<'_>, lane: u32) -> Result<(usize, SourceKinds)> {
     let source = view.row(0).map_err(|_| ExecutionProtocolError::Empty)?.source_kind;
     let owner = cuteafd_transport::worker_selection::execution_owner(owners, source, lane, view.header.row_count)?;
+    let mut kinds = SourceKinds::default();
+    kinds.insert(source);
     for row in 1..view.header.row_count as usize {
-        if cuteafd_transport::worker_selection::execution_owner(owners, view.row(row)?.source_kind, lane, view.header.row_count)? != owner {
+        let source = view.row(row)?.source_kind;
+        if cuteafd_transport::worker_selection::execution_owner(owners, source, lane, view.header.row_count)? != owner {
             return Err(ExecutionProtocolError::MixedOwners.into());
         }
+        kinds.insert(source);
     }
-    Ok(match owner {
+    Ok((match owner {
         cuteafd_transport::worker_selection::ExecutionOwner::Decode(lane) => lane,
         cuteafd_transport::worker_selection::ExecutionOwner::Prefill => owners.decode.len(),
-    })
+    }, kinds))
+}
+
+/// Every source kind among one frame's rows: decode frames may mix `Decode` and `MtpVerify`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SourceKinds(u64);
+
+impl SourceKinds {
+    const ALL: [cuteafd_transport::ExpertV2SourceKind; 4] = {
+        use cuteafd_transport::ExpertV2SourceKind::*;
+        [Decode, Prefill, MtpVerify, Benchmark]
+    };
+
+    fn insert(&mut self, kind: cuteafd_transport::ExpertV2SourceKind) { self.0 |= 1 << kind as u64; }
+
+    /// Marks this frame's (kind, dtype) pairs in `seen` and returns the kinds that were new.
+    fn first_seen(self, dtype: cuteafd_transport::ExpertV2Dtype, seen: &std::sync::atomic::AtomicU64)
+        -> impl Iterator<Item = cuteafd_transport::ExpertV2SourceKind> {
+        // Five kind bits (1..=4) for each dtype (1..=8).
+        let shift = dtype as u64 * 5;
+        let new = if seen.load(Ordering::Relaxed) >> shift & self.0 == self.0 { 0 }
+            else { self.0 & !(seen.fetch_or(self.0 << shift, Ordering::Relaxed) >> shift) };
+        Self::ALL.into_iter().filter(move |&kind| new & 1 << kind as u64 != 0)
+    }
+}
+
+/// Once per worker for each pair of source kind and hidden-row dtype it admits (#819). The
+/// owner check reads every row of every request, so a pair that is not logged never arrived.
+fn log_request_rows(rank: usize, view: &cuteafd_transport::ExpertProtocolV2RequestView<'_>, kinds: SourceKinds) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for kind in kinds.first_seen(view.header.hidden_dtype, &SEEN) {
+        tracing::info!(rank, source_kind = ?kind, request_dtype = ?view.header.hidden_dtype, rows = view.header.row_count,
+            hidden_payload_bytes = view.header.hidden_payload_bytes, "Spark request rows");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2153,8 +2191,19 @@ mod owner_tests {
             (vec![Benchmark; 2], 9, 2), (vec![Decode, MtpVerify], 1, 1)] {
             let frame = frame(&sources)?;
             let view = ExpertProtocolV2RequestView::parse(&frame)?;
-            assert_eq!(execution_owner(&owners(), &view, lane)?, expected);
+            assert_eq!(execution_owner(&owners(), &view, lane)?.0, expected);
         }
+        // A frame's later rows count too: MtpVerify behind Decode is reported, once per dtype.
+        let verify = frame(&[Decode, MtpVerify])?;
+        let (_, kinds) = execution_owner(&owners(), &ExpertProtocolV2RequestView::parse(&verify)?, 0)?;
+        let seen = std::sync::atomic::AtomicU64::new(0);
+        let mut decode = SourceKinds::default();
+        decode.insert(Decode);
+        let new = |kinds: SourceKinds, dtype| kinds.first_seen(dtype, &seen).collect::<Vec<_>>();
+        assert_eq!(new(decode, ExpertV2Dtype::Fp8E4m3Ue8m0K32), [Decode]);
+        assert_eq!(new(kinds, ExpertV2Dtype::Fp8E4m3Ue8m0K32), [MtpVerify]);
+        assert_eq!(new(kinds, ExpertV2Dtype::Fp8E4m3Ue8m0K32), []);
+        assert_eq!(new(kinds, ExpertV2Dtype::Bf16), [Decode, MtpVerify]);
         let mixed = frame(&[Decode, Prefill])?;
         let error = execution_owner(&owners(), &ExpertProtocolV2RequestView::parse(&mixed)?, 0).unwrap_err();
         assert!(matches!(error.downcast_ref::<ExecutionProtocolError>(), Some(ExecutionProtocolError::MixedOwners)));
