@@ -193,10 +193,41 @@ pub struct ServerInfo {
     pub started: Option<String>,
 }
 
+/// Families that read Engram tables, each with whether it has a Spark
+/// RemoteArena mode; such a family names its style only from the resolved
+/// `engram-placement` setting (#809).
+const ENGRAM_FAMILIES: &[(&str, bool)] = &[("deepseek_v41", true), ("hy4_flash", false)];
+
 impl ServerInfo {
     pub fn setting(&self, name: &str) -> Option<&str> {
         self.configuration.settings.iter().find(|s| s.name == name)
             .and_then(|s| s.value.as_deref())
+    }
+
+    /// The Engram table style the engine served with, for Engram families only
+    /// (#809): Spark RemoteArena, local host RAM (every table, or only the
+    /// per-row scales with rows still mapped), or classic demand-paged mmap.
+    /// Read from the runtime facts (resolved `engram-placement`, then the
+    /// mapped placement after preload and fallback), never from requested
+    /// options; `Engram unknown` when a report lacks them.
+    pub fn engram_tables(&self) -> Option<&'static str> {
+        let family = self.family.as_deref()?;
+        let &(_, spark_mode) = ENGRAM_FAMILIES.iter().find(|(name, _)| *name == family)?;
+        let resolved = self.configuration.settings.iter()
+            .find(|s| s.name == "engram-placement" && s.source == "resolved")
+            .and_then(|s| s.value.as_deref());
+        let mapped = match resolved {
+            Some("spark") => return Some("Engram spark (RemoteArena)"),
+            Some("local") => self.configuration.mapped_placement.as_ref(),
+            None if !spark_mode => self.configuration.mapped_placement.as_ref(),
+            _ => None,
+        };
+        Some(match mapped {
+            Some(m) if m.tables_preloaded() => "Engram local (preloaded)",
+            Some(m) if m.preloaded_bytes > 0 => "Engram local (scales only)",
+            Some(m) if m.preloaded == 0 && m.mapped > 0 => "Engram mmap classic",
+            _ => "Engram unknown",
+        })
     }
 
     /// MC identity comes from resolved server settings, never the checkpoint name.
@@ -833,10 +864,14 @@ impl Report {
                 .map(|count| format!("{count} RTX expert layers"))
         };
         let line = capacity.line();
-        let Some(placement) = placement else { return line };
+        let engram = self.server.engram_tables();
+        if placement.is_none() && engram.is_none() { return line }
         let mut parts: Vec<_> = line.split(" · ").filter(|part| !part.is_empty()).map(str::to_owned).collect();
-        // Keep placement visible even if a verbose KV format needs truncating.
-        parts.insert(usize::from(capacity.kv_tokens.is_some_and(|tokens| tokens > 0)), placement);
+        // Keep placement and the Engram style visible even if a verbose KV format needs truncating.
+        let at = usize::from(capacity.kv_tokens.is_some_and(|tokens| tokens > 0));
+        for (offset, part) in placement.into_iter().chain(engram.map(str::to_owned)).enumerate() {
+            parts.insert(at + offset, part);
+        }
         parts.join(" · ")
     }
 

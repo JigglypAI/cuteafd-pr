@@ -185,7 +185,9 @@ pub fn card_svg(report: &Report) -> String {
     let mut settings: Vec<_> = c.non_default().filter(|s| !DEPLOYMENT.contains(&s.name.as_str())
         && !s.name.starts_with("provenance.") && !s.name.starts_with("qualification.")
         && !(s.name == "pool-tokens" && matches!(s.value.as_deref(), Some("0" | "auto")))
-        && !matches!(s.name.as_str(), "supersedes-checkpoint" | "rtx-expert-layers" | "draft-mode" | "draft-length"))
+        // The capacity line states the served Engram style (#809).
+        && !matches!(s.name.as_str(), "supersedes-checkpoint" | "rtx-expert-layers" | "draft-mode" | "draft-length"
+            | "engram-placement"))
         .collect();
     settings.sort_by_key(|s| chip_priority(s));
     let mut options: Vec<String> = settings.into_iter().map(Setting::chip).collect();
