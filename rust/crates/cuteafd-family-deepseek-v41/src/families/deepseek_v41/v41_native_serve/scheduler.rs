@@ -205,13 +205,114 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
 /// (`arenas.owners()`) is passed as a strong `Rc<Allocation<'a>>` so both `CudaCopyEngine` and
 /// `RemoteArenaCopyEngine` retain backing ownership through normal drop and quarantine them on
 /// unproven DMA drain or failed QP teardown even if `requests` unwinds and drops first.
+/// Applies a typed live Spark `remote-arena/kv` attach outcome against `admitted` (mirroring
+/// `resolve_live_spark_engram_outcome` for `ENGRAM_PLACEMENT=auto`):
+///
+/// - `Attached`: emits any deferred `[UNQUALIFIED_WORK]` warning, publishes
+///   `host-cache-placement = spark`, and returns the Spark `(config, engine)`.
+/// - `DeclinedAndReleased`:
+///   - under `HOST_CACHE_PLACEMENT=auto`: if the admitted coordinator host ledger (and GPU
+///     pinned page-table budgets) fits the resolved quota, falls back cleanly to local pinned
+///     RAM (`host-cache-placement = local`); otherwise runs cleanly without the host tier
+///     (`None`, `host-cache-placement = off`), warning and republishing `ResolvedSettings`.
+///   - under explicit `HOST_CACHE_PLACEMENT=spark`: fails startup closed.
+/// - `Fatal`: ALWAYS fails startup closed under both `auto` and `spark` (never swallows an
+///   uncleaned or unproven Spark commit).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_live_spark_host_tier<'a, B, E>(
+    admitted: &mut super::admission::Admitted,
+    prefix: &crate::shared::prefix::PrefixArgs,
+    layout: cuteafd_engine::prefix::FamilyLayout,
+    max_context_tokens: usize,
+    spark_config: cuteafd_hostcache::config::Config,
+    outcome: crate::shared::prefix::SparkKvAttachOutcome<'a, B>,
+    build_local: impl FnOnce() -> Result<E>,
+    wrap_remote: impl FnOnce(crate::shared::prefix::remote_copy::RemoteArenaCopyEngine<'a, B>) -> E,
+) -> Result<Option<(cuteafd_hostcache::config::Config, E)>>
+where
+    B: cuteafd_transport::remote_arena::RemoteArenaBackend + 'static,
+{
+    use crate::shared::prefix::SparkKvAttachOutcome;
+    use cuteafd_core::remote_arena::HostCachePlacementMode;
+    use cuteafd_loader::placement::families::deepseek_v41::admission::HostCacheAutoFallback;
+
+    match outcome {
+        SparkKvAttachOutcome::Attached(remote) => {
+            if let Some(warning) = &admitted.host.host_cache_unqualified_warning {
+                warning.emit();
+            }
+            super::admission::publish_host_cache_placement(&admitted.host_cache_decision);
+            Ok(Some((spark_config, wrap_remote(remote))))
+        }
+        SparkKvAttachOutcome::DeclinedAndReleased { reason } => {
+            match admitted.host.host_cache_placement {
+                HostCachePlacementMode::Auto => {
+                    let chunk = crate::shared::prefix::PrefixArgs::host_chunk_bytes(layout);
+                    match admitted.apply_host_cache_auto_fallback(chunk, &reason)? {
+                        HostCacheAutoFallback::Local { quota, .. } => {
+                            let mut local_config = prefix.host_config_for_placement(
+                                layout,
+                                max_context_tokens,
+                                quota,
+                                false,
+                            )?;
+                            if prefix.host_cache_evict_tokens > 0 {
+                                local_config.eviction_headroom[3] = super::scores::VOCAB as u64 * 4;
+                            }
+                            local_config.validate()?;
+                            let engine = build_local()?;
+                            tracing::warn!(
+                                %reason,
+                                quota_bytes = quota,
+                                host_headroom_bytes = admitted.host_ledger.headroom_bytes,
+                                "HOST_CACHE_PLACEMENT=auto fell back to local pinned host tier after confirmed all-rank Spark KV cleanup"
+                            );
+                            cuteafd_bench::context::ResolvedSettings::placement(
+                                &admitted.placement,
+                            )
+                            .publish();
+                            super::admission::publish_host_cache_placement(
+                                &admitted.host_cache_decision,
+                            );
+                            Ok(Some((local_config, engine)))
+                        }
+                        HostCacheAutoFallback::Disabled { .. } => {
+                            tracing::warn!(
+                                %reason,
+                                quota_bytes = admitted.host.host_budget.quota,
+                                host_headroom_bytes = admitted.host_ledger.headroom_bytes,
+                                "HOST_CACHE_PLACEMENT=auto disabled host tier after confirmed all-rank Spark KV cleanup (admitted host ledger cannot fit local quota)"
+                            );
+                            super::admission::publish_host_cache_placement(
+                                &admitted.host_cache_decision,
+                            );
+                            Ok(None)
+                        }
+                    }
+                }
+                HostCachePlacementMode::Spark => {
+                    anyhow::bail!(
+                        "HOST_CACHE_PLACEMENT=spark refused during live Spark KV attach: {reason}"
+                    )
+                }
+                HostCachePlacementMode::Local => {
+                    anyhow::bail!(
+                        "unexpected Spark KV attach decline under HOST_CACHE_PLACEMENT=local: {reason}"
+                    )
+                }
+            }
+        }
+        SparkKvAttachOutcome::Fatal(err) => Err(err),
+    }
+}
+
 pub(super) fn prepare_prefix_cache<'a>(
     lib: &'a std::sync::Arc<NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
     requests: &Requests<'a>,
     arenas: super::prefix::Arenas<'a>,
     draft: bool,
-    admitted: &super::admission::Admitted,
+    admitted: &mut super::admission::Admitted,
     shared_remote_ctx: Option<std::sync::Arc<cuteafd_transport::remote_arena::NativeArenaContext>>,
 ) -> Result<PrefixCache<'a>> {
     let prefix = &args.prefix;
@@ -256,54 +357,82 @@ pub(super) fn prepare_prefix_cache<'a>(
         }
         let mut owners = requests.cache().source_buffer_owners();
         owners.extend(arenas.owners());
-        let spark_spec = if spark_kv {
+        let built = if spark_kv {
             let grant = admitted
                 .spark_kv_grant
                 .context("HOST_CACHE_PLACEMENT=spark missing remote-arena/kv grant")?;
             let gpu_ids: Vec<i32> = owners.iter().map(|o| o.buffer.device_id).collect();
-            Some(crate::shared::prefix::SparkKvTierSpec {
+            let spark_spec = crate::shared::prefix::SparkKvTierSpec {
                 library: std::sync::Arc::clone(lib),
                 peers: args.peers.clone(),
                 per_rank_arena_bytes: grant.bytes,
                 gpu_ids,
                 shared_ctx: shared_remote_ctx,
                 timeout: cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
-            })
+            };
+            // Clone `owners` before the Spark attempt so local fallback can register the exact
+            // same strong `Rc<Allocation<'a>>` owners after `prereg` drops on Spark decline.
+            let spark_owners = owners.clone();
+            // SAFETY: EVERY registered V4.1 source-cache plane and mark arena is passed as a
+            // strong `Rc<Allocation<'a>>` in `spark_owners` (and `owners` on local fallback),
+            // kept live through normal drop and any unproven-drain/QP-teardown quarantine.
+            let outcome = unsafe {
+                crate::shared::prefix::HostTier::build_spark_outcome(
+                    lib.as_ref(),
+                    spark_owners,
+                    Vec::new(),
+                    spark_spec,
+                )
+            };
+            resolve_live_spark_host_tier(
+                admitted,
+                prefix,
+                layout,
+                args.max_context_tokens as usize,
+                config,
+                outcome,
+                || {
+                    // SAFETY: `buffers` is empty; `owners` holds every strong `Rc<Allocation<'a>>`.
+                    unsafe {
+                        crate::shared::prefix::HostTier::build(
+                            cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                            lib.as_ref(),
+                            &[],
+                            owners,
+                            Vec::new(),
+                            None,
+                        )
+                    }
+                },
+                crate::shared::prefix::HostCopyEngine::Remote,
+            )?
+        } else {
+            // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena
+            // is passed as a strong `Rc<Allocation<'a>>` in `owners`.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                    lib.as_ref(),
+                    &[],
+                    owners,
+                    Vec::new(),
+                    None,
+                )
+            }?;
+            Some((config, engine))
+        };
+        if let Some((config, engine)) = built {
+            tracing::info!(
+                target: "cuteafd::host_cache",
+                config = ?config,
+                remote_arena = engine.is_remote(),
+                placement = %admitted.host_cache_decision.resolved,
+                "host snapshot cache enabled"
+            );
+            Some((config, engine))
         } else {
             None
-        };
-        let placement_mode = if spark_kv {
-            cuteafd_core::remote_arena::HostCachePlacementMode::Spark
-        } else {
-            cuteafd_core::remote_arena::HostCachePlacementMode::Local
-        };
-        // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena is
-        // passed as a strong `Rc<Allocation<'a>>` in `owners`, which both `CudaCopyEngine` and
-        // `RemoteArenaCopyEngine` retain through normal drop and quarantine (`mem::forget`) on
-        // unproven DMA quiescence or failed QP teardown even if `requests` drops on error unwind.
-        let engine = unsafe {
-            crate::shared::prefix::HostTier::build(
-                placement_mode,
-                lib.as_ref(),
-                &[],
-                owners,
-                Vec::new(),
-                spark_spec,
-            )
-        }?;
-        if spark_kv {
-            if let Some(warning) = &admitted.host.host_cache_unqualified_warning {
-                warning.emit();
-            }
         }
-        tracing::info!(
-            target: "cuteafd::host_cache",
-            config = ?config,
-            remote_arena = engine.is_remote(),
-            placement = %admitted.host_cache_decision.resolved,
-            "host snapshot cache enabled"
-        );
-        Some((config, engine))
     } else { None };
     let mark_slots = prefix.mark_rule(args.concurrency as usize).slots(layout.mark_bytes);
     ensure!(mark_slots == arenas.slots(), "V4.1 mark arena holds {} slots, the mark rule {mark_slots}", arenas.slots());

@@ -212,6 +212,9 @@ impl std::str::FromStr for HostCachePlacementMode {
 pub enum ResolvedHostCachePlacement {
     Local,
     Spark,
+    /// Host tier disabled (e.g. `HOST_CACHE_PLACEMENT=auto` fell back after a confirmed-clean
+    /// live Spark KV attach failure when coordinator host RAM cannot fit the local quota).
+    Off,
 }
 
 impl ResolvedHostCachePlacement {
@@ -219,6 +222,7 @@ impl ResolvedHostCachePlacement {
         match self {
             Self::Local => "local",
             Self::Spark => "spark",
+            Self::Off => "off",
         }
     }
 }

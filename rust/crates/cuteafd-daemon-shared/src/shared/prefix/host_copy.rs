@@ -22,7 +22,8 @@ use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{
     EngineConfig, NativeArenaContext, NativeRemoteArenaBackend, NativeRemoteArenaInitiatorDriver,
-    RemoteArenaClusterClient, POST_COMMIT_RELEASE_DEADLINE,
+    RemoteArenaBackend, RemoteArenaClusterClient, RemoteArenaControlError,
+    RemoteArenaInitiatorDriver, SparkControlPeer, POST_COMMIT_RELEASE_DEADLINE,
 };
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -278,6 +279,170 @@ pub struct SparkKvTierSpec {
     pub timeout: Duration,
 }
 
+/// Typed outcome of live Spark `remote-arena/kv` attachment inside [`HostTier`].
+///
+/// Mirrors [`crate::shared::remote_arena_session::SparkEngramAttachOutcome`]:
+/// only [`Self::DeclinedAndReleased`] permits `HOST_CACHE_PLACEMENT=auto` to fall back (to local
+/// pinned RAM when the admitted host ledger fits the quota, or without the host tier otherwise).
+/// It is constructed strictly after confirmed all-rank `RemoteArenaReleaseAck { owner: Kv }`
+/// proving zero Spark KV arenas remain allocated on any rank. Any local setup/alignment/MR error,
+/// protocol/session mismatch, or incomplete Spark cleanup returns [`Self::Fatal`] and ALWAYS fails
+/// startup closed.
+pub enum SparkKvAttachOutcome<
+    'a,
+    B: RemoteArenaBackend + 'static = NativeRemoteArenaBackend,
+> {
+    /// All Spark ranks committed `remote-arena/kv` and connected the initiator copy engine.
+    Attached(RemoteArenaCopyEngine<'a, B>),
+    /// Confirmed recoverable Spark KV attach failure with all-rank `RemoteArenaReleaseAck`
+    /// proving zero Spark KV arenas remain allocated on any rank.
+    DeclinedAndReleased { reason: String },
+    /// Unrecoverable startup failure; ALWAYS fails startup closed even under `auto`.
+    Fatal(anyhow::Error),
+}
+
+fn is_recoverable_spark_kv_attach_error(err: &RemoteArenaControlError) -> bool {
+    matches!(
+        err,
+        RemoteArenaControlError::TwoPhaseAborted { .. }
+            | RemoteArenaControlError::ServingTransitionFailed(_)
+            | RemoteArenaControlError::Backend(_)
+            | RemoteArenaControlError::Io(_)
+            | RemoteArenaControlError::SocketTimeout { .. }
+    )
+}
+
+/// Shared two-phase `attach_kv` + all-rank cleanup confirmation + post-commit rollback helper
+/// executed identically by both production [`HostTier::build_spark_outcome`] and loopback tests.
+fn attach_spark_kv_outcome<'a, D>(
+    client: &RemoteArenaClusterClient<D>,
+    control_peers: &[SparkControlPeer],
+    per_rank_arena_bytes: usize,
+    assemble: impl FnOnce(
+        Vec<RemoteRankEndpoint<D::Backend>>,
+    ) -> Result<RemoteArenaCopyEngine<'a, D::Backend>>,
+) -> SparkKvAttachOutcome<'a, D::Backend>
+where
+    D: RemoteArenaInitiatorDriver + 'static,
+{
+    let attached = match client.attach_kv(
+        control_peers,
+        per_rank_arena_bytes,
+        EngineConfig::default(),
+    ) {
+        Ok(attached) => attached,
+        Err(attach_err) => {
+            // Release any pre-registered local GPU MRs immediately before confirming Spark cleanup.
+            drop(assemble);
+            let recoverable = is_recoverable_spark_kv_attach_error(&attach_err);
+            let reason = format!("two-phase Spark remote-arena/kv attachment failed: {attach_err}");
+            return match client.release_owner_with_deadline(
+                control_peers,
+                RemoteArenaOwner::Kv,
+                &reason,
+                POST_COMMIT_RELEASE_DEADLINE,
+            ) {
+                Ok(()) if recoverable => SparkKvAttachOutcome::DeclinedAndReleased { reason },
+                Ok(()) => SparkKvAttachOutcome::Fatal(
+                    anyhow::Error::new(attach_err).context(
+                        "non-recoverable Spark remote-arena/kv attach failure (all Spark ranks confirmed clean)",
+                    ),
+                ),
+                Err(release_err) => {
+                    tracing::error!(
+                        owner = ?RemoteArenaOwner::Kv,
+                        %attach_err,
+                        %release_err,
+                        "Spark KV cleanup confirmation after attach_kv failure incomplete; arenas may stay committed"
+                    );
+                    SparkKvAttachOutcome::Fatal(anyhow::Error::new(attach_err).context(format!(
+                        "incomplete Spark KV cleanup confirmation after attach_kv failure: {release_err}"
+                    )))
+                }
+            };
+        }
+    };
+
+    let committed_ranks: Vec<(u32, u64, u64)> = match attached
+        .iter()
+        .map(|r| -> Result<(u32, u64, u64)> {
+            Ok((
+                u32::try_from(r.rank).context("Spark rank exceeds u32")?,
+                r.arena_bytes,
+                r.registration_bytes,
+            ))
+        })
+        .collect::<Result<_>>()
+    {
+        Ok(ranks) => ranks,
+        Err(err) => {
+            drop(attached);
+            let _ = client.release_owner_with_deadline(
+                control_peers,
+                RemoteArenaOwner::Kv,
+                "post-commit Spark KV rank accounting overflow",
+                POST_COMMIT_RELEASE_DEADLINE,
+            );
+            return SparkKvAttachOutcome::Fatal(err);
+        }
+    };
+
+    let rank_count = attached.len();
+    let ranks: Vec<RemoteRankEndpoint<D::Backend>> = attached
+        .into_iter()
+        .map(|r| RemoteRankEndpoint {
+            rank: r.rank,
+            engine: r.engine,
+            rkey: r.rkey,
+            arena_bytes: r.arena_bytes,
+        })
+        .collect();
+    match assemble(ranks) {
+        Ok(mut remote) => {
+            remote.set_telemetry_guard(
+                crate::shared::memory_report::reconcile::record_spark_remote_arena(
+                    RemoteArenaOwner::Kv,
+                    &committed_ranks,
+                ),
+            );
+            tracing::info!(
+                ranks = rank_count,
+                per_rank_arena_bytes,
+                cluster_bytes = per_rank_arena_bytes.saturating_mul(rank_count),
+                max_inflight_write_bytes = ?EngineConfig::default().max_inflight_write_bytes,
+                use_ro1_write_source = REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
+                "HOST_CACHE_PLACEMENT=spark attached RemoteArenaCopyEngine"
+            );
+            SparkKvAttachOutcome::Attached(remote)
+        }
+        Err(err) => {
+            // Every initiator QP set inside `ranks` has already been dropped on error; confirm
+            // all-rank post-commit `RemoteArenaRelease` before classifying as DeclinedAndReleased.
+            match client.release_owner_with_deadline(
+                control_peers,
+                RemoteArenaOwner::Kv,
+                "post-commit HostTier RemoteArenaCopyEngine assembly failed",
+                POST_COMMIT_RELEASE_DEADLINE,
+            ) {
+                Ok(()) => SparkKvAttachOutcome::DeclinedAndReleased {
+                    reason: format!("post-commit Spark KV copy engine assembly failed: {err:#}"),
+                },
+                Err(release_err) => {
+                    tracing::error!(
+                        owner = ?RemoteArenaOwner::Kv,
+                        build_err = %err,
+                        %release_err,
+                        "Spark KV release after post-commit failure incomplete; arenas may stay committed"
+                    );
+                    SparkKvAttachOutcome::Fatal(err.context(format!(
+                        "incomplete Spark KV release after post-commit failure: {release_err}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
 /// Unified host-tier copy-engine builder dispatching between local pinned CUDA RAM and
 /// GPUDirect RDMA Spark `remote-arena/kv` arenas (RFC #425 R2 §§ 3, 4a, 5).
 pub struct HostTier;
@@ -287,13 +452,9 @@ impl HostTier {
     /// - `Auto` / `Local`: builds `HostCopyEngine::Cuda` (coordinator-local pinned RAM; families
     ///   that support Spark `remote-arena/kv` resolve `Auto` during admission and pass the
     ///   resolved `Local` or `Spark` target here).
-    /// - `Spark`: fails closed unless Sparks are present, EVERY participating coordinator GPU
-    ///   passes [`cuteafd_transport::GpuLandingProbe::usable()`] (`writes_ordering >= 100`), all
-    ///   snapshot allocations satisfy `Regions` disjointness and 4 KiB dma-buf alignment, local
-    ///   device MRs register cleanly BEFORE contacting Sparks, and EVERY Spark rank commits its
-    ///   `remote-arena/kv` grant; connects [`RemoteArenaCopyEngine`] with `#460`-locked
-    ///   `max_inflight_write_bytes = None` (`unbounded`) and `RO=0`, and releases committed Spark
-    ///   KV arenas on any post-commit error (zero leaks).
+    /// - `Spark`: delegates to [`Self::build_spark_outcome`] and fails closed on any non-`Attached`
+    ///   outcome. Callers handling `HOST_CACHE_PLACEMENT=auto` live attach fallback should call
+    ///   [`Self::build_spark_outcome`] directly.
     ///
     /// # Safety
     /// Under `Auto` / `Local`, every raw buffer in `buffers` must remain valid and allocated on
@@ -333,129 +494,97 @@ impl HostTier {
                 let spec = spark.context(
                     "HOST_CACHE_PLACEMENT=spark requires Spark peers and a committed Spark remote-arena/kv grant",
                 )?;
-                ensure!(
-                    !spec.peers.is_empty(),
-                    "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
-                );
-                ensure!(
-                    spec.per_rank_arena_bytes > 0,
-                    "HOST_CACHE_PLACEMENT=spark requires a positive per-rank remote-arena/kv grant"
-                );
-
-                // Validate disjoint Regions & strict 4 KiB dma-buf alignment on EVERY snapshot
-                // buffer BEFORE opening probes, local MRs, or any Spark remote arena.
-                let mut all_buffers: Vec<CuteafdDeviceBuffer> =
-                    owners.iter().map(|owner| owner.buffer).collect();
-                for owner in &retained {
-                    all_buffers.extend(owner.snapshot_buffers()?);
+                // SAFETY: caller upholds `Self::build` safety contract and `buffers` is empty.
+                match unsafe { Self::build_spark_outcome(library, owners, retained, spec) } {
+                    SparkKvAttachOutcome::Attached(remote) => Ok(HostCopyEngine::Remote(remote)),
+                    SparkKvAttachOutcome::DeclinedAndReleased { reason } => bail!("{reason}"),
+                    SparkKvAttachOutcome::Fatal(err) => Err(err),
                 }
-                ensure!(
-                    !all_buffers.is_empty(),
-                    "HOST_CACHE_PLACEMENT=spark snapshot registration is empty"
-                );
-                let _ = Regions::new(&all_buffers)?;
-                for &buf in &all_buffers {
-                    validate_dmabuf_export_buffer(buf).context(
-                        "HOST_CACHE_PLACEMENT=spark requires dma-buf exportable 4 KiB-aligned snapshot allocations",
-                    )?;
-                }
-
-                // Resolve RDMA route & fail closed unless EVERY participating GPU passes GpuLandingProbe::usable().
-                let gpu_ids = if spec.gpu_ids.is_empty() {
-                    all_buffers.iter().map(|b| b.device_id).collect()
-                } else {
-                    spec.gpu_ids
-                };
-                let (rdma, _) =
-                    preflight_spark_kv_rdma_and_gpu_landing(library, &spec.peers, &gpu_ids)?;
-                let control_peers = collect_peer_control_peers(&spec.peers)?;
-
-                let ctx = match spec.shared_ctx {
-                    Some(existing) => existing,
-                    None => NativeArenaContext::open(spec.library, rdma)
-                        .context("opening coordinator RemoteArena RDMA context for HostTier")?,
-                };
-
-                // Pre-register every coordinator GPU dma-buf MR BEFORE committing Spark KV arenas
-                // so a local registration error never leaves Spark arenas pinned. If `attach_kv`
-                // fails, `prereg` drops and deregisters every local MR automatically.
-                let prereg = RemoteArenaCopyEngine::register_native_device_regions(
-                    library,
-                    Arc::clone(&ctx),
-                    owners,
-                    retained,
-                    REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
-                )?;
-
-                let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(ctx));
-                let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
-                let attached = client
-                    .attach_kv(
-                        &control_peers,
-                        spec.per_rank_arena_bytes,
-                        EngineConfig::default(),
-                    )
-                    .context("two-phase Spark remote-arena/kv attachment failed")?;
-
-                let committed_ranks: Vec<(u32, u64, u64)> = attached
-                    .iter()
-                    .map(|r| -> Result<(u32, u64, u64)> {
-                        Ok((
-                            u32::try_from(r.rank).context("Spark rank exceeds u32")?,
-                            r.arena_bytes,
-                            r.registration_bytes,
-                        ))
-                    })
-                    .collect::<Result<_>>()?;
-                let ranks: Vec<RemoteRankEndpoint<NativeRemoteArenaBackend>> = attached
-                    .into_iter()
-                    .map(|r| RemoteRankEndpoint {
-                        rank: r.rank,
-                        engine: r.engine,
-                        rkey: r.rkey,
-                        arena_bytes: r.arena_bytes,
-                    })
-                    .collect();
-                let rank_count = ranks.len();
-                let mut remote = match RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks) {
-                    Ok(engine) => engine,
-                    Err(err) => {
-                        // Every initiator QP set inside `ranks` has already been dropped on error;
-                        // send deadline-bounded post-commit `RemoteArenaRelease` so zero Spark KV
-                        // arenas leak, and log any aggregate failure at error level.
-                        if let Err(release_err) = client.release_owner_with_deadline(
-                            &control_peers,
-                            RemoteArenaOwner::Kv,
-                            "post-commit HostTier::build RemoteArenaCopyEngine assembly failed",
-                            POST_COMMIT_RELEASE_DEADLINE,
-                        ) {
-                            tracing::error!(
-                                owner = ?RemoteArenaOwner::Kv,
-                                build_err = %err,
-                                %release_err,
-                                "Spark KV release after post-commit failure incomplete; arenas may stay committed"
-                            );
-                        }
-                        return Err(err);
-                    }
-                };
-                remote.set_telemetry_guard(
-                    crate::shared::memory_report::reconcile::record_spark_remote_arena(
-                        RemoteArenaOwner::Kv,
-                        &committed_ranks,
-                    ),
-                );
-                tracing::info!(
-                    ranks = rank_count,
-                    per_rank_arena_bytes = spec.per_rank_arena_bytes,
-                    cluster_bytes = spec.per_rank_arena_bytes.saturating_mul(rank_count),
-                    max_inflight_write_bytes = ?EngineConfig::default().max_inflight_write_bytes,
-                    use_ro1_write_source = REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
-                    "HOST_CACHE_PLACEMENT=spark attached RemoteArenaCopyEngine"
-                );
-                Ok(HostCopyEngine::Remote(remote))
             }
         }
+    }
+
+    /// Attaches Spark `remote-arena/kv`, returning a typed [`SparkKvAttachOutcome`] so
+    /// `HOST_CACHE_PLACEMENT=auto` can fall back cleanly ONLY after confirmed all-rank Spark
+    /// cleanup (Review #3043 `[IMPORTANT] 2`).
+    ///
+    /// # Safety
+    /// Every registered GPU buffer must be owned by `owners` or `retained`, which are retained by
+    /// `RemoteArenaCopyEngine` through normal drop and quarantined on unproven DMA drain or failed
+    /// QP teardown.
+    pub unsafe fn build_spark_outcome<'a>(
+        library: &'a NativeLibrary,
+        owners: Vec<Rc<Allocation<'a>>>,
+        retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+        spec: SparkKvTierSpec,
+    ) -> SparkKvAttachOutcome<'a, NativeRemoteArenaBackend> {
+        let prep = (|| -> Result<_> {
+            ensure!(
+                !spec.peers.is_empty(),
+                "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+            );
+            ensure!(
+                spec.per_rank_arena_bytes > 0,
+                "HOST_CACHE_PLACEMENT=spark requires a positive per-rank remote-arena/kv grant"
+            );
+
+            // Validate disjoint Regions & strict 4 KiB dma-buf alignment on EVERY snapshot
+            // buffer BEFORE opening probes, local MRs, or any Spark remote arena.
+            let mut all_buffers: Vec<CuteafdDeviceBuffer> =
+                owners.iter().map(|owner| owner.buffer).collect();
+            for owner in &retained {
+                all_buffers.extend(owner.snapshot_buffers()?);
+            }
+            ensure!(
+                !all_buffers.is_empty(),
+                "HOST_CACHE_PLACEMENT=spark snapshot registration is empty"
+            );
+            let _ = Regions::new(&all_buffers)?;
+            for &buf in &all_buffers {
+                validate_dmabuf_export_buffer(buf).context(
+                    "HOST_CACHE_PLACEMENT=spark requires dma-buf exportable 4 KiB-aligned snapshot allocations",
+                )?;
+            }
+
+            // Resolve RDMA route & fail closed unless EVERY participating GPU passes GpuLandingProbe::usable().
+            let gpu_ids = if spec.gpu_ids.is_empty() {
+                all_buffers.iter().map(|b| b.device_id).collect()
+            } else {
+                spec.gpu_ids
+            };
+            let (rdma, _) =
+                preflight_spark_kv_rdma_and_gpu_landing(library, &spec.peers, &gpu_ids)?;
+            let control_peers = collect_peer_control_peers(&spec.peers)?;
+
+            let ctx = match spec.shared_ctx {
+                Some(existing) => existing,
+                None => NativeArenaContext::open(spec.library, rdma)
+                    .context("opening coordinator RemoteArena RDMA context for HostTier")?,
+            };
+
+            // Pre-register every coordinator GPU dma-buf MR BEFORE committing Spark KV arenas
+            // so a local registration error never leaves Spark arenas pinned. If `attach_kv`
+            // fails, `prereg` drops and deregisters every local MR automatically.
+            let prereg = RemoteArenaCopyEngine::register_native_device_regions(
+                library,
+                Arc::clone(&ctx),
+                owners,
+                retained,
+                REMOTE_ARENA_USE_RO1_WRITE_SOURCE,
+            )?;
+            let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(ctx));
+            let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
+            Ok((control_peers, client, prereg))
+        })();
+
+        let (control_peers, client, prereg) = match prep {
+            Ok(ready) => ready,
+            Err(err) => return SparkKvAttachOutcome::Fatal(err),
+        };
+
+        attach_spark_kv_outcome(&client, &control_peers, spec.per_rank_arena_bytes, |ranks| {
+            RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks)
+        })
     }
 
     /// Testable fail-closed Spark KV tier builder parameterized over an injectable landing probe
@@ -481,6 +610,30 @@ impl HostTier {
         )
     }
 
+    /// Typed-outcome variant of [`Self::build_spark_with_probe_and_driver`] returning
+    /// [`SparkKvAttachOutcome`] for testing `HOST_CACHE_PLACEMENT=auto` live attach fallback
+    /// against loopback Spark control servers and failing drivers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn build_spark_outcome_with_probe_and_driver<'a, D>(
+        probes: &[cuteafd_transport::GpuLandingProbe],
+        control_peers: &[cuteafd_transport::remote_arena::SparkControlPeer],
+        per_rank_arena_bytes: usize,
+        driver: Arc<D>,
+        device_regions: Vec<crate::shared::prefix::remote_copy::RegisteredDeviceRegion>,
+    ) -> SparkKvAttachOutcome<'a, D::Backend>
+    where
+        D: cuteafd_transport::remote_arena::RemoteArenaInitiatorDriver + 'static,
+    {
+        Self::build_spark_outcome_with_probe_driver_and_hook(
+            probes,
+            control_peers,
+            per_rank_arena_bytes,
+            driver,
+            device_regions,
+            |_ranks| Ok(()),
+        )
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn build_spark_with_probe_driver_and_hook<'a, D>(
         probes: &[cuteafd_transport::GpuLandingProbe],
@@ -493,89 +646,71 @@ impl HostTier {
     where
         D: cuteafd_transport::remote_arena::RemoteArenaInitiatorDriver + 'static,
     {
-        ensure!(
-            !control_peers.is_empty(),
-            "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
-        );
-        ensure!(
-            !probes.is_empty(),
-            "HOST_CACHE_PLACEMENT=spark requires GPU landing probe verification"
-        );
-        for probe in probes {
+        match Self::build_spark_outcome_with_probe_driver_and_hook(
+            probes,
+            control_peers,
+            per_rank_arena_bytes,
+            driver,
+            device_regions,
+            post_attach_check,
+        ) {
+            SparkKvAttachOutcome::Attached(engine) => Ok(engine),
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => bail!("{reason}"),
+            SparkKvAttachOutcome::Fatal(err) => Err(err),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn build_spark_outcome_with_probe_driver_and_hook<'a, D>(
+        probes: &[cuteafd_transport::GpuLandingProbe],
+        control_peers: &[cuteafd_transport::remote_arena::SparkControlPeer],
+        per_rank_arena_bytes: usize,
+        driver: Arc<D>,
+        device_regions: Vec<crate::shared::prefix::remote_copy::RegisteredDeviceRegion>,
+        post_attach_check: impl FnOnce(&mut [RemoteRankEndpoint<D::Backend>]) -> Result<()>,
+    ) -> SparkKvAttachOutcome<'a, D::Backend>
+    where
+        D: cuteafd_transport::remote_arena::RemoteArenaInitiatorDriver + 'static,
+    {
+        let prep = (|| -> Result<()> {
             ensure!(
-                probe.usable(),
-                "GPU {} failed RemoteArena GPUDirect dma-buf landing probe (registered={}, writes_ordering={}, error={:?})",
-                probe.cuda_device,
-                probe.registered,
-                probe.writes_ordering,
-                probe.error
+                !control_peers.is_empty(),
+                "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
             );
+            ensure!(
+                !probes.is_empty(),
+                "HOST_CACHE_PLACEMENT=spark requires GPU landing probe verification"
+            );
+            for probe in probes {
+                ensure!(
+                    probe.usable(),
+                    "GPU {} failed RemoteArena GPUDirect dma-buf landing probe (registered={}, writes_ordering={}, error={:?})",
+                    probe.cuda_device,
+                    probe.registered,
+                    probe.writes_ordering,
+                    probe.error
+                );
+            }
+            ensure!(
+                !device_regions.is_empty(),
+                "HOST_CACHE_PLACEMENT=spark snapshot registration is empty"
+            );
+            let raw_bufs: Vec<CuteafdDeviceBuffer> =
+                device_regions.iter().map(|r| r.buffer).collect();
+            let _ = Regions::new(&raw_bufs)?;
+            for reg in &device_regions {
+                validate_dmabuf_export_buffer(reg.buffer)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = prep {
+            return SparkKvAttachOutcome::Fatal(err);
         }
-        ensure!(
-            !device_regions.is_empty(),
-            "HOST_CACHE_PLACEMENT=spark snapshot registration is empty"
-        );
-        let raw_bufs: Vec<CuteafdDeviceBuffer> = device_regions.iter().map(|r| r.buffer).collect();
-        let _ = Regions::new(&raw_bufs)?;
-        for reg in &device_regions {
-            validate_dmabuf_export_buffer(reg.buffer)?;
-        }
-        // Use the production control-I/O timeout; assertions are ordered by
-        // handshake acknowledgements, not a shorter test-only timing threshold.
         let client = RemoteArenaClusterClient::new(driver);
-        let attached = client
-            .attach_kv(control_peers, per_rank_arena_bytes, EngineConfig::default())
-            .context("two-phase Spark remote-arena/kv attachment failed")?;
-        let committed_ranks: Vec<(u32, u64, u64)> = attached
-            .iter()
-            .map(|r| -> Result<(u32, u64, u64)> {
-                Ok((
-                    u32::try_from(r.rank).context("Spark rank exceeds u32")?,
-                    r.arena_bytes,
-                    r.registration_bytes,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        let mut ranks: Vec<RemoteRankEndpoint<D::Backend>> = attached
-            .into_iter()
-            .map(|r| RemoteRankEndpoint {
-                rank: r.rank,
-                engine: r.engine,
-                rkey: r.rkey,
-                arena_bytes: r.arena_bytes,
-            })
-            .collect();
-        let assembled = (|| -> Result<RemoteArenaCopyEngine<'a, D::Backend>> {
+        attach_spark_kv_outcome(&client, control_peers, per_rank_arena_bytes, |mut ranks| {
             post_attach_check(&mut ranks)?;
             RemoteArenaCopyEngine::from_registered(device_regions, Vec::new(), Vec::new(), ranks)
-        })();
-        match assembled {
-            Ok(mut engine) => {
-                engine.set_telemetry_guard(
-                    crate::shared::memory_report::reconcile::record_spark_remote_arena(
-                        RemoteArenaOwner::Kv,
-                        &committed_ranks,
-                    ),
-                );
-                Ok(engine)
-            }
-            Err(err) => {
-                if let Err(release_err) = client.release_owner_with_deadline(
-                    control_peers,
-                    RemoteArenaOwner::Kv,
-                    "post-commit HostTier construction failed",
-                    POST_COMMIT_RELEASE_DEADLINE,
-                ) {
-                    tracing::error!(
-                        owner = ?RemoteArenaOwner::Kv,
-                        build_err = %err,
-                        %release_err,
-                        "Spark KV release after post-commit failure incomplete; arenas may stay committed"
-                    );
-                }
-                Err(err)
-            }
-        }
+        })
     }
 }
 
@@ -977,5 +1112,91 @@ mod tests {
         assert!(!after.contains_key(&1));
         drop(s0);
         drop(s1);
+    }
+
+    /// Review #3043 `[IMPORTANT] 2`: `HostTier::build_spark_outcome_with_probe_and_driver` returns
+    /// `DeclinedAndReleased` ONLY after confirmed all-rank Spark KV cleanup (refused THP on a rank
+    /// or post-commit assembly failure), and returns `Fatal` when Spark cleanup cannot be confirmed
+    /// (unreachable peer) so `HOST_CACHE_PLACEMENT=auto` never swallows an uncleaned Spark commit.
+    #[test]
+    fn host_tier_spark_outcome_confirms_cleanup_and_fails_closed_when_unconfirmed() {
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7301,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s1_refuse = LoopbackSparkControlServer::spawn_serial(Arc::new(
+            SparkRemoteArenaHost::new(1, 7302, fabric.responder_driver(1, true), None),
+        ));
+        let initiator = fabric.initiator_driver();
+        let ok_probes = [make_probe(0, true, 100)];
+        let dev_region = RegisteredDeviceRegion {
+            buffer: CuteafdDeviceBuffer {
+                ptr: 0x40_0000 as *mut std::ffi::c_void,
+                bytes: 256 * 1024,
+                device_id: 0,
+                flags: 0,
+            },
+            read_landing_region: 1,
+            write_source_region: 1,
+        };
+
+        // 1. Rank 1 refuses THP during Phase 1 -> Phase 1 aborts rank 0, all-rank release confirms
+        //    0 Spark KV arenas committed -> `DeclinedAndReleased`.
+        let refuse_peers = vec![
+            SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 7301 },
+            SparkControlPeer { rank: 1, addr: s1_refuse.addr, worker_session_id: 7302 },
+        ];
+        match HostTier::build_spark_outcome_with_probe_and_driver(
+            &ok_probes,
+            &refuse_peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        ) {
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => {
+                assert!(reason.contains("two-phase Spark remote-arena/kv attachment failed"), "{reason}");
+            }
+            SparkKvAttachOutcome::Attached(_) => panic!("expected DeclinedAndReleased, got Attached"),
+            SparkKvAttachOutcome::Fatal(err) => panic!("expected DeclinedAndReleased, got Fatal: {err:#}"),
+        }
+        assert!(!s0.host.has_committed_kv());
+        assert!(!s1_refuse.host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+
+        // 2. Unreachable peer (closed port) -> cleanup confirmation cannot reach rank 1 -> `Fatal`.
+        let dead_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let dead_peers = vec![
+            SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 7301 },
+            SparkControlPeer { rank: 1, addr: dead_addr, worker_session_id: 7303 },
+        ];
+        match HostTier::build_spark_outcome_with_probe_and_driver(
+            &ok_probes,
+            &dead_peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        ) {
+            SparkKvAttachOutcome::Fatal(err) => {
+                assert!(
+                    format!("{err:#}").contains("incomplete Spark KV cleanup confirmation"),
+                    "unexpected Fatal error: {err:#}"
+                );
+            }
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => {
+                panic!("unreachable peer MUST NOT return DeclinedAndReleased: {reason}");
+            }
+            SparkKvAttachOutcome::Attached(_) => panic!("unreachable peer cannot attach"),
+        }
+        assert!(!s0.host.has_committed_kv());
+        drop(s0);
+        drop(s1_refuse);
     }
 }

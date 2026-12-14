@@ -677,7 +677,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         &requests,
         prefix_arenas,
         draft.is_some(),
-        &pool,
+        &mut pool,
         shared_remote_ctx,
     )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);

@@ -399,37 +399,7 @@ pub(super) fn admit_startup(
             let host_memory =
                 cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
             let gpu_ids: Vec<i32> = (0..ranks as i32).collect();
-            let cached_rdma = std::cell::RefCell::new(
-                None::<std::result::Result<cuteafd_transport::fabric::RdmaSelection, String>>,
-            );
-            let resolve_rdma =
-                |peers: &[std::net::SocketAddr]| -> Result<cuteafd_transport::fabric::RdmaSelection> {
-                    if let Some(res) = cached_rdma.borrow().as_ref() {
-                        return res.clone().map_err(anyhow::Error::msg);
-                    }
-                    match crate::shared::remote_arena_session::resolve_coordinator_rdma_selection(
-                        peers,
-                    ) {
-                        Ok(sel) => {
-                            *cached_rdma.borrow_mut() = Some(Ok(sel.clone()));
-                            Ok(sel)
-                        }
-                        Err(err) => {
-                            let msg = format!("{err:#}");
-                            *cached_rdma.borrow_mut() = Some(Err(msg.clone()));
-                            Err(anyhow::Error::msg(msg))
-                        }
-                    }
-                };
-            let check_rdma_route = |peers: &[std::net::SocketAddr]| resolve_rdma(peers).map(|_| ());
-            let check_gpu_landing = |peers: &[std::net::SocketAddr]| {
-                let rdma = resolve_rdma(peers)?;
-                crate::shared::remote_arena_session::verify_gpu_landing_probes(
-                    lib, &rdma, &gpu_ids,
-                )
-                .map(|_| ())
-            };
-            resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+            resolve_with_owners_for_host_with_catalog_and_preflight(
                 args,
                 &memory,
                 experts,
@@ -444,9 +414,13 @@ pub(super) fn admit_startup(
                 host_memory,
                 SparkEngramCommitSelection::Policy,
                 Some(catalog),
-                families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
-                check_rdma_route,
-                check_gpu_landing,
+                crate::shared::remote_arena_session::resolve_coordinator_rdma_selection,
+                |rdma| {
+                    crate::shared::remote_arena_session::verify_gpu_landing_probes(
+                        lib, rdma, &gpu_ids,
+                    )
+                    .map(|_| ())
+                },
             )
         }
         #[cfg(test)]
@@ -660,6 +634,43 @@ impl Admitted {
             .collect::<std::result::Result<_, _>>()?;
         self.host_ledger = host_ledger;
         Ok(())
+    }
+
+    /// Applies graceful live fallback after a confirmed-clean Spark `remote-arena/kv` attach
+    /// failure under `HOST_CACHE_PLACEMENT=auto` (Review #3043 `[IMPORTANT] 2`): switches to
+    /// local pinned RAM when the admitted host ledger and GPU page-table budgets fit the quota,
+    /// or disables the host tier cleanly (`Off`) otherwise.
+    pub(super) fn apply_host_cache_auto_fallback(
+        &mut self,
+        chunk: u64,
+        decline_reason: &str,
+    ) -> Result<families::deepseek_v41::admission::HostCacheAutoFallback> {
+        let fallback = families::deepseek_v41::admission::apply_host_cache_auto_fallback(
+            &mut self.host,
+            &mut self.solved,
+            chunk,
+            decline_reason,
+        )?;
+        let ranks = self.placement.items.len();
+        self.placement.items = (0..ranks)
+            .map(|rank| {
+                self.solved
+                    .items(cuteafd_loader::placement::planner::Location::coordinator(
+                        rank as u8,
+                    ))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        self.host_cache_decision = self.host.host_cache_decision.clone();
+        self.spark_kv_grant = None;
+        self.host_ledger = match &fallback {
+            families::deepseek_v41::admission::HostCacheAutoFallback::Local {
+                host_ledger, ..
+            }
+            | families::deepseek_v41::admission::HostCacheAutoFallback::Disabled { host_ledger } => {
+                host_ledger.clone()
+            }
+        };
+        Ok(fallback)
     }
 }
 
@@ -903,7 +914,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
     check_rdma_route: impl FnOnce(&[std::net::SocketAddr]) -> Result<()>,
 ) -> Result<Admitted> {
     let mut rdma_once = Some(check_rdma_route);
-    resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+    resolve_with_owners_for_host_with_catalog_and_preflight(
         args,
         memory,
         experts,
@@ -918,7 +929,6 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
         host_memory,
         spark_engram_commit_selection,
         preloaded_catalog,
-        families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
         move |peers| match rdma_once.take() {
             Some(f) => f(peers),
             None => Ok(()),
@@ -928,7 +938,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
@@ -943,9 +953,8 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
     host_memory: (u64, u64),
     spark_engram_commit_selection: SparkEngramCommitSelection,
     preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
-    host_cache_speed_policy: families::deepseek_v41::admission::AutoHostCacheSpeedPolicy,
-    check_rdma_route: impl FnMut(&[std::net::SocketAddr]) -> Result<()>,
-    check_gpu_landing: impl FnMut(&[std::net::SocketAddr]) -> Result<()>,
+    resolve_rdma_route: impl FnMut(&[std::net::SocketAddr]) -> Result<R>,
+    check_gpu_landing: impl FnMut(&R) -> Result<()>,
 ) -> Result<Admitted> {
     use families::deepseek_v41::admission::{
         self, live_budgets, production_request, Owner, ProductionInput,
@@ -1092,15 +1101,15 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
         .into());
     }
     // Verify single-endpoint coordinator RDMA routing BEFORE selecting Spark Remote Engram
-    // (Review #2940 I1) and cache the result so `HOST_CACHE_PLACEMENT=auto`/`spark` shares the
-    // exact same RDMA check without duplicating `fabric::discover()`.
-    let rdma_fn = std::cell::RefCell::new(check_rdma_route);
+    // (Review #2940 I1) and cache the resolved route ONCE so `ENGRAM_PLACEMENT` and
+    // `HOST_CACHE_PLACEMENT=auto`/`spark` (plus `GpuLandingProbe`) share one discovery result.
+    let rdma_fn = std::cell::RefCell::new(resolve_rdma_route);
     let gpu_landing_fn = std::cell::RefCell::new(check_gpu_landing);
-    let cached_rdma_check: std::cell::RefCell<Option<std::result::Result<(), String>>> =
+    let cached_rdma_check: std::cell::RefCell<Option<std::result::Result<R, String>>> =
         std::cell::RefCell::new(None);
     let cached_gpu_landing_check: std::cell::RefCell<Option<std::result::Result<(), String>>> =
         std::cell::RefCell::new(None);
-    let run_rdma_check = |peers: &[std::net::SocketAddr]| -> std::result::Result<(), String> {
+    let run_rdma_check = |peers: &[std::net::SocketAddr]| -> std::result::Result<R, String> {
         if let Some(res) = cached_rdma_check.borrow().as_ref() {
             return res.clone();
         }
@@ -1110,11 +1119,11 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
     };
     let run_spark_host_cache_preflight =
         |peers: &[std::net::SocketAddr]| -> std::result::Result<(), String> {
-            run_rdma_check(peers)?;
+            let rdma = run_rdma_check(peers)?;
             if let Some(res) = cached_gpu_landing_check.borrow().as_ref() {
                 return res.clone();
             }
-            let res = (gpu_landing_fn.borrow_mut())(peers).map_err(|err| format!("{err:#}"));
+            let res = (gpu_landing_fn.borrow_mut())(&rdma).map_err(|err| format!("{err:#}"));
             *cached_gpu_landing_check.borrow_mut() = Some(res.clone());
             res
         };
@@ -1191,6 +1200,11 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
         } else {
             0
         };
+    let expert_usage = args.expert_usage_enabled()?;
+    let extra_host_bytes = host_embedding_bytes.saturating_add(
+        admission::v41_expert_usage_host_bytes(&config, ranks, expert_usage)?,
+    );
+    let host_reserve = admission::V41_HOST_BUDGET_RESERVE_BYTES;
     let min_rtx_bytes = totals.iter().copied().min().unwrap_or(0);
     let prepare_host = |leftovers: &[u64],
                         hc_mode: cuteafd_core::remote_arena::HostCachePlacementMode,
@@ -1199,7 +1213,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
                         unavailable_reason: Option<&str>,
                         local_prefix_enabled: bool|
      -> Result<admission::HostFacts> {
-        admission::HostFacts::prepare_with_spark_plan_and_policy(
+        admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &config,
             &headers,
             prefill,
@@ -1216,9 +1230,8 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
             host_memory,
             preload_cap,
             None,
-            host_embedding_bytes,
-            args.prefix.host_cache_headroom_bytes,
-            host_cache_speed_policy,
+            extra_host_bytes,
+            host_reserve,
             hc_mode,
             mode,
             args.engram_warm,
@@ -1254,13 +1267,12 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
             &cards.iter().map(|&(total, ceiling, _)| (total, ceiling)).collect::<Vec<_>>(),
             0,
             Some(host_memory),
-            0,
+            host_reserve,
             &[],
         )?
         .into_iter()
         .filter(|budget| budget.locations.contains(&cuteafd_loader::placement::planner::Location::HOST)),
     );
-    let expert_usage = args.expert_usage_enabled()?;
     let request = production_request(
         serving_context,
         pool.requested(),
@@ -1344,7 +1356,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
     //   and solve directly.
     let (spark_leftover_bytes, host, dmabuf_pad_bytes, admitted) =
         if onboard == Onboard::Auto && !spark_parts.is_empty() && minimum < experts.len() {
-            let probe_local_prefix_enabled = admission::v41_should_probe_local_host_cache(
+            let probe_host = admission::HostFacts::prepare_onboarding_probe(
                 &config,
                 &headers,
                 prefill,
@@ -1360,18 +1372,9 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
                 host_memory,
                 preload_cap,
                 None,
-                host_embedding_bytes,
-                args.prefix.host_cache_headroom_bytes,
-                host_cache_speed_policy,
+                extra_host_bytes,
+                host_reserve,
                 host_cache_mode,
-            )?;
-            let probe_host = prepare_host(
-                &[],
-                cuteafd_core::remote_arena::HostCachePlacementMode::Local,
-                cuteafd_core::remote_arena::EngramPlacementMode::Local,
-                None,
-                None,
-                probe_local_prefix_enabled,
             )?;
             let probe_dmabuf_pad = if spark_host_cache_explicit {
                 dmabuf_pad_for_spark()?
@@ -1389,6 +1392,9 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
                 spark_engram_unavailable_reason.as_deref(),
                 prefix_enabled,
             )?;
+            let mut auto_promoted_spark = host_cache_mode
+                == cuteafd_core::remote_arena::HostCachePlacementMode::Auto
+                && refined_host.spark_host_cache_active;
             let mut refined_dmabuf_pad = if refined_host.spark_host_cache_active {
                 dmabuf_pad_for_spark()?
             } else {
@@ -1406,12 +1412,48 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
                     spark_engram_unavailable_reason.as_deref(),
                     prefix_enabled,
                 )?;
+                auto_promoted_spark |= host_cache_mode
+                    == cuteafd_core::remote_arena::HostCachePlacementMode::Auto
+                    && refined_host.spark_host_cache_active;
                 refined_dmabuf_pad = if refined_host.spark_host_cache_active {
                     dmabuf_pad_for_spark()?
                 } else {
                     0
                 };
                 refined_admitted = solve_for(&refined_host, refined_dmabuf_pad)?;
+                if refined_admitted.placement.onboard_layers != solved_onboard
+                    && auto_promoted_spark
+                {
+                    // Extra GPU `dmabuf_kv_pad_bytes` from `auto -> spark` oscillated onboarding;
+                    // retry cleanly with local HostCache (`dmabuf_pad = 0`).
+                    let mut local_onboard = probe_admitted.placement.onboard_layers;
+                    refined_dmabuf_pad = 0;
+                    for _ in 0..2 {
+                        refined_leftovers = compute_spark_leftovers(local_onboard)?;
+                        refined_host = prepare_host(
+                            &refined_leftovers,
+                            cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                            engram_placement,
+                            spark_engram_commit,
+                            spark_engram_unavailable_reason.as_deref(),
+                            prefix_enabled,
+                        )?;
+                        refined_host.host_cache_placement =
+                            cuteafd_core::remote_arena::HostCachePlacementMode::Auto;
+                        refined_host.host_cache_decision =
+                            cuteafd_core::remote_arena::HostCachePlacementDecision {
+                                requested: cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
+                                resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
+                                reason: "HOST_CACHE_PLACEMENT=auto fell back to local after Spark dma-buf alignment bytes oscillated RTX onboarding".into(),
+                            };
+                        refined_admitted = solve_for(&refined_host, 0)?;
+                        if refined_admitted.placement.onboard_layers == local_onboard {
+                            break;
+                        }
+                        local_onboard = refined_admitted.placement.onboard_layers;
+                    }
+                    solved_onboard = local_onboard;
+                }
                 ensure!(
                     refined_admitted.placement.onboard_layers == solved_onboard,
                     "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
@@ -1446,10 +1488,12 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_preflight(
             let admitted = solve_for(&host, dmabuf_pad)?;
             (leftovers, host, dmabuf_pad, admitted)
         };
+    host.log_host_cache_decision(args.peers.len());
     let dmabuf_kv_pad_bytes = vec![usize::try_from(dmabuf_pad_bytes)?; ranks];
     let host_cache_decision = host.host_cache_decision.clone();
     let spark_kv_grant = match host_cache_decision.resolved {
-        cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local => {
+        cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local
+        | cuteafd_core::remote_arena::ResolvedHostCachePlacement::Off => {
             if let Some(spark_plan) = &host.spark_remote_arena_plan {
                 ensure!(
                     spark_plan.kv.per_rank_grant.is_none()
@@ -5893,9 +5937,7 @@ mod admission_tests {
         use cuteafd_transport::remote_arena::control::test_fabric::{
             LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
         };
-        use cuteafd_transport::remote_arena::{
-            MockRemoteArenaBackend, SparkControlPeer, SparkRemoteArenaHost,
-        };
+        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
 
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let dir = tempfile::tempdir()?;
@@ -6044,28 +6086,27 @@ mod admission_tests {
         Ok(())
     }
 
-    /// Item #821: End-to-end V4.1 daemon admission + `PlanReport` + `ResolvedSettings` parity
-    /// for `HOST_CACHE_PLACEMENT=auto`:
-    /// 1. Spacious coordinator RAM -> `Local` with memory/speed reason (NO G2-G6 hold), zero
-    ///    `dmabuf_kv_pad_bytes`, `PlanReport::host_cache_placement` & `ResolvedSettings` publish `local`.
-    /// 2. Coordinator host RAM overflow on spacious 2x6 Sparks (both `Onboard::Auto` refine AND
-    ///    fixed `Onboard::Layers`) -> promotes `auto -> Spark`, binds exact `dmabuf_kv_pad_bytes`
-    ///    after refine, charges `0` coordinator `prefix_bytes`, attaches `[UNQUALIFIED_WORK]`
-    ///    `area="host_cache_placement"`, keeps `ENGRAM_PLACEMENT=auto` on Sparks, matches
-    ///    `PlanReport` (`spark (pending live commit)`), and publishes `host-cache-placement = spark`.
-    /// 3. Tight 1x4 Spark attic (`49 GiB/Spark`) under coordinator host RAM pressure ->
-    ///    non-starvation guard keeps `HOST_CACHE_PLACEMENT=auto` `Local` so `ENGRAM_PLACEMENT=auto`
-    ///    stays on Sparks, while explicit `HOST_CACHE_PLACEMENT=spark` preserves KV-first ordering.
-    /// 4. RDMA / `GpuLandingProbe` failure under `HOST_CACHE_PLACEMENT=auto` -> clean `Local`
-    ///    fallback (`dmabuf_kv_pad_bytes == 0`, no warning) while preserving Spark Engram when
-    ///    only `GpuLandingProbe` fails; explicit `HOST_CACHE_PLACEMENT=spark` fails closed.
+    /// Item #821 + Review #3043: End-to-end V4.1 daemon admission + `PlanReport` + `ResolvedSettings`
+    /// parity for `HOST_CACHE_PLACEMENT=auto`:
+    /// 1. Spacious coordinator RAM -> `Local`, zero `dmabuf_kv_pad_bytes`, `PlanReport` &
+    ///    `ResolvedSettings` publish `local`.
+    /// 2. Exact boundary (`quota == headroom` stays `Local`, `quota == headroom + 1` promotes to
+    ///    `Spark`) + former 18 GiB mismatch band (`(64 GiB, 38 GiB, 32 GiB)` and raptor
+    ///    `(192 GiB, 38 GiB, auto)`) stays `Local` in both daemon admission and `cuteafd plan`.
+    /// 3. Coordinator host RAM overflow on spacious 2x6 Sparks (both `Onboard::Auto` refine AND
+    ///    fixed `Onboard::Layers`) -> promotes `auto -> Spark`, binds exact `dmabuf_kv_pad_bytes`,
+    ///    emits `[UNQUALIFIED_WORK]` & exactly ONE structured resolution log (zero probe logs).
+    /// 4. Exact Spark attic boundary on 1x4 (`Engram + 32 GiB KV` promotes both; one 2 MiB stripe
+    ///    less protects `ENGRAM_PLACEMENT=auto` while explicit `spark` stays KV-first).
+    /// 5. RDMA / `GpuLandingProbe` preflight behavior under `auto` vs explicit `spark`.
     #[test]
-    fn v41_host_cache_auto_memory_speed_dmabuf_pad_non_starvation_and_plan_parity() -> Result<()> {
+    fn v41_host_cache_auto_budget_boundaries_dmabuf_pad_non_starvation_and_plan_parity() -> Result<()> {
         use crate::cli::EngramPlacementArg;
         use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
         use cuteafd_core::remote_arena::{
-            EngramColumnMap, EngramPlacementMode, HostCachePlacementMode, ResolvedEngramPlacement,
-            ResolvedHostCachePlacement, ENGRAM_FP8_ROW_BYTES,
+            plan_spark_kv_arena, EngramColumnMap, EngramPlacementMode, HostCachePlacementMode,
+            ResolvedEngramPlacement, ResolvedHostCachePlacement, ENGRAM_FP8_ROW_BYTES,
+            REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_STRIPE_BYTES,
         };
         use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
         use cuteafd_loader::placement::OnboardSetting;
@@ -6073,6 +6114,7 @@ mod admission_tests {
         use cuteafd_loader::plan::layout::LayoutOptions;
         use cuteafd_loader::plan::{plan as run_plan, ExpertPlacement, MediaMode, PlanOptions};
         use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
@@ -6089,25 +6131,31 @@ mod admission_tests {
             fn record_str(&mut self, field: &Field, value: &str) {
                 self.0.insert(field.name().to_owned(), value.to_owned());
             }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_owned(), value.to_string());
+            }
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
                 self.0.insert(field.name().to_owned(), format!("{value:?}"));
             }
         }
-        struct Capture(Arc<Mutex<Vec<Captured>>>);
+        struct Capture {
+            target_filter: Option<&'static str>,
+            events: Arc<Mutex<Vec<Captured>>>,
+        }
         impl Subscriber for Capture {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                metadata.target() == UNQUALIFIED_WORK_TARGET
+                self.target_filter.is_none_or(|t| metadata.target() == t)
             }
             fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
             fn record(&self, _: &Id, _: &Record<'_>) {}
             fn record_follows_from(&self, _: &Id, _: &Id) {}
             fn event(&self, event: &Event<'_>) {
-                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                if self.target_filter.is_some_and(|t| event.metadata().target() != t) {
                     return;
                 }
                 let mut fields = BTreeMap::new();
                 event.record(&mut Rec(&mut fields));
-                self.0.lock().unwrap().push(Captured {
+                self.events.lock().unwrap().push(Captured {
                     target: event.metadata().target().to_owned(),
                     level: Some(*event.metadata().level()),
                     fields,
@@ -6147,6 +6195,40 @@ mod admission_tests {
             a.engram_placement = EngramPlacementArg::Auto;
             a
         };
+        let make_6spark_plan_opts = |host_mem: (u64, u64),
+                                     onboard: OnboardSetting,
+                                     hc_bytes: Option<u64>,
+                                     hc_mode: HostCachePlacementMode| PlanOptions {
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            placement: ExpertPlacement::from_spark_ranks(6),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_mem),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_mem),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                spark_rank_parts: vec![(120u64 << 30, 0); 6],
+                spark_rank_bytes: vec![120u64 << 30; 6],
+                host_cache_bytes: hc_bytes,
+                host_cache_placement: hc_mode,
+                engram_placement: EngramPlacementMode::Auto,
+                onboard: Some(onboard),
+                prefill_rows: 2048,
+                prefill_waves: 2,
+                prefill_lanes: 2,
+                decode_lanes: 2,
+                decode_rows: 64,
+                context_tokens: 262_144,
+                concurrency: 16,
+                mimo_prefix_entries: 20,
+                expert_usage: true,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(manifest.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
 
         let memory_2rtx = [(80usize << 30, rtx_total), (80usize << 30, rtx_total)];
         let host_192g = (192u64 << 30, 184u64 << 30);
@@ -6156,12 +6238,12 @@ mod admission_tests {
             ..Default::default()
         };
 
-        // 1. Spacious coordinator RAM (192 GiB) -> auto stays Local with memory/speed reason,
-        //    zero dmabuf pad, PlanReport parity, and ResolvedSettings publishes `local`.
-        spacious_policy.scoped(|| -> Result<()> {
+        // 1. Spacious coordinator RAM (192 GiB) -> auto stays Local, zero dmabuf pad,
+        //    PlanReport parity, and ResolvedSettings publishes `local`.
+        let fixed_2x6 = spacious_policy.scoped(|| -> Result<u64> {
             let a = make_6spark_args(LocalLayers::Count(0), HostBudget::Auto);
             let (admitted_res, facts) = cuteafd_bench::context::capture_resolved(|| {
-                resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+                resolve_with_owners_for_host_with_catalog_and_preflight(
                     &a,
                     &memory_2rtx,
                     no_experts(),
@@ -6176,7 +6258,6 @@ mod admission_tests {
                     host_192g,
                     SparkEngramCommitSelection::Policy,
                     Some(&catalog),
-                    families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
                     |_| Ok(()),
                     |_| Ok(()),
                 )
@@ -6187,9 +6268,14 @@ mod admission_tests {
             assert_eq!(admitted.dmabuf_kv_pad_bytes, vec![0, 0]);
             assert_eq!(admitted.spark_kv_grant, None);
             assert!(admitted.host.host_cache_unqualified_warning.is_none());
+            assert_eq!(
+                admitted.host.host_budget.fixed_owners,
+                admitted.host_ledger.resident_bytes,
+                "auto fit fixed_owners must equal solver host_ledger.resident_bytes byte-for-byte"
+            );
             let reason_lc = admitted.host_cache_decision.reason.to_ascii_lowercase();
             assert!(!reason_lc.contains("g2") && !reason_lc.contains("g6") && !reason_lc.contains("qualification"));
-            assert!(reason_lc.contains("host ram"), "{}", admitted.host_cache_decision.reason);
+            assert!(reason_lc.contains("host budget"), "{}", admitted.host_cache_decision.reason);
             let mut ctx = cuteafd_bench::context::ServerContext::default();
             ctx.require_resolved("host-cache-placement");
             ctx.require_resolved("engram-placement");
@@ -6204,38 +6290,10 @@ mod admission_tests {
                 Some("spark")
             );
 
-            // Offline `cuteafd plan` parity on 192 GiB host.
-            let plan_opts = PlanOptions {
-                vision: MediaMode::Off,
-                audio: MediaMode::Off,
-                placement: ExpertPlacement::from_spark_ranks(6),
-                coordinator_gpu_budget_bytes: rtx_total as u64,
-                inventory_host_memory: Some(host_192g),
-                layout: Some(LayoutOptions {
-                    host_memory: Some(host_192g),
-                    rtx_bytes: vec![rtx_total as u64; 2],
-                    spark_rank_parts: vec![(120u64 << 30, 0); 6],
-                    spark_rank_bytes: vec![120u64 << 30; 6],
-                    host_cache_placement: HostCachePlacementMode::Auto,
-                    engram_placement: EngramPlacementMode::Auto,
-                    onboard: Some(OnboardSetting::Layers(0)),
-                    prefill_rows: 2048,
-                    prefill_waves: 2,
-                    prefill_lanes: 2,
-                    decode_lanes: 2,
-                    decode_rows: 64,
-                    context_tokens: 262_144,
-                    concurrency: 16,
-                    mimo_prefix_entries: 20,
-                    expert_usage: true,
-                    native_mtp_layers: 0,
-                    physical_sms: Some(188),
-                    workspace_manifest: Some(manifest.clone()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let report = run_plan(dir.path(), &plan_opts)?;
+            let report = run_plan(
+                dir.path(),
+                &make_6spark_plan_opts(host_192g, OnboardSetting::Layers(0), None, HostCachePlacementMode::Auto),
+            )?;
             let planned_hc = report
                 .host_cache_placement
                 .as_ref()
@@ -6249,13 +6307,140 @@ mod admission_tests {
                 report.unqualified_work_warnings.iter().all(|w| w.area != "host_cache_placement"),
                 "local host cache must not add host_cache_placement warning"
             );
+            Ok(admitted.host_ledger.resident_bytes)
+        })?;
+
+        // 2. Exact boundary (`quota == headroom` stays Local; `quota == headroom + 1` promotes to
+        //    Spark while explicit Local refuses) + Former 18 GiB mismatch band (`64 GiB / 38 GiB /
+        //    32 GiB` and raptor `192 GiB / 38 GiB / auto`) stays Local even with spacious Sparks!
+        spacious_policy.scoped(|| -> Result<()> {
+            let quota_32g = 32u64 << 30;
+            let host_exact = (128u64 << 30, fixed_2x6 + quota_32g);
+            let host_short_1 = (128u64 << 30, fixed_2x6 + quota_32g - 1);
+            let a_32g = make_6spark_args(LocalLayers::Count(0), HostBudget::Bytes(quota_32g));
+
+            let landing_calls = AtomicUsize::new(0);
+            let exact = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_32g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_exact,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| {
+                    landing_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(landing_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(exact.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert_eq!(exact.host_ledger.headroom_bytes, 0);
+            assert_eq!(exact.host.prefix_bytes, quota_32g);
+            assert_eq!(exact.dmabuf_kv_pad_bytes, vec![0, 0]);
+
+            // One byte less: explicit Local fails host admission, Auto promotes to Spark cleanly!
+            let mut local_short = make_6spark_args(LocalLayers::Count(0), HostBudget::Bytes(quota_32g));
+            local_short.prefix.host_cache_placement = HostCachePlacementArg::Local;
+            assert!(
+                resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &local_short,
+                    &memory_2rtx,
+                    no_experts(),
+                    0,
+                    &[0, 0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_short_1,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )
+                .is_err(),
+                "explicit Local must refuse `available = fixed + quota - 1`"
+            );
+            let promoted_1b = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_32g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_short_1,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| {
+                    landing_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(landing_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(promoted_1b.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
+            assert_eq!(promoted_1b.dmabuf_kv_pad_bytes, vec![expected_dmabuf_pad, expected_dmabuf_pad]);
+
+            // Former 18 GiB mismatch band: (64 GiB, 38 GiB, 32 GiB) & raptor (192 GiB, 38 GiB, auto)
+            // MUST stay Local in BOTH daemon admission AND offline `cuteafd plan`!
+            let a_raptor_band = make_6spark_args(LocalLayers::Count(0), HostBudget::Auto);
+            let raptor_band = (192u64 << 30, 38u64 << 30);
+            let band_daemon = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_raptor_band,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                raptor_band,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| {
+                    landing_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(landing_calls.load(Ordering::Relaxed), 1, "mismatch band must not touch Spark KV landing probe");
+            assert_eq!(band_daemon.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert_eq!(band_daemon.dmabuf_kv_pad_bytes, vec![0, 0]);
+            assert_eq!(band_daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            let band_plan = run_plan(
+                dir.path(),
+                &make_6spark_plan_opts(raptor_band, OnboardSetting::Layers(0), None, HostCachePlacementMode::Auto),
+            )?;
+            assert_eq!(
+                band_plan.host_cache_placement.as_ref().map(|p| p.resolved),
+                Some(ResolvedHostCachePlacement::Local)
+            );
             Ok(())
         })?;
 
-        // 2. Host RAM overflow (`32 GiB` HostCache on `26 GiB` available RAM) on spacious 2x6 Sparks:
-        //    test BOTH `Onboard::Auto` (probe-then-refine) AND fixed `Onboard::Layers(0)`!
-        //    Verifies exact `dmabuf_kv_pad_bytes` binding after refine, zero coordinator double-charge,
-        //    `[UNQUALIFIED_WORK]` warning, `PlanReport` parity, and `ResolvedSettings` = `spark`.
+        // 3. Host RAM overflow (`32 GiB` HostCache on `26 GiB` available RAM) on spacious 2x6 Sparks:
+        //    test BOTH `Onboard::Auto` (probe-then-refine) AND fixed `Onboard::Layers(0)`.
+        //    Also verifies Nit 6: `"V4.1 HostCache placement resolved"` is logged EXACTLY ONCE
+        //    with `requested="auto"` and structured budget fields (never `"requested=local"` during probe).
         let (experts_2rtx, workspace_2rtx) = families::deepseek_v41::expert_inventory(
             &catalog,
             &manifest,
@@ -6273,28 +6458,68 @@ mod admission_tests {
                 ("auto-onboard-refine", LocalLayers::Auto, experts_2rtx.clone(), workspace_2rtx),
             ] {
                 let a = make_6spark_args(onboard, HostBudget::Bytes(32u64 << 30));
-                let (admitted_res, facts) = cuteafd_bench::context::capture_resolved(|| {
-                    resolve_with_owners_for_host_with_catalog_policy_and_preflight(
-                        &a,
-                        &memory_2rtx,
-                        experts,
-                        workspace,
-                        &[0, 0],
-                        0,
-                        &[],
-                        &[],
-                        &[],
-                        None,
-                        &[],
-                        host_overflow,
-                        SparkEngramCommitSelection::Policy,
-                        Some(&catalog),
-                        families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
-                        |_| Ok(()),
-                        |_| Ok(()),
-                    )
-                });
+                let all_logs = Arc::new(Mutex::new(Vec::new()));
+                let (admitted_res, facts) = tracing::subscriber::with_default(
+                    Capture {
+                        target_filter: None,
+                        events: Arc::clone(&all_logs),
+                    },
+                    || {
+                        tracing::callsite::rebuild_interest_cache();
+                        cuteafd_bench::context::capture_resolved(|| {
+                            resolve_with_owners_for_host_with_catalog_and_preflight(
+                                &a,
+                                &memory_2rtx,
+                                experts,
+                                workspace,
+                                &[0, 0],
+                                0,
+                                &[],
+                                &[],
+                                &[],
+                                None,
+                                &[],
+                                host_overflow,
+                                SparkEngramCommitSelection::Policy,
+                                Some(&catalog),
+                                |_| Ok(()),
+                                |_| Ok(()),
+                            )
+                        })
+                    },
+                );
                 let admitted = admitted_res.with_context(|| format!("{label} must promote auto -> Spark"))?;
+                let hc_logs: Vec<_> = all_logs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|ev| {
+                        ev.fields
+                            .get("message")
+                            .is_some_and(|m| m.contains("V4.1 HostCache placement resolved"))
+                    })
+                    .map(|ev| ev.fields.clone())
+                    .collect();
+                assert_eq!(
+                    hc_logs.len(),
+                    1,
+                    "{label}: must log V4.1 HostCache placement resolved ONCE (no probe log): {hc_logs:?}"
+                );
+                assert_eq!(hc_logs[0].get("requested").map(String::as_str), Some("auto"), "{label}");
+                assert_eq!(hc_logs[0].get("resolved").map(String::as_str), Some("spark"), "{label}");
+                assert_eq!(
+                    hc_logs[0].get("available").map(String::as_str),
+                    Some(host_overflow.1.to_string().as_str()),
+                    "{label}"
+                );
+                assert_eq!(hc_logs[0].get("reserve").map(String::as_str), Some("0"), "{label}");
+                assert!(hc_logs[0].contains_key("fixed_owners"), "{label}");
+                assert_eq!(
+                    hc_logs[0].get("quota").map(String::as_str),
+                    Some((32u64 << 30).to_string().as_str()),
+                    "{label}"
+                );
+
                 assert_eq!(admitted.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark, "{label}");
                 assert!(admitted.spark_host_cache_active(), "{label}");
                 assert!(admitted.spark_kv_grant.is_some(), "{label}");
@@ -6319,7 +6544,7 @@ mod admission_tests {
                     .host
                     .host_cache_unqualified_warning
                     .as_ref()
-                    .expect("auto -> Spark on unverified 2x6 cell must record [UNQUALIFIED_WORK] warning");
+                    .expect("auto -> Spark must record [UNQUALIFIED_WORK] warning");
                 assert_eq!(warn.area, "host_cache_placement");
                 assert_eq!(warn.cell, "2xRTX+6xSpark/spark-kv");
 
@@ -6334,39 +6559,15 @@ mod admission_tests {
                 );
             }
 
-            // Offline `cuteafd plan` parity on host RAM overflow (`OnboardSetting::Auto`).
-            let overflow_plan_opts = PlanOptions {
-                vision: MediaMode::Off,
-                audio: MediaMode::Off,
-                placement: ExpertPlacement::from_spark_ranks(6),
-                coordinator_gpu_budget_bytes: rtx_total as u64,
-                inventory_host_memory: Some(host_overflow),
-                layout: Some(LayoutOptions {
-                    host_memory: Some(host_overflow),
-                    rtx_bytes: vec![rtx_total as u64; 2],
-                    spark_rank_parts: vec![(120u64 << 30, 0); 6],
-                    spark_rank_bytes: vec![120u64 << 30; 6],
-                    host_cache_bytes: Some(32u64 << 30),
-                    host_cache_placement: HostCachePlacementMode::Auto,
-                    engram_placement: EngramPlacementMode::Auto,
-                    onboard: Some(OnboardSetting::Auto),
-                    prefill_rows: 2048,
-                    prefill_waves: 2,
-                    prefill_lanes: 2,
-                    decode_lanes: 2,
-                    decode_rows: 64,
-                    context_tokens: 262_144,
-                    concurrency: 16,
-                    mimo_prefix_entries: 20,
-                    expert_usage: true,
-                    native_mtp_layers: 0,
-                    physical_sms: Some(188),
-                    workspace_manifest: Some(manifest.clone()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let report = run_plan(dir.path(), &overflow_plan_opts)?;
+            let report = run_plan(
+                dir.path(),
+                &make_6spark_plan_opts(
+                    host_overflow,
+                    OnboardSetting::Auto,
+                    Some(32u64 << 30),
+                    HostCachePlacementMode::Auto,
+                ),
+            )?;
             let planned_hc = report
                 .host_cache_placement
                 .as_ref()
@@ -6380,10 +6581,16 @@ mod admission_tests {
                 "{rendered}"
             );
             let emitted = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&emitted)), || {
-                tracing::callsite::rebuild_interest_cache();
-                report.emit_unqualified_work_warnings();
-            });
+            tracing::subscriber::with_default(
+                Capture {
+                    target_filter: Some(UNQUALIFIED_WORK_TARGET),
+                    events: Arc::clone(&emitted),
+                },
+                || {
+                    tracing::callsite::rebuild_interest_cache();
+                    report.emit_unqualified_work_warnings();
+                },
+            );
             let evs = emitted.lock().unwrap();
             assert!(
                 evs.iter().any(|ev| {
@@ -6398,11 +6605,14 @@ mod admission_tests {
             Ok(())
         })?;
 
-        // 3. Tight 1x4 Spark attic (`49 GiB/Spark` leftover: fits Engram alone, NOT Engram + 32 GiB KV)
-        //    under coordinator host RAM pressure (`46 GiB` available, OS reserve `8 GiB` + fixed `~8 GiB`
-        //    leaves `~30 GiB < 32 GiB` comfortable headroom, while `40 GiB <= 46 GiB` still admits locally):
-        //    - `HOST_CACHE_PLACEMENT=auto` MUST stay `Local` so `ENGRAM_PLACEMENT=auto` stays on Sparks!
-        //    - Explicit `HOST_CACHE_PLACEMENT=spark` STILL reserves KV first (`SPARK_ADMISSION_ORDER`).
+        // 4. Exact Spark attic boundary + former mismatch band on 1x4:
+        //    - Former mismatch band `(64 GiB total, 38 GiB available, 32 GiB quota)` with spacious
+        //      Sparks stays `Local` (admissible locally!) while `ENGRAM_PLACEMENT=auto` stays `Spark`.
+        //    - Under host overflow (`48 GiB / 26 GiB`, `32 GiB` quota):
+        //      * Exact `Engram + 32 GiB KV` Spark attic promotes BOTH to `Spark`.
+        //      * One 2 MiB stripe less keeps `ENGRAM_PLACEMENT=auto` on Sparks and refuses auto KV
+        //        promotion (causing host admission to refuse the 26 GiB host shortfall instead of
+        //        starving Engram), while explicit `spark` STILL reserves KV first!
         let four_peers: Vec<std::net::SocketAddr> = (1..=4)
             .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
             .collect();
@@ -6420,10 +6630,16 @@ mod admission_tests {
         };
         let base_1x4 = make_1x4_base();
         let fp8_4_map = EngramColumnMap::for_v41(ENGRAM_FP8_ROW_BYTES, 4)?;
-        let target_leftover = 49u64 << 30;
-        assert!(target_leftover > fp8_4_map.per_rank_accounting(4096)?.total_bytes());
-        assert!(target_leftover - (8u64 << 30) < fp8_4_map.per_rank_accounting(4096)?.total_bytes());
-        let spark_cap_49g = {
+        let engram_4_req =
+            fp8_4_map.per_rank_accounting(REMOTE_ARENA_DMABUF_ALIGN as u64)?.total_bytes();
+        let kv_4_req = plan_spark_kv_arena(
+            &[u64::MAX; 4],
+            32u64 << 30,
+            REMOTE_ARENA_DMABUF_ALIGN as u64,
+        )?
+        .per_rank_accounting
+        .total_bytes();
+        let spark_used_1x4 = {
             let dummy = [(128u64 << 30, 0); 4];
             let spark_layers: Vec<usize> = (10..40).collect();
             let spark_io = spark_model(
@@ -6445,19 +6661,20 @@ mod admission_tests {
                 spark_io,
                 &[],
             )?;
-            (dummy[0].0 - leftovers[0]) + target_leftover
-        };
-        let tight_4_policy = cuteafd_core::memory_policy::MemoryPolicy {
-            spark_cap: Some(spark_cap_49g),
-            ..Default::default()
+            dummy[0].0 - leftovers[0]
         };
         let memory_1rtx = [(80usize << 30, rtx_total)];
-        let host_pressure_local_ok = (64u64 << 30, 38u64 << 30);
-        tight_4_policy.scoped(|| -> Result<()> {
-            let mut auto_1x4 = make_1x4_base();
-            auto_1x4.prefix.host_cache_placement = HostCachePlacementArg::Auto;
-            let admitted_auto = resolve_with_owners_for_host_with_catalog_policy_and_preflight(
-                &auto_1x4,
+        let exact_both_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(spark_used_1x4 + engram_4_req + kv_4_req),
+            ..Default::default()
+        };
+        exact_both_policy.scoped(|| -> Result<()> {
+            // Former 18 GiB mismatch band `(64 GiB, 38 GiB, 32 GiB)` stays Local even when Sparks
+            // fit both Engram and 32 GiB KV!
+            let mut band_1x4 = make_1x4_base();
+            band_1x4.prefix.host_cache_placement = HostCachePlacementArg::Auto;
+            let admitted_band = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &band_1x4,
                 &memory_1rtx,
                 no_experts(),
                 0,
@@ -6468,22 +6685,78 @@ mod admission_tests {
                 &[],
                 None,
                 &[],
-                host_pressure_local_ok,
+                (64u64 << 30, 38u64 << 30),
                 SparkEngramCommitSelection::Policy,
                 Some(&catalog),
-                families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
+                |_| Ok(()),
+                |_| unreachable!("local fit in former mismatch band must skip landing probe"),
+            )?;
+            assert_eq!(admitted_band.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert_eq!(admitted_band.dmabuf_kv_pad_bytes, vec![0]);
+            assert_eq!(admitted_band.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+
+            // Host overflow with exact `Engram + KV` Spark attic promotes BOTH to Spark!
+            let admitted_both = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &band_1x4,
+                &memory_1rtx,
+                no_experts(),
+                0,
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_overflow,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
                 |_| Ok(()),
                 |_| Ok(()),
             )?;
-            assert_eq!(admitted_auto.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
-            assert_eq!(admitted_auto.dmabuf_kv_pad_bytes, vec![0]);
-            assert_eq!(admitted_auto.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
-            assert!(admitted_auto.host.spark_engram_active);
-            assert!(admitted_auto.host_cache_decision.reason.contains("Engram stays on Sparks"));
+            assert_eq!(admitted_both.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
+            assert_eq!(admitted_both.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            assert_eq!(admitted_both.dmabuf_kv_pad_bytes, vec![expected_dmabuf_pad]);
+            Ok(())
+        })?;
 
+        let one_stripe_short_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(spark_used_1x4 + engram_4_req + kv_4_req - REMOTE_ARENA_STRIPE_BYTES as u64),
+            ..Default::default()
+        };
+        one_stripe_short_policy.scoped(|| -> Result<()> {
+            // One 2 MiB stripe short on Sparks + host overflow: auto refuses to starve Engram
+            // (stays Local and refuses the 26 GiB coordinator host RAM shortfall).
+            let mut auto_1x4 = make_1x4_base();
+            auto_1x4.prefix.host_cache_placement = HostCachePlacementArg::Auto;
+            assert!(
+                resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &auto_1x4,
+                    &memory_1rtx,
+                    no_experts(),
+                    0,
+                    &[0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_overflow,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| unreachable!("non-starvation guard must reject before landing probe"),
+                )
+                .is_err(),
+                "auto must not starve ENGRAM_PLACEMENT=auto off Sparks when one stripe short"
+            );
+
+            // Explicit HOST_CACHE_PLACEMENT=spark on the exact same one-stripe-short attic STILL
+            // reserves KV first (`SPARK_ADMISSION_ORDER`) and moves Engram to Local!
             let mut explicit_1x4 = make_1x4_base();
             explicit_1x4.prefix.host_cache_placement = HostCachePlacementArg::Spark;
-            let admitted_explicit = resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+            let admitted_explicit = resolve_with_owners_for_host_with_catalog_and_preflight(
                 &explicit_1x4,
                 &memory_1rtx,
                 no_experts(),
@@ -6495,10 +6768,9 @@ mod admission_tests {
                 &[],
                 None,
                 &[],
-                host_pressure_local_ok,
+                host_overflow,
                 SparkEngramCommitSelection::Policy,
                 Some(&catalog),
-                families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
                 |_| Ok(()),
                 |_| Ok(()),
             )?;
@@ -6509,15 +6781,16 @@ mod admission_tests {
             Ok(())
         })?;
 
-        // 4. RDMA / GpuLandingProbe preflight failures under HOST_CACHE_PLACEMENT=auto vs spark:
-        //    - RDMA OK + GpuLandingProbe FAIL: `auto` falls back to Local (`dmabuf_pad == 0`,
-        //      `host-cache-placement = local`) while `ENGRAM_PLACEMENT=auto` STILL promotes to Spark!
-        //    - RDMA FAIL: BOTH `auto` HostCache and `auto` Engram fall back cleanly to Local.
-        //    - Explicit `HOST_CACHE_PLACEMENT=spark` + GpuLandingProbe FAIL: refuses fail-closed!
+        // 5. RDMA / GpuLandingProbe preflight failures under HOST_CACHE_PLACEMENT=auto vs spark:
+        //    - When local fits: RDMA OK + GpuLandingProbe FAIL keeps HostCache Local (skipping
+        //      landing probe) while ENGRAM_PLACEMENT=auto STILL promotes to Spark; RDMA FAIL keeps
+        //      BOTH Local cleanly.
+        //    - On host overflow: GpuLandingProbe FAIL prevents auto from promoting to Spark.
+        //    - Explicit HOST_CACHE_PLACEMENT=spark + GpuLandingProbe FAIL refuses fail-closed.
         spacious_policy.scoped(|| -> Result<()> {
             let a = make_6spark_args(LocalLayers::Count(0), HostBudget::Bytes(32u64 << 30));
-            let (probe_fail_res, probe_fail_facts) = cuteafd_bench::context::capture_resolved(|| {
-                resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+            let (probe_ok_local, facts) = cuteafd_bench::context::capture_resolved(|| {
+                resolve_with_owners_for_host_with_catalog_and_preflight(
                     &a,
                     &memory_2rtx,
                     no_experts(),
@@ -6529,24 +6802,21 @@ mod admission_tests {
                     &[],
                     None,
                     &[],
-                    (64u64 << 30, 44u64 << 30),
+                    host_192g,
                     SparkEngramCommitSelection::Policy,
                     Some(&catalog),
-                    families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
                     |_| Ok(()),
                     |_| anyhow::bail!("GPU 0 failed RemoteArena GPUDirect dma-buf landing probe"),
                 )
             });
-            let probe_fail = probe_fail_res?;
-            assert_eq!(probe_fail.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
-            assert_eq!(probe_fail.dmabuf_kv_pad_bytes, vec![0, 0]);
-            assert!(probe_fail.host.host_cache_unqualified_warning.is_none());
-            assert!(probe_fail.host_cache_decision.reason.contains("landing probe"));
-            assert_eq!(probe_fail.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            let local_ok = probe_ok_local?;
+            assert_eq!(local_ok.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert_eq!(local_ok.dmabuf_kv_pad_bytes, vec![0, 0]);
+            assert_eq!(local_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
             let mut ctx = cuteafd_bench::context::ServerContext::default();
             ctx.require_resolved("host-cache-placement");
             ctx.require_resolved("engram-placement");
-            probe_fail_facts.apply(&mut ctx);
+            facts.apply(&mut ctx);
             assert_eq!(ctx.validate_resolved(), Ok(()));
             assert_eq!(
                 ctx.settings.iter().find(|s| s.name == "host-cache-placement").and_then(|s| s.value.as_deref()),
@@ -6557,7 +6827,7 @@ mod admission_tests {
                 Some("spark")
             );
 
-            let rdma_fail = resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+            let rdma_fail = resolve_with_owners_for_host_with_catalog_and_preflight(
                 &a,
                 &memory_2rtx,
                 no_experts(),
@@ -6569,21 +6839,42 @@ mod admission_tests {
                 &[],
                 None,
                 &[],
-                (64u64 << 30, 44u64 << 30),
+                host_192g,
                 SparkEngramCommitSelection::Policy,
                 Some(&catalog),
-                families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
                 |_| anyhow::bail!("Spark rank 1 routes via mlx5_1 which differs from rank 0 route mlx5_0"),
-                |_| unreachable!("GpuLandingProbe must not run after RDMA route failure"),
+                |_: &()| unreachable!("GpuLandingProbe must not run after RDMA route failure"),
             )?;
             assert_eq!(rdma_fail.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
             assert_eq!(rdma_fail.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
             assert_eq!(rdma_fail.dmabuf_kv_pad_bytes, vec![0, 0]);
-            assert!(rdma_fail.host_cache_decision.reason.contains("mlx5_1"));
+
+            // On genuine host overflow, failing GpuLandingProbe prevents auto->spark promotion.
+            assert!(
+                resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &a,
+                    &memory_2rtx,
+                    no_experts(),
+                    0,
+                    &[0, 0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_overflow,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| anyhow::bail!("GPU 0 failed RemoteArena GPUDirect dma-buf landing probe"),
+                )
+                .is_err()
+            );
 
             let mut explicit_spark = a;
             explicit_spark.prefix.host_cache_placement = HostCachePlacementArg::Spark;
-            let err = resolve_with_owners_for_host_with_catalog_policy_and_preflight(
+            let err = resolve_with_owners_for_host_with_catalog_and_preflight(
                 &explicit_spark,
                 &memory_2rtx,
                 no_experts(),
@@ -6598,7 +6889,6 @@ mod admission_tests {
                 host_192g,
                 SparkEngramCommitSelection::Policy,
                 Some(&catalog),
-                families::deepseek_v41::admission::AUTO_HOST_CACHE_SPEED_POLICY,
                 |_| Ok(()),
                 |_| anyhow::bail!("GPU 0 failed RemoteArena GPUDirect dma-buf landing probe"),
             )
@@ -6608,6 +6898,395 @@ mod admission_tests {
             Ok(())
         })?;
 
+        Ok(())
+    }
+
+    /// Review #3043 `[IMPORTANT] 2` (test 4): Live Spark `remote-arena/kv` attach failure under a
+    /// real failing `MockControlFabric` / `LoopbackSparkControlServer` attach driver:
+    /// 1. `HOST_CACHE_PLACEMENT=auto` when admitted host ledger has room (e.g. after pre-ready
+    ///    `ENGRAM_PLACEMENT=auto` local fallback freed coordinator scratch RAM) -> falls back to
+    ///    `Local`, builds local `HostTier`, updates `host_ledger`, and republishes
+    ///    `host-cache-placement = local` with 0 Spark KV arenas committed.
+    /// 2. `HOST_CACHE_PLACEMENT=auto` when admitted host ledger cannot fit the quota -> runs
+    ///    cleanly without the host tier (`None`) and republishes `host-cache-placement = off`
+    ///    with 0 Spark KV arenas committed.
+    /// 3. Explicit `HOST_CACHE_PLACEMENT=spark` on the same failing attach driver -> fails closed.
+    /// 4. `HOST_CACHE_PLACEMENT=auto` when Spark cleanup confirmation fails (unreachable peer ->
+    ///    `SparkKvAttachOutcome::Fatal`) -> fails closed (never swallows unproven Spark state).
+    #[test]
+    fn v41_live_spark_kv_attach_failure_auto_fallbacks_and_explicit_spark_fails_closed() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::remote_copy::RegisteredDeviceRegion;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg, HostTier};
+        use cuteafd_core::remote_arena::{
+            ResolvedEngramPlacement, ResolvedHostCachePlacement, REMOTE_ARENA_THP_BYTES,
+        };
+        use cuteafd_ffi::CuteafdDeviceBuffer;
+        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric,
+        };
+        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
+        use cuteafd_transport::GpuLandingProbe;
+        use std::sync::Arc;
+
+        let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let rtx_total = usize::try_from(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)?;
+        let memory_2rtx = [(80usize << 30, rtx_total), (80usize << 30, rtx_total)];
+        let spacious_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(120u64 << 30),
+            ..Default::default()
+        };
+
+        let make_args = |hc_mode: HostCachePlacementArg, hc_bytes: u64| {
+            let mut a = args(dir.path());
+            a.peers = (1..=6)
+                .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                .collect();
+            a.rtx_gpus = 2;
+            a.dspark = false;
+            a.prefill_batch_tokens = 2048;
+            a.prefill_waves = 2;
+            a.decode_lanes = Some(2);
+            a.decode_rows = DecodeRowsSetting::explicit(64);
+            a.max_context_tokens = 262_144;
+            a.concurrency = 16;
+            a.rtx_expert_layers = LocalLayers::Count(0);
+            a.prefix.prefix_cache_entries = 20;
+            a.prefix.host_cache_bytes = HostBudget::Bytes(hc_bytes);
+            a.prefix.host_cache_placement = hc_mode;
+            a.engram_placement = EngramPlacementArg::Auto;
+            a
+        };
+
+        let fabric = MockControlFabric::new();
+        let s0 = LoopbackSparkControlServer::spawn_serial(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            7401,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let s1_refuse = LoopbackSparkControlServer::spawn_serial(Arc::new(
+            SparkRemoteArenaHost::new(1, 7402, fabric.responder_driver(1, true), None),
+        ));
+        let initiator = fabric.initiator_driver();
+        let refuse_peers = vec![
+            SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 7401 },
+            SparkControlPeer { rank: 1, addr: s1_refuse.addr, worker_session_id: 7402 },
+        ];
+        let ok_probes = [GpuLandingProbe {
+            rdma_device: "mlx5_mock".into(),
+            cuda_device: 0,
+            dma_buf: true,
+            gpudirect_rdma: true,
+            writes_ordering: 100,
+            can_flush_remote_writes: false,
+            flush_writes_options: 0,
+            same_root_complex: true,
+            rdma_root_bus: "pci0000:00".into(),
+            gpu_root_bus: "pci0000:00".into(),
+            registered: true,
+            gpu_gbps: 45.0,
+            host_gbps: 50.0,
+            status: "ok".into(),
+            error: None,
+        }];
+        let dev_region = RegisteredDeviceRegion {
+            buffer: CuteafdDeviceBuffer {
+                ptr: 0x50_0000 as *mut std::ffi::c_void,
+                bytes: 256 * 1024,
+                device_id: 0,
+                flags: 0,
+            },
+            read_landing_region: 1,
+            write_source_region: 1,
+        };
+        let layout = super::super::prefix::layout(1, false);
+
+        spacious_policy.scoped(|| -> Result<()> {
+            // Measure exact fixed owners with Spark Engram active so we can place host RAM 16 MiB
+            // short of a 1 GiB HostCache quota (forcing auto -> Spark), then let Engram's live
+            // local fallback free ~35 MiB so the admitted host ledger fits 1 GiB locally!
+            let quota_1g = 1u64 << 30;
+            let a_1g = make_args(HostCachePlacementArg::Auto, quota_1g);
+            let baseline = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_1g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (192u64 << 30, 184u64 << 30),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            assert_eq!(baseline.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            let fixed_with_spark_engram = baseline.host_ledger.resident_bytes;
+
+            // --- Case 1: HOST_CACHE_PLACEMENT=auto -> local fallback when host ledger fits ---
+            let mut admitted_local_fb = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_1g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (128u64 << 30, fixed_with_spark_engram + quota_1g - (16u64 << 20)),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            assert_eq!(admitted_local_fb.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
+            assert!(admitted_local_fb.host.spark_engram_active);
+            // Pre-ready Engram auto local fallback drops ~35 MiB of uncached scratch, giving the
+            // admitted host ledger > 1 GiB headroom before `prepare_prefix_cache` runs!
+            admitted_local_fb.apply_engram_auto_local_fallback("simulated pre-ready Engram decline")?;
+            assert!(admitted_local_fb.host_ledger.headroom_bytes >= quota_1g);
+
+            let spark_cfg_1g = a_1g.prefix.host_config_for_placement(
+                layout,
+                a_1g.max_context_tokens as usize,
+                quota_1g,
+                true,
+            )?;
+            let outcome_1 = HostTier::build_spark_outcome_with_probe_and_driver(
+                &ok_probes,
+                &refuse_peers,
+                REMOTE_ARENA_THP_BYTES,
+                Arc::clone(&initiator),
+                vec![dev_region],
+            );
+            let mut built_local = false;
+            let (res_1, facts_1) = cuteafd_bench::context::capture_resolved(|| {
+                super::super::scheduler::resolve_live_spark_host_tier(
+                    &mut admitted_local_fb,
+                    &a_1g.prefix,
+                    layout,
+                    a_1g.max_context_tokens as usize,
+                    spark_cfg_1g,
+                    outcome_1,
+                    || {
+                        built_local = true;
+                        Ok("local-engine")
+                    },
+                    |_| "remote-engine",
+                )
+            });
+            let (local_cfg, engine_tag) = res_1?.expect("auto fallback must build local HostTier when host ledger fits");
+            assert!(built_local);
+            assert_eq!(engine_tag, "local-engine");
+            assert_eq!(local_cfg.bytes, quota_1g);
+            assert_eq!(admitted_local_fb.host_cache_decision.resolved, ResolvedHostCachePlacement::Local);
+            assert!(!admitted_local_fb.spark_host_cache_active());
+            assert_eq!(admitted_local_fb.spark_kv_grant, None);
+            assert_eq!(admitted_local_fb.host.prefix_bytes, quota_1g);
+            assert_eq!(admitted_local_fb.host_ledger.host_budget_bytes, quota_1g);
+            assert!(!s0.host.has_committed_kv() && !s1_refuse.host.has_committed_kv());
+            let mut ctx_1 = cuteafd_bench::context::ServerContext::default();
+            ctx_1.require_resolved("host-cache-placement");
+            facts_1.apply(&mut ctx_1);
+            assert_eq!(ctx_1.validate_resolved(), Ok(()));
+            assert_eq!(
+                ctx_1.settings.iter().find(|s| s.name == "host-cache-placement").and_then(|s| s.value.as_deref()),
+                Some("local")
+            );
+
+            // --- Case 2: HOST_CACHE_PLACEMENT=auto -> no host tier (`Off`) when host ledger cannot fit ---
+            let quota_32g = 32u64 << 30;
+            let a_32g = make_args(HostCachePlacementArg::Auto, quota_32g);
+            let mut admitted_off_fb = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_32g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (48u64 << 30, 26u64 << 30),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            assert_eq!(admitted_off_fb.host_cache_decision.resolved, ResolvedHostCachePlacement::Spark);
+            assert!(admitted_off_fb.host_ledger.headroom_bytes < quota_32g);
+            let spark_cfg_32g = a_32g.prefix.host_config_for_placement(
+                layout,
+                a_32g.max_context_tokens as usize,
+                quota_32g,
+                true,
+            )?;
+            let outcome_2 = HostTier::build_spark_outcome_with_probe_and_driver(
+                &ok_probes,
+                &refuse_peers,
+                REMOTE_ARENA_THP_BYTES,
+                Arc::clone(&initiator),
+                vec![dev_region],
+            );
+            let mut built_local_2 = false;
+            let (res_2, facts_2) = cuteafd_bench::context::capture_resolved(|| {
+                super::super::scheduler::resolve_live_spark_host_tier(
+                    &mut admitted_off_fb,
+                    &a_32g.prefix,
+                    layout,
+                    a_32g.max_context_tokens as usize,
+                    spark_cfg_32g,
+                    outcome_2,
+                    || {
+                        built_local_2 = true;
+                        Ok("local-engine")
+                    },
+                    |_| "remote-engine",
+                )
+            });
+            assert!(res_2?.is_none(), "auto fallback must disable host tier when host ledger cannot fit quota");
+            assert!(!built_local_2);
+            assert_eq!(admitted_off_fb.host_cache_decision.resolved, ResolvedHostCachePlacement::Off);
+            assert!(!admitted_off_fb.spark_host_cache_active());
+            assert_eq!(admitted_off_fb.spark_kv_grant, None);
+            assert_eq!(admitted_off_fb.host.prefix_bytes, 0);
+            assert_eq!(admitted_off_fb.host_ledger.host_budget_bytes, 0);
+            assert!(!s0.host.has_committed_kv() && !s1_refuse.host.has_committed_kv());
+            let mut ctx_2 = cuteafd_bench::context::ServerContext::default();
+            ctx_2.require_resolved("host-cache-placement");
+            facts_2.apply(&mut ctx_2);
+            assert_eq!(ctx_2.validate_resolved(), Ok(()));
+            assert_eq!(
+                ctx_2.settings.iter().find(|s| s.name == "host-cache-placement").and_then(|s| s.value.as_deref()),
+                Some("off")
+            );
+
+            // --- Case 3: Explicit HOST_CACHE_PLACEMENT=spark fails closed on the same failing driver ---
+            let a_explicit = make_args(HostCachePlacementArg::Spark, quota_32g);
+            let mut admitted_explicit = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_explicit,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (192u64 << 30, 184u64 << 30),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            let spark_cfg_explicit = a_explicit.prefix.host_config_for_placement(
+                layout,
+                a_explicit.max_context_tokens as usize,
+                quota_32g,
+                true,
+            )?;
+            let outcome_3 = HostTier::build_spark_outcome_with_probe_and_driver(
+                &ok_probes,
+                &refuse_peers,
+                REMOTE_ARENA_THP_BYTES,
+                Arc::clone(&initiator),
+                vec![dev_region],
+            );
+            let err_3 = super::super::scheduler::resolve_live_spark_host_tier(
+                &mut admitted_explicit,
+                &a_explicit.prefix,
+                layout,
+                a_explicit.max_context_tokens as usize,
+                spark_cfg_explicit,
+                outcome_3,
+                || unreachable!("explicit spark must never fall back to local"),
+                |_| "remote-engine",
+            )
+            .err()
+            .expect("explicit HOST_CACHE_PLACEMENT=spark must fail closed on attach_kv failure");
+            assert!(
+                format!("{err_3:#}").contains("HOST_CACHE_PLACEMENT=spark refused during live Spark KV attach"),
+                "{err_3:#}"
+            );
+
+            // --- Case 4: Unconfirmed Spark cleanup (`Fatal`) fails closed even under `auto` ---
+            let dead_addr = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                listener.local_addr()?
+            };
+            let dead_peers = vec![
+                SparkControlPeer { rank: 0, addr: s0.addr, worker_session_id: 7401 },
+                SparkControlPeer { rank: 1, addr: dead_addr, worker_session_id: 7403 },
+            ];
+            let mut admitted_fatal = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &a_32g,
+                &memory_2rtx,
+                no_experts(),
+                0,
+                &[0, 0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                (48u64 << 30, 26u64 << 30),
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            let spark_cfg_fatal = a_32g.prefix.host_config_for_placement(
+                layout,
+                a_32g.max_context_tokens as usize,
+                quota_32g,
+                true,
+            )?;
+            let outcome_4 = HostTier::build_spark_outcome_with_probe_and_driver(
+                &ok_probes,
+                &dead_peers,
+                REMOTE_ARENA_THP_BYTES,
+                Arc::clone(&initiator),
+                vec![dev_region],
+            );
+            let err_4 = super::super::scheduler::resolve_live_spark_host_tier(
+                &mut admitted_fatal,
+                &a_32g.prefix,
+                layout,
+                a_32g.max_context_tokens as usize,
+                spark_cfg_fatal,
+                outcome_4,
+                || unreachable!("unconfirmed Spark cleanup must fail closed"),
+                |_| "remote-engine",
+            )
+            .err()
+            .expect("unconfirmed Spark cleanup must fail closed even under auto");
+            assert!(
+                format!("{err_4:#}").contains("incomplete Spark KV cleanup confirmation"),
+                "{err_4:#}"
+            );
+            Ok(())
+        })?;
+
+        drop(s0);
+        drop(s1_refuse);
         Ok(())
     }
 }
