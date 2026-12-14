@@ -990,7 +990,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
     let v41_isolated = matches!(profile.encoding, ModelEncoding::DeepseekV41)
         && profile.v41_turns.isolates_control_tokens();
     let mut shield = literals::Shield::new(&body);
-    build_shielded(profile, limits, probe, body, v41_isolated, &mut shield).map_err(|mut err| {
+    build_shielded(profile, limits, probe, body, v41_isolated, &mut shield, receipt).map_err(|mut err| {
         err.message = shield.unescape(&err.message);
         err
     })
@@ -1003,6 +1003,7 @@ fn build_shielded(
     mut body: Value,
     v41_isolated: bool,
     shield: &mut literals::Shield,
+    receipt: Option<Receipt>,
 ) -> Result<Built, Rejection> {
     let v41_image_escape = if v41_isolated {
         deepseek::v41_turns::escape_recipe_image_token(&mut body)
