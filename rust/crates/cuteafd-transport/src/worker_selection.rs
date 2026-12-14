@@ -1747,7 +1747,9 @@ impl PendingModelAdmission {
         let mut streams = self.streams.iter().map(TcpStream::try_clone).collect::<std::io::Result<Vec<_>>>()?;
         for stream in &coordinator { self.cancel.register(stream)?; }
         streams.extend(coordinator);
-        push::coordinate(&mut streams, prepare)
+        // Even a late Commit write failure is terminal. Never reconnect
+        // for Ready or seal a subset of workers from a failed weight push.
+        self.cancel.run(|| push::coordinate(&mut streams, prepare)).0
     }
 
     /// Drive one SparkNest host-arena push pass (e.g. Remote Engram `Interleaved`,
@@ -2040,6 +2042,26 @@ impl InstalledModelAdmission {
     pub fn session_id(&self) -> Option<u64> { self.session_id }
     pub fn selection(&self) -> &WorkerSelection { &self.endpoints.selection }
     pub fn acknowledge(&self, stream: &mut TcpStream) -> Result<()> {
+        // The push driver keeps its write side open through Ready. A late
+        // Commit failure can deliver our positive decision followed by FIN.
+        // TCP may still accept Ready writes after FIN, so check before the
+        // service transfers weights or a prepopulated Engram arena to its
+        // serving loop. Host-arena push is independent of expert push.
+        if self.selection().push_weights()
+            || self.selection().remote_engram().is_some_and(|engram| engram.push_host_arena)
+        {
+            use rustix::net::{recv, RecvFlags};
+            let mut byte = [0u8];
+            loop {
+                match recv(&*stream, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+                    Ok((_, 0)) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
+                        "push coordinator disconnected before Ready").into()),
+                    Ok(_) | Err(rustix::io::Errno::AGAIN) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(std::io::Error::from(error).into()),
+                }
+            }
+        }
         acknowledge_model_admission_with_session(stream, self.rank, self.selection(), self.report.as_ref(), self.session_id)
     }
     pub(crate) fn acknowledge_repeat(&self, stream: &mut TcpStream, value: serde_json::Value) -> Result<()> {
@@ -2454,7 +2476,7 @@ mod tests {
                 rings: SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } }).unwrap()
     }
 
-    fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
+    pub(super) fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
         use cuteafd_core::{
             ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
             SparkRuntimeInventory, SparkSlice,

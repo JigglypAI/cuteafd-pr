@@ -425,11 +425,29 @@ impl PushRank {
     }
 }
 
+// Preserve the original Display for the control protocol. Worker logs need the
+// event kind without exposing the peer's free-form reason.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct PeerRejection {
+    event: &'static str,
+    reason: String,
+}
+
+pub fn peer_rejection_event(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<PeerRejection>().map(|cause| cause.event)
+}
+
 fn checked_event(event: Option<Event>) -> io::Result<Event> {
     match event {
-        Some(Event::Failed { reason, .. } | Event::Refused(reason)) => {
-            Err(io::Error::other(reason))
-        }
+        Some(Event::Failed { reason, .. }) => Err(io::Error::other(PeerRejection {
+            event: "SparkNest push failed",
+            reason,
+        })),
+        Some(Event::Refused(reason)) => Err(io::Error::other(PeerRejection {
+            event: "SparkNest push refused",
+            reason,
+        })),
         Some(event) => Ok(event),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,

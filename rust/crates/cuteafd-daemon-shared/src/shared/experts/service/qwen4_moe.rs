@@ -225,7 +225,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
         let delivered = push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?;
         ResidentExperts::adopt(delivered, &mut window, &plan.arena, Registry::Linked, linked, rows)
     });
-    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Qwen4 MoE Spark push candidate rejected"); }
+    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, error = %super::push::candidate_diagnostic(error), "Qwen4 MoE Spark push candidate rejected"); }
     if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
         let resident = candidate?;
         tracing::info!(group, rank = rank_id, layers = plan.arena.layers.len(), "Qwen4 MoE Spark push committed");

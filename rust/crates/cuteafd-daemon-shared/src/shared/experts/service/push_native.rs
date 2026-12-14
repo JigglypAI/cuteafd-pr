@@ -85,7 +85,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
             .collect::<Result<Vec<_>>>()
     });
     if let Err(error) = &candidate {
-        tracing::warn!(group, rank = rank_id, %error, "Spark native planes push candidate rejected");
+        tracing::warn!(group, rank = rank_id, error = %super::push::candidate_diagnostic(error), "Spark native planes push candidate rejected");
     }
     if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
         let weights = candidate?;
