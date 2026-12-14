@@ -1295,7 +1295,7 @@ fn installed_small_bms_commit_oracle_admits_eager_rank_owners() -> anyhow::Resul
                 manifest_path: Some(&path), manifest: Some(manifest.clone()),
                 coordinator: Coordinator::Planned { cards: vec![CoordinatorCard::planned(PRO_TOTAL_BYTES, Some(188)); gpus] },
                 attention: AttentionPlacement::Heads, spark_ranks: 4, spark_bytes: 121 << 30,
-                prefill, decode_graphs: false, decode_rows: 64, context_tokens: 0, pool_tokens: Some(65536),
+                prefill, decode_graphs: false, decode_graph_buckets: false, decode_rows: 64, context_tokens: 0, pool_tokens: Some(65536),
                 target_pool_tokens: None, sequences: 4, host: (512 << 30, 480 << 30),
                 host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2 << 30,
                 replies: Default::default(), head: plan::layout::LayoutOptions::default().bf16_target_head,
