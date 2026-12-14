@@ -13,6 +13,13 @@ FORMATS = ("bf16", "nvfp4", "fp8", "i8")
 RECORDS = {"bf16": "bf16", "nvfp4": "nvfp4r", "fp8": "fp8", "i8": "i8"}
 MXFP4_FORMATS = {120: ("bf16", "fp8"), 121: ("bf16", "fp8", "i8")}
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
+# Reply-wire transforms (RFC #573 PR5, EXL3 only): the transform-off i6 record, and the
+# referenced i8/i6 writers and combines. fp8/nvfp4r references are not qualified, and MXFP4
+# experts have no i6 (the tiled epilogue has no row maximum).
+REFERENCE_FORMATS = ("i8", "i6")
+# The standalone EXL3 down projection derives a Spark rank's reply directions at load,
+# one expert per launch (rows = 1).
+EXL3_DOWN_MAX_ROWS = 256
 HEAD_MAX_ROWS = 128
 
 
@@ -106,6 +113,41 @@ def _exl3(max_rows):
     return entries
 
 
+def _exl3_reply_reference(max_rows):
+    """RFC #573 PR5 Spark programs: the plain i6 writer, the referenced i8/i6 writers and the
+    per-expert down projection the reply-direction derivation launches at every rank width."""
+    from b12x.integration.cuteafd.ergo_exl3_down import compile_ergo_exl3_down_aot
+    from b12x.integration.cuteafd.ergo_exl3_rank import (
+        WIDTHS, compile_ergo_exl3_partial_aot, compile_ergo_exl3_partial_ref_aot,
+    )
+
+    entries = [("partial_i6", "ergo_exl3_partial", {"max_rows": max_rows, "format": "i6"},
+                partial(compile_ergo_exl3_partial_aot, format="i6"))]
+    entries += [(f"partial_{fmt}_ref", "ergo_exl3_partial_ref", {"max_rows": max_rows, "format": fmt},
+                 partial(compile_ergo_exl3_partial_ref_aot, format=fmt)) for fmt in REFERENCE_FORMATS]
+    entries += [(f"down_{width}", "ergo_exl3_down", {"max_rows": EXL3_DOWN_MAX_ROWS, "width": width},
+                 partial(compile_ergo_exl3_down_aot, width=width, max_rows=EXL3_DOWN_MAX_ROWS))
+                for width in WIDTHS]
+    return entries
+
+
+def _tp_reply_reference(max_rows):
+    """RFC #573 PR5 coordinator programs: the plain i6 combine, the referenced i8/i6 combines and
+    the staging gather. All run eagerly (no ``_live`` twins)."""
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    from b12x.integration.cuteafd.ergo_tp_ref import compile_ergo_tp_combine_ref_aot
+    from b12x.integration.cuteafd.reply_ref_gather import compile_reply_ref_gather_aot
+
+    entries = [("combine_i6", "ergo_tp_combine", {"max_rows": max_rows, "format": "i6"},
+                partial(compile_ergo_tp_combine_aot, format="i6"))]
+    entries += [(f"combine_{fmt}_ref", "ergo_tp_combine_ref", {"max_rows": max_rows, "format": fmt},
+                 partial(compile_ergo_tp_combine_ref_aot, format=fmt, reference=True))
+                for fmt in REFERENCE_FORMATS]
+    entries.append(("reply_ref_gather", "reply_ref_gather", {"max_rows": max_rows},
+                    partial(compile_reply_ref_gather_aot, max_rows=max_rows)))
+    return entries
+
+
 def programs(family, capability, max_rows):
     if capability not in (120, 121):
         raise ValueError(f"unsupported Ergo SM{capability}")
@@ -125,12 +167,15 @@ def programs(family, capability, max_rows):
                             {"max_rows": max_rows, "width": width},
                             partial(compile_ergo_exl3_grouped_aot, width=width, max_rows=max_rows))
                            for width in LOCAL_WIDTHS)
-        return entries
+        # Only a Spark worker writes these records and derives directions; RTX-hosted experts
+        # run the grouped programs above.
+        return entries + (_exl3_reply_reference(max_rows) if capability == 121 else [])
     if family == "ergo_tp" and capability == 120:
         from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
 
         return [(f"combine_{format}", "ergo_tp_combine", {"max_rows": max_rows, "format": format},
-                 partial(compile_ergo_tp_combine_aot, format=RECORDS[format])) for format in FORMATS]
+                 partial(compile_ergo_tp_combine_aot, format=RECORDS[format])) for format in FORMATS
+                ] + _tp_reply_reference(max_rows)
     if family != "ergo_mxfp4":
         raise ValueError(f"unsupported Ergo AOT family {family} on SM{capability}")
 

@@ -74,7 +74,8 @@ impl Drop for RemoteArenaTelemetryGuard {
 }
 
 /// Records committed post-`RACT` per-Spark arena and registration metadata bytes for `owner`
-/// (`remote-arena/kv` or `remote-arena/engram`, plus `remote-arena/registration`) into
+/// (`remote-arena/kv`, `remote-arena/engram` or `remote-arena/reply-ref`, plus
+/// `remote-arena/registration`) into
 /// `memory_reconciliation` and returns an RAII guard that removes them cleanly on drop/release.
 pub(crate) fn record_spark_remote_arena(
     owner: cuteafd_core::remote_arena::RemoteArenaOwner,
@@ -163,10 +164,14 @@ pub(crate) fn capture_with_current_remote_arenas_for_test(
 fn is_remote_arena_owner_scope(scope: &str) -> bool {
     use cuteafd_core::remote_arena::{
         OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+        OWNER_REMOTE_ARENA_REPLY_REF,
     };
     matches!(
         scope,
-        OWNER_REMOTE_ARENA_KV | OWNER_REMOTE_ARENA_ENGRAM | OWNER_REMOTE_ARENA_REGISTRATION
+        OWNER_REMOTE_ARENA_KV
+            | OWNER_REMOTE_ARENA_ENGRAM
+            | OWNER_REMOTE_ARENA_REPLY_REF
+            | OWNER_REMOTE_ARENA_REGISTRATION
     )
 }
 
@@ -181,6 +186,7 @@ fn merge_remote_arena_allocations_in_value(
     use cuteafd_core::expert_geometry::SparkAllocationTerm;
     use cuteafd_core::remote_arena::{
         OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+        OWNER_REMOTE_ARENA_REPLY_REF,
     };
 
     let active = remote_arena.filter(|(acct, _)| acct.total_bytes() > 0);
@@ -264,6 +270,17 @@ fn merge_remote_arena_allocations_in_value(
             method: "committed post-RACT Spark RemoteArena arena bytes".into(),
         }));
     }
+    if acct.reply_ref_bytes > 0 {
+        allocs.push(json!(SparkAllocationTerm {
+            space: "pinned".into(),
+            scope: OWNER_REMOTE_ARENA_REPLY_REF.into(),
+            tensor: None,
+            format: None,
+            bytes: acct.reply_ref_bytes,
+            allocations: 1,
+            method: "committed post-RACT Spark RemoteArena arena bytes".into(),
+        }));
+    }
     if acct.registration_bytes > 0 {
         allocs.push(json!(SparkAllocationTerm {
             space: "pinned".into(),
@@ -329,8 +346,14 @@ fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
         .and_then(|value| value.get("carveout_pad_bytes"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // The receipt is taken while the startup reply-ref arena is still pinned; the arena is
+    // released once read, so it is no steady owner (its own row reports it while it lives).
+    let startup_arena = report.runtime.detail.allocations.iter()
+        .filter(|owner| owner.space == "pinned"
+            && owner.scope == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF)
+        .map(|owner| owner.bytes).sum::<u64>();
     let workspace = report.runtime.workspace_bytes
-        .saturating_add(report.runtime.pinned_workspace_bytes)
+        .saturating_add(report.runtime.pinned_workspace_bytes.saturating_sub(startup_arena))
         .saturating_add(report.mapped_ring_bytes)
         .saturating_add(report.host_exchange_bytes)
         .saturating_add(report.row_indices_bytes)
@@ -1803,6 +1826,16 @@ mod tests {
         let sample = row("spark2", Some(170), &owners, None, json!({}), None);
         assert_eq!(sample["charged_bytes"], 171);
         assert_eq!(sample["delta_vs_measured"], -1);
+        // A receipt taken while the startup reply-ref arena is pinned: the arena is released
+        // once read, so the steady owners are unchanged; a resident pinned owner still counts.
+        let mut referenced = report.clone();
+        let mut arena = term("pinned", 400);
+        arena.scope = cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF.into();
+        referenced.runtime.pinned_workspace_bytes += 400;
+        referenced.runtime.detail.allocations.push(arena);
+        assert_eq!(spark_owners(&referenced).workspace_bytes, 71);
+        referenced.runtime.pinned_workspace_bytes += 5;
+        assert_eq!(spark_owners(&referenced).workspace_bytes, 76);
     }
 
     #[test]
@@ -3188,6 +3221,26 @@ mod tests {
             assert_eq!(scopes.get(OWNER_REMOTE_ARENA_ENGRAM), Some(&vec![engram_bytes]));
             assert_eq!(scopes.get(OWNER_REMOTE_ARENA_REGISTRATION), Some(&vec![engram_reg]));
         }
+
+        // The startup reply-ref arena is its own named scope and leaves nothing on release.
+        let (reply_bytes, reply_reg) = (8u64 << 20, 4096u64);
+        let reply_guard =
+            record_spark_remote_arena(RemoteArenaOwner::ReplyRef, &[(60, reply_bytes, reply_reg)]);
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        let scopes = extract_remote_scopes(&local_snap["ready"], "spark60");
+        assert_eq!(
+            scopes.get(cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF),
+            Some(&vec![reply_bytes])
+        );
+        assert_eq!(
+            scopes.get(OWNER_REMOTE_ARENA_REGISTRATION),
+            Some(&vec![engram_reg + reply_reg])
+        );
+        drop(reply_guard);
+        sync_snapshot_remote_arenas(&mut local_snap, &snapshot_remote_arenas_by_rank());
+        let scopes = extract_remote_scopes(&local_snap["ready"], "spark60");
+        assert_eq!(scopes.get(cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REPLY_REF), None);
+        assert_eq!(scopes.get(OWNER_REMOTE_ARENA_REGISTRATION), Some(&vec![engram_reg]));
 
         // Releasing Engram clears all remote-arena/* entries cleanly while retaining non-RA scopes.
         drop(engram_guard);

@@ -81,6 +81,7 @@ pub(crate) async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> 
         declared_world: crate::shared::spark_topology::world(args.world as usize)?,
         native_spark_roles: NativeSparkRoles::None,
         bf16_ingress: false,
+        ergo_replies: None,
         encoder,
         audio_encoder,
     };
@@ -122,6 +123,9 @@ pub(crate) struct NativeExpertServiceConfig {
     /// after catalog validation, never from a CLI override.
     native_spark_roles: NativeSparkRoles,
     bf16_ingress: bool,
+    /// Ergo's per-phase reply wires, resolved once from the forwarded keys when the worker
+    /// opens its checkpoint (`ErgoPartialPolicy::resolve`); `None` for every other family.
+    ergo_replies: Option<cuteafd_loader::families::ergo::replies::ErgoPhases>,
 }
 
 /// The native Spark TP role family a checkpoint's experts select.
@@ -441,11 +445,30 @@ struct SparkAdmissionBudget {
     headroom: usize,
     /// Execution workspace plus serving I/O: everything but the arena and headroom.
     serve_owners: usize,
+    /// Held above the resident weights by a startup step after they are loaded, when the
+    /// loader's own staging is gone (the Ergo reply-direction derivation); zero otherwise.
+    startup_owners: usize,
     load_peak: usize,
     serve_peak: usize,
 }
 
 impl SparkAdmissionBudget {
+    /// Adds the Ergo reply-direction owners (RFC #573 C6): `steady` stays resident while
+    /// serving, `load` is everything the derivation holds above the weights.
+    fn with_reply_ref(mut self, resident: usize, steady: usize, load: usize) -> Result<Self> {
+        self.serve_owners = self.serve_owners.checked_add(steady).context("Spark serve owners overflow")?;
+        self.startup_owners = load;
+        self.load_peak = self.load_peak.max(self.startup_peak_for(resident, self.headroom)?);
+        self.serve_peak = self.serve_peak_for(resident, self.headroom)?;
+        Ok(self)
+    }
+
+    /// The peak of the post-load startup step over `resident`, with that arena's headroom.
+    fn startup_peak_for(&self, resident: usize, headroom: usize) -> Result<usize> {
+        resident.checked_add(self.startup_owners).and_then(|bytes| bytes.checked_add(headroom))
+            .context("Spark startup peak overflow")
+    }
+
     /// The same serving owners over the arena a push plan actually lands,
     /// with that arena's own driver headroom.
     fn serve_peak_for(&self, resident: usize, headroom: usize) -> Result<usize> {
@@ -627,7 +650,7 @@ fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
         .and_then(|bytes| bytes.checked_add(headroom))
         .context("Spark serve peak overflow")?;
     Ok(SparkAdmissionBudget { exchange, row_indices, endpoint_staging, rings, headroom, serve_owners,
-        load_peak, serve_peak })
+        startup_owners: 0, load_peak, serve_peak })
 }
 
 /// Startup/load/serve-milestone memory diagnostics: the actual CUDA free/total
@@ -786,6 +809,7 @@ mod tests {
             declared_world: crate::shared::spark_topology::world(world).unwrap(),
             native_spark_roles: NativeSparkRoles::None,
             bf16_ingress: false,
+            ergo_replies: None,
             encoder: None,
             audio_encoder: None,
         }
@@ -1977,6 +2001,11 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
 }
 
 impl NativeExpertServiceConfig {
+    /// The Ergo reply phases this worker resolved when it opened its checkpoint.
+    fn ergo_replies(&self) -> Result<cuteafd_loader::families::ergo::replies::ErgoPhases> {
+        self.ergo_replies.context("Ergo reply phases are resolved when the Spark worker opens its checkpoint")
+    }
+
     fn compiled_capacity(&self) -> Result<u32> {
         Ok(self.model_admission.as_ref().context("expert extent requires coordinator model admission")?.compiled_capacity())
     }

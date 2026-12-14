@@ -355,10 +355,29 @@ impl Fixture {
         Ok(())
     }
 
+    /// Make launches of registered program `index` write `floats` ones through its pointer
+    /// `pointer` and do nothing else (works on extent-only fixtures).
+    pub fn fill_on_launch(&self, library: &NativeLibrary, index: usize, pointer: usize, floats: usize) -> Result<()> {
+        // SAFETY: the fixture validates the index and copies these scalar values.
+        let status = unsafe {
+            library.lib.get::<unsafe extern "C" fn(u32, u32, u32) -> i32>(b"fixture_fill_on_launch")?(
+                u32::try_from(index)?, u32::try_from(pointer)?, u32::try_from(floats)?)
+        };
+        anyhow::ensure!(status == 0, "fixture rejected output fill of program {index}");
+        Ok(())
+    }
+
     /// Start (or reset) capturing program launch arguments (pointers and scalars) on the fixture.
     pub fn record_program_launches(&self, library: &NativeLibrary) -> Result<()> {
         // SAFETY: fixture-only export resets a static launch ring.
         unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_launches")?(); }
+        Ok(())
+    }
+
+    /// Let every registered program launch (computing nothing), without a registered reply.
+    pub fn accept_program_launches(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_accept_program_launches")?(); }
         Ok(())
     }
 

@@ -6,7 +6,7 @@
 //! slices with phase-static partial replies.
 use anyhow::Context as _;
 use super::Model;
-use crate::families::ergo::replies::ErgoPartialPolicy;
+use crate::families::ergo::replies::{self, ErgoPartialPolicy, ErgoPhases, ReplyInputs};
 use crate::placement::families::ergo as shared;
 use crate::placement::families::ergo::LANES;
 use crate::placement::planner::{EmbeddingHome, Operation, PrefillShape};
@@ -174,6 +174,18 @@ pub(super) fn layout(
         }
     }
 
+    // The one per-phase reply resolution serve-ergo and every Spark worker repeat.
+    let partial_policy = match ErgoPartialPolicy::resolve(ReplyInputs {
+        formats: opts.spark_reply_formats,
+        transform: opts.spark_reply_transform,
+        experts: native,
+        sidecar: replies::has_sidecar(input.checkpoint()),
+        spark_exl3: replies::spark_backend(cuteafd_core::ergo_spark_exl3_mode(), native, effective_ranks),
+    }) {
+        Ok(phases) => phases,
+        Err(refusal) => return refused(report, format!("Ergo Spark replies refused: {refusal}"),
+            "Choose a supported SPARK_*_REPLY_FORMAT / SPARK_REPLY_TRANSFORM combination for these experts."),
+    };
     let slots = opts.resolved_state_slots("ergo");
     let prefix_entries = opts.prefix_entries("ergo");
     let mark_bytes = shared::total_mark_bytes(cfg, gpus, opts.ergo_kv.sliding);
@@ -396,7 +408,7 @@ pub(super) fn layout(
         mark_slots,
         context,
         pool,
-        partial_reply_formats: opts.spark_reply_formats,
+        partial_replies: partial_policy,
         local,
         fixed,
         decode_graphs: opts.decode_graphs,
@@ -559,7 +571,14 @@ pub(super) fn layout(
         spark_ranks: active_sparks,
         prefill_lanes: LANES,
     };
-    let partial_policy = ErgoPartialPolicy::from_formats(opts.spark_reply_formats, native);
+    // Each Spark's steady reply directions (RFC #573 §6); its load-only arena and mean
+    // slice are the solver's Load-phase owners above.
+    let reply_q = match shared::ReplyRefOwners::new(cfg, partial_policy, active_sparks, prefill.waves)
+        .and_then(|owners| owners.map(|owners| owners.q(working.spark_layers.len() as u64)).transpose()) {
+        Ok(bytes) => bytes,
+        Err(error) => return refused(report, format!("Ergo reply reference owners: {error:#}"),
+            "Use a supported Spark world."),
+    };
     let mut widest = 0u64;
     for rank in 0..active_sparks {
         let resident = admitted.spark_budget.resident[rank][onboarded..]
@@ -580,6 +599,9 @@ pub(super) fn layout(
                 Basis::Exact,
             )],
         };
+        if let Some(bytes) = reply_q {
+            device.items.push(Item::new(Category::Workspace, shared::ReplyRefOwners::Q, "", bytes, Basis::Exact));
+        }
         if let Err(error) = ergo_spark_io(
             cfg,
             &mut device,
@@ -706,7 +728,7 @@ fn ergo_spark_io(
     device: &mut DeviceLayout,
     working: &SparkWorkingSet,
     prefill: crate::serving_capacity::prefill_waves::PrefillPlan,
-    policy: ErgoPartialPolicy,
+    policy: ErgoPhases,
     decode_rows: usize,
 ) -> anyhow::Result<()> {
     if !working.selected_ranks().contains(&(device.index as usize)) {

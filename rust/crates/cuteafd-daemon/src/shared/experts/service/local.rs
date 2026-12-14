@@ -146,7 +146,7 @@ mod selection_tests {
         let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None,
             library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_prefill: Default::default(), fp8_package: None,
             snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
-            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false };
+            rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None };
         let model = cuteafd_transport::worker_selection::ModelAdmission {
             executions: cuteafd_core::SparkExecutions::admit(&[80], 80, 80, 1, &[80]).unwrap(),
             endpoints: vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 80,
@@ -267,7 +267,7 @@ mod selection_tests {
             rank: 0, world: 4, model_admission: None, selected_layers: None,
             capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 1, declared_world: cuteafd_transport::expert::SparkWorld::canonical(4)?,
-            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false,
+            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
         };
         let census = super::super::census::Census::new();
         let slice = attic::SLICE_BYTES as usize;
@@ -767,6 +767,17 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         "Kimi PMUL1x-F16 Spark requires native expert computation");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
     config.native_spark_roles = experts.native_spark_roles();
+    // Ergo resolves its reply wires once, from the coordinator's forwarded keys and this
+    // view's sidecar entry; every other family takes the transform's family check.
+    if family == "ergo" {
+        let catalog = experts.catalog().context("Ergo Spark experts need their catalog")?;
+        let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
+        config.ergo_replies = Some(cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::resolve(
+            cuteafd_loader::families::ergo::replies::ReplyInputs::requested(native, view.reply_ref().is_some(),
+                config.world))?);
+    } else {
+        cuteafd_core::spark_reply::requested_transform().admit(Some(family), cuteafd_core::spark_reply::requested())?;
+    }
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")
     })?;
@@ -1111,6 +1122,49 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let released = library.release_sync_h2d_staging()?;
     tracing::info!(released_bytes = released, "released load-time pinned upload staging");
     census.sample("before_retained_arenas", Some(&library))?;
+    // RFC #573: a referenced phase derives this rank's reply directions once, after the down
+    // weights are resident and before any execution owner, from the package's sidecar.
+    let derived = (|| -> Result<_> {
+        let (super::backend::Weights::Exl3(resident), Some(phases)) = (&weights, config.ergo_replies) else {
+            return Ok(None);
+        };
+        if !phases.reference() {
+            return Ok(None);
+        }
+        let sidecar = cuteafd_loader::families::ergo::reply_ref::Sidecar::open_view(&view)?
+            .context("SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar")?;
+        let programs = programs.as_ref().context("reply-ref derivation needs the image's PROGRAMS.json")?;
+        let started = std::time::Instant::now();
+        // The derivation writes straight into the REMOTE_READ arena the coordinator reads.
+        let table_bytes = resident.len() * crate::shared::experts::exl3::reply_ref::DirectionTable::LAYER_BYTES;
+        let mut arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_spark_remote_arena(
+            cuteafd_core::remote_arena::RemoteArenaOwner::ReplyRef, table_bytes)?;
+        let table = {
+            let _memory_scope = cuteafd_ffi::memory_ledger::scope("reply-ref/q");
+            crate::shared::experts::exl3::reply_ref::derive(programs, &library, resident, &sidecar, config.world,
+                &mut arena.as_mut_slice()[..table_bytes])?
+        };
+        tracing::info!(rank = config.rank, seconds = started.elapsed().as_secs_f64(), "reply-ref derivation");
+        // The coordinator reads the same bytes from a REMOTE_READ arena once at startup.
+        let codebook = view.exl3_codebook().map(|c| c.name.clone()).context("reply-ref needs the EXL3 codebook")?;
+        let mut digest = cuteafd_loader::families::ergo::reply_ref::predicted_digest(
+            &view, &codebook, config.rank, config.world, &table.layers)?;
+        digest.rank_units_fingerprints = table.fingerprints.clone();
+        digest.table_sha256 = table.sha256.clone();
+        Ok(Some((table, arena, digest)))
+    })();
+    let (directions, reply_ref_arena) = match derived {
+        Ok(Some((table, arena, digest))) => (Some(table), Some((arena, digest))),
+        Ok(None) => (None, None),
+        Err(error) => {
+            let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+            return Err(error);
+        }
+    };
+    // The resident table is charged against the admitted Spark budget (`reply-ref/q`).
+    let remaining = remaining.checked_sub(directions.as_ref().map_or(0, |table| table.device.buffer.bytes))
+        .context("reply-ref directions exceed the admitted Spark budget")?;
+    census.sample("after_reply_ref_directions", Some(&library))?;
     let owners = config.model_admission.as_ref().context("Spark execution owners require model admission")?
         .executions.clone();
     owners.validate()?;
@@ -1135,7 +1189,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let _memory_scope = cuteafd_ffi::memory_ledger::scope(
                     if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
                 weights.execution(&library, &owner_config, extent.compiled, extent, budget, &mut modules,
-                    epilogue)?
+                    epilogue, directions.as_ref())?
             };
             execution.defer(usize::from(extent.buffered_units), extent.staging_rows as usize, extent.owner)?;
             execution.prepare_waves(extent)?;
@@ -1147,12 +1201,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let _memory_scope = cuteafd_ffi::memory_ledger::scope(
                     if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
                 let epilogue = if geometry.family() == Some("ergo") {
-                    let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-                        cuteafd_core::spark_reply::requested(),
-                        cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
-                    );
                     let reply = crate::families::ergo::operators::Reply::spark(
-                        policy,
+                        config.ergo_replies()?,
                         matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill),
                     );
                     crate::shared::experts::exl3::partial::PartialEpilogue::load_ergo(
@@ -1315,18 +1365,22 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         );
         (installed, prepop_engram)
     };
-    let remote_arenas = Arc::new(
-        cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
-            config.rank,
-            worker_session_id,
-            Arc::new(
-                cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
-                    Arc::clone(&library),
-                ),
+    let remote_arenas = cuteafd_transport::remote_arena::SparkRemoteArenaHost::new(
+        config.rank,
+        worker_session_id,
+        Arc::new(
+            cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver::new(
+                Arc::clone(&library),
             ),
-            prepop_engram,
         ),
+        prepop_engram,
     );
+    // RFC #573: the derived directions go to the coordinator through a REMOTE_READ arena it
+    // reads once at startup; the device copy stays for the referenced writer.
+    let remote_arenas = Arc::new(match reply_ref_arena {
+        Some((arena, digest)) => remote_arenas.with_reply_ref(arena, digest)?,
+        None => remote_arenas,
+    });
     let _retained_remote_arenas = Arc::clone(&remote_arenas);
     listener.set_nonblocking(true)?;
     // Depth 16 matches the worker's `connections` capacity below: per-connection classifier

@@ -31,6 +31,7 @@ pub mod i6_row;
 pub mod i8_row;
 pub mod nvfp4_row;
 pub mod reply_ref;
+pub mod reply_ref_table;
 pub mod spark_reply;
 pub use spark_reply::SparkReplyFormat;
 pub use spark_executions::{covering_export, DecodeExecution, ExecutionAdmissionError, ExecutionOwner,

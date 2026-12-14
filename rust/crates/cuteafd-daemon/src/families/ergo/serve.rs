@@ -34,7 +34,7 @@ use cuteafd_loader::{
         cache::{ErgoCacheLayout, ErgoKvFormats},
         core::CoreInventory,
         lane::LanePlanes,
-        replies::ErgoPartialPolicy,
+        replies::{self, ErgoPartialPolicy, ErgoPhases, ReplyInputs},
         weight_layout::{self, GlobalLayout},
     },
     placement::{
@@ -341,6 +341,27 @@ where
     Ok(vec![workspace; world])
 }
 
+/// Adds the reply reference's owners (RFC #573 §6) to each rank's expected receipt: the resident
+/// direction table the referenced writer reads, and the pinned arena the coordinator reads it
+/// from, which a worker still holds when it reports. Both grow with the served layers, unlike
+/// the execution owners; without a referenced phase neither exists.
+fn add_reply_ref_owners(
+    owners: &mut [cuteafd_core::expert_geometry::SparkWorkspaceBytes],
+    policy: ErgoPhases,
+    spark_layers: usize,
+) -> Result<()> {
+    let Some(reply_ref) = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, owners.len())? else {
+        return Ok(());
+    };
+    let layers = u64::try_from(spark_layers)?;
+    let (table, arena) = (reply_ref.q(layers)?, reply_ref.arena(layers)?);
+    for owner in owners {
+        owner.device_bytes = owner.device_bytes.checked_add(table).context("Ergo Spark receipt overflow")?;
+        owner.pinned_bytes = owner.pinned_bytes.checked_add(arena).context("Ergo Spark pinned receipt overflow")?;
+    }
+    Ok(())
+}
+
 /// Header-derived Spark admission of an admitted Ergo fit, up to the workers'
 /// validated reports and before any transport: every worker receives its
 /// selection, loads, builds its owners and reports. serve-ergo and the CPU
@@ -354,7 +375,7 @@ pub(super) fn admit_spark(
     prefill: PrefillPlan,
     decode: usize,
     peers: &[SocketAddr],
-    policy: ErgoPartialPolicy,
+    policy: ErgoPhases,
     intake_home: u8,
 ) -> Result<placement::PreparedSparkLink> {
     let catalog = input.expert_catalog()?;
@@ -377,12 +398,13 @@ pub(super) fn admit_spark(
         1,
         executions.clone(),
     )?;
-    let execution_owners = resolve_spark_execution_owners(
+    let mut execution_owners = resolve_spark_execution_owners(
         is_exl3,
         exl3_mode,
         peers.len(),
         &executions,
     )?;
+    add_reply_ref_owners(&mut execution_owners, policy, spark.spark_layers.len())?;
     let view = input
         .checkpoint()
         .view
@@ -406,6 +428,24 @@ pub(super) fn admit_spark(
     Ok(prepared)
 }
 
+/// serve-ergo's one resolution of (format, transform) per phase (RFC #573 §1a), from the
+/// forwarded keys every Spark worker resolves too and this checkpoint's `reply_ref` entry.
+/// A refusal is fatal before any allocation.
+pub(super) fn reply_phases(
+    checkpoint: &cuteafd_loader::plan::Checkpoint,
+    native: cuteafd_loader::families::ergo::NativeSparkFormat,
+    world: usize,
+) -> Result<ErgoPhases> {
+    let phases = ErgoPartialPolicy::resolve(ReplyInputs::requested(native, replies::has_sidecar(checkpoint), world))?;
+    if phases.reference() {
+        tracing::info!(target: "cuteafd::spark_reply", transform = %cuteafd_core::spark_reply::requested_transform(),
+            prefill = %cuteafd_core::SparkReplyFormat::from(phases.prefill.format),
+            decode = %cuteafd_core::SparkReplyFormat::from(phases.decode.format),
+            "SPARK_REPLY_TRANSFORM references prefill and Score replies only; decode and MtpVerify replies stay plain");
+    }
+    Ok(phases)
+}
+
 fn open_spark<'a>(
     library: &'a Arc<NativeLibrary>,
     device: Device<'a>,
@@ -415,7 +455,7 @@ fn open_spark<'a>(
     prefill: PrefillPlan,
     decode: usize,
     peers: &[SocketAddr],
-    policy: ErgoPartialPolicy,
+    policy: ErgoPhases,
 ) -> Result<SparkLink<'a>> {
     let is_exl3 = input.expert_catalog()?.exl3().is_some();
     let prepared = admit_spark(input, &fit.spark, cfg, prefill, decode, peers, policy, fit.intake_home)?;
@@ -657,6 +697,8 @@ pub(super) fn with_runtime<T>(
             placement::Onboard::Layers(n) if n < cfg.routed_layers()) {
         anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
+    let reply_formats = cuteafd_core::spark_reply::requested();
+    let policy = reply_phases(checkpoint, native, req.peers.len())?;
     ensure!(
         !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
@@ -722,10 +764,9 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = ErgoPartialPolicy::from_formats(reply_formats, native);
     // The omitted prefill format depends on the experts, which the bench capture cannot see.
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &policy.prefill_format_core().to_string());
+    cuteafd_bench::context::set_resolved("spark-prefill-reply-format",
+        &cuteafd_core::SparkReplyFormat::from(policy.prefill.format).to_string());
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -917,7 +958,7 @@ pub(super) fn with_runtime<T>(
         mark_slots: mark_slots as u64,
         context: context as u64,
         pool,
-        partial_reply_formats: reply_formats,
+        partial_replies: policy,
         local: local_package,
         fixed: vec![],
         decode_graphs: graphs,
@@ -1098,6 +1139,17 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+    // RFC #573: a referenced phase reads every Spark rank's derived directions once, into the
+    // pinned host table on the intake home, before the first unit.
+    let reply_ref = match &link {
+        Some(_) if policy.reference() => {
+            let home = usize::from(admitted.intake_home);
+            let view = checkpoint.view.as_ref().context("SPARK_REPLY_TRANSFORM=mean needs the selected checkpoint view")?;
+            Some(super::reply_ref::ReplyRefCombine::open(&library, devices[home], &programs[home], view,
+                req.peers, onboarded + 1..cfg.layers, waves)?)
+        }
+        _ => None,
+    };
     let selector_owners = admitted
         .solved
         .facts
@@ -1150,6 +1202,7 @@ pub(super) fn with_runtime<T>(
         selector_owners,
         is_exl3,
         mounted_draft,
+        reply_ref,
     )?;
     executor.resolve_live_rows(req.decode_graph_buckets, is_exl3)?;
     executor.prewarm_graphs()?;
@@ -1167,7 +1220,9 @@ pub(super) fn with_runtime<T>(
             "served_context": shape.context, "prefill_rows": prefill.unit_rows,
             "prefill_waves": prefill.waves, "intake_home": admitted.intake_home,
             "reply_formats": reply_formats,
-            "reply_prefill": policy.prefill_format_core(), "reply_decode": policy.decode_format_core(),
+            "reply_prefill": cuteafd_core::SparkReplyFormat::from(policy.prefill.format),
+            "reply_decode": cuteafd_core::SparkReplyFormat::from(policy.decode.format),
+            "reply_prefill_reference": policy.prefill.reference,
             "embedding_home": format!("{:?}", admitted.embedding),
             "prefill_span_rows": prefill.span_rows,
         }))?;
