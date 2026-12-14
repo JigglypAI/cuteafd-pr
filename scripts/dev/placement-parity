@@ -77,11 +77,11 @@ def check_archive_pin(spec, lock):
 
 
 # Reviewed Batch 19 transition. Never infer compatibility from ancestry.
-ARCHIVE_COMMIT = "a49385a46fcbc39ea5685e7a0bc62d4c3ef8c889"
-ARCHIVE_JOBS = "7581c220b514d0567a1c9f7c2ac1eb0c6421adaaa57b20d54332cd90344554cf"
+ARCHIVE_COMMIT = "b23d41047c586a62a1ee0ca1da51b42914e85419"
+ARCHIVE_JOBS = "1698594b593a94531af002d1f8ec5a19122097654fae061367cbfa593d756e4d"
 SUCCESSOR = {
-    parity.MANIFEST: "dbbb9a9dadbe80206d0266e08866cdc17faf4613b0dcf4e5408ab5977a5f2c0c",
-    sources.LOCK: "dc6a3c9fd75571be65b10d240343b4d12b9862793984260c8baada10fa1fc2a0",
+    parity.MANIFEST: "3df3cde2b330ba11f57293ce6ff606e29bb3b1c562acda896d1a2166da34c143",
+    sources.LOCK: "40c7f280216ebf68f90dcc9cbc84b342cdac389e93a454b9003b79acfa34d729",
     parity.JOBS: "1698594b593a94531af002d1f8ec5a19122097654fae061367cbfa593d756e4d",
 }
 
