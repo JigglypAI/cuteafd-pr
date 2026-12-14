@@ -2186,3 +2186,49 @@ def test_parity_dependencies_outlive_current_and_sealed_sets(cache, monkeypatch)
     assert 'builds/idle' in selected
     assert 'sparkinfer' in kept['builds/' + fork]
     assert 'parity archive worker_union' in kept['builds/renamed']
+
+
+def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_path):
+    """Review #3045 Finding 4: single-host cron mode (`cache-gc --days 1`) never reads the job DB
+    and must NEVER inspect or delete nested `builds/<task>/source-<arm>-<12-hex>` checkouts."""
+    root = tmp_path / 'caches'
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    for cmd in (
+        ['git', '-C', str(repo), 'init', '-b', 'main'],
+        ['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'],
+        ['git', '-C', str(repo), 'config', 'user.name', 'Test'],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True, env=git_env)
+    (repo / 'README.md').write_text('hello\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', 'README.md'], check=True, capture_output=True, env=git_env)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'init'], check=True, capture_output=True, env=git_env)
+    sha = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, env=git_env).strip()
+
+    task_dir = root / 'builds' / 'my-task-834'
+    task_dir.mkdir(parents=True)
+    checkout = task_dir / f'source-base-{sha[:12]}'
+    subprocess.run(
+        ['git', '-C', str(repo), 'worktree', 'add', '--detach', str(checkout), sha],
+        check=True, capture_output=True, env=git_env,
+    )
+    # Backdate checkout past 24h (>26h) while keeping task_dir fresh so only nested checkout deletion could hit it.
+    backdate(checkout, age=NOW - 30 * 3600)
+    make(task_dir / 'fresh-marker.txt', age=NOW)
+
+    dry = subprocess.run(
+        [sys.executable, str(SCRIPT), '--days', '1', '--dry-run', '--no-docker-prune', '--root', str(root)],
+        capture_output=True, text=True, check=True,
+    )
+    assert checkout.name not in dry.stdout
+    assert checkout.name not in dry.stderr
+    assert checkout.exists()
+
+    live = subprocess.run(
+        [sys.executable, str(SCRIPT), '--days', '1', '--no-docker-prune', '--root', str(root)],
+        capture_output=True, text=True, check=True,
+    )
+    assert checkout.name not in live.stdout
+    assert checkout.exists()
+    assert (checkout / 'README.md').is_file()

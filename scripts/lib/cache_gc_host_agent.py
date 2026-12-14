@@ -156,6 +156,12 @@ LAYOUT_CHILDREN = ('bin', 'lib', 'share')
 
 CPU_GATE_TASK_LOCK = '.cpu-gate.lock'
 WIP_BUILD_LOCK = '.build.lock'
+WIP_CARDS_LOCK = '.wip-cards.lock'
+SUPERSEDED_ITEM_QUIET_SECS = 12.0 * 3600.0
+COMMIT_SCOPED_SOURCE_RE = re.compile(r'^source-([A-Za-z0-9][A-Za-z0-9_.-]*)-([0-9a-f]{12})$')
+_WIP_SLOT_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_WIP_INST_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_SHA40_LOWER_RE = re.compile(r'^[0-9a-f]{40}$')
 CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-*')
 CPU_GATE_PRIMARY_TARGETS = frozenset((
     'target-cpu-gate-kache',
@@ -247,6 +253,13 @@ def _reason_to_key(reason: str) -> str:
         return 'locked_by_active_cpu_gate'
     if low.startswith('locked by active wip build'):
         return 'locked_by_active_wip_build'
+    if low.startswith('locked by active wip-cards'):
+        return 'locked_by_active_wip_cards'
+    if low.startswith('protected:'):
+        body = raw[len('protected:'):].split('(', 1)[0].strip().lower()
+        slug = _NON_KEY_CHAR_RE.sub('_', body).strip('_')
+        key = f'protected_{slug}'[:64].rstrip('_') if slug else 'protected'
+        return key if REASON_KEY_RE.fullmatch(key) else 'protected'
     if low.startswith('reused by active '):
         return 'reused_during_delete'
     if low.startswith('directory owned by uid '):
@@ -417,6 +430,7 @@ class FsCandidate:
     inode_id: tuple[int, int] | None = None
     reasons: list[str] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
+    reason: str = 'idle_unreferenced'
 
 
 # ------------------------- Core Time, Path, Logging & Audit Helpers -------------------------
@@ -6016,6 +6030,11 @@ def _probe_cpu_gate_locks_path(path: Path, kind: str, held_inodes) -> str:
             reason = _probe_flock_at(task_fd, CPU_GATE_TASK_LOCK, held_inodes)
             if reason:
                 return reason
+            wc_reason = _probe_flock_at(
+                task_fd, WIP_CARDS_LOCK, held_inodes, label=f'{path.name}/{WIP_CARDS_LOCK}',
+            )
+            if wc_reason:
+                return wc_reason.replace('locked by active cpu-gate', 'locked by active wip-cards')
             for side in ('head', 'base'):
                 try:
                     side_fd = os.open(side, _DIR_OPEN_FLAGS, dir_fd=task_fd)
@@ -6080,8 +6099,11 @@ def _probe_wip_build_locks(
     wip_instance: str,
     held_inodes: set[int],
     cutoff: float,
+    *,
+    slot_name: str = '',
+    check_mtime: bool = True,
 ) -> str:
-    """Read-only probe of wip.sh:531-534 flock files (.build.lock and builds/.cuteafd-*-wip-*.lock)."""
+    """Read-only probe of wip.sh:531-534 flock files (.build.lock, slot-owners/*.lock, and builds/.cuteafd-*-wip-*.lock)."""
     if wip_root is not None and _is_real_dir(wip_root):
         try:
             wip_fd = os.open(wip_root, _PATH_DIR_OPEN_FLAGS)
@@ -6094,12 +6116,33 @@ def _probe_wip_build_locks(
                 )
                 if reason:
                     return reason.replace('locked by active cpu-gate', 'locked by active wip build')
+                if check_mtime:
+                    try:
+                        lst = os.lstat(WIP_BUILD_LOCK, dir_fd=wip_fd)
+                        if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
+                            return f'wip_build_lock_within_grace_window ({wip_root.name}/{WIP_BUILD_LOCK})'
+                    except OSError:
+                        pass
                 try:
-                    lst = os.lstat(WIP_BUILD_LOCK, dir_fd=wip_fd)
-                    if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
-                        return f'wip_build_lock_within_grace_window ({wip_root.name}/{WIP_BUILD_LOCK})'
+                    so_fd = os.open('slot-owners', _DIR_OPEN_FLAGS, dir_fd=wip_fd)
                 except OSError:
-                    pass
+                    so_fd = None
+                if so_fd is not None:
+                    try:
+                        so_names = (
+                            [f'{slot_name}.lock'] if slot_name
+                            else sorted(n for n in os.listdir(so_fd) if n.endswith('.lock'))
+                        )
+                        for sname in so_names:
+                            s_reason = _probe_flock_at(
+                                so_fd, sname, held_inodes, label=f'{wip_root.name}/slot-owners/{sname}',
+                            )
+                            if s_reason:
+                                return s_reason.replace('locked by active cpu-gate', 'locked by active wip build')
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(so_fd)
             finally:
                 os.close(wip_fd)
 
@@ -6116,12 +6159,13 @@ def _probe_wip_build_locks(
                         reason = _probe_flock_at(b_fd, lname, held_inodes, label=f'builds/{lname}')
                         if reason:
                             return reason.replace('locked by active cpu-gate', 'locked by active wip build')
-                        try:
-                            lst = os.lstat(lname, dir_fd=b_fd)
-                            if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
-                                return f'wip_instance_lock_within_grace_window (builds/{lname})'
-                        except OSError:
-                            pass
+                        if check_mtime:
+                            try:
+                                lst = os.lstat(lname, dir_fd=b_fd)
+                                if stat.S_ISREG(lst.st_mode) and lst.st_mtime >= cutoff:
+                                    return f'wip_instance_lock_within_grace_window (builds/{lname})'
+                            except OSError:
+                                pass
                 finally:
                     os.close(b_fd)
     return ''
@@ -7277,7 +7321,53 @@ def _open_candidate_fd(
                             )
                         if inst_fd is not None:
                             lock_fds.append(inst_fd)
+            def _lock_noncreate(dir_fd: int, lname: str, label: str, repl: str = 'locked by active wip build') -> str:
+                fd, _, lr = _acquire_flock_at(dir_fd, lname, create_if_missing=False, label=label)
+                if lr:
+                    return lr.replace('locked by active cpu-gate', repl)
+                if fd is not None:
+                    lock_fds.append(fd)
+                return ''
+
+            if kind == 'wip_slot' and len(parts) == 4 and parts[0] == 'builds' and parts[2] == 'slots':
+                rname, winst = parts[1], _wip_instance_from_build_name(parts[1])
+                wroot_fd = _open_rel_dir_fd(root_fd, ('builds', rname), enum_leaf=False)
+                try:
+                    lr = _lock_noncreate(wroot_fd, WIP_BUILD_LOCK, f'{rname}/{WIP_BUILD_LOCK}')
+                    if not lr:
+                        try:
+                            so_fd = os.open('slot-owners', _DIR_OPEN_FLAGS, dir_fd=wroot_fd)
+                        except OSError:
+                            so_fd = None
+                        if so_fd is not None:
+                            try:
+                                lr = _lock_noncreate(so_fd, f'{child_name}.lock', f'{rname}/slot-owners/{child_name}.lock')
+                            finally:
+                                os.close(so_fd)
+                finally:
+                    os.close(wroot_fd)
+                if not lr and winst:
+                    b_fd = _open_rel_dir_fd(root_fd, ('builds',), enum_leaf=True)
+                    try:
+                        for pname in sorted(os.listdir(b_fd)):
+                            if pname.startswith('.cuteafd-') and pname.endswith(f'-wip-{winst}.lock'):
+                                lr = _lock_noncreate(b_fd, pname, f'builds/{pname}')
+                                if lr:
+                                    break
+                    finally:
+                        os.close(b_fd)
+                if lr:
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lr
+            if kind == 'source_checkout':
+                for lname, repl in ((WIP_CARDS_LOCK, 'locked by active wip-cards'), (CPU_GATE_TASK_LOCK, 'locked by active cpu-gate')):
+                    if lr := _lock_noncreate(parent_fd, lname, f'{parts[-2]}/{lname}', repl):
+                        close_all()
+                        return None, child_name, None, None, ancestor_inodes, [], set(), {}, lr
             if kind == 'build':
+                if lr := _lock_noncreate(target_fd, WIP_CARDS_LOCK, f'{child_name}/{WIP_CARDS_LOCK}', 'locked by active wip-cards'):
+                    close_all()
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, lr
                 pre_task_stat = os.fstat(target_fd)
                 task_lock_fd, task_created, lock_reason = _acquire_flock_at(
                     target_fd, CPU_GATE_TASK_LOCK, create_if_missing=True,
@@ -8503,6 +8593,468 @@ def _placement_symlink_recheck(entry: Path) -> str:
     return ''
 
 
+def _evaluate_simple_item_policy(
+    item_id: int | None,
+    owners: list[str] | tuple[str, ...] | set[str],
+    policy: dict,
+    now: float,
+) -> tuple[bool, str, str, bool]:
+    """Simple Review #3045 rule shared by superseded WIP slots and commit-scoped source checkouts."""
+    if item_id is None:
+        return False, '', 'protected: no item_id', False
+    if not policy.get('has_job_item_id', False):
+        return False, '', 'protected: jobs table missing item_id', False
+    if item_id in {int(x) for x in (policy.get('active_item_ids') or ()) if str(x).strip().isdigit()}:
+        return False, '', f'protected: item has live job (item={item_id})', True
+
+    owner_set = {str(o).strip().lower() for o in (owners or ()) if isinstance(o, str) and o.strip()}
+    if item_owner := str((policy.get('item_owner_by_id') or {}).get(str(item_id)) or '').strip().lower():
+        owner_set.add(item_owner)
+    if policy.get('itemless_live_unknown_owner'):
+        return False, '', 'protected: peer has live itemless job (unknown peer)', True
+    itemless_peers = {str(p).strip().lower() for p in (policy.get('itemless_live_peers') or ()) if p}
+    if itemless_peers:
+        if not owner_set:
+            return False, '', 'protected: peer has live itemless job (owner unknown)', True
+        if matched := sorted(owner_set & itemless_peers):
+            return False, '', f'protected: peer has live itemless job ({",".join(matched)})', True
+
+    if item_id in {int(x) for x in (policy.get('closed_item_ids') or ()) if str(x).strip().isdigit()}:
+        return True, 'closed', '', False
+    if not policy.get('has_job_finished_at', False):
+        return False, '', f'protected: item job history incomplete (item={item_id})', False
+    if item_id in {int(x) for x in (policy.get('item_unparseable_job_ts') or ()) if str(x).strip().isdigit()}:
+        return False, '', f'protected: item job history unparseable (item={item_id})', True
+    last_end_raw = (policy.get('item_last_job_end_ts') or {}).get(str(item_id))
+    if last_end_raw is not None and (age := now - float(last_end_raw)) < SUPERSEDED_ITEM_QUIET_SECS:
+        return False, '', f'protected: item job ended <12h ago ({max(0.0, age) / 3600.0:.1f}h, item={item_id})', True
+    return True, 'idle>=12h', '', False
+
+
+def _read_regular_bytes_file(path: Path, *, max_bytes: int = 1 << 20) -> bytes:
+    """Read raw bytes from a non-symlink regular file with bounded size."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError(f'non-regular or oversized file: {path}')
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_regular_json_file(path: Path, *, max_bytes: int = 1 << 20) -> dict:
+    data = json.loads(_read_regular_bytes_file(path, max_bytes=max_bytes).decode('utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError(f'JSON root must be object: {path}')
+    return data
+
+
+def _list_real_subdirs(directory: Path) -> tuple[list[str], str]:
+    """List non-hidden real subdirectories; fail closed on symlink or unreadable dir."""
+    mode = _lstat_mode(directory)
+    if mode is None:
+        return [], ''
+    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        return [], 'non_dir_or_symlink'
+    try:
+        entries = sorted(directory.iterdir())
+    except OSError as error:
+        return [], str(error)
+    names: list[str] = []
+    for child in entries:
+        if child.name.startswith('.'):
+            continue
+        cmode = _lstat_mode(child)
+        if cmode is None:
+            continue
+        if stat.S_ISLNK(cmode):
+            return [], f'symlink:{child.name}'
+        if stat.S_ISDIR(cmode):
+            names.append(child.name)
+    return names, ''
+
+
+def _collect_clone_base_refs(builds_dir: Path) -> tuple[dict[tuple[str, str], list[str]], dict[str, list[tuple[str, str]]], list[str]]:
+    """Scan all surviving WIP slots' META.json for `cloned_from` bases (Review #3045 Finding 5)."""
+    by_pair: dict[tuple[str, str], list[str]] = {}
+    by_slot: dict[str, list[tuple[str, str]]] = {}
+    errors: list[str] = []
+    if not _is_real_dir(builds_dir):
+        return by_pair, by_slot, errors
+    try:
+        roots = [r for r in sorted(builds_dir.iterdir()) if r.name == 'wip' or r.name.startswith('wip-')]
+    except OSError as error:
+        return by_pair, by_slot, [f'unreadable builds dir: {error}']
+    for root in roots:
+        rmode = _lstat_mode(root)
+        if rmode is None or stat.S_ISLNK(rmode) or not stat.S_ISDIR(rmode):
+            continue
+        inst = '' if root.name == 'wip' else _wip_instance_from_build_name(root.name)
+        slot_names, serr = _list_real_subdirs(root / 'slots')
+        if serr:
+            errors.append(f'{root.name}/slots: {serr}')
+            continue
+        for slot in slot_names:
+            meta_paths: list[Path] = []
+            owner_meta = root / 'slot-owners' / f'{slot}.meta.json'
+            if _lstat_mode(owner_meta) is not None:
+                meta_paths.append(owner_meta)
+            role_names, rerr = _list_real_subdirs(root / 'slots' / slot)
+            if rerr:
+                errors.append(f'{root.name}/slots/{slot}: {rerr}')
+                continue
+            for role in role_names:
+                meta_path = root / 'slots' / slot / role / 'META.json'
+                if _lstat_mode(meta_path) is not None:
+                    meta_paths.append(meta_path)
+            for meta_path in meta_paths:
+                try:
+                    raw_cf = _read_regular_json_file(meta_path).get('cloned_from')
+                except (OSError, UnicodeDecodeError, ValueError) as error:
+                    errors.append(f'unreadable {meta_path.name} in {root.name}/slots/{slot}: {error}')
+                    continue
+                if not isinstance(raw_cf, str) or not raw_cf.strip():
+                    continue
+                cf = raw_cf.strip()
+                if ':' in cf:
+                    ri, rs = (p.strip() for p in cf.split(':', 1))
+                    if rs and (ri, rs) != (inst, slot):
+                        by_pair.setdefault((ri, rs), []).append(f'{inst}:{slot}' if inst else slot)
+                else:
+                    by_slot.setdefault(cf, []).append((inst, slot))
+    return by_pair, by_slot, errors
+
+
+def _clone_base_reason(inst: str, slot: str, clone_refs: tuple) -> str:
+    by_pair, by_slot, errors = clone_refs
+    if errors:
+        return f'protected: clone base scan failed ({errors[0]})'
+    refs = list(by_pair.get((inst, slot), ())) + [
+        f'{oi}:{os_}' if oi else os_
+        for oi, os_ in by_slot.get(slot, ()) if (oi, os_) != (inst, slot)
+    ]
+    return f'protected: clone base (cloned_from:{",".join(sorted(set(refs))[:4])})' if refs else ''
+
+
+def _root_clone_base_reason(builds_dir: Path, inst: str, wip_slots_map: dict[str, list[str]], clone_refs: tuple) -> str:
+    disk_slots, _ = _list_real_subdirs(builds_dir / f'wip-{inst}' / 'slots') if inst else ([], '')
+    for s in sorted(set(disk_slots) | set(wip_slots_map.get(inst, ()))):
+        if reason := _clone_base_reason(inst, s, clone_refs):
+            return reason
+    return ''
+
+
+def _verify_sealed_successor(
+    builds_dir: Path, old_inst: str, old_slot: str, succ_inst: str, succ_slot: str, expected_rev: str | None,
+) -> tuple[bool, str, float]:
+    """Verify successor slot exists and is validly sealed on this host; returns (ok, detail, newest_mtime)."""
+    if not succ_slot or not _WIP_SLOT_NAME_RE.fullmatch(succ_slot) or (succ_inst and not _WIP_INST_NAME_RE.fullmatch(succ_inst)):
+        return False, 'invalid_name', 0.0
+    if (succ_inst, succ_slot) == (old_inst, old_slot):
+        return False, 'self_reference', 0.0
+    succ_root = builds_dir / (f'wip-{succ_inst}' if succ_inst else 'wip')
+    succ_slot_dir = succ_root / 'slots' / succ_slot
+    for p in (succ_root, succ_root / 'slots', succ_slot_dir):
+        m = _lstat_mode(p)
+        if m is None or stat.S_ISLNK(m) or not stat.S_ISDIR(m):
+            return False, 'missing' if m is None else 'invalid_dir', 0.0
+    try:
+        newest_mtime = os.lstat(succ_slot_dir).st_mtime
+    except OSError:
+        return False, 'stat_failed', 0.0
+    old_roles, old_err = _list_real_subdirs(builds_dir / (f'wip-{old_inst}' if old_inst else 'wip') / 'slots' / old_slot)
+    succ_roles, succ_err = _list_real_subdirs(succ_slot_dir)
+    if old_err or succ_err:
+        return False, f'unreadable:{old_err or succ_err}', 0.0
+    if old_roles:
+        for role in old_roles:
+            if role not in succ_roles:
+                return False, f'missing_role:{role}', 0.0
+        roles = old_roles
+    elif succ_roles:
+        roles = succ_roles
+    else:
+        return False, 'no_sealed_roles', 0.0
+    for role in succ_roles:
+        rdir = succ_slot_dir / role
+        try:
+            newest_mtime = max(newest_mtime, os.lstat(rdir).st_mtime)
+        except OSError:
+            return False, f'stat_failed:{role}', 0.0
+        for fname in ('META.json', 'FINGERPRINT', 'SOURCE_SHA256SUMS'):
+            fp = rdir / fname
+            if _lstat_mode(fp) is not None:
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    return False, f'stat_failed:{role}/{fname}', 0.0
+                if not stat.S_ISREG(st.st_mode):
+                    return False, f'invalid_seal_file:{role}/{fname}', 0.0
+                newest_mtime = max(newest_mtime, st.st_mtime)
+    for role in roles:
+        rdir = succ_slot_dir / role
+        try:
+            meta_bytes = _read_regular_bytes_file(rdir / 'META.json')
+            fp_text = _read_regular_bytes_file(rdir / 'FINGERPRINT', max_bytes=4096).decode('utf-8').strip()
+            meta = json.loads(meta_bytes.decode('utf-8'))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False, f'missing_or_malformed_seal:{role}', 0.0
+        if not isinstance(meta, dict) or hashlib.sha256(meta_bytes).hexdigest() != fp_text:
+            return False, f'fingerprint_mismatch:{role}', 0.0
+        if (meta.get('slot') and str(meta['slot']).strip() != succ_slot) or (
+            succ_inst and meta.get('wip_instance') and str(meta['wip_instance']).strip() != succ_inst
+        ):
+            return False, f'identity_mismatch:{role}', 0.0
+        if expected_rev:
+            rev_file = rdir / 'workspace' / '.cuteafd-source-revision'
+            actual_rev = ''
+            if _lstat_mode(rev_file) is not None:
+                try:
+                    actual_rev = _read_regular_bytes_file(rev_file, max_bytes=4096).decode('utf-8').strip()
+                except (OSError, UnicodeDecodeError, ValueError):
+                    return False, f'unreadable_revision:{role}', 0.0
+            if (actual_rev or str(meta.get('revision') or meta.get('source_revision') or '').strip()) != expected_rev:
+                return False, f'revision_mismatch:{role}', 0.0
+    return True, '', newest_mtime
+
+
+def _evaluate_host_superseded_state(
+    builds_dir: Path, superseded_wip_slots: list[dict], wip_slots_map: dict[str, list[str]], clone_refs: tuple,
+    *, now: float, extra_block_reason: str = '',
+) -> tuple[dict[tuple[str, str], dict], dict[str, dict]]:
+    """Combine coordinator superseded-slot policy with local successor seal, clone-base, and sibling checks."""
+    slot_eval: dict[tuple[str, str], dict] = {}
+    by_inst: dict[str, list[dict]] = {}
+    for rec in superseded_wip_slots:
+        if not isinstance(rec, dict) or not str(rec.get('slot') or '').strip():
+            continue
+        inst, slot = str(rec.get('wip_instance') or '').strip(), str(rec['slot']).strip()
+        sb = rec.get('superseded_by') if isinstance(rec.get('superseded_by'), dict) else {}
+        s_inst, s_slot = str(sb.get('wip_instance') or '').strip(), str(sb.get('slot') or '').strip()
+        s_rev = str(sb.get('revision') or '').strip() or None
+        item_state = str(rec.get('item_state') or '')
+        item_closed = item_state == 'closed'
+        ev = {
+            'eligible': False, 'reason': '', 'protect_reason': '', 'hard_protect': False, 'item_closed': item_closed,
+            'item_id': rec.get('item_id'), 'succ_inst': s_inst, 'succ_slot': s_slot, 'succ_rev': s_rev,
+        }
+        if rec.get('slot_active_reason'):
+            ev['slot_active_reason'] = str(rec['slot_active_reason'])
+        if clone_r := _clone_base_reason(inst, slot, clone_refs):
+            ev.update(protect_reason=clone_r, hard_protect=True)
+        elif extra_block_reason:
+            ev.update(protect_reason=f'protected: {extra_block_reason}', hard_protect=True)
+        elif not rec.get('policy_eligible'):
+            ev.update(protect_reason=str(rec.get('protect_reason') or 'protected: policy ineligible'), hard_protect=bool(rec.get('hard_protect')))
+        else:
+            ok, detail, succ_mtime = _verify_sealed_successor(builds_dir, inst, slot, s_inst, s_slot, s_rev)
+            if not ok:
+                ev['protect_reason'] = f'protected: successor unsealed ({detail})'
+            elif not item_closed and (age := now - succ_mtime) < SUPERSEDED_ITEM_QUIET_SECS:
+                ev.update(
+                    protect_reason=f'protected: successor sealed <12h ago ({max(0.0, age) / 3600.0:.1f}h, item={rec.get("item_id")})',
+                    hard_protect=True,
+                )
+            else:
+                s_label = f'{s_inst}:{s_slot}' if s_inst else s_slot
+                ev.update(eligible=True, reason=f'superseded_by={s_label}, item={rec.get("item_id")} {item_state or "idle>=12h"}')
+        slot_eval[(inst, slot)] = ev
+        if inst:
+            by_inst.setdefault(inst, []).append({**rec, '_eval': ev})
+
+    inst_eval: dict[str, dict] = {}
+    for inst, recs in by_inst.items():
+        sup_slots = {str(r['slot']).strip() for r in recs}
+        reg_slots = set(wip_slots_map.get(inst, ())) | sup_slots
+        disk_slots, disk_err = _list_real_subdirs(builds_dir / f'wip-{inst}' / 'slots')
+        unreg = sorted(set(disk_slots) - reg_slots)
+        surv = sorted(reg_slots - sup_slots)
+        res = {'eligible': False, 'reason': '', 'protect_reason': '', 'hard_protect': False,
+               'item_closed': all(r['_eval']['item_closed'] for r in recs),
+               'has_unregistered': bool(unreg or disk_err), 'has_surviving_registered': bool(surv)}
+        hard = [r['_eval']['protect_reason'] for r in recs if r['_eval']['hard_protect'] and r['_eval']['protect_reason']]
+        if rc := _root_clone_base_reason(builds_dir, inst, wip_slots_map, clone_refs):
+            hard.insert(0, rc)
+        if hard:
+            res.update(protect_reason=hard[0], hard_protect=True)
+        elif disk_err:
+            res['protect_reason'] = f'protected: unreadable wip slots dir ({disk_err})'
+        elif unreg:
+            res['protect_reason'] = f'protected: unregistered sibling slot ({",".join(unreg[:4])})'
+        elif surv:
+            res['protect_reason'] = f'protected: surviving sibling slot ({",".join(surv[:4])})'
+        elif inelig := [r['_eval'] for r in recs if not r['_eval']['eligible']]:
+            res.update(protect_reason=inelig[0]['protect_reason'], hard_protect=any(e['hard_protect'] for e in inelig))
+        else:
+            res.update(eligible=True, reason=recs[0]['_eval']['reason'])
+        inst_eval[inst] = res
+    return slot_eval, inst_eval
+
+
+def _scan_active_wip_cards_locks(builds_dir: Path, held_inodes: set[int]) -> tuple[list[dict], str]:
+    """Read held builds/<task>/.wip-cards.lock files into active_refs (fail closed if unreadable)."""
+    refs: list[dict] = []
+    scan_err = ''
+    if not _is_real_dir(builds_dir):
+        return refs, scan_err
+    for task_dir in sorted(builds_dir.iterdir()):
+        if task_dir.name in PROTECTED_BUILD_STORES or task_dir.name.startswith('wip-'):
+            continue
+        mode = _lstat_mode(task_dir)
+        if mode is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode) or _lstat_mode(task_dir / WIP_CARDS_LOCK) is None:
+            continue
+        try:
+            tfd = os.open(task_dir, _PATH_DIR_OPEN_FLAGS)
+        except OSError:
+            continue
+        try:
+            if not _probe_flock_at(tfd, WIP_CARDS_LOCK, held_inodes, label=f'{task_dir.name}/{WIP_CARDS_LOCK}'):
+                continue
+        finally:
+            os.close(tfd)
+        paths, tokens, text = [str(task_dir)], [task_dir.name], ''
+        try:
+            meta = _read_regular_json_file(task_dir / WIP_CARDS_LOCK, max_bytes=262144)
+            if isinstance(meta.get('task'), str) and meta['task'].strip():
+                tokens.append(meta['task'].strip())
+            text = str(meta.get('command') or '')
+            for arm in (meta.get('arms') or {}).values() if isinstance(meta.get('arms'), dict) else ():
+                if isinstance(arm, dict):
+                    tokens.extend(str(arm[k]).strip() for k in ('wip_instance', 'instance', 'slot') if isinstance(arm.get(k), str) and arm[k].strip())
+                    paths.extend(str(arm[k]).strip() for k in ('repo', 'source', 'source_dir', 'root') if isinstance(arm.get(k), str) and arm[k].strip())
+        except (OSError, UnicodeDecodeError, ValueError):
+            scan_err = scan_err or f'unreadable held {task_dir.name}/{WIP_CARDS_LOCK}'
+        refs.append({'label': f'active_wip_cards_lock:{task_dir.name}', 'paths': list(dict.fromkeys(paths)),
+                     'tokens': list(dict.fromkeys(tokens)), 'text': text, 'match_ancestors': True})
+    return refs, scan_err
+
+
+def _run_git(args: list[str], *, cwd: Path | None = None, timeout: int = 15) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ['git', *args], cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+            timeout=timeout, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _inspect_commit_scoped_source_checkout(checkout: Path, expected_sha12: str) -> tuple[bool, str, dict]:
+    """Verify commit-scoped checkout is detached at exact sha12, ref-reachable, unlocked, and completely clean."""
+    cmode, gmode = _lstat_mode(checkout), _lstat_mode(checkout / '.git')
+    if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
+        return False, 'protected: invalid source checkout dir', {}
+    if gmode is None or stat.S_ISLNK(gmode) or not (stat.S_ISREG(gmode) or stat.S_ISDIR(gmode)):
+        return False, 'protected: missing or invalid .git', {}
+    top = _run_git(['rev-parse', '--show-toplevel'], cwd=checkout)
+    if not top or top.returncode != 0 or Path(os.path.realpath(top.stdout.strip())) != real(checkout):
+        return False, 'protected: git toplevel mismatch', {}
+    sym = _run_git(['symbolic-ref', '-q', 'HEAD'], cwd=checkout)
+    if not sym or sym.returncode == 0:
+        return False, f'protected: git checkout on branch ({sym.stdout.strip()})' if sym else 'protected: git symbolic-ref failed', {}
+    head = _run_git(['rev-parse', '--verify', 'HEAD^{commit}'], cwd=checkout)
+    head_sha = head.stdout.strip().lower() if head and head.returncode == 0 else ''
+    if not _SHA40_LOWER_RE.fullmatch(head_sha) or not head_sha.startswith(expected_sha12):
+        return False, f'protected: git HEAD {head_sha[:12] or "unreadable"} does not match folder sha {expected_sha12}', {}
+    gd = _run_git(['rev-parse', '--path-format=absolute', '--git-dir'], cwd=checkout)
+    cd = _run_git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=checkout)
+    if not gd or not cd or gd.returncode != 0 or cd.returncode != 0 or not Path(cd.stdout.strip()).is_dir():
+        return False, 'protected: git dir resolution failed', {}
+    git_dir, common_dir = Path(gd.stdout.strip()), Path(cd.stdout.strip())
+    if (git_dir / 'locked').exists():
+        return False, 'protected: git worktree locked', {}
+    ref = _run_git(['--git-dir', str(common_dir), 'for-each-ref', '--contains', head_sha, '--count=1', '--format=%(refname)'])
+    if not ref or ref.returncode != 0 or not ref.stdout.strip():
+        return False, f'protected: git commit {head_sha[:12]} not reachable from any ref', {}
+    st = _run_git(['status', '--porcelain', '--ignored=matching', '--untracked-files=all', '--ignore-submodules=none'], cwd=checkout)
+    if not st or st.returncode != 0 or st.stdout.strip():
+        return False, 'protected: git working tree dirty or has untracked/ignored files', {}
+    sm = _run_git(['submodule', 'status', '--recursive'], cwd=checkout)
+    if not sm or sm.returncode != 0:
+        return False, 'protected: git submodule status failed', {}
+    for line in sm.stdout.splitlines():
+        if not line or line[0] == '-':
+            continue
+        parts = line[1:].split()
+        if line[0] != ' ' or len(parts) < 2:
+            return False, 'protected: git submodule diverged or conflicted', {}
+        sub = checkout / parts[1]
+        if _lstat_mode(sub) is None or sub.is_symlink() or not inside(real(sub), real(checkout)):
+            return False, f'protected: invalid git submodule path ({parts[1]})', {}
+        sst = _run_git(['status', '--porcelain', '--ignored=matching', '--untracked-files=all'], cwd=sub)
+        if not sst or sst.returncode != 0 or sst.stdout.strip():
+            return False, f'protected: git submodule dirty or has ignored files ({parts[1]})', {}
+    return True, '', {
+        'head_sha': head_sha, 'is_linked_worktree': stat.S_ISREG(gmode) and real(git_dir) != real(common_dir),
+        'git_common_dir': str(common_dir),
+    }
+
+
+def _prune_git_worktree(common_dir: str) -> str:
+    if not common_dir or not Path(common_dir).is_dir():
+        return ''
+    res = _run_git(['--git-dir', common_dir, 'worktree', 'prune'], timeout=30)
+    return '' if (res and res.returncode == 0) else f'git worktree prune failed for {common_dir}'
+
+
+def _inspect_task_build_jsons(
+    task_dir: Path, checkout: Path, arm: str, sha12: str, slot_attribution: dict[str, dict],
+) -> tuple[str, bool, set[int], set[str]]:
+    """Inspect builds/<task>/build-*.json and plan.json for unsealed/active refs and item attribution."""
+    item_ids, owners, is_active = set(), set(), False
+    c_keys = {os.path.normpath(str(checkout)), str(real(checkout))}
+
+    def _absorb(rec: dict) -> None:
+        raw = rec.get('item_id')
+        if raw is not None and not isinstance(raw, bool) and str(raw).strip().isdigit() and int(str(raw).strip()) > 0:
+            item_ids.add(int(str(raw).strip()))
+        if isinstance(rec.get('owner'), str) and rec['owner'].strip():
+            owners.add(rec['owner'].strip().lower())
+        inst, slot = str(rec.get('wip_instance') or rec.get('instance') or '').strip(), str(rec.get('slot') or '').strip()
+        if slot and isinstance(sat := slot_attribution.get(f'{inst}:{slot}'), dict):
+            if sat.get('item_id') is not None:
+                item_ids.add(int(sat['item_id']))
+            owners.update(str(o).strip().lower() for o in (sat.get('owners') or ()) if o)
+
+    def _matches(rec: dict, is_arm: bool) -> bool:
+        for k in ('source', 'source_dir', 'repo'):
+            v = rec.get(k)
+            if isinstance(v, str) and v.strip() and (
+                os.path.normpath(v.strip()) in c_keys or str(real(Path(v.strip()))) in c_keys
+            ):
+                return True
+        return is_arm and str(rec.get('revision') or '').strip().lower().startswith(sha12)
+
+    try:
+        entries = sorted(task_dir.iterdir())
+    except OSError as error:
+        return f'protected: unreadable task dir ({error})', False, item_ids, owners
+    for p in entries:
+        is_bj, is_pj = p.name.startswith('build-') and p.name.endswith('.json'), p.name == 'plan.json'
+        if not (is_bj or is_pj):
+            continue
+        try:
+            data = _read_regular_json_file(p)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            return f'protected: unreadable {p.name} ({error})', False, item_ids, owners
+        _absorb(data)
+        if is_bj and _matches(data, p.name == f'build-{arm}.json'):
+            if data.get('sealed') is not True:
+                return f'protected: build-json unsealed ({p.name})', True, item_ids, owners
+            is_active = True
+        elif is_pj and isinstance(data.get('arms'), dict):
+            for av in data['arms'].values():
+                if isinstance(av, dict):
+                    _absorb(av)
+                    if _matches(av, False):
+                        is_active = True
+    return '', is_active, item_ids, owners
+
+
 def _evaluate_wip_container(
     c: ContainerInfo,
     *,
@@ -8523,10 +9075,16 @@ def _evaluate_wip_container(
     wip_liveness_blocks: list[dict] | None = None,
     wip_slot_item_ids: dict[str, list[int]] | None = None,
     active_item_ids: set[int] | frozenset[int] = frozenset(),
+    superseded_inst_info: dict | None = None,
+    now: float,
 ) -> tuple[list[str], set[int]]:
     """Return (protection_reasons, verified_idle_pids) for a WIP container (empty reasons => reclaimable)."""
     reasons: list[str] = []
     idle_pids: set[int] = set()
+    early_reclaim = bool(superseded_inst_info and superseded_inst_info.get('eligible'))
+    early_open = early_reclaim and not bool(superseded_inst_info.get('item_closed'))
+    if superseded_inst_info and superseded_inst_info.get('hard_protect') and superseded_inst_info.get('protect_reason'):
+        reasons.append(str(superseded_inst_info['protect_reason']))
 
     effective_blocks: list[dict] = list(wip_liveness_blocks or ())
     if not effective_blocks and wip_liveness_block_reasons:
@@ -8560,24 +9118,28 @@ def _evaluate_wip_container(
     activity_ts = max(c.created_ts, c.started_ts, c.finished_ts)
     if activity_ts <= 0:
         reasons.append('unparseable_container_timestamp')
-    elif activity_ts >= cutoff:
+    elif not early_reclaim and activity_ts >= cutoff:
         reasons.append('within_grace_window')
+    elif early_open and (age := now - activity_ts) < SUPERSEDED_ITEM_QUIET_SECS:
+        reasons.append(f'protected: container active <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
 
     if c.wip_mount is not None and c.wip_mount.exists():
         bpath = _find_busy_path(c.wip_mount, busy_paths, ignore_pids=idle_pids)
         if bpath is not None:
             reasons.append(f'wip_mount_in_use_by_process:{bpath}')
         if not reasons:
-            if scan_cache is not None and c.wip_mount in scan_cache:
+            if scan_cache is not None and c.wip_mount in scan_cache and not early_reclaim:
                 newest, _alloc, inodes, scan_err = scan_cache[c.wip_mount]
             else:
-                newest, alloc, inodes, scan_err = _scan_tree(c.wip_mount, cutoff, stop_early=True)
-                if scan_cache is not None:
+                newest, alloc, inodes, scan_err = _scan_tree(c.wip_mount, cutoff, stop_early=not early_reclaim)
+                if scan_cache is not None and not early_reclaim:
                     scan_cache[c.wip_mount] = (newest, alloc, inodes, scan_err)
             if scan_err:
                 reasons.append(f'wip_mount_scan_failed:{scan_err}')
-            elif newest >= cutoff:
+            elif not early_reclaim and newest >= cutoff:
                 reasons.append('wip_mount_recently_modified')
+            elif early_open and (age := now - newest) < SUPERSEDED_ITEM_QUIET_SECS:
+                reasons.append(f'protected: slot modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
             if inodes & held_inodes:
                 reasons.append('wip_mount_holds_locked_file')
 
@@ -8593,25 +9155,36 @@ def _evaluate_wip_container(
             if pin_r and pin_r not in reasons:
                 reasons.append(pin_r)
 
-    if c.wip_instance and c.wip_instance in recent_wip_instances:
+    if not early_reclaim and c.wip_instance and c.wip_instance in recent_wip_instances:
         reasons.append(f'recent_wip_slot:{c.wip_instance}')
     if c.wip_instance and c.wip_instance in active_wip_instances:
         reasons.append(f'active_wip_slot:{c.wip_instance}')
 
     builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else None
-    wip_lock_r = _probe_wip_build_locks(builds_dir, c.wip_mount, c.wip_instance, held_inodes, cutoff)
+    wip_lock_r = _probe_wip_build_locks(
+        builds_dir, c.wip_mount, c.wip_instance, held_inodes, cutoff, check_mtime=not early_reclaim,
+    )
     if wip_lock_r:
         reasons.append(wip_lock_r)
 
     slot_tokens = tuple(wip_slots_map.get(c.wip_instance, ())) if c.wip_instance else ()
     check_tokens = tuple(t for t in (c.name, c.wip_instance, f'wip-{c.wip_instance}' if c.wip_instance else '', *slot_tokens) if t)
+    eff_refs = (
+        [r for r in active_refs if r.get('label') != f'wip_slot:recent({c.wip_instance})']
+        if (early_reclaim and c.wip_instance)
+        else active_refs
+    )
     reasons.extend(_active_ref_reasons(
-        active_refs,
+        eff_refs,
         full_path=str(c.wip_mount) if c.wip_mount else '',
         rel_path=f'builds/wip-{c.wip_instance}' if c.wip_instance else '',
         tokens=check_tokens,
         ignore_pids=idle_pids,
     ))
+    if reasons and superseded_inst_info and not early_reclaim:
+        pr = str(superseded_inst_info.get('protect_reason') or '')
+        if pr and pr not in reasons:
+            reasons.append(pr)
     return reasons, idle_pids
 
 
@@ -8849,7 +9422,7 @@ def _deferred_container_reason(
 ) -> str:
     """Defer removing a WIP build root, wip-run layout, or mounted path in the same run its container is removed."""
     cnames: set[str] = set()
-    if wip_instance and kind in ('wip_root', 'wip_run') and deferred_wip_instances:
+    if wip_instance and kind in ('wip_root', 'wip_slot', 'wip_run') and deferred_wip_instances:
         cnames.update(deferred_wip_instances.get(wip_instance) or ())
     if deferred_wip_mounts:
         for src, entries in deferred_wip_mounts.items():
@@ -8905,6 +9478,11 @@ def _plan_host_filesystem(
     wip_liveness_blocks: list[dict] | None = None,
     wip_slot_item_ids: dict[str, list[int]] | None = None,
     active_item_ids: set[int] | frozenset[int] = frozenset(),
+    superseded_slot_eval: dict[tuple[str, str], dict] | None = None,
+    superseded_inst_eval: dict[str, dict] | None = None,
+    clone_refs: tuple | None = None,
+    item_policy: dict | None = None,
+    source_checkout_attribution: dict | None = None,
 ) -> tuple[list[FsCandidate], list[FsCandidate], dict[str, dict], list[str]]:
     """Scan cache_root and classify every filesystem candidate into (reclaimable, kept, placement_current, warnings)."""
     reclaimable: list[FsCandidate] = []
@@ -8930,6 +9508,14 @@ def _plan_host_filesystem(
     host_sparkinfer_revs.update(active_sparkinfer_revs)
     host_pmul_shas.update(current_pmul_shas)
     sealed_commits = _sealed_slot_commits(builds_dir) if _is_real_dir(builds_dir) else {}
+    if clone_refs is None:
+        clone_refs = _collect_clone_base_refs(builds_dir)
+    slot_eval_map = superseded_slot_eval or {}
+    inst_eval_map = superseded_inst_eval or {}
+    src_attr = source_checkout_attribution or {}
+    src_path_attr = src_attr.get('path_attribution') or {}
+    src_task_attr = src_attr.get('task_attribution') or {}
+    src_slot_attr = src_attr.get('slot_attribution') or {}
 
     partial_block_reason = ''
     if unknown_partial_procs:
@@ -9169,40 +9755,67 @@ def _plan_host_filesystem(
         kind: str,
         *,
         wip_instance: str = '',
+        slot_name: str = '',
         check_pmul: bool = False,
+        sup_info: dict | None = None,
     ) -> FsCandidate:
         rel = entry.relative_to(real_root).as_posix()
         meta: dict = {}
         if wip_instance:
             meta['wip_instance'] = wip_instance
+        if slot_name:
+            meta['slot'] = slot_name
+        early_reclaim = bool(sup_info and sup_info.get('eligible'))
         cand = FsCandidate(path=entry, rel=rel, kind=kind, inode_id=_entry_inode(entry), meta=meta)
         cont_err = _containment_error(entry, real_root, allow_multihost_roots=True)
         if cont_err:
             cand.reasons.append(cont_err)
             return cand
+        if sup_info and (sup_info.get('hard_protect') or (kind == 'wip_slot' and not early_reclaim)) and sup_info.get('protect_reason'):
+            cand.reasons.append(str(sup_info['protect_reason']))
+        if kind == 'wip_root' and wip_instance:
+            cb_r = _root_clone_base_reason(builds_dir, wip_instance, wip_slots_map, clone_refs)
+            if cb_r and cb_r not in cand.reasons:
+                cand.reasons.append(cb_r)
+        elif kind == 'wip_slot' and slot_name:
+            cb_r = _clone_base_reason(wip_instance, slot_name, clone_refs)
+            if cb_r and cb_r not in cand.reasons:
+                cand.reasons.append(cb_r)
         if partial_block_reason:
             cand.reasons.append(partial_block_reason)
         if effective_blocks and (
-            kind in ('wip_root', 'wip_run') or (kind == 'build' and entry.name == 'wip')
+            kind in ('wip_root', 'wip_slot', 'wip_run') or (kind == 'build' and entry.name == 'wip')
         ):
-            scoped_blocks = _wip_liveness_blocks_for_instance(
-                wip_instance,
-                effective_blocks,
-                wip_slot_item_ids=wip_slot_item_ids,
-                active_item_ids=active_item_ids,
-            )
+            if kind == 'wip_slot' and not wip_instance:
+                s_iid = sup_info.get('item_id') if isinstance(sup_info, dict) else None
+                slot_scope_map = {f'__slot__:{slot_name}': [int(s_iid)]} if s_iid is not None else {}
+                scoped_blocks = _wip_liveness_blocks_for_instance(
+                    f'__slot__:{slot_name}',
+                    effective_blocks,
+                    wip_slot_item_ids=slot_scope_map,
+                    active_item_ids=active_item_ids,
+                )
+            else:
+                scoped_blocks = _wip_liveness_blocks_for_instance(
+                    wip_instance,
+                    effective_blocks,
+                    wip_slot_item_ids=wip_slot_item_ids,
+                    active_item_ids=active_item_ids,
+                )
             if scoped_blocks:
                 cand.reasons.extend(scoped_blocks)
         pin_r = _pin_reason_for_path(entry, pins)
         if pin_r:
             cand.reasons.append(pin_r)
         if wip_instance:
-            if wip_instance in recent_wip_instances:
+            if not early_reclaim and wip_instance in recent_wip_instances:
                 cand.reasons.append(f'recent_wip_slot:{wip_instance}')
-            if wip_instance in active_wip_instances:
+            if kind != 'wip_slot' and wip_instance in active_wip_instances:
                 cand.reasons.append(f'active_wip_slot:{wip_instance}')
             if entry in reclaimable_wip_mounts:
                 cand.meta['mounted_by_reclaimable_wip_containers'] = list(reclaimable_wip_mounts[entry])
+        if kind == 'wip_slot' and sup_info and sup_info.get('slot_active_reason'):
+            cand.reasons.append(str(sup_info['slot_active_reason']))
         defer_r = _deferred_container_reason(
             entry, kind, wip_instance, deferred_wip_instances, deferred_wip_mounts,
             broad_roots=broad_roots,
@@ -9219,21 +9832,39 @@ def _plan_host_filesystem(
             flock_r = _probe_cpu_gate_locks_path(entry, kind, held_inodes)
             if flock_r:
                 cand.reasons.append(flock_r)
-        if kind in ('wip_root', 'wip_run', 'wip_helper'):
-            wip_root_for_lock = entry if kind == 'wip_root' else (
-                (builds_dir / f'wip-{wip_instance}') if wip_instance else None
+        if kind in ('wip_root', 'wip_slot', 'wip_run', 'wip_helper'):
+            wip_root_for_lock = (
+                entry if kind == 'wip_root' else (
+                    entry.parent.parent if kind == 'wip_slot' else (
+                        (builds_dir / f'wip-{wip_instance}') if wip_instance else None
+                    )
+                )
             )
-            wip_lock_r = _probe_wip_build_locks(builds_dir, wip_root_for_lock, wip_instance, held_inodes, cutoff)
+            wip_lock_r = _probe_wip_build_locks(
+                builds_dir, wip_root_for_lock, wip_instance, held_inodes, cutoff,
+                slot_name=slot_name, check_mtime=not early_reclaim,
+            )
             if wip_lock_r:
                 cand.reasons.append(wip_lock_r)
         slot_tokens = tuple(wip_slots_map.get(wip_instance, ())) if wip_instance else ()
         if kind == 'cpu_gate':
             task_slug = entry.parent.parent.name if entry.parent.parent != builds_dir else ''
             toks = tuple(t for t in (task_slug,) if t and t != 'tmp')
+        elif kind == 'wip_slot':
+            toks = tuple(t for t in (slot_name, f'{wip_instance}:{slot_name}' if wip_instance else '') if t and t != 'tmp')
         else:
             toks = tuple(t for t in (entry.name, wip_instance, *slot_tokens) if t and t != 'tmp')
+        if kind == 'wip_slot' and wip_instance:
+            eff_refs = [
+                r for r in active_refs
+                if r.get('label') not in (f'wip_slot:recent({wip_instance})', f'wip_slot:active({wip_instance})')
+            ]
+        elif early_reclaim and wip_instance:
+            eff_refs = [r for r in active_refs if r.get('label') != f'wip_slot:recent({wip_instance})']
+        else:
+            eff_refs = active_refs
         cand.reasons.extend(_active_ref_reasons(
-            active_refs, full_path=str(entry), rel_path=rel, tokens=toks,
+            eff_refs, full_path=str(entry), rel_path=rel, tokens=toks,
             ignore_pids=ignore_busy_pids,
         ))
         if check_pmul and not cand.reasons:
@@ -9241,24 +9872,135 @@ def _plan_host_filesystem(
             if pmul_r:
                 cand.reasons.append(pmul_r)
         if cand.reasons:
+            if sup_info and not early_reclaim:
+                pr = str(sup_info.get('protect_reason') or '')
+                if pr and pr not in cand.reasons:
+                    cand.reasons.append(pr)
             try:
                 cand.newest = os.lstat(entry).st_mtime
             except OSError:
                 pass
             return cand
-        if scan_cache is not None and entry in scan_cache:
+        if scan_cache is not None and entry in scan_cache and not early_reclaim:
             newest, alloc, inodes, scan_err = scan_cache[entry]
         else:
-            newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True)
-            if scan_cache is not None:
+            newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=not early_reclaim)
+            if scan_cache is not None and not early_reclaim:
                 scan_cache[entry] = (newest, alloc, inodes, scan_err)
         cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
         if scan_err:
             cand.reasons.append(scan_err)
-        elif newest >= cutoff:
+        elif not early_reclaim and newest >= cutoff:
             cand.reasons.append('within_grace_window')
+        elif early_reclaim and sup_info and not sup_info.get('item_closed') and (age := now - newest) < SUPERSEDED_ITEM_QUIET_SECS:
+            cand.reasons.append(f'protected: slot modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
         if inodes & held_inodes:
             cand.reasons.append('holds_locked_file')
+        if cand.reasons:
+            if sup_info and not early_reclaim:
+                pr = str(sup_info.get('protect_reason') or '')
+                if pr and pr not in cand.reasons:
+                    cand.reasons.append(pr)
+        elif early_reclaim and sup_info:
+            cand.reason = str(sup_info.get('reason') or 'superseded')
+            cand.meta['early_reclaim'] = True
+            cand.meta['item_closed'] = bool(sup_info.get('item_closed'))
+            if sup_info.get('succ_slot'):
+                cand.meta['superseded_by'] = {
+                    'wip_instance': sup_info.get('succ_inst', ''),
+                    'slot': sup_info['succ_slot'],
+                    'revision': sup_info.get('succ_rev'),
+                }
+        return cand
+
+    def _eval_superseded_slots_in(root_dir: Path, inst_key: str) -> None:
+        slots_dir = root_dir / 'slots'
+        if not (_is_real_dir(slots_dir) and slot_eval_map):
+            return
+        for (s_inst, s_name), ev in sorted(slot_eval_map.items()):
+            if s_inst != inst_key:
+                continue
+            slot_dir = slots_dir / s_name
+            sm = _lstat_mode(slot_dir)
+            if sm is not None and not stat.S_ISLNK(sm) and stat.S_ISDIR(sm):
+                scand = eval_fs_candidate(slot_dir, 'wip_slot', wip_instance=inst_key, slot_name=s_name, sup_info=ev)
+                (kept if scand.reasons else reclaimable).append(scand)
+
+    def _eval_source_checkout(task_dir: Path, checkout: Path, arm: str, sha12: str) -> FsCandidate:
+        rel = checkout.relative_to(real_root).as_posix()
+        cand = FsCandidate(path=checkout, rel=rel, kind='source_checkout', inode_id=_entry_inode(checkout),
+                           meta={'arm': arm, 'sha12': sha12, 'task': task_dir.name})
+        if cont_err := _containment_error(checkout, real_root, allow_multihost_roots=True):
+            cand.reasons.append(cont_err)
+            return cand
+        for reason in (
+            partial_block_reason,
+            _pin_reason_for_path(checkout, pins),
+            _deferred_container_reason(checkout, 'source_checkout', '', deferred_wip_instances, deferred_wip_mounts, broad_roots=broad_roots),
+            _mount_protection_reason(checkout, filtered_mounts, broad_roots=broad_roots),
+            _probe_cpu_gate_locks_path(task_dir, 'build', held_inodes),
+        ):
+            if reason:
+                cand.reasons.append(reason)
+        if bpath := _find_busy_path(checkout, busy_paths, ignore_pids=ignore_busy_pids):
+            cand.reasons.append(f'in_use_by_process:{bpath}')
+        cand.reasons.extend(_active_ref_reasons(active_refs, full_path=str(checkout), rel_path=rel, tokens=(checkout.name, sha12), ignore_pids=ignore_busy_pids))
+        live_refs = [r for r in active_refs if not str(r.get('label') or '').startswith(('active_item:', 'active_review:', 'active_merge:', 'wip_slot:recent('))]
+        for tr in _active_ref_reasons(live_refs, full_path=str(task_dir), rel_path=task_dir.relative_to(real_root).as_posix(), tokens=(task_dir.name,), ignore_pids=ignore_busy_pids):
+            if tr not in cand.reasons:
+                cand.reasons.append(tr)
+        bj_block, bj_active, bj_items, bj_owners = _inspect_task_build_jsons(task_dir, checkout, arm, sha12, src_slot_attr)
+        if bj_block:
+            cand.reasons.append(bj_block)
+        exact_items, task_items, owners = set(), set(bj_items), set(bj_owners)
+        for src_map, keys, bucket in (
+            (src_path_attr, (os.path.normpath(str(checkout)), str(real(checkout))), exact_items),
+            (src_task_attr, (task_dir.name, os.path.normpath(str(task_dir)), str(real(task_dir))), task_items),
+        ):
+            for k in keys:
+                if isinstance(a := src_map.get(k), dict):
+                    bucket.update(int(x) for x in (a.get('item_ids') or ()) if str(x).strip().isdigit())
+                    owners.update(str(o).strip().lower() for o in (a.get('owners') or ()) if o)
+        resolved = exact_items or task_items
+        item_id, item_state = None, ''
+        if len(resolved) != 1:
+            cand.reasons.append('protected: no item_id' if not resolved else f'protected: ambiguous item_id ({",".join(str(x) for x in sorted(resolved))})')
+        else:
+            item_id = next(iter(resolved))
+            cand.meta['item_id'] = item_id
+            if effective_blocks:
+                cand.reasons.extend(_wip_liveness_blocks_for_instance(
+                    f'__src__:{rel}', effective_blocks, wip_slot_item_ids={f'__src__:{rel}': [item_id]}, active_item_ids=active_item_ids,
+                ))
+            ok_pol, item_state, pol_r, _ = _evaluate_simple_item_policy(item_id, owners, item_policy or {}, now)
+            if not ok_pol:
+                cand.reasons.append(pol_r)
+            elif bj_active and item_state != 'closed':
+                cand.reasons.append('protected: active build-json target')
+        git_ok, git_r, git_info = _inspect_commit_scoped_source_checkout(checkout, sha12)
+        if not git_ok:
+            cand.reasons.append(git_r)
+        else:
+            cand.meta.update(git_info)
+            if head_sha := str(git_info.get('head_sha') or ''):
+                cand.reasons.extend(r for r in _active_ref_reasons(active_refs, tokens=(head_sha,), ignore_pids=ignore_busy_pids) if r not in cand.reasons)
+        if cand.reasons:
+            try:
+                cand.newest = os.lstat(checkout).st_mtime
+            except OSError:
+                pass
+            return cand
+        newest, alloc, inodes, scan_err = _scan_tree(checkout, cutoff, stop_early=False)
+        cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
+        if scan_err:
+            cand.reasons.append(scan_err)
+        elif item_state != 'closed' and (age := now - newest) < SUPERSEDED_ITEM_QUIET_SECS:
+            cand.reasons.append(f'protected: source checkout modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
+        if inodes & held_inodes:
+            cand.reasons.append('holds_locked_file')
+        if not cand.reasons:
+            cand.reason = f'source_checkout, item={item_id} {item_state}'
+            cand.meta.update(early_reclaim=True, item_closed=(item_state == 'closed'))
         return cand
 
     # 3. Scan builds/* (wip-*, dev-targets/*, general builds/* + nested cpu-gate scratch).
@@ -9284,14 +10026,20 @@ def _plan_host_filesystem(
                     cand = eval_fs_candidate(dt_child, 'cargo_target')
                     (kept if cand.reasons else reclaimable).append(cand)
                 continue
+            if entry.name == 'wip' and stat.S_ISDIR(mode):
+                _eval_superseded_slots_in(entry, '')
+                continue
             if entry.name in PROTECTED_BUILD_STORES:
                 continue
             if _is_wip_instance_lock_file(entry.name):
                 continue
             if entry.name.startswith('wip-'):
                 inst = _wip_instance_from_build_name(entry.name)
-                cand = eval_fs_candidate(entry, 'wip_root', wip_instance=inst)
+                inst_info = inst_eval_map.get(inst)
+                cand = eval_fs_candidate(entry, 'wip_root', wip_instance=inst, sup_info=inst_info)
                 (kept if cand.reasons else reclaimable).append(cand)
+                if cand.reasons and inst_info and inst_info.get('has_surviving_registered') and not inst_info.get('has_unregistered'):
+                    _eval_superseded_slots_in(entry, inst)
                 continue
             cand = eval_fs_candidate(entry, 'build', check_pmul=True)
             if not cand.reasons:
@@ -9314,6 +10062,20 @@ def _plan_host_filesystem(
                             continue
                         sc_cand = eval_fs_candidate(scratch, 'cpu_gate')
                         (kept if sc_cand.reasons else reclaimable).append(sc_cand)
+                if item_policy is not None:
+                    try:
+                        task_children = sorted(entry.iterdir())
+                    except OSError:
+                        task_children = []
+                    for child in task_children:
+                        m_src = COMMIT_SCOPED_SOURCE_RE.fullmatch(child.name)
+                        if not m_src:
+                            continue
+                        cmode = _lstat_mode(child)
+                        if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
+                            continue
+                        src_cand = _eval_source_checkout(entry, child, m_src.group(1), m_src.group(2))
+                        (kept if src_cand.reasons else reclaimable).append(src_cand)
 
     # 4. Scan wip-run/** staged layouts.
     wip_run = real_root / 'wip-run'
@@ -9321,7 +10083,7 @@ def _plan_host_filesystem(
         for layout in layouts(wip_run):
             rel_parts = layout.relative_to(wip_run).parts
             inst = rel_parts[0] if len(rel_parts) >= 2 else ''
-            cand = eval_fs_candidate(layout, 'wip_run', wip_instance=inst)
+            cand = eval_fs_candidate(layout, 'wip_run', wip_instance=inst, sup_info=inst_eval_map.get(inst))
             (kept if cand.reasons else reclaimable).append(cand)
 
     # 5. Scan targets/*, cargo-targets/*, cargo-target/*.
@@ -9366,7 +10128,7 @@ def _plan_host_filesystem(
         if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
             continue
         inst = _wip_instance_from_build_name(child.name)
-        cand = eval_fs_candidate(child, 'wip_helper', wip_instance=inst)
+        cand = eval_fs_candidate(child, 'wip_helper', wip_instance=inst, sup_info=inst_eval_map.get(inst))
         (kept if cand.reasons else reclaimable).append(cand)
 
     return reclaimable, kept, placement_current, warnings
@@ -9801,6 +10563,11 @@ def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map:
     if cand.kind == 'cpu_gate':
         task_slug = cand.path.parent.parent.name if cand.path.parent.parent != builds_dir else ''
         return tuple(t for t in (task_slug,) if t and t != 'tmp')
+    if cand.kind == 'wip_slot':
+        slot_name = str(cand.meta.get('slot') or cand.path.name)
+        return tuple(t for t in (slot_name, f'{wip_inst}:{slot_name}' if wip_inst else '') if t and t != 'tmp')
+    if cand.kind == 'source_checkout':
+        return tuple(t for t in (cand.path.name, str(cand.meta.get('sha12') or ''), str(cand.meta.get('head_sha') or '')) if t)
     return tuple(t for t in (cand.path.name, wip_inst, f'wip-{wip_inst}' if wip_inst else '', *slot_tokens) if t and t != 'tmp')
 
 
@@ -9900,6 +10667,11 @@ def run_host_agent(payload: dict) -> dict:
     recent_wip_instances = set(payload.get('recent_wip_instances') or [])
     active_wip_instances = set(payload.get('active_wip_instances') or [])
     wip_slots_map = dict(payload.get('wip_slots_map') or {})
+    superseded_wip_slots = list(payload.get('superseded_wip_slots') or [])
+    raw_item_policy = payload.get('item_policy')
+    item_policy: dict | None = dict(raw_item_policy) if isinstance(raw_item_policy, dict) else None
+    raw_src_attr = payload.get('source_checkout_attribution')
+    source_checkout_attribution: dict | None = dict(raw_src_attr) if isinstance(raw_src_attr, dict) else None
     active_refs = list(payload.get('active_refs') or [])
     active_sparkinfer_revs = {str(r).lower() for r in (payload.get('active_sparkinfer_revs') or []) if r}
     current_pmul_shas = {str(k).lower(): str(v) for k, v in (payload.get('current_pmul_shas') or {}).items()}
@@ -10041,8 +10813,19 @@ def run_host_agent(payload: dict) -> dict:
                             if blk['reason'] not in wip_liveness_block_reasons:
                                 wip_liveness_block_reasons.append(blk['reason'])
 
-    combined_active_refs = active_refs + remote_script_refs + local_driver_refs
     held_inodes = held_lock_inodes()
+    host_builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else (cache_root / 'builds')
+    wip_cards_lock_refs, wip_cards_lock_err = _scan_active_wip_cards_locks(host_builds_dir, held_inodes)
+    combined_active_refs = active_refs + remote_script_refs + local_driver_refs + wip_cards_lock_refs
+    clone_refs = _collect_clone_base_refs(host_builds_dir)
+    sup_slot_eval, sup_inst_eval = _evaluate_host_superseded_state(
+        host_builds_dir,
+        superseded_wip_slots,
+        wip_slots_map,
+        clone_refs,
+        extra_block_reason=wip_cards_lock_err,
+        now=now,
+    )
     has_running_wip = any(c.is_wip and c.running for c in containers)
     gpu_pids = _gpu_compute_pids(nvidia_smi_bin=nvidia_smi_bin) if has_running_wip else set()
 
@@ -10092,6 +10875,7 @@ def run_host_agent(payload: dict) -> dict:
                 })
             continue
 
+        c_sup_info = sup_inst_eval.get(c.wip_instance) if c.wip_instance else None
         c_reasons, c_idle_pids = _evaluate_wip_container(
             c,
             cutoff=cutoff,
@@ -10111,6 +10895,8 @@ def run_host_agent(payload: dict) -> dict:
             wip_liveness_blocks=wip_liveness_blocks,
             wip_slot_item_ids=wip_slot_item_ids,
             active_item_ids=active_item_ids,
+            superseded_inst_info=c_sup_info,
+            now=now,
         )
         activity_ts = max(c.created_ts, c.started_ts, c.finished_ts)
         age_hours = round(max(0.0, (now - activity_ts) / 3600.0), 2) if activity_ts > 0 else 0.0
@@ -10134,7 +10920,13 @@ def run_host_agent(payload: dict) -> dict:
             for src, _dst in c.mounts:
                 surviving_mounts.append((src, c.name, c_active))
         else:
-            entry['reason'] = 'verified_idle_sleep_wip_container' if c.running else 'exited_wip_container_idle'
+            base_c_reason = 'verified_idle_sleep_wip_container' if c.running else 'exited_wip_container_idle'
+            if c_sup_info and c_sup_info.get('eligible'):
+                entry['reason'] = f'{c_sup_info["reason"]} ({base_c_reason})'
+                entry['early_reclaim'] = True
+                entry['item_closed'] = bool(c_sup_info.get('item_closed'))
+            else:
+                entry['reason'] = base_c_reason
             reclaimable_containers.append(entry)
             reclaimable_idle_pids.update(c_idle_pids)
             if c.wip_instance:
@@ -10194,6 +10986,11 @@ def run_host_agent(payload: dict) -> dict:
                     wip_liveness_blocks=wip_liveness_blocks,
                     wip_slot_item_ids=wip_slot_item_ids,
                     active_item_ids=active_item_ids,
+                    superseded_slot_eval=sup_slot_eval,
+                    superseded_inst_eval=sup_inst_eval,
+                    clone_refs=clone_refs,
+                    item_policy=item_policy,
+                    source_checkout_attribution=source_checkout_attribution,
                 )
             except LivenessError as error:
                 return {
@@ -10253,7 +11050,7 @@ def run_host_agent(payload: dict) -> dict:
                 'rel': c.rel,
                 'bytes': c.allocated,
                 'age_hours': round(max(0.0, (now - c.newest) / 3600.0), 2) if c.newest > 0 else 0.0,
-                'reason': 'idle_unreferenced',
+                'reason': c.reason,
                 'meta': c.meta,
             }
             if c.inode_id is not None:
@@ -10536,11 +11333,29 @@ def run_host_agent(payload: dict) -> dict:
                     recheck_reasons.append(top_reason)
                 else:
                     recheck_idle_pids = top_pids
+            is_c_early = bool(entry.get('early_reclaim'))
+            is_c_closed = bool(entry.get('item_closed'))
+            re_builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else None
+            if is_c_early and fresh_match.wip_instance and re_builds_dir is not None:
+                fresh_clones = _collect_clone_base_refs(re_builds_dir)
+                _, fresh_wc_err = _scan_active_wip_cards_locks(re_builds_dir, held_lock_inodes())
+                _, fresh_inst_eval = _evaluate_host_superseded_state(
+                    re_builds_dir, superseded_wip_slots, wip_slots_map, fresh_clones,
+                    extra_block_reason=fresh_wc_err, now=now,
+                )
+                fi = fresh_inst_eval.get(fresh_match.wip_instance)
+                if not fi or not fi.get('eligible'):
+                    recheck_reasons.append(str((fi or {}).get('protect_reason') or 'superseded_no_longer_eligible'))
+                    is_c_early = False
+                else:
+                    is_c_closed = bool(fi.get('item_closed'))
             activity_ts = max(fresh_match.created_ts, fresh_match.started_ts, fresh_match.finished_ts)
             if activity_ts <= 0:
                 recheck_reasons.append('unparseable_container_timestamp')
-            elif activity_ts >= cutoff:
+            elif not is_c_early and activity_ts >= cutoff:
                 recheck_reasons.append('within_grace_window')
+            elif is_c_early and not is_c_closed and (age := now - activity_ts) < SUPERSEDED_ITEM_QUIET_SECS:
+                recheck_reasons.append(f'protected: container active <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
 
             slot_tokens = tuple(wip_slots_map.get(fresh_match.wip_instance, ())) if fresh_match.wip_instance else ()
             c_tokens = tuple(t for t in (
@@ -10564,11 +11379,15 @@ def run_host_agent(payload: dict) -> dict:
                 recheck_reasons.append(proc_busy)
 
             if not recheck_reasons and fresh_match.wip_mount is not None and fresh_match.wip_mount.exists():
-                re_newest, _, re_inodes, re_err = _scan_tree(fresh_match.wip_mount, cutoff, stop_early=True)
+                re_newest, _, re_inodes, re_err = _scan_tree(
+                    fresh_match.wip_mount, cutoff, stop_early=not is_c_early,
+                )
                 if re_err:
                     recheck_reasons.append(f'wip_mount_scan_failed:{re_err}')
-                elif re_newest >= cutoff:
+                elif not is_c_early and re_newest >= cutoff:
                     recheck_reasons.append('wip_mount_recently_modified')
+                elif is_c_early and not is_c_closed and (age := now - re_newest) < SUPERSEDED_ITEM_QUIET_SECS:
+                    recheck_reasons.append(f'protected: slot modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)')
                 if re_inodes & held_lock_inodes():
                     recheck_reasons.append('wip_mount_holds_locked_file')
 
@@ -10583,9 +11402,9 @@ def run_host_agent(payload: dict) -> dict:
                     pin_r = _pin_reason_for_rel(rel, pins)
                     if pin_r and pin_r not in recheck_reasons:
                         recheck_reasons.append(pin_r)
-            re_builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else None
             wip_lock_r = _probe_wip_build_locks(
                 re_builds_dir, fresh_match.wip_mount, fresh_match.wip_instance, held_lock_inodes(), cutoff,
+                check_mtime=not is_c_early,
             )
             if wip_lock_r:
                 recheck_reasons.append(wip_lock_r)
@@ -10706,9 +11525,20 @@ def run_host_agent(payload: dict) -> dict:
                 unreadable_user_procs=unknown_partial_procs,
             )
         local_driver_refs = scan_live_driver_refs()
-        combined_active_refs = active_refs + remote_script_refs + local_driver_refs
-        phase2_active_refs = combined_active_refs + post_container_refs
         held_inodes = held_lock_inodes()
+        host_builds_dir = (real(cache_root) / 'builds') if cache_root.exists() else (cache_root / 'builds')
+        wip_cards_lock_refs, wip_cards_lock_err = _scan_active_wip_cards_locks(host_builds_dir, held_inodes)
+        combined_active_refs = active_refs + remote_script_refs + local_driver_refs + wip_cards_lock_refs
+        phase2_active_refs = combined_active_refs + post_container_refs
+        clone_refs = _collect_clone_base_refs(host_builds_dir)
+        sup_slot_eval, sup_inst_eval = _evaluate_host_superseded_state(
+            host_builds_dir,
+            superseded_wip_slots,
+            wip_slots_map,
+            clone_refs,
+            extra_block_reason=wip_cards_lock_err,
+            now=now,
+        )
         try:
             pins = load_host_pins(cache_root, now_dt, coordinator_pins)
         except (PinError, OSError) as error:
@@ -10745,6 +11575,11 @@ def run_host_agent(payload: dict) -> dict:
                     wip_liveness_blocks=wip_liveness_blocks,
                     wip_slot_item_ids=wip_slot_item_ids,
                     active_item_ids=active_item_ids,
+                    superseded_slot_eval=sup_slot_eval,
+                    superseded_inst_eval=sup_inst_eval,
+                    clone_refs=clone_refs,
+                    item_policy=item_policy,
+                    source_checkout_attribution=source_checkout_attribution,
                 )
             except LivenessError as error:
                 return _abort_result(f'liveness_metadata_error before fs phase: {error}')
@@ -10882,10 +11717,11 @@ def run_host_agent(payload: dict) -> dict:
                             continue
 
                         # I3 + N1: Descriptor-bound scan_fd with created lock inodes & parent mtime compensation!
+                        is_early_reclaim = bool(cand.meta.get('early_reclaim'))
                         fresh_cand = Candidate(cand.path, cand.kind)
                         scan_fd(
                             fresh_cand, cutoff, target_fd=target_fd, target_stat=target_stat,
-                            stop_early=True, ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes,
+                            stop_early=not is_early_reclaim, ignore_inodes=created_inodes, adjusted_mtimes=adjusted_mtimes,
                         )
                         own_lock_inodes = {os.fstat(fd).st_ino for fd in lock_fds}
                         if fresh_cand.reason:
@@ -10894,10 +11730,25 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': cand.allocated, 'reasons': [f'rechecked:{fresh_cand.reason}'], 'meta': cand.meta,
                             })
                             continue
-                        if fresh_cand.newest >= cutoff:
+                        if not is_early_reclaim and fresh_cand.newest >= cutoff:
                             kept_out.append({
                                 'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
                                 'bytes': cand.allocated, 'reasons': ['rechecked:used_again'], 'meta': cand.meta,
+                            })
+                            continue
+                        if is_early_reclaim and cand.newest > 0 and fresh_cand.newest > cand.newest:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': ['rechecked:modified_since_plan'], 'meta': cand.meta,
+                            })
+                            continue
+                        if is_early_reclaim and not cand.meta.get('item_closed') and (age := now - fresh_cand.newest) < SUPERSEDED_ITEM_QUIET_SECS:
+                            lbl = 'source checkout' if cand.kind == 'source_checkout' else 'slot'
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated,
+                                'reasons': [f'rechecked:protected: {lbl} modified <12h ago ({max(0.0, age) / 3600.0:.1f}h)'],
+                                'meta': cand.meta,
                             })
                             continue
                         if (fresh_cand.inodes & held_lock_inodes()) - own_lock_inodes:
@@ -10906,7 +11757,7 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': cand.allocated, 'reasons': ['rechecked:holds_locked_file'], 'meta': cand.meta,
                             })
                             continue
-                        if cand.kind == 'wip_root':
+                        if cand.kind == 'wip_root' and not is_early_reclaim:
                             wip_lock_recent = False
                             for lfd in lock_fds:
                                 try:
@@ -10922,6 +11773,48 @@ def run_host_agent(payload: dict) -> dict:
                                     'bytes': cand.allocated, 'reasons': ['rechecked:wip_lock_within_grace_window'], 'meta': cand.meta,
                                 })
                                 continue
+
+                        # Re-verify clone-base, sealed-successor, and git-checkout invariants right before removal.
+                        re_extra_reason = ''
+                        if cand.kind in ('wip_root', 'wip_slot', 'wip_run', 'wip_helper'):
+                            fresh_clones = _collect_clone_base_refs(builds_dir)
+                            c_inst = str(cand.meta.get('wip_instance') or '')
+                            c_slot = str(cand.meta.get('slot') or '')
+                            if cand.kind == 'wip_slot':
+                                re_extra_reason = _clone_base_reason(c_inst, c_slot, fresh_clones)
+                            elif c_inst:
+                                re_extra_reason = _root_clone_base_reason(builds_dir, c_inst, wip_slots_map, fresh_clones)
+                            if not re_extra_reason and is_early_reclaim:
+                                _, fresh_wc_err = _scan_active_wip_cards_locks(builds_dir, held_lock_inodes())
+                                fresh_se, fresh_ie = _evaluate_host_superseded_state(
+                                    builds_dir, superseded_wip_slots, wip_slots_map, fresh_clones,
+                                    extra_block_reason=fresh_wc_err, now=now,
+                                )
+                                ev_now = fresh_se.get((c_inst, c_slot)) if cand.kind == 'wip_slot' else fresh_ie.get(c_inst)
+                                if not ev_now or not ev_now.get('eligible'):
+                                    re_extra_reason = str((ev_now or {}).get('protect_reason') or 'superseded_no_longer_eligible')
+                        elif cand.kind == 'source_checkout':
+                            c_arm = str(cand.meta.get('arm') or '')
+                            c_sha12 = str(cand.meta.get('sha12') or '')
+                            git_ok, git_r, fresh_git = _inspect_commit_scoped_source_checkout(cand.path, c_sha12)
+                            if not git_ok:
+                                re_extra_reason = git_r
+                            else:
+                                cand.meta.update(fresh_git)
+                                src_slot_attr = (source_checkout_attribution or {}).get('slot_attribution') or {}
+                                bj_r, bj_active, _, _ = _inspect_task_build_jsons(
+                                    cand.path.parent, cand.path, c_arm, c_sha12, src_slot_attr,
+                                )
+                                if bj_r:
+                                    re_extra_reason = bj_r
+                                elif bj_active and not cand.meta.get('item_closed'):
+                                    re_extra_reason = 'protected: active build-json target'
+                        if re_extra_reason:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated, 'reasons': [f'rechecked:{re_extra_reason}'], 'meta': cand.meta,
+                            })
+                            continue
 
                         cur_entry = os.lstat(child_name, dir_fd=parent_fd)
                         if not _same_inode(cur_entry, target_stat):
@@ -10945,7 +11838,7 @@ def run_host_agent(payload: dict) -> dict:
                             'rel': cand.rel,
                             'bytes': cand.allocated,
                             'inode': {'dev': target_stat.st_dev, 'ino': target_stat.st_ino},
-                            'reason': 'idle_unreferenced',
+                            'reason': cand.reason,
                         }
                         try:
                             _write_host_audit(intent_row)
@@ -10976,7 +11869,7 @@ def run_host_agent(payload: dict) -> dict:
                             'target': str(cand.path),
                             'rel': cand.rel,
                             'bytes': cand.allocated,
-                            'reason': 'idle_unreferenced',
+                            'reason': cand.reason,
                             'result': del_status,
                         }
                         if del_error:
@@ -10991,12 +11884,20 @@ def run_host_agent(payload: dict) -> dict:
                             reclaimed_alloc += cand.allocated
                             if cand.kind == 'wip_run':
                                 emptied_wip_inodes.update(ancestor_inodes)
+                            if (
+                                cand.kind == 'source_checkout'
+                                and cand.meta.get('is_linked_worktree')
+                                and cand.meta.get('git_common_dir')
+                            ):
+                                prune_err = _prune_git_worktree(str(cand.meta['git_common_dir']))
+                                if prune_err:
+                                    warnings.append(prune_err)
                             removed.append({
                                 'kind': cand.kind,
                                 'target': str(cand.path),
                                 'rel': cand.rel,
                                 'bytes': cand.allocated,
-                                'reason': 'idle_unreferenced',
+                                'reason': cand.reason,
                                 'meta': cand.meta,
                                 'result': 'removed',
                             })

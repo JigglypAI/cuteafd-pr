@@ -10773,3 +10773,875 @@ def test_broad_mount_on_reclaimable_wip_container_does_not_defer_unrelated_build
     assert (unrelated_dead_2 / 'target/z.rlib').exists()
     kept_apply_run = {k.get('rel'): k['reason_keys'] for k in apply_run['kept']}
     assert 'container_removed_this_run_defer_root' in kept_apply_run['builds/unrelated-dead-defer-run']
+
+
+# ------------------------- Item #834 (Review #3045 Simple Rule) Tests -------------------------
+
+
+def _upgrade_db_for_834(db_path: Path) -> None:
+    """Add production PeerSwarm columns (`jobs.item_id/finished_at/last_checked_at`, `items.owner_peer`)."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        jcols = {r[1] for r in conn.execute('PRAGMA table_info(jobs)').fetchall()}
+        for col, ddl in (
+            ('item_id', 'INTEGER'),
+            ('finished_at', 'TEXT'),
+            ('last_checked_at', 'TEXT'),
+        ):
+            if col not in jcols:
+                conn.execute(f'ALTER TABLE jobs ADD COLUMN {col} {ddl}')
+        icols = {r[1] for r in conn.execute('PRAGMA table_info(items)').fetchall()}
+        if 'owner_peer' not in icols:
+            conn.execute('ALTER TABLE items ADD COLUMN owner_peer TEXT')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _make_sealed_wip_slot(
+    cache_root: Path,
+    instance: str,
+    slot: str,
+    *,
+    revision: str,
+    roles: tuple[str, ...] = ('coordinator',),
+    age: float = FRESH_TS,
+    cloned_from: str | None = None,
+    corrupt_fingerprint: bool = False,
+    omit_seal: bool = False,
+) -> Path:
+    """Create a realistic sealed WIP slot tree (META.json, SHA-256 FINGERPRINT, revision, manifests)."""
+    root_dir = cache_root / 'builds' / (f'wip-{instance}' if instance else 'wip')
+    slot_dir = root_dir / 'slots' / slot
+    for role in roles:
+        rdir = slot_dir / role
+        ws = rdir / 'workspace'
+        art = ws / '.cuteafd-wip'
+        art.mkdir(parents=True, exist_ok=True)
+        (ws / '.cuteafd-source-revision').write_text(revision + '\n', encoding='utf-8')
+        blob = art / 'libcuteafd_native.so'
+        blob.write_bytes(b'\x7fELF' + b'\x00' * 128)
+        src_sums = rdir / 'SOURCE_SHA256SUMS'
+        src_sums.write_text(f'{hashlib.sha256((revision + chr(10)).encode()).hexdigest()}  ./.cuteafd-source-revision\n', encoding='utf-8')
+        art_sums = art / 'ARTIFACT_SHA256SUMS'
+        art_sums.write_text(f'{hashlib.sha256(blob.read_bytes()).hexdigest()}  libcuteafd_native.so\n', encoding='utf-8')
+        meta = {
+            'schema': 1,
+            'role': role,
+            'slot': slot,
+            'wip_instance': instance,
+            'wip_root': str(root_dir),
+            'build_key': hashlib.sha256(f'{instance}:{slot}:{revision}:{role}'.encode()).hexdigest(),
+            'source_manifest_sha256': hashlib.sha256(src_sums.read_bytes()).hexdigest(),
+            'artifact_manifest_sha256': hashlib.sha256(art_sums.read_bytes()).hexdigest(),
+            'built_unix': int(age),
+        }
+        if cloned_from is not None:
+            meta['cloned_from'] = cloned_from
+        if not omit_seal:
+            meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + '\n').encode('utf-8')
+            (rdir / 'META.json').write_bytes(meta_bytes)
+            fp = hashlib.sha256(meta_bytes).hexdigest()
+            if corrupt_fingerprint:
+                fp = '0' * 64
+            (rdir / 'FINGERPRINT').write_text(fp + '\n', encoding='utf-8')
+    _backdate_tree(slot_dir, age=age)
+    if instance:
+        os.utime(root_dir / 'slots', (age, age), follow_symlinks=False)
+        os.utime(root_dir, (age, age), follow_symlinks=False)
+    return slot_dir
+
+
+def _write_wip_slot_reg(
+    cache_root: Path,
+    instance: str,
+    slot: str,
+    *,
+    item_id: int | None = None,
+    owner: str | None = None,
+    superseded_by: object = None,
+    branch: str | None = None,
+    workdir: str | None = None,
+    task: str | None = None,
+    age: float = FRESH_TS,
+) -> Path:
+    slots_dir = cache_root / 'wip-slots' / instance if instance else cache_root / 'wip-slots'
+    slots_dir.mkdir(parents=True, exist_ok=True)
+    rec: dict = {'wip_instance': instance, 'slot': slot}
+    if item_id is not None:
+        rec['item_id'] = item_id
+    if owner is not None:
+        rec['owner'] = owner
+    if superseded_by is not None:
+        rec['superseded_by'] = superseded_by
+    if branch is not None:
+        rec['branch'] = branch
+    if workdir is not None:
+        rec['workdir'] = workdir
+    if task is not None:
+        rec['task'] = task
+    path = slots_dir / f'{slot}.json'
+    path.write_text(json.dumps(rec, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.utime(path, (age, age), follow_symlinks=False)
+    return path
+
+
+def _run_raptor_gc(cluster: dict, fake_dk: Path, *, apply: bool = False) -> tuple[int, dict, dict]:
+    raptor_cache = cluster['raptor_cache']
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache,
+        config_path=cluster['config'],
+        hosts_spec='raptor',
+        allow_busy=True,
+        apply=apply,
+        actor='agy',
+        now_utc=FIXED_NOW,
+        local_runner=lambda p: agent.run_host_agent({**p, 'docker_bin': str(fake_dk)}),
+        pr_commits_loader=lambda: {},
+        driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [],
+    )
+    return ec, rep, rep['hosts'][0]
+
+
+def _init_git_repo_for_checkouts(tmp_path: Path) -> tuple[Path, str, str]:
+    repo = tmp_path / 'upstream-repo'
+    repo.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    for cmd in (
+        ['git', '-C', str(repo), 'init', '-b', 'main'],
+        ['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'],
+        ['git', '-C', str(repo), 'config', 'user.name', 'Test'],
+    ):
+        subprocess.run(cmd, check=True, capture_output=True, env=env)
+    (repo / '.gitignore').write_text('results/\n*.ignored\n', encoding='utf-8')
+    (repo / 'src.txt').write_text('v1\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'c1'], check=True, capture_output=True, env=env)
+    sha1 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, env=env).strip()
+    (repo / 'src.txt').write_text('v2\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', 'src.txt'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'c2'], check=True, capture_output=True, env=env)
+    sha2 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, env=env).strip()
+    return repo, sha1, sha2
+
+
+def test_superseded_wip_slot_closed_and_12h_quiet_simple_rule(cluster):
+    """Review #3045 Finding 2 + Simple Rule:
+    - Closed item superseded slot (<24h) -> reclaimed cleanly & reported in --plan.
+    - Open item superseded slot with job ended 2h ago (frozen comparison arm, even >24h old!) -> KEPT.
+    - Open item superseded slot with 0 live jobs and last job ended 14h ago (>12h) -> reclaimed cleanly.
+    - Shared builds/wip/slots/<slot> string superseded_by on closed item -> reclaimed; no item_id -> KEPT."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new = '1' * 40, '2' * 40
+    age_2h = NOW_TS - 2 * 3600
+    t_2h_ago = (FIXED_NOW - dt.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    t_14h_ago = (FIXED_NOW - dt.timedelta(hours=14)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, branch, owner_peer) VALUES (?, ?, ?, ?, ?)',
+        [
+            (831, 'Closed item', 'done', 'work/agy/closed-831', 'agy'),
+            (832, 'Open recent comparison', 'in_progress', 'work/agy/open-recent-832', 'agy'),
+            (833, 'Open quiet >12h', 'review', 'work/agy/open-quiet-833', 'agy'),
+        ],
+    )
+    conn.execute("INSERT INTO reviews (id, status, branch) VALUES (901, 'pending', 'work/agy/open-quiet-833')")
+    conn.executemany(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (101, 'closed-build', 'u-101.service', 'raptor', 'agy', 831, '/tmp', '[]', 'echo ok', 'succeeded', t_2h_ago),
+            (102, 'recent-build', 'u-102.service', 'raptor', 'agy', 832, '/tmp', '[]', 'echo ok', 'succeeded', t_2h_ago),
+            (103, 'quiet-build', 'u-103.service', 'raptor', 'agy', 833, '/tmp', '[]', 'echo ok', 'succeeded', t_14h_ago),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Closed item #831 (fresh 2h old) -> eligible!
+    _make_sealed_wip_slot(root, 'c831old', 's831-old', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, 'c831new', 's831-new', revision=rev_new, age=age_2h)
+    _write_wip_slot_reg(
+        root, 'c831old', 's831-old', item_id=831, owner='agy', age=age_2h,
+        superseded_by={'wip_instance': 'c831new', 'slot': 's831-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'c831new', 's831-new', item_id=831, owner='agy', age=age_2h)
+
+    # 2. Open item #832 whose last job ended 2h ago (even with old 72h baseline arm!) -> KEPT!
+    _make_sealed_wip_slot(root, 'o832old', 's832-old', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, 'o832new', 's832-new', revision=rev_new, age=age_2h)
+    _write_wip_slot_reg(
+        root, 'o832old', 's832-old', item_id=832, owner='agy', age=OLD_TS,
+        superseded_by={'wip_instance': 'o832new', 'slot': 's832-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'o832new', 's832-new', item_id=832, owner='agy', age=age_2h)
+
+    # 3. Open item #833 quiet 14h (>12h, zero live jobs, even with open review on branch) -> eligible!
+    age_14h = NOW_TS - 14 * 3600
+    _make_sealed_wip_slot(root, 'q833old', 's833-old', revision=rev_old, age=age_14h)
+    _make_sealed_wip_slot(root, 'q833new', 's833-new', revision=rev_new, age=age_14h)
+    _write_wip_slot_reg(
+        root, 'q833old', 's833-old', item_id=833, owner='agy', branch='work/agy/open-quiet-833', age=age_14h,
+        superseded_by={'wip_instance': 'q833new', 'slot': 's833-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'q833new', 's833-new', item_id=833, owner='agy', age=age_14h)
+
+    # 4. Shared builds/wip/slots/<slot> string superseded_by on closed item #831 -> eligible; no item_id -> KEPT!
+    _make_sealed_wip_slot(root, '', 'shared-old', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, '', 'shared-new', revision=rev_new, age=age_2h)
+    _write_wip_slot_reg(root, '', 'shared-old', item_id=831, owner='agy', superseded_by='shared-new', age=age_2h)
+    _write_wip_slot_reg(root, '', 'shared-new', item_id=831, owner='agy', age=age_2h)
+    _make_sealed_wip_slot(root, 'noitemold', 's-noitem', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'noitemold', 's-noitem', superseded_by={'wip_instance': 'c831new', 'slot': 's831-new'}, age=age_2h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_1', cluster['tmp'] / 'dk_834_1.json', [])
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0, rep_p
+    cands = {c['rel']: c for c in h_p['candidates']}
+    kept = {k['rel']: k['reasons'] for k in h_p['kept']}
+    assert 'builds/wip-c831old' in cands and 'superseded_by=c831new:s831-new, item=831 closed' == cands['builds/wip-c831old']['reason']
+    assert 'builds/wip-q833old' in cands and 'superseded_by=q833new:s833-new, item=833 idle>=12h' == cands['builds/wip-q833old']['reason']
+    assert 'builds/wip/slots/shared-old' in cands and 'superseded_by=shared-new, item=831 closed' == cands['builds/wip/slots/shared-old']['reason']
+    assert 'builds/wip-o832old' not in cands
+    assert any('protected: item job ended <12h ago' in r for r in kept['builds/wip-o832old'])
+    assert 'builds/wip-noitemold' not in cands
+    assert any('protected: no item_id' in r for r in kept['builds/wip-noitemold'])
+    human = mh.format_human_report(rep_p)
+    assert 'superseded_by=c831new:s831-new, item=831 closed' in human
+    assert 'protected: item job ended <12h ago' in human
+
+    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec_a == 0, rep_a
+    assert not (root / 'builds/wip-c831old').exists()
+    assert not (root / 'builds/wip-q833old').exists()
+    assert not (root / 'builds/wip/slots/shared-old').exists()
+    assert (root / 'builds/wip-c831new').exists()
+    assert (root / 'builds/wip-q833new').exists()
+    assert (root / 'builds/wip/slots/shared-new').exists()
+    assert (root / 'builds/wip-o832old').exists()
+    assert (root / 'builds/wip-noitemold').exists()
+
+
+def test_superseded_wip_slot_protected_when_same_item_job_reads_arms_json_or_env(cluster):
+    """Review #3045 Finding 1: running or queued job (or active resource ticket) of the same item reading
+    slot names indirectly from arms.json or arms.env MUST keep the superseded slot."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new = '3' * 40, '4' * 40
+    age_2h = NOW_TS - 2 * 3600
+    kit = cluster['raptor_cache'].parent / 'work/data/2026/12/15/kit-834'
+    kit.mkdir(parents=True, exist_ok=True)
+    (kit / 'arms.json').write_text(json.dumps({'old': 'j841old:s841-old', 'new': 'j841new:s841-new'}), encoding='utf-8')
+    (kit / 'driver.py').write_text("import json, pathlib\ncfg = json.loads(pathlib.Path('arms.json').read_text())\nprint(cfg)\n", encoding='utf-8')
+    (kit / 'arms.env').write_text('OLD_ARM=j842old:s842-old\n', encoding='utf-8')
+    (kit / 'run.sh').write_text('#!/usr/bin/env bash\nsource arms.env\necho "$OLD_ARM"\n', encoding='utf-8')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (841, 'JSON driver running', 'done', 'agy'),
+            (842, 'Env script queued', 'in_progress', 'agy'),
+            (843, 'Active ticket on item', 'done', 'agy'),
+        ],
+    )
+    conn.executemany(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (201, 'json-run', 'u-201.service', 'raptor', 'agy', 841, str(kit), '[]', 'python3 driver.py', 'running', None),
+            (202, 'env-q', 'u-202.service', 'raptor', 'agy', 842, str(kit), '[]', 'bash run.sh', 'queued', None),
+            (203, 'done-job', 'u-203.service', 'raptor', 'agy', 843, '/tmp', '[]', 'echo done', 'succeeded', (FIXED_NOW - dt.timedelta(hours=15)).strftime('%Y-%m-%dT%H:%M:%SZ')),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO resource_tickets (seq, resources_json, exclusive, state, owner, command, job_id) "
+        "VALUES (501, '[\"gpu0\"]', 0, 'queued', 'agy', 'python3 driver.py', 203)"
+    )
+    conn.commit()
+    conn.close()
+
+    for iid, old_i, new_i, old_s, new_s in (
+        (841, 'j841old', 'j841new', 's841-old', 's841-new'),
+        (842, 'j842old', 'j842new', 's842-old', 's842-new'),
+        (843, 'j843old', 'j843new', 's843-old', 's843-new'),
+    ):
+        _make_sealed_wip_slot(root, old_i, old_s, revision=rev_old, age=age_2h)
+        _make_sealed_wip_slot(root, new_i, new_s, revision=rev_new, age=age_2h)
+        _write_wip_slot_reg(
+            root, old_i, old_s, item_id=iid, owner='agy', age=age_2h,
+            superseded_by={'wip_instance': new_i, 'slot': new_s, 'revision': rev_new},
+        )
+        _write_wip_slot_reg(root, new_i, new_s, item_id=iid, owner='agy', age=age_2h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_2', cluster['tmp'] / 'dk_834_2.json', [])
+    ec, rep, h = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec == 0, rep
+    kept = {k['rel']: k['reasons'] for k in h['kept']}
+    for inst in ('j841old', 'j842old', 'j843old'):
+        assert (root / f'builds/wip-{inst}').exists()
+        assert any('protected: item has live job' in r for r in kept[f'builds/wip-{inst}'])
+
+
+def test_superseded_wip_slot_protected_by_peer_itemless_live_job_and_unknown_owner(cluster):
+    """Review #3045 Finding 1 Gap Note: while ANY live/queued itemless job of the same peer is active,
+    keep ALL superseded slots of that peer; fail closed if owner or job peer is unknown."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new = '5' * 40, '6' * 40
+    age_2h = NOW_TS - 2 * 3600
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (851, 'Agy closed', 'done', 'agy'),
+            (852, 'Codex closed', 'done', 'codex'),
+            (853, 'Unknown owner closed', 'done', None),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (301, 'agy-itemless', 'u-301.service', 'raptor', 'agy', NULL, '/tmp', '[]', 'python3 run.py', 'queued')"
+    )
+    conn.commit()
+    conn.close()
+
+    for iid, owner, old_i, new_i in (
+        (851, 'agy', 'p851old', 'p851new'),
+        (852, 'codex', 'p852old', 'p852new'),
+        (853, None, 'p853old', 'p853new'),
+    ):
+        _make_sealed_wip_slot(root, old_i, f's{iid}-old', revision=rev_old, age=age_2h)
+        _make_sealed_wip_slot(root, new_i, f's{iid}-new', revision=rev_new, age=age_2h)
+        _write_wip_slot_reg(
+            root, old_i, f's{iid}-old', item_id=iid, owner=owner, age=age_2h,
+            superseded_by={'wip_instance': new_i, 'slot': f's{iid}-new', 'revision': rev_new},
+        )
+        _write_wip_slot_reg(root, new_i, f's{iid}-new', item_id=iid, owner=owner, age=age_2h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_3', cluster['tmp'] / 'dk_834_3.json', [])
+    ec_p, _, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0
+    cands = {c['rel'] for c in h_p['candidates']}
+    kept = {k['rel']: k['reasons'] for k in h_p['kept']}
+    assert 'builds/wip-p851old' not in cands
+    assert any('protected: peer has live itemless job (agy)' in r for r in kept['builds/wip-p851old'])
+    assert 'builds/wip-p853old' not in cands
+    assert any('protected: peer has live itemless job (owner unknown)' in r for r in kept['builds/wip-p853old'])
+    # Different peer (`codex`) with known owner is NOT blocked by `agy`'s itemless job:
+    assert 'builds/wip-p852old' in cands
+
+    # Now add a live itemless job with unknown peer_id=NULL -> fails closed for ALL peers including codex!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (302, 'anon-itemless', 'u-302.service', 'raptor', NULL, NULL, '/tmp', '[]', 'python3 run.py', 'running')"
+    )
+    conn.commit()
+    conn.close()
+    ec_p2, _, h_p2 = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p2 == 0
+    assert 'builds/wip-p852old' not in {c['rel'] for c in h_p2['candidates']}
+    kept2 = {k['rel']: k['reasons'] for k in h_p2['kept']}
+    assert any('protected: peer has live itemless job (unknown peer)' in r for r in kept2['builds/wip-p852old'])
+
+
+def test_clone_base_slot_protected_via_meta_cloned_from(cluster):
+    """Review #3045 Finding 5: NEVER delete a slot named in another surviving slot's META.json['cloned_from']
+    (both bare `<slot>` and `<inst>:<slot>` forms), even if superseded, item closed, and >24h old."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new = '7' * 40, '8' * 40
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, owner_peer) VALUES (861, 'Closed clone base', 'done', 'agy')")
+    conn.commit()
+    conn.close()
+
+    # Case A: wip_root whose slot is named by bare `cloned_from: base-s1` in another surviving root.
+    _make_sealed_wip_slot(root, 'base861', 'base-s1', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, 'succ861', 'succ-s1', revision=rev_new, age=FRESH_TS)
+    _make_sealed_wip_slot(root, 'clone861', 'clone-s1', revision=rev_old, age=FRESH_TS, cloned_from='base-s1')
+    _write_wip_slot_reg(
+        root, 'base861', 'base-s1', item_id=861, owner='agy', age=OLD_TS,
+        superseded_by={'wip_instance': 'succ861', 'slot': 'succ-s1', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'succ861', 'succ-s1', item_id=861, owner='agy', age=FRESH_TS)
+    _write_wip_slot_reg(root, 'clone861', 'clone-s1', item_id=861, owner='agy', age=FRESH_TS)
+
+    # Case B: shared builds/wip/slots/base-shared named by `cloned_from: :base-shared` (and same-root bare name).
+    _make_sealed_wip_slot(root, '', 'base-shared', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, '', 'succ-shared', revision=rev_new, age=FRESH_TS)
+    _make_sealed_wip_slot(root, 'cross861', 'cross-clone', revision=rev_old, age=FRESH_TS, cloned_from=':base-shared')
+    _write_wip_slot_reg(root, '', 'base-shared', item_id=861, owner='agy', superseded_by='succ-shared', age=OLD_TS)
+    _write_wip_slot_reg(root, '', 'succ-shared', item_id=861, owner='agy', age=FRESH_TS)
+    _write_wip_slot_reg(root, 'cross861', 'cross-clone', item_id=861, owner='agy', age=FRESH_TS)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_4', cluster['tmp'] / 'dk_834_4.json', [])
+    ec, rep, h = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec == 0, rep
+    kept = {k['rel']: k['reasons'] for k in h['kept']}
+    assert (root / 'builds/wip-base861').exists()
+    assert (root / 'builds/wip/slots/base-shared').exists()
+    assert any('protected: clone base (cloned_from:' in r for r in kept['builds/wip-base861'])
+    assert any('protected: clone base (cloned_from:' in r for r in kept['builds/wip/slots/base-shared'])
+
+
+def test_superseded_wip_slot_missing_or_unsealed_successor_kept(cluster):
+    """Missing, unsealed, bad-fingerprint, role-incomplete, or revision-mismatched successor -> KEPT."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new, rev_wrong = '9' * 40, 'a' * 40, 'b' * 40
+    age_2h = NOW_TS - 2 * 3600
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, owner_peer) VALUES (871, 'Closed bad succ', 'done', 'agy')")
+    conn.commit()
+    conn.close()
+
+    # 1. Missing successor
+    _make_sealed_wip_slot(root, 'miss871', 's-miss', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'miss871', 's-miss', item_id=871, owner='agy', age=age_2h,
+                        superseded_by={'wip_instance': 'absent871', 'slot': 's-absent', 'revision': rev_new})
+    # 2. Bad FINGERPRINT
+    _make_sealed_wip_slot(root, 'fp871', 's-fp', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, 'fp871new', 's-fp-new', revision=rev_new, age=age_2h, corrupt_fingerprint=True)
+    _write_wip_slot_reg(root, 'fp871', 's-fp', item_id=871, owner='agy', age=age_2h,
+                        superseded_by={'wip_instance': 'fp871new', 'slot': 's-fp-new', 'revision': rev_new})
+    # 3. Missing required role (old has coordinator + spark-expert, new only has coordinator)
+    _make_sealed_wip_slot(root, 'role871', 's-role', revision=rev_old, roles=('coordinator', 'spark-expert'), age=age_2h)
+    _make_sealed_wip_slot(root, 'role871new', 's-role-new', revision=rev_new, roles=('coordinator',), age=age_2h)
+    _write_wip_slot_reg(root, 'role871', 's-role', item_id=871, owner='agy', age=age_2h,
+                        superseded_by={'wip_instance': 'role871new', 'slot': 's-role-new', 'revision': rev_new})
+    # 4. Revision mismatch
+    _make_sealed_wip_slot(root, 'rev871', 's-rev', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, 'rev871new', 's-rev-new', revision=rev_wrong, age=age_2h)
+    _write_wip_slot_reg(root, 'rev871', 's-rev', item_id=871, owner='agy', age=age_2h,
+                        superseded_by={'wip_instance': 'rev871new', 'slot': 's-rev-new', 'revision': rev_new})
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_5', cluster['tmp'] / 'dk_834_5.json', [])
+    ec, rep, h = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec == 0, rep
+    kept = {k['rel']: k['reasons'] for k in h['kept']}
+    for inst, expected_frag in (
+        ('miss871', 'protected: successor unsealed (missing)'),
+        ('fp871', 'protected: successor unsealed (fingerprint_mismatch:coordinator)'),
+        ('role871', 'protected: successor unsealed (missing_role:spark-expert)'),
+        ('rev871', 'protected: successor unsealed (revision_mismatch:coordinator)'),
+    ):
+        assert (root / f'builds/wip-{inst}').exists()
+        assert any(expected_frag in r for r in kept[f'builds/wip-{inst}']), kept[f'builds/wip-{inst}']
+
+
+def test_commit_scoped_source_checkout_multihost_simple_rule_git_safety_and_prune(cluster):
+    """Review #3045 Finding 3 + Nit 1 + Simple Rule for commit-scoped builds/<task>/source-<arm>-<12-hex>:
+    - Legacy source-<arm> -> untouched.
+    - Orphan detached HEAD commit not reachable from any ref -> KEPT (Finding 3).
+    - HEAD does not match folder <12-hex> -> KEPT (Finding 3).
+    - Git-ignored results/ folder inside checkout -> KEPT (Nit 1).
+    - Open item with job ended 2h ago -> KEPT.
+    - Clean, ref-reachable, <12-hex>-matching linked worktree on closed item (and 12h-quiet open item)
+      -> reclaimed cleanly AND `git worktree prune` removes stale worktree admin entry."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    repo, sha1, sha2 = _init_git_repo_for_checkouts(cluster['tmp'])
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    t_2h_ago = (FIXED_NOW - dt.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    t_15h_ago = (FIXED_NOW - dt.timedelta(hours=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (881, 'Closed checkout task', 'done', 'agy'),
+            (882, 'Open recent checkout task', 'in_progress', 'agy'),
+            (883, 'Open quiet checkout task', 'in_progress', 'agy'),
+        ],
+    )
+    task_closed = root / 'builds/task-closed-881'
+    task_recent = root / 'builds/task-recent-882'
+    task_quiet = root / 'builds/task-quiet-883'
+    for td in (task_closed, task_recent, task_quiet):
+        td.mkdir(parents=True, exist_ok=True)
+        # Keep parent builds/<task> fresh (<24h) so only nested commit-scoped checkout logic evaluates children.
+        _make_file(td / 'keep-parent.txt', age=FRESH_TS, content=b'keep')
+
+    def _add_wt(parent: Path, name: str, rev: str) -> Path:
+        dest = parent / name
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '--detach', str(dest), rev], check=True, capture_output=True, env=env)
+        return dest
+
+    # Legacy source-base (must NEVER be touched)
+    wt_legacy = _add_wt(task_closed, 'source-base', sha1)
+    # Clean, ref-reachable, sha1-matching checkout on closed item -> RECLAIMED!
+    wt_clean_closed = _add_wt(task_closed, f'source-clean-{sha1[:12]}', sha1)
+    # Checkout with git-ignored results/ folder -> KEPT (Nit 1)!
+    wt_ignored = _add_wt(task_closed, f'source-ign-{sha1[:12]}', sha1)
+    (wt_ignored / 'results').mkdir()
+    (wt_ignored / 'results/card.json').write_text('{"tok_s": 42}\n', encoding='utf-8')
+    # Checkout whose HEAD does NOT match folder <12-hex> -> KEPT (Finding 3)!
+    wt_mismatch = _add_wt(task_closed, f'source-mis-{sha1[:12]}', sha2)
+    # Checkout with commit reachable from NO ref (orphan commit on detached HEAD, even matching folder name!) -> KEPT (Finding 3)!
+    wt_tmp_orphan = _add_wt(task_closed, 'source-tmp-orphan', sha1)
+    (wt_tmp_orphan / 'src.txt').write_text('orphan-only\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(wt_tmp_orphan), 'add', 'src.txt'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(wt_tmp_orphan), 'commit', '-m', 'orphan'], check=True, capture_output=True, env=env)
+    orphan_sha = subprocess.check_output(['git', '-C', str(wt_tmp_orphan), 'rev-parse', 'HEAD'], text=True, env=env).strip()
+    wt_orphan = _add_wt(task_closed, f'source-orph-{orphan_sha[:12]}', orphan_sha)
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', '--force', str(wt_tmp_orphan)], check=True, capture_output=True, env=env)
+
+    # Open item with job ended 2h ago -> KEPT!
+    wt_recent = _add_wt(task_recent, f'source-rec-{sha1[:12]}', sha1)
+    # Open item quiet 15h (>12h job + >12h checkout mtime) -> RECLAIMED!
+    wt_quiet = _add_wt(task_quiet, f'source-quiet-{sha2[:12]}', sha2)
+    _backdate_tree(wt_quiet, age=NOW_TS - 15 * 3600)
+
+    conn.executemany(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (401, 'closed-j', 'u-401.service', 'raptor', 'agy', 881, str(task_closed), '[]', 'echo ok', 'succeeded', t_2h_ago),
+            (402, 'recent-j', 'u-402.service', 'raptor', 'agy', 882, str(task_recent), '[]', 'echo ok', 'succeeded', t_2h_ago),
+            (403, 'quiet-j', 'u-403.service', 'raptor', 'agy', 883, str(task_quiet), '[]', 'echo ok', 'succeeded', t_15h_ago),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_6', cluster['tmp'] / 'dk_834_6.json', [])
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0, rep_p
+    cands = {c['rel']: c for c in h_p['candidates']}
+    kept = {k['rel']: k['reasons'] for k in h_p['kept']}
+
+    rel_clean = f'builds/task-closed-881/source-clean-{sha1[:12]}'
+    rel_quiet = f'builds/task-quiet-883/source-quiet-{sha2[:12]}'
+    rel_ign = f'builds/task-closed-881/source-ign-{sha1[:12]}'
+    rel_mis = f'builds/task-closed-881/source-mis-{sha1[:12]}'
+    rel_orph = f'builds/task-closed-881/source-orph-{orphan_sha[:12]}'
+    rel_rec = f'builds/task-recent-882/source-rec-{sha1[:12]}'
+
+    assert rel_clean in cands and cands[rel_clean]['kind'] == 'source_checkout'
+    assert rel_quiet in cands and cands[rel_quiet]['kind'] == 'source_checkout'
+    assert 'builds/task-closed-881/source-base' not in cands
+    assert rel_ign not in cands and any('untracked/ignored' in r for r in kept[rel_ign])
+    assert rel_mis not in cands and any('does not match folder sha' in r for r in kept[rel_mis])
+    assert rel_orph not in cands and any('not reachable from any ref' in r for r in kept[rel_orph])
+    assert rel_rec not in cands and any('protected: item job ended <12h ago' in r for r in kept[rel_rec])
+
+    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec_a == 0, rep_a
+    assert not wt_clean_closed.exists()
+    assert not wt_quiet.exists()
+    assert wt_legacy.exists()
+    assert wt_ignored.exists()
+    assert wt_mismatch.exists()
+    assert wt_orphan.exists()
+    assert wt_recent.exists()
+
+    # Verify `git worktree prune` cleaned up the removed linked worktree admin entries!
+    wt_list = subprocess.check_output(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'], text=True, env=env)
+    assert str(wt_clean_closed) not in wt_list
+    assert str(wt_quiet) not in wt_list
+    assert str(wt_orphan) in wt_list
+
+
+def test_superseded_protections_unregistered_sibling_locks_containers_pins_and_incomplete_scan(cluster):
+    """Review #3045 Q7 + Prompt #7: unregistered sibling slots, active containers, held .build.lock,
+    held .wip-cards.lock, evidence pins, and incomplete active script scans on wip_slot MUST all keep targets."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    rev_old, rev_new = 'c' * 40, 'd' * 40
+    age_2h = NOW_TS - 2 * 3600
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [(891, 'Closed prot', 'done', 'agy'), (892, 'Closed incomplete scan', 'done', 'agy')],
+    )
+    conn.commit()
+    conn.close()
+
+    _make_sealed_wip_slot(root, 'succ891', 's891-new', revision=rev_new, age=age_2h)
+    _write_wip_slot_reg(root, 'succ891', 's891-new', item_id=891, owner='agy', age=age_2h)
+    sb = {'wip_instance': 'succ891', 'slot': 's891-new', 'revision': rev_new}
+
+    # 1. Unregistered sibling slot inside builds/wip-unreg891/slots/
+    _make_sealed_wip_slot(root, 'unreg891', 's-reg', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, 'unreg891', 's-unreg-sibling', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'unreg891', 's-reg', item_id=891, owner='agy', superseded_by=sb, age=age_2h)
+
+    # 2. Active (non-idle) container mounting builds/wip-cont891
+    _make_sealed_wip_slot(root, 'cont891', 's-cont', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'cont891', 's-cont', item_id=891, owner='agy', superseded_by=sb, age=age_2h)
+    cid = 'e' * 64
+    c_busy = _container_obj(
+        cid, 'cuteafd-coordinator-wip-cont891',
+        running=True, created='2026-12-10T10:00:00Z', started='2026-12-10T10:00:00Z',
+        wip_mount=root / 'builds/wip-cont891', wip_instance='cont891', cmd=['sleep', 'infinity'],
+    )
+
+    # 3. Held .build.lock on builds/wip-lock891
+    _make_sealed_wip_slot(root, 'lock891', 's-lock', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'lock891', 's-lock', item_id=891, owner='agy', superseded_by=sb, age=age_2h)
+    build_lock_path = root / 'builds/wip-lock891/.build.lock'
+    build_lock_fh = open(build_lock_path, 'a+', encoding='utf-8')
+    fcntl.flock(build_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    # 4. Held builds/task-wc891/.wip-cards.lock naming wip-wclock891 in arms
+    _make_sealed_wip_slot(root, 'wclock891', 's-wclock', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'wclock891', 's-wclock', item_id=891, owner='agy', superseded_by=sb, age=age_2h)
+    wc_task = root / 'builds/task-wc891'
+    wc_task.mkdir(parents=True, exist_ok=True)
+    wc_lock_path = wc_task / '.wip-cards.lock'
+    wc_lock_fh = open(wc_lock_path, 'w+', encoding='utf-8')
+    wc_lock_fh.write(json.dumps({
+        'pid': os.getpid(), 'task': 'task-wc891',
+        'arms': {'base': {'wip_instance': 'wclock891', 'slot': 's-wclock'}},
+    }))
+    wc_lock_fh.flush()
+    fcntl.flock(wc_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    # 5. Evidence pin on builds/wip-pin891
+    _make_sealed_wip_slot(root, 'pin891', 's-pin', revision=rev_old, age=age_2h)
+    _write_wip_slot_reg(root, 'pin891', 's-pin', item_id=891, owner='agy', superseded_by=sb, age=age_2h)
+    (root / 'evidence-pins.json').write_text(json.dumps({
+        'schema': 1,
+        'pins': [{
+            'path': 'builds/wip-pin891', 'owner': 'agy', 'expires': '2027-01-10', 'reason': 'keep baseline arm',
+        }],
+    }), encoding='utf-8')
+
+    # 6. Incomplete script scan (> _JOB_SCRIPT_MAX_BYTES) for item #892 on shared wip_slot builds/wip/slots/slot-scan892
+    _make_sealed_wip_slot(root, '', 'slot-scan892', revision=rev_old, age=age_2h)
+    _make_sealed_wip_slot(root, '', 'slot-scan892-new', revision=rev_new, age=age_2h)
+    _write_wip_slot_reg(root, '', 'slot-scan892', item_id=892, owner='agy', superseded_by='slot-scan892-new', age=age_2h)
+    _write_wip_slot_reg(root, '', 'slot-scan892-new', item_id=892, owner='agy', age=age_2h)
+    scripts_dir = root.parent / 'work/data/2026/12/15/oversized-892'
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    big_sh = scripts_dir / 'big-892.sh'
+    big_sh.write_text('#!/usr/bin/env bash\n' + ('# pad\n' * ((mh._JOB_SCRIPT_MAX_BYTES // 6) + 200)), encoding='utf-8')
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status) "
+        "VALUES (501, 'big-892', 'u-501.service', 'raptor', 'claude', 892, ?, '[]', ?, 'running')",
+        (str(scripts_dir), f'bash {big_sh}'),
+    )
+    conn.commit()
+    conn.close()
+
+    try:
+        fake_dk = _make_fake_docker(
+            cluster['tmp'] / 'dk_834_7', cluster['tmp'] / 'dk_834_7.json', [c_busy],
+            top_map={cid: [0, 'PID PPID COMMAND ARGS\n10 1 sleep sleep infinity\n20 10 python3 serve.py\n']},
+        )
+        ec, rep, h = _run_raptor_gc(cluster, fake_dk, apply=True)
+        assert ec == 0, rep
+        kept = {k.get('rel') or k['target']: k['reasons'] for k in h['kept']}
+        assert (root / 'builds/wip-unreg891/slots/s-unreg-sibling').exists()
+        assert any('protected: unregistered sibling slot (s-unreg-sibling)' in r for r in kept['builds/wip-unreg891'])
+        assert (root / 'builds/wip-cont891').exists()
+        assert any('mounted_by_container' in r for r in kept['builds/wip-cont891'])
+        assert (root / 'builds/wip-lock891').exists()
+        assert any('locked by active wip build' in r for r in kept['builds/wip-lock891'])
+        assert (root / 'builds/wip-wclock891').exists()
+        assert any('active_wip_cards_lock:task-wc891' in r for r in kept['builds/wip-wclock891'])
+        assert (root / 'builds/wip-pin891').exists()
+        assert any('evidence_pin' in r for r in kept['builds/wip-pin891'])
+        assert (root / 'builds/wip/slots/slot-scan892').exists()
+        assert any('wip_liveness_incomplete' in r for r in kept['builds/wip/slots/slot-scan892'])
+    finally:
+        build_lock_fh.close()
+        wc_lock_fh.close()
+
+
+def test_open_item_12h_local_mtime_guard_and_829_lifecycle_roundtrip(cluster):
+    """Open-item <12h local-activity guard (0 DB jobs or >12h old DB job) + real #829 lifecycle round-trip:
+    - Open item with 0 jobs + successor sealed 1h ago (even when old slot is >24h old!) -> KEPT.
+    - Open item with 0 jobs + successor sealed 14h ago + old slot modified 1h ago -> KEPT.
+    - Open item with 0 jobs + fresh commit-scoped source checkout modified 1h ago -> KEPT.
+    - Open item with 0 jobs + old slot, successor, and source checkout all aged 14h -> RECLAIMED.
+    - Closed item (`done`) with 1h-old successor, 1h-old slot, and 1h-old checkout -> RECLAIMED immediately (0h wait).
+    - Real `wip_slot_lifecycle.mark_superseded_slots` + `record_slot_owner(from_slot=...)` round-trip locks
+      #829 <-> #834 `superseded_by` and `cloned_from` schema compatibility."""
+    import wip_slot_lifecycle as wsl
+
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+    repo, sha1, sha2 = _init_git_repo_for_checkouts(cluster['tmp'])
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    age_1h = NOW_TS - 1 * 3600
+    age_14h = NOW_TS - 14 * 3600
+    t_15h_ago = (FIXED_NOW - dt.timedelta(hours=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    rev_old, rev_new = '1' * 40, '2' * 40
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (911, 'Open zero jobs local build', 'in_progress', 'agy'),
+            (912, 'Open old db job fresh succ', 'in_progress', 'agy'),
+            (913, 'Closed immediate reclaim', 'done', 'agy'),
+            (914, 'Closed 829 roundtrip', 'done', 'agy'),
+        ],
+    )
+    # Item 911 has ZERO jobs in DB; item 912 has only a >12h old finished job.
+    conn.execute(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        "VALUES (601, 'old-912', 'u-601.service', 'raptor', 'agy', 912, '/tmp', '[]', 'echo ok', 'succeeded', ?)",
+        (t_15h_ago,),
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Open item #911 (0 DB jobs): old slot >24h old, successor sealed 1h ago -> KEPT!
+    _make_sealed_wip_slot(root, 'm911old', 's911-old', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, 'm911new', 's911-new', revision=rev_new, age=age_1h)
+    _write_wip_slot_reg(
+        root, 'm911old', 's911-old', item_id=911, owner='agy', age=OLD_TS,
+        superseded_by={'wip_instance': 'm911new', 'slot': 's911-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'm911new', 's911-new', item_id=911, owner='agy', age=age_1h)
+
+    # 2. Open item #912 (last DB job 15h ago): successor sealed 14h ago, old slot modified 1h ago -> KEPT!
+    _make_sealed_wip_slot(root, 'm912old', 's912-old', revision=rev_old, age=age_1h)
+    _make_sealed_wip_slot(root, 'm912new', 's912-new', revision=rev_new, age=age_14h)
+    _write_wip_slot_reg(
+        root, 'm912old', 's912-old', item_id=912, owner='agy', age=age_1h,
+        superseded_by={'wip_instance': 'm912new', 'slot': 's912-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'm912new', 's912-new', item_id=912, owner='agy', age=age_14h)
+
+    # 3. Open item #911 (0 DB jobs): old slot AND successor both aged 14h -> RECLAIMED!
+    _make_sealed_wip_slot(root, 'm911aged', 's911-aged', revision=rev_old, age=age_14h)
+    _make_sealed_wip_slot(root, 'm911agednew', 's911-aged-new', revision=rev_new, age=age_14h)
+    _write_wip_slot_reg(
+        root, 'm911aged', 's911-aged', item_id=911, owner='agy', age=age_14h,
+        superseded_by={'wip_instance': 'm911agednew', 'slot': 's911-aged-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'm911agednew', 's911-aged-new', item_id=911, owner='agy', age=age_14h)
+
+    # 4. Closed item #913: 1h-old old slot + 1h-old successor -> RECLAIMED immediately (0h wait)!
+    _make_sealed_wip_slot(root, 'm913old', 's913-old', revision=rev_old, age=age_1h)
+    _make_sealed_wip_slot(root, 'm913new', 's913-new', revision=rev_new, age=age_1h)
+    _write_wip_slot_reg(
+        root, 'm913old', 's913-old', item_id=913, owner='agy', age=age_1h,
+        superseded_by={'wip_instance': 'm913new', 'slot': 's913-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'm913new', 's913-new', item_id=913, owner='agy', age=age_1h)
+
+    # 5. Commit-scoped source checkouts (attributed via task build JSON -> item_id, 0 DB jobs on 911/913):
+    def _add_wt(parent: Path, name: str, rev: str, age: float) -> Path:
+        dest = parent / name
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '--detach', str(dest), rev], check=True, capture_output=True, env=env)
+        _backdate_tree(dest, age=age)
+        return dest
+
+    task_911 = builds / 'task-911-local'
+    task_913 = builds / 'task-913-closed'
+    for td, inst_tag, slot_tag in (
+        (task_911, 'm911agednew', 's911-aged-new'),
+        (task_913, 'm913new', 's913-new'),
+    ):
+        td.mkdir(parents=True, exist_ok=True)
+        _make_file(td / 'keep-parent.txt', age=FRESH_TS, content=b'keep')
+        # Point build-other.json at a DIFFERENT arm so source checkouts are non-active build-json targets
+        # while still attributing the task directory cleanly to item 911 / 913!
+        _make_file(
+            td / 'build-other.json', age=age_14h,
+            content=json.dumps({'wip_instance': inst_tag, 'slot': slot_tag}).encode('utf-8'),
+        )
+    wt_911_fresh = _add_wt(task_911, f'source-fresh-{sha1[:12]}', sha1, age=age_1h)
+    wt_911_aged = _add_wt(task_911, f'source-aged-{sha2[:12]}', sha2, age=age_14h)
+    wt_913_fresh = _add_wt(task_913, f'source-closed-{sha1[:12]}', sha1, age=age_1h)
+
+    # 6. Real #829 `wip_slot_lifecycle` round-trip (mark_superseded_slots + record_slot_owner(from_slot=...)):
+    # (a) Closed item #914: old slot marked superseded via REAL `wsl.mark_superseded_slots` -> RECLAIMED!
+    _make_sealed_wip_slot(root, 'rt914-aaaa1111', 's914-aaaa1111', revision=rev_old, age=age_1h)
+    _make_sealed_wip_slot(root, 'rt914-bbbb2222', 's914-bbbb2222', revision=rev_new, age=age_1h)
+    reg_rt_old = _write_wip_slot_reg(
+        root, 'rt914-aaaa1111', 's914-aaaa1111', item_id=914, owner='agy', age=age_1h,
+    )
+    reg_rt_old_data = json.loads(reg_rt_old.read_text(encoding='utf-8'))
+    reg_rt_old_data.update(requested_instance='rt914', requested_slot='s914', revision=rev_old)
+    reg_rt_old.write_text(json.dumps(reg_rt_old_data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.utime(reg_rt_old, (age_1h, age_1h), follow_symlinks=False)
+    _write_wip_slot_reg(root, 'rt914-bbbb2222', 's914-bbbb2222', item_id=914, owner='agy', age=age_1h)
+
+    # (b) Closed item #914 clone base: superseded via REAL `wsl.mark_superseded_slots`, AND a surviving
+    #     cloned slot records `cloned_from` ONLY via REAL `wsl.record_slot_owner(from_slot=...)` -> KEPT!
+    _make_sealed_wip_slot(root, 'rtbase914-aaaa1111', 'sbase-aaaa1111', revision=rev_old, age=age_1h)
+    _make_sealed_wip_slot(root, 'rtbase914-bbbb2222', 'sbase-bbbb2222', revision=rev_new, age=age_1h)
+    _make_sealed_wip_slot(root, 'rtclone914', 'sclone-child', revision=rev_old, age=age_1h)
+    reg_cb_old = _write_wip_slot_reg(
+        root, 'rtbase914-aaaa1111', 'sbase-aaaa1111', item_id=914, owner='agy', age=age_1h,
+    )
+    reg_cb_data = json.loads(reg_cb_old.read_text(encoding='utf-8'))
+    reg_cb_data.update(requested_instance='rtbase914', requested_slot='sbase', revision=rev_old)
+    reg_cb_old.write_text(json.dumps(reg_cb_data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.utime(reg_cb_old, (age_1h, age_1h), follow_symlinks=False)
+    _write_wip_slot_reg(root, 'rtbase914-bbbb2222', 'sbase-bbbb2222', item_id=914, owner='agy', age=age_1h)
+    _write_wip_slot_reg(root, 'rtclone914', 'sclone-child', item_id=914, owner='agy', age=age_1h)
+
+    wsl.record_slot_owner(
+        builds / 'wip-rtclone914', instance='rtclone914', slot='sclone-child',
+        from_slot='sbase-aaaa1111', revision=rev_old, owner='agy', item_id=914,
+    )
+    res_rt = wsl.mark_superseded_slots(
+        builds, root, active_instance='rt914-bbbb2222', active_slot='s914-bbbb2222',
+        requested_instance='rt914', requested_slot='s914',
+        owner='agy', item_id=914, active_revision=rev_new,
+    )
+    assert any(r['instance'] == 'rt914-aaaa1111' and r['status'] == 'marked-superseded-gc-protected' for r in res_rt), res_rt
+    res_cb = wsl.mark_superseded_slots(
+        builds, root, active_instance='rtbase914-bbbb2222', active_slot='sbase-bbbb2222',
+        requested_instance='rtbase914', requested_slot='sbase',
+        owner='agy', item_id=914, active_revision=rev_new,
+    )
+    assert any(r['instance'] == 'rtbase914-aaaa1111' and r['status'] == 'marked-superseded-gc-protected' for r in res_cb), res_cb
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_834_8', cluster['tmp'] / 'dk_834_8.json', [])
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0, rep_p
+    cands = {c['rel']: c for c in h_p['candidates']}
+    kept = {k['rel']: k['reasons'] for k in h_p['kept']}
+
+    rel_911_fresh = f'builds/task-911-local/source-fresh-{sha1[:12]}'
+    rel_911_aged = f'builds/task-911-local/source-aged-{sha2[:12]}'
+    rel_913_fresh = f'builds/task-913-closed/source-closed-{sha1[:12]}'
+
+    # Open items with <12h local activity MUST be KEPT:
+    assert 'builds/wip-m911old' not in cands
+    assert any('protected: successor sealed <12h ago' in r for r in kept['builds/wip-m911old']), kept['builds/wip-m911old']
+    assert 'builds/wip-m912old' not in cands
+    assert any('protected: slot modified <12h ago' in r for r in kept['builds/wip-m912old']), kept['builds/wip-m912old']
+    assert rel_911_fresh not in cands
+    assert any('protected: source checkout modified <12h ago' in r for r in kept[rel_911_fresh]), kept[rel_911_fresh]
+    # Real #829 record_slot_owner(from_slot=...) clone base MUST be KEPT:
+    assert 'builds/wip-rtbase914-aaaa1111' not in cands
+    assert any('protected: clone base (cloned_from:' in r for r in kept['builds/wip-rtbase914-aaaa1111']), kept['builds/wip-rtbase914-aaaa1111']
+
+    # Open >12h aged AND closed immediate (0h wait) AND real #829 non-clone-base MUST be RECLAIMABLE:
+    assert 'builds/wip-m911aged' in cands
+    assert rel_911_aged in cands
+    assert 'builds/wip-m913old' in cands
+    assert rel_913_fresh in cands
+    assert 'builds/wip-rt914-aaaa1111' in cands
+
+    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec_a == 0, rep_a
+    assert (builds / 'wip-m911old').exists()
+    assert (builds / 'wip-m912old').exists()
+    assert wt_911_fresh.exists()
+    assert (builds / 'wip-rtbase914-aaaa1111').exists()
+    assert not (builds / 'wip-m911aged').exists()
+    assert not wt_911_aged.exists()
+    assert not (builds / 'wip-m913old').exists()
+    assert not wt_913_fresh.exists()
+    assert not (builds / 'wip-rt914-aaaa1111').exists()
+    assert (builds / 'wip-rt914-bbbb2222').exists()
