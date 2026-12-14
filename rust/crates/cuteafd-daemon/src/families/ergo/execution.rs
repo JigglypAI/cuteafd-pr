@@ -616,11 +616,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         Ok(())
     }
+    /// Drains every rank stream, then the reply-reference gathers that wait on them.
     fn drain_ranks(&self) -> Result<()> {
         for r in &self.ranks {
             r.stream.drain()?;
         }
-        Ok(())
+        self.reply_ref.as_ref().map_or(Ok(()), |reply_ref| reply_ref.drain())
     }
     fn segment(
         &self,
@@ -2312,6 +2313,14 @@ mod tests {
         assert!(complete.contains("first_touch_pending()"));
         assert!(complete.contains("if first_touch || census"));
         assert_eq!(complete.matches("self.drain_ranks()").count(), 1);
+        // Review #3020 I2: cancellation and teardown drain the gathers after the lanes they wait
+        // on, and teardown before it clears any graph storage.
+        let body = |name: &str| source.split(name).nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(body("    fn drain_ranks(&self)").split("r.stream.drain()?").nth(1).unwrap().contains("reply_ref.drain()"));
+        assert!(body("    fn cancel(&mut self").contains("self.drain_ranks()"));
+        let teardown = body("    fn terminal_teardown(&mut self)");
+        assert!(teardown.find("self.drain_ranks()?").unwrap() < teardown.find("clear_drained()").unwrap());
+        assert!(teardown.find("terminal_quiesce()?").unwrap() < teardown.find("self.drain_ranks()?").unwrap());
         assert!(!complete.contains("r.stream.drain()"));
         assert!(!source.contains("const PARTIAL: usize = 4"));
     }

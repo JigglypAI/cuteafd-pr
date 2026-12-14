@@ -445,8 +445,9 @@ struct SparkAdmissionBudget {
     headroom: usize,
     /// Execution workspace plus serving I/O: everything but the arena and headroom.
     serve_owners: usize,
-    /// Held above the resident weights by a startup step after they are loaded, when the
-    /// loader's own staging is gone (the Ergo reply-direction derivation); zero otherwise.
+    /// The most held above the resident weights between their load and the coordinator's
+    /// release of the reply-direction arena, when the loader's own staging is gone: the
+    /// derivation, or the serving owners plus that arena. Zero without reply directions.
     startup_owners: usize,
     load_peak: usize,
     serve_peak: usize,
@@ -454,10 +455,14 @@ struct SparkAdmissionBudget {
 
 impl SparkAdmissionBudget {
     /// Adds the Ergo reply-direction owners (RFC #573 C6): `steady` stays resident while
-    /// serving, `load` is everything the derivation holds above the weights.
-    fn with_reply_ref(mut self, resident: usize, steady: usize, load: usize) -> Result<Self> {
+    /// serving, `load` is everything the derivation holds above the weights, and `arena` stays
+    /// pinned next to all serving owners until the coordinator has read it at bootstrap.
+    fn with_reply_ref(mut self, resident: usize, steady: usize, load: usize, arena: usize) -> Result<Self> {
+        if arena == 0 {
+            return Ok(self);
+        }
         self.serve_owners = self.serve_owners.checked_add(steady).context("Spark serve owners overflow")?;
-        self.startup_owners = load;
+        self.startup_owners = self.serve_owners.checked_add(arena).context("Spark bootstrap owners overflow")?.max(load);
         self.load_peak = self.load_peak.max(self.startup_peak_for(resident, self.headroom)?);
         self.serve_peak = self.serve_peak_for(resident, self.headroom)?;
         Ok(self)

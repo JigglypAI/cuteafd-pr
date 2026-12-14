@@ -140,6 +140,13 @@ impl RegisteredHostBuffer {
         self.teardown_inner()
     }
 
+    /// Leaks the MR, its registrar (and so its context) and the backing: a READ into this
+    /// buffer could not be proven quiescent.
+    pub fn quarantine(&mut self) {
+        self.mr = None;
+        std::mem::forget((self.backing.take(), Arc::clone(&self.registrar)));
+    }
+
     fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;

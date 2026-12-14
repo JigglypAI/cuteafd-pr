@@ -188,8 +188,14 @@ pub(crate) fn derive<'a>(
         layers.push(layer);
         fingerprints.push(fingerprint);
     }
+    // The upload regrows the library's pinned window to 32 MiB. Free the derivation's buffers
+    // first and the window right after, so neither overlaps the other or the execution owners
+    // (`ReplyRefOwners::mean_slice` charges the larger one).
+    drop((stream, x, out, scratch, outputs, table));
+    library.release_sync_h2d_staging()?;
     let device = DeviceAllocation::new(library, host.len(), Tag::workspace("reply-ref/q"))?;
     library.copy_h2d(device.buffer, host)?;
+    library.release_sync_h2d_staging()?;
     let sha256 = Sha256::digest(&*host).iter().map(|b| format!("{b:02x}")).collect();
     tracing::info!(layers = layers.len(), bytes = host.len(), %sha256, "reply-ref directions derived");
     Ok(DirectionTable { device, layers, fingerprints, sha256 })

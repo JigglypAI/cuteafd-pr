@@ -133,6 +133,13 @@ impl<'a> ReplyRefCombine<'a> {
         Ok(view)
     }
 
+    /// Waits for every gather on the side stream. Lanes only wait for a gather at its combine,
+    /// so a unit that fails in between leaves one reading the route IDs and the host table and
+    /// writing the staging. Drain the lanes first: the gathers wait on their events.
+    pub(crate) fn drain(&self) -> Result<()> {
+        self.side.drain()
+    }
+
     /// Step 1: on the lane, right after RouteQuant and before the send.
     ///
     /// # Safety
@@ -192,9 +199,75 @@ impl<'a> ReplyRefCombine<'a> {
     }
 }
 
+impl Drop for ReplyRefCombine<'_> {
+    fn drop(&mut self) {
+        // The table and the staging drop before the side stream's own drain.
+        self.side.drain_or_abort("ergo reply-ref gather");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review #3020 I2: a unit that fails between its gather and its combine leaves the gather on
+    /// the side stream, which must finish before the host table and the staging are freed. And B1:
+    /// a quarantined host table is never deregistered or freed.
+    #[test]
+    fn an_unwaited_gather_drains_before_its_buffers_are_freed() -> Result<()> {
+        use cuteafd_ffi::{ergo::{MAX_ROWS, REPLY_REF_MAX_CTAS, REPLY_REF_MAX_RANKS, TOPK},
+            native_library_lifetime_fixture::Fixture};
+        use cuteafd_transport::remote_arena::{control::test_fabric::MockControlFabric, ReplyRefLanding};
+        let names = |names: &[&str]| names.iter().map(|n| serde_json::json!({"name": n})).collect::<Vec<_>>();
+        let scalars = ["rows", "ranks", "layer", "layers", "cta_limit"]
+            .map(|n| serde_json::json!({"name": n, "type": "int32"}));
+        let gather = serde_json::json!({"name": ReplyRefGather::PROGRAM, "op": "reply_ref_gather", "family": "ergo_tp",
+            "params": {}, "pointers": names(&["host", "ids", "staging"]),
+            "scalars": scalars,
+            "geometry": {"width": HIDDEN, "topk": TOPK, "experts": EXPERTS, "max_rows": MAX_ROWS,
+                "max_ranks": REPLY_REF_MAX_RANKS, "max_ctas": REPLY_REF_MAX_CTAS,
+                "host_layout": "rank_major", "staging_layout": "expert_rank"},
+            "scratch_bytes_at_capacity": {}, "capacity_rows": MAX_ROWS});
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        fixture.configure_memory(&library, 0, 8 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.register_programs(&library, std::slice::from_ref(&gather))?;
+        fixture.accept_program_launches(&library)?;
+        fixture.record_program_launches(&library)?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({"schema": 1, "programs": [gather]}))?;
+        let device = Device { library: &library, id: 0 };
+        let fabric = MockControlFabric::new();
+        let (ranks, layers) = (2, 1);
+        let table = || crate::shared::remote_arena_session::ReplyRefHostTable::for_tests(
+            &library, fabric.initiator_driver(), ranks, ReplyRefGather::host_bytes(1, layers)?);
+
+        let mut combine = ReplyRefCombine::new(device, &programs, table()?, ranks, 1, layers, 1)?;
+        let lane = Stream::new(device)?;
+        let ids = Allocation::new(device, 5 * TOPK * 4, Tag::workspace("ergo/test-ids"))?;
+        // SAFETY: the lane and the IDs outlive the combine, whose drop drains the gather.
+        unsafe {
+            combine.route_ready(lane.raw)?;
+            combine.gather(0, ids.buffer, 5, 1)?;
+        }
+        ensure!(fixture.program_launches(&library)?.len() == 1, "the gather launched");
+        // The unit fails here: no lane ever waits for the gather.
+        let before = fixture.events()?.len();
+        drop(combine);
+        let events = fixture.events()?.split_off(before);
+        let at = |event: char| events.find(event).with_context(|| format!("no {event} in {events}"));
+        ensure!(at('S')? < at('F')?, "the pinned host table was freed before the side stream drained: {events}");
+        ensure!(fabric.live_local_mr_count() == 0);
+
+        let before = fixture.events()?.len();
+        let mut quarantined = table()?;
+        quarantined.quarantine();
+        drop(quarantined);
+        ensure!(!fixture.events()?.split_off(before).contains('F') && fabric.live_local_mr_count() == 1,
+            "a quarantined host table must stay allocated and registered");
+        Ok(())
+    }
 
     #[test]
     fn staging_matches_the_rfc_charges() {

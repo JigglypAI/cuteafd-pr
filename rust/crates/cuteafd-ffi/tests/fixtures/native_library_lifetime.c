@@ -487,7 +487,7 @@ struct device_buffer { void *ptr; size_t bytes; int device_id; uint64_t flags; }
 int cuteafd_cuda_host_buffer_device_alias(struct host_buffer host, struct device_buffer *out) {
     if (!host.ptr || !host.bytes || !out) return 1;
     *out = (struct device_buffer){ .ptr = host.ptr, .bytes = host.bytes,
-        .device_id = current_device, .flags = 2 };
+        .device_id = current_device, .flags = 4 /* CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST */ };
     return 0;
 }
 

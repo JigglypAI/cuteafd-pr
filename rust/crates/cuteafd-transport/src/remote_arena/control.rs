@@ -1058,6 +1058,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         // `prepopulated_engram`, so two concurrent `RemoteArenaStart` requests for the same owner
         // can never race past the duplicate-owner check. `reservation_guard` resets `InProgress`
         // back to `Empty` on any early return, error, abort, or unwind unless disarmed at commit.
+        // A reply-ref table is single use: the Start that wins the reservation takes it here, under
+        // the same lock, so any refusal below unmaps it and a later Start finds nothing to adopt.
+        // A request refused before this point leaves the table in place.
+        let mut reply_ref_table = None;
         let reservation_guard = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
@@ -1092,6 +1096,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 RemoteArenaOwner::ReplyRef => match &guard.reply_ref {
                     OwnerSlot::Empty => {
                         guard.reply_ref = OwnerSlot::InProgress;
+                        reply_ref_table = guard.prepopulated_reply_ref.take();
                         Ok(())
                     }
                     OwnerSlot::InProgress => Err(format!(
@@ -1123,6 +1128,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let endpoint = match self.driver.open_for_stream(stream) {
             Ok(ep) => ep,
             Err(err) => {
+                // Unmap before the slot reopens and before the coordinator hears of the refusal.
+                drop(reply_ref_table);
                 drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
@@ -1198,43 +1205,33 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     },
                 }
             }
-            RemoteArenaOwner::ReplyRef => {
-                // Single use: the table leaves the host here and is never restored, so any
-                // refusal below unmaps it and a later Start finds nothing to adopt.
-                let taken = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prepopulated_reply_ref
-                    .take();
-                match taken {
-                    None => Err(RemoteArenaRefusal::RegistrationFailed {
+            RemoteArenaOwner::ReplyRef => match reply_ref_table {
+                None => Err(RemoteArenaRefusal::RegistrationFailed {
+                    detail: format!(
+                        "rank {} has no reply-ref table to serve (never derived, or already released)",
+                        self.rank
+                    ),
+                }),
+                Some(PrepopulatedReplyRef { arena, .. }) if arena.len() != arena_len => {
+                    Err(RemoteArenaRefusal::RegistrationFailed {
                         detail: format!(
-                            "rank {} has no reply-ref table to serve (never derived, or already released)",
-                            self.rank
+                            "rank {} reply-ref table is {} B, coordinator expects {arena_len} B",
+                            self.rank,
+                            arena.len()
                         ),
-                    }),
-                    Some(PrepopulatedReplyRef { arena, .. }) if arena.len() != arena_len => {
-                        Err(RemoteArenaRefusal::RegistrationFailed {
-                            detail: format!(
-                                "rank {} reply-ref table is {} B, coordinator expects {arena_len} B",
-                                self.rank,
-                                arena.len()
-                            ),
-                        })
-                    }
-                    Some(PrepopulatedReplyRef { arena, digest }) => {
-                        reply_ref_digest = Some(digest);
-                        StagedRemoteArena::from_prepopulated_thp(
-                            RemoteArenaOwner::ReplyRef,
-                            arena,
-                            RemoteArenaAccess::ENGRAM_SERVING,
-                            Arc::clone(&endpoint.registrar),
-                        )
-                        .map_err(|(refusal, _unmapped)| refusal)
-                    }
+                    })
                 }
-            }
+                Some(PrepopulatedReplyRef { arena, digest }) => {
+                    reply_ref_digest = Some(digest);
+                    StagedRemoteArena::from_prepopulated_thp(
+                        RemoteArenaOwner::ReplyRef,
+                        arena,
+                        RemoteArenaAccess::ENGRAM_SERVING,
+                        Arc::clone(&endpoint.registrar),
+                    )
+                    .map_err(|(refusal, _unmapped)| refusal)
+                }
+            },
         };
 
         let staged_arena = match staged_arena {
@@ -2046,7 +2043,7 @@ fn read_one_reply_ref_rank<B: RemoteArenaBackend, L: ReplyRefLanding + ?Sized>(
         .wait(transfer, deadline.saturating_duration_since(Instant::now()))
         .map_err(|err| read_err(format!("RDMA_READ: {err}")))?;
     if !done {
-        // Prove DMA quiescence (bounded drain) before the landing can be reused.
+        // The caller quarantines the landing unless this bounded drain proves quiescence.
         let drained = rank.engine.fail_and_drain("reply-ref RDMA_READ timed out");
         return Err(read_err(format!("RDMA_READ timed out after {timeout:?}: {drained}")));
     }
@@ -2119,6 +2116,11 @@ pub trait ReplyRefLanding {
     /// Every READ into this rank's slice has completed or was proven drained, and none is
     /// posted into it while the returned borrow lives. Slices of different ranks are disjoint.
     unsafe fn slice(&self, rank: usize) -> &[u8];
+
+    /// Leaks the landing's memory, MR and RDMA context together. Called when a READ into it
+    /// could not be proven quiescent, so the NIC may still write there; the landing is
+    /// unusable afterwards.
+    fn quarantine(&mut self);
 }
 
 /// Coordinator-side cluster client executing parallel two-phase RemoteArena control handshakes.
@@ -2356,13 +2358,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
 
         let region = landing.local_region();
-        let landing: &L = landing;
+        let shared: &L = landing;
+        let mut panicked = false;
         let outcomes: Vec<Result<(), RemoteArenaControlError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = attached
                 .iter_mut()
                 .map(|rank| {
                     scope.spawn(move || {
-                        read_one_reply_ref_rank(rank, landing, region, slice_bytes, per_rank_timeout)
+                        read_one_reply_ref_rank(rank, shared, region, slice_bytes, per_rank_timeout)
                     })
                 })
                 .collect();
@@ -2371,6 +2374,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 .enumerate()
                 .map(|(rank, handle)| {
                     handle.join().unwrap_or_else(|_| {
+                        panicked = true;
                         Err(RemoteArenaControlError::ReplyRefRead {
                             rank,
                             detail: "reply-ref read thread panicked".into(),
@@ -2379,6 +2383,18 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 })
                 .collect()
         });
+        // The READs carry no transfer hold: the landing is borrowed, so its owner could free it
+        // as soon as this returns. Every rank must prove that the NIC is done with it first.
+        for rank in &mut attached {
+            if !rank.engine.dma_quiescent() {
+                rank.engine.fail_and_drain("reply-ref read ended with READs in flight");
+            }
+        }
+        // A reader that panicked may have left its engine's accounting behind what it posted.
+        if panicked || attached.iter().any(|rank| !rank.engine.dma_quiescent()) {
+            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
+            landing.quarantine();
+        }
         if let Some(err) = outcomes.into_iter().find_map(Result::err) {
             return Err(err);
         }
@@ -3402,6 +3418,21 @@ pub mod test_fabric {
         next_rkey: AtomicU32,
         next_qpn: AtomicU32,
         reuse_responder_rkeys: AtomicBool,
+        refuse_responder_open: AtomicBool,
+        read_fault: Mutex<Option<(u32, ReadFault)>>,
+    }
+
+    /// What happens to the READs against one responder `rkey`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReadFault {
+        /// They never complete, and the drain proves quiescence.
+        Hang,
+        /// They never complete, and neither does the drain.
+        HangUndrained,
+        /// They never complete, and the QP set cannot be destroyed.
+        HangUndestroyed,
+        /// The reader's thread panics after it posted.
+        Panic,
     }
 
     impl MockControlFabric {
@@ -3412,7 +3443,19 @@ pub mod test_fabric {
                 next_rkey: AtomicU32::new(0x10_000),
                 next_qpn: AtomicU32::new(100),
                 reuse_responder_rkeys: AtomicBool::new(false),
+                refuse_responder_open: AtomicBool::new(false),
+                read_fault: Mutex::new(None),
             })
+        }
+
+        /// Makes every responder `open_for_stream` fail while set.
+        pub fn set_refuse_responder_open(&self, refuse: bool) {
+            self.refuse_responder_open.store(refuse, Ordering::Relaxed);
+        }
+
+        /// Applies `fault` to the READs of the first rank whose rkey a READ names from now on.
+        pub fn set_read_fault(&self, fault: ReadFault) {
+            *self.read_fault.lock().unwrap() = Some((0, fault));
         }
 
         /// Simulates an HCA that legally recycles a deregistered responder `rkey` value on the
@@ -3627,6 +3670,9 @@ pub mod test_fabric {
             &self,
             _stream: &TcpStream,
         ) -> Result<ResponderEndpoint<Self::Registrar>, RemoteArenaError> {
+            if self.fabric.refuse_responder_open.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::Backend("mock responder open refused".into()));
+            }
             Ok(ResponderEndpoint {
                 registrar: Arc::new(MockResponderRegistrar {
                     fabric: Arc::clone(&self.fabric),
@@ -3729,6 +3775,7 @@ pub mod test_fabric {
                     max_msg_sz: MockControlFabric::mock_caps().max_msg_sz,
                     connected: false,
                     destroyed: false,
+                    fault: None,
                     cq: VecDeque::new(),
                 },
                 wire,
@@ -3760,6 +3807,7 @@ pub mod test_fabric {
         max_msg_sz: u32,
         connected: bool,
         destroyed: bool,
+        fault: Option<ReadFault>,
         cq: VecDeque<CuteafdRemoteArenaWc>,
     }
 
@@ -3794,6 +3842,19 @@ pub mod test_fabric {
                 });
             }
             let qp_num = self.qp_nums[qp_idx];
+            if opcode == RemoteArenaOpcode::Read {
+                if let Some((rkey, fault)) = self.fabric.read_fault.lock().unwrap().as_mut() {
+                    if *rkey == 0 {
+                        *rkey = ops[0].rkey;
+                    }
+                    if *rkey == ops[0].rkey {
+                        self.fault = Some(*fault);
+                        if *fault != ReadFault::Panic {
+                            return Ok(ops.len() as u32);
+                        }
+                    }
+                }
+            }
             let tables = self.fabric.tables.lock().unwrap();
             for (idx, op) in ops.iter().enumerate() {
                 let signaled = opcode == RemoteArenaOpcode::Read || (idx + 1 == ops.len());
@@ -3864,6 +3925,8 @@ pub mod test_fabric {
         }
 
         fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
+            assert_ne!(self.fault.take_if(|f| *f == ReadFault::Panic), Some(ReadFault::Panic),
+                "injected reader panic");
             let mut n = 0usize;
             while n < out.len() {
                 let Some(wc) = self.cq.pop_front() else {
@@ -3876,6 +3939,9 @@ pub mod test_fabric {
         }
 
         fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+            if self.fault == Some(ReadFault::HangUndrained) {
+                return Err(RemoteArenaError::Backend("mock drain_qp failed".into()));
+            }
             let qp_num = self.qp_nums[qp_idx];
             self.cq.push_back(CuteafdRemoteArenaWc {
                 wr_id: marker_wr_id,
@@ -3888,6 +3954,9 @@ pub mod test_fabric {
         }
 
         fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+            if self.fault == Some(ReadFault::HangUndestroyed) {
+                return Err(RemoteArenaError::Backend("mock destroy_set failed".into()));
+            }
             self.destroyed = true;
             Ok(())
         }
@@ -3930,6 +3999,9 @@ pub mod test_fabric {
             assert!(rank < self.ranks);
             // SAFETY: in bounds of the live buffer; the caller proves this slice is quiescent.
             unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().add(rank * self.slice_bytes), self.slice_bytes) }
+        }
+        fn quarantine(&mut self) {
+            self.buffer.quarantine();
         }
     }
 
@@ -6363,6 +6435,80 @@ mod tests {
         )
         .unwrap();
         solo.assert_released();
+    }
+
+    /// Review #3020 B1: the landing is freed after a failed read only if every rank's drain
+    /// proved that the NIC is done with it.
+    #[test]
+    fn reply_ref_landing_is_quarantined_unless_every_read_is_proven_quiescent() {
+        let _guard = thp_lifecycle_test_guard();
+        for (fault, freed) in [
+            (ReadFault::Hang, true),
+            (ReadFault::HangUndrained, false),
+            (ReadFault::HangUndestroyed, false),
+            (ReadFault::Panic, false),
+        ] {
+            let cluster = ReplyRefCluster::spawn(3, 1, None);
+            let slice_bytes = cluster.tables[0].len();
+            let mut landing = HeapReplyRefLanding::new(3, slice_bytes, cluster.fabric.initiator_driver());
+            cluster.fabric.set_read_fault(fault);
+            let err = cluster
+                .client()
+                .read_reply_ref_tables(&cluster.peers, &mut landing, &cluster.predicted(), Duration::from_secs(2))
+                .expect_err("a faulted READ is fatal");
+            assert!(matches!(err, RemoteArenaControlError::ReplyRefRead { .. }), "{fault:?}: {err}");
+            cluster.assert_released();
+            drop(landing);
+            // A quarantined landing never deregisters, so its MR, and the memory behind it, stay.
+            assert_eq!(cluster.fabric.live_local_mr_count(), usize::from(!freed), "{fault:?}");
+        }
+    }
+
+    /// Review #3020 I1: a Start refused because its endpoint cannot open unmaps the table it
+    /// reserved, with no Release; requests refused before the reservation leave it alone.
+    #[test]
+    fn reply_ref_open_refusal_unmaps_the_table_without_a_release() {
+        let _guard = thp_lifecycle_test_guard();
+        let cluster = ReplyRefCluster::spawn(1, 1, None);
+        let host = Arc::clone(&cluster.servers[0].host);
+        let slice_bytes = cluster.tables[0].len();
+        let start = |worker_session_id: u64| -> RemoteArenaControlResponse {
+            let mut stream = TcpStream::connect(cluster.peers[0].addr).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
+            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+            write_len_frame(&mut stream, &RemoteArenaControlRequest::RemoteArenaStart {
+                protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                worker_session_id,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::ReplyRef,
+                arena_bytes: slice_bytes as u64,
+                initiator_caps: cluster.fabric.initiator_driver().caps().into(),
+                qp_sets: RequestedQpSets {
+                    reply_ref: Some(dummy_wire_qps(REMOTE_ARENA_DEFAULT_QPS as usize)),
+                    ..Default::default()
+                },
+            }).unwrap();
+            read_len_frame(&mut stream).unwrap()
+        };
+        let session = cluster.peers[0].worker_session_id;
+        cluster.fabric.set_refuse_responder_open(true);
+        assert!(matches!(start(session + 1), RemoteArenaControlResponse::Error { .. }));
+        assert_eq!(host.reply_ref_retained_bytes(), slice_bytes, "a stale session leaves the table");
+
+        let refused = start(session);
+        assert!(matches!(refused, RemoteArenaControlResponse::Refused { .. }), "{refused:?}");
+        assert_eq!(host.reply_ref_retained_bytes(), 0);
+        cluster.assert_released();
+
+        // The retry finds nothing to adopt.
+        cluster.fabric.set_refuse_responder_open(false);
+        match start(session) {
+            RemoteArenaControlResponse::Refused {
+                reason: RemoteArenaRefusal::RegistrationFailed { detail }, ..
+            } => assert!(detail.contains("no reply-ref table"), "{detail}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        cluster.assert_released();
     }
 
     #[test]

@@ -757,6 +757,16 @@ impl<'a> ReplyRefHostTable<'a> {
         slice_bytes: usize,
     ) -> Result<Self> {
         let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&context)));
+        Self::allocate_with(library, registrar, Some(context), ranks, slice_bytes)
+    }
+
+    fn allocate_with(
+        library: &'a NativeLibrary,
+        registrar: Arc<dyn ArenaRegistrar>,
+        context: Option<Arc<NativeArenaContext>>,
+        ranks: usize,
+        slice_bytes: usize,
+    ) -> Result<Self> {
         ensure!(ranks > 0, "reply-ref host table needs at least one Spark rank");
         ensure!(
             slice_bytes > 0 && slice_bytes % REMOTE_ARENA_STRIPE_BYTES == 0,
@@ -783,12 +793,19 @@ impl<'a> ReplyRefHostTable<'a> {
         Ok(Self {
             mr: Some(mr),
             registrar,
-            context: Some(context),
+            context,
             device,
             storage: Some(storage),
             ranks,
             slice_bytes,
         })
+    }
+
+    /// A table registered through `registrar` with no RDMA context behind it.
+    #[cfg(test)]
+    pub(crate) fn for_tests(library: &'a NativeLibrary, registrar: Arc<dyn ArenaRegistrar>, ranks: usize,
+        slice_bytes: usize) -> Result<Self> {
+        Self::allocate_with(library, registrar, None, ranks, slice_bytes)
     }
 
     /// Resolves the coordinator RDMA route to `peers`, opens its RemoteArena context, and
@@ -850,6 +867,11 @@ impl ReplyRefLanding for ReplyRefHostTable<'_> {
         unsafe {
             std::slice::from_raw_parts(storage.buffer.ptr.cast::<u8>().add(rank * self.slice_bytes), self.slice_bytes)
         }
+    }
+    fn quarantine(&mut self) {
+        self.mr = None;
+        // The registrar keeps the RDMA context, and the context the native library.
+        std::mem::forget((self.storage.take(), Arc::clone(&self.registrar), self.context.take()));
     }
 }
 

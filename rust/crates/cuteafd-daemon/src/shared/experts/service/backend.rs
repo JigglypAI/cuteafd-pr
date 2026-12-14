@@ -1041,15 +1041,16 @@ pub(super) fn load_exl3<'a>(
     let reply_ref = if ergo {
         cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(config.ergo_replies()?, config.world)?
     } else { None };
-    let reply_ref = reply_ref.map(|owners| -> Result<(usize, usize)> {
+    let reply_ref = reply_ref.map(|owners| -> Result<(usize, usize, usize)> {
         let served = layers.len() as u64;
-        Ok((usize::try_from(owners.q(served)?)?, usize::try_from(owners.spark_load(served)?)?))
+        Ok((usize::try_from(owners.q(served)?)?, usize::try_from(owners.spark_load(served)?)?,
+            usize::try_from(owners.arena(served)?)?))
     }).transpose()?.unwrap_or_default();
     let admit = |resident: usize| spark_admission_budget(config, resident, staging, pinned, scratch, workspace)?
-        .with_reply_ref(resident, reply_ref.0, reply_ref.1);
+        .with_reply_ref(resident, reply_ref.0, reply_ref.1, reply_ref.2);
     let peak = admit(resident)?;
     tracing::info!(rank=config.rank, resident_bytes=resident, device_staging_bytes=staging,
-        reply_ref_steady_bytes=reply_ref.0, reply_ref_load_bytes=reply_ref.1,
+        reply_ref_steady_bytes=reply_ref.0, reply_ref_load_bytes=reply_ref.1, reply_ref_arena_bytes=reply_ref.2,
         pinned_host_bytes=pinned, read_scratch_bytes=scratch, load_peak_bytes=peak.load_peak,
         serve_peak_bytes=peak.serve_peak, "EXL3 Spark admitted loader peak");
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,

@@ -706,21 +706,28 @@ impl ReplyRefOwners {
         self.q(layers)?.checked_next_multiple_of(Self::ARENA_ALIGN).context("Ergo reply-ref arena overflow")
     }
 
-    /// `Ls x 256 x max_rank_width x 4` B of F32 means, and never less than the buffers the
-    /// layer-at-a-time derivation holds (which do not shrink with `Ls`).
+    /// The pinned window of `bytes` of synchronous upload.
+    fn upload_window(bytes: u64) -> u64 {
+        bytes.min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64)
+    }
+
+    /// `Ls x 256 x max_rank_width x 4` B of F32 means, and never less than what the startup step
+    /// holds above `q` and the arena: the layer-at-a-time derivation's buffers (which do not
+    /// shrink with `Ls`), and after they are freed the upload window of `q`.
     pub fn mean_slice(&self, layers: u64) -> Result<u64> {
         let slice = layers.checked_mul(self.experts).and_then(|n| n.checked_mul(self.max_rank_width))
             .and_then(|n| n.checked_mul(4)).context("Ergo reply-ref mean slice overflow")?;
-        Ok(slice.max(self.derivation()?))
+        Ok(slice.max(self.derivation()?).max(Self::upload_window(self.q(layers)?)))
     }
 
     /// The derivation's live buffers for one layer: on the device the down inputs, outputs and
-    /// one-row scratch; on the host the layer's means (read, split and converted), the inputs,
-    /// the outputs and the BF16 directions.
+    /// one-row scratch; on the host the layer's means (read, split and converted), the inputs
+    /// with their upload window, the outputs and the BF16 directions.
     fn derivation(&self) -> Result<u64> {
         let scratch = cuteafd_ffi::ergo::exl3_down_workspace(&[usize::try_from(self.max_rank_width)?], 1)?.1 as u64;
         let per_expert = 2 * 4 * self.max_rank_width + (2 * 4 + 2) * self.hidden + 3 * 4 * self.intermediate;
-        self.experts.checked_mul(per_expert).and_then(|n| n.checked_add(scratch))
+        let window = Self::upload_window(self.experts * self.max_rank_width * 4);
+        self.experts.checked_mul(per_expert).and_then(|n| n.checked_add(scratch)).and_then(|n| n.checked_add(window))
             .context("Ergo reply-ref derivation overflow")
     }
 
