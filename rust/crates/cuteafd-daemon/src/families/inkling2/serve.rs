@@ -156,7 +156,19 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     let profile = if let Some(preparer) = preparer { profile.with_grouped_vision(preparer) } else { profile };
     let limits = args.prefix.reserve.limits(context)?;
     let snapshot = args.snapshot.clone();
-    let hub = crate::shared::console::hub(false, || Ok(crate::shared::console::Layout::new("inkling2", profile.id.clone(), snapshot.clone())));
+    let hub = crate::shared::console::hub(false, || {
+        let mut layout = crate::shared::console::Layout::new("inkling2", profile.id.clone(), snapshot.clone());
+        layout.concurrency = args.max_sequences;
+        if args.dspark {
+            let policy = crate::shared::draft::history::snapshot();
+            layout.speculator = Some(crate::shared::console::Speculator {
+                name: "dSpark".into(),
+                positions: usize::try_from(policy["block"].as_u64().context("missing Inkling dSpark block")?)?,
+                policy: policy["policy"].as_str().context("missing Inkling dSpark policy")?.into(),
+            });
+        }
+        Ok(layout)
+    });
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
