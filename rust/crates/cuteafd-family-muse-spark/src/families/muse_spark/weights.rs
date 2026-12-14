@@ -394,7 +394,7 @@ mod tests {
         let admitted = cuteafd_loader::families::muse_spark::lane::head_planes(
             global.stored_head_outputs(cfg.vocab_size), cfg.vocab_size)?;
         for name in ["radixark.json","nvidia.json"] {
-            let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
+            let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark")
                 .join("src/families/muse_spark/fixtures/drafters").join(name);
             let config:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
             let admitted=cuteafd_loader::placement::families::muse_spark::drafter_inventory(&cfg,&config,16,16,
@@ -433,7 +433,7 @@ mod tests {
     fn plain_push_recipes_match_host_packing_on_one_and_two_ranks() -> Result<()> {
         use cuteafd_loader::plan::{Checkpoint, checkpoint::CheckpointTensor};
         use cuteafd_loader::push_load::builder::Builder;
-        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("official.json"))?)?;
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
         let headers = cuteafd_loader::read_safetensors_metadata(&root.join("model.safetensors"))?;
@@ -491,7 +491,7 @@ mod tests {
         fixture.immediate_copies(&library)?;
         fixture.strict_device_free(&library, true)?;
         for device in 0..2 { fixture.configure_memory(&library, device, 32 << 20)?; }
-        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("official.json"))?)?;
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
         let headers = cuteafd_loader::read_safetensors_metadata(&root.join("model.safetensors"))?;
@@ -778,7 +778,7 @@ mod tests {
     /// whole matrices, and the gate coefficients are the contract's.
     #[test]
     fn fixture_layer_packs_to_the_shared_layout() -> Result<()> {
-        let fixtures = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures");
+        let fixtures = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures");
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(fixtures.join("official.json"))?)?;
         let cfg = MuseSparkConfig::from_hf(&record["config"])?;
         let path = fixtures.join("model.safetensors");

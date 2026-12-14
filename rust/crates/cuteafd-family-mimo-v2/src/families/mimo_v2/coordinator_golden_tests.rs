@@ -114,7 +114,7 @@ pub fn mount(library: &NativeLibrary, setup: &Setup, out: &mut Digests) -> Resul
 
 pub fn path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_MIMO_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/mimo_v2/coordinator_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-family-mimo-v2").join("src/families/mimo_v2/coordinator_golden.json"))
 }
 
 pub fn check(actual: &Digests, subset: bool) -> Result<()> {

@@ -278,18 +278,25 @@ mod tests {
     /// itself.
     #[test]
     fn every_bms_family_allocates_its_storage_through_the_owned_path() {
-        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families");
-        let mut files = Vec::new();
-        sources(&root, &mut files);
         let mut problems = Vec::new();
         let mut guards = Vec::new();
         let mut owned = std::collections::BTreeSet::new();
-        for path in &files {
-            let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            if rel.ends_with("tests.rs") || rel.contains("/tests/") { continue; }
-            let text = production(&std::fs::read_to_string(path).unwrap());
-            if text.contains("BmsOwner::") { owned.insert(rel.split('/').next().unwrap().to_string()); }
-            problems.extend(audit(&rel, &text, &mut guards));
+        let mut dirs = crate::shared::source_paths::all_family_src_dirs();
+        // `glm5` re-exports shared MLA BMS state from `shared/bms_mla/`.
+        dirs.push(("glm5", crate::shared::source_paths::shared_src_dir().join("bms_mla")));
+        for (family, dir) in dirs {
+            let mut files = Vec::new();
+            sources(&dir, &mut files);
+            for path in &files {
+                let rel = format!(
+                    "{family}/{}",
+                    path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")
+                );
+                if rel.ends_with("tests.rs") || rel.contains("/tests/") { continue; }
+                let text = production(&std::fs::read_to_string(path).unwrap());
+                if text.contains("BmsOwner::") { owned.insert(family.to_string()); }
+                problems.extend(audit(&rel, &text, &mut guards));
+            }
         }
         for family in BMS_FAMILIES {
             if !owned.contains(*family) { problems.push(format!("{family}: allocates no BMS storage through BmsOwner")); }

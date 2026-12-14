@@ -10,7 +10,7 @@ use cuteafd_loader::families::muse_spark::MuseSparkConfig;
 use std::collections::BTreeMap;
 
 fn fixtures() -> std::path::PathBuf {
-    cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures")
+    cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures")
 }
 
 fn load() -> Result<BTreeMap<String, (Vec<usize>, Vec<f32>)>> {

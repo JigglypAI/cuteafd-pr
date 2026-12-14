@@ -208,7 +208,7 @@ fn head_split_operands_match_the_mount_golden() -> Result<()> {
     let (model, shares) = loader.model(&cfg, cfg.layers, None, false, mount)?;
     let layers: Vec<Vec<GlmLayer<'_>>> = std::iter::once(model.layers).chain(shares).collect();
     let actual = digests(&library, &layers, &model.norm, model.head.bf16()?)?;
-    let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/glm5/weights_golden.json");
+    let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-glm5").join("src/families/glm5/weights_golden.json");
     if std::env::var_os("CUTEAFD_WRITE_GLM5_OPERAND_GOLDEN").is_some() {
         std::fs::write(&path, serde_json::to_vec_pretty(&actual)?)?;
     }
@@ -264,7 +264,7 @@ fn pushed_head_split_operands_match_the_mount_golden() -> Result<()> {
     }
     let layers: Vec<Vec<GlmLayer<'_>>> = std::iter::once(model.layers).chain(shares).collect();
     let actual = digests(&library, &layers, &model.norm, model.head.bf16()?)?;
-    let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/glm5/weights_golden.json");
+    let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-glm5").join("src/families/glm5/weights_golden.json");
     let golden: std::collections::BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&path)?)?;
     for (key, digest) in &golden {
         assert_eq!(&actual[key], digest, "pushed {key} differs from the mount golden");

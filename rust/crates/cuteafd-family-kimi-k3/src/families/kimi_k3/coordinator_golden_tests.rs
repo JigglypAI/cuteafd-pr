@@ -32,7 +32,7 @@ pub fn library() -> Result<NativeLibrary> {
 
 fn path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_KIMI_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/kimi_k3/coordinator_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-family-kimi-k3").join("src/families/kimi_k3/coordinator_golden.json"))
 }
 
 pub fn check(actual: &Digests) -> Result<()> {

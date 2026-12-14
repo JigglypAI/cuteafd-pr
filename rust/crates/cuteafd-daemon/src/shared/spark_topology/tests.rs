@@ -12,9 +12,9 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
         use clap::Parser;
         use cuteafd_loader::plan::{testing, ExpertPlacement, PlanOptions,
             deployment::{DeploymentOptions, DeploymentSpec}, layout::LayoutOptions};
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let data: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../../scripts/build/spark-package-ranges.json")))?;
+        let source = cuteafd_core::paths::repo_root();
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../scripts/build/spark-package-ranges.json"))?;
         let python = std::env::var_os("CUTEAFD_TEST_PYTHON").map(std::path::PathBuf::from)
             .unwrap_or_else(|| cuteafd_core::paths::cache_root().expect("HOME")
                 .join("gate-venv/bin/python"));

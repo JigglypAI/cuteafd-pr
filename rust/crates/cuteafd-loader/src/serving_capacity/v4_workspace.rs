@@ -573,8 +573,8 @@ mod tests {
         assert_eq!(deepseek_v4_tp2_payload_bytes(32, 1, 1, 3).unwrap(), 384 + 256);
         assert!(deepseek_v4_tp2_payload_bytes(u64::MAX, 2752, 64, 3).is_err());
         let engine = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../cuteafd-family-deepseek-v4/src/families/deepseek_v4/engine.rs"),
+            cuteafd_core::paths::crate_manifest_dir("cuteafd-family-deepseek-v4")
+                .join("src/families/deepseek_v4/engine.rs"),
         )
         .unwrap();
         assert!(engine.contains("let payload = self.tp2.as_ref().map("));

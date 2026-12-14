@@ -268,7 +268,7 @@ mod tests {
     use super::*;
 
     fn exported() -> serde_json::Value {
-        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures/exported_abi.json");
+        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures/exported_abi.json");
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
@@ -491,7 +491,7 @@ mod tests {
     /// extras: parsed from `export_b12x_muse_aot.py` and the fork's NORMS table.
     #[test]
     fn binding_table_matches_the_exporter() {
-        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("../../..");
         let exporter = std::fs::read_to_string(root.join("python/tools/aot/export_b12x_muse_aot.py")).unwrap();
         let muse = std::fs::read_to_string(root.join("third_party/sparkinfer/b12x/integration/cuteafd/muse.py")).unwrap();
         let norms: Vec<&str> = muse.split("NORMS = {").nth(1).unwrap().split('}').next().unwrap()

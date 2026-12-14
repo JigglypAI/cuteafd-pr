@@ -7650,7 +7650,7 @@ mod verify_invariance_tests {
         // in `install_hybrid` (Review #2823 NIT 1): one link can carry a multi-Spark world size > 8.
         let body = include_str!("engine.rs");
         let install_fn = body.split_once("\n    pub fn install_hybrid(").unwrap().1
-            .split_once("\n    pub(crate) fn has_sparks(").unwrap().0;
+            .split_once("\n    pub fn has_sparks(").unwrap().0;
         let i4mr_block = install_fn
             .split_once("if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {")
             .unwrap().1

@@ -559,7 +559,7 @@ fn reconciliation_provenance(runtime: &RuntimeInventory, spark_world: usize, seq
     serde_json::json!({
         "schema_version": 1, "family": "inkling2",
         "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
-        "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        "toolchain": crate::shared::BUILD_TOOLCHAIN,
         "devices": runtime.gpus, "device_sample_phase": "after native preload before weight allocation",
         "spark_world": spark_world, "sequences": sequences, "decode_rows": decode_rows, "pool_tokens": pool_tokens,
     })

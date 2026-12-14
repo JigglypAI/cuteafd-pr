@@ -2,7 +2,7 @@
 //!
 //! Uses runtime `std::fs::read_to_string` instead of cross-crate `include_str!`
 //! so edits to one family crate never enter another crate's rustc `dep-info`.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// All model family module directories and their owning workspace crate names.
 pub const FAMILY_CRATES: &[(&str, &str)] = &[
@@ -30,10 +30,7 @@ pub const FAMILY_CRATES: &[(&str, &str)] = &[
 
 /// The `rust/crates` directory containing every workspace crate.
 pub fn crates_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace crate has parent rust/crates")
-        .to_path_buf()
+    cuteafd_core::paths::repo_root().join("rust/crates")
 }
 
 /// Owning workspace crate directory name for a family module id.

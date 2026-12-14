@@ -1083,7 +1083,7 @@ mod device_tests {
         let mut donor = GraphBank::new();
         let mut receiver = GraphBank::new();
         for bank in [&mut donor, &mut receiver] {
-            bank.attach_device_for_test(-164_409, 100, site())?;
+            bank.attach_device_for_test(-164_410, 100, site())?;
         }
         donor.cache_lane_owner(1);
         receiver.cache_lane_owner(0);
@@ -1108,7 +1108,7 @@ mod device_tests {
         fixture.configure_capture(&library, 0)?;
         assert_eq!(fixture.events()?, "GuUg",
             "failed upload after donor transfer must destroy the transferred executable");
-        let snapshot = super::super::device::snapshots().into_iter().find(|row| row.device == -164_409).unwrap();
+        let snapshot = super::super::device::snapshots().into_iter().find(|row| row.device == -164_410).unwrap();
         assert_eq!(snapshot.pools.live_execs, 0, "failed upload must remove transferred cache entry");
         drop(donor);
         drop(receiver);

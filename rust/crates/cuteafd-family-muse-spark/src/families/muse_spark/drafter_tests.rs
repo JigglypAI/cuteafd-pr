@@ -5,7 +5,7 @@ use crate::shared::speculation::dflash::DflashConfig;
 
 fn read(name: &str) -> anyhow::Result<DflashConfig> {
     let dir = tempfile::tempdir()?;
-    std::fs::copy(cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
+    std::fs::copy(cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark")
         .join("src/families/muse_spark/fixtures/drafters").join(name), dir.path().join("config.json"))?;
     DflashConfig::read(dir.path())
 }
@@ -50,7 +50,7 @@ fn both_drafters_are_charged_against_the_target_head() {
     let target = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
         &cuteafd_loader::plan::testing::muse_spark_config()).unwrap();
     for (name, head_dim) in [("radixark.json", 128), ("nvidia.json", 64)] {
-        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/muse_spark/fixtures/drafters").join(name);
+        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures/drafters").join(name);
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for stored in [target.vocab_size, 202_112] {
             let drafter = cuteafd_loader::placement::families::muse_spark::drafter_inventory(&target, &config, 16, 16, stored,

@@ -30,7 +30,7 @@ pub fn library() -> Result<NativeLibrary> {
 
 pub fn path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_QWEN4_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/qwen4/coordinator_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-family-qwen4").join("src/families/qwen4/coordinator_golden.json"))
 }
 
 pub fn check(actual: &Digests) -> Result<()> {

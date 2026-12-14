@@ -526,8 +526,8 @@ fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
     fixture.configure_memory(&library, 1, 96usize << 30)?;
     let device = Device { library: &library, id: 1 };
     let root = tempfile::tempdir_in(fixture.directory())?;
-    let mut target = Ml4Config::from_hf(&serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/mistral_large4/official-config.json")))?)?;
+    let mut target = Ml4Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader/src/families/mistral_large4/official-config.json"))?)?;
     target.vocab_size = 256;
     target.dense_intermediate = 128;
     let native = MlaDflashConfig::ml4(&Ml4DsparkConfig { layers: 3, depth: 3,

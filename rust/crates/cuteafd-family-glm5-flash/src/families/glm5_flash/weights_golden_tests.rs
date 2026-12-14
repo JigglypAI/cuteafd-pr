@@ -326,7 +326,7 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
 /// e.g. the stitched Core FP8) or the checked-in file.
 fn golden_path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_GLMF_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/glm5_flash/weights_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-family-glm5-flash").join("src/families/glm5_flash/weights_golden.json"))
 }
 
 fn digest(library: &NativeLibrary, buffer: CuteafdDeviceBuffer) -> Result<String> {

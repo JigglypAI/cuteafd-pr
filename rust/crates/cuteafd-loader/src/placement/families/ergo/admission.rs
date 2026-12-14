@@ -2371,7 +2371,7 @@ mod tests {
 
         // Runtime identities (daemon): two cache backings per rank, one lane
         // backing, rope as separate cos/sin planes.
-        let ergo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cuteafd-family-ergo/src/families/ergo");
+        let ergo_dir = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-ergo").join("src/families/ergo");
         let prefix = std::fs::read_to_string(ergo_dir.join("prefix.rs")).unwrap();
         let allocate = prefix.split("    pub fn allocate(").nth(1).unwrap().split("\n    }").next().unwrap();
         assert_eq!(allocate.matches("Allocation::new(").count(), 2);

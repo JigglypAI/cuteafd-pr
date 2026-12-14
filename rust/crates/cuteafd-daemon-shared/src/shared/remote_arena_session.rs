@@ -45,7 +45,7 @@ const LANDING_PROBE_ITERS: u32 = 4;
 /// Resolves the coordinator's active RoCEv2 RDMA selection reaching EVERY peer in `peers`,
 /// failing closed if any peer's kernel route lacks a matching active RoCEv2 port/GID or if peers
 /// route through different `(device, port, gid_index)` endpoints.
-pub(crate) fn resolve_coordinator_rdma_selection_with<F>(
+pub fn resolve_coordinator_rdma_selection_with<F>(
     peers: &[SocketAddr],
     mut resolve_peer: F,
 ) -> Result<RdmaSelection>
