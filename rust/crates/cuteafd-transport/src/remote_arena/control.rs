@@ -2006,6 +2006,22 @@ fn release_one_peer_until(
     }
 }
 
+/// Quarantines a reply-ref landing on drop, also while unwinding, unless every READ into it was
+/// proven quiescent.
+struct LandingGuard<'a, L: ReplyRefLanding + ?Sized> {
+    landing: &'a mut L,
+    quiescent: bool,
+}
+
+impl<L: ReplyRefLanding + ?Sized> Drop for LandingGuard<'_, L> {
+    fn drop(&mut self) {
+        if !self.quiescent {
+            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
+            self.landing.quarantine();
+        }
+    }
+}
+
 /// READs one rank's whole reply-ref table into its landing slice (one op per 2 MiB stripe at the
 /// same offset in the slice), then verifies its sha256 in place, all within `timeout`.
 fn read_one_reply_ref_rank<B: RemoteArenaBackend, L: ReplyRefLanding + ?Sized>(
@@ -2358,7 +2374,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         }
 
         let region = landing.local_region();
-        let shared: &L = landing;
+        // The READs carry no transfer hold: the landing is borrowed, so its owner could free it as
+        // soon as this returns or unwinds. Armed until every rank proves the NIC is done with it.
+        let mut guard = LandingGuard { landing, quiescent: false };
+        let shared: &L = guard.landing;
         let mut panicked = false;
         let outcomes: Vec<Result<(), RemoteArenaControlError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = attached
@@ -2383,18 +2402,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 })
                 .collect()
         });
-        // The READs carry no transfer hold: the landing is borrowed, so its owner could free it
-        // as soon as this returns. Every rank must prove that the NIC is done with it first.
         for rank in &mut attached {
             if !rank.engine.dma_quiescent() {
                 rank.engine.fail_and_drain("reply-ref read ended with READs in flight");
             }
         }
         // A reader that panicked may have left its engine's accounting behind what it posted.
-        if panicked || attached.iter().any(|rank| !rank.engine.dma_quiescent()) {
-            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
-            landing.quarantine();
-        }
+        guard.quiescent = !panicked && attached.iter().all(|rank| rank.engine.dma_quiescent());
+        drop(guard);
         if let Some(err) = outcomes.into_iter().find_map(Result::err) {
             return Err(err);
         }
@@ -3433,6 +3448,8 @@ pub mod test_fabric {
         HangUndestroyed,
         /// The reader's thread panics after it posted.
         Panic,
+        /// As `Panic`, and the coordinator panics too when it drains that reader's engine.
+        PanicInDrain,
     }
 
     impl MockControlFabric {
@@ -3927,6 +3944,7 @@ pub mod test_fabric {
         fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
             assert_ne!(self.fault.take_if(|f| *f == ReadFault::Panic), Some(ReadFault::Panic),
                 "injected reader panic");
+            assert_ne!(self.fault, Some(ReadFault::PanicInDrain), "injected reader panic");
             let mut n = 0usize;
             while n < out.len() {
                 let Some(wc) = self.cq.pop_front() else {
@@ -3939,6 +3957,7 @@ pub mod test_fabric {
         }
 
         fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+            assert_ne!(self.fault, Some(ReadFault::PanicInDrain), "injected drain panic");
             if self.fault == Some(ReadFault::HangUndrained) {
                 return Err(RemoteArenaError::Backend("mock drain_qp failed".into()));
             }
@@ -6462,6 +6481,18 @@ mod tests {
             // A quarantined landing never deregisters, so its MR, and the memory behind it, stay.
             assert_eq!(cluster.fabric.live_local_mr_count(), usize::from(!freed), "{fault:?}");
         }
+
+        // Review #3028: the same when the coordinator itself unwinds with READs outstanding.
+        let cluster = ReplyRefCluster::spawn(3, 1, None);
+        let mut landing = HeapReplyRefLanding::new(3, cluster.tables[0].len(), cluster.fabric.initiator_driver());
+        cluster.fabric.set_read_fault(ReadFault::PanicInDrain);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cluster.client().read_reply_ref_tables(
+                &cluster.peers, &mut landing, &cluster.predicted(), Duration::from_secs(2))
+        }));
+        assert!(unwound.is_err(), "the coordinator's drain panics");
+        drop(landing);
+        assert_eq!(cluster.fabric.live_local_mr_count(), 1);
     }
 
     /// Review #3020 I1: a Start refused because its endpoint cannot open unmaps the table it

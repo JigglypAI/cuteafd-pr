@@ -228,6 +228,17 @@ fn exl3_programs_manifest() -> Result<serde_json::Value> {
     Ok(serde_json::json!({"schema": 1, "programs": programs}))
 }
 
+/// Makes every down projection write a nonzero output.
+fn fill_down_outputs(fixture: &Fixture, library: &cuteafd_ffi::NativeLibrary, programs: &[serde_json::Value]) -> Result<()> {
+    for (index, program) in programs.iter().enumerate() {
+        if program["name"].as_str().is_some_and(|name| name.starts_with(DOWN_PROGRAM)) {
+            let output = program["pointers"].as_array().context("pointers")?.len() - 1;
+            fixture.fill_on_launch(library, index, output, cuteafd_ffi::ergo::HIDDEN)?;
+        }
+    }
+    Ok(())
+}
+
 /// The image's Ergo MXFP4 Spark partial exports (export_b12x_ergo_aot.py, SM121):
 /// FP8 input, BF16, FP8 and i8 partials (the epilogue cannot write row-scaled NVFP4), at
 /// the exact K32 widths of TP4 and TP6. i8 is the default prefill reply.
@@ -296,12 +307,7 @@ fn worker(case: Case, sandbox: &Path, snapshot: &Path, rank: usize, listen: &str
     let programs = manifest["programs"].as_array().context("programs")?;
     fixture.register_programs(&library, programs)?;
     // Nothing computes, but a zero down output is a degenerate mean, which startup refuses.
-    for (index, program) in programs.iter().enumerate() {
-        if program["name"].as_str().is_some_and(|name| name.starts_with(DOWN_PROGRAM)) {
-            let output = program["pointers"].as_array().context("pointers")?.len() - 1;
-            fixture.fill_on_launch(&library, index, output, cuteafd_ffi::ergo::HIDDEN)?;
-        }
-    }
+    fill_down_outputs(&fixture, &library, programs)?;
     cuteafd_transport::fabric::install_loopback_fixture_port(RDMA_DEVICE, *listen.parse::<std::net::SocketAddrV4>()?.ip());
     // The images' ENV: the transport opens its RDMA endpoints through this library.
     // Set before this child starts its runtime threads.
@@ -735,17 +741,27 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
     let entries = manifest["programs"].as_array().context("programs")?.clone();
     fixture.register_programs(&library, &entries)?;
     fixture.accept_program_launches(&library)?;
+    fill_down_outputs(&fixture, &library, &entries)?;
     let programs = library.programs()?.with_manifest_value(manifest)?;
     let shm = Path::new("/dev/shm");
-    let snapshot = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
-    Package::Exl3K4Mc.write_snapshot(snapshot.path())?;
-    let catalog = cuteafd_loader::read_expert_catalog(snapshot.path())?;
+    let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+    let snapshot = snapshots.path().join("models--test--ergo/snapshots").join("a".repeat(40));
+    std::fs::create_dir_all(snapshot.parent().context("snapshots")?)?;
+    Package::Exl3K4Mc.write_snapshot(&snapshot)?;
+    cuteafd_loader::plan::testing::publish_ergo_reply_ref(&snapshot, &[LAYER]);
+    let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
     let weights = [Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneExl3Tp { layer: LAYER, rank: 0, world: WORLD },
         BUDGET)?];
-    let table = DirectionTable {
-        device: DeviceAllocation::new(&library, DirectionTable::LAYER_BYTES, Tag::workspace("reply-ref/q"))?,
-        layers: vec![LAYER], fingerprints: vec![String::new()], sha256: String::new(),
-    };
+    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
+        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    let sidecar = cuteafd_loader::families::ergo::reply_ref::Sidecar::open_view(&view)?.context("sidecar")?;
+    let mut host = vec![0u8; DirectionTable::LAYER_BYTES];
+    let table = crate::shared::experts::exl3::reply_ref::derive(&programs, &library, &weights, &sidecar, WORLD, &mut host)?;
+    // Review #3020 I4: the derivation's three device buffers and its upload window are freed before
+    // `q` is allocated, and the window of `q`'s own upload right after it.
+    // S T: stream, d: device free, F: window free, D: `q`, A: window (copies are not logged here).
+    let events = fixture.events()?;
+    ensure!(events.ends_with("STdddFDAF"), "reply-ref derivation released its memory out of order: {events}");
     let directions = table.layer(0)?.ptr as usize;
     let executors: Vec<u64> = (11..11 + WORLD as u64).collect();
 
