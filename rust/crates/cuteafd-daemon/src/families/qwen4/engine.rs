@@ -2378,14 +2378,12 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {
-            let sparks = experts.spark_world_size();
-            ensure!(
-                self.cfg.architecture == Qwen4Architecture::Moe
-                    && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
-                        self.gdn_banks.len(), sparks, self.kv_format,
-                    ),
-                "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1..=2 RTX coordinators and 0..=8 Sparks"
-            );
+            validate_hybrid_i4mr(
+                self.cfg.architecture,
+                self.gdn_banks.len(),
+                experts.spark_world_size(),
+                self.kv_format,
+            )?;
         }
         if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
@@ -5670,6 +5668,24 @@ fn unit_tap_span(tokens: usize, rows: &std::ops::Range<usize>) -> Option<(usize,
     (first < rows.end).then(|| (first - rows.start, rows.end - first, first - tail))
 }
 
+/// Validate that a hybrid Qwen4 engine using `GQA_KV_CACHE=i4mr` stays within the
+/// public Qwen4 MoE RHT-128 bounds (`1..=2` RTX coordinators, `0..=8` Spark world size) (#788).
+fn validate_hybrid_i4mr(
+    architecture: Qwen4Architecture,
+    rtx: usize,
+    sparks: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+) -> Result<()> {
+    ensure!(
+        architecture == Qwen4Architecture::Moe
+            && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                rtx, sparks, kv_format,
+            ),
+        "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1..=2 RTX coordinators and 0..=8 Sparks"
+    );
+    Ok(())
+}
+
 /// Call-relative DFlash2 tap spans for the two chunks (`0..lead` and `lead..total`) of a
 /// BMS mid-page `prefill_device_split` call (#788). Each chunk gets its exact slice of the
 /// call's final `min(total, TAP_ROWS)` rows so chunk 2 never overwrites chunk 1's tap rows.
@@ -7610,5 +7626,42 @@ mod verify_invariance_tests {
             "prefill_device_split must scope tap_spans with ClearTapSpans around both chunks");
         assert_eq!(split_fn.matches("*self.tap_spans.borrow_mut() = Some(").count(), 2,
             "prefill_device_split must install tap_spans for both chunks");
+    }
+
+    #[test]
+    fn install_hybrid_i4mr_guard_uses_spark_world_size_and_enforces_bounds() {
+        use cuteafd_core::GqaRowServingLayout;
+
+        for rtx in 1..=2 {
+            for sparks in 0..=8 {
+                validate_hybrid_i4mr(Qwen4Architecture::Moe, rtx, sparks, GqaRowServingLayout::I4mr)
+                    .unwrap_or_else(|e| panic!("rtx={rtx} sparks={sparks} must pass: {e:#}"));
+            }
+        }
+        for (label, arch, rtx, sparks) in [
+            ("zero rtx", Qwen4Architecture::Moe, 0, 0),
+            ("three rtx", Qwen4Architecture::Moe, 3, 0),
+            ("nine sparks", Qwen4Architecture::Moe, 1, 9),
+            ("two rtx nine sparks", Qwen4Architecture::Moe, 2, 9),
+            ("flash_next", Qwen4Architecture::FlashNext, 1, 0),
+        ] {
+            assert!(
+                validate_hybrid_i4mr(arch, rtx, sparks, GqaRowServingLayout::I4mr).is_err(),
+                "{label} must be refused for i4mr",
+            );
+        }
+        // Guard against reverting `experts.spark_world_size()` back to `experts.transport.len()`
+        // in `install_hybrid` (Review #2823 NIT 1): one link can carry a multi-Spark world size > 8.
+        let body = include_str!("engine.rs");
+        let install_fn = body.split_once("\n    pub fn install_hybrid(").unwrap().1
+            .split_once("\n    pub(crate) fn has_sparks(").unwrap().0;
+        let i4mr_block = install_fn
+            .split_once("if self.kv_format == cuteafd_core::GqaRowServingLayout::I4mr {")
+            .unwrap().1
+            .split_once("\n        }").unwrap().0;
+        assert!(i4mr_block.contains("experts.spark_world_size()"),
+            "install_hybrid i4mr guard must query experts.spark_world_size()");
+        assert!(!i4mr_block.contains("experts.transport.len()"),
+            "install_hybrid i4mr guard must not count links via experts.transport.len()");
     }
 }

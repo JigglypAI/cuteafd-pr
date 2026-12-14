@@ -1958,3 +1958,108 @@ fn installed_ernie55_public_planner_selects_the_bundled_dspark() {
     assert_eq!(drafter, 0, "{stderr}");
     assert!(!status.is_empty() && status.iter().all(|s| s == "disabled"), "{status:?}");
 }
+
+#[test]
+fn qwen4_moe_bms_auto_speculator_settings_only_and_launcher_parity() {
+    use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let mut target_cfg: serde_json::Value = serde_json::from_str(include_str!(
+        "../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+    ))
+    .unwrap();
+    let fp8_cfg: serde_json::Value = serde_json::from_str(include_str!(
+        "../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json"
+    ))
+    .unwrap();
+    target_cfg["quantization_config"] = fp8_cfg["quantization_config"].clone();
+    target_cfg["text_config"]["mtp_num_hidden_layers"] = 1.into();
+    std::fs::write(target.join("config.json"), target_cfg.to_string()).unwrap();
+
+    let empty_hf = work.path().join("hf-empty");
+    std::fs::create_dir_all(&empty_hf).unwrap();
+
+    let seeded_hf = work.path().join("hf-seeded");
+    let draft_snap = seeded_hf
+        .join("hub")
+        .join(format!("models--{}", MODEL_ID.replace('/', "--")))
+        .join("snapshots")
+        .join(REVISION);
+    std::fs::create_dir_all(&draft_snap).unwrap();
+    std::fs::write(
+        draft_snap.join("config.json"),
+        include_str!("../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+    )
+    .unwrap();
+
+    let run_plan = |hf_home: &std::path::Path, kv: &str, rtx: usize, sparks: usize, spec: &str| {
+        let cfg_path = work.path().join(format!(
+            "plan-{}-{}-{rtx}-{sparks}-{spec}.config",
+            hf_home.file_name().unwrap().to_str().unwrap(),
+            kv.replace(':', "_"),
+        ));
+        std::fs::write(
+            &cfg_path,
+            format!("GQA_KV_CACHE={kv}\nRTX_GPUS={rtx}\nSPARK_COUNT={sparks}\nSPECULATOR={spec}\n"),
+        )
+        .unwrap();
+        test_command(env!("CARGO_BIN_EXE_cuteafd"))
+            .arg("plan")
+            .arg(&target)
+            .args(["--resolve-settings-only", "--hf-home"])
+            .arg(hf_home)
+            .arg("--config")
+            .arg(&cfg_path)
+            .env("HF_HOME", hf_home)
+            .output()
+            .unwrap()
+    };
+
+    for kv in ["i4m", "i8:i4m", "i4mr"] {
+        for (rtx, sparks) in [(1usize, 0usize), (2, 0), (1, 1), (1, 8), (2, 4)] {
+            // 1. DFlash2 installed -> SPECULATOR=auto resolves to dflash2 (matches run-family.sh).
+            let out = run_plan(&seeded_hf, kv, rtx, sparks, "auto");
+            assert!(
+                out.status.success(),
+                "seeded auto kv={kv} rtx={rtx} sparks={sparks}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(json["speculator"], "dflash2", "kv={kv} rtx={rtx} sparks={sparks}: {json}");
+            assert_eq!(json["default_drafter"], MODEL_ID);
+            assert_eq!(json["default_drafter_revision"], REVISION);
+            assert_eq!(json["resolved_settings"]["native_mtp_layers"]["value"], 0);
+
+            // 2. No DFlash2 installed on MTP-equipped checkpoint -> auto falls back to off (never mtp).
+            let out_empty = run_plan(&empty_hf, kv, rtx, sparks, "auto");
+            assert!(
+                out_empty.status.success(),
+                "empty auto kv={kv} rtx={rtx} sparks={sparks}: {}",
+                String::from_utf8_lossy(&out_empty.stderr)
+            );
+            let json_empty: serde_json::Value = serde_json::from_slice(&out_empty.stdout).unwrap();
+            assert_eq!(json_empty["speculator"], "off", "kv={kv} rtx={rtx} sparks={sparks}: {json_empty}");
+            assert_eq!(json_empty["resolved_settings"]["native_mtp_layers"]["value"], 0);
+
+            // 3. Explicit SPECULATOR=off stays off even with DFlash2 installed.
+            let out_off = run_plan(&seeded_hf, kv, rtx, sparks, "off");
+            assert!(out_off.status.success());
+            let json_off: serde_json::Value = serde_json::from_slice(&out_off.stdout).unwrap();
+            assert_eq!(json_off["speculator"], "off");
+
+            // 4. Explicit SPECULATOR=dflash2 stays accepted.
+            let out_df = run_plan(&seeded_hf, kv, rtx, sparks, "dflash2");
+            assert!(out_df.status.success());
+            let json_df: serde_json::Value = serde_json::from_slice(&out_df.stdout).unwrap();
+            assert_eq!(json_df["speculator"], "dflash2");
+
+            // 5. Explicit SPECULATOR=mtp stays refused (RFC #402 C2).
+            let out_mtp = run_plan(&seeded_hf, kv, rtx, sparks, "mtp");
+            assert!(!out_mtp.status.success(), "mtp must fail on BMS kv={kv} rtx={rtx} sparks={sparks}");
+            let stderr = String::from_utf8_lossy(&out_mtp.stderr);
+            assert!(stderr.contains("refuses native MTP"), "kv={kv}: {stderr}");
+        }
+    }
+}

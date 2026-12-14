@@ -33,10 +33,11 @@ qualification evidence; compact core views are not a serving commitment.
   `i4mr`) runs across `1..=2` RTX (`ATTENTION_PLACEMENT=layers`, using global HF
   `layer_idx` RHT-128 sign tables totaling 5,120 B across 10 full-attention
   layers) and `0..=8` Sparks with `DECODE_ROWS <= 64` and
-  `DECODE_GRAPH_BUCKETS != on`: `SPECULATOR=auto` resolves to `off` on BMS
-  pending hardware `spec == decode` lossless qualification, while explicit
-  `SPECULATOR=dflash2` or `off` is accepted across `1..=2` RTX and `0..=8`
-  Sparks (native MTP stays refused on BMS per RFC #402 C2;
+  `DECODE_GRAPH_BUCKETS != on`: `SPECULATOR=auto` resolves to `dflash2` across
+  `1..=2` RTX and `0..=8` Sparks whenever a DFlash2 drafter snapshot is
+  installed/configured (falling back cleanly to `off` when unavailable), and
+  explicit `SPECULATOR=dflash2` or `off` is accepted across `1..=2` RTX and
+  `0..=8` Sparks (native MTP stays refused on BMS per RFC #402 C2;
   `QWEN4_MOE_PREFIX_DRAFT=on` stays non-BMS; MC quants and compact views are
   accepted, unmeasured). On
   `Qwen/Qwen4-35B-A3B-FP8` (`1× RTX`, `0 Sparks`, `SPECULATOR=off`,
@@ -94,9 +95,10 @@ configuration here bypasses the Planned runtime status or the normal
 readiness/placement checks.
 
 **External DFlash2 drafter (#551, #788, the default on 1× and 2× RTX with no
-Spark experts and non-BMS KV cache):** unset or `SPECULATOR=auto` on those
-non-BMS layouts, or an explicit `SPECULATOR=dflash2` (also accepted on BMS
-`i4m`/`i8:i4m`/`i4mr` and with `1..=8` Sparks), serves
+Spark experts for non-BMS KV cache, and across `1..=2` RTX and `0..=8` Sparks
+for BMS `i4m`/`i8:i4m`/`i4mr` KV cache when installed):** unset or
+`SPECULATOR=auto` on those layouts, or an explicit `SPECULATOR=dflash2` (also
+accepted on non-BMS with `1..=8` Sparks), serves
 `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision
 `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`) beside the target instead of native
 MTP. Its body runs in the checkpoint's BF16 through seven
@@ -117,10 +119,12 @@ restored prefix starts the drafter's context empty at the restored
 frontier unless the experimental `QWEN4_MOE_PREFIX_DRAFT=on` keeps its
 ring marks; that opt-in follows the resolved speculator and stays restricted to
 1× RTX non-BMS exact-prefix launches. Native MTP stays refused alongside
-DFlash2 and on BMS KV (RFC #402 C2); `SPECULATOR=mtp` (non-BMS) or `off`
-overrides the default, and BMS (`i4m`, `i8:i4m`, `i4mr`) plus Spark-expert
-launches keep the planner's automatic choice (`off`) until hardware
-`spec == decode` lossless qualification passes.
+DFlash2 and on BMS KV (RFC #402 C2); on BMS (`i4m`, `i8:i4m`, `i4mr`),
+`SPECULATOR=auto` resolves to `dflash2` across `1..=2` RTX and `0..=8` Sparks
+when the DFlash2 drafter is installed/configured and falls back cleanly to `off`
+when unavailable (never selecting native MTP); `SPECULATOR=mtp` (non-BMS) or
+`off` overrides the default, and non-BMS Spark-expert launches keep the
+planner's automatic choice (`off`).
 Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
 quiet-window qualification): a median 390.8 tok/s at C1 and 1392 at C8,
 against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation
