@@ -73,8 +73,9 @@ impl SparkWorld {
 
 const COMPRESSED_REPLY_FLAGS: u32 = crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32
     | crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3;
-const REPLY_FLAGS: u32 = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
-    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES | COMPRESSED_REPLY_FLAGS;
+/// The reply agreement a response echoes from its request.
+const REPLY_FLAGS: u32 = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16 | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES
+    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE | COMPRESSED_REPLY_FLAGS;
 
 fn combined_output_dtype(flags: u32) -> ExpertV2Dtype {
     if cuteafd_core::expert_geometry().fp32_combined_reply() { ExpertV2Dtype::F32 }
@@ -157,8 +158,12 @@ fn validate_reply_agreement(geometry: cuteafd_core::ExpertGeometry, ingress: Exp
     ensure!(matches!(response, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
         | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
         "native request requires exactly one compact BF16 or per-expert partial response agreement");
-    ensure!(flags & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM | response | COMPRESSED_REPLY_FLAGS) == 0,
-        "native complete batches cannot use legacy reduction/compression or stream flags");
+    let reference = flags & crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE;
+    ensure!(reference == 0 || response == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
+        "a partial reference needs per-expert partial replies");
+    let unexpected = flags & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM | response | reference | COMPRESSED_REPLY_FLAGS);
+    ensure!(unexpected == 0, "native complete batches cannot use legacy reduction/compression or stream flags \
+        (0x{unexpected:08x})");
     ensure!(geometry.partial_replies()
         == (response == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
         "native response agreement differs from the worker geometry");
@@ -240,7 +245,7 @@ impl<'a> BackboneRequest<'a> {
     pub fn plane_bytes(&self) -> Result<usize> {
         if let Some(plan) = self.view.partial_plan()? {
             let geometry = cuteafd_core::expert_geometry();
-            return Ok(plan.payload(geometry.topk as usize, geometry.hidden as usize)?.3);
+            return Ok(plan.layout_with(geometry.topk as usize, geometry.hidden as usize, self.partial_reference())?.total);
         }
         (self.rows() as usize)
             .checked_mul(self.output_row_bytes()? as usize)
@@ -384,13 +389,14 @@ impl<'a> V41Tp4Planes<'a> {
         Ok(identity)
     }
     fn set_partial_plan(&mut self, plan: Option<&crate::PartialReplyPlan>) -> Result<()> {
-        let declared = self.partial_flag == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
+        let declared = self.partial_flag & crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES != 0;
+        let reference = self.partial_flag & crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0;
         ensure!(declared == plan.is_some(), "native response flag and partial plan disagree");
         if let Some(plan) = plan {
             plan.validate(self.rows as usize)?;
             let geometry = cuteafd_core::expert_geometry();
             self.partial_payload_bytes = Some(u64::try_from(
-                plan.payload(geometry.topk as usize, geometry.hidden as usize)?.3)?);
+                plan.layout_with(geometry.topk as usize, geometry.hidden as usize, reference)?.total)?);
             self.output_row_bytes = 0;
         }
         Ok(())
@@ -860,7 +866,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         const CHILD: &str = "CUTEAFD_TEST_RESPONSE_CONTRACT";
         let Ok(family) = std::env::var(CHILD) else {
-            for family in ["v41", "glm", "muse", "ernie"] {
+            for family in ["v41", "glm", "muse", "ernie", "ergo"] {
                 let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "expert::tests::declared_response_contracts_and_compact_wire_bytes", "--nocapture"])
                     .env(CHILD, family).output()?;
@@ -871,6 +877,7 @@ mod tests {
         let geometry = match family.as_str() {
             "ernie" => cuteafd_core::ExpertGeometry::ERNIE55_FLASH,
             "muse" => cuteafd_core::ExpertGeometry::MUSE_SPARK,
+            "ergo" => cuteafd_core::ExpertGeometry::ERGO,
             "glm" => cuteafd_core::ExpertGeometry::GLM5,
             _ => cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
         };
@@ -913,6 +920,41 @@ mod tests {
             assert!(V41Tp4Planes::new_ranks(&request, &[1])?.insert(&wrong_dtype).is_err());
             assert!(request.response(1, &payload[..payload.len() - 4]).is_err());
             assert!(BackboneRequest::validate_owned(&owned.with_debug_checksum(), 2).is_err());
+            return Ok(());
+        }
+        if family == "ergo" {
+            // Whole-unit replies with and without the reference (#573): the worker's extent, both
+            // of the coordinator's receive checks and the verbs session agree on one size, and a
+            // reply landed on the GPU must echo its request's reference bit.
+            for (wide, region, reference) in [(PartialWire::Fp8, 0, false), (PartialWire::Nvfp4Row, 1, false),
+                (PartialWire::Fp8, 1, false), (PartialWire::I8, 1, false), (PartialWire::I6, 1, false),
+                (PartialWire::Fp8, 1, true), (PartialWire::I8, 1, true), (PartialWire::I6, 1, true)] {
+                let mut owned = make(ExpertV2Dtype::Fp8E4m3Ue8m0K32)?.with_partial_replies(
+                    PartialReplyPlan { wide, regions: vec![region; 2] })?;
+                if reference { owned = owned.with_partial_reference()?; }
+                BackboneRequest::validate_owned(&owned, 2)?;
+                let frame = owned.encode()?;
+                let native = BackboneRequest::parse(&frame, 2)?;
+                let bytes = native.plane_bytes()?;
+                assert_eq!(Some(bytes), owned.partial_payload_bytes(geometry.topk as usize, geometry.hidden as usize)?);
+                assert_eq!(crate::verbs::verbs_host_expected_response_wire_bytes(&owned)?, 96 + bytes);
+                let payload = vec![0x37; bytes];
+                for flip in [false, true] {
+                    let mut landed = V41Tp4ChunkReceiver::from_owned_ranks(&owned, 2, &[11], frame.len().max(bytes + 96))?;
+                    let mut header = native.response(11, &payload)?.header;
+                    if flip { header.flags ^= crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE; }
+                    let chunk = crate::VerbsHostProtocolV2ResponseChunk { stream_id: 0, header, row_indices: None,
+                        partial_output_payload: crate::VerbsHostProtocolV2ResponsePayload::from_owned(Vec::new()),
+                        wire_bytes: 96 + bytes, landed: true };
+                    assert_eq!(landed.push_landed(&chunk).is_ok(), !flip, "{wide:?} reference {reference}");
+                }
+                // The reference is a property of partial replies alone.
+                let mut combined = owned.clone();
+                combined.header.flags = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
+                    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE;
+                combined.partial = None;
+                assert!(BackboneRequest::validate_owned(&combined, 2).is_err());
+            }
             return Ok(());
         }
         if family != "muse" {

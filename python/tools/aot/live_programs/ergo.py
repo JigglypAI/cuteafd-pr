@@ -5,7 +5,8 @@ section launches (``cuteafd-daemon`` ``families/ergo/live_rows.rs``), already in
 the worklist from ``export_b12x_ergo_aot``:
 
 - ``ergo_attention_{qkv_post,gqa,swa_commit,norm,residual_gate,expert_input_quant}``;
-- ``ergo_tp_combine_{bf16,fp8,nvfp4,i8}`` (the local TP2 combine);
+- ``ergo_tp_combine_{bf16,fp8,nvfp4,i8}`` (the local TP2 combine; the Spark-only i6 combine
+  and the RFC #573 referenced combines and staging gather run eagerly and have no twin);
 - ``ergo_mxfp4[_a8]_bf16_w{W}_partials_{bf16,fp8}`` (RTX-onboarded MXFP4 experts, A4 and A8);
 - ``ergo_exl3_grouped_{W}`` (RTX-onboarded EXL3 experts);
 - ``draft_bf16_k{K}_n{N}{_f32}_static``: the static BF16 core projections,
@@ -79,6 +80,8 @@ def ergo_live_twins(work) -> list:
         elif (family, op) in LIVE_OPS:
             if op == "ergo_mxfp4_partials" and params.get("input_format") != "bf16":
                 continue  # the FP8-input Spark worker programs run outside the graphs
+            if op == "ergo_tp_combine" and params.get("format") == "i6":
+                continue  # i6 records come only from Sparks, whose combine runs eagerly
             build = _twin_factory(family, op, factory)
         else:
             continue

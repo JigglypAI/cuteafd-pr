@@ -1396,6 +1396,9 @@ if [[ "$role" != expert && -n "$wip_pmul_source" ]]; then
 fi
 wip_pair_from_slot=0
 [[ "$role" != both || -n "$from_slot" ]] || wip_pair_from_slot=1
+# An explicit empty list leaves Spark-only packages out of the coordinator.
+# Resolve once so slot reuse and the Docker build see the same family list.
+wip_coordinator_expert_families="${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}"
 wip_build_key=""
 wip_coordinator_key=""
 wip_expert_key=""
@@ -1414,8 +1417,9 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
       # slot built on an AVX-512 host is never adopted by an AVX2-only one.
       printf 'host-isa coordinator %s spark grace\n' "$wip_coordinator_host_isa"
       printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
+      printf 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=%s\n' "$wip_coordinator_expert_families"
       for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
-        GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT COORDINATOR_EXPERT_FAMILIES EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
+        GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
         VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
         [[ "$key" != KIMIK3_AOT || "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" != OFF ]] || continue
         [[ "$key" != ML4_AOT || "${CUTEAFD_WIP_ML4_AOT:-OFF}" != OFF ]] || continue
@@ -1837,7 +1841,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
     ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \
-    -e "CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}" \
+    -e "CUTEAFD_WIP_EXPERT_FAMILIES=$wip_coordinator_expert_families" \
     -e "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
     -e "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families" \
     "$coordinator_container" \

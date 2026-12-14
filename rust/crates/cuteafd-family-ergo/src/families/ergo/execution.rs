@@ -34,7 +34,7 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
 };
 use cuteafd_loader::families::ergo::{
-    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy, tp2::{Channel, channel_slot_base},
+    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPhases, tp2::{Channel, channel_slot_base},
 };
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
@@ -226,6 +226,10 @@ pub struct Mounted<'r, 'a> {
     head: Allocation<'a>,
     /// The dSpark drafter's tap and input owners (`None` with `SPECULATOR=off`).
     draft: Option<MountedDraft<'a>>,
+    /// The resolved reply wires (RFC #573 section 1a).
+    phases: ErgoPhases,
+    /// The reply-reference host table, staging and gather; present iff a phase is referenced.
+    reply_ref: Option<super::reply_ref::ReplyRefCombine<'a>>,
     works: Vec<Option<Work>>,
     terminal: Terminal,
     // Pair channels alternate by operation ordinal, not by wave or row count.
@@ -253,13 +257,17 @@ impl<'r, 'a> Mounted<'r, 'a> {
         link: Option<SparkLink<'a>>,
         spark: usize,
         local: Vec<super::local::LocalRank<'a>>,
-        policy: ErgoPartialPolicy,
+        policy: ErgoPhases,
         placement_version: u64,
         graph_policies: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
         selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
         is_exl3: bool,
         draft: Option<MountedDraft<'a>>,
+        reply_ref: Option<super::reply_ref::ReplyRefCombine<'a>>,
     ) -> Result<Self> {
+        // Contract C5: the staging and gather exist exactly when a Spark phase is referenced.
+        ensure!(reply_ref.is_some() == (policy.reference() && link.is_some()),
+            "Ergo reply-reference owners differ from the resolved phases");
         ensure!(
             matches!(ranks.len(), 1 | 2)
                 && ranks.len() == caches.len()
@@ -428,6 +436,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
             selector_owners,
             head,
             draft,
+            phases: policy,
+            reply_ref,
             works: (0..shape.waves).map(|_| None).collect(),
             terminal: Terminal::Live,
             attention_ordinal: 0,
@@ -606,11 +616,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         Ok(())
     }
+    /// Drains every rank stream, then the reply-reference gathers that wait on them.
     fn drain_ranks(&self) -> Result<()> {
         for r in &self.ranks {
             r.stream.drain()?;
         }
-        Ok(())
+        self.reply_ref.as_ref().map_or(Ok(()), |reply_ref| reply_ref.drain())
     }
     fn segment(
         &self,
@@ -1206,9 +1217,21 @@ impl<'r, 'a> Mounted<'r, 'a> {
         // BF16 requests ship the router's own input. Every wave shares `normed`, which is
         // safe: the send copies its sources in stream order, before later work rewrites it.
         let wire = if bf16_rows { normed } else { r.p("expert_wire", wave)? };
+        let (lane, live) = (r.raw(), origins.len());
+        // RFC #573 C7: a referenced unit forks its direction gather from right after RouteQuant
+        // onto the return slot the send picks, for the live rows only.
+        let referenced = Reply::spark(self.phases, kind == ExpertV2SourceKind::Prefill).reference();
+        let mut reply_ref = if referenced {
+            let reply_ref = self.reply_ref.as_mut().context("Ergo referenced phase without its staging")?;
+            // SAFETY: `lane` is the unit's live stream on the Spark home.
+            unsafe { reply_ref.route_ready(lane)? };
+            Some(reply_ref)
+        } else {
+            None
+        };
         // SAFETY: ids, weights and the FP8 wire are wave-private until the shared scheduler
         // lands and commits this unit; BF16 rows are covered by the stream order above.
-        unsafe {
+        let sent = unsafe {
             self.exchange.send(
                 self.link
                     .as_mut()
@@ -1218,9 +1241,15 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 kind,
                 origins,
                 [ids, weights, wire],
-                r.raw(),
+                lane,
             )
+        }?;
+        if let Some(reply_ref) = reply_ref.as_mut() {
+            // SAFETY: `ids` is rewritten only by a later RouteQuant of this wave, ordered after
+            // this unit's combine, which waits for the gather.
+            unsafe { reply_ref.gather(sent.slot(), ids, live, layer)? };
         }
+        Ok(sent)
     }
 
     fn enqueue_shared_and_combine_finish(
@@ -1331,6 +1360,14 @@ impl<'r, 'a> Mounted<'r, 'a> {
             r.raw(),
         )?;
         ensure!(landed.rows == live, "Ergo routed partial rows differ from live rows");
+        let slot = landed.slot();
+        let staging = if landed.reply.reference() {
+            let reply_ref = self.reply_ref.as_ref().context("Ergo referenced reply without its staging")?;
+            // SAFETY: the combine below runs on this lane.
+            Some(unsafe { reply_ref.before_combine(r.raw(), slot)? })
+        } else {
+            None
+        };
         let combine = if kind == ExpertV2SourceKind::Prefill {
             &self.prefill_combine
         } else {
@@ -1360,6 +1397,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     ids: r.p("route_ids", wave)?,
                     weights: r.p("route_weights", wave)?,
                     scale,
+                    staging,
                     out: routed,
                 },
                 r.raw(),
@@ -1375,6 +1413,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
             }
             Ok(())
         })?;
+        if staging.is_some() {
+            let lane = r.raw();
+            let reply_ref = self.reply_ref.as_mut().context("Ergo referenced reply without its staging")?;
+            // SAFETY: the referenced combine was enqueued on `lane` above.
+            unsafe { reply_ref.after_combine(lane, slot)? };
+        }
         self.exchange.consumed(
             self.link
                 .as_mut()
@@ -1445,6 +1489,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                             ids,
                             weights,
                             scale,
+                            staging: None,
                             out: routed,
                         },
                         r.raw(),
@@ -1578,6 +1623,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                         ids: r0.p("route_ids", wave)?,
                         weights: r0.p("route_weights", wave)?,
                         scale,
+                        staging: None,
                         out: routed,
                     },
                     r0.raw(),
@@ -2267,6 +2313,14 @@ mod tests {
         assert!(complete.contains("first_touch_pending()"));
         assert!(complete.contains("if first_touch || census"));
         assert_eq!(complete.matches("self.drain_ranks()").count(), 1);
+        // Review #3020 I2: cancellation and teardown drain the gathers after the lanes they wait
+        // on, and teardown before it clears any graph storage.
+        let body = |name: &str| source.split(name).nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(body("    fn drain_ranks(&self)").split("r.stream.drain()?").nth(1).unwrap().contains("reply_ref.drain()"));
+        assert!(body("    fn cancel(&mut self").contains("self.drain_ranks()"));
+        let teardown = body("    fn terminal_teardown(&mut self)");
+        assert!(teardown.find("self.drain_ranks()?").unwrap() < teardown.find("clear_drained()").unwrap());
+        assert!(teardown.find("terminal_quiesce()?").unwrap() < teardown.find("self.drain_ranks()?").unwrap());
         assert!(!complete.contains("r.stream.drain()"));
         assert!(!source.contains("const PARTIAL: usize = 4"));
     }

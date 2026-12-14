@@ -393,6 +393,7 @@ impl<'a> Exl3Worker<'a> {
             epilogue.slots(),
             self.pending.slots()
         );
+        epilogue.validate_layers(&self.layer_ids)?;
         self.partial = Some(epilogue);
         Ok(())
     }
@@ -1270,6 +1271,7 @@ impl<'a> Exl3Worker<'a> {
                     let geometry = cuteafd_core::expert_geometry();
                     epilogue.launch_slot(
                         slot,
+                        self.layer,
                         plan,
                         request.rows() as usize,
                         geometry.topk as usize,
