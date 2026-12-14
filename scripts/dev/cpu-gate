@@ -2425,17 +2425,16 @@ def _cargo_cmake_caches(target):
             direct_out = crate / 'out'
             if not direct_out.is_symlink() and direct_out.is_dir():
                 out_dirs.append(direct_out)
-            else:
-                try:
-                    crate_subs = sorted(crate.iterdir())
-                except OSError:
-                    crate_subs = []
-                for crate_sub in crate_subs:
-                    if crate_sub.is_symlink() or not crate_sub.is_dir():
-                        continue
-                    nested_out = crate_sub / 'out'
-                    if not nested_out.is_symlink() and nested_out.is_dir():
-                        out_dirs.append(nested_out)
+            try:
+                crate_subs = sorted(crate.iterdir())
+            except OSError:
+                crate_subs = []
+            for crate_sub in crate_subs:
+                if crate_sub.name == 'out' or crate_sub.is_symlink() or not crate_sub.is_dir():
+                    continue
+                nested_out = crate_sub / 'out'
+                if not nested_out.is_symlink() and nested_out.is_dir():
+                    out_dirs.append(nested_out)
             for out_dir in out_dirs:
                 direct_cache = out_dir / 'CMakeCache.txt'
                 if not direct_cache.is_symlink() and direct_cache.is_file():

@@ -1895,6 +1895,63 @@ def test_purge_stale_cmake_caches_skips_symlinks_at_every_level(tmp_path):
     assert (ext_profile / 'CMakeCache.txt').is_file()
 
 
+def test_purge_stale_cmake_caches_scans_nested_out_even_when_direct_out_exists(tmp_path):
+    """Nested <crate>/<hash>/out CMake caches are still detected and purged when <crate>/out/ also exists."""
+    head = tmp_path / 'head'
+    launcher = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    cc_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cc_old = head / 'compiler-cache-runs' / 'oldrun123456' / 'compiler-cache' / 'bin' / '0000' / 'cc'
+    for path in (launcher, cc_cur, cc_old):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+
+    fresh_cache = (
+        f'CMAKE_C_COMPILER:STRING={cc_cur}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+    )
+    stale_cache = (
+        f'CMAKE_C_COMPILER:STRING={cc_old}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+    )
+
+    target = head / 'target-cpu-gate-kache'
+
+    def seed_dir(bld, text):
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('x')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    # Case 1: Crate dir has BOTH a fresh direct out/build/ AND a stale nested <hash>/out/build/
+    # plus a fresh nested <hash2>/out/build/.
+    crate_both = target / 'debug' / 'build' / 'turbojpeg-sys'
+    direct_fresh = seed_dir(crate_both / 'out' / 'build', fresh_cache)
+    nested_stale = seed_dir(crate_both / 'deadbeef' / 'out' / 'build', stale_cache)
+    nested_fresh = seed_dir(crate_both / 'abcd1234' / 'out' / 'build', fresh_cache)
+
+    # Case 2: Crate dir has an empty direct out/ directory alongside a stale nested <hash>/out/CMakeCache.txt.
+    crate_empty_direct = target / 'debug' / 'build' / 'mixed-crate'
+    (crate_empty_direct / 'out').mkdir(parents=True)
+    nested_direct_stale = seed_dir(crate_empty_direct / '11223344' / 'out', stale_cache)
+
+    env = {
+        'PATH': os.environ['PATH'],
+        'CC': str(cc_cur),
+        'CMAKE_C_COMPILER_LAUNCHER': str(launcher),
+    }
+    purged = gate.purge_stale_cmake_caches(target, env)
+    assert set(purged) == {str(nested_stale), str(nested_direct_stale)}
+    for stale in (nested_stale, nested_direct_stale):
+        assert not (stale / 'CMakeCache.txt').exists()
+        assert not (stale / 'CMakeFiles').exists()
+    for kept in (direct_fresh, nested_fresh):
+        assert (kept / 'CMakeCache.txt').is_file()
+        assert (kept / 'CMakeFiles').is_dir()
+
+
 def test_build_leg_notification_records_termination(tmp_path):
     helper = ROOT / 'scripts/lib/build-supervision.sh'
     ready = tmp_path / 'ready'

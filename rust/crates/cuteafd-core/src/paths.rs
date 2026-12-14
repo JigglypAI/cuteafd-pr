@@ -118,26 +118,36 @@ fn default_start_dir() -> PathBuf {
 /// Resolve the repository root containing `rust/Cargo.toml` from `start` without baking a
 /// compile-time `CARGO_MANIFEST_DIR` path into compiled artifacts (which busts Cargo
 /// fingerprints and kache cache keys across worktrees and remote staging paths; #738).
+///
+/// Stops ascending at a `peerswarm.state` directory boundary so external `CARGO_TARGET_DIR`
+/// executables under `<outer>/peerswarm.state/caches/builds/...` do not falsely resolve to the
+/// outer checkout instead of falling through to `cwd`, while nested worktrees under
+/// `peerswarm.state/peers/...` resolve their own root before reaching `peerswarm.state`.
 pub fn repo_root_from(start: &Path) -> Option<PathBuf> {
-    resolve_existing(start)
-        .ancestors()
-        .find(|probe| probe.join("rust/Cargo.toml").is_file() && probe.join("rust/crates").is_dir())
-        .map(Path::to_path_buf)
+    for probe in resolve_existing(start).ancestors() {
+        if probe.join("rust/Cargo.toml").is_file() && probe.join("rust/crates").is_dir() {
+            return Some(probe.to_path_buf());
+        }
+        if probe.file_name().is_some_and(|name| name == "peerswarm.state") {
+            break;
+        }
+    }
+    None
 }
 
 fn candidate_start_dirs(
     manifest_env: Option<&OsStr>,
-    cwd: Option<&Path>,
     exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = manifest_env.filter(|value| !value.is_empty()) {
         candidates.push(PathBuf::from(dir));
     }
-    if let Some(dir) = cwd {
+    if let Some(dir) = exe_dir {
         candidates.push(dir.to_path_buf());
     }
-    if let Some(dir) = exe_dir {
+    if let Some(dir) = cwd {
         candidates.push(dir.to_path_buf());
     }
     candidates
@@ -156,13 +166,14 @@ fn format_candidates(candidates: &[PathBuf]) -> String {
 }
 
 /// Resolve the repository root (`<repo>` containing `rust/Cargo.toml` and `rust/crates/`) from
-/// runtime candidates, failing closed when none belongs to a recognizable workspace checkout.
+/// runtime candidates in preference order (`manifest_env`, then `exe_dir`, then `cwd`), failing
+/// closed when none belongs to a recognizable workspace checkout.
 pub fn try_repo_root_with(
     manifest_env: Option<&OsStr>,
     cwd: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let candidates = candidate_start_dirs(manifest_env, cwd, exe_dir);
+    let candidates = candidate_start_dirs(manifest_env, exe_dir, cwd);
     for start in &candidates {
         if let Some(root) = repo_root_from(start) {
             return Ok(root);
@@ -174,10 +185,11 @@ pub fn try_repo_root_with(
     ))
 }
 
-/// Resolve a workspace crate's manifest directory (`<repo>/rust/crates/<crate_name>`) at runtime.
+/// Resolve a workspace crate's manifest directory (`<repo>/rust/crates/<crate_name>`) at runtime
+/// in preference order (`manifest_env`, then `exe_dir`, then `cwd`).
 ///
 /// Fails closed when none of the candidate paths belongs to a recognizable workspace checkout
-/// or when `rust/crates/<crate_name>/Cargo.toml` is absent.
+/// or when `rust/crates/<crate_name>/Cargo.toml` is absent from the resolved workspace.
 pub fn try_crate_manifest_dir_with(
     crate_name: &str,
     manifest_env: Option<&OsStr>,
@@ -202,13 +214,18 @@ pub fn try_crate_manifest_dir_with(
             return Ok(path);
         }
     }
-    let candidates = candidate_start_dirs(manifest_env, cwd, exe_dir);
+    let candidates = candidate_start_dirs(manifest_env, exe_dir, cwd);
     for start in &candidates {
         if let Some(root) = repo_root_from(start) {
             let candidate = root.join("rust/crates").join(crate_name);
             if candidate.join("Cargo.toml").is_file() {
                 return Ok(candidate);
             }
+            return Err(format!(
+                "workspace root {} (from {}) does not contain crate '{crate_name}' (missing rust/crates/{crate_name}/Cargo.toml)",
+                root.display(),
+                start.display(),
+            ));
         }
     }
     Err(format!(
@@ -218,7 +235,7 @@ pub fn try_crate_manifest_dir_with(
 }
 
 /// Resolve a workspace crate's manifest directory at runtime using `CARGO_MANIFEST_DIR`
-/// (set by `cargo test` and `cargo-nextest`), `current_dir`, or `current_exe`.
+/// (set by `cargo test` and `cargo-nextest`), `current_exe`, or `current_dir`.
 ///
 /// Fails closed with a descriptive error when no candidate belongs to a recognizable workspace
 /// checkout or the requested crate is absent.
@@ -236,8 +253,8 @@ pub fn crate_manifest_dir(crate_name: &str) -> PathBuf {
     try_crate_manifest_dir(crate_name).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// Resolve the repository root at runtime using `CARGO_MANIFEST_DIR`, `current_dir`, or
-/// `current_exe`, failing closed when none belongs to a recognizable workspace checkout.
+/// Resolve the repository root at runtime using `CARGO_MANIFEST_DIR`, `current_exe`, or
+/// `current_dir`, failing closed when none belongs to a recognizable workspace checkout.
 pub fn try_repo_root() -> Result<PathBuf, String> {
     let manifest_env = std::env::var_os("CARGO_MANIFEST_DIR");
     let cwd = std::env::current_dir().ok();
@@ -687,5 +704,104 @@ mod tests {
         // 4. Path-traversal or multi-segment crate names are rejected.
         let invalid_err = try_crate_manifest_dir_with("../evil", Some(core_dir.as_os_str()), None, None).unwrap_err();
         assert!(invalid_err.contains("invalid workspace crate name"), "{invalid_err}");
+    }
+
+    #[test]
+    fn repo_root_and_crate_dir_prefer_exe_dir_over_cwd_and_fall_through_for_external_targets() {
+        let tmp = TestDir::new("exe-vs-cwd");
+        let make_checkout = |path: PathBuf, crates: &[&str]| {
+            std::fs::create_dir_all(path.join("rust/crates")).unwrap();
+            std::fs::write(path.join("rust/Cargo.toml"), "[workspace]\n").unwrap();
+            for name in crates {
+                let dir = path.join("rust/crates").join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\n")).unwrap();
+            }
+            path.canonicalize().unwrap()
+        };
+
+        let checkout_a = make_checkout(tmp.path().join("checkout-a"), &["cuteafd-core"]);
+        let checkout_b = make_checkout(tmp.path().join("checkout-b"), &["cuteafd-core", "cuteafd-extra"]);
+        let checkout_c = make_checkout(tmp.path().join("checkout-c"), &["cuteafd-core"]);
+        let exe_in_a = checkout_a.join("rust/target/debug");
+        let external_exe = tmp.path().join("external-builds/task/target/debug");
+        std::fs::create_dir_all(&exe_in_a).unwrap();
+        std::fs::create_dir_all(&external_exe).unwrap();
+
+        // 1. When CARGO_MANIFEST_DIR is unset and exe lives in checkout A while cwd is checkout B,
+        //    exe_dir wins so placement hashing and native-library discovery match the executable.
+        assert_eq!(
+            try_repo_root_with(None, Some(&checkout_b), Some(&exe_in_a)).unwrap(),
+            checkout_a
+        );
+        assert_eq!(
+            try_crate_manifest_dir_with("cuteafd-core", None, Some(&checkout_b), Some(&exe_in_a)).unwrap(),
+            checkout_a.join("rust/crates/cuteafd-core")
+        );
+        //    Missing crate in exe's checkout fails closed instead of silently borrowing from cwd.
+        let missing_in_a = try_crate_manifest_dir_with(
+            "cuteafd-extra",
+            None,
+            Some(&checkout_b),
+            Some(&exe_in_a),
+        )
+        .unwrap_err();
+        assert!(missing_in_a.contains("cuteafd-extra"), "{missing_in_a}");
+
+        // 2. When CARGO_TARGET_DIR is external (outside any checkout), exe_dir falls through to cwd.
+        assert_eq!(
+            try_repo_root_with(None, Some(&checkout_b), Some(&external_exe)).unwrap(),
+            checkout_b
+        );
+        assert_eq!(
+            try_crate_manifest_dir_with("cuteafd-core", None, Some(&checkout_b), Some(&external_exe)).unwrap(),
+            checkout_b.join("rust/crates/cuteafd-core")
+        );
+
+        // 3. Runtime CARGO_MANIFEST_DIR still takes precedence over both exe_dir and cwd.
+        let manifest_c = checkout_c.join("rust/crates/cuteafd-core");
+        assert_eq!(
+            try_repo_root_with(Some(manifest_c.as_os_str()), Some(&checkout_b), Some(&exe_in_a)).unwrap(),
+            checkout_c
+        );
+        assert_eq!(
+            try_crate_manifest_dir_with(
+                "cuteafd-core",
+                Some(manifest_c.as_os_str()),
+                Some(&checkout_b),
+                Some(&exe_in_a),
+            )
+            .unwrap(),
+            manifest_c
+        );
+
+        // 4. PeerSwarm layout: external CARGO_TARGET_DIR inside <outer>/peerswarm.state/caches/builds/...
+        //    must NOT escape through peerswarm.state to <outer>; it falls through to cwd (nested task),
+        //    while an in-tree exe inside a nested worktree still selects its own worktree ahead of cwd.
+        let outer = make_checkout(tmp.path().join("outer-swarm"), &["cuteafd-core"]);
+        let nested_a = make_checkout(outer.join("peerswarm.state/peers/agy/tasks/a"), &["cuteafd-core"]);
+        let nested_b = make_checkout(outer.join("peerswarm.state/peers/agy/tasks/b"), &["cuteafd-core"]);
+        let ps_external_exe = outer.join("peerswarm.state/caches/builds/task-b/target/debug");
+        let nested_a_exe = nested_a.join("rust/target/debug");
+        std::fs::create_dir_all(&ps_external_exe).unwrap();
+        std::fs::create_dir_all(&nested_a_exe).unwrap();
+
+        assert_eq!(repo_root_from(&ps_external_exe), None);
+        assert_eq!(
+            try_repo_root_with(None, Some(&nested_b), Some(&ps_external_exe)).unwrap(),
+            nested_b
+        );
+        assert_eq!(
+            try_crate_manifest_dir_with("cuteafd-core", None, Some(&nested_b), Some(&ps_external_exe)).unwrap(),
+            nested_b.join("rust/crates/cuteafd-core")
+        );
+        assert_eq!(
+            try_repo_root_with(None, Some(&nested_b), Some(&nested_a_exe)).unwrap(),
+            nested_a
+        );
+        assert_eq!(
+            try_crate_manifest_dir_with("cuteafd-core", None, Some(&nested_b), Some(&nested_a_exe)).unwrap(),
+            nested_a.join("rust/crates/cuteafd-core")
+        );
     }
 }
