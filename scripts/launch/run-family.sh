@@ -2081,7 +2081,7 @@ if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; the
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ ( "$family" == lfm3 || "$family" == ling3 ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
-# native MTP when the checkpoint ships MTP layers (otherwise off).
+# native MTP on qualified non-BMS FP8 layouts unless the launcher selects DFlash2 below.
 if [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 if [[ "$family" == hy4_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=off
@@ -2179,8 +2179,8 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
 # on 2 RTX it drafts beside the head on the first card) for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`)
 # KV caches; a missing drafter checkpoint fails launch with its download command rather than silently serving
-# without speculation. Spark-expert layouts (`1..=8` Sparks, both non-BMS and BMS) keep the planner's
-# automatic choice (`off`) until qualified on hardware; explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
+# without speculation. Spark-expert layouts keep the planner's automatic choice (native MTP on
+# qualified non-BMS FP8 layouts per #557, otherwise off). Explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
 # and 0..=8 Sparks across both non-BMS and BMS KV (native MTP stays refused on BMS per RFC #402 C2).
 # The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
 # COORDINATOR_SPLIT=off keeps the first alone.
