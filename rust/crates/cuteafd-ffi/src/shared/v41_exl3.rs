@@ -398,6 +398,39 @@ mod info_tests {
         }
     }
 
+    /// Every tier pair outside K2..K6 that the exporter or the packager names (`*_BITS`) is one this loader
+    /// takes, and the reverse: a new pair there fails here until `CODE_KEY_TIERS` has it (#802). The
+    /// exporter exempts only the t2p5 and Q pairs from its own K2..K6 rule; another exemption fails too.
+    #[test]
+    fn code_key_tiers_are_the_exporters() {
+        let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
+        let expected: std::collections::BTreeSet<_> = CODE_KEY_TIERS.into_iter().collect();
+        assert_eq!(expected.len(), CODE_KEY_TIERS.len());
+        for file in ["export_b12x_exl3_aot.py", "package_exl3_aot.py"] {
+            let source = std::fs::read_to_string(aot.join(file)).unwrap();
+            let constants: Vec<(&str, &str)> = source.lines().filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+                .filter_map(|line| line.split_once(" = ")).map(|(name, value)| (name, value.split('#').next().unwrap().trim())).collect();
+            let number = |text: &str| text.parse::<u32>().ok().or_else(|| constants.iter()
+                .find(|(name, _)| *name == text).and_then(|(_, value)| value.parse().ok()))
+                .unwrap_or_else(|| panic!("{file}: cannot read the tier {text:?}"));
+            let mut keyed = std::collections::BTreeSet::new();
+            for (name, value) in constants.iter().filter(|(name, _)| name.ends_with("_BITS")) {
+                let pairs: Vec<Vec<u32>> = value.split('[').skip(1)
+                    .map(|rest| rest.split(']').next().unwrap().split(',').map(|text| number(text.trim())).collect()).collect();
+                assert!(!pairs.is_empty(), "{file}: {name} = {value} lists no tiers on its line");
+                for pair in pairs {
+                    let pair: [u32; 2] = pair.try_into().unwrap_or_else(|_| panic!("{file}: {name} is not tier pairs"));
+                    if !pair.iter().all(|bits| (2..=6).contains(bits)) { keyed.insert(pair); }
+                }
+            }
+            assert_eq!(keyed, expected, "{file}: code-key tiers differ from this loader's CODE_KEY_TIERS");
+        }
+        let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
+        let compact: String = exporter.split_whitespace().collect();
+        assert_eq!(compact.matches("(not(t2p5orfitq_q)andany(bnotinrange(2,7)forbinbits))").count(), 1,
+            "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
+    }
+
     /// Loads real coordinator exports, not written-out words (#802: every Q package was refused here, and no
     /// test opened one). `CUTEAFD_TEST_EXL3_EXPORTS` lists export directories (`v41_exl3.json` beside
     /// `libcuteafd_exl3.so`), separated by `:`, which must cover the Q3 (K2/K3) and the t2p5/t3 package.
