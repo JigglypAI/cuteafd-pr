@@ -185,6 +185,19 @@ impl<'a> Arenas<'a> {
     pub fn slots_for(args: &crate::cli::NativeServeArgs) -> usize {
         args.prefix.mark_rule(args.concurrency as usize).slots(mark_bytes(args.dspark))
     }
+    /// Mark slots for the launch after resolving `HOST_CACHE_PLACEMENT`: reserves the host-off
+    /// mark slot count whenever `HOST_CACHE_PLACEMENT=auto` promoted to `Spark` (or fell back to
+    /// `Off`) so live fallback to `Off` keeps full host-off GPU prefix retention.
+    pub fn slots_for_decision(
+        args: &crate::cli::NativeServeArgs,
+        decision: &cuteafd_core::remote_arena::HostCachePlacementDecision,
+    ) -> usize {
+        let host_tier_marks = args.prefix.host_cache_bytes.enabled()
+            && !cuteafd_loader::placement::families::deepseek_v41::admission::uses_host_off_prefix_marks(decision);
+        args.prefix
+            .mark_rule_with_host(args.concurrency as usize, host_tier_marks)
+            .slots(mark_bytes(args.dspark))
+    }
     pub fn owners(&self) -> Vec<std::rc::Rc<Allocation<'a>>> {
         self.target.iter().chain(&self.draft).cloned().collect()
     }

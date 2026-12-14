@@ -196,37 +196,22 @@ fn retire_request<'a, C: DraftChain<'a>>(mut request: Active<'a>, requests: &mut
     retired
 }
 
-/// Allocate the optional pinned pool (or Spark RemoteArena KV tier when
-/// `HOST_CACHE_PLACEMENT=spark`) before signalling HTTP readiness. A bad
-/// cache configuration or allocation failure must fail startup, not leave a
-/// healthy-looking front door whose worker has already exited.
-///
-/// Every registered source-cache plane (`requests.cache().source_buffer_owners()`) and mark arena
-/// (`arenas.owners()`) is passed as a strong `Rc<Allocation<'a>>` so both `CudaCopyEngine` and
-/// `RemoteArenaCopyEngine` retain backing ownership through normal drop and quarantine them on
-/// unproven DMA drain or failed QP teardown even if `requests` unwinds and drops first.
 /// Applies a typed live Spark `remote-arena/kv` attach outcome against `admitted` (mirroring
 /// `resolve_live_spark_engram_outcome` for `ENGRAM_PLACEMENT=auto`):
 ///
 /// - `Attached`: emits any deferred `[UNQUALIFIED_WORK]` warning, publishes
 ///   `host-cache-placement = spark`, and returns the Spark `(config, engine)`.
 /// - `DeclinedAndReleased`:
-///   - under `HOST_CACHE_PLACEMENT=auto`: if the admitted coordinator host ledger (and GPU
-///     pinned page-table budgets) fits the resolved quota, falls back cleanly to local pinned
-///     RAM (`host-cache-placement = local`); otherwise runs cleanly without the host tier
-///     (`None`, `host-cache-placement = off`), warning and republishing `ResolvedSettings`.
+///   - under `HOST_CACHE_PLACEMENT=auto`: disables the host tier cleanly (`None`,
+///     `host-cache-placement = off`), keeping the full host-off GPU prefix mark slots reserved at
+///     admission, warning and republishing `ResolvedSettings`.
 ///   - under explicit `HOST_CACHE_PLACEMENT=spark`: fails startup closed.
 /// - `Fatal`: ALWAYS fails startup closed under both `auto` and `spark` (never swallows an
 ///   uncleaned or unproven Spark commit).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_live_spark_host_tier<'a, B, E>(
     admitted: &mut super::admission::Admitted,
-    prefix: &crate::shared::prefix::PrefixArgs,
-    layout: cuteafd_engine::prefix::FamilyLayout,
-    max_context_tokens: usize,
     spark_config: cuteafd_hostcache::config::Config,
     outcome: crate::shared::prefix::SparkKvAttachOutcome<'a, B>,
-    build_local: impl FnOnce() -> Result<E>,
     wrap_remote: impl FnOnce(crate::shared::prefix::remote_copy::RemoteArenaCopyEngine<'a, B>) -> E,
 ) -> Result<Option<(cuteafd_hostcache::config::Config, E)>>
 where
@@ -234,7 +219,6 @@ where
 {
     use crate::shared::prefix::SparkKvAttachOutcome;
     use cuteafd_core::remote_arena::HostCachePlacementMode;
-    use cuteafd_loader::placement::families::deepseek_v41::admission::HostCacheAutoFallback;
 
     match outcome {
         SparkKvAttachOutcome::Attached(remote) => {
@@ -247,48 +231,16 @@ where
         SparkKvAttachOutcome::DeclinedAndReleased { reason } => {
             match admitted.host.host_cache_placement {
                 HostCachePlacementMode::Auto => {
-                    let chunk = crate::shared::prefix::PrefixArgs::host_chunk_bytes(layout);
-                    match admitted.apply_host_cache_auto_fallback(chunk, &reason)? {
-                        HostCacheAutoFallback::Local { quota, .. } => {
-                            let mut local_config = prefix.host_config_for_placement(
-                                layout,
-                                max_context_tokens,
-                                quota,
-                                false,
-                            )?;
-                            if prefix.host_cache_evict_tokens > 0 {
-                                local_config.eviction_headroom[3] = super::scores::VOCAB as u64 * 4;
-                            }
-                            local_config.validate()?;
-                            let engine = build_local()?;
-                            tracing::warn!(
-                                %reason,
-                                quota_bytes = quota,
-                                host_headroom_bytes = admitted.host_ledger.headroom_bytes,
-                                "HOST_CACHE_PLACEMENT=auto fell back to local pinned host tier after confirmed all-rank Spark KV cleanup"
-                            );
-                            cuteafd_bench::context::ResolvedSettings::placement(
-                                &admitted.placement,
-                            )
-                            .publish();
-                            super::admission::publish_host_cache_placement(
-                                &admitted.host_cache_decision,
-                            );
-                            Ok(Some((local_config, engine)))
-                        }
-                        HostCacheAutoFallback::Disabled { .. } => {
-                            tracing::warn!(
-                                %reason,
-                                quota_bytes = admitted.host.host_budget.quota,
-                                host_headroom_bytes = admitted.host_ledger.headroom_bytes,
-                                "HOST_CACHE_PLACEMENT=auto disabled host tier after confirmed all-rank Spark KV cleanup (admitted host ledger cannot fit local quota)"
-                            );
-                            super::admission::publish_host_cache_placement(
-                                &admitted.host_cache_decision,
-                            );
-                            Ok(None)
-                        }
-                    }
+                    admitted.apply_host_cache_auto_fallback(&reason)?;
+                    tracing::warn!(
+                        %reason,
+                        quota_bytes = admitted.host.host_budget.quota,
+                        host_headroom_bytes = admitted.host_ledger.headroom_bytes,
+                        prefix_mark_slots = admitted.prefix_mark_slots,
+                        "HOST_CACHE_PLACEMENT=auto disabled host tier (retaining full host-off GPU prefix snapshots)"
+                    );
+                    super::admission::publish_host_cache_placement(&admitted.host_cache_decision);
+                    Ok(None)
                 }
                 HostCachePlacementMode::Spark => {
                     anyhow::bail!(
@@ -306,6 +258,38 @@ where
     }
 }
 
+/// Computes and validates the `PrefixConfig` against the allocated mark arena slots and the
+/// admitted `HOST_CACHE_PLACEMENT` decision (preserving full host-off GPU mark slots after an
+/// `auto -> Spark -> Off` live fallback).
+pub(super) fn prefix_config_for(
+    args: &crate::cli::NativeServeArgs,
+    admitted: &super::admission::Admitted,
+    arena_slots: usize,
+) -> Result<cuteafd_engine::prefix::PrefixConfig> {
+    let prefix = &args.prefix;
+    let mark_slots = super::prefix::Arenas::slots_for_decision(args, &admitted.host_cache_decision);
+    ensure!(
+        mark_slots == arena_slots && mark_slots == admitted.prefix_mark_slots,
+        "V4.1 mark arena holds {arena_slots} slots, admitted {} slots, decision mark rule {mark_slots}",
+        admitted.prefix_mark_slots,
+    );
+    Ok(cuteafd_engine::prefix::PrefixConfig {
+        entries: prefix.prefix_cache_entries,
+        mark_slots,
+        keep_logits: true,
+        min_tokens: prefix.prefix_cache_min_tokens,
+    })
+}
+
+/// Allocate the optional pinned pool (or Spark RemoteArena KV tier when
+/// `HOST_CACHE_PLACEMENT=spark`) before signalling HTTP readiness. A bad
+/// cache configuration or allocation failure must fail startup, not leave a
+/// healthy-looking front door whose worker has already exited.
+///
+/// Every registered source-cache plane (`requests.cache().source_buffer_owners()`) and mark arena
+/// (`arenas.owners()`) is passed as a strong `Rc<Allocation<'a>>` so both `CudaCopyEngine` and
+/// `RemoteArenaCopyEngine` retain backing ownership through normal drop and quarantine them on
+/// unproven DMA drain or failed QP teardown even if `requests` unwinds and drops first.
 pub(super) fn prepare_prefix_cache<'a>(
     lib: &'a std::sync::Arc<NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
@@ -370,40 +354,21 @@ pub(super) fn prepare_prefix_cache<'a>(
                 shared_ctx: shared_remote_ctx,
                 timeout: cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
             };
-            // Clone `owners` before the Spark attempt so local fallback can register the exact
-            // same strong `Rc<Allocation<'a>>` owners after `prereg` drops on Spark decline.
-            let spark_owners = owners.clone();
             // SAFETY: EVERY registered V4.1 source-cache plane and mark arena is passed as a
-            // strong `Rc<Allocation<'a>>` in `spark_owners` (and `owners` on local fallback),
-            // kept live through normal drop and any unproven-drain/QP-teardown quarantine.
+            // strong `Rc<Allocation<'a>>` in `owners`, kept live through normal drop and any
+            // unproven-drain/QP-teardown quarantine.
             let outcome = unsafe {
                 crate::shared::prefix::HostTier::build_spark_outcome(
                     lib.as_ref(),
-                    spark_owners,
+                    owners,
                     Vec::new(),
                     spark_spec,
                 )
             };
             resolve_live_spark_host_tier(
                 admitted,
-                prefix,
-                layout,
-                args.max_context_tokens as usize,
                 config,
                 outcome,
-                || {
-                    // SAFETY: `buffers` is empty; `owners` holds every strong `Rc<Allocation<'a>>`.
-                    unsafe {
-                        crate::shared::prefix::HostTier::build(
-                            cuteafd_core::remote_arena::HostCachePlacementMode::Local,
-                            lib.as_ref(),
-                            &[],
-                            owners,
-                            Vec::new(),
-                            None,
-                        )
-                    }
-                },
                 crate::shared::prefix::HostCopyEngine::Remote,
             )?
         } else {
@@ -434,10 +399,7 @@ pub(super) fn prepare_prefix_cache<'a>(
             None
         }
     } else { None };
-    let mark_slots = prefix.mark_rule(args.concurrency as usize).slots(layout.mark_bytes);
-    ensure!(mark_slots == arenas.slots(), "V4.1 mark arena holds {} slots, the mark rule {mark_slots}", arenas.slots());
-    let config = cuteafd_engine::prefix::PrefixConfig { entries, mark_slots, keep_logits: true,
-        min_tokens: prefix.prefix_cache_min_tokens };
+    let config = prefix_config_for(args, admitted, arenas.slots())?;
     PrefixCache::new(arenas, config, host, layout)
 }
 

@@ -282,22 +282,26 @@ pub struct SparkKvTierSpec {
 /// Typed outcome of live Spark `remote-arena/kv` attachment inside [`HostTier`].
 ///
 /// Mirrors [`crate::shared::remote_arena_session::SparkEngramAttachOutcome`]:
-/// only [`Self::DeclinedAndReleased`] permits `HOST_CACHE_PLACEMENT=auto` to fall back (to local
-/// pinned RAM when the admitted host ledger fits the quota, or without the host tier otherwise).
-/// It is constructed strictly after confirmed all-rank `RemoteArenaReleaseAck { owner: Kv }`
-/// proving zero Spark KV arenas remain allocated on any rank. Any local setup/alignment/MR error,
-/// protocol/session mismatch, or incomplete Spark cleanup returns [`Self::Fatal`] and ALWAYS fails
-/// startup closed.
+/// [`Self::DeclinedAndReleased`] permits `HOST_CACHE_PLACEMENT=auto` to fall back cleanly to `off`
+/// (with full host-off GPU prefix mark retention) when either:
+/// - coordinator-side setup failed BEFORE any Spark rank was contacted (opening RDMA context,
+///   landing probe, or GPU dma-buf MR registration — zero Spark memory committed), or
+/// - Spark attach failed and every rank returned `RemoteArenaReleaseAck { owner: Kv }` proving
+///   zero Spark KV arenas remain allocated.
+///
+/// Any post-contact protocol/session mismatch or incomplete Spark cleanup returns [`Self::Fatal`]
+/// and ALWAYS fails startup closed even under `auto`. Explicit `HOST_CACHE_PLACEMENT=spark` fails
+/// closed on both `DeclinedAndReleased` and `Fatal`.
 pub enum SparkKvAttachOutcome<
     'a,
     B: RemoteArenaBackend + 'static = NativeRemoteArenaBackend,
 > {
     /// All Spark ranks committed `remote-arena/kv` and connected the initiator copy engine.
     Attached(RemoteArenaCopyEngine<'a, B>),
-    /// Confirmed recoverable Spark KV attach failure with all-rank `RemoteArenaReleaseAck`
-    /// proving zero Spark KV arenas remain allocated on any rank.
+    /// Recoverable pre-Spark setup error or confirmed all-rank `RemoteArenaReleaseAck` proving
+    /// zero Spark KV arenas remain allocated on any rank.
     DeclinedAndReleased { reason: String },
-    /// Unrecoverable startup failure; ALWAYS fails startup closed even under `auto`.
+    /// Unrecoverable startup failure (e.g. unconfirmed Spark cleanup); ALWAYS fails closed.
     Fatal(anyhow::Error),
 }
 
@@ -579,7 +583,13 @@ impl HostTier {
 
         let (control_peers, client, prereg) = match prep {
             Ok(ready) => ready,
-            Err(err) => return SparkKvAttachOutcome::Fatal(err),
+            Err(err) => {
+                return SparkKvAttachOutcome::DeclinedAndReleased {
+                    reason: format!(
+                        "coordinator setup failed before contacting Sparks (zero Spark memory committed): {err:#}"
+                    ),
+                };
+            }
         };
 
         attach_spark_kv_outcome(&client, &control_peers, spec.per_rank_arena_bytes, |ranks| {
@@ -704,7 +714,11 @@ impl HostTier {
             Ok(())
         })();
         if let Err(err) = prep {
-            return SparkKvAttachOutcome::Fatal(err);
+            return SparkKvAttachOutcome::DeclinedAndReleased {
+                reason: format!(
+                    "coordinator setup failed before contacting Sparks (zero Spark memory committed): {err:#}"
+                ),
+            };
         }
         let client = RemoteArenaClusterClient::new(driver);
         attach_spark_kv_outcome(&client, control_peers, per_rank_arena_bytes, |mut ranks| {
@@ -1196,6 +1210,45 @@ mod tests {
             SparkKvAttachOutcome::Attached(_) => panic!("unreachable peer cannot attach"),
         }
         assert!(!s0.host.has_committed_kv());
+
+        // 3. Coordinator-side pre-Spark setup error (e.g. second GPU landing probe / dma-buf
+        //    registration fails BEFORE any Spark rank is contacted) -> `DeclinedAndReleased` so
+        //    `auto` falls back cleanly to `Off`, while explicit `build_spark_with_probe_and_driver`
+        //    still fails closed!
+        let bad_probes = [make_probe(0, false, 100)];
+        match HostTier::build_spark_outcome_with_probe_and_driver(
+            &bad_probes,
+            &refuse_peers,
+            REMOTE_ARENA_THP_BYTES,
+            Arc::clone(&initiator),
+            vec![dev_region],
+        ) {
+            SparkKvAttachOutcome::DeclinedAndReleased { reason } => {
+                assert!(
+                    reason.contains("coordinator setup failed before contacting Sparks")
+                        && reason.contains("failed RemoteArena GPUDirect dma-buf landing probe"),
+                    "unexpected pre-Spark decline reason: {reason}"
+                );
+            }
+            SparkKvAttachOutcome::Attached(_) => panic!("unusable landing probe cannot attach"),
+            SparkKvAttachOutcome::Fatal(err) => {
+                panic!("pre-Spark setup error should return DeclinedAndReleased, got Fatal: {err:#}")
+            }
+        }
+        assert!(
+            HostTier::build_spark_with_probe_and_driver(
+                &bad_probes,
+                &refuse_peers,
+                REMOTE_ARENA_THP_BYTES,
+                Arc::clone(&initiator),
+                vec![dev_region],
+            )
+            .is_err(),
+            "explicit spark path must still fail closed on pre-Spark setup error"
+        );
+        assert!(!s0.host.has_committed_kv());
+        assert!(!s1_refuse.host.has_committed_kv());
+
         drop(s0);
         drop(s1_refuse);
     }

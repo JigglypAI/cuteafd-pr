@@ -42,7 +42,10 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
         options.prefix_entries("deepseek_v41"), crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark),
         options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
-    ensure!(marks <= 258, "V4.1 prefix slots exceed 2 * 128 retained turns + 2");
+    let host_off_marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
+        options.prefix_entries("deepseek_v41"), crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark),
+        options.mimo_prefix_mark_bytes, false));
+    ensure!(marks <= 258 && host_off_marks <= 258, "V4.1 prefix slots exceed 2 * 128 retained turns + 2");
     // Immutable COW tails retain the configured conversations, independently of staging marks.
     let turns = if options.host_cache_bytes != Some(0) && marks > 0 { options.prefix_entries("deepseek_v41") }
         else { marks.saturating_sub(2) / 2 };
@@ -247,8 +250,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     } else {
         0
     };
-    let host_reserve = admission::V41_HOST_BUDGET_RESERVE_BYTES;
-    let budgets = admission::production_budgets(&cards, crate::placement::reserve::gpu("deepseek_v41"), Some(host), host_reserve,
+    let budgets = admission::production_budgets(&cards, crate::placement::reserve::gpu("deepseek_v41"), Some(host), 0,
         &options.spark_capacities(spark_ranks))?;
     let expert_usage_host_bytes =
         admission::v41_expert_usage_host_bytes(&checkpoint.config, ranks, options.expert_usage)?;
@@ -268,6 +270,18 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
                      candidate_encoders: Vec<crate::plan::encoder::EncoderPlacement>|
      -> Result<admission::AdmittedV41> {
         let mut owners_vec = physical.clone();
+        let mut startup_vec = startup.clone();
+        let mut draft_opt = draft.clone();
+        if admission::uses_host_off_prefix_marks(&host_facts.host_cache_decision) {
+            admission::upgrade_prefix_mark_owners(
+                &mut owners_vec,
+                &mut startup_vec,
+                draft_opt.as_mut(),
+                ranks,
+                marks,
+                host_off_marks,
+            )?;
+        }
         owners_vec.extend(host_facts.owners.clone());
         let mut allowances_vec = reserves.clone();
         allowances_vec.extend(host_facts.estimates.clone());
@@ -289,9 +303,9 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             workspace,
             owners: owners_vec,
             weight_arenas: target_layout.ranks.clone(),
-            startup: startup.clone(),
+            startup: startup_vec,
             allowances: allowances_vec,
-            draft: draft.clone(),
+            draft: draft_opt,
             encoders: Vec::new(),
             media_cache_bytes: 0,
             resident_weight_limit: options.weight_budget_bytes,
@@ -341,7 +355,6 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         preload_cap,
         preload_budget,
         base_extra_host_bytes,
-        host_reserve,
         host_cache_mode,
     )?;
     let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
@@ -405,9 +418,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         media_cache_bytes
     };
     let final_extra_host_bytes = base_extra_host_bytes.saturating_add(active_media_cache_bytes);
-    let prepare_final_host = |leftovers: &[u64],
-                              hc_mode: cuteafd_core::remote_arena::HostCachePlacementMode|
-     -> Result<admission::HostFacts> {
+    let prepare_final_host = |leftovers: &[u64]| -> Result<admission::HostFacts> {
         admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &checkpoint.config,
             &header_refs,
@@ -426,8 +437,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             preload_cap,
             preload_budget,
             final_extra_host_bytes,
-            host_reserve,
-            hc_mode,
+            host_cache_mode,
             engram_placement,
             engram_warm,
             (!leftovers.is_empty()).then_some(leftovers),
@@ -438,45 +448,14 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     };
     let mut solved_onboard = probe_admitted.placement.onboard_layers;
     let mut spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-    let mut host_facts = prepare_final_host(&spark_leftovers, host_cache_mode)?;
+    let mut host_facts = prepare_final_host(&spark_leftovers)?;
     let admitted = if spark_ranks > 0 {
-        let mut auto_promoted_spark = host_cache_mode
-            == cuteafd_core::remote_arena::HostCachePlacementMode::Auto
-            && host_facts.spark_host_cache_active;
         let mut refined = solve_v41(&host_facts, vec![encoder.clone()])?;
         if refined.placement.onboard_layers != solved_onboard {
             solved_onboard = refined.placement.onboard_layers;
             spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-            host_facts = prepare_final_host(&spark_leftovers, host_cache_mode)?;
-            auto_promoted_spark |= host_cache_mode
-                == cuteafd_core::remote_arena::HostCachePlacementMode::Auto
-                && host_facts.spark_host_cache_active;
+            host_facts = prepare_final_host(&spark_leftovers)?;
             refined = solve_v41(&host_facts, vec![encoder.clone()])?;
-            if refined.placement.onboard_layers != solved_onboard && auto_promoted_spark {
-                // Spark HostCache promotion oscillated RTX onboarding; retry cleanly with local.
-                let mut local_onboard = probe_admitted.placement.onboard_layers;
-                for _ in 0..2 {
-                    spark_leftovers = compute_spark_leftovers(local_onboard)?;
-                    host_facts = prepare_final_host(
-                        &spark_leftovers,
-                        cuteafd_core::remote_arena::HostCachePlacementMode::Local,
-                    )?;
-                    host_facts.host_cache_placement =
-                        cuteafd_core::remote_arena::HostCachePlacementMode::Auto;
-                    host_facts.host_cache_decision =
-                        cuteafd_core::remote_arena::HostCachePlacementDecision {
-                            requested: cuteafd_core::remote_arena::HostCachePlacementMode::Auto,
-                            resolved: cuteafd_core::remote_arena::ResolvedHostCachePlacement::Local,
-                            reason: "HOST_CACHE_PLACEMENT=auto fell back to local after Spark re-solve oscillated RTX onboarding".into(),
-                        };
-                    refined = solve_v41(&host_facts, vec![encoder.clone()])?;
-                    if refined.placement.onboard_layers == local_onboard {
-                        break;
-                    }
-                    local_onboard = refined.placement.onboard_layers;
-                }
-                solved_onboard = local_onboard;
-            }
             ensure!(
                 refined.placement.onboard_layers == solved_onboard,
                 "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",

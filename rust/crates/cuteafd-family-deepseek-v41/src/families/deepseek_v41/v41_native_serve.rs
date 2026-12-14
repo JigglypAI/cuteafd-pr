@@ -842,7 +842,7 @@ fn worker(
     // allocations are counted before choosing KV capacity and local expert layers.
     ensure!(args.resolved_prefix_entries() <= 128, "invalid retained-turn limit");
     admission::startup_phase(&lib, "v41/vision", device_total)?;
-    let snapshot_slots = prefix::Arenas::slots_for(&args);
+    let snapshot_slots = pool.prefix_mark_slots;
     let prefix_arenas = prefix::Arenas::new(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
         draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?;

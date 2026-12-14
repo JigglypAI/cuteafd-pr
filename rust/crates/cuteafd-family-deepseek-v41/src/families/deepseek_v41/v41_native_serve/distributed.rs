@@ -349,7 +349,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // The drafter loads its full native block; history and exploration decide how much of it to verify.
     let draft_width = cuteafd_core::MAX_DSPARK_PROPOSALS;
     ensure!(args.resolved_prefix_entries() <= 128, "invalid retained-turn limit");
-    let snapshot_slots = super::prefix::Arenas::slots_for(&args);
+    let snapshot_slots = pool.prefix_mark_slots;
     let dspark_inventory = if args.dspark {
         Some(devices[1].run(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::distributed_inventory(
             &lib, &catalog, capacity, decode_rows, args.concurrency, lanes, draft_width, args.tp2_dspark_experts,

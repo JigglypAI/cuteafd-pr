@@ -725,8 +725,8 @@ release_validate_tp2_options
 # auto prefers coordinator pinned RAM whenever host admission fits the quota, and promotes to
 # Spark remote-arena/kv when local host admission cannot fit the quota, Spark attic fits without
 # starving ENGRAM_PLACEMENT=auto, and RDMA + GPUDirect dma-buf checks pass (emitting
-# [UNQUALIFIED_WORK] on promotion, and falling back cleanly if live Spark attach fails after
-# confirmed Spark cleanup); explicit spark attaches 2 MiB-striped Spark remote-arena/kv arenas
+# [UNQUALIFIED_WORK] on promotion, and falling back cleanly to off with full host-off GPU
+# prefix snapshots if live Spark setup/attach fails before commit or after confirmed cleanup); explicit spark attaches 2 MiB-striped Spark remote-arena/kv arenas
 # first per SPARK_ADMISSION_ORDER via GPUDirect dma-buf RDMA
 # (forwarded to `serve-native --host-cache-placement` below; all non-V4.1 families reject spark).
 v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
