@@ -2507,7 +2507,7 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     # No decode-schedule variant suffixes (e.g. m16-*) are emitted for FITQ, matching package_exl3_aot.py.
     # The only suffixed variants are the FITQ WS A8 prefill siblings (#491, #587): one per
     # warp-specialized prefill capacity of rtx-tp1 (width 2048) and rtx-tp2 (width 1024), with
-    # the A16 twin's options plus activations=a8.
+    # the A16 twin's options plus activations=a8 and, where measured, the shared SUH.
     variant_names = [name for name, *_ in recorded if not name.endswith("-segments")]
     assert variant_names
     assert all("-" not in name for name in variant_names if not name.endswith("-a8")), variant_names
@@ -2515,7 +2515,9 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     assert sorted((width, rows) for width, rows, _ in a8) == [(1024, 256), (1024, 1024), (2048, 256), (2048, 1024)]
     for width, rows, opts in a8:
         twin = next(o for name, w, r, _, o in recorded if (name, w, r) == (f"m{rows}", width, rows))
-        assert opts == {**twin, "activations": "a8"}
+        # #750: one SUH and dynamic claims at 1024 rows and up.
+        shared = dict(broadcast_suh=True, ws_dynamic_tiles=True) if rows >= 1024 else {}
+        assert opts == {**twin, "activations": "a8", **shared}
         assert opts["warp_specialized"] is True
     # wire_input is never set for FITQ, matching package_exl3_aot.py.
     for _, _, _, _, opts in recorded:

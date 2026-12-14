@@ -11,6 +11,7 @@ import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+import functools
 import hashlib
 import importlib.util
 import inspect
@@ -942,6 +943,9 @@ def _export_exl3(extra, output, compute=None):
             if a8 is not None and a8(role, profile, codebook, compact, default_options):
                 a8_options = getattr(package, "fitq_ws_a8_options",
                                      lambda _role, options: {**options, "activations": "a8"})
+                if "geometry" in inspect.signature(a8_options).parameters:
+                    a8_options = functools.partial(a8_options, geometry=geometry, width=width,
+                                                   capacity=rows, bits=bits)
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
                        dtype, **a8_options(role, default_options))
         # Baselines before row-address support must still export ordinary cells.
