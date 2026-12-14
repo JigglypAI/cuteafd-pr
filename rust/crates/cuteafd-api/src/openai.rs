@@ -158,6 +158,8 @@ pub fn vision_input_enabled() -> bool {
 /// The served model's public id, prompt encoding and EOS token ids.
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
+    /// Carry a server-generated receipt to engines that trace first prefill dispatch.
+    pub trace_prefill: bool,
     /// Process diagnostics collected only by `/v1/stats` on a blocking worker.
     pub stats_diagnostics: Option<fn(&mut Value)>,
     pub expert_usage: cuteafd_core::expert_usage::Reader,
@@ -212,7 +214,7 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
-        Self { stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
@@ -310,6 +312,9 @@ pub mod auth;
 pub mod health;
 mod limits;
 mod admission;
+mod prefill_timing;
+pub use prefill_timing::{first_prefill, PrefillTiming};
+use prefill_timing::{ChatReceipt, Receipt};
 mod constraints;
 mod tools;
 pub mod chat;
@@ -420,6 +425,7 @@ impl FinishDetail {
 }
 
 pub struct NativeRequest {
+    pub prefill_timing: Option<Box<PrefillTiming>>,
     pub prompt: String,
     pub literal_spans: cuteafd_loader::LiteralSpans,
     pub constraint: Option<NativeConstraint>,
@@ -900,6 +906,7 @@ struct MediaWork {
 /// the engine needs, before admission. Built only by [`build`], shared by the
 /// chat route and the gateway engine backend.
 pub(crate) struct Built {
+    receipt: Option<Receipt>,
     prompt: String,
     literal_spans: cuteafd_loader::LiteralSpans,
     constraint: Option<NativeConstraint>,
@@ -935,8 +942,13 @@ impl Built {
 
 /// Validate and render one chat request body for `profile`. Synchronous and
 /// free of side effects except claiming a benchmark probe.
-pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value)
+pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, body: Value)
     -> Result<Built, Rejection> {
+    build_with_receipt(profile, limits, headers, body, None)
+}
+
+fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value,
+    receipt: Option<Receipt>) -> Result<Built, Rejection> {
     if matches!(profile.encoding, ModelEncoding::Ernie55Flash(_)) {
         ernie55_flash::prepare_request(&mut body).map_err(Rejection::bad)?;
     }
@@ -1213,7 +1225,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // atomically until complete and validated.
     let stream_args = streaming;
     let stop_sequences = converted.parsing_options.stop_sequences.clone();
-    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let id = receipt.as_ref().map_or_else(prefill_timing::completion_id, |r| r.id().to_owned());
     let tap = Arc::new(Mutex::new(Tap::default()));
     // Created here so the engine and the response renderer share one handle.
     let finish_detail = FinishDetail::default();
@@ -1490,7 +1502,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
-    Ok(Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
+    Ok(Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
 }
@@ -1627,7 +1639,7 @@ impl Submitter {
     /// handle; the gateway accounts its own turns from their events instead.
     pub(crate) async fn submit(&self, profile: &ModelProfile, built: Built, usage: Option<crate::usage::UsageHandle>,
         chat_accounting: bool) -> Result<Running, Rejection> {
-        let Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
+        let Built { receipt, prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
             streaming, include_usage, id, model, tap, finish_detail, .. } = built;
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
@@ -1654,7 +1666,8 @@ impl Submitter {
                 return Err(Rejection::new(StatusCode::TOO_MANY_REQUESTS, "request queue wait budget expired").retry());
             }
         };
-        if let Some(scope) = &usage { scope.queued(queue_started.elapsed().as_secs_f64() * 1000.); }
+        let permit_wait = queue_started.elapsed();
+        if let Some(scope) = &usage { scope.queued(permit_wait.as_secs_f64() * 1000.); }
         let prepared = prepare_media(profile, &self.images, work, probe.as_ref()).await?;
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
@@ -1667,6 +1680,7 @@ impl Submitter {
         let prefix_cache_source = PrefixCacheSource::default();
         if let Some(scope) = &usage { scope.finish_detail(finish_detail.clone()); }
         let job = NativeRequest {
+            prefill_timing: receipt.map(|r| r.enqueue(permit_wait)),
             prefix_cache_source: prefix_cache_source.clone(),
             finish_detail: finish_detail.clone(),
             audio: prepared.audio,
@@ -1827,7 +1841,7 @@ async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std
     u32::try_from(count).map_err(|_| Rejection::bad("prompt too long"))
 }
 
-async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
+async fn chat(ChatReceipt(receipt): ChatReceipt, State(state): State<NativeState>, headers: axum::http::HeaderMap,
     usage: Option<crate::usage::UsageHandle>, Json(body): Json<Value>) -> Response {
     if let Some(usage) = &usage {
         usage.details(crate::usage::Details {
@@ -1844,7 +1858,7 @@ async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
             usage.cache_session(key);
         }
     }
-    let built = match build(&state.profile, state.limits, &headers, body) {
+    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, receipt) {
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };

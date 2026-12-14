@@ -2414,7 +2414,7 @@ mod loop_abort_tests {
     fn active(dir: &tempfile::TempDir, max_tokens: usize, config: crate::shared::loop_abort::LoopAbortConfig)
         -> (Active<'static, TestPlacement, TestDraft>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(),
             media: Vec::new(), audio: Vec::new(), max_tokens, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe: None };
@@ -2880,7 +2880,7 @@ mod probed_decode_tests {
     fn request(dir: &tempfile::TempDir, slot: i32, probe: Option<Arc<Probe>>)
         -> (Active<'static, Placed, Draft>, mpsc::UnboundedReceiver<Result<InferenceChunk, NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(),
+        let job = NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(),
             finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None,
             images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 64, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe };
