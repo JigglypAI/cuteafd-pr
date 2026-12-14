@@ -893,6 +893,10 @@ mod tests {
                 layers: vec![3, 5], fingerprints: Vec::new(), sha256: String::new(),
             })
         } else { None };
+        let planned = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, 6)?;
+        let charged = planned.map(|owners| owners.q(2)).transpose()?.unwrap_or_default();
+        let measured = table.as_ref().map_or(0, |table| table.device.raw_buffer().bytes);
+        assert_eq!(charged, measured as u64);
         let before_dev = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Device, 0);
         let before_pin = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Pinned, -1);
         let mut epilogue = PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply, table.as_ref())?;

@@ -3916,7 +3916,7 @@ mod tests {
     }
 
     #[test]
-    fn exl3_rot_partial_validates_7ptr_checked_abi_and_rejects_drifted_manifests() -> Result<()> {
+    fn exl3_rot_partial_validates_checked_abis_and_rejects_drifted_manifests() -> Result<()> {
         let make_entry = |format: PartialFormat| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
             let out_shape = format!(
@@ -3985,8 +3985,22 @@ mod tests {
             geometry: entry["geometry"].clone(),
         };
         assert_eq!(Exl3RotPartial::validate_entry(&spec_from(&base), &base)?, 4096);
+        let mut mean = make_entry(PartialFormat::I6);
+        mean["name"] = "ergo_exl3_rot_partial_i6_ref".into();
+        mean["op"] = "ergo_exl3_rot_partial_ref".into();
+        mean["geometry"]["reference"] = true.into();
+        mean["geometry"]["gain_offset"] = 6404.into();
+        mean["pointers"].as_array_mut().unwrap().insert(5, serde_json::json!({
+            "name": "q", "dtype": "bfloat16", "shape": "[local_experts,8192]", "role": "in"
+        }));
+        assert_eq!(Exl3RotPartial::validate_entry(&spec_from(&mean), &mean)?, 4096);
 
         let mutations: Vec<(&str, serde_json::Value)> = vec![
+            ("reference_off", { let mut v = mean.clone(); v["geometry"]["reference"] = false.into(); v }),
+            ("wrong_gain", { let mut v = mean.clone(); v["geometry"]["gain_offset"] = 6400.into(); v }),
+            ("wrong_q", { let mut v = mean.clone(); v["pointers"][5]["dtype"] = "float16".into(); v }),
+            ("missing_q", { let mut v = mean.clone(); v["pointers"].as_array_mut().unwrap().remove(5); v }),
+            ("wrong_op", { let mut v = mean.clone(); v["op"] = "ergo_exl3_rot_partial".into(); v }),
             ("6-ptr", { let mut v = base.clone(); v["pointers"].as_array_mut().unwrap().pop(); v }),
             ("fc2_fp16", { let mut v = base.clone(); v["geometry"]["fc2_dtype"] = "fp16".into(); v }),
             ("unrotated", { let mut v = base.clone(); v["geometry"]["rotated"] = false.into(); v }),
