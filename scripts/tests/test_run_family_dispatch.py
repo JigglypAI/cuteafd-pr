@@ -4867,3 +4867,97 @@ def test_wave2_mimo_rotated_i8_i4mr_reaches_plan_and_serve_and_refuses_i4mr(tmp_
     assert bad.returncode == 2
     assert "GQA_KV_CACHE=i4mr is not a mimo_v2 KV cache format" in bad.stderr
     assert "docker run -d" not in bad.stderr
+
+
+@pytest.mark.parametrize("profile,gpus,sparks,tp_role", [
+    ("min", (0,), 3, "tp3"),
+    ("max", (0, 1), 6, "tp6"),
+])
+def test_v41_flash_1214_starting_configs_dispatch_dry_run_and_launch(
+    tmp_path: Path, profile: str, gpus: tuple[int, ...], sparks: int, tp_role: str,
+) -> None:
+    """#808: official DeepSeek-V4.1-Flash-1214 min/max configs dispatch to deepseek_v41,
+    pass --dry-run, and launch with bundled dSpark, Spark vision, and auto Engram/host-cache."""
+    example = ROOT / f"examples/configs/v41-flash-1214-{profile}.config"
+    raw = example.read_text()
+    values = dict(line.split("=", 1) for line in raw.splitlines()
+                  if line and not line.startswith("#") and "=" in line)
+    model = values["MODEL_ID"]
+    revision = values["MODEL_REVISION"]
+    assert model == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert revision == "8108c1f477ea07125394e8be834696f6f9b13cfe"
+
+    # 1. Thin run.sh dispatcher recognizes 1214 at its exact pinned revision.
+    dispatch_dir = tmp_path / "dispatch"
+    dispatch_dir.mkdir()
+    repo, hf = _repo(dispatch_dir), dispatch_dir / "hf"
+    _snapshot(hf, model, {"model_type": "deepseek_v41"}, revision)
+    dispatch = _run(repo, hf, "--config", str(example), "--dry-run")
+    assert dispatch.returncode == 0, dispatch.stderr
+    assert dispatch.stdout == f"run-family --config {example} --family deepseek_v41 --dry-run\n"
+
+    # 2. Full run-family.sh --dry-run and launch paths with real starting-config keys.
+    staged_keys = "\n".join(
+        line.replace("REPLACE-ME-spark-", "spark-")
+        for line in raw.splitlines()
+        if line and not line.startswith("#")
+        and not line.startswith(("MODEL_ID=", "MODEL_REVISION="))
+    ) + "\n"
+    common_env = {
+        "STUB_SPARK_ROLES": tp_role,
+        "STUB_SERVED_MODEL_ID": model,
+    }
+    spark_vision_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []},
+    }
+    dry_dir = tmp_path / "dry"
+    dry_dir.mkdir()
+    dry = _family_launch_result(
+        dry_dir, {"model_type": "deepseek_v41"}, model, staged_keys,
+        physical_gpus=gpus, root_launcher=True,
+        extra_args=("--wip", f"v41-1214-{profile}", "--dry-run"),
+        extra_env=common_env,
+        encoder_plan=spark_vision_plan,
+    )
+    assert dry.returncode == 0, dry.stderr
+    assert "Dry-run checks passed for native V4.1; no services changed." in dry.stdout
+    assert f"Spark ranks: {sparks};" in dry.stdout
+    assert f"Spark TP: {sparks}" in dry.stdout
+    assert f"Spark image must advertise V41 expert role: {tp_role}" in dry.stdout
+    assert "host cache placement: auto; engram placement: auto" in dry.stdout
+    assert "docker run -d" not in dry.stderr
+
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    live = _family_launch_result(
+        live_dir, {"model_type": "deepseek_v41"}, model, staged_keys,
+        physical_gpus=gpus, root_launcher=True,
+        extra_args=("--wip", f"v41-1214-{profile}"),
+        extra_env=common_env,
+        encoder_plan=spark_vision_plan,
+    )
+    assert live.returncode == 0, live.stderr
+    plan = next(line for line in live.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in live.stderr.splitlines() if "serve-native" in line and "--snapshot" in line)
+    assert _kv_flag(plan, "--vision") == "spark"
+    assert _kv_flag(plan, "--audio") == "off"
+    assert _kv_flag(plan, "--rtx") == str(len(gpus))
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
+    assert _kv_flag(plan, "--pool-tokens") == "0"
+    assert _kv_flag(plan, "--speculator") == "dspark"
+    assert _kv_flag(plan, "--host-cache-bytes") == "auto"
+    assert "--engram-placement" not in plan and "--host-cache-placement" not in plan
+    assert "--dspark" in serve
+    assert _kv_flag(serve, "--vision") == "spark"
+    assert _kv_flag(serve, "--rtx-gpus") == str(len(gpus))
+    assert _kv_flag(serve, "--pool-tokens") == "0"
+    assert _kv_flag(serve, "--host-cache-bytes") == "auto"
+    assert "--engram-placement" not in serve and "--host-cache-placement" not in serve
+    if len(gpus) == 2:
+        assert "--tp2-dspark-experts" in serve
+    else:
+        assert "--tp2-dspark-experts" not in serve
+
