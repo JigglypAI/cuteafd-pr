@@ -19,8 +19,9 @@ pub const PER_KEY_BYTES: u64 = 1_063_256_064 / 128;
 
 /// Whether `--decode-graph-buckets auto` buckets Inkling 2 Mini (#650). Buckets pass bitwise
 /// `spec == decode`, lossless and fidelity, but C1 decode on inkling2-mini-1x-rtx is 1.02%
-/// slower after the #728 live-kernel fix (median of two matched pairs; 2.3% before), over the
-/// 1% bar, for 0.8% more KV pool, so only `on` buckets.
+/// slower after the #728 live-kernel fix (median of the second passes of two matched pairs, one
+/// flagged for uneven unrelated network traffic; 2.3% before), over the 1% bar, for 0.8% more
+/// KV pool, so only `on` buckets.
 pub const BUCKETS_QUALIFIED: bool = false;
 pub const STEP_GROWTH_BYTES: u64 = 10 * MIB;
 pub const CAPTURE_GROWTH_BYTES: u64 = 10 * MIB;
