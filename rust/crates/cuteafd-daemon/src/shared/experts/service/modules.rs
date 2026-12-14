@@ -167,11 +167,13 @@ impl<'a> WarmModules<'a> {
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
             let phases = config.ergo_replies()?;
-            let formats = [phases.prefill, phases.decode].map(|wire|
-                cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into()))
-                .into_iter().collect::<Result<Vec<_>>>()?;
+            let wires = [phases.prefill, phases.decode].map(|wire| -> Result<_> {
+                Ok((cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into())?, wire.reference))
+            }).into_iter().collect::<Result<Vec<_>>>()?;
             if is_ergo_spark_grouped(catalog, config.world)? {
-                cuteafd_ffi::ergo::Exl3RotPartial::validate_exports(programs, &formats)?;
+                for &(format, reference) in &wires {
+                    cuteafd_ffi::ergo::Exl3RotPartial::validate_export(programs, format, reference)?;
+                }
                 let directory = config.exl3_directory(catalog)?;
                 let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
                 Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
@@ -184,9 +186,6 @@ impl<'a> WarmModules<'a> {
                     }).collect::<Result<Vec<_>>>()?;
                 return Ok(Self::Exl3(Some(modules)));
             }
-            let wires = [phases.prefill, phases.decode].map(|wire| -> Result<_> {
-                Ok((cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into())?, wire.reference))
-            }).into_iter().collect::<Result<Vec<_>>>()?;
             crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
                 config.capacity as usize, &wires)?;
             if phases.reference() {

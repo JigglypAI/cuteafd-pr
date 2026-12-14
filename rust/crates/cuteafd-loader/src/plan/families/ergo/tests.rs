@@ -282,7 +282,7 @@ fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
 /// resolver as serve-ergo and the workers: `mean` on EXL3 i8 prefill admits with the
 /// package's `reply_ref` entry and charges each Spark its directions; without the entry,
 /// or with a BF16 prefill, it refuses with the resolver's refusal. The grouped EXL3 backend
-/// accepts plain `i6` and refuses `mean`. The backend is process-global, so each runs in its own process.
+/// supports mean on i6 prefill only. The backend is process-global, so each runs in its own process.
 #[test]
 fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
@@ -326,6 +326,8 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
     assert!(off.fits && off.placement_supported, "{:?}", off.hints);
     assert!(reply_q(&off).iter().all(|&bytes| bytes == 0));
     if grouped {
+        let i6_prefill = SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 };
+        refused(&plan(i6_prefill, SparkReplyTransform::Mean), ReplyTransformRefusal::NoSidecar);
         testing::add_ergo_reply_ref(dir.path());
         refused(&plan(i8, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
         for i6 in [SparkReplyFormats { prefill: Some(SparkReplyFormat::I6), ..i8 },
@@ -333,7 +335,15 @@ fn plan_resolves_the_reply_transform_against_the_checkpoint_sidecar() {
             let plain = plan(i6, SparkReplyTransform::Off);
             assert!(plain.fits && plain.placement_supported, "{:?}", plain.hints);
             assert_eq!(reply_q(&plain), reply_q(&off));
-            refused(&plan(i6, SparkReplyTransform::Mean), ReplyTransformRefusal::GroupedReplies);
+            let on = plan(i6, SparkReplyTransform::Mean);
+            if i6.prefill == Some(SparkReplyFormat::I6) {
+                assert!(on.fits && on.placement_supported, "{:?}", on.hints);
+                let layers = on.spark_expert_layers().len() as u64;
+                assert!(layers > 0);
+                assert_eq!(reply_q(&on), vec![layers * 256 * 8192 * 2; 6]);
+            } else {
+                refused(&on, ReplyTransformRefusal::GroupedReplies);
+            }
         }
         return;
     }

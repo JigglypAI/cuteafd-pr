@@ -2561,16 +2561,18 @@ pub struct Exl3RotPartialBatch {
     pub ids: Buffer,
     pub expert_map: Buffer,
     pub row_map: Buffer,
+    pub q: Option<Buffer>,
     pub out: Buffer,
     pub nonfinite_flag: Buffer,
 }
 
-/// Bound 7-pointer checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8,i6}`
-/// program consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
+/// Bound checked rotated `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8,i6}`
+/// program (8 pointers for i6 with mean, 7 otherwise) consuming grouped BF16 rotated FC2 (`[rows, 8, 8192]`) and writing
 /// unweighted partial replies plus a device `u32` non-finite completion flag.
 pub struct Exl3RotPartial<'a> {
     program: Program<'a>,
     format: PartialFormat,
+    reference: bool,
     max_region_rows: usize,
 }
 
@@ -2579,31 +2581,46 @@ impl<'a> Exl3RotPartial<'a> {
         format!("ergo_exl3_rot_partial_{}", format.label())
     }
 
-    pub fn load(programs: &'a Programs<'a>, format: PartialFormat) -> Result<Self> {
-        let name = Self::program_name(format);
-        let program = programs.program(&name, EXL3_ROT_PARTIAL_POINTERS)?;
-        let max_region_rows = Self::validate_manifest(program.spec(), format)?;
-        Ok(Self { program, format, max_region_rows })
+    fn abi(format: PartialFormat, reference: bool) -> Result<(String, &'static [&'static str])> {
+        if reference {
+            ensure!(format == PartialFormat::I6, "grouped referenced replies require i6");
+            Ok(("ergo_exl3_rot_partial_i6_ref".into(),
+                &["fc2", "svh", "ids", "expert_map", "row_map", "q", "out", "nonfinite_flag"]))
+        } else {
+            Ok((Self::program_name(format), EXL3_ROT_PARTIAL_POINTERS))
+        }
     }
 
-    pub fn validate_exports(programs: &Programs<'_>, formats: &[PartialFormat]) -> Result<()> {
-        for &format in formats {
-            let name = Self::program_name(format);
-            let spec = programs.spec(&name).with_context(|| {
-                format!("Ergo Spark grouped EXL3 requires checked rotated partial program {name}")
-            })?;
-            Self::validate_manifest(spec, format)?;
-        }
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, reference: bool) -> Result<Self> {
+        let (name, pointers) = Self::abi(format, reference)?;
+        let program = programs.program(&name, pointers)?;
+        let max_region_rows = Self::validate_manifest(program.spec(), format, reference)?;
+        Ok(Self { program, format, reference, max_region_rows })
+    }
+
+    pub fn validate_export(programs: &Programs<'_>, format: PartialFormat, reference: bool) -> Result<()> {
+        let (name, _) = Self::abi(format, reference)?;
+        let spec = programs.spec(&name).with_context(|| {
+            format!("Ergo Spark grouped EXL3 requires checked rotated partial program {name}")
+        })?;
+        Self::validate_manifest(spec, format, reference)?;
         Ok(())
     }
 
     pub fn format(&self) -> PartialFormat { self.format }
     pub fn max_region_rows(&self) -> usize { self.max_region_rows }
 
-    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<usize> {
-        let name = Self::program_name(format);
-        check_program_abi(spec, &name, EXL3_ROT_PARTIAL_POINTERS, b"iiii")?;
+    fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, reference: bool) -> Result<usize> {
+        let (name, pointers) = Self::abi(format, reference)?;
+        check_program_abi(spec, &name, pointers, b"iiii")?;
         let g = &spec.geometry;
+        if reference {
+            ensure!(g["reference"] == true && g["gain_offset"] == format.gain_offset()?,
+                "{name}: referenced gain geometry mismatch");
+        } else {
+            ensure!(g["reference"].is_null() && g["gain_offset"].is_null(),
+                "{name}: unexpected reference geometry");
+        }
         let max_region_rows = g["max_region_rows"]
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
@@ -2628,14 +2645,15 @@ impl<'a> Exl3RotPartial<'a> {
             .as_str()
             .with_context(|| format!("{}: missing format", spec.name))?;
         let format = parse_partial_format(fmt)?;
-        let max_region_rows = Self::validate_manifest(spec, format)?;
-        let name = Self::program_name(format);
+        let reference = entry["op"] == "ergo_exl3_rot_partial_ref";
+        let max_region_rows = Self::validate_manifest(spec, format, reference)?;
+        let name = &spec.name;
         let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
         let out_shape = format!(
             "[region_rows,{TOPK},{}]",
             if format == PartialFormat::Bf16 { HIDDEN } else { format.row_bytes() }
         );
-        let expected_pointers = [
+        let mut expected_pointers = vec![
             ("fc2", "bfloat16", format!("[rows,{TOPK},{HIDDEN}]"), "in"),
             ("svh", "float16", format!("[local_experts,{HIDDEN}]"), "in"),
             ("ids", "int32", format!("[rows,{TOPK}]"), "in"),
@@ -2644,6 +2662,9 @@ impl<'a> Exl3RotPartial<'a> {
             ("out", out_dtype, out_shape, "out"),
             ("nonfinite_flag", "uint32", "[1]".to_owned(), "inout"),
         ];
+        if reference {
+            expected_pointers.insert(5, ("q", "bfloat16", format!("[local_experts,{HIDDEN}]"), "in"));
+        }
         let pointers = entry["pointers"]
             .as_array()
             .with_context(|| format!("{name}: missing pointers manifest"))?;
@@ -2681,6 +2702,7 @@ impl<'a> Exl3RotPartial<'a> {
             "ergo_exl3_rot_partial: rows={} region_rows={} max_region_rows={} local_experts={} invalid",
             b.rows, b.region_rows, self.max_region_rows, b.local_experts
         );
+        ensure!(b.q.is_some() == self.reference, "grouped reply direction binding mismatch");
         let ops = [
             OperandCheck::read(b.fc2, b.rows * TOPK * HIDDEN * 2, 16),
             OperandCheck::read(b.svh, b.local_experts * HIDDEN * 2, 16),
@@ -2690,7 +2712,13 @@ impl<'a> Exl3RotPartial<'a> {
             OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16).allow_mapped_output(),
             OperandCheck::inout(b.nonfinite_flag, 4, 4),
         ];
-        validate_program_operands(&self.program, "ergo_exl3_rot_partial", &ops)
+        if let Some(q) = b.q {
+            let q = OperandCheck::read(q, b.local_experts * HIDDEN * 2, 16);
+            validate_program_operands(&self.program, "ergo_exl3_rot_partial_ref",
+                &[ops[0], ops[1], ops[2], ops[3], ops[4], q, ops[5], ops[6]])
+        } else {
+            validate_program_operands(&self.program, "ergo_exl3_rot_partial", &ops)
+        }
     }
 
     /// # Safety
@@ -2704,18 +2732,23 @@ impl<'a> Exl3RotPartial<'a> {
     ///   must remain in range or carry out-of-range sentinels when unmapped.
     pub unsafe fn launch(&self, b: &Exl3RotPartialBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
-        let ptrs = [
-            b.fc2.ptr, b.svh.ptr, b.ids.ptr,
-            b.expert_map.ptr, b.row_map.ptr, b.out.ptr, b.nonfinite_flag.ptr,
+        let mut ptrs = [
+            b.fc2.ptr, b.svh.ptr, b.ids.ptr, b.expert_map.ptr, b.row_map.ptr,
+            b.out.ptr, b.nonfinite_flag.ptr, std::ptr::null_mut(),
         ];
+        let count = if let Some(q) = b.q {
+            ptrs[5..].rotate_right(1);
+            ptrs[5] = q.ptr;
+            8
+        } else { 7 };
         let scalars = [
             Scalar::I32(b.region_rows as i32),
             Scalar::I32(b.rows as i32),
             Scalar::I32(b.local_experts as i32),
             Scalar::I32(EXPERTS as i32),
         ];
-        // SAFETY: validated all 7 operand extents, alignments, device id, and pairwise writer disjointness.
-        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+        // SAFETY: validated all operand extents, alignments, device id, and pairwise writer disjointness.
+        unsafe { self.program.launch(&ptrs[..count], &scalars, stream) }
     }
 }
 
@@ -2894,7 +2927,7 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
                 .with_context(|| format!("{}: missing width", spec.name))? as usize;
             Exl3Down::validate_manifest(spec, width, cap)
         }
-        "ergo_exl3_rot_partial" => {
+        "ergo_exl3_rot_partial" | "ergo_exl3_rot_partial_ref" => {
             Exl3RotPartial::validate_entry(spec, entry)?;
             Ok(())
         }
@@ -3917,9 +3950,9 @@ mod tests {
         let programs = library.programs()?.with_manifest_value(serde_json::json!({
             "programs": entries
         }))?;
-        Exl3RotPartial::validate_exports(&programs, &formats)?;
         for format in formats {
-            let bound = Exl3RotPartial::load(&programs, format)?;
+            Exl3RotPartial::validate_export(&programs, format, false)?;
+            let bound = Exl3RotPartial::load(&programs, format, false)?;
             assert_eq!(bound.format(), format);
             assert_eq!(bound.max_region_rows(), 4096);
         }

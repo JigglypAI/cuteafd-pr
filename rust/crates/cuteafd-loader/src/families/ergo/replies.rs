@@ -229,7 +229,7 @@ impl ErgoPartialPolicy {
         if inputs.experts == NativeSparkFormat::Mxfp4 {
             return Err(Refusal::ExpertsUnsupported);
         }
-        if grouped {
+        if grouped && prefill != PartialFormat::I6 {
             return Err(Refusal::GroupedReplies);
         }
         if !inputs.sidecar {
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn grouped_exl3_matches_plain_rank_formats_and_refuses_transforms() {
+    fn grouped_exl3_matches_plain_rank_formats_and_supports_mean_only_on_i6_prefill() {
         use cuteafd_core::{spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}, ErgoSparkExl3Mode::{Grouped, Rank}};
         use SparkReplyFormat::*;
         let at = |prefill, decode, transform, spark_exl3, experts| ErgoPartialPolicy::resolve(ReplyInputs {
@@ -376,7 +376,14 @@ mod tests {
         for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
             for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
                 assert_eq!(at(prefill, decode, T::Off, Grouped, exl3), at(prefill, decode, T::Off, Rank, exl3));
-                assert_eq!(at(prefill, decode, T::Mean, Grouped, exl3), Err(R::GroupedReplies));
+                let mean = at(prefill, decode, T::Mean, Grouped, exl3);
+                if prefill == Some(I6) {
+                    assert_eq!(mean, at(prefill, decode, T::Mean, Rank, exl3));
+                    let phases = mean.unwrap();
+                    assert!(phases.prefill.reference && !phases.decode.reference);
+                } else {
+                    assert_eq!(mean, Err(R::GroupedReplies));
+                }
                 assert_eq!(at(prefill, decode, T::Svd, Grouped, exl3), Err(R::KernelsNotBound));
             }
         }

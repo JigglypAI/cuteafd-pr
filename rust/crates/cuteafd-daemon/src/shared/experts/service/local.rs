@@ -1211,6 +1211,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         extent.capacity as usize,
                         usize::from(extent.buffered_units),
                         reply,
+                        directions.as_ref(),
                     )?
                 } else {
                     crate::shared::experts::exl3::partial::PartialEpilogue::load(

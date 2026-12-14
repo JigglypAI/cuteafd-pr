@@ -1035,9 +1035,9 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
     // Decode-depth (capacity 1) worker installs a 1-slot checked epilogue and rejects mismatched depths.
     let mut decode_worker = make_worker(1, ExecutionOwner::Decode(0))?;
     assert_eq!(decode_worker.pending.slots(), 1);
-    let wrong_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 4, decode_reply)?;
+    let wrong_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 4, decode_reply, None)?;
     assert!(decode_worker.install_partial_epilogue(wrong_decode).is_err());
-    let ok_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 1, decode_reply)?;
+    let ok_decode = PartialEpilogue::load_ergo(&library, &programs, 16, 1, decode_reply, None)?;
     decode_worker.install_partial_epilogue(ok_decode)?;
     assert!(decode_worker.defer(2, 16, ExecutionOwner::Prefill).is_err());
 
@@ -1045,9 +1045,9 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
     for (depth, wrong_depth) in [(2usize, 4usize), (4usize, 2usize)] {
         let mut prefill_worker = make_worker(depth, ExecutionOwner::Prefill)?;
         assert_eq!(prefill_worker.pending.slots(), depth);
-        let wrong = PartialEpilogue::load_ergo(&library, &programs, 16, wrong_depth, prefill_reply)?;
+        let wrong = PartialEpilogue::load_ergo(&library, &programs, 16, wrong_depth, prefill_reply, None)?;
         assert!(prefill_worker.install_partial_epilogue(wrong).is_err());
-        let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply)?;
+        let ok = PartialEpilogue::load_ergo(&library, &programs, 16, depth, prefill_reply, None)?;
         prefill_worker.install_partial_epilogue(ok)?;
     }
     Ok(())
