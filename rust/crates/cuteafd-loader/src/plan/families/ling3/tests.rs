@@ -263,6 +263,30 @@ fn eager_ready_accounts_for_streams_and_shared_small_requests_without_prefix() {
     }
 }
 
+#[test]
+fn graphs_off_ready_charges_one_shared_table_tail_per_rank() {
+    let mut settings = settings(&cfg(), 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
+    settings.graphs = false;
+    for gpus in [1, 2] {
+        for chunks in [0, 17, 128] {
+            settings.host_prefix = (chunks != 0).then_some((chunks * (256 << 20), 256 << 20));
+            let plan = solve(gpus, 2, &settings, 110 * GIB).unwrap();
+            for gpu in 0..gpus {
+                let location = p::Location::coordinator(gpu as u8);
+                let live = plan.facts.driver_page_tables.iter().filter(|m| m.location == location
+                    && m.lifetime.contains(p::Phase::Ready, plan.facts.phase_order));
+                let logical = live.clone().map(|m| m.bytes()).sum::<u64>();
+                assert_eq!(live.filter(|m| m.backing.starts_with("ling3.host-prefix.")).count() as u64, chunks);
+                let tables = plan.items(location).unwrap().into_iter()
+                    .filter(|item| item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
+                    .map(|item| item.bytes).sum::<u64>();
+                assert_eq!(tables, logical.next_multiple_of(2 << 20));
+                eprintln!("Ling graphs off, {gpus} GPU, rank {gpu}, {chunks} chunks, tables {logical} -> {tables}, pool {}", plan.pool_tokens);
+            }
+        }
+    }
+}
+
 /// Every KDA/MLA owner is charged per rank from the layout objects, at
 /// C64 with 80 retained marks and both verify widths; the two-RTX head split
 /// halves each KDA owner and gives each MLA layer one owner.

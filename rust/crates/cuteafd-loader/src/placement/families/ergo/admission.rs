@@ -2603,10 +2603,14 @@ mod tests {
         let roomy = solve(request.clone(), budgets(1 << 40, 1 << 40), &recipe).unwrap();
         let used = |budget: &str, phase: Phase| roomy.phases.iter()
             .find(|row| row.budget == budget && row.phase == phase).map(|row| row.owned + row.opaque).unwrap();
-        // Draft loading adds the largest conversion source on the head rank, not their sum,
-        // plus the device page tables mapping the pinned upload window.
-        assert_eq!(used("rtx0", Phase::DraftLoad) - used("rtx0", Phase::PostTargetKv),
-            512 * MIB + driver_page_table_bytes(upload));
+        // The upload shares the resident staging block. Only the largest
+        // conversion source increases the device peak.
+        let logical = |phase| roomy.facts.driver_page_tables.iter()
+            .filter(|m| m.lifetime.contains(phase, roomy.facts.phase_order)).map(|m| m.bytes()).sum::<u64>();
+        assert_eq!(logical(Phase::DraftLoad) - logical(Phase::PostTargetKv), driver_page_table_bytes(upload));
+        assert_eq!(logical(Phase::DraftLoad).next_multiple_of(2 * MIB),
+            logical(Phase::PostTargetKv).next_multiple_of(2 * MIB));
+        assert_eq!(used("rtx0", Phase::DraftLoad) - used("rtx0", Phase::PostTargetKv), 512 * MIB);
         assert_eq!(used("rtx0", Phase::Ready), used("rtx0", Phase::PostTargetKv));
         assert_eq!(used("host", Phase::DraftLoad) - used("host", Phase::Ready), prefetch + upload);
         for budget_id in ["rtx0", "host"] {
@@ -2860,13 +2864,13 @@ mod tests {
                 row.budget == format!("rtx{gpu}") && row.phase == Phase::Ready).unwrap();
             let rest = facts.allowances.iter().filter(|allowance| allowance.location == Location::coordinator(gpu)
                     && allowance.lifetime.contains(Phase::Ready, facts.phase_order)).map(|allowance| allowance.bytes)
-                .chain(facts.driver_page_tables.iter().filter(|other| other.location == Location::coordinator(gpu)
-                    && other.backing != link.source && other.lifetime.contains(Phase::Ready, facts.phase_order))
-                    .map(|other| other.bytes()))
                 .chain(facts.allocation_granularity.iter().filter(|tail| tail.location == Location::coordinator(gpu)
                     && tail.lifetime.contains(Phase::Ready, facts.phase_order)).map(|tail| tail.bytes().unwrap()))
                 .sum::<u64>();
-            assert_eq!(ready.opaque, rest + mapping.bytes(), "rtx{gpu} Ready bound must include the link page tables");
+            let tables = facts.driver_page_tables.iter().filter(|other| other.location == Location::coordinator(gpu)
+                && other.lifetime.contains(Phase::Ready, facts.phase_order))
+                .map(|other| other.bytes()).sum::<u64>().next_multiple_of(2 << 20);
+            assert_eq!(ready.opaque, rest + tables, "rtx{gpu} Ready bound must include the link page tables");
         }
         // The same accepted plan feeds the runtime's shared dashboard adapter.
         // Check exact typed owner projection (not a second solve or live sample).

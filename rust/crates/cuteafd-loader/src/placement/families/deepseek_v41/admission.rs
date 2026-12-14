@@ -187,9 +187,8 @@ pub fn runtime_base_check(facts: &Facts, gpu: u8, used: u64)
         && crate::placement::sampled_baseline::is_source(&owner.source)) {
         predicted = predicted.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 sampled base check"))?;
     }
-    for mapping in facts.driver_page_tables.iter().filter(|mapping| mapping.location == location) {
-        others = others.checked_add(mapping.bytes()).ok_or(Refusal::Overflow("V4.1 page-table check"))?;
-    }
+    others = others.checked_add(facts.table_bytes_at(location, Phase::Ready)?)
+        .ok_or(Refusal::Overflow("V4.1 Ready page tables"))?;
     for owner in facts.allocation_granularity.iter().filter(|owner| owner.location == location) {
         others = others.checked_add(owner.bytes()?).ok_or(Refusal::Overflow("V4.1 arena-tail check"))?;
     }
@@ -226,9 +225,8 @@ pub fn untracked_ready_owners(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
         && crate::placement::sampled_baseline::is_source(&owner.source)) {
         total = total.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 sampled untracked owners"))?;
     }
-    for mapping in facts.driver_page_tables.iter().filter(|mapping| mapping.location == location) {
-        total = total.checked_add(mapping.bytes()).ok_or(Refusal::Overflow("V4.1 untracked page tables"))?;
-    }
+    total = total.checked_add(facts.table_bytes_at(location, Phase::Ready)?)
+        .ok_or(Refusal::Overflow("V4.1 Ready page tables"))?;
     for owner in facts.allocation_granularity.iter().filter(|owner| owner.location == location) {
         total = total.checked_add(owner.bytes()?).ok_or(Refusal::Overflow("V4.1 untracked arena tail"))?;
     }
@@ -2786,6 +2784,26 @@ mod runtime_base_tests {
         assert_eq!(untracked_ready_owners(&facts, 0).unwrap(), sample);
         assert_eq!(runtime_base_components(&facts, 1), RuntimeBaseComponents::default());
         assert_eq!(untracked_ready_owners(&facts, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn both_ready_checks_share_the_live_table_tail_and_ignore_retired_staging() {
+        let mut facts = facts(vec![]);
+        for (name, bytes, lifetime) in [
+            ("upload", 3 << 30, Lifetime { first: Phase::Load, last: Phase::Load }),
+            ("cache", 17 * (256 << 20), Lifetime::RESIDENT),
+            ("ring", 1 << 20, Lifetime::RESIDENT),
+        ] {
+            facts.allocations.push(Allocation::buffer(name, Location::PINNED, bytes, lifetime,
+                Category::Staging, name));
+            facts.driver_page_tables.push(DriverPageTable {
+                model: DriverPageTableModel::Sm120Portable, location: Location::coordinator(0),
+                lifetime, backing: name.into(), mapped_bytes: bytes,
+            });
+        }
+        let tables = 10 << 20;
+        assert_eq!(runtime_base_check(&facts, 0, tables + 123).unwrap(), (0, 123));
+        assert_eq!(untracked_ready_owners(&facts, 0).unwrap(), tables);
     }
 
     #[test]

@@ -60,6 +60,7 @@ struct Group {
     costs: Vec<Vec<Cost>>,
 }
 struct Mapping {
+    location: Location,
     model: DriverPageTableModel,
     activation: Activation,
     rows: Vec<usize>,
@@ -112,12 +113,15 @@ impl Compiled {
                 continue;
             };
             let driver = match component.kind {
-                ComponentKind::DriverPageTables { model, .. } => Some(model),
+                ComponentKind::DriverPageTables { model, location, .. } => Some((model, location)),
                 _ => None,
             };
-            if let Some(model) = driver.filter(|model| component.bytes.0.iter()
+            // Even fixed portable backings share a staircase with variable
+            // ones. Keep their raw costs as lower bounds for pruning.
+            if let Some((model, location)) = driver.filter(|(model, _)| *model == DriverPageTableModel::Sm120Portable
+                || component.bytes.0.iter()
                 .any(|piece| piece.bytes_per_page % model.quantum() != 0 || piece.granularity != 1)) {
-                mappings.push(Mapping { model, activation: component.activation.clone(), rows: charged_rows,
+                mappings.push(Mapping { location, model, activation: component.activation.clone(), rows: charged_rows,
                     bytes: component.bytes.clone() });
                 continue;
             }
@@ -133,7 +137,7 @@ impl Compiled {
                 // Raw affine costs are a lower bound; each backing's exact
                 // round-up is applied separately when pricing a complete choice.
                 let bytes = piece.raw_at(first)?;
-                let (bytes, slope) = if let Some(model) = driver {
+                let (bytes, slope) = if let Some((model, _)) = driver {
                     (model.bytes(bytes), piece.bytes_per_page / model.quantum() * model.bytes_per_quantum())
                 } else { (bytes, piece.bytes_per_page) };
                 let cost = if opaque {
@@ -212,13 +216,28 @@ impl Compiled {
                     else { Cost { owned: tail, ..Cost::default() } })?;
             }
         }
+        self.add_mapping_costs(selected, pages, &mut costs)?;
+        Ok(costs)
+    }
+    fn add_mapping_costs(&self, selected: &[usize], pages: u64, costs: &mut [Cost]) -> Result<(), Refusal> {
+        // A budget can span several GPUs. Each live (GPU, phase) has
+        // its own block tail, even when their budget row is shared.
+        let mut portable = BTreeMap::<_, u64>::new();
         for mapping in self.mappings.iter().filter(|mapping| mapping.activation.active(selected)) {
             let bytes = mapping.model.bytes(mapping.bytes.at(pages)?);
             for &row in &mapping.rows {
-                costs[row].add(Cost { opaque: bytes, ..Cost::default() })?;
+                if mapping.model == DriverPageTableModel::Sm120Portable {
+                    let total = portable.entry((mapping.location, row)).or_default();
+                    *total = total.checked_add(bytes).ok_or(Refusal::Overflow("portable page tables"))?;
+                } else {
+                    costs[row].add(Cost { opaque: bytes, ..Cost::default() })?;
+                }
             }
         }
-        Ok(costs)
+        for ((_, row), total) in portable {
+            costs[row].add(Cost { opaque: portable_table_bytes(total)?, ..Cost::default() })?;
+        }
+        Ok(())
     }
     pub(super) fn phases(
         &self,
@@ -257,8 +276,15 @@ impl Compiled {
             if first > last {
                 continue;
             }
-            let mut refine = !self.mappings.is_empty();
-            for (row, cost) in self.costs(selected, piece)?.into_iter().enumerate() {
+            // Fixed prefix chunks should not force binary search over the
+            // entire KV domain. Their aggregate is constant within a piece.
+            let mut costs = self.costs(selected, piece)?;
+            let mut refine = self.mappings.iter().any(|mapping| mapping.activation.active(selected)
+                && mapping.bytes.piece(first).is_ok_and(|curve| curve.bytes_per_page != 0));
+            if !refine {
+                self.add_mapping_costs(selected, first, &mut costs)?;
+            }
+            for (row, cost) in costs.into_iter().enumerate() {
                 let cost = cost.at(first - self.starts[piece])?;
                 let available = self.available(row, budgets)?;
                 let required = cost.required()?;

@@ -1132,7 +1132,7 @@ mod tests {
                         && owner.lifetime.contains(crate::placement::planner::Phase::Ready, admission.solved.facts.phase_order))
                     .map(|owner| owner.bytes()).sum::<u64>();
                 assert!(mappings > 0);
-                assert_eq!(charged, fixed + hops[rank] + payload + tails + allowances[0].bytes + mappings);
+                assert_eq!(charged, fixed + hops[rank] + payload + tails + allowances[0].bytes + mappings.next_multiple_of(2 << 20));
             }
             assert_eq!(admission.ownership.execution().mode(3)?, WHOLE0);
             if ranks == 2 {

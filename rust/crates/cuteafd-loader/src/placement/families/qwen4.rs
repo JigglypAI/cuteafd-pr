@@ -141,6 +141,13 @@ fn measured_occupancy(baseline: &Baseline, physical_bytes: u64, mapped: u64) -> 
             "Qwen measured occupancy is below the {mapped} B of embedding mapping the recipe charges")))
 }
 
+/// The single-GPU post-load witness already includes the embedding's
+/// physical table blocks. Later mappings can share their unused space.
+fn embedding_tables(bytes: u64) -> Result<u64, Refusal> {
+    use crate::placement::planner::{driver_page_table_bytes, portable_table_bytes};
+    portable_table_bytes(driver_page_table_bytes(bytes))
+}
+
 /// The one measured-occupancy owner of a device, at the bytes the sample saw.
 fn measured_occupancy_owner(source: &str, baseline: &Baseline, physical_bytes: u64, mapped: u64,
     location: Location, maximum: u64) -> Result<Option<Component>, Refusal> {
@@ -300,7 +307,7 @@ impl<'a> QwenSingle<'a> {
             "qwen4 single-owner")?;
         measured_occupancy(&self.inputs.baseline, self.inputs.capacity_bytes,
             if self.inputs.preallocation { 0 } else {
-                crate::placement::planner::driver_page_table_bytes(self.inputs.host.host_embedding) })?;
+                embedding_tables(self.inputs.host.host_embedding)? })?;
         Ok(Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)],
             physical_bytes: self.inputs.capacity_bytes, logical_bytes: self.inputs.capacity_bytes,
             baseline,
@@ -494,7 +501,7 @@ impl Recipe for QwenSingle<'_> {
         if let Some(owner) = measured_occupancy_owner("Qwen context and selected modules",
             &inputs.baseline, inputs.capacity_bytes,
             if inputs.preallocation { 0 } else {
-                crate::placement::planner::driver_page_table_bytes(inputs.host.host_embedding) },
+                embedding_tables(inputs.host.host_embedding)? },
             gpu, self.maximum_pages)? {
             components.push(owner);
         }
@@ -2359,7 +2366,13 @@ mod tests {
         for (before, after) in control.phases.iter().zip(&embedded.phases) {
             assert_eq!((&before.budget, before.phase), (&after.budget, after.phase));
             assert_eq!(before.available, after.available);
-            let delta = if after.budget == host::HOST_BUDGET { bytes } else { mapping };
+            let delta = if after.budget == host::HOST_BUDGET { bytes } else {
+                let other = control.facts.driver_page_tables.iter()
+                    .filter(|m| m.location == Location::coordinator(0)
+                        && m.lifetime.contains(after.phase, control.facts.phase_order))
+                    .map(|m| m.bytes()).sum::<u64>();
+                (other + mapping).next_multiple_of(2 << 20) - other.next_multiple_of(2 << 20)
+            };
             assert_eq!(after.owned + after.opaque, before.owned + before.opaque + delta,
                 "{} {:?}: mapping charged once beside the baseline", after.budget, after.phase);
         }
@@ -2388,8 +2401,8 @@ mod tests {
         let capacity = 96u64 << 30;
         let occupied = 4u64 << 20;
         for measured in [false, true] {
-            let build = |bytes| {
-                let mapping = crate::placement::planner::driver_page_table_bytes(bytes);
+            let build = |bytes: u64| {
+                let mapping = bytes.div_ceil(1u64 << 30) * (2 << 20);
                 let baseline = if measured { Baseline::Measured { free_bytes: capacity - occupied - mapping } }
                     else { Baseline::Planned { context_bytes: occupied, loaded_bytes: 0 } };
                 let mut inputs = single_inputs(&cfg, baseline, 0, Some(131072), ResidentWeights(0), None);

@@ -321,20 +321,66 @@ fn driver_page_tables_preserve_backings_aliases_activation_and_lifetimes() {
 }
 
 #[test]
+fn portable_tables_share_only_live_blocks_on_the_same_gpu() {
+    const GIB: u64 = 1 << 30;
+    const BLOCK: u64 = 2 << 20;
+    let mut both = budget(16 * GIB);
+    both.locations.push(Location::coordinator(1));
+    let mut host = budget(16 * GIB);
+    host.id = "host".into();
+    host.locations = vec![Location::PINNED];
+    let budgets = [both, host];
+    for (extra, blocks) in [(0, 1), (1, 2)] {
+        let pinned = |name, bytes, lifetime|
+            Allocation::buffer(name, Location::PINNED, bytes, lifetime, Category::Staging, name);
+        let mut contract = Contract::fixed(64, 1, 2, facts(vec![
+            pinned("always", GIB / 2, Lifetime::RESIDENT),
+            pinned("load", GIB, Lifetime { first: Phase::Load, last: Phase::Load }),
+            pinned("ready", GIB / 2 + extra, Lifetime { first: Phase::Ready, last: Phase::Growth }),
+        ]));
+        contract.variables = vec![Variable::Prefill(vec![PrefillShape { rows: 64, waves: 1 }]), Variable::Lanes(vec![1])];
+        contract.add_driver_page_tables();
+        let facts = contract.facts(&[0, 0], 1).unwrap();
+        let rows = evaluate(&facts, &budgets).unwrap();
+        assert_eq!(search::Compiled::new(&contract, &budgets).unwrap().phases(&budgets, &[0, 0], 1).unwrap(), rows);
+        for row in rows.iter().filter(|r| r.budget == "gpu") {
+            let expected = BLOCK * match row.phase {
+                Phase::Load => 2, Phase::Ready | Phase::Growth => blocks, _ => 1,
+            };
+            assert_eq!(row.opaque, 2 * expected);
+            for gpu in 0..2 {
+                let items = facts.table_items_at(Location::coordinator(gpu), row.phase).unwrap();
+                assert_eq!(items.iter().map(|item| item.bytes).sum::<u64>(), expected);
+            }
+        }
+    }
+    assert_eq!(portable_table_bytes(0).unwrap(), 0);
+    assert!(portable_table_bytes(u64::MAX).is_err());
+}
+
+#[test]
 fn driver_page_table_staircase_limits_pool_without_rounding_slope() {
     let maximum = 32;
     let mut contract = Linear { maximum: maximum * 64, ..Linear::new() }.prepare(&request()).unwrap();
-    let pinned = Allocation::buffer("mapped", Location::PINNED, 1, Lifetime::TARGET, Category::Workspace, "mapped");
-    let mut component = Component::allocation(pinned, ByteCurve::linear(1, 513, maximum), false, maximum);
-    component.byte_extent(ByteCurve::linear(1, 513, maximum)).unwrap();
+    // An aligned slope used to stay on the affine fast path. The two
+    // live backings now share one block through page 16, then need two.
+    const GIB: u64 = 1 << 30;
+    const BLOCK: u64 = 2 << 20;
+    let fixed = Allocation::buffer("fixed", Location::PINNED, GIB / 2, Lifetime::RESIDENT,
+        Category::Workspace, "fixed");
+    contract.components.push(Component::allocation(fixed, ByteCurve::fixed(GIB / 2, maximum), false, maximum));
+    let step = GIB / 32;
+    let pinned = Allocation::buffer("mapped", Location::PINNED, step, Lifetime::TARGET, Category::Workspace, "mapped");
+    let mut component = Component::allocation(pinned, ByteCurve::linear(step, step, maximum), false, maximum);
+    component.byte_extent(ByteCurve::linear(step, step, maximum)).unwrap();
     contract.components.push(component);
     assert!(!contract.components.iter().any(|component|
         matches!(component.kind, ComponentKind::DriverPageTables { .. })));
-    let mut host = budget(1 << 30);
+    let mut host = budget(2 * GIB);
     host.id = "host".into();
     host.locations = vec![Location::PINNED];
-    for bytes in [1039, 1040, 1041] {
-        let expected = (1..=maximum).filter(|pages| pages * 64 + driver_page_table_bytes(1 + (pages - 1) * 513) <= bytes).max().unwrap();
+    for (bytes, expected) in [(BLOCK + 1023, 15), (BLOCK + 1024, 16),
+        (2 * BLOCK + 1087, 16), (2 * BLOCK + 1088, 17)] {
         let plan = solve(request(), vec![budget(bytes), host.clone()], &Prepared(contract.clone())).unwrap();
         assert_eq!(plan.pool_tokens, expected * 64);
         assert!(plan.facts.driver_page_tables.iter().any(|a| a.backing == "mapped"));
@@ -999,7 +1045,7 @@ fn growth_items_include_lazy_workspace_staging_allowances_and_derived_owners_onc
     p.facts.driver_page_tables.push(DriverPageTable { model: DriverPageTableModel::Sm120Portable,
         location, lifetime: growth, backing: "staging".into(), mapped_bytes: 200 });
     let tail = granular_owner("prefill-tail", "prefill", vec![100], growth);
-    let expected = 300 + 17 + tail.bytes().unwrap() + driver_page_table_bytes(200);
+    let expected = 300 + 17 + tail.bytes().unwrap() + (2 << 20);
     p.facts.allocation_granularity.push(tail);
     assert!(p.items(location).unwrap().is_empty());
     let items = p.items_at(location, Phase::Growth).unwrap();
@@ -1519,14 +1565,15 @@ fn home_contract() -> (Contract, Vec<Budget>) {
     let embedding = contract.variables.len();
     contract.variables.push(Variable::Embedding(vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned]));
     for (option, home) in [EmbeddingHome::Device(0), EmbeddingHome::HostPinned].into_iter().enumerate() {
-        let mut owner = allocation(&format!("embedding.{option}"), 64);
+        let bytes = (2 << 20) + 63;
+        let mut owner = allocation(&format!("embedding.{option}"), bytes);
         owner.location = home.location();
         owner.lifetime = Lifetime::RESIDENT;
-        let mut component = Component::allocation(owner, ByteCurve::fixed(64, 4), false, 4);
+        let mut component = Component::allocation(owner, ByteCurve::fixed(bytes, 4), false, 4);
         component.activation = Activation::choice(embedding, option);
         contract.components.push(component);
     }
-    let mut budgets = two_gpus(160, 160);
+    let mut budgets = two_gpus((2 << 20) + 159, (2 << 20) + 159);
     for budget in &mut budgets { budget.physical_bytes = 96 << 30; }
     for rank in 0..4 {
         let mut b = budget(if rank < 2 { 50 } else { 100 });
@@ -1534,7 +1581,7 @@ fn home_contract() -> (Contract, Vec<Budget>) {
         b.locations = vec![Location { device: Device::Spark(rank), domain: Domain::Device }];
         budgets.push(b);
     }
-    let mut host = budget(100);
+    let mut host = budget(3 << 20);
     host.id = "host".into();
     host.locations = vec![Location::PINNED];
     budgets.push(host);
@@ -1675,13 +1722,12 @@ fn embedding_and_remote_rank_domains_share_pool_first_constraints_and_exact_prof
     assert_eq!(resolved.decisions.onboard(), 2);
     assert_eq!(resolved.remaining("spark.2", Phase::Ready), Some(36));
     let automatic = solve(request(), budgets.clone(), &recipe).unwrap();
-    // Three onboard layers + KV exactly consumed 160 B before the portable
-    // host embedding's 1 B/context mapping cost; that choice now needs 161 B.
+    // The host mapping block leaves three onboard layers plus KV one byte short.
     assert_eq!((automatic.pool_tokens, automatic.decisions.onboard()), (256, 2));
     let mut mapped = contract.clone();
     mapped.add_driver_page_tables();
     assert!(matches!(evaluate(&mapped.facts(&[0, 0, 0, 1, 3, 1], 4).unwrap(), &budgets),
-        Err(Refusal::Capacity { required: 161, available: 160, .. })));
+        Err(Refusal::Capacity { required, available, .. }) if required == (2 << 20) + 160 && available == required - 1));
     // Fixing a home is an initial compatibility restriction. An exact pool
     // refuses rather than silently changing the home or dropping a pool page.
     let mut restricted = contract.clone();

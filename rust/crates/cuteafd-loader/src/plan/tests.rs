@@ -69,10 +69,10 @@ fn solved_phase_ledger_preserves_chronology_and_renders_each_physical_peak() {
     };
     let budgets = vec![
         Budget { id: "gpu.0".into(), locations: vec![Location::coordinator(0)],
-            physical_bytes: 4096, logical_bytes: 2048, headroom: 32,
+            physical_bytes: (2 << 20) + 4096, logical_bytes: (2 << 20) + 2048, headroom: 32,
             baseline: Baseline::Forecast { occupied: 16, source: "maintained baseline".into(), assumed: false } },
         Budget { id: "gpu.1".into(), locations: vec![Location::coordinator(1)],
-            physical_bytes: 4096, logical_bytes: 2048, headroom: 32,
+            physical_bytes: (2 << 20) + 4096, logical_bytes: (2 << 20) + 2048, headroom: 32,
             baseline: Baseline::Forecast { occupied: 16, source: "preload estimate".into(), assumed: true } },
         Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
             physical_bytes: 8192, logical_bytes: 4096, headroom: 64,
@@ -92,11 +92,11 @@ fn solved_phase_ledger_preserves_chronology_and_renders_each_physical_peak() {
     assert_eq!(solved.phases.len(), 18);
     assert_eq!(solved.phases[1].phase, Phase::DraftLoad);
     assert!(report.memory_layout.is_none(), "startup peaks never become Ready items");
-    assert_eq!(solved.items(Location::coordinator(0)).unwrap().iter().map(|item| item.bytes).sum::<u64>(), 120 + planner::driver_page_table_bytes(200));
+    assert_eq!(solved.items(Location::coordinator(0)).unwrap().iter().map(|item| item.bytes).sum::<u64>(), 120 + (2 << 20));
     let text = render(&report);
     for expected in [
-        "memory peak gpu.0 [coordinator GPU 0 device]: checkpoint loading; 722 bytes (owned 700, opaque 22); available 2000 bytes",
-        "memory peak gpu.1 [coordinator GPU 1 device]: decode warm-up; 261 bytes (owned 250, opaque 11); available 2000 bytes",
+        "memory peak gpu.0 [coordinator GPU 0 device]: checkpoint loading; 2097872 bytes (owned 700, opaque 2097172); available 2099152 bytes",
+        "memory peak gpu.1 [coordinator GPU 1 device]: decode warm-up; 2097412 bytes (owned 250, opaque 2097162); available 2099152 bytes",
         "memory peak host [host RAM ordinary + host RAM pinned]: checkpoint loading; 1600 bytes (owned 600, opaque 1000); available 3904 bytes",
         "baseline 16 bytes (calibrated: maintained baseline); headroom 32 bytes",
         "baseline 16 bytes (estimated: preload estimate); headroom 32 bytes",
@@ -5832,9 +5832,15 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
         let b = layout.bytes() as u64;
         b + crate::placement::planner::allocation_granularity_forecast(&[b]).unwrap()
     };
+    // Moving the embedding releases only the blocks that other live
+    // portable mappings no longer occupy.
+    let tables = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
+        .filter(|item| item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
+        .map(|item| item.bytes).sum::<u64>();
+    let released = tables(&off.devices[0]) - tables(&gpu.devices[0]);
+    assert_eq!(released, 2 << 20);
     assert_eq!(gpu.devices[0].used_bytes() - off.devices[0].used_bytes(),
-        charged(&gpu_target.ranks[0]) - charged(&host_target.ranks[0])
-            - crate::placement::planner::driver_page_table_bytes(embedding));
+        charged(&gpu_target.ranks[0]) - charged(&host_target.ranks[0]) - released);
     options.layout.as_mut().unwrap().force_gpu_embedding = false;
     options.layout.as_mut().unwrap().rtx_bytes = vec![96 << 30];
     let pro = input.plan(&options).unwrap().memory_layout.unwrap();
@@ -6861,9 +6867,10 @@ fn glm_flash_pool_marks_charge_their_reserved_unit_beside_the_pool() {
     assert_eq!((item(&none, "marks"), item(&none, "reserved units")), (0, 0));
     // Pool marks ignore an arena request; the reserved unit's bytes come out of the pool.
     assert_eq!(item(&layout(true, Some(34)), "marks"), 0);
-    assert!(none.pool_tokens - pool.pool_tokens <= 256 && pool.pool_tokens > 0, "{} {}", none.pool_tokens,
-        pool.pool_tokens);
-    let fewer = (none.pool_tokens - pool.pool_tokens) as i64 * unit as i64 / 256;
+    // The table block shifts the binding KV staircase. One logical
+    // reserved unit now crosses four 256-token steps in this fixture.
+    assert_eq!((none.pool_tokens, pool.pool_tokens), (2_650_112, 2_649_088));
+    let fewer = item(&none, "KV pool") as i64 - item(&pool, "KV pool") as i64;
     assert_eq!(none.devices[0].free_bytes() - pool.devices[0].free_bytes(),
         (GLMF_POOL_MARK_RESERVED_UNITS * unit) as i64 - fewer);
     // Against the budgeted arena (14 marks of 147.6 MB), pool marks

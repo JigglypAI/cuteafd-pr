@@ -952,10 +952,9 @@ pub fn resolved_capacity(admitted: &AdmittedMimo, concurrency: u32, rings: u32)
         // other PINNED owner) register driver page tables in each coordinator
         // context. The solve charged them; this list must too, or the pool
         // sized around them reads back as an unexplained residual.
-        reservations.extend(admitted.solved.facts.driver_page_tables.iter().filter(|mapping|
-            mapping.location == Location::coordinator(rank as u8)
-                && mapping.lifetime.contains(Phase::Ready, admitted.solved.facts.phase_order))
-            .map(|mapping| MemoryReservation { name: mapping.source(), bytes: mapping.bytes() }));
+        reservations.extend(admitted.solved.facts.table_items_at(Location::coordinator(rank as u8), Phase::Ready)
+            .map_err(|_| PlacementError::Overflow("MiMo Ready page tables"))?
+            .into_iter().map(|item| MemoryReservation { name: item.format, bytes: item.bytes }));
         let reserved = reservations.iter().try_fold(0u64, |sum, reservation|
             sum.checked_add(reservation.bytes))
             .ok_or(PlacementError::Overflow("MiMo reservations"))?;

@@ -569,12 +569,48 @@ impl DriverPageTable {
     }
 }
 
-/// SM120 driver 13020: Portable|Mapped allocation and Portable registration,
-/// 1/4/16/32 GiB on both RTX PRO 6000s, 2026-11-07 owner probe. Exact slope
-/// 1/512, zero intercept and residuals; cudaMalloc control had no extra charge.
-/// Fractional bytes round only once per backing, never once per pool page.
+/// Logical PTE bytes for one physical backing. Portable backings share the
+/// driver's final allocation block on each GPU.
 pub fn driver_page_table_bytes(mapped_bytes: u64) -> u64 {
     DriverPageTableModel::Sm120Portable.bytes(mapped_bytes)
+}
+
+/// SM120 driver 13020, December 2026 pinned-pool observations (#784).
+/// A mapping delta can straddle a block boundary. Round the live context
+/// total, never individual backings, and keep measured deltas verbatim.
+pub(crate) fn portable_table_bytes(logical: u64) -> Result<u64, Refusal> {
+    logical.checked_next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES).ok_or(Refusal::Overflow("portable page tables"))
+}
+
+impl Facts {
+    fn tables_at(&self, location: Location, phase: Phase) -> impl Iterator<Item = &DriverPageTable> {
+        self.driver_page_tables.iter().filter(move |mapping| mapping.location == location
+            && mapping.lifetime.contains(phase, self.phase_order))
+    }
+
+    pub(crate) fn table_bytes_at(&self, location: Location, phase: Phase) -> Result<u64, Refusal> {
+        let bytes = self.tables_at(location, phase).try_fold(0u64, |n, mapping|
+            n.checked_add(mapping.bytes()).ok_or(Refusal::Overflow("driver page tables")))?;
+        match location.device {
+            Device::Coordinator(_) => portable_table_bytes(bytes),
+            _ => Ok(bytes),
+        }
+    }
+
+    pub(crate) fn table_items_at(&self, location: Location, phase: Phase) -> Result<Vec<Item>, Refusal> {
+        let mut remaining = self.table_bytes_at(location, phase)?;
+        let mut items = Vec::new();
+        for mapping in self.tables_at(location, phase) {
+            remaining -= mapping.bytes();
+            items.push(Item::new(Category::Runtime, DRIVER_PAGE_TABLES_GROUP,
+                mapping.source(), mapping.bytes(), Basis::Calibrated));
+        }
+        if remaining != 0 {
+            items.push(Item::new(Category::Runtime, DRIVER_PAGE_TABLES_GROUP,
+                "SM120 shared 2 MiB page-table block tail", remaining, Basis::Calibrated));
+        }
+        Ok(items)
+    }
 }
 
 mod contract;
@@ -662,9 +698,7 @@ impl ResolvedPlan {
                 && allowance.lifetime.contains(phase, self.facts.phase_order))
             .map(|allowance| Item::new(Category::Runtime, &allowance.source, "", allowance.bytes,
                 if allowance.assumed { Basis::Estimated } else { Basis::Calibrated })));
-        items.extend(self.facts.driver_page_tables.iter().filter(|mapping|
-            mapping.location == location && mapping.lifetime.contains(phase, self.facts.phase_order))
-            .map(|mapping| Item::new(Category::Runtime, DRIVER_PAGE_TABLES_GROUP, mapping.source(), mapping.bytes(), Basis::Calibrated)));
+        items.extend(self.facts.table_items_at(location, phase)?);
         for owner in self.facts.allocation_granularity.iter().filter(|owner|
             owner.location == location && owner.lifetime.contains(phase, self.facts.phase_order)) {
             // Arena tails inherit the root's kind. Legacy request groups keep
@@ -1019,10 +1053,8 @@ pub fn assess(facts: &Facts, budgets: &[Budget]) -> Result<Assessment, Refusal> 
                     n.checked_add(a.bytes)
                         .ok_or(Refusal::Overflow("phase allowances"))
                 })?;
-            let opaque = facts.driver_page_tables.iter()
-                .filter(|mapping| mapping.lifetime.contains(phase, facts.phase_order)
-                    && budget.locations.contains(&mapping.location))
-                .try_fold(opaque, |n, mapping| n.checked_add(mapping.bytes())
+            let opaque = budget.locations.iter().try_fold(opaque, |n, &location|
+                n.checked_add(facts.table_bytes_at(location, phase)?)
                     .ok_or(Refusal::Overflow("driver page tables")))?;
             let opaque = facts.allocation_granularity.iter()
                 .filter(|owner| owner.lifetime.contains(phase, facts.phase_order)

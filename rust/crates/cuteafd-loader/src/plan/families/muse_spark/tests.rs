@@ -766,7 +766,7 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
             .map(|item| item.bytes).sum::<u64>();
         for row in ledger.phases.iter().filter(|row| row.budget == id) {
             let mappings = pinned.iter().filter(|owner| owner.lifetime.contains(row.phase, PhaseOrder::TARGET_THEN_DRAFT))
-                .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>();
+                .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>().next_multiple_of(2 << 20);
             // The retired opaque runtime constant is replaced by the measured
             // driver stream slabs (`muse/driver-stream-slabs/gpuN`): the model
             // stream, the push loader's copy streams and the transient rotary
@@ -779,7 +779,7 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
                 "driver stream slabs, target arena tail, physical pinned mappings and graph reserve at {:?}", row.phase);
         }
         let ready_mappings = pinned.iter().filter(|owner| owner.lifetime.contains(Phase::Ready, PhaseOrder::TARGET_THEN_DRAFT))
-            .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>();
+            .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>().next_multiple_of(2 << 20);
         assert_eq!(placement.items[gpu].iter().filter(|item|
             item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP).map(|item| item.bytes).sum::<u64>(), ready_mappings);
     }

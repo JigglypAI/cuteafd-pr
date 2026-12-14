@@ -333,7 +333,8 @@ impl HostQuota {
         let chunk = geometry.chunk_bytes().min(bytes);
         ensure!(chunk > 0, "ERNIE retained host quota resolves to zero");
         // SlabPool allocates quota/chunk independent Portable|Mapped chunks.
-        Ok((bytes / chunk) * crate::placement::planner::driver_page_table_bytes(chunk))
+        let logical = (bytes / chunk) * crate::placement::planner::driver_page_table_bytes(chunk);
+        Ok(crate::placement::planner::portable_table_bytes(logical)?)
     }
 }
 
@@ -465,8 +466,8 @@ mod physical_pool_tests {
         // SlabPool discards an explicit quota's partial final chunk. A quota
         // below one standard chunk instead uses one smaller physical chunk.
         let fixed = |bytes| HostQuota { explicit: Some(bytes), host_total: 0, concurrency: 16 };
-        assert_eq!(fixed(2 * chunk + 1).mapping_bytes(geometry, UNIT_TOKENS)?, 2 * (512 << 10));
-        assert_eq!(fixed(chunk / 2).mapping_bytes(geometry, UNIT_TOKENS)?, 256 << 10);
+        assert_eq!(fixed(2 * chunk + 1).mapping_bytes(geometry, UNIT_TOKENS)?, 2 << 20);
+        assert_eq!(fixed(chunk / 2).mapping_bytes(geometry, UNIT_TOKENS)?, 2 << 20);
         let quota = HostQuota { explicit: None, host_total: 197_356_040_192, concurrency: 16 };
         let per_chunk = chunk / geometry.page_bytes;
         let first = UNIT_TOKENS;
@@ -1490,7 +1491,7 @@ fn retained_host_mapping_counts_only_allocated_chunks() -> Result<()> {
     let q = HostQuota { explicit: Some((32 << 30) + 123), host_total: 0, concurrency: 16 };
     assert_eq!(q.mapping_bytes(geometry, 131072)?, 64 << 20);
     let small = HostQuota { explicit: Some((128 << 20) + 1), ..q };
-    assert_eq!(small.mapping_bytes(geometry, 131072)?, (256 << 10) + 1);
+    assert_eq!(small.mapping_bytes(geometry, 131072)?, 2 << 20);
     assert_eq!(independent_tail([1 << 20, (1 << 20) + 1, 2 << 20])?, (1 << 20) - 1);
     Ok(())
 }

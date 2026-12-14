@@ -3820,15 +3820,24 @@ pub(super) mod tests {
                 .collect()
         };
 
-        // Retain exact physical-owner checks for the qualified 59-layer prefix
-        // (includes the admitted 256-byte DECODE_STEP_HEADER lane operand and
-        // 131,072 B of page tables for the 64 MiB portable H2D staging
-        // allowance); the independent prefix search above follows the current
-        // scratch plan.
-        assert_eq!(total_bytes(&admitted_decode_eager), 93_338_518_316);
-        assert_eq!(total_bytes(&admitted_prefill), 93_338_583_852);
-        assert_eq!(total_bytes(&admitted_decode), 94_371_194_924);
-        assert_eq!(total_bytes(&admitted_verify), 94_371_194_924);
+        // Prefix ending at layer 59 has one portable mapping (64 MiB H2D staging).
+        // Compute its SM120 charge independently of the planner. Pin the other
+        // owners, including DECODE_STEP_HEADER, separately from both table rows.
+        let mapped = (64_u64 << 20).div_ceil(512);
+        let tables = mapped.next_multiple_of(2 << 20);
+        for (adm, non_table_bytes) in [
+            (&admitted_decode_eager, 93_338_387_244),
+            (&admitted_prefill, 93_338_452_780),
+            (&admitted_decode, 94_371_063_852),
+            (&admitted_verify, 94_371_063_852),
+        ] {
+            let charges = adm.placement.items[0].iter()
+                .filter(|item| item.category == Category::Runtime
+                    && item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
+                .map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(charges, [mapped, tables - mapped]);
+            assert_eq!(total_bytes(adm), non_table_bytes + tables);
+        }
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager
         // is owned 100% by CONTEXT_MEASURED ("CUDA context and loaded modules"),

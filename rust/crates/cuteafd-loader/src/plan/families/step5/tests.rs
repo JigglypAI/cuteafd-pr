@@ -836,7 +836,7 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     assert!(!pinned.wip_launchable());
     assert!(pinned.hints.iter().any(|h| h.what.contains("explicit KV pool of 262144 tokens is below the compiled/max-context floor of 1048576 tokens")), "{:?}", pinned.hints);
     // The joint solver can fit TP4 by moving 19 routed layers to the RTX pair.
-    // The KV target is not a floor: 369344 tokens still covers a 256K request
+    // The KV target is not a floor: 369216 tokens still covers a 256K request
     // after the Step-5 x 2 RTX graph reserve envelope (this FP8 TP4 layout has no trace).
     let tp4 = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4),
         vision: MediaMode::Off, draft_ownership: Some(spec::DraftOwnership::None),
@@ -848,7 +848,7 @@ fn card_memory_conclusions_and_request_vs_pool_extent() {
     assert!(tp4.wip_launchable() && tp4.native_serving_admitted, "{:?}", tp4.hints);
     assert_eq!(tp4.onboard_layers, Some(19));
     let memory = tp4.memory_layout.as_ref().unwrap();
-    assert_eq!(memory.pool_tokens, 369_344);
+    assert_eq!(memory.pool_tokens, 369_216);
     assert!(memory.notes.iter().any(|n| n.contains("decode graphs true")));
     assert!(memory.notes.iter().any(|n| n.contains("compiled extent 1048576")));
     let sparks = memory.devices.iter().filter(|device|
