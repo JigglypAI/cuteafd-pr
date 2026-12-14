@@ -450,8 +450,13 @@ impl DevicePayload {
     ///   allocated until every transport session it is sent on is torn down
     ///   (a session keeps the plane registered once it has sent from it);
     /// - whatever wrote the payload has completed on the device;
-    /// - nothing rewrites the payload until every reply to its request has
-    ///   arrived (each rank's SEND has then completed).
+    /// - nothing rewrites the payload while a SEND that reads it can still
+    ///   deliver it: until every reply to its request has arrived (each
+    ///   rank's SEND has then completed), or, for a failed or cancelled
+    ///   request, until its transport gave the request up. Giving up
+    ///   destroys every queue pair first; where that fails, the sessions are
+    ///   kept and failed, and no reply to the request is delivered. Either
+    ///   way the bytes may then change, and the memory stays allocated.
     pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
         Self { plane, plane_bytes, bytes }
     }

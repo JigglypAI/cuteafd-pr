@@ -5662,7 +5662,8 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
   }
   const uintptr_t page = static_cast<uintptr_t>(page_size);
   const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-  if (bytes > std::numeric_limits<uintptr_t>::max() - start - (page - 1)) {
+  const uintptr_t limit = std::numeric_limits<uintptr_t>::max();
+  if (bytes > limit - start || page - 1 > limit - (start + bytes)) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint device region extent overflows");
   }
   const uintptr_t first = start / page * page;

@@ -1587,10 +1587,18 @@ impl<'a> Waves<'a> {
     /// completed, and a completed kernel's writes are in device memory,
     /// which is what the NIC reads. Nothing is ordered on the host.
     ///
+    /// A failed or cancelled wave: the worker gives the transport's waves up
+    /// (`Transport::abandon` or `cancel`, which destroy the queue pairs or,
+    /// failing that, keep the sessions failed) before `release_until_closed`
+    /// releases the stream's waits (`finish_worker`). Stream work behind the
+    /// wave's `Landed` wait may then rewrite the plane: no SEND can deliver
+    /// those bytes any more, and every result of the wave is discarded.
+    ///
     /// # Safety
-    /// As [`Self::send`], and `sources[2]` is a whole plane that nothing
-    /// rewrites until this wave has landed on `stream`, and that stays
-    /// allocated until the link is dropped (its sessions keep it registered).
+    /// As [`Self::send`], and `sources[2]` is a whole plane that is
+    /// rewritten only by `stream` work queued behind this wave's `Landed`
+    /// wait, and that stays allocated until the link is dropped (its
+    /// sessions keep it registered).
     pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
         -> Result<WaveTicket> {
