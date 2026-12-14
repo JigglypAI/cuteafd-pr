@@ -223,7 +223,7 @@ pub(super) fn copy_inputs(src: &Path) -> tempfile::TempDir {
 fn source_changes_distinguish_assembly_from_normalization() {
     let src = std::env::var_os("CUTEAFD_GROUP_TEST_CHECKOUT")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."));
+        .unwrap_or_else(|| cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../.."));
     let temp = copy_inputs(&src);
     let root = temp.path();
     let before = Producer::load(root).unwrap();

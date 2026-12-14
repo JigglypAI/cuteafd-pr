@@ -398,6 +398,15 @@ fn solve_inner(
         maximum,
         &["weight arena", "paged KV"],
     )?;
+    // Sub-MiB requests (device sampler planes, selector output, TP2 peer
+    // words) share SM120 driver blocks: one rounding per GPU and phase.
+    let pooled = p::pooled_small_request_selections(
+        &contract.components,
+        &contract.variables,
+        p::PhaseOrder::TARGET_THEN_DRAFT,
+        maximum,
+    )?;
+    contract.components.extend(pooled);
     // The pool ceiling above already excludes each live pre-weight sample; the
     // solver charges those bytes once, as one named owner per rank.
     placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "LFM3")?;

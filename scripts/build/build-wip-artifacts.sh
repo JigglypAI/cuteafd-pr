@@ -259,7 +259,7 @@ wip_phase_mark() {
 # <cache root>/native-store/<arch>, by hardlink, so instances share them.
 native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/native-store}"
 native_store_root="$(realpath -m "$native_store_root")"
-native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
+native_items=(libcuteafd_native.so libcuteafd_kernels.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
 [[ -z "$ling3_spark_world" ]] || native_items+=(ling3)
 source "$source_dir/scripts/build/wip-native-store.sh"
@@ -505,10 +505,25 @@ export CUDA_VISIBLE_DEVICES=""
 export NVIDIA_VISIBLE_DEVICES=void
 export CUTEAFD_EXPORT_SLOT_DIR="${CUTEAFD_EXPORT_SLOT_DIR:-$build_dir/cache/export-slots}"
 mapfile -t native_build_args < <(cuteafd_native_build_args)
+if ! wip_needs_kernels_lib; then
+  rm -f "$build_dir/native/libcuteafd_kernels.so"
+fi
 cmake --build "$build_dir/native" -- "${native_build_args[@]}"
 printf '%s' "$wip_current_fingerprint" >"$wip_fingerprint_marker"
 
 install -m 0755 "$build_dir/native/libcuteafd_native.so" "$output_dir/libcuteafd_native.so"
+rm -f "$output_dir/libcuteafd_kernels.so"
+if wip_needs_kernels_lib; then
+  if [[ ! -s "$build_dir/native/libcuteafd_kernels.so" ]]; then
+    echo "WIP native build did not produce required libcuteafd_kernels.so" >&2
+    exit 1
+  fi
+  install -m 0755 "$build_dir/native/libcuteafd_kernels.so" "$output_dir/libcuteafd_kernels.so"
+  "$source_dir/scripts/build/verify-kernels-dso.sh" \
+    --kernels "$output_dir/libcuteafd_kernels.so" \
+    --native "$output_dir/libcuteafd_native.so" \
+    --selftest "$build_dir/native/cuteafd_kernels_dso_selftest"
+fi
 mkdir -p "$output_dir/lib-variants"
 for host_isa in "${host_isas[@]:1}"; do
   install -D -m 0755 "$build_dir/native/$host_isa/libcuteafd_native.so" "$output_dir/lib-variants/$host_isa/libcuteafd_native.so"
@@ -708,6 +723,13 @@ else
   python3 "$source_dir/scripts/build/package-pmul-programs.py" --primary "$output_dir/PROGRAMS.json" --role "$role"
 fi
 [[ "${phase:-all}" != export ]] || exit 0
+if [[ -f "$output_dir/libcuteafd_kernels.so" ]]; then
+  "$source_dir/scripts/build/verify-kernels-dso.sh" \
+    --kernels "$output_dir/libcuteafd_kernels.so" \
+    --native "$output_dir/libcuteafd_native.so" \
+    --cuteafd "$output_dir/cuteafd" \
+    --manifest "$output_dir/PROGRAMS.json"
+fi
 # Attach the verified SM121 Spark role receipt after native-store restore/publish
 # so the coordinator native cache stays pure SM120 and shared across 0-Spark and
 # Spark-connected slots while every Spark-connected slot seals with roles/spark/.
@@ -734,7 +756,9 @@ fi
   [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
   ling3_kit_files=()
   [[ ! -d ling3 ]] || mapfile -t ling3_kit_files < <(find ling3 -type f | LC_ALL=C sort)
-  sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json ${pmul_files[@]+"${pmul_files[@]}"} \
+  kernels_files=()
+  [[ ! -f libcuteafd_kernels.so ]] || kernels_files+=(libcuteafd_kernels.so)
+  sha256sum cuteafd libcuteafd_native.so ${kernels_files[@]+"${kernels_files[@]}"} V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json ${pmul_files[@]+"${pmul_files[@]}"} \
     $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
     ${ling3_kit_files[@]+"${ling3_kit_files[@]}"} \
     ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS

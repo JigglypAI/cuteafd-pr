@@ -65,7 +65,7 @@ def _namespace(tmp_path: Path) -> Path:
 
 
 def _run(repo: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "HF_HOME": str(hf)}
+    env = {**os.environ, "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(repo / "empty-namespace")}
     return subprocess.run(["bash", str(repo / "run.sh"), *args], cwd=repo, env=env,
                           capture_output=True, text=True, timeout=60)
 
@@ -136,7 +136,8 @@ def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subpr
         # It records the call and prints nothing, so the container would look like it's gone.
         (tools / name).write_text(f'#!{shutil.which("bash")}\necho "{name} $*" >> {shlex.quote(str(calls))}\n')
         (tools / name).chmod(0o755)
-    env = {"HOME": str(own), "HF_HOME": str(hf), "LANG": "C.UTF-8", "PATH": str(tools)}
+    env = {"HOME": str(own), "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "empty-namespace"),
+           "LANG": "C.UTF-8", "PATH": str(tools)}
     _check_launch(env, tmp_path)
     before = _files(own, folders=True), _files(outside, folders=True)
     result = subprocess.run([shutil.which("bash"), str(ROOT / "scripts/launch/run-family.sh"), *args],
@@ -589,7 +590,10 @@ def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeyp
     assert len(found) == 1 and "did not answer in time" in found[0]
 
 
-def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
+def test_glm_flash_config_goes_to_run_family(tmp_path: Path, monkeypatch) -> None:
+    # An inherited namespace with a hub would take precedence over the fixture's HF_HOME.
+    (tmp_path / "outside/hf-home").mkdir(parents=True)
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "outside"))
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
                                            "layer_types": ["linear_attention"] * 45,
@@ -874,8 +878,9 @@ def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
     """A launch deletes and replaces files in some of its folders. After following links, each one must be
     inside `folder`, the test's own folder."""
     places = {name: value for name, value in env.items() if FOLDER_SETTING.fullmatch(name) and value}
-    if env.get("CUTEAFD_NAMESPACE_ROOT"):
-        places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
+    if not env.get("CUTEAFD_NAMESPACE_ROOT"):
+        raise ValueError("a launch without a namespace would probe the host's SparkNest")
+    places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
     # The checkout's peerswarm.sh can use PEERSWARM_CACHES. A copied launcher doesn't have that file.
     cache = env.get("CUTEAFD_CACHE_ROOT") or env.get("PEERSWARM_CACHES") or os.path.join(env["HOME"], LAUNCH_CACHE)
     for name in ("builds", "run-config", "wip-run", "wip-slots"):
@@ -913,7 +918,9 @@ def _launch_environment(folder: Path, settings: dict[str, str]) -> _LaunchEnviro
     from launcher_sandbox import FAKE_GPU_UUIDS
     temporary, inputs = folder / "launch-tmp", folder / "launch-inputs"
     folders = {"CUTEAFD_FUSE_SYSFS_ROOT": inputs / "fuse", "CUTEAFD_GPU_POWERD_DIR": inputs / "gpu-powerd",
-               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run"}
+               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run",
+               # No hf-home here, so the launcher uses the fixture hub unless a test selects its own namespace.
+               "CUTEAFD_NAMESPACE_ROOT": inputs / "empty-namespace"}
     for place in (temporary, *folders.values()):
         place.mkdir(parents=True, exist_ok=True)
     spec = inputs / "nvidia.yaml"
@@ -1161,9 +1168,11 @@ def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch
     assert not taken, f"the launch took settings it doesn't need: {taken}"
     assert sorted(set(env) - LAUNCH_SETTINGS) == [
         "CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
-        "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE",
-        "STUB_MADE_UP", "TMPDIR"]
-    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"):
+        "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH",
+        "PYTHONDONTWRITEBYTECODE", "STUB_MADE_UP", "TMPDIR"]
+    assert not (Path(env["CUTEAFD_NAMESPACE_ROOT"]) / "hf-home").exists()
+    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
+                 "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_SPARKNEST_RUN_DIR"):
         assert Path(env[name]).is_relative_to(tmp_path), f"{name} isn't the test's own"
 
 
@@ -1201,6 +1210,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
                           native_fixture: Path | None = None,
+                          stage_qwen4_dflash2: bool = True,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
@@ -1277,10 +1287,11 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         # DFlash2 drafter's header-exact config (the same fixture the loader
         # test uses) at the revision the shipped config names.
         _snapshot(hf, "nvidia/Muse-Spark-Open-816B-A42B-DFlash2",
-                  json.loads((ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures"
+                  json.loads((ROOT / "rust/crates/cuteafd-family-muse-spark/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
-    if model == "Qwen/Qwen4-35B-A3B-FP8" and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists():
+    if (stage_qwen4_dflash2 and model == "Qwen/Qwen4-35B-A3B-FP8"
+            and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists()):
         _snapshot(hf, "RadixArk/Qwen4-35B-A3B-Dflash2",
                   json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures"
                               "/qwen4_dflash2_config.json").read_text()),
@@ -1373,7 +1384,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         if tool == "docker":
             stub = (bin_dir / tool).read_text()
             intercept = ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
-                         'inspect*State.Status*) echo running; exit 0 ;; esac\n')
+                         'inspect*State.Status*) echo running; exit 0 ;; '
+                         'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
+                         'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
             if native_fixture is not None and not wip:
                 intercept += ('case "$*" in *"python3"*"/opt/cuteafd/lib/libcuteafd_native.so RELEASE"*) '
                               'while [[ $1 != /opt/cuteafd/lib/libcuteafd_native.so ]]; do shift; done; shift; '
@@ -1474,6 +1487,24 @@ if "--resolve-settings-only" in args:
             if named.get("DECODE_GRAPH_BUCKETS") == "on":
                 print("Error: Qwen4 BMS live decode is unqualified", file=sys.stderr)
                 sys.exit(2)
+            if drafter == "auto" and 1 <= rtx_gpus <= 2 and spark_count == 0:
+                d_model = named.get("SPECULATOR_MODEL_ID") or "RadixArk/Qwen4-35B-A3B-Dflash2"
+                d_rev = named.get("SPECULATOR_MODEL_REVISION") or (
+                    "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8" if d_model == "RadixArk/Qwen4-35B-A3B-Dflash2" else ""
+                )
+                repo_dir = hf / "hub" / ("models--" + d_model.replace("/", "--"))
+                resolved_rev = d_rev
+                if not resolved_rev and (repo_dir / "refs/main").is_file():
+                    resolved_rev = (repo_dir / "refs/main").read_text().strip()
+                snap_dir = repo_dir / "snapshots" / resolved_rev if resolved_rev else None
+                if snap_dir is None or not (snap_dir / "config.json").is_file():
+                    rev_flag = f" --revision {d_rev}" if d_rev else ""
+                    print(
+                        f"Error: default drafter {d_model}@{d_rev or 'main'} is unavailable or missing config.json; "
+                        f"run `nest hf download {d_model}{rev_flag}` or set SPECULATOR=off",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
         if model_type == "minimax_m3_vl" and named.get("GQA_KV_CACHE") in ("i4m", "i8:i4m", "i4mr"):
             decode_rows = named.get("DECODE_ROWS", "")
             if decode_rows.isdigit() and int(decode_rows) > 64:
@@ -1818,15 +1849,24 @@ resolved_replay = (
 )
 if family == "glm5_flash":
     report["replay_records"] = resolved_replay
+qwen_mtp_layout = (gpus == 1 and expert_world == 0 and "i4m" not in value("--gqa-kv-cache", "")) or (
+    value("--checkpoint-model-id") == "Qwen/Qwen4-35B-A3B-FP8"
+    and value("--gqa-kv-cache") == "fp8" and value("--decode-graphs") == "off"
+    and value("--vision") == value("--audio") == "off"
+    and ((gpus == 2 and expert_world == 0) or
+         (gpus == 1 and 1 <= expert_world <= 6 and value("--rtx-expert-layers") == "0"
+          and value("--spark-ranks") == str(expert_world))))
 deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio_encoder"),
     encoder_plan_hash=report.get("encoder_plan_hash", "ab" * 32), spark_expert_world=expert_world,
     replay_records=report.get("replay_records"), spark_roles=roles, version=1, family=family, executable=family != "qwen3_5" and placement_ready, wip_launchable=placement_ready, rtx_gpus=gpus, spark_ranks=ranks,
     topology=dict(tp=expert_world), peers=peers,
     speculator=("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) > 0
         else "off") if family == "qwen4" and value("--speculator") == "auto" else
-        # Qwen4 MoE auto: one MTP layer on the qualified 1 RTX / no-Spark-expert non-BMS layout (#551, #788).
-        ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1 and gpus == 1
-         and expert_world == 0 and "i4m" not in value("--gqa-kv-cache", "fp8") else "off")
+        (("dflash2" if (1 <= gpus <= 2 and expert_world == 0) else "off")
+         if "i4m" in value("--gqa-kv-cache", "fp8") else
+         ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1
+          and config.get("quantization_config", {}).get("quant_method") == "fp8"
+          and qwen_mtp_layout else "off"))
         if family == "qwen4_moe" and value("--speculator") == "auto"
         else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
     admission=dict(kv_pool_size=value("--kv-pool-size"), memory_policy={}),
@@ -3755,6 +3795,7 @@ def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path
 @pytest.mark.parametrize("key,value,plan_flag,serve,worker", [
     ("ERGO_SPARK_EXL3", "rank", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=rank", True),
     ("ERGO_SPARK_EXL3", "grouped", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=grouped", True),
+    ("ERGO_EXPERT_INPUT", "bf16", "--ergo-expert-input", "CUTEAFD_ERGO_EXPERT_INPUT=bf16", True),
     ("ERGO_EXPERT_ACTIVATIONS", "a4", "--ergo-expert-activations", "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=a4", True),
     ("DRAFT_KV_CACHE", "bf16", "--draft-kv-cache", "--draft-kv-cache bf16", False),
     ("DRAFT_KV_CACHE", "i8", "--draft-kv-cache", "--draft-kv-cache i8", False),
@@ -3869,6 +3910,28 @@ def test_ergo_missing_default_drafter_refuses_before_launch(tmp_path, keys):
 
 def _qwen4_moe_config() -> dict:
     return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_family_hub_probes_use_only_fixture_paths(tmp_path: Path, monkeypatch, selected: bool) -> None:
+    (tmp_path / "outside/hf-home").mkdir(parents=True)
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "outside"))
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    # Trap the first namespace lookup even on hosts without a mounted SparkNest,
+    # where a leaked probe could otherwise still produce the expected site bind.
+    guard = tmp_path / "readlink"
+    guard.write_text("#!/usr/bin/env bash\n"
+                     f'[[ "${{@: -1}}" != /mnt/sparknest && "${{@: -1}}" != {shlex.quote(str(tmp_path / "outside"))} ]] || exit 1\n'
+                     f'exec {shlex.quote(shutil.which("readlink"))} "$@"\n')
+    guard.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    settings = {"CUTEAFD_NAMESPACE_ROOT": str(_namespace(launch))} if selected else {}
+    result = _family_launch_result(launch, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env=settings)
+    assert result.returncode == 0, result.stderr
+    mount = launch / "sparknest" if selected else launch / "hf/hub"
+    assert f"{mount}:{mount}:ro" in result.stderr
 
 
 def test_v41_reuses_the_bounded_snapshot_resolution(tmp_path: Path) -> None:
@@ -4014,6 +4077,69 @@ def test_v41_allows_zero_preload_with_spark_and_full_preload_with_local_or_auto(
     assert ok.returncode == 0, ok.stderr
 
 
+def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: Path) -> None:
+    """Review #2957 I1: run-family.sh surfaces coordinator [UNQUALIFIED_WORK] warnings after API readiness."""
+    warn_line = (
+        "WARN cuteafd::unqualified_work: [UNQUALIFIED_WORK] area=engram_placement "
+        "family=deepseek_v41 cell=2xRTX+6xSpark/fp8: ENGRAM_PLACEMENT=auto promoted to Spark "
+        "on an unverified topology/cell; hardware verification pending"
+    )
+    normal_line = "INFO cuteafd_daemon: coordinator listening on 0.0.0.0:8000"
+
+    # 1. V4.1: prints [UNQUALIFIED_WORK] lines to stderr after readiness, excluding ordinary INFO lines.
+    surfaced = _family_launch_result(
+        tmp_path / "v41-warn",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-warn"),
+        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}"},
+    )
+    assert surfaced.returncode == 0, surfaced.stderr
+    assert "CUTEAFD native API is ready at" in surfaced.stdout
+    assert warn_line in surfaced.stderr.splitlines(), surfaced.stderr
+    assert normal_line not in surfaced.stderr
+    assert "[UNQUALIFIED_WORK]" not in surfaced.stdout
+
+    # 2. V4.1: stays silent when coordinator logs contain no [UNQUALIFIED_WORK] lines (e.g. local/declined/verified).
+    silent = _family_launch_result(
+        tmp_path / "v41-silent",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-silent"),
+        extra_env={"STUB_COORDINATOR_LOGS": normal_line},
+    )
+    assert silent.returncode == 0, silent.stderr
+    assert "[UNQUALIFIED_WORK]" not in silent.stderr
+    assert "[UNQUALIFIED_WORK]" not in silent.stdout
+    assert normal_line not in silent.stderr
+
+    # 3. V4.1: docker logs failure must never abort run-family.sh under set -euo pipefail.
+    logs_fail = _family_launch_result(
+        tmp_path / "v41-logs-fail",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-fail"),
+        extra_env={"STUB_COORDINATOR_LOGS": warn_line, "STUB_COORDINATOR_LOGS_EXIT": "1"},
+    )
+    assert logs_fail.returncode == 0, logs_fail.stderr
+    assert "[UNQUALIFIED_WORK]" not in logs_fail.stderr
+
+    # 4. Generic non-V4.1 family path also surfaces [UNQUALIFIED_WORK] after readiness and stays silent otherwise.
+    generic_warn = _family_launch_result(
+        tmp_path / "glmf-warn",
+        GLMF_CONFIG,
+        "test/glmf",
+        _GLMF_SPARKS.format(1),
+        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}"},
+    )
+    assert generic_warn.returncode == 0, generic_warn.stderr
+    assert warn_line in generic_warn.stderr.splitlines(), generic_warn.stderr
+    assert normal_line not in generic_warn.stderr
+
+
 def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:
     bad = _family_launch_result(
         tmp_path / "bad",
@@ -4110,25 +4236,39 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=auto\n", 0, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=mtp\n", 1, "mtp"),
-    # BMS KV pages (i4m, i8:i4m, i4mr) and Spark-expert layouts keep the planner's automatic choice
-    # (`off`) pending hardware `spec == decode` lossless qualification (#788); explicit
-    # `SPECULATOR=dflash2` is tested separately in `test_qwen_moe_dflash2_is_an_explicit_pinned_drafter`.
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 1, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4mr\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4m\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "off"),
-    (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
+    # BMS KV pages (i4m, i8:i4m, i4mr) on qualified 0-Spark layouts (1x RTX, 2x RTX) resolve
+    # SPECULATOR=auto/unset to DFlash2 (#788); explicit SPECULATOR=off stays off, and Spark-expert
+    # layouts (1..=8 Sparks, BMS) keep the planner's auto (off).
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=auto\nGQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4m\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=on\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "mtp"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 2, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\nSPECULATOR=off\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4m\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "SPECULATOR=auto\nGQA_KV_CACHE=i4mr\n", 0, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
 ])
 def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
-    """Qwen4 MoE on its qualified non-BMS 1 or 2 RTX / no-Spark layouts defaults to the pinned
-    external DFlash2 drafter (#551); SPECULATOR=mtp (non-BMS) or off overrides it, while BMS KV
-    pages (i4m, i8:i4m, i4mr) and Spark-expert layouts keep the planner's auto (off) pending
-    hardware lossless qualification (#788)."""
+    """Qwen4 MoE on its qualified 1 or 2 RTX / no-Spark layouts defaults to the pinned external
+    DFlash2 drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the
+    planner's automatic selection, including native MTP on the FP8 Spark layout (#557)."""
     config = _qwen4_moe_config()
+    excerpt = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json").read_text())
+    for section in ("vision_config", "quantization_config"):
+        config[section] = excerpt[section]
     config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
     keys = layout + "VISION=off\n" + configured
     result = _family_launch_result(tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
@@ -4140,8 +4280,11 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
     requested = next((value for value in ("mtp", "off") if f"SPECULATOR={value}" in configured),
                      "dflash2" if expected == "dflash2" else "auto")
     assert plan[plan.index("--speculator") + 1] == requested, plan
-    note = "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it"
-    assert (note in result.stderr) == (expected == "dflash2")
+    is_bms = "i4m" in configured
+    note = ("drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=off overrides it"
+            if is_bms else
+            "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it")
+    assert (note in result.stderr) == (expected == "dflash2"), result.stderr
     if expected == "dflash2":
         assert plan[plan.index("--drafter-snapshot") + 1].endswith(QWEN_MOE_DFLASH2), plan
         assert serve[serve.index("--draft") + 1].endswith(QWEN_MOE_DFLASH2), serve
@@ -4152,6 +4295,102 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
             assert serve[serve.index("--mtp") + 1] == "3", serve
         else:
             assert "--mtp" not in serve, serve
+
+
+@pytest.mark.parametrize("label,layout,gpus,kv", [
+    ("1rtx-i4m", QWEN_MOE_1RTX_LOCAL, (0,), "i4m"),
+    ("1rtx-i8-i4m", QWEN_MOE_1RTX_LOCAL, (0,), "i8:i4m"),
+    ("1rtx-i4mr", QWEN_MOE_1RTX_LOCAL, (0,), "i4mr"),
+    ("2rtx-i4mr", QWEN_MOE_2RTX_LOCAL, (0, 1), "i4mr"),
+])
+def test_qwen_moe_bms_auto_refuses_missing_dflash2_on_qualified_0_spark_layouts(tmp_path, label, layout, gpus, kv):
+    """#788: On qualified 0-Spark BMS layouts (1..=2 RTX, 0 Sparks), a missing pinned DFlash2
+    drafter fails closed with download instructions rather than silently degrading to off;
+    explicit SPECULATOR=off still launches cleanly without the drafter."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    keys = layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=auto\n"
+    result = _family_launch_result(tmp_path / label, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
+                                   physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert result.returncode != 0, (label, result.stderr)
+    assert "RadixArk/Qwen4-35B-A3B-Dflash2" in result.stderr, result.stderr
+    assert "SPECULATOR=off" in result.stderr, result.stderr
+    assert "serve-qwen4 --snapshot" not in result.stderr
+    assert "docker run -d" not in result.stderr
+
+    off_res = _family_launch_result(tmp_path / f"{label}-off", config, "Qwen/Qwen4-35B-A3B-FP8",
+                                    layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=off\n",
+                                    physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert off_res.returncode == 0, (label, off_res.stderr)
+    serve = shlex.split(next(line for line in off_res.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert "--draft" not in serve and "--mtp" not in serve
+
+
+@pytest.mark.parametrize("label,layout,gpus,kv", [
+    ("1rtx-sparks-i4mr", QWEN_MOE_1RTX_SPARKS, (0,), "i4mr"),
+    ("1rtx-spark1-i4m", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\n", (0,), "i4m"),
+    ("1rtx-spark8-i4mr", "RTX_GPUS=1\nSPARK_COUNT=8\nEXPERT_BACKEND=auto\n", (0,), "i4mr"),
+    ("2rtx-spark4-i4mr", "RTX_GPUS=2\nSPARK_COUNT=4\nEXPERT_BACKEND=auto\n", (0, 1), "i4mr"),
+])
+def test_qwen_moe_bms_auto_spark_layouts_stay_off_without_dflash2(tmp_path, label, layout, gpus, kv):
+    """#788: Spark-expert BMS layouts (1..=8 Sparks) keep SPECULATOR=auto -> off (never MTP)
+    even when no DFlash2 drafter is installed."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    keys = layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=auto\n"
+    result = _family_launch_result(tmp_path / label, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
+                                   physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert result.returncode == 0, (label, result.stderr)
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert plan[plan.index("--speculator") + 1] == "auto", plan
+    assert "--drafter-snapshot" not in plan and "--draft" not in serve
+    assert "--mtp" not in serve
+
+
+def test_qwen_moe_bms_auto_custom_drafter_and_incomplete_snapshot(tmp_path):
+    """#788: On qualified 0-Spark BMS auto, an installed custom SPECULATOR_MODEL_ID resolves to
+    dflash2, while a missing SPECULATOR_MODEL_ID or a pinned snapshot directory without config.json
+    fails closed before launch rather than silently degrading to off."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    # Installed custom drafter (`test/draft` staged by _family_launch_result) -> dflash2.
+    custom_ok = _family_launch_result(
+        tmp_path / "custom-ok", config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4mr\nSPECULATOR=auto\nSPECULATOR_MODEL_ID=test/draft\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert custom_ok.returncode == 0, custom_ok.stderr
+    plan = shlex.split(next(line for line in custom_ok.stderr.splitlines()
+                            if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in custom_ok.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert plan[plan.index("--speculator") + 1] == "dflash2", plan
+    assert "models--test--draft" in serve[serve.index("--draft") + 1], serve
+
+    # Missing custom drafter -> fails closed before launch (never silently off or MTP).
+    custom_missing = _family_launch_result(
+        tmp_path / "custom-missing", config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4mr\nSPECULATOR=auto\nSPECULATOR_MODEL_ID=missing/draft\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert custom_missing.returncode != 0, custom_missing.stderr
+    assert "missing/draft" in custom_missing.stderr and "SPECULATOR=off" in custom_missing.stderr
+    assert "serve-qwen4 --snapshot" not in custom_missing.stderr
+
+    # Snapshot directory present but missing config.json -> fails closed before launch.
+    incomplete_root = tmp_path / "incomplete"
+    incomplete_snap = (incomplete_root / "hf/hub/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
+                       "/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
+    incomplete_snap.mkdir(parents=True)
+    incomplete = _family_launch_result(
+        incomplete_root, config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4m\nSPECULATOR=auto\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert incomplete.returncode != 0, incomplete.stderr
+    assert "config.json" in incomplete.stderr and "SPECULATOR=off" in incomplete.stderr
+    assert "serve-qwen4 --snapshot" not in incomplete.stderr
 
 
 def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
@@ -4273,24 +4512,26 @@ def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
                                       one_rtx + configured, root_launcher=True)
         assert plain.returncode == 0, plain.stderr
         assert "--qwen4-moe-prefix-draft" not in plain.stderr
-    # Where the default is not DFlash2 (explicit MTP or BMS auto->off) there is no drafter ring
-    # to restore: refused before launch.
-    for name, extra in (
-        ("mtp", "SPECULATOR=mtp\n"),
-        ("bms-auto", "GQA_KV_CACHE=i4m\n"),
+    # Where the resolved speculator is not DFlash2 (explicit MTP, or Spark-expert BMS auto->off)
+    # there is no drafter ring to restore: refused before launch.
+    for name, base_keys in (
+        ("mtp", one_rtx + "SPECULATOR=mtp\n"),
+        ("bms-sparks-auto", QWEN_MOE_1RTX_SPARKS + "VISION=off\nGQA_KV_CACHE=i4m\n"),
     ):
         refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                        one_rtx + extra + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
+                                        base_keys + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
         assert refused.returncode != 0, name
         assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in refused.stderr, refused.stderr
-    # With explicit SPECULATOR=dflash2 on BMS KV, warm prefix marks still require non-BMS target KV (#788).
+    # With BMS KV + DFlash2 (via auto default or explicit SPECULATOR=dflash2), warm prefix marks
+    # still require non-BMS target KV (#788).
     for kv in ("i4m", "i8:i4m", "i4mr"):
-        refused = _family_launch_result(tmp_path / f"bms-{kv.replace(':', '_')}", _qwen4_moe_config(),
-                                        "Qwen/Qwen4-35B-A3B-FP8",
-                                        one_rtx + f"SPECULATOR=dflash2\nGQA_KV_CACHE={kv}\nQWEN4_MOE_PREFIX_DRAFT=on\n",
-                                        root_launcher=True)
-        assert refused.returncode != 0, kv
-        assert "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE" in refused.stderr, refused.stderr
+        for mode, extra in (("auto", ""), ("explicit", "SPECULATOR=dflash2\n")):
+            refused = _family_launch_result(tmp_path / f"bms-{mode}-{kv.replace(':', '_')}", _qwen4_moe_config(),
+                                            "Qwen/Qwen4-35B-A3B-FP8",
+                                            one_rtx + extra + f"GQA_KV_CACHE={kv}\nQWEN4_MOE_PREFIX_DRAFT=on\n",
+                                            root_launcher=True)
+            assert refused.returncode != 0, (mode, kv)
+            assert "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE" in refused.stderr, refused.stderr
     # 2 RTX drafts with DFlash2 by default, but the exact warm ring is one-RTX only.
     for name, configured in (("dual", ""), ("dual-explicit", "SPECULATOR=dflash2\n")):
         refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
@@ -4493,18 +4734,21 @@ def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, fam
 
 @pytest.mark.parametrize("label,layout_keys,gpus,setting,expected_spec", [
     ("1rtx-i4mr-off", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", (0,), "i4mr", "off"),
-    ("1rtx-i4mr-pair-auto", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0,), "i4mr:i4mr", "off"),
+    ("1rtx-i4mr-pair-auto", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0,), "i4mr:i4mr", "dflash2"),
     ("1rtx-i4mr-dflash2", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", (0,), "i4mr", "dflash2"),
-    ("2rtx-i4mr-auto", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0, 1), "i4mr", "off"),
+    ("2rtx-i4mr-auto", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0, 1), "i4mr", "dflash2"),
     ("coord-pair-i4mr-dflash2", "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", (0, 1), "i4mr", "dflash2"),
     ("1rtx-spark1-i4mr-off", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=off\n", (0,), "i4mr", "off"),
+    ("1rtx-spark1-i4mr-auto", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\n", (0,), "i4mr", "off"),
     ("1rtx-spark1-i4mr-dflash2", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=dflash2\n", (0,), "i4mr", "dflash2"),
+    ("1rtx-spark8-i4mr-auto", "RTX_GPUS=1\nSPARK_COUNT=8\nEXPERT_BACKEND=auto\n", (0,), "i4mr", "off"),
     ("2rtx-spark2-i4mr-dflash2", "RTX_GPUS=2\nSPARK_COUNT=2\nEXPERT_BACKEND=auto\nSPECULATOR=dflash2\n", (0, 1), "i4mr", "dflash2"),
 ])
 def test_qwen4_moe_rotated_i4mr_reaches_plan_and_serve(tmp_path, label, layout_keys, gpus, setting, expected_spec):
     """#493, #788: Qwen4 MoE accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr) across 1x/2x RTX and 0..=8 Sparks:
-    SPECULATOR=auto resolves to off pending hardware lossless qualification while explicit SPECULATOR=dflash2
-    (and off) are accepted, validated via P3-D preflight, and forwarded with `--gqa-kv-cache i4mr`."""
+    SPECULATOR=auto resolves to dflash2 on qualified 0-Spark layouts and off on Spark layouts (while
+    explicit SPECULATOR=dflash2 or off are accepted across 0..=8 Sparks), validated via P3-D preflight,
+    and forwarded with `--gqa-kv-cache i4mr`."""
     keys = f"{layout_keys}VISION=off\nGQA_KV_CACHE={setting}\n"
     result = _family_launch_result(tmp_path / label, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys,
                                    physical_gpus=gpus, root_launcher=True)
@@ -4689,3 +4933,96 @@ def test_wave2_mimo_rotated_i8_i4mr_reaches_plan_and_serve_and_refuses_i4mr(tmp_
     assert bad.returncode == 2
     assert "GQA_KV_CACHE=i4mr is not a mimo_v2 KV cache format" in bad.stderr
     assert "docker run -d" not in bad.stderr
+
+
+@pytest.mark.parametrize("profile,gpus,sparks,tp_role", [
+    ("min", (0,), 3, "tp3"),
+    ("max", (0, 1), 6, "tp6"),
+])
+def test_v41_flash_1214_starting_configs_dispatch_dry_run_and_launch(
+    tmp_path: Path, profile: str, gpus: tuple[int, ...], sparks: int, tp_role: str,
+) -> None:
+    """#808: official DeepSeek-V4.1-Flash-1214 min/max configs dispatch to deepseek_v41,
+    pass --dry-run, and launch with bundled dSpark, Spark vision, and auto Engram/host-cache."""
+    example = ROOT / f"examples/configs/v41-flash-1214-{profile}.config"
+    raw = example.read_text()
+    values = dict(line.split("=", 1) for line in raw.splitlines()
+                  if line and not line.startswith("#") and "=" in line)
+    model = values["MODEL_ID"]
+    revision = values["MODEL_REVISION"]
+    assert model == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert revision == "8108c1f477ea07125394e8be834696f6f9b13cfe"
+
+    # 1. Thin run.sh dispatcher recognizes 1214 at its exact pinned revision.
+    dispatch_dir = tmp_path / "dispatch"
+    dispatch_dir.mkdir()
+    repo, hf = _repo(dispatch_dir), dispatch_dir / "hf"
+    _snapshot(hf, model, {"model_type": "deepseek_v41"}, revision)
+    dispatch = _run(repo, hf, "--config", str(example), "--dry-run")
+    assert dispatch.returncode == 0, dispatch.stderr
+    assert dispatch.stdout == f"run-family --config {example} --family deepseek_v41 --dry-run\n"
+
+    # 2. Full run-family.sh --dry-run and launch paths with real starting-config keys.
+    staged_keys = "\n".join(
+        line.replace("REPLACE-ME-spark-", "spark-")
+        for line in raw.splitlines()
+        if line and not line.startswith("#")
+        and not line.startswith(("MODEL_ID=", "MODEL_REVISION="))
+    ) + "\n"
+    common_env = {
+        "STUB_SPARK_ROLES": tp_role,
+        "STUB_SERVED_MODEL_ID": model,
+    }
+    spark_vision_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []},
+    }
+    dry_dir = tmp_path / "dry"
+    dry_dir.mkdir()
+    dry = _family_launch_result(
+        dry_dir, {"model_type": "deepseek_v41"}, model, staged_keys,
+        physical_gpus=gpus, root_launcher=True,
+        extra_args=("--wip", f"v41-1214-{profile}", "--dry-run"),
+        extra_env=common_env,
+        encoder_plan=spark_vision_plan,
+    )
+    assert dry.returncode == 0, dry.stderr
+    assert "Dry-run checks passed for native V4.1; no services changed." in dry.stdout
+    assert f"Spark ranks: {sparks};" in dry.stdout
+    assert f"Spark TP: {sparks}" in dry.stdout
+    assert f"Spark image must advertise V41 expert role: {tp_role}" in dry.stdout
+    assert "host cache placement: auto; engram placement: auto" in dry.stdout
+    assert "docker run -d" not in dry.stderr
+
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    live = _family_launch_result(
+        live_dir, {"model_type": "deepseek_v41"}, model, staged_keys,
+        physical_gpus=gpus, root_launcher=True,
+        extra_args=("--wip", f"v41-1214-{profile}"),
+        extra_env=common_env,
+        encoder_plan=spark_vision_plan,
+    )
+    assert live.returncode == 0, live.stderr
+    plan = next(line for line in live.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in live.stderr.splitlines() if "serve-native" in line and "--snapshot" in line)
+    assert _kv_flag(plan, "--vision") == "spark"
+    assert _kv_flag(plan, "--audio") == "off"
+    assert _kv_flag(plan, "--rtx") == str(len(gpus))
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
+    assert _kv_flag(plan, "--pool-tokens") == "0"
+    assert _kv_flag(plan, "--speculator") == "dspark"
+    assert _kv_flag(plan, "--host-cache-bytes") == "auto"
+    assert "--engram-placement" not in plan and "--host-cache-placement" not in plan
+    assert "--dspark" in serve
+    assert _kv_flag(serve, "--vision") == "spark"
+    assert _kv_flag(serve, "--rtx-gpus") == str(len(gpus))
+    assert _kv_flag(serve, "--pool-tokens") == "0"
+    assert _kv_flag(serve, "--host-cache-bytes") == "auto"
+    assert "--engram-placement" not in serve and "--host-cache-placement" not in serve
+    if len(gpus) == 2:
+        assert "--tp2-dspark-experts" in serve
+    else:
+        assert "--tp2-dspark-experts" not in serve

@@ -912,7 +912,7 @@ fn check_concurrency_plan_cell(
 #[test]
 fn release_matrix_current_cells_have_measured_shape_reports() {
     let matrix: Value = serde_json::from_str(include_str!("../../../../../benchmarks/current-matrix.json")).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
     for cell in matrix["cells"].as_array().unwrap() {
         for column in ["5090", "1rtx", "2rtx"] {
             if cell[column]["status"] != "current" { continue; }
@@ -6068,8 +6068,19 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
         assert_eq!((pinned.prefill_unit_rows, pinned.prefill_waves), (Some(rows), Some(waves)), "{}", render(&pinned));
         crate::EngramStagingShape::new(rows as usize, waves as usize, pinned.decode_lanes).unwrap();
     }
-    let shape = crate::EngramStagingShape::new(2752, 3, auto.decode_lanes).unwrap();
-    let host = auto.host_ledger.as_ref().expect("V4.1 host owners");
+    // Verify local-mmap host-resident owners and scale-preload budget under explicit Local placement
+    // (unblocked `ENGRAM_PLACEMENT=auto` promotes 2x96GB+4xSpark to Spark RemoteArena offload).
+    let two_local = || PlanOptions {
+        layout: Some(layout::LayoutOptions {
+            engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Local,
+            ..two(96, 0, 0).layout.unwrap()
+        }),
+        ..sparks(4)
+    };
+    let local = input.plan_spark_count(&two_local(), 6, Some(4)).unwrap();
+    assert!(local.executable(), "{}", render(&local));
+    let shape = crate::EngramStagingShape::new(2752, 3, local.decode_lanes).unwrap();
+    let host = local.host_ledger.as_ref().expect("V4.1 host owners");
     for (group, bytes) in [
         ("v41/engram-prefill", shape.host_resident_bytes()),
         ("v41/engram-decode", shape.decode_host_resident_bytes()),
@@ -6082,10 +6093,10 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
     }
     let future = (shape.host_bytes() + shape.decode_host_bytes() + shape.cache_bytes(264)
         + crate::formats::mapped_table::TABLE_REACTOR_WORKSPACE_BYTES) as u64;
-    let tables = auto.mapped_placement.table_bytes;
+    let tables = local.mapped_placement.table_bytes;
     for (budget, all) in [(future + tables - 1, false), (future + tables, true)] {
         let options = PlanOptions { mapped_scale_preload_bytes: tables,
-            mapped_scale_host_budget_bytes: Some(budget), ..two(96, 0, 0) };
+            mapped_scale_host_budget_bytes: Some(budget), ..two_local() };
         let report = input.plan_spark_count(&options, 6, Some(4)).unwrap();
         assert_eq!(report.mapped_placement.host_budget_bytes, shape.preload_budget(budget, 264));
         assert_eq!(report.mapped_placement.tables_preloaded(), all);
@@ -7025,7 +7036,7 @@ fn release_smoke_prefix_working_set_geometry_ceilings() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use crate::serving_capacity::{self as capacity, CacheOptions, GlmfIndexCache, KvPlacement};
     use cuteafd_core::prefix::{HostCacheGeometry, mark_slots_for, mark_slots_with_host};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
     let matrix: Value = serde_json::from_slice(&std::fs::read(root.join("scripts/bench/release-smoke-v3.json"))?)?;
     let hf = std::env::var_os("HF_HOME").context("set HF_HOME to the checkpoint cache")?;
     let hub = std::path::PathBuf::from(hf).join("hub");
@@ -7873,4 +7884,59 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     let zero_reserve_layout = run("zero_reserve", Some("0"));
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "V4.1 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
+}
+
+/// Regression for #801 Review #2864 I1: V4.1 converts SM120 cuBLAS handles and
+/// BLAS initialization through `serving::blas_occupancy`, so both coordinator
+/// GPUs must retain them (plus offline CUDA context & selected native modules)
+/// under `GPU_RESERVE=0` and non-zero `GPU_RESERVE`.
+#[test]
+fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_override() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+    let dir = strict_v41_snapshot(false);
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let options = PlanOptions {
+        vision: MediaMode::Rtx(Some(0)),
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
+            prefill_rows: 256,
+            onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+            context_tokens: 262_144,
+            pool_tokens: Some(262_144),
+            workspace_manifest: v41_workspace(dir.path()),
+            ..Default::default()
+        }),
+        ..sparks(4)
+    };
+    let baseline = input.plan(&options).unwrap();
+    assert!(baseline.executable(), "{}", render(&baseline));
+    let base_devices = &baseline.memory_layout.as_ref().unwrap().devices;
+    let blas_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> (u64, u64) {
+        let handles = items.iter().filter(|i| i.group.starts_with(CUBLAS_HANDLE_OWNER)).map(|i| i.bytes).sum();
+        let init = items.iter().filter(|i| i.group.starts_with(BLAS_INITIALIZATION_OWNER)).map(|i| i.bytes).sum();
+        (handles, init)
+    };
+    let context_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> u64 {
+        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 selected native modules")
+            .map(|i| i.bytes).sum()
+    };
+    for gpu in 0..2 {
+        let (handles, init) = blas_bytes(&base_devices[gpu].items);
+        assert!(handles >= 64 << 20 && init == 2 << 20, "gpu{gpu}: baseline BLAS ({handles}, {init})");
+        assert!(context_bytes(&base_devices[gpu].items) > 0, "gpu{gpu}: baseline offline context+modules");
+    }
+    for reserve in [0u64, 256 << 20] {
+        let overridden = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+            .scoped(|| input.plan(&options).unwrap());
+        assert!(overridden.executable(), "GPU_RESERVE={reserve}: {}", render(&overridden));
+        let devices = &overridden.memory_layout.as_ref().unwrap().devices;
+        for gpu in 0..2 {
+            assert_eq!(blas_bytes(&devices[gpu].items), blas_bytes(&base_devices[gpu].items),
+                "gpu{gpu} GPU_RESERVE={reserve}: SM120 cuBLAS handles & BLAS init must persist");
+            assert_eq!(context_bytes(&devices[gpu].items), context_bytes(&base_devices[gpu].items),
+                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & selected native modules must persist");
+        }
+    }
 }

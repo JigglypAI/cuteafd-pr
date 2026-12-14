@@ -39,7 +39,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import concurrent.futures
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import datetime
 import errno
 import functools
@@ -110,12 +110,18 @@ FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
     "inject_engram_refusal",
 )
 
-# Promoted (rtx_count, spark_count) cells for default ENGRAM_PLACEMENT=auto (Item #570 PR 2).
-# Must stay in lockstep with `QUALIFIED_AUTO_ENGRAM_TOPOLOGIES` in
-# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs`.
-QUALIFIED_ENGRAM_TOPOLOGIES: tuple[tuple[int, int], ...] = (
-    (1, 4),
+# Hardware-verified (rtx_count, spark_count, encoding, card_class) cells for default
+# ENGRAM_PLACEMENT=auto. Must stay in lockstep with `VERIFIED_AUTO_ENGRAM_CELLS` in
+# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs` (enforced by
+# `test_verified_auto_engram_cells_match_rust_constant` in `test_remote_arena_qual.py`).
+# Other feasible Spark topologies/card classes/cells still promote under ENGRAM_PLACEMENT=auto
+# when Spark RAM fits after remote-arena/kv and emit a structured `[UNQUALIFIED_WORK]` warning.
+VERIFIED_AUTO_ENGRAM_CELLS: tuple[tuple[int, int, str, str], ...] = (
+    (1, 4, "fp8", "96gb"),
+    (1, 4, "strided-ple", "96gb"),
 )
+VERIFIED_AUTO_ENGRAM_96GB_MIN_BYTES = 90 << 30
+VERIFIED_AUTO_ENGRAM_32GB_MAX_BYTES = 34 << 30
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
 OWNER_REMOTE_ARENA_KV = "remote-arena/kv"
@@ -131,8 +137,9 @@ ENGRAM_NVFP4_ROW_BYTES = 144  # rust/crates/cuteafd-core/src/remote_arena.rs: 12
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/v41_catalog.rs (engram_row_bytes -> 264 for strided)
 #   - rust/crates/cuteafd-loader/src/families/deepseek_v41/engram_prefetch.rs (EngramTable::new_strided -> 264)
 #   - rust/crates/cuteafd-loader/src/push_load/builder/engram.rs (strided=[rows,264], fp8=(256,8), nvfp4=(128,16))
-# Full known row-byte table across all V4.1 encodings; CLI/qualification gates intentionally
-# restrict to VALID_ENGRAM_ENCODINGS (the RFC #425 qualified subset; nvfp4 stays Local/unqualified).
+# Full known row-byte table across all V4.1 encodings; CLI/qualification gates restrict to
+# VALID_ENGRAM_ENCODINGS (the 264 B/row FP8/StridedPLE Engram table encodings wired in
+# OfficialV41Catalog::map_engram; 144 B/row NVFP4 Engram tables are not yet wired in map_engram).
 ENGRAM_ENCODING_ROW_BYTES: dict[str, int] = {
     "fp8": ENGRAM_FP8_ROW_BYTES,
     "strided-ple": ENGRAM_FP8_ROW_BYTES,
@@ -458,6 +465,7 @@ class ClusterTopology:
     spark_override_set_pairs: list[tuple[str, str]] = field(default_factory=list)
     console_secret_file: str | None = None
     base_url_overridden: bool = False
+    gpu_memory_cap: str | None = None
 
 
 @dataclass(frozen=True)
@@ -860,6 +868,7 @@ def extract_topology(
     api_key_file = (config.get("API_KEY_FILE") or "").strip() or None
     console_secret_file = (config.get("CONSOLE_SECRET_FILE") or "").strip() or None
     host_cache_bytes = (config.get("HOST_CACHE_BYTES") or "auto").strip()
+    gpu_memory_cap = (config.get("GPU_MEMORY_CAP") or "").strip() or None
 
     return ClusterTopology(
         config_path=str(config_path),
@@ -879,6 +888,7 @@ def extract_topology(
         spark_override_set_pairs=spark_override_set_pairs,
         console_secret_file=console_secret_file,
         base_url_overridden=base_url_overridden,
+        gpu_memory_cap=gpu_memory_cap,
     )
 
 
@@ -1098,19 +1108,96 @@ def expected_v41_engram_bytes_per_rank(spark_count: int, encoding: str = "fp8") 
     return ((max_load + REMOTE_ARENA_THP_BYTES - 1) // REMOTE_ARENA_THP_BYTES) * REMOTE_ARENA_THP_BYTES
 
 
-def build_topology_summary(topology: ClusterTopology, *, encoding: str = "fp8") -> dict[str, Any]:
-    """Summarizes topology label, RFC #425 qualification eligibility, and per-rank Engram sizing."""
+def _parse_byte_size_optional(raw: str | None) -> int | None:
+    """Parses positive byte-size strings (`31.8GiB`, `96GB`, `32768MiB`, raw bytes); returns None if unset/auto/invalid."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text or text.lower() == "auto":
+        return None
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)", text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    units = {
+        "": 1,
+        "b": 1,
+        "kb": 1000,
+        "mb": 1000**2,
+        "gb": 1000**3,
+        "tb": 1000**4,
+        "kib": 1 << 10,
+        "mib": 1 << 20,
+        "gib": 1 << 30,
+        "tib": 1 << 40,
+    }
+    scale = units.get(m.group(2).lower())
+    if scale is None:
+        return None
+    return int(val * scale)
+
+
+def classify_rtx_card_class(min_rtx_bytes: int | None) -> str:
+    """Classifies minimum coordinator GPU VRAM into the card-class key matching Rust `v41_rtx_card_class`."""
+    if min_rtx_bytes is None or min_rtx_bytes <= 0:
+        return "unknown"
+    if min_rtx_bytes >= VERIFIED_AUTO_ENGRAM_96GB_MIN_BYTES:
+        return "96gb"
+    if min_rtx_bytes <= VERIFIED_AUTO_ENGRAM_32GB_MAX_BYTES:
+        return "32gb"
+    return "other"
+
+
+def detect_rtx_card_class(
+    coordinator_gpus: Sequence[int],
+    *,
+    gpu_inventory: Sequence[Mapping[str, Any]] | None = None,
+    gpu_memory_cap: str | None = None,
+) -> str:
+    """Detects coordinator card class from live GPU inventory and/or config `GPU_MEMORY_CAP`, or `'unknown'`."""
+    cap_bytes = _parse_byte_size_optional(gpu_memory_cap)
+    hw_bytes: int | None = None
+    if gpu_inventory and coordinator_gpus:
+        by_idx: dict[int, int] = {}
+        for gpu in gpu_inventory:
+            idx = gpu.get("index")
+            mem_mib = gpu.get("memory_total_mib")
+            if isinstance(idx, int) and isinstance(mem_mib, (int, float)) and mem_mib > 0:
+                by_idx[idx] = int(round(float(mem_mib) * (1 << 20)))
+        selected = [by_idx[idx] for idx in coordinator_gpus if idx in by_idx]
+        if len(selected) == len(coordinator_gpus):
+            hw_bytes = min(selected)
+    if hw_bytes is not None and cap_bytes is not None:
+        effective_bytes: int | None = min(hw_bytes, cap_bytes)
+    else:
+        effective_bytes = hw_bytes if hw_bytes is not None else cap_bytes
+    return classify_rtx_card_class(effective_bytes)
+
+
+def build_topology_summary(
+    topology: ClusterTopology,
+    *,
+    encoding: str = "fp8",
+    rtx_card_class: str = "unknown",
+) -> dict[str, Any]:
+    """Summarizes topology label, fit-driven auto eligibility, verification state, and Engram sizing."""
     rtx_count = len(topology.coordinator_gpus)
     spark_count = topology.spark_count
     label = f"{rtx_count}xRTX+{spark_count}xSpark"
-    qualified = (rtx_count, spark_count) in QUALIFIED_ENGRAM_TOPOLOGIES and encoding in VALID_ENGRAM_ENCODINGS
+    eligible = spark_count > 0 and encoding in VALID_ENGRAM_ENCODINGS
+    verified = (rtx_count, spark_count, encoding, rtx_card_class) in VERIFIED_AUTO_ENGRAM_CELLS
     per_rank = expected_v41_engram_bytes_per_rank(spark_count, encoding) if spark_count > 0 else None
     return {
         "label": label,
         "rtx_count": rtx_count,
+        "rtx_card_class": rtx_card_class,
         "spark_count": spark_count,
         "encoding": encoding,
-        "qualified_for_engram_auto": qualified,
+        "eligible_for_engram_auto": eligible,
+        "verified_engram_cell": verified,
+        "emits_unqualified_work_warning": eligible and not verified,
         "expected_engram_bytes_per_rank": per_rank,
         "expected_engram_gib_per_rank": round(per_rank / (1 << 30), 3) if per_rank is not None else None,
     }
@@ -1868,7 +1955,15 @@ def build_qual_plan(
         hosts_override=args.hosts,
         peer_ips_override=args.peer_ips,
     )
-    topo_summary = build_topology_summary(topology, encoding=engram_encoding)
+    detected_card_class = detect_rtx_card_class(
+        topology.coordinator_gpus,
+        gpu_memory_cap=topology.gpu_memory_cap,
+    )
+    topo_summary = build_topology_summary(
+        topology,
+        encoding=engram_encoding,
+        rtx_card_class=detected_card_class,
+    )
 
     host_cache_bytes = validate_host_cache_bytes(
         args.host_cache_bytes,
@@ -6450,7 +6545,7 @@ def query_gpu_inventory(
     """Queries local GPU UUIDs, product names, persistence/power mode, and power caps via nvidia-smi."""
     cmd = [
         "nvidia-smi",
-        "--query-gpu=index,uuid,name,pci.bus_id,persistence_mode,power.limit,pstate",
+        "--query-gpu=index,uuid,name,pci.bus_id,persistence_mode,power.limit,pstate,memory.total",
         "--format=csv,noheader,nounits",
     ]
     try:
@@ -6464,17 +6559,18 @@ def query_gpu_inventory(
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 7:
             continue
-        gpus.append(
-            {
-                "index": int(parts[0]) if parts[0].isdigit() else parts[0],
-                "uuid": parts[1],
-                "name": parts[2],
-                "pci_bus_id": parts[3],
-                "persistence_mode": parts[4],
-                "power_limit_w": float(parts[5]) if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[5]) else parts[5],
-                "pstate": parts[6],
-            }
-        )
+        entry: dict[str, Any] = {
+            "index": int(parts[0]) if parts[0].isdigit() else parts[0],
+            "uuid": parts[1],
+            "name": parts[2],
+            "pci_bus_id": parts[3],
+            "persistence_mode": parts[4],
+            "power_limit_w": float(parts[5]) if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[5]) else parts[5],
+            "pstate": parts[6],
+        }
+        if len(parts) >= 8 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[7]):
+            entry["memory_total_mib"] = float(parts[7])
+        gpus.append(entry)
     return gpus
 
 
@@ -10164,6 +10260,20 @@ def run_qualification(
     invalidate_prior_artifacts(output_dir)
 
     gpu_inv = query_gpu_inventory(run_subprocess=run_subprocess)
+    detected_card_class = detect_rtx_card_class(
+        plan.topology.coordinator_gpus,
+        gpu_inventory=gpu_inv,
+        gpu_memory_cap=plan.topology.gpu_memory_cap,
+    )
+    if detected_card_class != plan.topology_summary.get("rtx_card_class"):
+        plan = replace(
+            plan,
+            topology_summary=build_topology_summary(
+                plan.topology,
+                encoding=plan.engram_encoding,
+                rtx_card_class=detected_card_class,
+            ),
+        )
     hc_supported, hc_reason = check_host_cache_placement_support(repo_root)
     manifest = {
         **asdict(plan),

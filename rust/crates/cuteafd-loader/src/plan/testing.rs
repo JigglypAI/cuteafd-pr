@@ -1630,8 +1630,7 @@ pub fn kimi_k3_tensors(all: bool) -> Vec<Tensor> {
 /// CPU-only installed package fixture; no native objects are executed.
 pub fn write_kimi_installed_inventory(root: &std::path::Path, spark: bool) -> std::path::PathBuf {
     use serde_json::json;
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"))).unwrap();
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json")).unwrap();
     let revision = lock["revision"].as_str().unwrap();
     let mut programs = Vec::new();
     for (name, geometry) in [

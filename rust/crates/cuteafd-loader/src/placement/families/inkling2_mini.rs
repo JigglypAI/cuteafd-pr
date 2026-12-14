@@ -179,6 +179,27 @@ fn allowance(
     })
 }
 
+fn physical_allowance(
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance {
+            location,
+            bytes,
+            lifetime,
+            source,
+            assumed,
+        }),
+    })
+}
+
 /// Push copies and the model do not coexist. The device cache copy stream
 /// is always retained; the draft mark copy stream follows admitted marks.
 fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool, waves: u64) -> (u64, u64) {
@@ -527,7 +548,7 @@ impl MiniInputs {
             true,
             maximum,
         ));
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             self.code,
             Lifetime::RESIDENT,
@@ -796,6 +817,11 @@ impl MiniInputs {
             candidate.apply_to_components(&mut components, maximum).map_err(refusal)?;
         }
         fixed_request_tails(&mut components, maximum, &[])?;
+        // Sub-MiB requests (device sampler planes, selector, head tokens) share
+        // SM120 driver blocks: one rounding per phase over every live one.
+        let pooled = pooled_small_request_selections(&components, &contract_variables,
+            PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+        components.extend(pooled);
         let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: None,
@@ -862,7 +888,7 @@ mod stream_tests {
                 let mut init = Vec::new();
                 let mut handles = Vec::new();
                 for component in &components {
-                    let ComponentKind::Allowance(owner) = &component.kind else { panic!("BLAS allowance") };
+                    let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("BLAS allowance") };
                     if !owner.lifetime.contains(phase, order) { continue; }
                     assert_eq!(owner.location, Location::coordinator(0));
                     assert!(!owner.assumed);

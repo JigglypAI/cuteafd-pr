@@ -1521,3 +1521,263 @@ def test_pmul_replays_verified_generic_without_original_staging(tmp_path, monkey
     with pytest.raises(ValueError, match="generic replay differs"):
         publisher.publish(tmp_path / "bad", tmp_path / "bad-stage", 30, 1, previous=previous)
     assert not (tmp_path / "bad/INPUTS.json").exists()
+
+
+@pytest.mark.parametrize("exporter_name", [
+    "export_b12x_v41_fp8_aot.py",
+    "export_b12x_audio_aot.py",
+    "export_b12x_vision_aot.py",
+])
+def test_compare_sm_worker_disables_standalone_program_cache_under_non_main_load(
+    tmp_path, monkeypatch, fake_cutlass, exporter_name, export_source_root,
+):
+    """#803: compare-sm-exports.py loaded as placement_compare (not __main__) running
+    runpy exporters with a warm ProgramCache must disable standalone_program_cache() so
+    kernel_records.Recorder captures complete IR identity, while standalone runs still hit."""
+    import importlib.metadata
+    import os
+    import runpy
+    import sys
+    import types
+
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        monkeypatch.setattr(sys, "path", [lib_dir, *sys.path])
+    import _export_cache as ec
+
+    build = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_out = build / "seed"
+    worker_out = build / "worker"
+    standalone_out = build / "standalone"
+    for directory in (seed_out, worker_out, standalone_out):
+        directory.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    # Match production CMake/placement builds (and prevent worker() env writes from leaking across tests).
+    for key, val in (
+        ("TRITON_DISABLE_LINE_INFO", "1"),
+        ("CUDA_VISIBLE_DEVICES", ""),
+        ("B12X_COMPILE_DISK_CACHE", "0"),
+        ("B12X_COMPILE_MEMORY_CACHE", "0"),
+        ("CUTEAFD_EXPORT_NARROW_AOT", "1"),
+        ("CUTEAFD_EXPORT_HC_LAGGED", "1"),
+        ("TRITON_CACHE_DIR", str(build / ".triton-cache")),
+    ):
+        monkeypatch.setenv(key, val)
+
+    ec_recorder = ec.Recorder(ec.Roots(export_source_root, tmp_path))
+    ec_recorder.active = True
+    monkeypatch.setattr(ec, "ACTIVE", ec_recorder)
+    monkeypatch.setitem(sys.modules, "_export_cache", ec)
+
+    # Seed a warm ProgramCache entry for the exact object that the exporter will look up.
+    identity = {"exporter": exporter_name, "label": "v41_engram_fp8_m1024"}
+    seed_pc = ec.ProgramCache(seed_out)
+    try:
+        seed_pc.start()
+        assert seed_pc.enabled
+        (seed_out / "v41_engram_fp8_m1024_gemm.o").write_bytes(cuda_elf())
+        seed_pc.store_program(identity, ec.Scope(), ["v41_engram_fp8_m1024_gemm.o"], {"cached": True})
+    finally:
+        seed_pc.close()
+
+    # Load compare-sm-exports.py under a non-__main__ name NOT registered in sys.modules,
+    # matching scripts/build/export-placement-inputs.py:load("placement_compare", ...).
+    scripts_build = tmp_path / "scripts/build"
+    scripts_build.mkdir(parents=True)
+    for name in ("compare-sm-exports.py", "kernel-records.py"):
+        (scripts_build / name).write_bytes((ROOT / "scripts/build" / name).read_bytes())
+    monkeypatch.setenv("CUTEAFD_SOURCE_ROOT", str(ROOT))
+    compare_spec = importlib.util.spec_from_file_location("placement_compare", scripts_build / "compare-sm-exports.py")
+    placement_compare = importlib.util.module_from_spec(compare_spec)
+    compare_spec.loader.exec_module(placement_compare)
+    assert "placement_compare" not in sys.modules
+    records_spec = importlib.util.spec_from_file_location("placement_kernel_records", scripts_build / "kernel-records.py")
+    worker_records = importlib.util.module_from_spec(records_spec)
+    records_spec.loader.exec_module(worker_records)
+
+    monkeypatch.setattr(placement_compare, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    for name in ("b12x", "b12x._lib", "b12x._lib.compile_pool", "b12x._lib.compiler",
+                 "b12x.integration", "b12x.integration.cuteafd", "_pinned_sparkinfer", "torch"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules["b12x._lib.compile_pool"]._initialize_worker = lambda *args: None
+    sys.modules["b12x._lib.compiler"].b12x_package_fingerprint = lambda: None
+    class AotProgram:
+        def export_to_c(*args, **kwargs):
+            pass
+    sys.modules["b12x.integration.cuteafd"].AotProgram = AotProgram
+    sys.modules["_pinned_sparkinfer"].REVISION = "pin"
+    sys.modules["_pinned_sparkinfer"].LOCK_DATA = {"source_tree_sha256": "tree"}
+    sys.modules["torch"].cuda = types.SimpleNamespace(
+        get_device_properties=lambda ordinal: types.SimpleNamespace(multi_processor_count=188),
+        is_initialized=lambda: False,
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "fake")
+    monkeypatch.setattr(worker_records, "stage0_inputs", lambda *args: {"fake": True})
+    monkeypatch.setattr(worker_records, "install_backend_cache", lambda *args: None)
+    monkeypatch.setattr(
+        placement_compare,
+        "load_file",
+        lambda name, path: worker_records if name == "placement_kernel_records" else types.SimpleNamespace(
+            cuda_images=lambda blob: [(0, blob)]
+        ),
+    )
+
+    # Real exporter script executed via real runpy.run_path(..., run_name="__main__").
+    # If standalone_program_cache() leaks a live cache, lookup() hits and skips BaseDSL,
+    # causing recorder.finish() to raise "missing IR identity; refusing incomplete publication".
+    exporter_path = tmp_path / "python/tools/aot" / exporter_name
+    exporter_path.parent.mkdir(parents=True, exist_ok=True)
+    exporter_path.write_text(
+        f"import json, sys\n"
+        f"from pathlib import Path\n"
+        f"output = Path(sys.argv[sys.argv.index('--output-dir') + 1])\n"
+        f"_ec = sys.modules.get('_export_cache')\n"
+        f"pc = _ec.standalone_program_cache(output) if _ec else None\n"
+        f"identity = {{'exporter': {exporter_name!r}, 'label': 'v41_engram_fp8_m1024'}}\n"
+        f"reused = pc.lookup(identity) if pc is not None else None\n"
+        f"compiled = False\n"
+        f"if reused is None:\n"
+        f"    from cutlass.base_dsl.dsl import BaseDSL\n"
+        f"    ir = BaseDSL.generate_original_ir(None)[0]\n"
+        f"    executor = BaseDSL.compile_and_cache(None, ir)\n"
+        f"    executor.export_to_c(str(output), 'v41_engram_fp8_m1024_gemm')\n"
+        f"    compiled = True\n"
+        f"hits = pc.hits if pc is not None else 0\n"
+        f"if pc is not None:\n"
+        f"    pc.close()\n"
+        f"(output / 'probe.json').write_text(json.dumps({{'pc_is_none': pc is None, 'compiled': compiled, 'hits': hits}}))\n"
+    )
+
+    placement_compare.worker(
+        {"sms": 188, "exporter": exporter_name, "args": [], "output": str(worker_out), "program_records": True},
+        placement_mode=True,
+    )
+
+    probe = json.loads((worker_out / "probe.json").read_text())
+    assert probe == {"pc_is_none": True, "compiled": True, "hits": 0}
+    program_records = json.loads((worker_out / "program-records.json").read_text())
+    assert "v41_engram_fp8_m1024_gemm.o" in program_records
+    assert program_records["v41_engram_fp8_m1024_gemm.o"]["ir_kind"] == "original_mlir"
+    assert placement_compare.PROGRAM_RECORDER is None
+    assert placement_compare.PROGRAM_PLANS is None
+    assert ec.DISABLE_STANDALONE_PROGRAM_CACHE_ENV not in os.environ
+
+    # Standalone invocation OUTSIDE compare-sm-exports.py must still get a live ProgramCache with a hit!
+    monkeypatch.setattr(sys, "argv", [str(exporter_path), "--output-dir", str(standalone_out)])
+    runpy.run_path(str(exporter_path), run_name="__main__")
+    standalone_probe = json.loads((standalone_out / "probe.json").read_text())
+    assert standalone_probe == {"pc_is_none": False, "compiled": False, "hits": 1}
+    assert (standalone_out / "v41_engram_fp8_m1024_gemm.o").read_bytes() == cuda_elf()
+
+
+def test_direct_program_cache_disabled_while_kernel_records_recorder_active(
+    tmp_path, monkeypatch, fake_cutlass, export_source_root,
+):
+    """While kernel_records.Recorder is installed, both ProgramCache and standalone_program_cache()
+    stay disabled even without compare-sm-exports.py, then re-enable once recording stops."""
+    import sys
+
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        monkeypatch.setattr(sys, "path", [lib_dir, *sys.path])
+    import _export_cache as ec
+
+    build = tmp_path / "build"
+    store_dir = tmp_path / "store"
+    seed_out = build / "seed"
+    target_out = build / "target"
+    seed_out.mkdir(parents=True)
+    target_out.mkdir(parents=True)
+
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    # Match production CMake/placement builds (and prevent worker() env writes from leaking across tests).
+    for key, val in (
+        ("TRITON_DISABLE_LINE_INFO", "1"),
+        ("CUDA_VISIBLE_DEVICES", ""),
+        ("B12X_COMPILE_DISK_CACHE", "0"),
+        ("B12X_COMPILE_MEMORY_CACHE", "0"),
+        ("CUTEAFD_EXPORT_NARROW_AOT", "1"),
+        ("CUTEAFD_EXPORT_HC_LAGGED", "1"),
+        ("TRITON_CACHE_DIR", str(build / ".triton-cache")),
+    ):
+        monkeypatch.setenv(key, val)
+    ec_recorder = ec.Recorder(ec.Roots(export_source_root, tmp_path))
+    ec_recorder.active = True
+    monkeypatch.setattr(ec, "ACTIVE", ec_recorder)
+
+    identity = {"exporter": "direct_check", "label": "k0"}
+    seed_pc = ec.ProgramCache(seed_out)
+    try:
+        seed_pc.start()
+        (seed_out / "k0.o").write_bytes(cuda_elf())
+        seed_pc.store_program(identity, ec.Scope(), ["k0.o"], {"ok": True})
+    finally:
+        seed_pc.close()
+
+    kr_recorder = records.Recorder(tmp_path, target_out).install()
+    try:
+        assert ec.standalone_program_cache(target_out) is None
+        direct_pc = ec.ProgramCache(target_out)
+        assert not direct_pc.enabled
+        direct_pc.start()
+        assert direct_pc.lookup(identity) is None
+        direct_pc.close()
+    finally:
+        stop_recorder(kr_recorder)
+
+    # Once kernel_records.Recorder stops, standalone_program_cache() hits normally again.
+    live_pc = ec.standalone_program_cache(target_out)
+    assert live_pc is not None
+    try:
+        assert live_pc.lookup(identity) == {"ok": True}
+        assert live_pc.hits == 1
+    finally:
+        live_pc.close()
+
+
+def test_backend_cache_keys_and_stage0_env_unaffected_by_standalone_suppression(
+    tmp_path, compiler_inputs, monkeypatch,
+):
+    """Enabling standalone_program_cache_disabled() must not change BackendCache keys or stage0 export_environment."""
+    import sys
+    from types import SimpleNamespace
+
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        monkeypatch.setattr(sys, "path", [lib_dir, *sys.path])
+    import _export_cache as ec
+
+    class Option:
+        pass
+
+    dsl = SimpleNamespace(compile_options=SimpleNamespace(options={Option: SimpleNamespace(value="sm120")}))
+
+    def compile_fn(dsl, module, sig="sig", function_name="kernel", func_type="executor",
+                   pipeline="pipeline", no_jit_engine=True, no_cache=True):
+        pass
+
+    before_identity = records.backend_identity()
+    before_env = records.export_environment()
+    before_key = records.BackendCache(tmp_path / "bc1", before_identity).key(
+        dsl, compile_fn, None, (), {}, "ir-digest",
+    )
+    assert before_identity is not None and before_key is not None
+
+    with ec.standalone_program_cache_disabled():
+        during_identity = records.backend_identity()
+        during_env = records.export_environment()
+        during_key = records.BackendCache(tmp_path / "bc2", during_identity).key(
+            dsl, compile_fn, None, (), {}, "ir-digest",
+        )
+        assert during_identity == before_identity
+        assert during_env == before_env
+        assert during_key == before_key
+
+    assert records.backend_identity() == before_identity
+    assert records.export_environment() == before_env

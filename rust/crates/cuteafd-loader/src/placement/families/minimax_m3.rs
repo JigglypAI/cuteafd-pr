@@ -509,6 +509,12 @@ fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String,
         kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
 }
 
+fn physical_allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64)
+    -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime, source, assumed }) })
+}
+
 fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
     for component in &mut components { component.activation = activation.clone(); }
     components
@@ -898,14 +904,14 @@ impl MiniMaxInputs {
         }
         out.extend(allowance(location, self.graph_reserve[gpu], Lifetime { first: Phase::Warmup, last: Phase::Growth },
             crate::placement::graph_reserve::source(&format!("minimax_m3.graphs.{gpu}")), true, maximum));
-        out.extend(allowance(location, self.code[gpu], Lifetime::RESIDENT,
+        out.extend(physical_allowance(location, self.code[gpu], Lifetime::RESIDENT,
             "MiniMax selected-program loaded code (estimated module residency)".into(), true, maximum));
         // Already-held driver/module bytes are opaque occupancy, not a new allocation.
         out.extend(allowance(location, self.measured_context[gpu], Lifetime::RESIDENT,
             crate::placement::sampled_baseline::source("CUDA context and loaded modules"), false, maximum));
         let split_abort = u64::from(self.split() || self.heads());
         let peak = 1 + crate::push_load::COPY_STREAMS as u64 + 1 + split_abort;
-        out.extend(allowance(location, cuda_stream_slab_bytes(peak)?, Lifetime::RESIDENT,
+        out.extend(physical_allowance(location, cuda_stream_slab_bytes(peak)?, Lifetime::RESIDENT,
             format!("minimax/driver-stream-slabs/gpu{gpu} ({peak} peak live streams: model + push copies + rotary; split abort {split_abort})"),
             false, maximum));
         Ok(out)
@@ -1127,6 +1133,11 @@ impl Recipe for MiniMaxInputs {
         }
         components.extend(serving::blas_components("sm_120", &blas, maximum, PhaseOrder::TARGET_THEN_DRAFT)?);
         fixed_request_tails(&mut components, maximum, &[])?;
+        // Sub-MiB requests (device sampler planes, selector and small words)
+        // share SM120 driver blocks: one rounding per GPU and phase.
+        let pooled = pooled_small_request_selections(&components, &contract_variables,
+            PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+        components.extend(pooled);
         let mut contract = Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (self.spark_ranks > 0).then(|| SparkReplyFormats {
                 prefill: Some(request.spark_reply_formats.prefill(false)),

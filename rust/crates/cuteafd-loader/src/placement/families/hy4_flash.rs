@@ -108,6 +108,21 @@ fn allowance(
     })
 }
 
+fn physical_allowance(
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime, source, assumed }),
+    })
+}
+
 fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
     for component in &mut components {
         component.activation = activation.clone();
@@ -165,8 +180,7 @@ pub struct Hy4Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<u64>,
     pub host_prefix: serving::HostPrefixOwners,
-    /// Host-mapped FP8 Engram preload policy (`MappedPlacement`, 61.47 GiB `engram_fp8`),
-    /// charged strictly to raptor host RAM (never GPU memory).
+    /// Mapped FP8 Engram inventory determines the shared table-read workspace.
     pub engram_mapped: crate::formats::mapped_preload::MappedPlacement,
     /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes()`).
     pub engram_row_cache_bytes: u64,
@@ -824,7 +838,7 @@ impl Hy4Inputs {
             true,
             maximum,
         ));
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             self.code[gpu],
             Lifetime::RESIDENT,
@@ -833,7 +847,7 @@ impl Hy4Inputs {
             maximum,
         ));
         let peak_streams = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             cuda_stream_slab_bytes(peak_streams)?,
             Lifetime::RESIDENT,
@@ -897,20 +911,7 @@ impl Recipe for Hy4Inputs {
             }
             .components(maximum)?,
         );
-        // Real measured host Engram owners (never GPU memory):
-        // 1. Preloaded tables via MappedPlacement (`mapped-tables/preloaded (coordinator local)`)
-        // 2. Shared table-read reactor workspace (`table_reactor_workspace_bytes`) for any mapped tables
-        // 3. Per-layer `RowCache` (`Hy4EngramShape::cache_bytes`)
-        // 4. Pinned prefill/decode staging pools (`Hy4EngramShape::staging_bytes`)
-        components.extend(buffer(
-            "hy4_flash.engram.preloaded",
-            Location::HOST,
-            self.engram_mapped.preloaded_bytes,
-            Lifetime::RESIDENT,
-            Category::Tables,
-            "mapped-tables/preloaded (coordinator local)",
-            maximum,
-        ));
+        // Mapped files are reclaimable. Charge the reactor, row caches and pinned staging.
         components.extend(buffer(
             "hy4_flash.engram.reactor",
             Location::HOST,
@@ -1105,6 +1106,11 @@ impl Recipe for Hy4Inputs {
             vision.require_spark_worker(&contract_variables, &mut requires);
         }
         fixed_request_tails(&mut components, maximum, &[])?;
+        // Sub-MiB requests (device sampler planes, selector and small words)
+        // share SM120 driver blocks: one rounding per GPU and phase.
+        let pooled = pooled_small_request_selections(&components, &contract_variables,
+            PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+        components.extend(pooled);
         let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (self.spark_ranks > 0).then(|| SparkReplyFormats {

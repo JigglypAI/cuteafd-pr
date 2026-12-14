@@ -204,20 +204,17 @@ pub(super) fn layout(
         inputs.targets.iter().map(|t| t.arena.bytes() as u64).sum(),
     );
     report.bytes_by_owner.insert("routed expert weights".into(), model.routed_bytes);
-    report.bytes_by_owner.insert(
-        "mapped-tables/preloaded (coordinator local)".into(),
-        inputs.engram_mapped.preloaded_bytes,
-    );
 
     notes.push(format!(
         "Hy4-flash attention {}: pool {} tokens (12 DSA layers paged, 30 SWA-512 fixed per-sequence rings); \
-         {} of {} routed layers onboarded ({}); Engram engram_fp8 61.5 GiB ({}); unit {} x {} waves; C{}",
+         {} of {} routed layers onboarded ({}); {} ({:.2} GiB); unit {} x {} waves; C{}",
         placed.attention_summary(),
         placed.pool_tokens,
         onboarded,
         routed.len(),
         if gpus == 2 { "TP2 768+768" } else { "whole 1536" },
         inputs.engram_mapped.reason,
+        inputs.engram_mapped.table_bytes as f64 / (1u64 << 30) as f64,
         shape.rows,
         shape.waves,
         sequences

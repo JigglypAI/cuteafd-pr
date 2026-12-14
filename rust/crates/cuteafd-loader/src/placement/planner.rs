@@ -624,7 +624,7 @@ pub use granularity::{AllocationGranularity, GranularityBacking, GranularityEvid
     sm120_request_backing, weight_arena_components, weight_arena_extent_components, MAX_POOLED_SELECTIONS,
     SUB_MIB_POOL_GROUP};
 #[cfg(test)]
-pub(crate) use granularity::testing::assert_tails_bind;
+pub(crate) use granularity::testing::{assert_pooled_small_rounding, assert_tails_bind};
 pub mod native_attention;
 pub mod serving;
 pub use contract::{

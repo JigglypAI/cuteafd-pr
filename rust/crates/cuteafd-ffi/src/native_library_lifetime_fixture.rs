@@ -9,9 +9,11 @@ static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 // Cargo rebuilds this artifact when any fixture source/header changes. Embedding
 // it keeps relocated test binaries independent of the build machine's OUT_DIR.
 static MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liblifetime_fixture.so"));
+static KERNELS_MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libcuteafd_kernels.so"));
 
 pub struct Fixture {
     module: PathBuf,
+    kernels_module: PathBuf,
     events: PathBuf,
 }
 
@@ -113,12 +115,14 @@ impl Fixture {
             }
         };
         let module = directory.join("liblifetime_fixture.so");
+        let kernels_module = directory.join("libcuteafd_kernels.so");
         // A different inode per instance is essential: dlopen shares mutable
         // fake-device globals when callers reuse a pathname or a hard link.
         fs::write(&module, MODULE)?;
+        fs::write(&kernels_module, KERNELS_MODULE)?;
         let events = directory.join("events");
         fs::write(&events, [])?;
-        Ok(Self { module, events })
+        Ok(Self { module, kernels_module, events })
     }
 
     /// Configure static package ABI before loading a CPU expert module.
@@ -289,8 +293,27 @@ impl Fixture {
         Ok(())
     }
 
+    fn kernels_lib(&self, library: &NativeLibrary) -> Result<std::sync::Arc<crate::shared::programs::ProgramLibrary>> {
+        let kernels = library.open_and_pin_kernel_library(&self.kernels_module)?;
+        type GetDeviceFn = unsafe extern "C" fn(*mut i32) -> i32;
+        type EmitEventFn = unsafe extern "C" fn(c_char);
+        type IsExtentOnlyFn = unsafe extern "C" fn() -> i32;
+        type BindFn = unsafe extern "C" fn(GetDeviceFn, EmitEventFn, IsExtentOnlyFn);
+        // SAFETY: both libraries are private CPU fixtures with matching C signatures;
+        // `library` pins `kernels` and drops `kernels` before `library.lib`.
+        unsafe {
+            let get_device = *library.lib.get::<GetDeviceFn>(b"cuteafd_cuda_get_device")?;
+            let emit_event = *library.lib.get::<EmitEventFn>(b"fixture_emit_event")?;
+            let is_extent_only = *library.lib.get::<IsExtentOnlyFn>(b"fixture_is_extent_only")?;
+            let bind = *kernels.raw_library().get::<BindFn>(b"fixture_kernels_bind")?;
+            bind(get_device, emit_event, is_extent_only);
+        }
+        Ok(kernels)
+    }
+
     /// Register program ABI metadata; launches fail unless a reply behavior is registered.
     pub fn register_programs(&self, library: &NativeLibrary, entries: &[serde_json::Value]) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         for (index, entry) in entries.iter().enumerate() {
             let name = CString::new(entry["name"].as_str().context("fixture program name missing")?)?;
             let pointers = u32::try_from(entry["pointers"].as_array().context("fixture pointers missing")?.len())?;
@@ -302,7 +325,7 @@ impl Fixture {
             }).collect::<Result<Vec<_>>>()?;
             // SAFETY: fixture copies the bounded name/scalar metadata before returning.
             let status = unsafe {
-                library.lib.get::<unsafe extern "C" fn(u32, *const c_char, u32, *const u8, u32) -> i32>(
+                kernels.raw_library().get::<unsafe extern "C" fn(u32, *const c_char, u32, *const u8, u32) -> i32>(
                     b"fixture_register_program")?(u32::try_from(index)?, name.as_ptr(), pointers,
                         kinds.as_ptr(), u32::try_from(kinds.len())?)
             };
@@ -313,16 +336,18 @@ impl Fixture {
 
     /// From here on, keep the index of every program the library loads.
     pub fn record_program_loads(&self, library: &NativeLibrary) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         // SAFETY: the export only resets fixture-owned state.
-        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_loads")?() };
+        unsafe { kernels.raw_library().get::<unsafe extern "C" fn()>(b"fixture_record_program_loads")?() };
         Ok(())
     }
 
     /// Names of the registered `entries` loaded since [`Self::record_program_loads`].
     pub fn loaded_programs(&self, library: &NativeLibrary, entries: &[serde_json::Value])
         -> Result<std::collections::BTreeSet<String>> {
+        let kernels = self.kernels_lib(library)?;
         // SAFETY: the export bounds-checks its index and reads fixture-owned state.
-        let loaded = unsafe { library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"fixture_program_loaded")? };
+        let loaded = unsafe { kernels.raw_library().get::<unsafe extern "C" fn(u32) -> i32>(b"fixture_program_loaded")? };
         entries.iter().enumerate().filter_map(|(index, entry)| {
             let index = match u32::try_from(index) { Ok(index) => index, Err(error) => return Some(Err(error.into())) };
             (unsafe { loaded(index) } != 0).then(|| Ok(entry["name"].as_str().context("fixture program name missing")?.to_owned()))
@@ -333,11 +358,12 @@ impl Fixture {
     /// (on `device` when `Some(d)`, or on every device when `None`; pass `status = 0` to clear).
     pub fn fail_program_load(&self, library: &NativeLibrary, entries: &[serde_json::Value],
         name: &str, device: Option<i32>, status: i32) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         let index = entries.iter().position(|entry| entry["name"].as_str() == Some(name))
             .with_context(|| format!("fixture program {name} not registered"))?;
         // SAFETY: the export bounds-checks `index` and updates fixture-owned fault state.
         let rc = unsafe {
-            library.lib.get::<unsafe extern "C" fn(u32, i32, i32) -> i32>(
+            kernels.raw_library().get::<unsafe extern "C" fn(u32, i32, i32) -> i32>(
                 b"fixture_fail_program_load")?(u32::try_from(index)?, device.unwrap_or(-1), status)
         };
         anyhow::ensure!(rc == 0, "fixture rejected load fault for {name}");
@@ -346,9 +372,10 @@ impl Fixture {
 
     /// Attach an explicit readiness check and dispatch marker to a registered reply program.
     pub fn register_reply(&self, library: &NativeLibrary, index: u32, ready: u32, event: u8) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         // SAFETY: the fixture validates the index and copies these scalar values.
         let status = unsafe {
-            library.lib.get::<unsafe extern "C" fn(u32, u32, c_char) -> i32>(
+            kernels.raw_library().get::<unsafe extern "C" fn(u32, u32, c_char) -> i32>(
                 b"fixture_register_reply")?(index, ready, event as c_char)
         };
         anyhow::ensure!(status == 0, "fixture rejected reply program {index}");
@@ -357,13 +384,15 @@ impl Fixture {
 
     /// Start (or reset) capturing program launch arguments (pointers and scalars) on the fixture.
     pub fn record_program_launches(&self, library: &NativeLibrary) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         // SAFETY: fixture-only export resets a static launch ring.
-        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_launches")?(); }
+        unsafe { kernels.raw_library().get::<unsafe extern "C" fn()>(b"fixture_record_program_launches")?(); }
         Ok(())
     }
 
     /// Return all captured program launches since the last [`Self::record_program_launches`].
     pub fn program_launches(&self, library: &NativeLibrary) -> Result<Vec<RecordedProgramLaunch>> {
+        let kernels = self.kernels_lib(library)?;
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct RawRecord {
@@ -375,9 +404,9 @@ impl Fixture {
             scalars: [u64; 8],
         }
         // SAFETY: fixture-only exports copy bounded launch records into `RawRecord`.
-        let count = unsafe { library.lib.get::<unsafe extern "C" fn() -> u32>(b"fixture_program_launch_count")?() };
+        let count = unsafe { kernels.raw_library().get::<unsafe extern "C" fn() -> u32>(b"fixture_program_launch_count")?() };
         let fetch: Symbol<unsafe extern "C" fn(u32, *mut RawRecord) -> i32> =
-            unsafe { library.lib.get(b"fixture_program_launch_record")? };
+            unsafe { kernels.raw_library().get(b"fixture_program_launch_record")? };
         let mut out = Vec::with_capacity(count as usize);
         for at in 0..count {
             let mut raw = RawRecord { index: 0, nptrs: 0, nscalars: 0, _pad: 0, ptrs: [0; 24], scalars: [0; 8] };
@@ -400,9 +429,10 @@ impl Fixture {
 
     /// Admit a BF16 projection in the allocation-only catalog; launches still fail.
     pub fn draft_projection(&self, library: &NativeLibrary, index: u32, k: u32, n: u32) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
         // SAFETY: the private fixture validates the index and copies only scalar metadata.
         let status = unsafe {
-            library.lib.get::<unsafe extern "C" fn(u32, u32, u32) -> i32>(b"fixture_draft_projection")?(index, k, n)
+            kernels.raw_library().get::<unsafe extern "C" fn(u32, u32, u32) -> i32>(b"fixture_draft_projection")?(index, k, n)
         };
         anyhow::ensure!(status == 0, "fixture draft projection {index} rejected");
         Ok(())
@@ -663,8 +693,18 @@ mod device_free_tests {
         let library = fixture.load()?;
         let entries = [serde_json::json!({"name": "first", "pointers": [], "scalars": []}),
             serde_json::json!({"name": "second", "pointers": [], "scalars": []})];
-        // SAFETY: the fixture's loader only checks the index.
-        let load = unsafe { *library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        // Native fixture no longer exports legacy inline program symbols.
+        for legacy in [
+            "cuteafd_dsv4_program_count",
+            "cuteafd_dsv4_program_info",
+            "cuteafd_dsv4_program_load",
+            "cuteafd_dsv4_program_launch",
+        ] {
+            assert!(unsafe { library.lib.get::<unsafe extern "C" fn()>(legacy.as_bytes()) }.is_err(), "{legacy}");
+        }
+        let kernels = fixture.kernels_lib(&library)?;
+        // SAFETY: the companion kernel fixture's loader only checks the index.
+        let load = unsafe { *kernels.raw_library().get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_kernels_program_load")? };
         assert_eq!(unsafe { load(0) }, 1, "no program is registered");
         fixture.register_programs(&library, &entries)?;
         assert_eq!(library.sm_count()?, 1);
@@ -693,8 +733,9 @@ mod device_free_tests {
         let (other, entries) = (Fixture::build_for_tests()?, &entries);
         let second = other.load()?;
         other.register_programs(&second, entries)?;
+        let second_kernels = other.kernels_lib(&second)?;
         // SAFETY: as above.
-        let load = unsafe { *second.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        let load = unsafe { *second_kernels.raw_library().get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_kernels_program_load")? };
         assert_eq!(unsafe { load(0) }, 0);
         assert!(other.loaded_programs(&second, entries)?.is_empty());
         Ok(())

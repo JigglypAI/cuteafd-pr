@@ -408,6 +408,41 @@ fn mini_ordinary_host_mapping_admission_is_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sub-MiB device requests share SM120 driver blocks: each phase charges one
+/// rounding over every live small request on the GPU. Measured Mini 1x RTX
+/// min runs (2026-12-10, w47 and w49): 15,192,320 B of small requests (the
+/// device sampler's 15 planes among them) took 1,584,896 B the plan lacked.
+#[test]
+fn mini_sub_mib_requests_charge_the_shared_driver_block_rounding() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather,Coordinator,FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Location,Operation,PrefillShape};
+    let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
+    let input=PlanInput::open(dir.path())?;
+    let shape=PrefillShape {rows:256,waves:1};
+    let facts=gather(&FactsRequest {
+        vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+        checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,
+        kv_format:cuteafd_core::GqaRowServingLayout::I8,swa_format:cuteafd_core::GqaRowServingLayout::I8,
+        drafter:None,dflash:None,manifest_path:None,manifest:None,
+        coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
+        prefill:shape,decode_graphs:false,decode_graph_buckets:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),
+        target_pool_tokens:None,sequences:4,host:(512<<30,480<<30),
+        host_cache_bytes:None,prefix_entries:8,prefix_mark_budget:2<<30,
+        head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+        resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
+    })?;
+    let req=shared::request(facts.context,Some(8192),facts.routed.len(),shape,
+        Operation::Serving,facts.resident_weight_limit);
+    // Default policy: a GPU reserve override drops anonymous allowances.
+    let plan=cuteafd_core::memory_policy::MemoryPolicy::default().scoped(||facts.admit(req))?.solved;
+    let gpu=Location::coordinator(0);
+    assert!(plan.facts.allocations.iter().any(|owner| owner.id.contains(".sampler.") && owner.location==gpu),
+        "the device sampler planes are planned");
+    assert!(crate::placement::planner::assert_pooled_small_rounding(&plan,gpu)>0);
+    Ok(())
+}
+
 /// CPU-only actual bundled checkpoint header/manifest, fixed injected budgets.
 /// No DSO, CUDA, payload fetch or private BMS activation.
 #[test]
@@ -563,6 +598,57 @@ fn mini_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
             layout.pool_tokens, ledger.served_context_tokens, report.host_budget_bytes,
             init[0].bytes, handles.iter().map(|i| i.bytes).sum::<u64>(),
             ledger.phases.iter().map(|p| p.available - p.owned - p.opaque).min().unwrap());
+    }
+    Ok(())
+}
+
+#[test]
+fn mini_physical_driver_allowances_persist_under_gpu_reserve_override() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather, Coordinator, FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER}, Operation, PrefillShape};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let (cfg, dir, checkpoint) = mini_test_checkpoint()?;
+    let input = PlanInput::open(dir.path())?;
+    let shape = PrefillShape { rows: 256, waves: 1 };
+    let admit = |reserve: Option<u64>| -> anyhow::Result<_> {
+        MemoryPolicy { gpu_reserve: reserve, ..Default::default() }.scoped(|| {
+            let facts = gather(&FactsRequest {
+                vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+                checkpoint: &checkpoint, catalog: input.expert_catalog()?, cfg: &cfg,
+                kv_format: cuteafd_core::GqaRowServingLayout::I8, swa_format: cuteafd_core::GqaRowServingLayout::I8,
+                drafter: None, dflash: None, manifest_path: None, manifest: None,
+                coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96 << 30, None) },
+                prefill: shape, decode_graphs: false, decode_graph_buckets: false, decode_rows: 64, context_tokens: 4096, pool_tokens: Some(8192),
+                target_pool_tokens: None, sequences: 4, host: (512 << 30, 480 << 30),
+                host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2 << 30,
+                head: BlasHead::Gemm, expert_usage: false,
+                resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+            })?;
+            let req = shared::request(facts.context, Some(8192), facts.routed.len(), shape,
+                Operation::Serving, facts.resident_weight_limit);
+            Ok(facts.admit(req)?.solved)
+        })
+    };
+    let baseline = admit(None)?;
+    let pick = |plan: &crate::placement::planner::ResolvedPlan, prefix: &str| -> Vec<_> {
+        plan.facts.allowances.iter().filter(|a| a.source.starts_with(prefix)).cloned().collect()
+    };
+    let expected_slabs = pick(&baseline, "inkling2_mini/driver-stream-slabs/gpu0");
+    let expected_code = pick(&baseline, "Inkling 2 Mini selected-program loaded code");
+    let expected_handles = pick(&baseline, CUBLAS_HANDLE_OWNER);
+    let expected_init = pick(&baseline, BLAS_INITIALIZATION_OWNER);
+    assert_eq!(expected_slabs.len(), 1);
+    assert_eq!(expected_code.len(), 1);
+    assert!(!expected_handles.is_empty());
+    assert!(!expected_init.is_empty());
+    for reserve in [0u64, 256 << 20] {
+        let solved = admit(Some(reserve))?;
+        assert_eq!(solved.budgets[0].headroom, reserve);
+        assert_eq!(pick(&solved, "inkling2_mini/driver-stream-slabs/gpu0"), expected_slabs, "reserve={reserve}");
+        assert_eq!(pick(&solved, "Inkling 2 Mini selected-program loaded code"), expected_code, "reserve={reserve}");
+        assert_eq!(pick(&solved, CUBLAS_HANDLE_OWNER), expected_handles, "reserve={reserve}");
+        assert_eq!(pick(&solved, BLAS_INITIALIZATION_OWNER), expected_init, "reserve={reserve}");
     }
     Ok(())
 }

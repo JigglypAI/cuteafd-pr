@@ -18,9 +18,11 @@ clean at the tested revision through landing.
 
 --jobs is the total worker budget: split evenly between Cargo and pytest when
 both run, otherwise given entirely to the requested suite. No suite gets more
-workers than the host's per-suite cap (a third of the logical CPUs, at most one
-per 6 GiB of RAM; CUTEAFD_TEST_THREAD_CAP overrides): wall-clock-budget tests
-miss their budgets on a saturated smaller host. The default budget is
+workers than the host's per-suite cap (a third of the logical CPUs, capped at 4
+on <= 24-vCPU hosts such as maxq, and at most one per 6 GiB of RAM;
+CUTEAFD_TEST_THREAD_CAP overrides): wall-clock-budget tests miss their budgets
+on a saturated smaller host. Phase A compiles cap CARGO_BUILD_JOBS by host CPU
+count (<= 8 on <= 24-vCPU hosts, <= 16 on larger hosts). The default budget is
 CUTEAFD_TEST_JOBS, else the smaller of half the logical CPUs and twice the cap.
 Lease and fence variables (the gate's own lease, and on a PeerSwarm worker the
 parent job's borrowed lease) reach only the gate's build-slot turns, never the
@@ -222,6 +224,7 @@ import builtins
 from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import fcntl
+import hashlib
 import importlib.util
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -235,7 +238,9 @@ import subprocess
 import shutil
 import signal
 import stat
+import tempfile
 import threading
+import tomllib
 import traceback
 import xml.etree.ElementTree as ET
 import sys
@@ -1354,19 +1359,54 @@ def nextest_for(env):
     return str(persistent) if persistent.is_file() and os.access(persistent, os.X_OK) else None
 
 
+SMALL_HOST_MAX_CPUS = 24
+
+
 def host_test_capacity(env=None):
-    """Per-suite worker cap: a third of the logical CPUs and one worker per 6 GiB of RAM.
-    Cargo at 20 test threads on maxq's 24 vCPUs missed 9 wall-clock budgets (fixture-template
-    lock 60 s, full plan 30 s; #581); the same commit passed at 8 (#647)."""
+    """Per-suite worker cap: a third of logical CPUs (capped at 4 on <= 24-vCPU hosts
+    such as maxq so Phase B tests coexist cleanly with a concurrent build slot + GPU
+    job without tripping wall-clock budgets) and one worker per 6 GiB of RAM (#581,
+    #647, #738). CUTEAFD_TEST_THREAD_CAP overrides."""
     env = os.environ if env is None else env
     if env.get('CUTEAFD_TEST_THREAD_CAP'):
         return max(1, int(env['CUTEAFD_TEST_THREAD_CAP']))
-    cap = (os.cpu_count() or 2) // 3
+    cpus = os.cpu_count() or 2
+    cap = cpus // 3
+    if cpus <= SMALL_HOST_MAX_CPUS:
+        cap = min(cap, 4)
     try:
         cap = min(cap, int(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // (6 << 30)))
     except (ValueError, OSError):
         pass
     return max(1, cap)
+
+
+def host_build_jobs_cap(env=None):
+    """Host-CPU-aware Phase A CARGO_BUILD_JOBS cap: <= 8 on <= 24-vCPU hosts (maxq),
+    <= 16 on larger hosts (raptor), matching peerswarm.toml slot budgets (#738)."""
+    del env
+    cpus = os.cpu_count() or 2
+    if cpus <= SMALL_HOST_MAX_CPUS:
+        return max(1, min(8, cpus // 3))
+    return max(1, min(16, cpus // 4))
+
+
+def _resolve_cargo_build_jobs(args, env=None):
+    explicit = getattr(args, 'cargo_build_jobs', None)
+    cap = host_build_jobs_cap(env)
+    if explicit is not None:
+        return max(1, min(int(explicit), cap))
+    fallback = getattr(args, 'cargo_jobs', None)
+    if fallback is not None:
+        return max(1, min(int(fallback), cap))
+    return cap
+
+
+def _resolve_cargo_test_threads(args, env=None):
+    explicit = getattr(args, 'cargo_jobs', None)
+    if explicit is not None:
+        return max(1, int(explicit))
+    return host_test_capacity(env)
 
 
 def default_test_jobs(env=None):
@@ -2188,8 +2228,8 @@ def prepare_nextest_reuse(source, root, args, env, nextest):
     return dict(cargo_metadata=cargo_meta, binaries_metadata=bins_meta, nextest_meta_s=round(meta_s + bins_s))
 
 
-def _parse_cmake_cache(path):
-    values = {}
+def _parse_cmake_cache_entries(path):
+    entries = {}
     try:
         text = path.read_text(encoding='utf-8', errors='replace')
     except OSError:
@@ -2197,8 +2237,52 @@ def _parse_cmake_cache(path):
     for line in text.splitlines():
         if line.startswith('CMAKE_') and ':' in line and '=' in line:
             key, value = line.split('=', 1)
-            values[key.split(':', 1)[0]] = value
-    return values
+            name, entry_type = key.split(':', 1)
+            entries[name] = (entry_type, value)
+    return entries
+
+
+def _parse_cmake_cache(path):
+    entries = _parse_cmake_cache_entries(path)
+    if entries is None:
+        return None
+    return {name: value for name, (_, value) in entries.items()}
+
+
+def _cmake_entry(values, name):
+    """Return (entry_type, value) from parsed cache entries or a legacy {name: value} map."""
+    raw = values.get(name)
+    if raw is None:
+        return None, ''
+    if isinstance(raw, tuple):
+        return raw
+    return 'STRING', raw
+
+
+def _cmake_language_enabled(values, language):
+    """True iff CMake actually enabled `language` (not merely an unused -D UNINITIALIZED var).
+
+    cmake-rs passes both -DCMAKE_C_COMPILER and -DCMAKE_CXX_COMPILER even to C-only CMake
+    projects (such as turbojpeg-sys). CMake records the unused language as
+    CMAKE_CXX_COMPILER:UNINITIALIZED=... without writing initialized compiler-detection
+    markers; treating that unused entry as active caused a false CMake cache purge on every
+    single run (#738). On CMake reconfigure with untyped -DCMAKE_<LANG>_COMPILER=..., an
+    enabled language's compiler entry can revert to UNINITIALIZED while CMake's own
+    language-enablement markers (-ADVANCED, _AR, _RANLIB) remain in CMakeCache.txt, so only
+    those detection markers (never preseeded _FLAGS or _LAUNCHER entries) identify an
+    enabled language.
+    """
+    entry_type, cached = _cmake_entry(values, f'CMAKE_{language}_COMPILER')
+    if not cached or cached.endswith('-NOTFOUND'):
+        return False
+    if entry_type != 'UNINITIALIZED':
+        return True
+    markers = (
+        f'CMAKE_{language}_COMPILER-ADVANCED',
+        f'CMAKE_{language}_COMPILER_AR',
+        f'CMAKE_{language}_COMPILER_RANLIB',
+    )
+    return any(_cmake_entry(values, key)[0] not in (None, 'UNINITIALIZED') for key in markers)
 
 
 def _is_managed_compiler_cache_compiler(path_str):
@@ -2248,9 +2332,9 @@ def _same_real_compiler(cached, wrapped_real, path_env):
 def _cmake_cache_compiler_stale(values, env):
     path_env = env.get('PATH')
     for language, var in (('C', 'CC'), ('CXX', 'CXX')):
-        cached = values.get(f'CMAKE_{language}_COMPILER')
-        if not cached or cached.endswith('-NOTFOUND'):
+        if not _cmake_language_enabled(values, language):
             continue
+        _, cached = _cmake_entry(values, f'CMAKE_{language}_COMPILER')
         current = env.get(var) or ''
         if _is_managed_compiler_cache_compiler(cached):
             if not current or not os.path.isabs(current) or not os.path.isfile(cached):
@@ -2266,7 +2350,7 @@ def _cmake_cache_compiler_stale(values, env):
                 return True
     for language in ('C', 'CXX'):
         key = f'CMAKE_{language}_COMPILER_LAUNCHER'
-        cached = values.get(key) or ''
+        _, cached = _cmake_entry(values, key)
         current = env.get(key) or ''
         if cached and not cached.endswith('-NOTFOUND'):
             if not _is_managed_compiler_cache_launcher(cached):
@@ -2275,8 +2359,8 @@ def _cmake_cache_compiler_stale(values, env):
                 return True
             if os.path.normpath(cached) != os.path.normpath(current):
                 return True
-        elif _is_managed_compiler_cache_launcher(current):
-            cached_compiler = values.get(f'CMAKE_{language}_COMPILER') or ''
+        elif _is_managed_compiler_cache_launcher(current) and _cmake_language_enabled(values, language):
+            _, cached_compiler = _cmake_entry(values, f'CMAKE_{language}_COMPILER')
             if cached_compiler and not cached_compiler.endswith('-NOTFOUND') and _is_managed_compiler_cache_compiler(cached_compiler):
                 return True
     return False
@@ -2337,22 +2421,34 @@ def _cargo_cmake_caches(target):
         for crate in crates:
             if crate.is_symlink() or not crate.is_dir():
                 continue
-            out_dir = crate / 'out'
-            if out_dir.is_symlink() or not out_dir.is_dir():
-                continue
-            direct_cache = out_dir / 'CMakeCache.txt'
-            if not direct_cache.is_symlink() and direct_cache.is_file():
-                caches.append(direct_cache)
+            out_dirs = []
+            direct_out = crate / 'out'
+            if not direct_out.is_symlink() and direct_out.is_dir():
+                out_dirs.append(direct_out)
             try:
-                out_subs = sorted(out_dir.iterdir())
+                crate_subs = sorted(crate.iterdir())
             except OSError:
-                continue
-            for out_sub in out_subs:
-                if out_sub.is_symlink() or not out_sub.is_dir():
+                crate_subs = []
+            for crate_sub in crate_subs:
+                if crate_sub.name == 'out' or crate_sub.is_symlink() or not crate_sub.is_dir():
                     continue
-                sub_cache = out_sub / 'CMakeCache.txt'
-                if not sub_cache.is_symlink() and sub_cache.is_file():
-                    caches.append(sub_cache)
+                nested_out = crate_sub / 'out'
+                if not nested_out.is_symlink() and nested_out.is_dir():
+                    out_dirs.append(nested_out)
+            for out_dir in out_dirs:
+                direct_cache = out_dir / 'CMakeCache.txt'
+                if not direct_cache.is_symlink() and direct_cache.is_file():
+                    caches.append(direct_cache)
+                try:
+                    out_subs = sorted(out_dir.iterdir())
+                except OSError:
+                    continue
+                for out_sub in out_subs:
+                    if out_sub.is_symlink() or not out_sub.is_dir():
+                        continue
+                    sub_cache = out_sub / 'CMakeCache.txt'
+                    if not sub_cache.is_symlink() and sub_cache.is_file():
+                        caches.append(sub_cache)
     return caches
 
 
@@ -2376,7 +2472,7 @@ def purge_stale_cmake_caches(target, env):
     for cache in _cargo_cmake_caches(target):
         if not _is_safe_target_entry(cache, target, target_real) or not cache.is_file():
             continue
-        values = _parse_cmake_cache(cache)
+        values = _parse_cmake_cache_entries(cache)
         if values is None or not _cmake_cache_compiler_stale(values, env):
             continue
         cache_dir = cache.parent
@@ -2390,6 +2486,115 @@ def purge_stale_cmake_caches(target, env):
     return purged
 
 
+def _atomic_write_exec(path, data):
+    """Write executable bytes atomically without disturbing mtime when unchanged."""
+    if path.is_symlink():
+        raise PermissionError('refusing symlink executable target')
+    try:
+        if path.is_file() and os.access(path, os.X_OK) and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _rustc_host_triple(env):
+    """Return the active rustc host target triple (e.g. x86_64-unknown-linux-gnu)."""
+    rustc = shutil.which('rustc', path=env.get('PATH'))
+    if rustc:
+        try:
+            result = subprocess.run(
+                [rustc, '-vV'], env=env, capture_output=True, encoding='utf-8', errors='replace', timeout=5,
+            )
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if line.startswith('host:'):
+                        triple = line.split(':', 1)[1].strip()
+                        if re.fullmatch(r'[A-Za-z0-9_.-]+', triple):
+                            return triple
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if platform.system() == 'Linux':
+        arch = platform.machine()
+        if re.fullmatch(r'[A-Za-z0-9_]+', arch):
+            return f'{arch}-unknown-linux-gnu'
+    return None
+
+
+def _cargo_target_linker_env_var(triple):
+    return f"CARGO_TARGET_{triple.upper().replace('-', '_')}_LINKER"
+
+
+def _repo_lld_linker_source(source):
+    """Return source/.cargo/link-with-lld.sh iff .cargo/config.toml selects it on Linux."""
+    if platform.system() != 'Linux':
+        return None
+    try:
+        source_real = Path(source).resolve()
+    except OSError:
+        return None
+    cargo_dir = Path(source) / '.cargo'
+    config = cargo_dir / 'config.toml'
+    script = cargo_dir / 'link-with-lld.sh'
+    if any(p.is_symlink() for p in (cargo_dir, config, script)):
+        return None
+    if not config.is_file() or not script.is_file():
+        return None
+    try:
+        if not script.resolve().is_relative_to(source_real):
+            return None
+        parsed = tomllib.loads(config.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    linux_cfg = parsed.get('target', {}).get('cfg(target_os = "linux")', {})
+    if not isinstance(linux_cfg, dict) or linux_cfg.get('linker') != '.cargo/link-with-lld.sh':
+        return None
+    return script
+
+
+def stable_cargo_linker_env(source, wrapper_root, env):
+    """Stage .cargo/link-with-lld.sh at a content-qualified per-side path so Cargo's config
+    fingerprint stays identical across changing synced source checkouts (e.g. j15823 -> j15971;
+    #738) while still invalidating Cargo whenever link-with-lld.sh changes.
+
+    Without this, Cargo resolves `.cargo/link-with-lld.sh` against each job's staging checkout
+    path and hashes it into every crate's `config` fingerprint, forcing all ~485 crates dirty
+    even on an identical-commit retry sharing the same target dir.
+    """
+    script = _repo_lld_linker_source(source)
+    if script is None:
+        return env
+    triple = _rustc_host_triple(env)
+    if not triple:
+        return env
+    env_var = _cargo_target_linker_env_var(triple)
+    if env.get(env_var):
+        return env
+    try:
+        privacy.private_directory(wrapper_root)
+        data = script.read_bytes()
+        staged = Path(wrapper_root) / f'link-with-lld-{hashlib.sha256(data).hexdigest()}.sh'
+        _atomic_write_exec(staged, data)
+        resolved = str(staged.resolve())
+        if not privacy.plain_path(resolved):
+            return env
+        return {**env, env_var: resolved}
+    except (OSError, PermissionError):
+        log('warning: could not stage stable cargo linker wrapper; using checkout linker')
+        return env
+
+
 @contextmanager
 def prepared_rust_target(source, root, args, env, target_prefix):
     """Scrub lease state, configure compiler cache, verify build folder, and lock a Cargo target dir."""
@@ -2398,6 +2603,7 @@ def prepared_rust_target(source, root, args, env, target_prefix):
     cache_run = root / 'compiler-cache-runs' / run_id
     wrapper_root = root / 'compiler-cache-wrappers'
     env = compiler_cache_env(source, cache_run, env, wrapper_root=wrapper_root)
+    env = stable_cargo_linker_env(source, wrapper_root, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     build_folder(root, env)
     with acquire_target_dir(root, target_prefix, mode, run_id, keep=getattr(args, 'keep', False)) as target:
@@ -2410,8 +2616,9 @@ def prepared_rust_target(source, root, args, env, target_prefix):
 def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease, *, placement=None):
     """Phase A: compile Cargo tests, validate inventory & export nextest reuse metadata inside --locks build."""
     assert_build_filesystem(target)
-    env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
-           'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
+    env = {**env, 'CARGO_TARGET_DIR': str(target),
+           'CARGO_BUILD_JOBS': str(_resolve_cargo_build_jobs(args, env)),
+           'RUST_TEST_THREADS': str(_resolve_cargo_test_threads(args, env))}
     env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
                    str(cuteafd_paths.builds_root(source, lookup_env(env)) / 'placement-inputs/current/share/PROGRAMS.json'))
     if placement is None:
@@ -2622,7 +2829,8 @@ def parse_nextest(report):
 def build_benches(source, root, args, env, target, cache_run, scrubbed_lease):
     """Phase A: compile all release benches inside --locks build; any compile failure fails Phase A."""
     assert_build_filesystem(target)
-    env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16))}
+    env = {**env, 'CARGO_TARGET_DIR': str(target),
+           'CARGO_BUILD_JOBS': str(_resolve_cargo_build_jobs(args, env))}
     result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
     build_s = 0.
     compiled = []
@@ -2815,12 +3023,15 @@ def scripts(source, root, args, env):
         NUMEXPR_NUM_THREADS='1',
     )
     test_log = private_logs(root) / 'pytest.log'
-    log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
+    pytest_jobs = getattr(args, 'pytest_jobs', None)
+    if pytest_jobs is None:
+        pytest_jobs = host_test_capacity(env)
+    log(f"scripts: pytest ({python}, {pytest_jobs} workers)")
     target = getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET)
     targets = script_pytest_targets(source, target)
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
            '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
-           '-n', str(getattr(args, 'pytest_jobs', 16)), '-p', 'no:randomly', *targets]
+           '-n', str(pytest_jobs), '-p', 'no:randomly', *targets]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env)
@@ -3429,6 +3640,7 @@ def main():
     has_mcq = bool(args.mcq)
     concurrent = (has_scripts or has_mcq) and has_rust
     cap = host_test_capacity()
+    args.cargo_build_jobs = min(args.jobs, host_build_jobs_cap())
     args.cargo_jobs, args.pytest_jobs, args.mcq_jobs, args.mcq_concurrent = suite_jobs(
         args.jobs, concurrent, cap, run_mcq=has_mcq, run_scripts=has_scripts,
     )

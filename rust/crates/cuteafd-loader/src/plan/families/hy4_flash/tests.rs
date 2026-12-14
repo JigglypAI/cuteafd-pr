@@ -602,7 +602,7 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
     );
 
     // 3. Verify 2x RTX + 2 Sparks plans cleanly with real SM121 Spark census, non-replicated 2-GPU
-    //    default attention, and real MappedPlacement host Engram (61.47 GiB on host, 0 on GPU/Spark).
+    //    default attention, and 61.47 GiB of mapped FP8 Engram files with no preload.
     let no_local_pkg = tempfile::tempdir().expect("tempdir");
     let no_local_manifest = no_local_pkg.path().join("PROGRAMS.json");
     let default_records = crate::families::hy4_flash::records::record_programs(
@@ -625,11 +625,10 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
     assert!(!mem.devices.is_empty());
     assert!(mem.pool_tokens >= 2_000_000, "pool {} < 2M", mem.pool_tokens);
     let host = report.host_ledger.as_ref().expect("host ledger");
-    let engram_host: u64 = host.items.iter()
-        .filter(|item| item.group == "mapped-tables/preloaded (coordinator local)")
-        .map(|item| item.bytes)
-        .sum();
-    assert_eq!(engram_host, 66_000_641_600, "expected exact 61.47 GiB engram_fp8 via MappedPlacement");
+    assert_eq!(report.mapped_placement.table_bytes, 66_000_641_600);
+    assert_eq!(report.mapped_placement.mapped, 4);
+    assert_eq!(report.mapped_placement.preloaded_bytes, 0);
+    assert!(!host.items.iter().any(|item| item.group.contains("mapped-tables/preloaded")));
     for dev in &mem.devices {
         assert!(
             !dev.items.iter().any(|item| item.group.contains("mapped-tables/preloaded")),
@@ -665,6 +664,15 @@ fn hy4_flash_shared_inventory_admission_and_geometry_contracts() -> anyhow::Resu
     let checkpoint = input.checkpoint();
     let catalog = input.expert_catalog()?;
     let model = Model::open(checkpoint)?;
+    let report = input.plan(&PlanOptions {
+        mapped_scale_preload_bytes: 128 << 30,
+        mapped_scale_host_budget_bytes: Some(256 << 30),
+        ..Default::default()
+    })?;
+    let runtime = crate::families::hy4_flash::engram::engram_placement(checkpoint, &model.cfg)?;
+    assert_eq!(report.mapped_placement, runtime);
+    assert_eq!((runtime.mapped, runtime.table_bytes), (4, 4 * 16 * 10 * 100));
+    assert_eq!((runtime.preloaded, runtime.preloaded_bytes), (0, 0));
     check_hy4_flash_planned_and_measured_admission_agree(checkpoint, catalog, &model, &manifest)?;
     check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(checkpoint, catalog, &model, &manifest)?;
     check_hy4_flash_cache_geometry_auto_and_records(&model)?;
@@ -701,7 +709,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
     let spark_bytes = vec![120u64 << 30; 4];
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
-    let planned_inputs = admission::gather(&FactsRequest {
+    let gather = |coordinator, available| admission::gather(&FactsRequest {
         checkpoint,
         catalog,
         cfg: &model.cfg,
@@ -709,7 +717,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
         kv_format: MlaKvLayout::Fp8,
         swa_format: MlaKvLayout::Fp8,
         manifest_path: Some(manifest),
-        coordinator: Coordinator::Planned { rtx_bytes: vec![rtx_bytes] },
+        coordinator,
         attention: AttentionPlacement::Heads,
         spark_ranks: 4,
         spark_bytes: spark_bytes.clone(),
@@ -721,7 +729,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
         pool_tokens: None,
         target_pool_tokens: None,
         sequences: 16,
-        host: (512 << 30, 400 << 30),
+        host: (512 << 30, available),
         host_cache_bytes: None,
         prefix_entries: 64,
         prefix_mark_budget: 2u64 << 30,
@@ -733,43 +741,13 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
         vision: crate::plan::MediaMode::Off,
         vision_replicas: 1,
         media_cache_bytes: None,
-    })?;
-    let measured_inputs = admission::gather(&FactsRequest {
-        checkpoint,
-        catalog,
-        cfg: &model.cfg,
-        model_core: &model.core,
-        kv_format: MlaKvLayout::Fp8,
-        swa_format: MlaKvLayout::Fp8,
-        manifest_path: Some(manifest),
-        coordinator: Coordinator::Measured {
-            samples: vec![(rtx_bytes, rtx_bytes, rtx_bytes - arch.context_bytes)],
-            loaded_code: vec![code],
-        },
-        attention: AttentionPlacement::Heads,
-        spark_ranks: 4,
-        spark_bytes,
-        prefill,
-        dfly2: false,
-        tp2_dflash: false,
-        decode_rows: hy4_place::DECODE_ROWS,
-        context_tokens: 0,
-        pool_tokens: None,
-        target_pool_tokens: None,
-        sequences: 16,
-        host: (512 << 30, 400 << 30),
-        host_cache_bytes: None,
-        prefix_entries: 64,
-        prefix_mark_budget: 2u64 << 30,
-        prefix_slots: None,
-        replies,
-        decode_graphs: true, decode_graph_buckets: Default::default(),
-        expert_usage: false,
-        resident_weight_limit: None,
-        vision: crate::plan::MediaMode::Off,
-        vision_replicas: 1,
-        media_cache_bytes: None,
-    })?;
+    });
+    let planned = |available| gather(Coordinator::Planned { rtx_bytes: vec![rtx_bytes] }, available);
+    let planned_inputs = planned(400 << 30)?;
+    let measured_inputs = gather(Coordinator::Measured {
+        samples: vec![(rtx_bytes, rtx_bytes, rtx_bytes - arch.context_bytes)],
+        loaded_code: vec![code],
+    }, 400 << 30)?;
 
     let req = hy4_place::request(
         planned_inputs.context,
@@ -781,7 +759,24 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
         replies,
     );
     let p = planned_inputs.admit(req.clone())?;
-    let m = measured_inputs.admit(req)?;
+    let m = measured_inputs.admit(req.clone())?;
+    assert_eq!(planned_inputs.engram_mapped, model.engram_mapped);
+    assert_eq!(measured_inputs.engram_mapped, model.engram_mapped);
+    let quota = planned_inputs.host_prefix.quota_bytes;
+    let host = p.host_ledger(quota)?;
+    assert_eq!(host, m.host_ledger(quota)?);
+    let charged = |group: &str| host.items.iter().filter(|i| i.group == group).map(|i| i.bytes).sum::<u64>();
+    assert_eq!(charged("mapped-tables/preloaded (coordinator local)"), 0);
+    assert_eq!(charged("workspace/table-read-reactor"),
+        crate::formats::mapped_table::table_reactor_workspace_bytes(4) as u64);
+    assert_eq!(charged("hy4_flash/engram-row-cache"), planned_inputs.engram_row_cache_bytes);
+    assert_eq!(charged("hy4_flash/engram-staging"), planned_inputs.engram_staging_bytes);
+    // With only the measured peak available, every real owner still fits exactly.
+    let exact = (400u64 << 30) - host.headroom_bytes;
+    let tight = planned(exact)?;
+    assert_eq!(tight.engram_mapped, model.engram_mapped);
+    assert_eq!(tight.admit(req.clone())?.host_ledger(quota)?.headroom_bytes, 0);
+    assert!(planned(exact - 1)?.admit(req).is_err());
     assert_eq!(p.solved.pool_tokens, m.solved.pool_tokens);
     assert_eq!(p.onboard, m.onboard);
     // The measured ledger names its pre-weight sample; every other row matches.
@@ -1522,6 +1517,10 @@ fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
         let measured = live.admit(request)?;
         assert_charged_once(&forecast.solved, &measured.solved, &samples);
         assert_eq!(measured.onboard, forecast.onboard);
+        for gpu in 0..gpus as u8 {
+            assert!(crate::placement::planner::assert_pooled_small_rounding(&forecast.solved,
+                crate::placement::planner::Location::coordinator(gpu)) > 0);
+        }
         crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
     }
     Ok(())

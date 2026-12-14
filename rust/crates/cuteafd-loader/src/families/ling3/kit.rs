@@ -151,8 +151,7 @@ pub fn canonical_sha256(value: &Value) -> Result<String> {
 
 /// The pinned SparkInfer (revision, source tree) every bank must be built from.
 fn pinned_fork() -> Result<(String, String)> {
-    let lock: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     let revision = lock["revision"].as_str().context("lock revision")?;
     let tree = lock["source_tree_sha256"].as_str().context("lock source tree")?;
     ensure!(hex(revision, 40) && hex(tree, 64), "malformed SparkInfer lock");

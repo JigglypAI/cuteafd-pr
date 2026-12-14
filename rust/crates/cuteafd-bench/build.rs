@@ -6,8 +6,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let root = Path::new(&manifest).join("../../../scripts/fixtures/agentic-repo");
+    let rel_root = Path::new("../../../scripts/fixtures/agentic-repo");
     if root.exists() {
-        println!("cargo:rerun-if-changed={}", root.display());
+        println!("cargo:rerun-if-changed={}", rel_root.display());
     }
     let mut files = Vec::new();
     let mut stack = vec![root.clone()];
@@ -15,13 +16,18 @@ fn main() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
+            let rel = path.strip_prefix(&root).map(|p| rel_root.join(p));
             if path.is_dir() {
                 if path.file_name().is_some_and(|n| n != "__pycache__") {
-                    println!("cargo:rerun-if-changed={}", path.display());
+                    if let Ok(rel_path) = rel {
+                        println!("cargo:rerun-if-changed={}", rel_path.display());
+                    }
                     stack.push(path);
                 }
             } else if path.extension().is_none_or(|e| e != "pyc") {
-                println!("cargo:rerun-if-changed={}", path.display());
+                if let Ok(rel_path) = rel {
+                    println!("cargo:rerun-if-changed={}", rel_path.display());
+                }
                 files.push(path);
             }
         }

@@ -1140,8 +1140,9 @@ fn qwen_cache_geometry_rows_inner(
                     ple_replay,
                 ],
             )?,
-            // Commit tables plus the deferred MTP id buffer allocated even with MTP off.
-            fixed_state_bytes: 3 * cap * 4 + 64 * cap * 4,
+            // Commit tables plus the deferred MTP id buffer allocated only when MTP is enabled
+            // (`Qwen4Engine::new_placed_with_decode_rows_inner`).
+            fixed_state_bytes: 3 * cap * 4 + if mtp { 64 * cap * 4 } else { 0 },
             context_table_bytes_per_token: 0,
         }],
     })
@@ -1572,6 +1573,13 @@ mod tests {
             mtp.ranks[0].retained_mark_bytes,
             plain.ranks[0].retained_mark_bytes + cfg.hc_width() as u64 * 2
         );
+        // `qwen4/mtp-drafts` (`64 * cap * 4`) is allocated only when MTP is enabled (`engine.rs`).
+        assert_eq!(plain.ranks[0].fixed_state_bytes, 3 * 64 * 4);
+        assert_eq!(mtp.ranks[0].fixed_state_bytes, 3 * 64 * 4 + 64 * 64 * 4);
+        let plain128 = qwen_cache_geometry_rows(&cfg, 48, false, GqaRowServingLayout::Bf16, 128).unwrap();
+        let mtp128 = qwen_cache_geometry_rows(&cfg, 48, true, GqaRowServingLayout::Bf16, 128).unwrap();
+        assert_eq!(plain128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
+        assert_eq!(mtp128.ranks[0].fixed_state_bytes, 3 * 128 * 4 + 64 * 128 * 4);
     }
 
     #[test]

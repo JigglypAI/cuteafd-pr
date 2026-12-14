@@ -181,6 +181,8 @@ def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
     # Recorded only when set, so every other A8 export stays byte-identical.
     if getattr(launch, "fitq_ws_a8_shared_rotation", False):
         record["shared_fc1_rotation"] = True
+    elif getattr(launch, "broadcast_suh", False):
+        record["broadcast_suh"] = True
     if launch.row_addresses:
         # Merged waves (#659): above this many rows FC2 needs per-half route tables
         # (two token-range passes); 0 means one FC2 pass at every row count.
@@ -340,7 +342,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
-           shared_fc1_rotation: bool = False) -> dict:
+           shared_fc1_rotation: bool = False, broadcast_suh: bool = False) -> dict:
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -351,7 +353,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                       swiglu_limit=swiglu_limit, codebook=codebook)
         if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
                 warp_specialized, wire_input, ws_dynamic_tiles, compact_weights, row_addresses,
-                shared_fc1_rotation))
+                shared_fc1_rotation, broadcast_suh))
                 or ws_input_stages is not None or decode_schedule is not None
                 or blocks_per_sm is not None):
             raise ValueError("Ling FIXED64 decode options differ from explicit class")
@@ -373,6 +375,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if activations != "a8":
             raise ValueError("the shared FC1 rotation is a FITQ WS A8 export option")
         _pinned_sparkinfer.require_routed_fitq_ws_a8_shared_rotation()
+    # Broadcast SUH (#750): the same checkpoint contract, but each projection keeps
+    # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
+    if broadcast_suh and activations != "a8":
+        raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
     if codebook == "mul1" and hasattr(_pinned_sparkinfer, "require_routed_mul1"):
         _pinned_sparkinfer.require_routed_mul1()
     # MC-FITQ routed experts: K4 (t4) and K6 (t6) tiers, the SyAv K2 (t2) and K3 (t3)
@@ -566,6 +572,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         rotation.update(activations="a8", a8_schedule="fused")
         if shared_fc1_rotation:
             rotation.update(broadcast_suh=True, ws_shared_fc1_rotation=True)
+        elif broadcast_suh:
+            rotation.update(broadcast_suh=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
@@ -759,6 +767,8 @@ def main() -> None:
                         help="FITQ WS prefill activations: a8 = #490 INT8 fused direct-reduce (default: a16)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
+    parser.add_argument("--broadcast-suh", action="store_true",
+                        help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
     args = parser.parse_args()
@@ -776,7 +786,7 @@ def main() -> None:
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
            row_addresses=args.row_addresses, codebook=args.codebook,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
-           shared_fc1_rotation=args.shared_fc1_rotation)
+           shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

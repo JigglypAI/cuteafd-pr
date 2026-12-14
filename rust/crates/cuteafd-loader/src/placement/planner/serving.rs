@@ -103,9 +103,10 @@ pub struct BlasOwners {
 /// BLAS adds 201,461,760 B, later creates/plans zero. These are separate
 /// process-local owners, not a padded per-handle price. Probe: 2026-11-07,
 /// BF16 M16/K4096/N4096. SM121 Lt-only processes need a separate qualification.
-/// Every emitted owner is an `Allowance`: free in the phase budget, invisible to
-/// a Ready-time occupancy sum. `blas_occupancy` converts the SM120 ones where a
-/// family's borrowers are already resident by the phase they name.
+/// Every emitted owner is a `PhysicalAllowance`: persists under policy reserve
+/// overrides, free in the phase budget, invisible to a Ready-time occupancy sum.
+/// `blas_occupancy` converts the SM120 ones where a family's borrowers are
+/// already resident by the phase they name.
 pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
     order: PhaseOrder) -> Result<Vec<Component>, Refusal> {
     let per_handle = match arch {
@@ -165,7 +166,7 @@ pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
             if !retained.is_empty() {
                 out.push(Component { activation: Activation { clauses: retained.iter().cloned().collect() },
                     bytes: ByteCurve::fixed(per_handle, maximum),
-                    kind: ComponentKind::Allowance(Allowance { location, bytes: per_handle,
+                    kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes: per_handle,
                         lifetime: Lifetime { first: phase, last: phase }, assumed: false,
                         source: format!("cuBLAS handles: {thread} (1 x {per_handle} B, {arch} driver13020, 2026-11-07, process {process})") }) });
             }
@@ -189,7 +190,7 @@ pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
                 if !clauses.is_empty() {
                     out.push(Component { activation: Activation { clauses: clauses.into_iter().collect() },
                         bytes: ByteCurve::fixed(bytes, maximum),
-                        kind: ComponentKind::Allowance(Allowance { location, bytes,
+                        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes,
                             lifetime: Lifetime { first: phase, last: phase }, assumed: false,
                             source: format!("{source} ({arch} driver13020, LAZY, 2026-11-07, process {process})") }) });
                 }
@@ -208,15 +209,25 @@ pub fn blas_components(arch: &str, owners: &[BlasOwners], maximum: u64,
 pub const CUBLAS_HANDLE_OWNER: &str = "cuBLAS handles";
 pub const BLAS_INITIALIZATION_OWNER: &str = "BLAS device initialization";
 
+/// Whether an allocation was converted by [`blas_occupancy`] from an SM120
+/// physical BLAS allowance. Like `PhysicalAllowance`, it represents real
+/// driver residency and must persist under policy reserve overrides.
+pub fn is_blas_occupancy(allocation: &Allocation) -> bool {
+    allocation.id.starts_with("blas.occupancy.")
+        && (allocation.group.starts_with(CUBLAS_HANDLE_OWNER)
+            || allocation.group.starts_with(BLAS_INITIALIZATION_OWNER))
+}
+
 /// Convert the SM120 library allowances into occupancy owners of the same
 /// bytes, lifetime and activation. Prefer this only for a family whose BLAS
 /// borrowers are resident from the phase the allowance names: the conversion
 /// changes nothing in any phase budget, it only lets a Ready-time occupancy
-/// check see the bytes. V4.1 does this (#1635); the reserved form stays the
-/// default for families that create their pools later.
+/// check see the bytes. The converted allocations persist under policy reserve
+/// overrides via [`is_blas_occupancy`]. V4.1 does this (#1635); the reserved
+/// form stays the default for families that create their pools later.
 pub fn blas_occupancy(components: Vec<Component>) -> Vec<Component> {
     components.into_iter().enumerate().map(|(index, mut component)| {
-        let ComponentKind::Allowance(allowance) = &component.kind else { return component };
+        let (ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance)) = &component.kind else { return component };
         if ![CUBLAS_HANDLE_OWNER, BLAS_INITIALIZATION_OWNER].into_iter()
             .any(|owner| allowance.source.starts_with(owner))
         { return component }
@@ -426,7 +437,7 @@ mod tests {
             for &phase in order.phases() {
                 let handles = components.iter().filter(|component| component.activation.active(&[selected]))
                     .filter_map(|component| match &component.kind {
-                        ComponentKind::Allowance(owner) if owner.source.starts_with("cuBLAS handles:")
+                        ComponentKind::PhysicalAllowance(owner) if owner.source.starts_with("cuBLAS handles:")
                             && owner.lifetime.contains(phase, order) => Some(owner.bytes), _ => None,
                     }).sum::<u64>();
                 assert_eq!(handles, if selected == 1 || phase == Phase::Load { 64 << 20 } else { 0 });
@@ -448,7 +459,7 @@ mod tests {
         let components = blas_components("sm_121", &owners, 1, order).unwrap();
         for &phase in order.phases() {
             let active = components.iter().filter_map(|component| {
-                let ComponentKind::Allowance(owner) = &component.kind else { panic!("opaque BLAS") };
+                let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("opaque BLAS") };
                 owner.lifetime.contains(phase, order).then_some(owner)
             }).collect::<Vec<_>>();
             assert_eq!(active.iter().map(|owner| owner.bytes).sum::<u64>(),

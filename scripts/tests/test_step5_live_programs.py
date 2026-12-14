@@ -11,7 +11,7 @@ import pytest
 from test_glmf_wide_decode_export import ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
 AOT = ROOT / "python" / "tools" / "aot"
-STEP5_RUST = ROOT / "rust" / "crates" / "cuteafd-daemon" / "src" / "families" / "step5"
+STEP5_RUST = ROOT / "rust" / "crates" / "cuteafd-family-step5" / "src" / "families" / "step5"
 STEP5_MODULES = ("pointwise", "region_attention", "region_selection", "cache_transactions", "dsv4_ffn", "rope")
 
 
@@ -121,11 +121,18 @@ def test_shared_twins_are_selected_by_step5_target_shapes(step5, exporter, monke
     assert all(name.endswith("_live") for name in shared)
 
 
+@pytest.mark.parametrize("fitq", [False, True])
 @pytest.mark.parametrize("families", [("step5",), ("glmf", "step5"), ("step5", "glmf", "kimik3")])
-def test_fused_k8_live_twins_match_the_target_fused_row_policies(step5, monkeypatch, families):
+def test_fused_k8_live_twins_match_the_target_fused_row_policies(step5, monkeypatch, families, fitq):
     """MC K8 compact cores decode through ``{fused_program}_live`` in the bucketed arm (#319)."""
     for name in ("trellis_linear", "trellis_transform"):
         monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
+    pinned = types.SimpleNamespace(
+        REVISION="test",
+        supports_dense_fitq=lambda: fitq,
+        supports_fused_fitq=lambda: fitq,
+    )
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
     import export_b12x_dense_trellis_k6_aot as dense_aot
     expected = {}

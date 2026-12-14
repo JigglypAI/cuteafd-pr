@@ -366,8 +366,7 @@ impl CorePrograms {
             "unqualified union core receipt metadata"
         );
         if live {
-            let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-                "/../../../third_party/sparkinfer.lock.json")))?;
+            let lock: Value = serde_json::from_str(include_str!("../../../../../../../../third_party/sparkinfer.lock.json"))?;
             let revision = lock["revision"].as_str().filter(|s| !s.is_empty()).context("SparkInfer lock revision")?;
             let tree = lock["source_tree_sha256"].as_str().filter(|s| !s.is_empty()).context("SparkInfer lock source tree")?;
             ensure!(kit["sparkinfer_revision"].as_str() == Some(revision)
@@ -619,10 +618,7 @@ mod tests {
     #[test]
     fn open_union_accepts_59_and_88_entry_bms_kits_and_rejects_partial_bms() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
-        let lock: Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../third_party/sparkinfer.lock.json"
-        )))?;
+        let lock: Value = serde_json::from_str(include_str!("../../../../../../../../third_party/sparkinfer.lock.json"))?;
         let rev = lock["revision"].as_str().unwrap();
         let tree = lock["source_tree_sha256"].as_str().unwrap();
         let lib_sha = format!("{:x}", Sha256::digest(b"synthetic-coordinator-dso"));

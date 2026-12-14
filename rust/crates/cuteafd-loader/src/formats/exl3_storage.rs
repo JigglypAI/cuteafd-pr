@@ -1120,7 +1120,7 @@ mod tests {
     /// storage entries) loads with the right tensors, markers and row scales.
     #[test]
     fn gptqmodel_fitq_plugin_checkpoint_loads_with_its_tensors() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mc_fitq");
+        let dir = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("tests/fixtures/mc_fitq");
         let weights = dir.join("model.safetensors");
         let headers = crate::read_safetensors_metadata(&weights).unwrap();
         let derived = derive_storage_map(&headers).unwrap();

@@ -2166,7 +2166,7 @@ def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizin
     source = ast.get_source_segment(path.read_text(), function)
     assert "sm_count" not in source and "multi_processor_count" not in source
     assert 'Scalar(n) for n in ("weight_num_experts", "route_num_experts", "active_m")' in source
-    worker = (ROOT / "rust/crates/cuteafd-daemon/src/shared/experts/exl3/worker.rs").read_text()
+    worker = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3/worker.rs").read_text()
     assert "(Some(output), None) if compressed" in worker
     assert 'self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(' in worker
     assert "request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize" in worker
@@ -2495,6 +2495,9 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
         recorded.append((target.name, width, rows, bits, options))
 
     monkeypatch.setattr(compare_sm, "recorded_construction", fake_record)
+    package = compare_sm.load_file("test_fitq_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+    monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
     extra = [
         "--geometry", "glmf",
         "--bits", "4,6",
@@ -2507,7 +2510,7 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     # No decode-schedule variant suffixes (e.g. m16-*) are emitted for FITQ, matching package_exl3_aot.py.
     # The only suffixed variants are the FITQ WS A8 prefill siblings (#491, #587): one per
     # warp-specialized prefill capacity of rtx-tp1 (width 2048) and rtx-tp2 (width 1024), with
-    # the A16 twin's options plus activations=a8.
+    # the A16 twin's options plus activations=a8 and, where measured, the shared SUH.
     variant_names = [name for name, *_ in recorded if not name.endswith("-segments")]
     assert variant_names
     assert all("-" not in name for name in variant_names if not name.endswith("-a8")), variant_names
@@ -2515,7 +2518,9 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
     assert sorted((width, rows) for width, rows, _ in a8) == [(1024, 256), (1024, 1024), (2048, 256), (2048, 1024)]
     for width, rows, opts in a8:
         twin = next(o for name, w, r, _, o in recorded if (name, w, r) == (f"m{rows}", width, rows))
-        assert opts == {**twin, "activations": "a8"}
+        # #750: one SUH and dynamic claims at 1024 rows and up.
+        shared = dict(broadcast_suh=True, ws_dynamic_tiles=True) if rows >= 1024 else {}
+        assert opts == {**twin, "activations": "a8", **shared}
         assert opts["warp_specialized"] is True
     # wire_input is never set for FITQ, matching package_exl3_aot.py.
     for _, _, _, _, opts in recorded:

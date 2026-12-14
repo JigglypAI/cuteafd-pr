@@ -737,7 +737,7 @@ impl Recipe for MimoRecipe<'_> {
             contract.components.push(Component {
                 activation: crate::placement::planner::Activation::always(),
                 bytes: ByteCurve::fixed(stream_slabs, maximum),
-                kind: crate::placement::planner::ComponentKind::Allowance(crate::placement::planner::Allowance {
+                kind: crate::placement::planner::ComponentKind::PhysicalAllowance(crate::placement::planner::Allowance {
                     location: Location::coordinator(rank as u8), bytes: stream_slabs,
                     lifetime: Lifetime::RESIDENT, assumed: false,
                     source: format!("mimo/driver-stream-slabs/gpu{rank} ({streams} peak live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),

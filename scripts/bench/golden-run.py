@@ -730,6 +730,8 @@ def worker_command(state, arm, rank, record):
     art = root / 'workspace/.cuteafd-wip'
     sparks = state['sparks']
     mounts = [(art / 'cuteafd', f'{SLOT_BIN}/cuteafd'), (art / 'libcuteafd_native.so', f'{SLOT_LIB}/libcuteafd_native.so')]
+    if 'libcuteafd_kernels.so' in record['artifacts']:
+        mounts.append((art / 'libcuteafd_kernels.so', f'{SLOT_LIB}/libcuteafd_kernels.so'))
     for kind, target in (('bin-variants', SLOT_BIN), ('lib-variants', SLOT_LIB)):
         for variant in record['variants'].get(kind, ()):
             mounts.append((art / kind / variant, f'{target}/{variant}'))
@@ -927,6 +929,8 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden):
     art = root / 'workspace/.cuteafd-wip'
     mode = state['mode']
     mounts = [(art / 'cuteafd', f'{SLOT_BIN}/cuteafd'), (art / 'libcuteafd_native.so', f'{SLOT_LIB}/libcuteafd_native.so')]
+    if 'libcuteafd_kernels.so' in record['artifacts']:
+        mounts.append((art / 'libcuteafd_kernels.so', f'{SLOT_LIB}/libcuteafd_kernels.so'))
     for kind, target in (('bin-variants', SLOT_BIN), ('lib-variants', SLOT_LIB)):
         for variant in record['variants'].get(kind, ()):
             mounts.append((art / kind / variant, f'{target}/{variant}'))
@@ -1489,6 +1493,8 @@ def coordinator_mounts(state, slot, packages=None, *, fixtures_writable=False):
     mode = state['mode']
     mounts = [(str(art / 'cuteafd'), f'{SLOT_BIN}/cuteafd'),
               (str(art / 'libcuteafd_native.so'), f'{SLOT_LIB}/libcuteafd_native.so')]
+    if (art / 'libcuteafd_kernels.so').is_file():
+        mounts.append((str(art / 'libcuteafd_kernels.so'), f'{SLOT_LIB}/libcuteafd_kernels.so'))
     for source, target in (('bin-variants', SLOT_BIN), ('lib-variants', SLOT_LIB)):
         variants = art / source
         if variants.is_dir():

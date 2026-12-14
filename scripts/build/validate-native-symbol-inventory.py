@@ -44,6 +44,13 @@ REPO = Path(__file__).resolve().parents[2]
 # Any direct lookup whose argument is a literal name, with or without a
 # turbofish: `lib.get(b"name")` and `lib.get::<T>(b"name")` are both used.
 LOOKUP = re.compile(r'\.get(?:::<?\s*[^>]*>)?\(\s*b"(cuteafd_[A-Za-z0-9_]+)"\s*\)')
+# Standalone kernel DSOs (libcuteafd_kernels.so, libcuteafd_exl3.so, libcuteafd_fp8moe.so)
+# export their own symbols outside libcuteafd_native.so.
+STANDALONE_DSO_PREFIXES = (
+    "cuteafd_kernels_",
+    "cuteafd_exl3_",
+    "cuteafd_fp8moe_",
+)
 # Lookups that take the symbol from a string literal but are not written directly
 # as a `.get(` argument on the same line are NOT covered; see the docstring.
 OPTIONAL_MARKERS = (".ok()", "if let Ok(")
@@ -82,6 +89,8 @@ def covered_symbols(ffi_dir: Path) -> tuple[set[str], set[str]]:
         for line in path.read_text().splitlines():
             for match in LOOKUP.finditer(line):
                 name = match.group(1)
+                if name.startswith(STANDALONE_DSO_PREFIXES):
+                    continue
                 if any(marker in line for marker in OPTIONAL_MARKERS):
                     optional.add(name)
                 else:
@@ -157,10 +166,14 @@ def selftest() -> int:
         (directory / "v41_fp8.rs").write_text(
             'let f = unsafe { *self.lib.get(b"cuteafd_v41_fp8_matrix_info")? };\n'
             'let g = unsafe { *self.lib.get::<Fn>(b"cuteafd_optional_thing").ok() };\n'
+            'let k = unsafe { *self.lib.get::<Fn>(b"cuteafd_kernels_program_count")? };\n'
+            'let p = unsafe { *self.lib.get(b"cuteafd_pcm_required\\0")? };\n'
         )
         required, optional = covered_symbols(directory)
         assert "cuteafd_v41_fp8_matrix_info" in required, sorted(required)
         assert "cuteafd_optional_thing" in optional, sorted(optional)
+        assert "cuteafd_kernels_program_count" not in required, sorted(required)
+        assert "cuteafd_pcm_required" not in required, sorted(required)
         (directory / "v41_experts.rs").write_text(
             'let symbol = |operation: &str| format!("{prefix}_expert_{operation}");\n'
             'const A: &str = "cuteafd_v41_spark_tp6";\n'

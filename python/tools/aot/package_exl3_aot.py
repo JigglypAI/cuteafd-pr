@@ -1073,7 +1073,13 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     return _pinned_sparkinfer_module().supports_routed_fitq_ws_a8()
 
 
-def fitq_ws_a8_options(role: str, options: dict) -> dict:
+# RTX layouts whose prefill exports read one SUH for every expert and decode each
+# weight tile once for two route blocks (#750): (geometry, width), at 1024 rows and up.
+FITQ_WS_A8_RTX_BROADCAST = {('glmf', 2048), ('glmf', 1024), ('qwen4moe', 512)}
+
+
+def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None, width: int = 0,
+                       capacity: int = 0, bits: tuple[int, ...] | list[int] = ()) -> dict:
     """Export options of the `m<c>-a8` sibling of an export with `options`.
 
     Spark (#622): MC-FITQ checkpoints rotate the gate and up inputs of every
@@ -1088,8 +1094,15 @@ def fitq_ws_a8_options(role: str, options: dict) -> dict:
     9.17/9.70/27.00 -> 6.14/7.96/10.13, width 512 5.93/7.06/18.29 -> 4.32/5.85/6.96;
     bit-identical at every cell. The worker binds it only over layers whose
     resident SUH tables are uniform.
+
+    RTX (#750): the same contract, with one INT8 row per token and projection.
+    SM120, recorded GLM 5.3 Flash routes, FC1+FC2 per unit, before -> after:
+    width 2048 m2752 5.91 -> 5.11 ms, width 1024 m4096 4.22 -> 3.65; bit-identical.
     """
     a8 = {**options, 'activations': 'a8'}
+    if (role == 'coordinator' and (geometry, width) in FITQ_WS_A8_RTX_BROADCAST
+            and tuple(sorted(bits)) == (4, 6) and capacity >= 1024):
+        a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _pinned_sparkinfer_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
     return a8
@@ -1890,7 +1903,9 @@ def build(args: argparse.Namespace) -> None:
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
                 if fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
-                    exports.append(('a8', fitq_ws_a8_options(args.role, default_options)))
+                    exports.append(('a8', fitq_ws_a8_options(
+                        args.role, default_options, geometry=geometry, width=width,
+                        capacity=capacity, bits=args.bits)))
                 for schedule, run_options in exports:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))

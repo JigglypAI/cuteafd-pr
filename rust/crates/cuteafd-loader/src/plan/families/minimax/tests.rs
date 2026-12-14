@@ -39,7 +39,7 @@ fn bundled_draft_head_shares_one_blas_pool_with_target() {
         let contract=inputs.prepare(&request).unwrap();
         for phase in [Phase::Warmup,Phase::Ready,Phase::Growth] {
             let bytes=contract.components.iter().filter_map(|component| match &component.kind {
-                ComponentKind::Allowance(owner) if owner.source.starts_with(serving::CUBLAS_HANDLE_OWNER)
+                ComponentKind::PhysicalAllowance(owner) if owner.source.starts_with(serving::CUBLAS_HANDLE_OWNER)
                     && owner.lifetime.contains(phase,PhaseOrder::TARGET_THEN_DRAFT) => Some(owner.bytes),
                 _ => None,
             }).sum::<u64>();
@@ -116,7 +116,7 @@ fn execution_inventory_is_exact_recipe_partition_before_shared_finalization() {
                     ComponentKind::AllocationGranularity(owner) => inputs.expert_backings.iter().flatten()
                         .any(|backing| owner.backings.iter().any(|entry| entry.backing == backing.arena.id())),
                     ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena, .. } => true,
-                    ComponentKind::Allowance(_) => component.activation != Activation::always(),
+                    ComponentKind::Allowance(_) | ComponentKind::PhysicalAllowance(_) => component.activation != Activation::always(),
                     ComponentKind::Sequential(_) | ComponentKind::Reservation(_) => true,
                     _ => false,
                 };
@@ -318,8 +318,8 @@ fn concurrency_snapshot(two_routed: bool) -> (tempfile::TempDir, std::path::Path
     let weights = CoordinatorWeights::plan(&checkpoint, &cfg, 1, &[0; 4]).unwrap();
     let mut programs = dense_manifest(&weights[0])["programs"].as_array().unwrap().clone();
     for name in ["minimax_msa_programs", "minimax_producer_programs", "minimax_forward_programs"] {
-        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!(
-            "{}/../cuteafd-ffi/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            cuteafd_core::paths::crate_manifest_dir("cuteafd-ffi").join(format!("tests/fixtures/{name}.json"))).unwrap()).unwrap();
         programs.extend(fixture["programs"].as_array().unwrap().clone());
     }
     let split = crate::families::minimax_m3::weight_layout::SplitFfnWeights::plan(&checkpoint, &cfg,
@@ -819,7 +819,7 @@ fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minim
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let cfg = MiniMaxM3Config::from_hf(&small).unwrap();
     let fixture = |name: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(
-        format!("{}/../cuteafd-ffi/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap() };
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-ffi").join(format!("tests/fixtures/{name}.json"))).unwrap()).unwrap() };
     let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
     let owners = shared::layer_owners(cfg.layers, gpus);
     let (targets, mount) = if gpus == 2 {
@@ -966,6 +966,8 @@ fn shared_recipe_supports_layouts_and_measured_baselines_without_replanning() {
         assert_eq!(planned.solved.decisions, runtime.solved.decisions);
         assert_eq!(planned.solved.facts, without_sampled_owners(&runtime.solved.facts));
         for gpu in 0..gpus {
+            let location = crate::placement::planner::Location::coordinator(gpu as u8);
+            assert!(crate::placement::planner::assert_pooled_small_rounding(&planned.solved, location) > 0);
             if gpus == 2 {
                 let hops = planned.solved.facts.allocations.iter()
                     .filter(|owner| owner.id == shared::Owner::Hops { gpu }.id()).collect::<Vec<_>>();

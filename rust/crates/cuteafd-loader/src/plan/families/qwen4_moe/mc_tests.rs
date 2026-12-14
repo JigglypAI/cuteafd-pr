@@ -1122,3 +1122,93 @@ fn installed_qwen4_mc_native_mtp_inventory() -> anyhow::Result<()> {
     assert!(checked > 0);
     Ok(())
 }
+
+/// Regression for #792 on MC/EXL3 + compact core (`k8-compact`): 1× RTX, 2× RTX,
+/// and 1× RTX + 1 Spark (`2752×3`) all charge exact SM120 sub-MiB pool rounding,
+/// `token selector`, TP2 exchange tails, and Spark intake tails with zero
+/// `Forecast` double-rounding on workspace backings.
+#[test]
+fn mc_compact_granularity_includes_sub_mib_pool_tp2_and_spark_intake_tails() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit_with, Model};
+    use crate::placement::planner::{ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP};
+    use crate::plan::{fitq_prefill::Policy as FitqPrefill, layout::LayoutOptions, spec::DraftOwnership,
+        ExpertPlacement, MediaMode};
+
+    let dir = drafter_snapshot("fitq", 4);
+    let view = CoreView::K8Compact;
+    let selected = CheckpointView::select(dir.path(), view)?;
+    let input = PlanInput::open_view(&selected)?;
+    let model = Model::open_view(dir.path(), view)?;
+    let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", k4_tiers("fitq"));
+
+    let has_gran = |items: &[cuteafd_core::memory_layout::Item], needle: &str| {
+        items.iter().any(|item| item.group == ALLOCATION_GRANULARITY_GROUP && item.format.contains(needle))
+    };
+
+    // 1. 1× RTX + 1 Spark at 2752×3 (same topology as `coordinator_int8.log`).
+    let mut spark_layout = LayoutOptions::default();
+    spark_layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES];
+    spark_layout.spark_bytes = 128 << 30;
+    spark_layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+    spark_layout.concurrency = 16;
+    spark_layout.decode_graphs = false;
+    spark_layout.prefill_unit_rows = Some(2752);
+    spark_layout.prefill_waves = 3;
+    spark_layout.fitq_prefill = FitqPrefill::Exact;
+    spark_layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    spark_layout.workspace_manifest = Some(manifest.clone());
+    let spark_opts = PlanOptions {
+        placement: ExpertPlacement::Sparks { ranks: 1 },
+        vision: MediaMode::Off,
+        audio: MediaMode::Off,
+        draft_ownership: Some(DraftOwnership::None),
+        layout: Some(spark_layout),
+        ..Default::default()
+    };
+    let spark_plan = input.plan(&spark_opts)?;
+    assert!(spark_plan.fits && spark_plan.native_serving_admitted, "1×RTX+1Spark k8-compact: {:?}", spark_plan.hints);
+    let rtx0_items = &spark_plan.memory_layout.unwrap().devices[0].items;
+    assert!(has_gran(rtx0_items, "qwen4moe.rtx0.spark-intake.tail"), "missing spark-intake.tail");
+    assert!(rtx0_items.iter().any(|i| i.group.starts_with(SUB_MIB_POOL_GROUP)), "missing sub-MiB pool on 1×RTX+Spark");
+    assert!(rtx0_items.iter().any(|i| i.group == "token selector" && i.bytes == 64 * 12), "missing token selector");
+    assert!(has_gran(rtx0_items, "qwen4moe.rtx0.decode.workspace-backing")
+        && rtx0_items.iter().filter(|i| i.group == ALLOCATION_GRANULARITY_GROUP
+            && i.format.contains("workspace-backing"))
+            .all(|i| i.format.contains("exact request list, large requests only")),
+        "workspace-backing must use IndependentLarge, not Forecast");
+
+    // 2. 2× RTX (MTP on and off) with k8-compact at 2048 rows (EXL3 FP32 receive is
+    //    exact 16 MiB -> 0 tail while expert send carries its SM120 tail) and 2752 rows
+    //    (nonzero expert receive, expert send, expert reduction, and residual-hops tails).
+    for mtp in [false, true] {
+        for rows in [2048u64, 2752] {
+            let mut opts = mtp_layout_options(2, &manifest, mtp);
+            opts.layout.as_mut().unwrap().prefill_rows = rows;
+            let dual_plan = input.plan(&opts)?;
+            assert!(dual_plan.fits && dual_plan.native_serving_admitted,
+                "2×RTX mtp={mtp} rows={rows}: {:?}", dual_plan.hints);
+            let layout = dual_plan.memory_layout.unwrap();
+            for rank in 0..2 {
+                let items = &layout.devices[rank].items;
+                assert!(items.iter().any(|i| i.group.starts_with(SUB_MIB_POOL_GROUP)),
+                    "2×RTX rtx{rank} rows={rows} sub-MiB pool");
+                assert!(has_gran(items, &format!("qwen4moe.tp2.rtx{rank}.expert send.0.tail")),
+                    "2×RTX rtx{rank} rows={rows} missing expert send.0.tail");
+                if rows == 2752 {
+                    for suffix in ["expert receive.0.tail", "expert receive.1.tail", "expert reduction.0.tail"] {
+                        assert!(has_gran(items, &format!("qwen4moe.tp2.rtx{rank}.{suffix}")),
+                            "2×RTX rtx{rank} rows=2752 missing {suffix}");
+                    }
+                    assert!(has_gran(items, &format!("qwen4moe.rtx{rank}.residual-hops.tail")),
+                        "2×RTX rtx{rank} rows=2752 missing residual-hops.tail");
+                }
+            }
+            assert!(!has_gran(&layout.devices[0].items, "qwen4moe.rtx0.mtp.drafts.tail"),
+                "16 KiB mtp.drafts must never claim a 2 MiB Forecast tail");
+        }
+    }
+    Ok(())
+}

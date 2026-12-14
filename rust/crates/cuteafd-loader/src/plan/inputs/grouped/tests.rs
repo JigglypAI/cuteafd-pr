@@ -88,10 +88,7 @@ struct ArchiveSpec {
 fn spec() -> &'static ArchiveSpec {
     static SPEC: std::sync::OnceLock<ArchiveSpec> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
-        let spec: ArchiveSpec = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../scripts/build/placement-parity-archives.json"
-        )))
+        let spec: ArchiveSpec = serde_json::from_str(include_str!("../../../../../../../scripts/build/placement-parity-archives.json"))
         .unwrap();
         assert_eq!(spec.schema, 1);
         assert!(spec.batches[0].batch < spec.batches[1].batch);

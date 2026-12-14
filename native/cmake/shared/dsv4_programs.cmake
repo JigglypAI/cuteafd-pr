@@ -459,4 +459,3 @@ add_custom_target(cuteafd_dsv4_programs_export DEPENDS
   "${CUTEAFD_DSV4_DIR}/dsv4_programs.h" "${CUTEAFD_DSV4_ARCHIVE}")
 add_dependencies(cuteafd_dsv4_programs_export cuteafd_verify_sparkinfer_source)
 set_source_files_properties("${CUTEAFD_DSV4_DIR}/dsv4_programs.h" PROPERTIES GENERATED TRUE)
-list(APPEND CUTEAFD_NATIVE_SOURCES shared/src/dsv4_programs.cc)

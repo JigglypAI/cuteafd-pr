@@ -7,7 +7,9 @@ use crate::placement::AttentionPlacement;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+fn repo_root() -> std::path::PathBuf {
+    cuteafd_core::paths::repo_root()
+}
 
 /// The launcher family each matrix family name or example `MODEL_ID` serves.
 fn family_of(name: &str) -> Option<GraphFamily> {
@@ -49,7 +51,7 @@ fn model_family(model: &str) -> ExampleGraphFamily {
 /// (family, coordinator ranks, Sparks attached) the launcher admits: every
 /// `current`/`pending` matrix cell and every live (non-retired) example config.
 fn launchable() -> BTreeSet<(String, usize, bool)> {
-    let matrix: Value = serde_json::from_slice(&std::fs::read(format!("{ROOT}/benchmarks/current-matrix.json")).unwrap()).unwrap();
+    let matrix: Value = serde_json::from_slice(&std::fs::read(repo_root().join("benchmarks/current-matrix.json")).unwrap()).unwrap();
     let mut out = BTreeSet::new();
     for cell in matrix["cells"].as_array().unwrap().iter().chain(matrix["supplemental"].as_array().unwrap()) {
         let family = cell["family"].as_str().unwrap();
@@ -71,7 +73,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
     }
     let retired = matrix["retired"].as_array().unwrap().iter()
         .filter_map(|entry| entry["config"].as_str().map(str::to_string)).collect::<BTreeSet<_>>();
-    for entry in std::fs::read_dir(format!("{ROOT}/examples/configs")).unwrap() {
+    for entry in std::fs::read_dir(repo_root().join("examples/configs")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "config") { continue }
         let relative = format!("examples/configs/{}", path.file_name().unwrap().to_string_lossy());
@@ -243,7 +245,7 @@ fn working(measured: WorkingSet) -> u64 {
 }
 
 fn json(name: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(format!("{}/src/serving_capacity/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    serde_json::from_slice(&std::fs::read(cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("src/serving_capacity").join(name)).unwrap()).unwrap()
 }
 
 fn as_vec(value: &Value, ranks: usize) -> Vec<u64> {
@@ -454,8 +456,8 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
 #[test]
 fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero_off() {
     use crate::serving_capacity::{hy4_graphs::Hy4GraphLayout, kimi_prewarm::KimiCoreFormat};
-    let matrix: Value = serde_json::from_slice(&std::fs::read(format!("{ROOT}/benchmarks/current-matrix.json")).unwrap()).unwrap();
-    let smoke: Value = serde_json::from_slice(&std::fs::read(format!("{ROOT}/scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
+    let matrix: Value = serde_json::from_slice(&std::fs::read(repo_root().join("benchmarks/current-matrix.json")).unwrap()).unwrap();
+    let smoke: Value = serde_json::from_slice(&std::fs::read(repo_root().join("scripts/bench/release-smoke-v7.json")).unwrap()).unwrap();
     let targets = ["deepseek_v4", "deepseek_v41", "kimi_k3", "minimax_m3", "hy4", "hy4_flash"];
     let mut matrix_cells = BTreeSet::new();
     for cell in matrix["cells"].as_array().unwrap() {

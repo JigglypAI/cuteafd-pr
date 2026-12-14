@@ -350,6 +350,10 @@ pub struct PlanReport {
     /// Offline V4.1 Engram placement decision (`None` for non-V4.1 or unlaid-out reports).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engram_placement: Option<PlannedEngramPlacement>,
+    /// Structured `[UNQUALIFIED_WORK]` warnings for the resolved plan, emitted once by the CLI
+    /// caller after candidate selection completes (never inside speculative multi-world loops).
+    #[serde(skip)]
+    pub unqualified_work_warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     /// Offline V4.1 Spark RemoteArena admission plan derived from shared `v41_spark_leftover_bytes`.
     #[serde(skip)]
     pub spark_remote_arena_plan: Option<cuteafd_core::remote_arena::SparkRemoteArenaPlan>,
@@ -561,6 +565,19 @@ impl PlanReport {
     pub fn executable(&self) -> bool { self.launchable(false) }
 
     pub fn wip_launchable(&self) -> bool { self.launchable(true) }
+
+    /// Emits any structured `[UNQUALIFIED_WORK]` warnings attached to a placement-admitted report.
+    ///
+    /// Invoke once on the final selected report (never inside speculative candidate loops such as
+    /// `spark_ranges` or `plan_spark_count`).
+    pub fn emit_unqualified_work_warnings(&self) {
+        if !self.placement_supported {
+            return;
+        }
+        for warning in &self.unqualified_work_warnings {
+            warning.emit();
+        }
+    }
 
     fn launchable(&self, wip: bool) -> bool {
         let planned = wip && self.runtime == Some(RuntimeStatus::Planned) && self.native_serving_admitted;
@@ -1225,6 +1242,7 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
         fp8_prefill: Vec::new(),
         mapped_placement: Default::default(),
         engram_placement: None,
+        unqualified_work_warnings: Vec::new(),
         spark_remote_arena_plan: None,
         spark_leftover_bytes: None,
         host_budget_bytes: 0,

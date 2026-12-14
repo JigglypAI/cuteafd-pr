@@ -872,3 +872,50 @@ fn serving_breakdown_names_all_owners_and_reserves_only_the_selected_sampler() {
         assert_eq!(plan.facts.allocations.iter().any(|a| a.id.starts_with("selector.sampler.")), device_sampling);
     }
 }
+
+#[test]
+fn ling3_reserve_overrides_keep_physical_allowances_and_drop_provisional_spark_reserve() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let dir = tiny_snapshot(true);
+    let input = PlanInput::open(dir.path()).unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+    let inv = placement::inventory(&model, &input, 1, 2).unwrap();
+    let settings = recipe::Settings {
+        context: p::Context::pinned(4096), pool: Some(4096), target: None, slots: 4, marks: 8,
+        device_sampling: true,
+        decode_rows: 64, prefill: p::PrefillShape { rows: 256, waves: 1 },
+        record: cuteafd_core::MlaKvLayout::Bf16, state: KdaState::F32, onboard: p::Pin::Exact(0),
+        mtp: true, vision: false, graphs: true, host_prefix: None,
+        replies: Default::default(), weight_limit: None, peer_diagnostics: false,
+    };
+    let baseline = recipe::solve(model.cfg(), &inv, &settings, budgets(1, 2, 110 * GIB)).unwrap();
+    assert!(baseline.facts.allowances.iter().any(|a|
+        a.source.contains("ling3 provisional Spark execution owners")));
+    assert!(baseline.facts.allowances.iter().any(|a|
+        crate::placement::graph_reserve::is_source(&a.source)));
+    let expected_slabs: Vec<_> = baseline.facts.allowances.iter()
+        .filter(|a| a.source.starts_with("ling3/driver-stream-slabs")).cloned().collect();
+    assert!(!expected_slabs.is_empty());
+    let expected_pooled: Vec<_> = baseline.facts.allowances.iter()
+        .filter(|a| a.source.starts_with(p::SUB_MIB_POOL_GROUP)).cloned().collect();
+    assert!(!expected_pooled.is_empty());
+    // SPARK_RESERVE replaces Ling3's provisional Spark execution allowance while
+    // GPU_RESERVE keeps its stream slabs, pooled sub-MiB rounding, and graph reserve.
+    for reserve in [0u64, 256 << 20] {
+        let plan = MemoryPolicy { gpu_reserve: Some(reserve), spark_reserve: Some(reserve), ..Default::default() }
+            .scoped(|| recipe::solve(model.cfg(), &inv, &settings, budgets(1, 2, 110 * GIB)).unwrap());
+        assert!(!plan.facts.allowances.iter().any(|a|
+            a.source.contains("ling3 provisional Spark execution owners")),
+            "provisional Spark allowance must be dropped under SPARK_RESERVE={reserve}");
+        assert!(plan.facts.allowances.iter().any(|a|
+            crate::placement::graph_reserve::is_source(&a.source)),
+            "graph reserve must persist under GPU_RESERVE={reserve}");
+        let actual_slabs: Vec<_> = plan.facts.allowances.iter()
+            .filter(|a| a.source.starts_with("ling3/driver-stream-slabs")).cloned().collect();
+        assert_eq!(actual_slabs, expected_slabs, "stream slabs must persist under GPU_RESERVE={reserve}");
+        let actual_pooled: Vec<_> = plan.facts.allowances.iter()
+            .filter(|a| a.source.starts_with(p::SUB_MIB_POOL_GROUP)).cloned().collect();
+        assert_eq!(actual_pooled, expected_pooled, "pooled rounding must persist under GPU_RESERVE={reserve}");
+        assert_eq!(plan.budgets[0].headroom, reserve);
+    }
+}

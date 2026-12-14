@@ -153,8 +153,7 @@ mod tests {
 
     #[test]
     fn k31_indexer_and_selected_attention_match_python_reference_vectors() -> Result<()> {
-        let fixture: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../../../scripts/tests/fixtures/kimi-k31-dsa.json")))?;
+        let fixture: Value = serde_json::from_str(include_str!("../../../../../../scripts/tests/fixtures/kimi-k31-dsa.json"))?;
         let array = |key: &str| -> Vec<f32> { fixture[key].as_array().unwrap().iter()
             .map(|v| v.as_f64().unwrap() as f32).collect() };
         let (x,latent,wq,wk,wh,norm,bias) = (array("hidden"),array("latent"),array("wq"),array("wk"),

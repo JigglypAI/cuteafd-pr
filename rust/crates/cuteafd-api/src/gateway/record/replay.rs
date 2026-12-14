@@ -179,7 +179,7 @@ mod tests {
     }
     #[test]
     fn every_gateway_fixture_is_free_of_secrets_paths_and_emails() {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway");
+        let directory = cuteafd_core::paths::crate_manifest_dir("cuteafd-api").join("tests/fixtures/gateway");
         let mut paths = Vec::new(); fixture_paths(&directory,&mut paths);
         assert!(!paths.is_empty(),"fixture suite must not be empty");
         let key = regex::Regex::new(r#"sk-or-v1-[0-9a-f]{20,}|sk-[A-Za-z0-9_-]{20,}"#).unwrap();
@@ -204,7 +204,7 @@ mod tests {
     }
     #[tokio::test]
     async fn replay_every_backend_fixture() {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway/upstream");
+        let directory = cuteafd_core::paths::crate_manifest_dir("cuteafd-api").join("tests/fixtures/gateway/upstream");
         let mut paths = Vec::new();fixture_paths(&directory,&mut paths);
         for path in paths {
             let fixture:Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

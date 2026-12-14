@@ -233,8 +233,7 @@ fn validate_package(
     ensure!(package_codebook == expected_codebook, "Kimi K3 EXL3 package directory/codebook mismatch");
     let revision = package["sparkinfer_revision"].as_str().filter(|s| s.len() == 40)
         .context("Kimi K3 package lacks source revision")?;
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     ensure!(lock["revision"] == revision, "Kimi K3 package/source revision mismatch");
     let (layouts, output) = match package["role"].as_str() {
         Some("spark") => {
