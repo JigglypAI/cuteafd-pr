@@ -182,7 +182,7 @@ impl<'a> MiniMaxPrefix<'a> {
     pub fn upload_inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         for (rank, bank) in self.0.banks.iter().enumerate() {
             let gpu = match inventory.location(bank.stream.device.id)?.device {
-                cuteafd_loader::placement::planner::Device::Coordinator(gpu) => gpu,
+                cuteafd_loader_placement::placement::planner::Device::Coordinator(gpu) => gpu,
                 _ => anyhow::bail!("MiniMax prefix bank is not coordinator-owned"),
             };
             self.0.copies.ordered(rank, |stream| bank.prefix_upload_inventory(inventory, gpu, stream))?;
@@ -209,7 +209,7 @@ impl<'a> MiniMaxPrefix<'a> {
 fn rht128_prefix_digest_from_banks(banks: &[Rc<PageBank<'_>>], heads: bool) -> Result<Option<[u8; 32]>> {
     let first = banks.first().ok_or_else(|| anyhow::anyhow!("MiniMax prefix requires at least one bank"))?;
     let rank_layers: Vec<Vec<usize>> = banks.iter().map(|bank| bank.layers.clone().collect()).collect();
-    let mut arenas = cuteafd_loader::families::minimax_m3::execution::MsaBms::rht128_arena_identities(
+    let mut arenas = cuteafd_loader_minimax_m3::families::minimax_m3::execution::MsaBms::rht128_arena_identities(
         first.model_layers,
         &rank_layers,
         heads,
@@ -420,8 +420,7 @@ mod tests {
     use cuteafd_core::memory_layout::Tag;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
     use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
-    use cuteafd_loader::{families::minimax_m3::{MiniMaxM3Config, execution::{MsaCache, MsaRope}},
-        placement::families::minimax_m3::RequestCapacity};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::MsaCache, families::minimax_m3::execution::MsaRope, placement::families::minimax_m3::RequestCapacity};
     use cuteafd_hostcache::copy::{CopyEngine, Stream as CopyStream};
 
     fn cfg() -> MiniMaxM3Config {
@@ -443,7 +442,7 @@ mod tests {
         MiniMaxPrefix::new(banks, scratch)
     }
     fn heads_family(library: &NativeLibrary, pages: u32) -> Result<MiniMaxPrefix<'_>> {
-        use cuteafd_loader::families::minimax_m3::execution::HeadsLayout;
+        use cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout;
         let cfg = MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?)?;
         let mut banks = Vec::new();
@@ -511,7 +510,7 @@ mod tests {
 
     #[test]
     fn heads_snapshots_include_native_half_kv_and_both_independent_index_copies() -> Result<()> {
-        use cuteafd_loader::families::minimax_m3::execution::HeadsLayout;
+        use cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -810,7 +809,7 @@ mod tests {
     fn minimax_prefix_identity_appends_rht128_digest_only_for_rotated_i4mr() -> Result<()> {
         use cuteafd_core::{GqaBmsKvLayout::*, KvSplit, PrefixIdentity};
         use cuteafd_ffi::minimax_m3::KvLayout;
-        use cuteafd_loader::families::minimax_m3::execution::MsaBms;
+        use cuteafd_loader_minimax_m3::families::minimax_m3::execution::MsaBms;
 
         let all60: Vec<usize> = (0..60).collect();
         let rank0: Vec<usize> = (0..30).collect();
@@ -854,7 +853,7 @@ mod tests {
     fn standalone_bms_marks_carry_open_pages_on_device_and_host_without_drafter() -> Result<()> {
         use cuteafd_core::{prefix::OpenPageRows, GqaBmsKvLayout};
         use cuteafd_ffi::minimax_m3::KvLayout;
-        use cuteafd_loader::families::minimax_m3::execution::MsaBms;
+        use cuteafd_loader_minimax_m3::families::minimax_m3::execution::MsaBms;
 
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;

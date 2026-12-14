@@ -8,9 +8,10 @@ use crate::shared::{experts::{qwen4_moe::{Registry, ResidentExperts}, rtx::qwen4
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::placement::families::qwen4::moe_experts::{mount::ExpertSources, ExpertArena};
-use cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedMoeExperts;
-use cuteafd_loader::{placement::families::qwen4::ExpertCandidate, OfficialV41Catalog};
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::mount::ExpertSources, placement::families::qwen4::moe_experts::ExpertArena};
+use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedMoeExperts;
+use cuteafd_loader_placement::OfficialV41Catalog;
+use cuteafd_loader_qwen4::placement::families::qwen4::ExpertCandidate;
 use std::{cell::RefCell, path::Path};
 
 /// One rank's first_unit lookup (i16 per expert), generated beside each delivered arena.
@@ -91,7 +92,7 @@ impl MoeCoordinatorPlan {
 }
 
 fn plan_moe_coordinator_sets(
-    cfg: &cuteafd_loader::families::qwen4::Qwen4Config,
+    cfg: &cuteafd_loader_qwen4::families::qwen4::Qwen4Config,
     layers: &[usize],
     remote: &[usize],
     gpus: usize,
@@ -123,17 +124,13 @@ fn plan_moe_coordinator_sets(
 /// `Placement::draft_experts`, arena bytes, phase/lifetime, unit-map fingerprints,
 /// slot workspace budgets, and rank-0-only Whole MTP residency before any allocation.
 fn validate_moe_coordinator_admission(
-    cfg: &cuteafd_loader::families::qwen4::Qwen4Config,
+    cfg: &cuteafd_loader_qwen4::families::qwen4::Qwen4Config,
     plan: &MoeCoordinatorPlan,
-    placement: &cuteafd_loader::placement::Placement,
+    placement: &cuteafd_loader_placement::placement::Placement,
     admitted: &AdmittedMoeExperts,
     rows: usize,
 ) -> Result<()> {
-    use cuteafd_loader::placement::{
-        families::QWEN4_MOE,
-        planner::{Lifetime, Phase},
-        ExpertHome as ExecExpertHome, FfnMode, LayerMode, MovableId,
-    };
+    use cuteafd_loader_placement::{placement::executor_modes::QWEN4_MOE, placement::planner::Lifetime, placement::planner::Phase, placement::ExpertHome as ExecExpertHome, placement::FfnMode, placement::LayerMode, placement::MovableId};
     QWEN4_MOE.check(placement)?;
     let gpus = plan.plans.len();
     ensure!(
@@ -199,7 +196,7 @@ fn validate_moe_coordinator_admission(
         }
         MoeOwnerMode::Whole => {
             ensure!(
-                cuteafd_loader::placement::draft::require_home(placement, "qwen4_moe", &[0])? == Some(0),
+                cuteafd_loader_plan::placement::draft::require_home(placement, "qwen4_moe", &[0])? == Some(0),
                 "Qwen4 MoE MTP enabled without Drafter movable on rank 0"
             );
             let draft_placement = placement
@@ -276,12 +273,12 @@ impl Opened {
         };
         let prefill = match catalog.exl3() {
             Some(exl3) if moe => crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(
-                cuteafd_loader::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.manifest),
+                cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.manifest),
                     devices.len(), args.fitq_prefill)?, exl3.codebook()),
             _ => crate::shared::experts::exl3::execution::Exl3Prefill::A16,
         };
         let whole_package = |args: &EngineArgs, catalog: &OfficialV41Catalog| if moe {
-            cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
+            cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(catalog, Some(&args.manifest), 1)
         } else { whole_package(args, catalog) };
         // MC native MTP (#615): the admitted whole owner on rank 0 exactly when --mtp asks for it.
         ensure!(!moe || (admitted.draft_budget > 0) == (args.mtp > 0),
@@ -293,7 +290,7 @@ impl Opened {
         // The expert source can differ from the planned snapshot. Check before the
         // empty-prefix shortcut as the whole draft is always resident on rank zero.
         if moe && admitted.draft_budget > 0 {
-            use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+            use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode;
             match policy {
                 PushPolicy::Required => MountMode::PushGroup,
                 PushPolicy::Mount => MountMode::DirectMount,
@@ -341,9 +338,9 @@ impl Opened {
                     None => rtx::whole::Whole::load(devices[0], tensors, &package, layers.clone(), rows, budget)?,
                 })
             };
-            use cuteafd_loader::plan::family::Family;
-            let combine = if moe { cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine() }
-                else { cuteafd_loader::plan::families::qwen::QWEN4.whole_expert_combine() };
+            use cuteafd_loader_plan::plan::family::Family;
+            let combine = if moe { cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine() }
+                else { cuteafd_loader_qwen4::plan::families::qwen::QWEN4.whole_expert_combine() };
             Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id, backend,
                 self.cfg.hidden, rows, combine)?))
         } else {
@@ -352,10 +349,10 @@ impl Opened {
             let pair: [Box<dyn RtxExpertLayer + 'a>; 2] = if catalog.exl3().is_some() {
                 // Qwen4 MoE halves I512 evenly: both ranks bind the one rtx-tp2 package.
                 let packages = if moe {
-                    let package = cuteafd_loader::placement::rtx_onboard::exl3_rank_package(catalog,
+                    let package = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(catalog,
                         Some(&args.manifest), 2)?;
                     [package.clone(), package]
-                } else { cuteafd_loader::placement::families::qwen4::dual_packages(catalog, &args.native_lib)? };
+                } else { cuteafd_loader_qwen4::placement::families::qwen4::dual_packages(catalog, &args.native_lib)? };
                 let owners = match pushed {
                     Some(ranks) => {
                         let mut ranks = ranks.into_iter();
@@ -400,41 +397,41 @@ impl Opened {
             let weights = rtx::exl3::Exl3Tp2Weights::draft(devices[0], catalog, &package, 0, rows,
                 admitted.draft_budget, None)?;
             ensure!(weights.layers() == [self.cfg.layers], "Qwen4 MoE MTP experts must bind layer {}", self.cfg.layers);
-            use cuteafd_loader::plan::family::Family;
+            use cuteafd_loader_plan::plan::family::Family;
             Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id,
                 Box::new(weights.execution()?), self.cfg.hidden, rows,
-                cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine())?))
+                cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine())?))
         } else if let Some(serial) = serial {
             let package = whole_package(args, catalog)?;
             let draft_weight = catalog.exl3().context("Qwen EXL3 draft headers")?
-                .residency(cuteafd_loader::V41Exl3Layer::Dspark(0), 1, 0)?.device_arena_layout()?.1;
+                .residency(cuteafd_loader_placement::V41Exl3Layer::Dspark(0), 1, 0)?.device_arena_layout()?.1;
             let workspace = Exl3Tp2::whole_workspace_bytes(&package, rows,
                 cuteafd_core::ExpertGeometry::QWEN4, RtxSelectionPolicy::CanonicalDecode)?;
             let weights = rtx::exl3::Exl3Tp2Weights::draft(devices[0], catalog, &package, 0,
                 rows, draft_weight + workspace, None)?;
             // SAFETY: the target binding above and this draft use the same owner stream.
             let backend = unsafe { weights.execution_serial(serial, streams[0])? };
-            use cuteafd_loader::plan::family::Family;
+            use cuteafd_loader_plan::plan::family::Family;
             Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(&self.library,
                 devices[0].id, Box::new(backend), self.cfg.hidden, rows,
-                cuteafd_loader::plan::families::qwen::QWEN4.whole_expert_combine())?))
+                cuteafd_loader_qwen4::plan::families::qwen::QWEN4.whole_expert_combine())?))
         } else if admitted.draft_budget > 0 {
             Some(devices[0].run(|| self.local_mtp_experts(args, self.cfg.layers, streams[0], admitted.draft_budget))?)
         } else { None };
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
-            (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+            (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mut transport = Vec::new();
         if !remote.is_empty() {
             let peers = parse_peers(args)?;
-            let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
                 spark_ranks: peers.len(), prefill_lanes: 1 };
-            let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+            let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
             let admission = if moe {
                 // Qwen4 MoE MC EXL3 Spark ranks (#614, #691): the routed suffix of the selected view's
                 // catalog on the exl3-qwen4moe Spark package (even worlds), BF16 rows in, owners at
                 // the coordinator's one bound capacity, reconciled 1-to-1 against solver-priced Spark
                 // arenas/transport/execution owners and bound to the probed worker sessions.
-                let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
                 let spark = admitted.exl3_spark.as_ref()
                     .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
@@ -451,8 +448,8 @@ impl Opened {
                     None => admission,
                 }
             } else {
-                let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
-                    cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source,
+                    cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
                 crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
                     Some(catalog), &working, peers.len(), super::admission::spark_model(backend,
                         args.prefill_wave_rows(), args.resolved_prefill()?.waves,
@@ -487,7 +484,7 @@ impl Opened {
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
             "Qwen4 MoE device, stream and program owners differ");
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
-            (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+            (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mtp = admitted_moe.mtp.is_some();
         ensure!(
             mtp == (args.mtp > 0),
@@ -567,8 +564,8 @@ impl Opened {
             }
             ensure!(sets.is_empty(), "unexpected Qwen4 MoE expert set on rank {rank}");
         }
-        use cuteafd_loader::plan::family::Family;
-        let combine = cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
+        use cuteafd_loader_plan::plan::family::Family;
+        let combine = cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
         let rank_devices = || [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
             device: devices[rank].id, stream: streams[rank] });
         let local = match (plan.target_mode, <[_; 2]>::try_from(targets)) {
@@ -602,10 +599,10 @@ impl Opened {
                 sessions.len(),
                 peers.len()
             );
-            let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
                 spark_ranks: peers.len(), prefill_lanes: 1 };
-            let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
-                cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source,
+                cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
             // Each rank loads its own unit-major arena (pushed on SparkNest, else mounted);
             // admission binds the probed worker session_ids and reconciles every rank's
             // reported arena bytes and sealed unit-map slices before any link connects.
@@ -641,13 +638,13 @@ fn parse_peers(args: &EngineArgs) -> Result<Vec<std::net::SocketAddr>> {
         .map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?)
 }
 
-fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader::serving_capacity::PrefillShape>) -> usize {
+fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>) -> usize {
     shape.map_or(args.prefill_rows, |shape| shape.unit_rows as usize).max(engine::DECODE_ROWS)
 }
 
 fn bind_qwen4_moe_exl3_spark_admission(
     admission: crate::shared::placement::SparkAdmission,
-    spark: &[cuteafd_loader::placement::families::qwen4::moe_plan::AdmittedSparkExl3],
+    spark: &[cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedSparkExl3],
     spark_layers: &[usize],
 ) -> Result<crate::shared::placement::SparkAdmission> {
     for (idx, rank) in spark.iter().enumerate() {
@@ -669,7 +666,7 @@ fn bind_qwen4_moe_exl3_spark_admission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::qwen4::Qwen4Config;
+    use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
 
     fn moe_config() -> Result<Qwen4Config> {
         let hf = serde_json::from_str(include_str!(
@@ -680,12 +677,8 @@ mod tests {
 
     #[test]
     fn whole_rank0_mtp_coordinator_plan_and_fail_closed_admission_validation() -> Result<()> {
-        use cuteafd_loader::placement::{
-            families::qwen4::moe_plan::{AdmittedExpertSet, AdmittedMoeExperts, MountMode},
-            planner::{Lifetime, Phase},
-            AttentionPlacement, DraftExpertPlacement, ExpertHome as ExecExpertHome, FfnMode, LayerAssignment,
-            LayerMode, MovableId, Placement, PoolLimits,
-        };
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase, placement::AttentionPlacement, placement::DraftExpertPlacement, placement::ExpertHome as ExecExpertHome, placement::FfnMode, placement::LayerAssignment, placement::LayerMode, placement::MovableId, placement::Placement, placement::PoolLimits};
+        use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::AdmittedExpertSet, placement::families::qwen4::moe_plan::AdmittedMoeExperts, placement::families::qwen4::moe_plan::MountMode};
         let cfg = moe_config()?;
         let target: Vec<usize> = (0..14).collect();
         let remote: Vec<usize> = (14..40).collect();
@@ -846,7 +839,7 @@ mod tests {
     #[test]
     fn qwen4_moe_bf16_owner_tp2_rows_match_shared_transport_layout() -> Result<()> {
         for rows in [1u64, 64, 128, 4096] {
-            let layout = cuteafd_loader::serving_capacity::OwnerTp2Rows::with_partial(
+            let layout = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::with_partial(
                 2048, 8, rows, false, 2,
             )?;
             assert_eq!(layout.input, rows * 2048 * 2);
@@ -866,18 +859,10 @@ mod tests {
             ExpertGeometry, ModelAdmissionResponse, RoutedSparkSlice, RuntimeSample, SparkRuntimeDetail,
             SparkRuntimeInventory, SparkSlice,
         };
-        use cuteafd_loader::{
-            placement::{
-                families::qwen4::moe_plan::{AdmittedSparkExl3, Exl3Experts, MountMode},
-                SparkWorkingSet,
-            },
-            plan::{
-                checkpoint::{CheckpointView, CoreView},
-                fitq_prefill::Policy,
-                spark_executions::SparkBackend,
-                testing,
-            },
-        };
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Policy};
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
+        use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::AdmittedSparkExl3, placement::families::qwen4::moe_plan::Exl3Experts, placement::families::qwen4::moe_plan::MountMode};
         let snap = tempfile::tempdir()?;
         testing::write_qwen4_moe_mc_snapshot(snap.path(), "mcg", 4);
         let kit = tempfile::tempdir()?;
@@ -885,7 +870,7 @@ mod tests {
         std::fs::write(&manifest, b"{}")?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
         let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
             .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, Policy::Exact)?;
         let spark = experts.spark.as_ref().expect("priced Spark owners");

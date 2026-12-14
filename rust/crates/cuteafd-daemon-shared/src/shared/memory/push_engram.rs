@@ -14,14 +14,11 @@
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::push_outcome::Outcome;
 use cuteafd_core::remote_arena::EngramColumnMap;
-use cuteafd_loader::push_load::builder::{
-    EngramHostPushPlan, EngramLayerSource, EngramLoadRoute, EngramPushPassKind,
-    build_engram_host_push_plan, select_engram_load_route,
-};
+use cuteafd_loader_placement::{push_load::builder::EngramHostPushPlan, push_load::builder::EngramLayerSource, push_load::builder::EngramLoadRoute, push_load::builder::EngramPushPassKind, push_load::builder::build_engram_host_push_plan, push_load::builder::select_engram_load_route};
 #[cfg(any(test, feature = "test-support"))]
-use cuteafd_loader::push_load::builder::select_engram_load_route_with;
-use cuteafd_loader::push_load::{PushClient, PushGroup, proto::RankSpec};
-use cuteafd_loader::{EngramEncoding, OfficialV41Catalog};
+use cuteafd_loader_placement::push_load::builder::select_engram_load_route_with;
+use cuteafd_loader_placement::{push_load::PushClient, push_load::PushGroup, push_load::proto::RankSpec};
+use cuteafd_loader_placement::{EngramEncoding, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::Offer;
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
@@ -280,12 +277,9 @@ mod tests {
     use cuteafd_core::DType;
     use cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::push_load::{
-        Listener,
-        proto::{Event, Request},
-        slot,
-    };
-    use cuteafd_loader::{EngramTable, MappedTable, RowFormat};
+    use cuteafd_loader_placement::{push_load::Listener, push_load::proto::Event, push_load::proto::Request, push_load::slot};
+    use cuteafd_loader_io::{MappedTable, RowFormat};
+    use cuteafd_loader_placement::EngramTable;
     use cuteafd_transport::worker_selection::push::coordinate_outcome;
     use std::collections::HashMap;
     use std::fs::File;
@@ -336,7 +330,7 @@ mod tests {
                 // Accept rank Joins concurrently while the coordinator finishes uploading
                 // Files/Patterns/Entries and waits for all ranks to join before sending Start.
                 struct JoinedRank {
-                    conn: cuteafd_loader::push_load::Conn,
+                    conn: cuteafd_loader_placement::push_load::Conn,
                     ring: File,
                     slots: usize,
                     slot_bytes: usize,

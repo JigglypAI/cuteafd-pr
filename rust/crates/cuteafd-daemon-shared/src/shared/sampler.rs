@@ -803,7 +803,7 @@ mod allocation_accounting_tests {
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 1, 1 << 30)?;

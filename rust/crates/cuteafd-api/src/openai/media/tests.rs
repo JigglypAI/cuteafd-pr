@@ -1,6 +1,6 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cuteafd_loader::media::ImageFamily;
+use cuteafd_loader_io::media::ImageFamily;
 use serde_json::json;
 const PNG: &[u8] = include_bytes!("../fixtures/black.png");
 fn source() -> MediaSource {
@@ -316,7 +316,7 @@ async fn generic_route_prepares_history_and_reports_image_usage() {
 
 #[test]
 fn step_local_global_prepare_expands_prompt_end_to_end() {
-    use cuteafd_loader::media::{ImagePromptLayout, PreparedImageGroup};
+    use cuteafd_loader_io::{media::ImagePromptLayout, media::PreparedImageGroup};
     let preparer=MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::Step5),EncoderId([3;32]),ImageUrlFetch::Off,1).unwrap();
     let source=MediaSource {url:format!("data:image/png;base64,{}",STANDARD.encode(include_bytes!("../fixtures/step5-group.png"))),low:false};
     let layout=ImagePromptLayout::LocalGlobal {placeholder:7,local_start:10,local_end:11,newline:12,global_start:13,global_end:14};
@@ -343,7 +343,7 @@ fn step_local_global_prepare_expands_prompt_end_to_end() {
 
 #[test]
 fn inkling_prepare_assemble_expand_preserves_original_source_and_padding() {
-    use cuteafd_loader::media::{ImagePromptLayout, PreparedImageGroup};
+    use cuteafd_loader_io::{media::ImagePromptLayout, media::PreparedImageGroup};
     let preparer = MediaPreparer::new(
         ProcessorConfig::for_family(ImageFamily::Inkling2), EncoderId([4;32]), ImageUrlFetch::Off, 1,
     ).unwrap();
@@ -372,7 +372,7 @@ fn inkling_prepare_assemble_expand_preserves_original_source_and_padding() {
 
 #[test]
 fn kimi_shaped_fragments_can_tokenize_source_dimensions_after_preparation() {
-    use cuteafd_loader::media::{ImageFragment, PreparedImageGroup};
+    use cuteafd_loader_io::{media::ImageFragment, media::PreparedImageGroup};
     // Exercise the shared contract, not Kimi's processor: dimension tokens must
     // be assembled from prepared sources and grids, not fixed layout constants.
     let preparer = MediaPreparer::new(

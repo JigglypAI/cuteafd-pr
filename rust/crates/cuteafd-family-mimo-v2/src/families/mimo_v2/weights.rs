@@ -22,14 +22,14 @@
 //! bf16(w - bf16(w))]` for the router program's two FP32-accumulated BF16
 //! products, a BF16 one (V2.6 Pro) is `w_router` as stored.
 use crate::shared::memory::{DeviceAllocation, Tag, device::Device, weight_arena::{DeviceWeightArena, weight_allocation}};
-use cuteafd_loader::families::mimo_v2::weight_arena::{MimoArenaLayouts, operand_key};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::weight_arena::MimoArenaLayouts, families::mimo_v2::weight_arena::operand_key};
 use super::head::MimoHead;
-use cuteafd_loader::families::mimo_v2::projection::{MimoProjectionLayout, MimoProjectionRepresentation, MIMO_PROJECTION_STAGING_ROWS};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::projection::MimoProjectionLayout, families::mimo_v2::projection::MimoProjectionRepresentation, families::mimo_v2::projection::MIMO_PROJECTION_STAGING_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::mimo_v2::{FusedQkvLayout, MimoAttention, MimoV2Config};
-use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointTensor};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::FusedQkvLayout, families::mimo_v2::MimoAttention, families::mimo_v2::MimoV2Config};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointTensor};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::os::unix::fs::FileExt;
@@ -105,10 +105,10 @@ impl MimoWeights<'_> {
     /// Target and MTP weights as resident arena backings plus their view
     /// aliases; `shares[r]` are rank `r + 1`'s layers of a head split.
     pub fn allocation_receipts(&self, shares: &[Vec<MimoLayer<'_>>], mtp: &[MtpWeights<'_>],
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "mimo.weight",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights,
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Weights,
             "target checkpoint owners");
         for (layer, weights) in self.layers.iter().enumerate() {
             weights.allocation_receipts(&mut inventory, &format!("rank.0.layer.{layer}"))?;
@@ -778,7 +778,7 @@ impl<'a> MimoLoader<'a> {
         let allocations = (0..ranks).map(|rank| self.on_rank(rank, |_| {
             self.allocation(name, rows * cols * 2)
         })).collect::<Result<Vec<_>>>()?;
-        let per = cuteafd_loader::shared::dense_read::ReadBatch::new(
+        let per = cuteafd_loader_placement::shared::dense_read::ReadBatch::new(
             rows, shape[1] * 2, cols * 2, crate::shared::experts::rtx::dense::STEP_BYTES)?.rows;
         // Adjacent rank shares reuse the same full-row cache before it advances.
         for first in (0..rows).step_by(per) {
@@ -889,7 +889,7 @@ impl<'a> MimoLoader<'a> {
         source: crate::shared::token_io::EmbedSource, placement: crate::shared::token_io::EmbedPlacement)
         -> Result<(crate::shared::token_io::TokenEmbedding<'a>,
             ((MimoWeights<'a>, Vec<Vec<MimoLayer<'a>>>), Vec<MtpWeights<'a>>))> {
-        use cuteafd_loader::families::mimo_v2::resident::{MimoResidentLayout, MimoResidentOptions};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::resident::MimoResidentLayout, families::mimo_v2::resident::MimoResidentOptions};
         let resident = MimoResidentLayout::describe(self.checkpoint, cfg, &MimoResidentOptions {
             layers, coordinator_ranks: self.ranks(), checkpoint_tp: self.checkpoint_tp,
             native_mtp_layers: stages, gpu_embedding: placement == crate::shared::token_io::EmbedPlacement::Gpu,

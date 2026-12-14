@@ -20,23 +20,18 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{Programs, VocabularyHead};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, PinnedBytes};
-use cuteafd_loader::families::hy4_flash::engram::{
-    read_lookup_table, Hy4EngramHasher, Hy4EngramHistory, Hy4EngramLookahead, Hy4EngramShape,
-    Hy4EngramTable, ENGRAM_DECODED_TOKEN_BYTES, ENGRAM_HEADS,
-};
-use cuteafd_loader::families::hy4_flash::weight_layout::{
-    core_split, target_arenas, CoordinatorWeights, ROPE_INV_FREQ_DSA, ROPE_INV_FREQ_SWA,
-};
-use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
-use cuteafd_loader::families::hy4_flash::engram::engram_placement;
-use cuteafd_loader::formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan};
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::placement::families::hy4_flash as hy4_placement;
-use cuteafd_loader::placement::AttentionPlacement;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::plan::families::hy4_flash as hy4_plan;
-use cuteafd_loader::shared::token_table::{AdmissionTimedOut, TablePipeline};
-use cuteafd_loader::{GatherLease, GatherTicket, TableStatsSnapshot};
+use cuteafd_loader_hy4::{families::hy4_flash::engram::read_lookup_table, families::hy4_flash::engram::Hy4EngramHasher, families::hy4_flash::engram::Hy4EngramHistory, families::hy4_flash::engram::Hy4EngramLookahead, families::hy4_flash::engram::Hy4EngramShape, families::hy4_flash::engram::Hy4EngramTable, families::hy4_flash::engram::ENGRAM_DECODED_TOKEN_BYTES, families::hy4_flash::engram::ENGRAM_HEADS};
+use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::core_split, families::hy4_flash::weight_layout::target_arenas, families::hy4_flash::weight_layout::CoordinatorWeights, families::hy4_flash::weight_layout::ROPE_INV_FREQ_DSA, families::hy4_flash::weight_layout::ROPE_INV_FREQ_SWA};
+use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_loader_hy4::families::hy4_flash::engram::engram_placement;
+use cuteafd_loader_io::{formats::mapped_table::lookahead::LookaheadHandle, formats::mapped_table::lookahead::UnitPlan};
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_hy4::placement::families::hy4_flash as hy4_placement;
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_hy4::plan::families::hy4_flash as hy4_plan;
+use cuteafd_loader_io::{shared::token_table::AdmissionTimedOut, shared::token_table::TablePipeline};
+use cuteafd_loader_io::{GatherLease, GatherTicket, TableStatsSnapshot};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -497,7 +492,7 @@ impl<'a> Hy4RankWeights<'a> {
 
         let library = devices[0].library;
         let dense = DenseLoad::mount(library);
-        let mount = cuteafd_loader::families::hy4_flash::weight_layout::target_mount_load(checkpoint, gpus)?;
+        let mount = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_mount_load(checkpoint, gpus)?;
         // At most a serial native conversion reader and the shared dense
         // reader can coexist on a mounted snapshot.
         let mount_owners = [("hy4_flash/dense-mount-source", 2 * mount.pinned_source),
@@ -749,8 +744,8 @@ impl<'a> Hy4RankWeights<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::formats::trellis_core::CoreSplit;
-    use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+    use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 
     #[test]
     fn head_workspace_matches_shared_vocabulary_head_contract() {

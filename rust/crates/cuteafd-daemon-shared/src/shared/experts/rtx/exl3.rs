@@ -74,7 +74,7 @@ impl<'a> Exl3Tp2Weights<'a> {
 
     /// A separately owned full-width draft weight set, using the same token-sum
     /// executor as a whole target layer without coupling their retirement.
-    pub fn draft(device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+    pub fn draft(device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, stage: usize, max_rows: usize, budget: usize,
         pushed: Option<Vec<Exl3Weights<'a>>>) -> Result<Self> {
         let geometry = expert_geometry();
@@ -94,7 +94,7 @@ impl<'a> Exl3Tp2Weights<'a> {
                     vec![Exl3Weights::load_into(device.library, catalog, layer, budget, &arena)?]
                 }
             };
-            ensure!(weights.len() == 1 && matches!(weights[0].layout.layer, cuteafd_loader::V41Exl3Layer::Dspark(actual) if actual == stage)
+            ensure!(weights.len() == 1 && matches!(weights[0].layout.layer, cuteafd_loader_placement::V41Exl3Layer::Dspark(actual) if actual == stage)
                 && weights[0].layout.world == 1 && weights[0].layout.rank == 0,
                 "draft EXL3 weight set differs from admitted stage");
             Ok(Rc::new(weights))
@@ -106,7 +106,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
     /// Bind all draft stages on one rank to one serialized EXL3 execution workspace.
     /// Each stage's immutable planes live in its admitted view of the enclosing draft arena.
-    pub fn draft_regions(device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+    pub fn draft_regions(device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, rank: usize, ranks: usize, regions: &[String], max_rows: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
         let geometry = catalog.routed_experts().geometry()?;
@@ -257,9 +257,9 @@ fn validate_whole_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
 fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
     selection: RtxSelectionPolicy, geometry: ExpertGeometry, intermediate: u64, prefill: Exl3Prefill) -> Result<()> {
     let package_name = package.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-    let expected_codebook = [cuteafd_loader::Exl3Codebook::Mul1, cuteafd_loader::Exl3Codebook::Fitq].into_iter()
+    let expected_codebook = [cuteafd_loader_io::Exl3Codebook::Mul1, cuteafd_loader_io::Exl3Codebook::Fitq].into_iter()
         .find(|codebook| package_name.ends_with(codebook.package_suffix()))
-        .unwrap_or(cuteafd_loader::Exl3Codebook::Mcg);
+        .unwrap_or(cuteafd_loader_io::Exl3Codebook::Mcg);
     for (path, capacity) in selected_directories(package, rows, policy, selection, prefill)?.into_iter()
         .zip(selected_capacities(rows, policy, selection)?) {
         let meta: serde_json::Value = serde_json::from_slice(
@@ -368,7 +368,7 @@ impl<'a> Exl3Tp2<'a> {
             Exl3ReductionPlan::new(&paths)?;
         }
         Ok([Exl3Workspace::plan(&paths, format, Exl3Epilogue::Sum)?,
-            usize::try_from(cuteafd_loader::serving_capacity::exl3_rtx_output_bytes(
+            usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
                 max_rows as u64, hidden as u64)?)?])
     }
 
@@ -376,7 +376,7 @@ impl<'a> Exl3Tp2<'a> {
     /// layer. Published Rc/executor owners never leave the parent thread.
     pub fn load_pair(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path,
         layers: Vec<usize>,
         max_rows: usize,
@@ -396,7 +396,7 @@ impl<'a> Exl3Tp2<'a> {
     /// Rank-specific exports support unequal complete-H128 partitions (Qwen 384/256).
     pub fn load_pair_with_packages(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         geometry: ExpertGeometry,
         packages: [&Path; 2],
         layers: Vec<usize>,
@@ -417,7 +417,7 @@ impl<'a> Exl3Tp2<'a> {
 
     pub fn load_pair_with_selection(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         geometry: ExpertGeometry,
         packages: [&Path; 2],
         layers: Vec<usize>,
@@ -433,7 +433,7 @@ impl<'a> Exl3Tp2<'a> {
 
     pub fn load_pair_weights(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         geometry: ExpertGeometry,
         packages: [&Path; 2],
         layers: Vec<usize>,
@@ -450,7 +450,7 @@ impl<'a> Exl3Tp2<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_pair_weights(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         geometry: ExpertGeometry,
         packages: [&Path; 2],
         layers: Vec<usize>,
@@ -467,7 +467,7 @@ impl<'a> Exl3Tp2<'a> {
     #[allow(clippy::too_many_arguments)]
     fn pair_weights(
         devices: [Device<'a>; 2],
-        catalog: &cuteafd_loader::OfficialV41Catalog,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         geometry: ExpertGeometry,
         packages: [&Path; 2],
         layers: Vec<usize>,
@@ -551,7 +551,7 @@ impl<'a> Exl3Tp2<'a> {
             let mut ranks = ranks;
             for (rank, mut loaded) in pushed.into_iter().enumerate() {
                 ensure!(loaded.len() == layers.len() && loaded.iter().zip(&layers).all(|(weight, &layer)|
-                    matches!(weight.layout.layer, cuteafd_loader::V41Exl3Layer::Backbone(l) if l == layer)
+                    matches!(weight.layout.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(l) if l == layer)
                     && weight.layout.rank == rank && weight.layout.world == 2),
                     "pushed EXL3 TP2 rank {rank} differs from the admitted layers");
                 let resident = loaded.iter().map(|weight| weight.budget.resident_bytes).sum::<usize>();
@@ -663,7 +663,7 @@ impl<'a> Exl3Tp2<'a> {
     /// Named physical requests for callers which reconcile each allocation.
     pub fn whole_allocation_layout(package: &Path, rows: usize, geometry: ExpertGeometry,
         selection: RtxSelectionPolicy) -> Result<Vec<(String, usize)>> {
-        use cuteafd_loader::serving_capacity::Exl3WorkspaceLayout;
+        use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
         let policy = Exl3RowPolicy::for_geometry(geometry);
         let directories = selected_directories(package, rows, policy, selection, Exl3Prefill::A16)?;
         let manifests = directories.iter().map(|path| -> Result<serde_json::Value> {
@@ -684,7 +684,7 @@ impl<'a> Exl3Tp2<'a> {
     /// Complete experts on one admitted device. The same capacity bindings,
     /// scratch arena and completion protocol serve both whole and TP2 shards.
     pub fn load_whole_weights(
-        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy,
     ) -> Result<Exl3Tp2Weights<'a>> {
@@ -695,7 +695,7 @@ impl<'a> Exl3Tp2<'a> {
     /// `m<capacity>-a8` siblings above the decode capacities; see `Exl3Prefill::for_checkpoint`).
     #[allow(clippy::too_many_arguments)]
     pub fn load_whole_weights_with_prefill(
-        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy, prefill: Exl3Prefill,
     ) -> Result<Exl3Tp2Weights<'a>> {
@@ -705,7 +705,7 @@ impl<'a> Exl3Tp2<'a> {
     /// [`Self::pushed_whole_weights`] with a FITQ checkpoint's prefill precision.
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_whole_weights_with_prefill(
-        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy, prefill: Exl3Prefill, pushed: Vec<Exl3Weights<'a>>,
     ) -> Result<Exl3Tp2Weights<'a>> {
@@ -715,7 +715,7 @@ impl<'a> Exl3Tp2<'a> {
     /// Binds committed whole-layer payloads with the mount path's package and admission checks.
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_whole_weights(
-        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy, pushed: Vec<Exl3Weights<'a>>,
     ) -> Result<Exl3Tp2Weights<'a>> {
@@ -725,7 +725,7 @@ impl<'a> Exl3Tp2<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn whole_weights(
-        device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        device: Device<'a>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         package: &Path, layers: Vec<usize>, max_rows: usize, budget: usize,
         selection: RtxSelectionPolicy, prefill: Exl3Prefill, pushed: Option<Vec<Exl3Weights<'a>>>,
     ) -> Result<Exl3Tp2Weights<'a>> {
@@ -750,7 +750,7 @@ impl<'a> Exl3Tp2<'a> {
                 Some(weights) => {
                     ensure!(weights.len() == plans.len() && weights.iter().zip(&layers).zip(&plans)
                         .all(|((weight, &layer), plan)|
-                            matches!(weight.layout.layer, cuteafd_loader::V41Exl3Layer::Backbone(id) if id == layer)
+                            matches!(weight.layout.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(id) if id == layer)
                             && weight.layout.world == 1 && weight.layout.rank == 0
                             && weight.budget.resident_bytes == plan.resident_bytes),
                         "pushed whole EXL3 weights differ from the admitted inventory and footprint");
@@ -1335,7 +1335,8 @@ mod tests {
         assert_eq!(size(Exl3Prefill::A16)?, a16);
         write("m1024", 1024, true, 1000 * 1024, 64)?;
         assert!(size(Exl3Prefill::A16).is_err());
-        use cuteafd_loader::{plan::fitq_prefill::Policy, Exl3Codebook};
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
         assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq), Exl3Prefill::A8);
         assert_eq!(Exl3Prefill::for_checkpoint(Policy::Exact, Exl3Codebook::Fitq), Exl3Prefill::A16);
         assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Mcg), Exl3Prefill::A16);
@@ -1409,7 +1410,7 @@ mod tests {
     #[test]
     fn ernie_draft_fixed_capacity_stays_on_m128_across_all_member_counts() -> Result<()> {
         let policy = Exl3RowPolicy::for_geometry(ExpertGeometry::ERNIE55_FLASH);
-        let max_rows = cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
+        let max_rows = cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
         assert_eq!(max_rows, 112);
         let capacities = selected_capacities(max_rows, policy, RtxSelectionPolicy::FixedCapacity)?;
         assert_eq!(capacities, vec![1, 16, 80, 128]);

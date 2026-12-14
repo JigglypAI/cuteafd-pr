@@ -5,8 +5,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_engine::prefix::RefPagePool;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::{families::minimax_m3::{MiniMaxM3Config,
-    execution::{MsaBms, MsaCache, MsaRope, UnitMetadata}}, placement::families::minimax_m3::{Owner, RequestCapacity}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::MsaBms, families::minimax_m3::execution::MsaCache, families::minimax_m3::execution::MsaRope, families::minimax_m3::execution::UnitMetadata, placement::families::minimax_m3::Owner, placement::families::minimax_m3::RequestCapacity};
 use crate::shared::bms_seal::PrefillSealer;
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, rc::Rc};
 
@@ -164,7 +163,7 @@ impl Drop for StepHeader<'_> {
 impl<'a> StepHeader<'a> {
     fn new(stream: Rc<Stream<'a>>) -> Result<Self> {
         let header = Allocation::new(stream.device,
-            usize::try_from(cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES)?,
+            usize::try_from(cuteafd_loader_minimax_m3::placement::families::minimax_m3::STEP_HEADER_BYTES)?,
             Tag::workspace("minimax/decode-step-header"))?;
         stream.device.run(|| {
             // SAFETY: private admitted destination on its retained decode stream,
@@ -245,16 +244,16 @@ pub struct RequestState<'a> {
 impl<'a> RequestState<'a> {
     #[cfg(test)]
     pub fn new(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
-        admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+        admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
         streams: Vec<RequestStreams<'a>>) -> Result<Self> {
         Self::with_marks(cfg, capacity, admitted, streams, 0)
     }
 
     /// Request storage whose BMS banks also hold `marks` exact marks' open-page segments.
     pub fn with_marks(cfg: &MiniMaxM3Config, capacity: RequestCapacity,
-        admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+        admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
         streams: Vec<RequestStreams<'a>>, marks: u32) -> Result<Self> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let capacity = checked_capacity(capacity)?;
         let solved = &admitted.solved;
         ensure!(matches!(streams.len(), 1 | 2) && solved.decisions.lanes == 1
@@ -296,8 +295,8 @@ impl<'a> RequestState<'a> {
                 let id = format!("{}.{name}", Owner::Cache { gpu: rank }.id());
                 let charged = solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
                 ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
-                    && charged[0].location == cuteafd_loader::placement::planner::Location::coordinator(rank as u8)
-                    && charged[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
+                    && charged[0].location == cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8)
+                    && charged[0].lifetime == cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                     "MiniMax request capacity differs from admitted cache owner {id}");
             }
             let owned = &layers[rank];
@@ -311,23 +310,23 @@ impl<'a> RequestState<'a> {
                 "MiniMax request streams differ from admitted physical ranks/waves");
         }
         let token_id = Owner::DecodeTokenIds { gpu: 0 }.id();
-        for (id, location) in [(token_id.clone(), cuteafd_loader::placement::planner::Location::coordinator(0)),
-            (format!("{token_id}.upload"), cuteafd_loader::placement::planner::Location::PINNED)] {
+        for (id, location) in [(token_id.clone(), cuteafd_loader_placement::placement::planner::Location::coordinator(0)),
+            (format!("{token_id}.upload"), cuteafd_loader_placement::placement::planner::Location::PINNED)] {
             let owners = solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
             ensure!(owners.len() == 1 && owners[0].view.is_none()
                 && owners[0].bytes == u64::from(capacity.decode.rows) * 4 && owners[0].location == location
-                && owners[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
+                && owners[0].lifetime == cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                 "MiniMax decode token owner differs from admission: {id}");
         }
         for gpu in 0..streams.len() {
             let id = Owner::DecodeStepHeader { gpu }.id();
-            for (id, location) in [(id.clone(), cuteafd_loader::placement::planner::Location::coordinator(gpu as u8)),
-                (format!("{id}.upload"), cuteafd_loader::placement::planner::Location::PINNED)] {
+            for (id, location) in [(id.clone(), cuteafd_loader_placement::placement::planner::Location::coordinator(gpu as u8)),
+                (format!("{id}.upload"), cuteafd_loader_placement::placement::planner::Location::PINNED)] {
                 let owners = solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
                 ensure!(owners.len() == 1 && owners[0].view.is_none()
-                    && owners[0].bytes == cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES
+                    && owners[0].bytes == cuteafd_loader_minimax_m3::placement::families::minimax_m3::STEP_HEADER_BYTES
                     && owners[0].location == location
-                    && owners[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
+                    && owners[0].lifetime == cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                     "MiniMax decode step header owner differs from admission: {id}");
             }
         }
@@ -339,7 +338,7 @@ impl<'a> RequestState<'a> {
         for (rank, (readers, owned)) in streams.into_iter().zip(layers).enumerate() {
             let range = owned[0]..owned[owned.len() - 1] + 1;
             let layout = if heads {
-                MsaCache::for_heads_with_layout(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
+                MsaCache::for_heads_with_layout(&cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout::new(
                     cfg, rank as u8, capacity.execution_rows())?, pages, capacity.requests, context, admitted.kv_layout)?
             } else { MsaCache::with_layout(u32::try_from(range.len())?, pages, capacity.requests, context, admitted.kv_layout)? };
             let all = std::iter::once(Rc::clone(&readers.decode))
@@ -361,7 +360,7 @@ impl<'a> RequestState<'a> {
     }
 
     pub fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
-        use cuteafd_loader::placement::planner::{Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Location};
         ensure!(inventory.lifetime() == Lifetime::TARGET,
             "MiniMax request inventory lifetime differs from admission");
         for (gpu, rank) in self.ranks.iter().enumerate() {
@@ -463,17 +462,17 @@ fn bms_owner(group: &str) -> Result<Option<BmsOwner>> {
 }
 
 /// Every BMS owner of rank `gpu` matches its admitted allocation exactly.
-fn bms_owners_admitted(admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax,
+fn bms_owners_admitted(admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax,
     gpu: usize, bms: MsaBms, model_layers: usize, layers: &Range<usize>) -> Result<()> {
     for (name, bytes, _) in bms.buffers()? {
         let id = format!("{}.{name}", Owner::Cache { gpu }.id());
         let charged = admitted.solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
         ensure!(charged.len() == 1 && charged[0].view.is_none() && charged[0].bytes == bytes
-            && charged[0].location == cuteafd_loader::placement::planner::Location::coordinator(gpu as u8)
-            && charged[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
+            && charged[0].location == cuteafd_loader_placement::placement::planner::Location::coordinator(gpu as u8)
+            && charged[0].lifetime == cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
             "MiniMax BMS owner differs from admission: {id}");
     }
-    use cuteafd_loader::placement::planner::{Lifetime, Location, Phase};
+    use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase};
     let banks = bms.seal_banks()?;
     for (kind, bytes) in [("prefill", banks.prefill_bytes), ("commit", banks.commit_bytes)] {
         let id = format!("{}.bms.seal_list.{kind}.upload", Owner::Cache { gpu }.id());
@@ -532,7 +531,7 @@ impl<'a> PageBank<'a> {
                 && std::ptr::eq(reader.device.library, device.library)),
             "MiniMax page bank layers/readers differ from admission");
         let expected = if layout.kv_heads() == 2 {
-            let mut expected = MsaCache::for_heads_with_layout(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
+            let mut expected = MsaCache::for_heads_with_layout(&cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout::new(
                 cfg, 0, capacity.execution_rows())?, layout.pool_pages, layout.requests, rope.positions, layout.kv_layout)?;
             expected.layers = layout.layers;
             expected
@@ -1014,7 +1013,7 @@ mod tests {
     }
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
 
     fn config() -> MiniMaxM3Config {
         MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(
@@ -1185,39 +1184,38 @@ mod tests {
     }
 
     fn request_admission(cfg: &MiniMaxM3Config, ranks: usize, capacity: RequestCapacity)
-        -> Result<cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax> {
-        use cuteafd_loader::placement::{AttentionPlacement, ExpertHome, FfnMode, LayerAssignment,
-            LayerMode, Placement as ModelPlacement, PoolLimits};
-        use cuteafd_loader::placement::planner::*;
-        let modes = cuteafd_loader::placement::families::minimax_m3::layer_owners(cfg.layers, ranks)
+        -> Result<cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax> {
+        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::ExpertHome, placement::FfnMode, placement::LayerAssignment, placement::LayerMode, placement::Placement as ModelPlacement, placement::PoolLimits};
+        use cuteafd_loader_placement::placement::planner::*;
+        let modes = cuteafd_loader_minimax_m3::placement::families::minimax_m3::layer_owners(cfg.layers, ranks)
             .into_iter().map(|gpu| LayerMode::Whole { gpu, ffn: FfnMode::Owner }).collect::<Vec<_>>();
         let shape = PrefillShape { rows: capacity.prefill.rows.into(), waves: 3 };
         let pages = u64::from(capacity.decode.requests).max(8);
         let pool_tokens = pages * PAGE_ROWS as u64;
         let mut allocations: Vec<_> = (0..ranks).map(|rank| -> Result<Vec<_>> {
             Ok(capacity.cache(257)?.buffers()?.into_iter().filter(|(name, _)| !name.starts_with("layer."))
-                .map(|(name, bytes)| cuteafd_loader::placement::planner::Allocation::buffer(
+                .map(|(name, bytes)| cuteafd_loader_placement::placement::planner::Allocation::buffer(
                     format!("{}.{name}", Owner::Cache { gpu: rank }.id()), Location::coordinator(rank as u8),
                     bytes, Lifetime::TARGET, Category::Kv, "admitted cache globals")).collect())
         }).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
         let id = Owner::DecodeTokenIds { gpu: 0 }.id();
         for (id, location, category) in [(id.clone(), Location::coordinator(0), Category::Workspace),
             (format!("{id}.upload"), Location::PINNED, Category::Staging)] {
-            allocations.push(cuteafd_loader::placement::planner::Allocation::buffer(id, location,
+            allocations.push(cuteafd_loader_placement::placement::planner::Allocation::buffer(id, location,
                 u64::from(capacity.decode.rows) * 4, Lifetime::TARGET, category, "decode token ids"));
         }
         for rank in 0..ranks {
             let id = Owner::DecodeStepHeader { gpu: rank }.id();
             for (id, location, category) in [(id.clone(), Location::coordinator(rank as u8), Category::Workspace),
                 (format!("{id}.upload"), Location::PINNED, Category::Staging)] {
-                allocations.push(cuteafd_loader::placement::planner::Allocation::buffer(id, location,
-                    cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES, Lifetime::TARGET,
+                allocations.push(cuteafd_loader_placement::placement::planner::Allocation::buffer(id, location,
+                    cuteafd_loader_minimax_m3::placement::families::minimax_m3::STEP_HEADER_BYTES, Lifetime::TARGET,
                     category, "decode step header"));
             }
         }
         let solved = ResolvedPlan { pool_policy: None, encoder_diagnostics: vec![],
-            request: cuteafd_loader::placement::families::minimax_m3::request(Context::automatic(257),
-                Some(pool_tokens), cuteafd_loader::placement::Onboard::Layers(0), shape,
+            request: cuteafd_loader_minimax_m3::placement::families::minimax_m3::request(Context::automatic(257),
+                Some(pool_tokens), cuteafd_loader_placement::placement::Onboard::Layers(0), shape,
                 Operation::Serving, None, Default::default()),
             decisions: Decisions { attention: modes.clone(), onboard_layers: vec![vec![]; ranks],
                 expert_homes: Default::default(), embedding: None, draft_home: None, draft_traffic_bytes_per_cycle: 0, head_home: None,
@@ -1226,7 +1224,7 @@ mod tests {
             facts: Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT, resident_weights: vec![], allocations,
                 deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
                 driver_page_tables: vec![], allocation_granularity: vec![] } };
-        Ok(cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax {
+        Ok(cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax {
             kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
             placement: ModelPlacement { pool_tokens, pool_limits: PoolLimits(vec![]),
                 attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![],
@@ -1246,7 +1244,7 @@ mod tests {
 
     #[test]
     fn split_ffn_preserves_whole_attention_cache_owners_and_mixed_heads_refuses() -> Result<()> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;
@@ -1265,7 +1263,7 @@ mod tests {
         for (layer, mode) in split.placement.layers.iter_mut().zip(&split.solved.decisions.attention) {
             layer.mode = *mode;
         }
-        let observe = |admitted: &cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax| -> Result<_> {
+        let observe = |admitted: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::AdmittedMiniMax| -> Result<_> {
             let state = RequestState::new(&cfg, capacity, admitted, request_streams(&library, &ids)?)?;
             let ranges = state.ranks.iter().map(|rank| rank.bank.layers.clone()).collect::<Vec<_>>();
             let mut actual = Inventory::new(CoordinatorDevices::new(&ids)?, "minimax", Lifetime::TARGET,
@@ -1291,7 +1289,7 @@ mod tests {
 
     #[test]
     fn request_state_retains_admitted_whole_layer_banks_and_every_metadata_slot() -> Result<()> {
-        use cuteafd_loader::placement::planner::Location;
+        use cuteafd_loader_placement::placement::planner::Location;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -1378,7 +1376,7 @@ mod tests {
                         expected.push((format!("{}.{name}", Owner::Rope { gpu }.id()), bytes, location));
                     }
                     let header = Owner::DecodeStepHeader { gpu }.id();
-                    let header_bytes = cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES;
+                    let header_bytes = cuteafd_loader_minimax_m3::placement::families::minimax_m3::STEP_HEADER_BYTES;
                     expected.push((header.clone(), header_bytes, location));
                     expected.push((format!("{header}.upload"), header_bytes, Location::PINNED));
                     for mode in 0..4 {
@@ -1409,7 +1407,7 @@ mod tests {
 
     #[test]
     fn request_state_rejects_non_whole_or_mismatched_admission_before_allocating() -> Result<()> {
-        use cuteafd_loader::placement::{FfnMode, LayerMode};
+        use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -1443,7 +1441,7 @@ mod tests {
 
     #[test]
     fn decode_token_owners_reject_bad_admission_before_allocating() -> Result<()> {
-        use cuteafd_loader::placement::planner::{Location, View};
+        use cuteafd_loader_placement::{placement::planner::Location, placement::planner::View};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -1477,7 +1475,7 @@ mod tests {
     #[test]
     fn retained_request_owners_equal_shared_descriptor_on_one_and_two_ranks() -> Result<()> {
         use super::super::prefix::MiniMaxPrefix;
-        use cuteafd_loader::placement::planner::Location;
+        use cuteafd_loader_placement::placement::planner::Location;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;

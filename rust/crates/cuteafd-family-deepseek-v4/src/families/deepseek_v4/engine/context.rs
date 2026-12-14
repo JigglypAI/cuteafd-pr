@@ -35,8 +35,7 @@ use crate::shared::peer_split::attention::{context_decode, Candidates, ContextKe
 use crate::shared::peer_split::context::{local_pages, ContextExchange};
 use cuteafd_core::coordinator_programs::AttentionReductionPlan;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::placement::families::deepseek_v4::{context_buffers, context_commit_units, context_workspace,
-    V4Context};
+use cuteafd_loader_deepseek::{placement::families::deepseek_v4::context_buffers, placement::families::deepseek_v4::context_commit_units, placement::families::deepseek_v4::context_workspace, placement::families::deepseek_v4::V4Context};
 use super::metadata::{c4_context_commits, c4_context_prefill_tables, c4_context_tables, C4Shard};
 
 /// Per-unit context split scratch: candidate merges, top-k, gather tables and commit lists.
@@ -117,7 +116,7 @@ impl<'a> V4ContextSplit<'a> {
         let list: Vec<_> = context_workspace(cfg, extent as u64, prefill, decode, lanes, context).into_iter()
             .filter(|(name, _)| !name.starts_with("C4 scratch")).collect();
         ensure!(metadata::c4_scratch_units(engine.decode_rows) as u64
-            >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(decode),
+            >= cuteafd_loader_deepseek::placement::families::deepseek_v4::context_scratch_units(decode),
             "{decode} decode rows need more than {} C4 scratch pages", metadata::c4_scratch_units(engine.decode_rows));
         let mut partial: [[String; 2]; 2] = Default::default();
         let mut build = |rank: usize| -> Result<ContextRank<'a>> {
@@ -134,7 +133,7 @@ impl<'a> V4ContextSplit<'a> {
                 let mut next = || allocations.next().context("V4 context workspace list");
                 let (candidates, own, peer, topk_scratch, partial_scratch, gather, local_lengths, empty_window) =
                     (next()?, next()?, next()?, next()?, next()?, next()?, next()?, next()?);
-                let commit = (0..lanes as usize + cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS)
+                let commit = (0..lanes as usize + cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS)
                     .map(|_| next()).collect::<Result<Vec<_>>>()?;
                 ensure!(allocations.next().is_none(), "V4 context workspace list has unbound entries");
                 if let Some(tile) = context.selector_tile {
@@ -474,8 +473,8 @@ impl<'a> Engine<'a> {
 mod tests {
     use super::*;
 
-    fn cfg(heads: usize, topk: usize, ratios: Vec<usize>) -> cuteafd_loader::families::deepseek_v4::DeepseekV4Config {
-        let mut cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::from_model_args(&serde_json::json!({
+    fn cfg(heads: usize, topk: usize, ratios: Vec<usize>) -> cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config {
+        let mut cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::from_model_args(&serde_json::json!({
             "vocab_size":129280,"dim":4096,"moe_inter_dim":2048,"n_layers":ratios.len(),"n_hash_layers":3,
             "n_heads":heads,"n_routed_experts":256,"n_shared_experts":1,"n_activated_experts":6,
             "score_func":"sqrtsoftplus","route_scale":1.5,"swiglu_limit":10.0,"q_lora_rank":1024,
@@ -508,11 +507,11 @@ mod tests {
                 let names: Vec<_> = list.iter().map(|(n, _)| *n).filter(|n| !n.starts_with("C4 scratch")).collect();
                 let mut expected = vec!["candidates", "own-head partial", "peer-head partial", "scored top-k scratch",
                     "partial scratch", "gather tables", "local selected lengths", "empty window lengths"];
-                expected.extend(std::iter::repeat("commit blocks").take(3 + cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS));
+                expected.extend(std::iter::repeat("commit blocks").take(3 + cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS));
                 assert_eq!(names, expected);
             }
             assert!(metadata::c4_scratch_units(decode_rows) as u64
-                >= cuteafd_loader::placement::families::deepseek_v4::context_scratch_units(decode_rows as u64));
+                >= cuteafd_loader_deepseek::placement::families::deepseek_v4::context_scratch_units(decode_rows as u64));
         }
     }
 

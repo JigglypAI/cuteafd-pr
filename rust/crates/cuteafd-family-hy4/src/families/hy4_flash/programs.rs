@@ -3,7 +3,7 @@ use crate::shared::launch_grid::mla_wave_balanced_splits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
 use crate::families::hy4_common::{record_program, StepPhase, ROUTER_WIDE_SKINNY_MAX_ROWS};
-use cuteafd_loader::families::{hy4_flash::records::{record_programs_for_rows, KvFormats}, hy4_records::RecordScope};
+use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs_for_rows, families::hy4_flash::records::KvFormats, families::hy4_records::RecordScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -272,7 +272,7 @@ impl<'a> Hy4Programs<'a> {
             // A BMS DSA writer also stages its rows and hands prefill seals its BF16 latents.
             // A BMS DSA record: the pre-pass leaving BF16 latent and RoPE rows for the open-page writer.
             mla_rank_norm_pack_dsa: if formats.dsa.is_bms() {
-                load(cuteafd_loader::families::hy4_bms::LATENT_STEM, cuteafd_loader::families::hy4_bms::LATENT_POINTERS)?
+                load(cuteafd_loader_hy4::families::hy4_bms::LATENT_STEM, cuteafd_loader_hy4::families::hy4_bms::LATENT_POINTERS)?
             } else {
                 load_kv(&format!("mla_rank_norm_pack_{kv}"), pack_ptrs)?
             },

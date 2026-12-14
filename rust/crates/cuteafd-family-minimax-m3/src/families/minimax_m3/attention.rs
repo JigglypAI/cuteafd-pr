@@ -4,8 +4,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, index_cache,
     minimax_m3::{self, producers, forward, KvLayout, Mode, Msa}, programs::Programs};
-use cuteafd_loader::families::minimax_m3::{MiniMaxM3Config,
-    execution::{MsaPrograms, ProducerPrograms, ForwardPrograms}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::MsaPrograms, families::minimax_m3::execution::ProducerPrograms, families::minimax_m3::execution::ForwardPrograms};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,7 +381,7 @@ mod tests {
     use super::*;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
 
     fn manifest() -> serde_json::Value {
         let mut entries = Vec::new();
@@ -504,7 +503,7 @@ mod tests {
 
     #[test]
     fn narrow_binding_selects_exact_stems_and_refuses_each_missing_export() -> Result<()> {
-        use cuteafd_loader::placement::planner::Refusal;
+        use cuteafd_loader_placement::placement::planner::Refusal;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 1 };
@@ -556,8 +555,8 @@ mod tests {
         }
         let error = Kernels::bind_heads(device, &programs, &manifest, &config(), 17, 2049,
             HeadLayout::Narrow).err().expect("whole entries cannot satisfy narrow binding");
-        assert!(matches!(error.downcast_ref::<cuteafd_loader::placement::planner::Refusal>(),
-            Some(cuteafd_loader::placement::planner::Refusal::MissingExport { export, .. })
+        assert!(matches!(error.downcast_ref::<cuteafd_loader_placement::placement::planner::Refusal>(),
+            Some(cuteafd_loader_placement::placement::planner::Refusal::MissingExport { export, .. })
                 if export == "minimax_index_decode_h2"));
         assert_eq!(fixture.events()?.matches('D').count(), 0);
         Ok(())
@@ -860,7 +859,7 @@ mod tests {
             Lifetime::TARGET, 1)?;
         let producer = kernels.producer_layout.workspace_components("minimax.prefill.0", 0,
             Lifetime::TARGET, 1)?;
-        use cuteafd_loader::placement::planner::ComponentKind;
+        use cuteafd_loader_placement::placement::planner::ComponentKind;
         let mut expected = expected.into_iter().chain(producer).filter_map(|component| match component.kind {
             ComponentKind::Allocation { template, .. } => Some(template), _ => None,
         }).collect::<Vec<_>>();

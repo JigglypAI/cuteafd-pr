@@ -1,12 +1,10 @@
 //! ERNIE rank bindings use the same CPU contracts as placement.
 use anyhow::Result;
 use cuteafd_ffi::programs::{BoundProgram, Programs};
-pub use cuteafd_loader::families::ernie55_flash::programs::{
-    Contract, TARGET_CONTRACTS, draft_contracts, rank_contracts, wide_rank_contracts,
-};
+pub use cuteafd_loader_ernie55_flash::{families::ernie55_flash::programs::Contract, families::ernie55_flash::programs::TARGET_CONTRACTS, families::ernie55_flash::programs::draft_contracts, families::ernie55_flash::programs::rank_contracts, families::ernie55_flash::programs::wide_rank_contracts};
 
 #[cfg(test)]
-pub use cuteafd_loader::families::ernie55_flash::programs::validate_coordinator_source;
+pub use cuteafd_loader_ernie55_flash::families::ernie55_flash::programs::validate_coordinator_source;
 pub fn load_contract<'a>(contract: Contract, programs: &Programs<'a>, rows: usize)
     -> Result<BoundProgram<'a>> {
     contract.validate(programs.spec(contract.name)?, rows)?;

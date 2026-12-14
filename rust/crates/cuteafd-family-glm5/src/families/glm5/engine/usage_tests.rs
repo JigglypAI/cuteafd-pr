@@ -16,9 +16,9 @@ fn disabled_and_replica_routes_do_not_touch_cuda() {
 #[test]
 fn phase_lookup_covers_every_real_width_and_warmup_zero() {
     let lookup = usage_lookup();
-    assert_eq!(lookup.len() * 4, cuteafd_loader::placement::families::glm5::USAGE_LOOKUP_BYTES);
+    assert_eq!(lookup.len() * 4, cuteafd_loader_glm5::placement::families::glm5::USAGE_LOOKUP_BYTES);
     for decode in [false, true] {
-        for rows in 0..=cuteafd_loader::placement::families::glm5::USAGE_MAX_ROWS {
+        for rows in 0..=cuteafd_loader_glm5::placement::families::glm5::USAGE_MAX_ROWS {
             let first = usage_lookup_offset(decode, rows).unwrap() / 4;
             assert_eq!(&lookup[first..first + 2], if decode { [0, rows as i32] } else { [rows as i32, 0] });
         }
@@ -81,7 +81,7 @@ fn glm_ml4_known_routes_packed_padding_warmup_replay_phase_and_devices() -> Resu
                 ensure!(records.len() == 1 && records[0].bytes == 3 * 8 * 16, "owner mismatch {name}");
                 if suffix != "pinned" { ensure!(records[0].key.device == cuda, "physical owner mismatch"); }
             }
-            let lookup = HostAllocation::new(&library, cuteafd_loader::placement::families::glm5::USAGE_LOOKUP_BYTES, crate::shared::memory::TEST)?;
+            let lookup = HostAllocation::new(&library, cuteafd_loader_glm5::placement::families::glm5::USAGE_LOOKUP_BYTES, crate::shared::memory::TEST)?;
             // SAFETY: freshly allocated pinned storage holds the complete immutable lookup.
             unsafe { std::ptr::copy_nonoverlapping(usage_lookup().as_ptr(), lookup.buffer.ptr.cast(), lookup.buffer.bytes / 4); }
             // Declared after usage: errors drain fixture streams before counters retire.

@@ -13,7 +13,7 @@ use crate::shared::{
     memory::device::Device,
 };
 use anyhow::{Result, ensure};
-use cuteafd_loader::placement::graph_reserve::Resolved;
+use cuteafd_loader_placement::placement::graph_reserve::Resolved;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,

@@ -219,7 +219,7 @@ fn k31_context_multirow_verify_matches_sequential() -> Result<()> { run_checkpoi
 fn k3_context_packed_prefill_matches_sequential() -> Result<()> { run_checkpoint(false) }
 
 fn run_checkpoint(k31: bool) -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     let views = if k31 { &[CoreView::Original, CoreView::K6Compact][..] } else { &[CoreView::Original][..] };
     let mut failures = 0;
     for &view in views {
@@ -242,7 +242,7 @@ fn run_checkpoint(k31: bool) -> Result<()> {
 #[test]
 #[ignore = "requires K3.1 MC checkpoint, two RTX GPUs and sealed WIP programs"]
 fn k31_double_abort_publication_drains_cleanly() -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
     with_engine(true, CoreView::Original, |engine, tokens, _| {
         let (pool, mut placements) = prepare(engine, &[63], tokens)?;
         super::super::layers::fault::arm_half_issued();
@@ -266,9 +266,9 @@ fn k31_double_abort_publication_drains_cleanly() -> Result<()> {
 }
 
 /// Loads layers 0..3 of the checkpoint (routed experts skipped) on both RTX GPUs.
-fn with_engine(k31: bool, view: cuteafd_loader::plan::checkpoint::CoreView,
+fn with_engine(k31: bool, view: cuteafd_loader_placement::plan::checkpoint::CoreView,
     body: impl FnOnce(&Engine<'_>, &[Vec<u32>], &str) -> Result<()>) -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::CheckpointView;
+    use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
         .map_err(|_| anyhow::anyhow!("oracle requires an isolated process"))?;
     let snapshot = PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
@@ -276,7 +276,7 @@ fn with_engine(k31: bool, view: cuteafd_loader::plan::checkpoint::CoreView,
     let native = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     let library = Arc::new(cuteafd_ffi::test_support::load_sealed_library(&native)?);
     let programs = library.programs()?.with_manifest(&manifest)?;
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(&snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&snapshot)?;
     let code = include_str!("engine.rs");
     let mut tokens = Vec::new();
     for slot in 0..4 {
@@ -286,11 +286,11 @@ fn with_engine(k31: bool, view: cuteafd_loader::plan::checkpoint::CoreView,
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let view = CheckpointView::select(&snapshot, view)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
-    let full = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
+    let full = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
     ensure!(full.dsa.is_some() == k31, "oracle checkpoint family differs");
     let cfg = super::super::admission::prefix(&full, 4)?;
-    use cuteafd_loader::families::kimi_k3::config::KimiAttention;
+    use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention;
     // Attention geometry and DSA semantics are global checkpoint fields.
     // Actual layers 0..3 span every attention class (three KDA, one DSA).
     for kind in &full.attention { ensure!(cfg.attention.contains(kind), "uncovered attention class: {kind:?}"); }
@@ -302,10 +302,10 @@ fn with_engine(k31: bool, view: cuteafd_loader::plan::checkpoint::CoreView,
             super::super::startup::Options { media: None,
                 role: super::super::startup::Role::Golden { skip_routed_experts: true },
                 expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
-                devices: [0, 1], attention: Some(cuteafd_loader::placement::AttentionPlacement::Context),
-                native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Auto,
+                devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
+                native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Auto,
                 rows: 256, waves: 1, prefill_rows: Some(256), slots: 4, marks: 0, max_context: CONTEXT,
-                context: cuteafd_loader::placement::planner::Context::pinned(CONTEXT as u64), pool_tokens: Some(4 * CONTEXT as u64),
+                context: cuteafd_loader_placement::placement::planner::Context::pinned(CONTEXT as u64), pool_tokens: Some(4 * CONTEXT as u64),
                 graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 8, decode_rows: 64, prefix: None,
                 prove_serve_admission: false,
             })?;

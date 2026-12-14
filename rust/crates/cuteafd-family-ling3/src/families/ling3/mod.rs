@@ -6,7 +6,7 @@
 //! (`qwen::scheduler`), the multi-wave prefill pipeline (`prefill_pipeline`),
 //! the prefix cache (`PrefixFamily`), device memory owners, the shared expert
 //! owners and Spark exchange, and the loader's config, cache geometry,
-//! placement owners, target arena and step planes (`cuteafd_loader::families::ling3`).
+//! placement owners, target arena and step planes (`cuteafd_loader_ling3::families::ling3`).
 //! Stages: launch options, RoPE operands, program naming, the scheduler seam
 //! and KDA/MLA state and prefix owners; then the device execution (weights,
 //! workspaces, layers, routed experts, head); then the static step plan with

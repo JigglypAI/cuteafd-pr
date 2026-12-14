@@ -483,7 +483,7 @@ mod tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_core::memory_layout::{Category, Tag};
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
 
     fn rows(device: Device<'_>) -> Result<RoutedRows<'_>> {
         let allocation = |bytes| Allocation::new(device, bytes, Tag::workspace("minimax/test/routed")).map(Rc::new);
@@ -495,9 +495,9 @@ mod tests {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 0 };
-        let cfg = cuteafd_loader::families::minimax_m3::MiniMaxM3Config::from_hf(
+        let cfg = cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config::from_hf(
             &serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?)?;
-        let layout = cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(&cfg, 0, 1)?;
+        let layout = cuteafd_loader_minimax_m3::families::minimax_m3::execution::HeadsLayout::new(&cfg, 0, 1)?;
         let gate_bytes = layout.buffers().into_iter().find(|(name, _)| *name == "gate")
             .context("Heads gate scratch missing")?.1;
         let scratch = Rc::new(Allocation::new(device, usize::try_from(gate_bytes)?,

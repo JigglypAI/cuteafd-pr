@@ -5,7 +5,8 @@
 //! The output is the harness fixture consumed by
 //! `benchmarks/benchmark_mixed_trellis.py --compact-fixture`.
 use anyhow::{Context, Result};
-use cuteafd_loader::{read_expert_catalog, V41Exl3Layer};
+use cuteafd_loader::read_expert_catalog;
+use cuteafd_loader_placement::V41Exl3Layer;
 use serde_json::json;
 use std::path::Path;
 

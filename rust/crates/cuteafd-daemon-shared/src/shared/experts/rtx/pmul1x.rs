@@ -98,7 +98,7 @@ impl<'a> PmulRank<'a> {
             .map(|w| w.unit_limit())
             .max()
             .context("empty PMUL1x rank")?;
-        let buffers = cuteafd_loader::families::kimi_k3::pmul::RtxBuffers::new(
+        let buffers = cuteafd_loader_kimi_k3::families::kimi_k3::pmul::RtxBuffers::new(
             unit_limit,
             unit_rows,
             decode_rows,

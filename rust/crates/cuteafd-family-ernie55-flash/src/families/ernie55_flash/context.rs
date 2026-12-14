@@ -9,7 +9,7 @@ use crate::shared::peer_split::PeerExchange;
 use anyhow::{Context, Result, ensure};
 use crate::shared::bms_seal::PrefillSealer;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, peer_exchange::PeerPlane};
-use cuteafd_loader::families::ernie55_flash::execution::PairTransportAdmission;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::PairTransportAdmission;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 

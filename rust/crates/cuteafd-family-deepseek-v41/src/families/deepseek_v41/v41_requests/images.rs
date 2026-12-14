@@ -1,6 +1,6 @@
 //! Request-owned image layout and lazily prepared complete embedding spans.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{V41ImageSpan, V41_MAX_IMAGES};
+use cuteafd_loader_io::{V41ImageSpan, V41_MAX_IMAGES};
 use std::borrow::Cow;
 
 const ROW_BYTES: usize = 5120 * 2;

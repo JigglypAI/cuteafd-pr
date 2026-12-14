@@ -4,7 +4,8 @@
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{media::{ImageFamily, MistralSpanExpander, ProcessorConfig}, plan::MediaMode};
+use cuteafd_loader_io::{media::ImageFamily, media::MistralSpanExpander, media::ProcessorConfig};
+use cuteafd_loader_plan::plan::MediaMode;
 use std::sync::Arc;
 
 pub use crate::shared::vision::encoder::{failure, Encoder};
@@ -40,7 +41,7 @@ impl ReadyVision {
         let expander = MistralSpanExpander { image: markers.image, row_break: markers.row_break, end: markers.end,
             merge: processor.merge, vocabulary };
         let width = crate::shared::vision::mistral::LM_HIDDEN;
-        let host = cuteafd_loader::formats::mapped_preload::host_memory()?;
+        let host = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
         let cache_bytes = usize::try_from(cache_bytes.unwrap_or((8u64 << 30).min(host.0 / 20)))?;
         let prefix = prefix.clone();
         if let Some(remote) = remote {
@@ -89,7 +90,7 @@ impl ReadyVision {
                 cuteafd_core::serving_capacity::DeviceMemory { device: gpu as u32,
                     total_bytes: total as u64, baseline_free_bytes: free as u64 },
                 &[cuteafd_core::serving_capacity::MemoryReservation { name: "vision.resident_weights_scratch".into(),
-                    bytes: admitted }], cuteafd_loader::placement::reserve::gpu("glm5"))?;
+                    bytes: admitted }], cuteafd_loader_placement::placement::reserve::gpu("glm5"))?;
             // The LM recipe charges this tower explicitly after its early allocation.
             Ok(crate::shared::vision::EncoderService::start_coordinator(&args.snapshot, Some((spec, admitted)), args.native_lib.clone(), gpu, None, crate::shared::gpu_turn::paired_turn(args.split_device.is_some()))?)
         })();
@@ -182,10 +183,10 @@ mod tests {
     #[test]
     fn row_marker_features_bind_native_spans_and_chunk_boundaries() {
         use cuteafd_api::openai::probe::{Probe, ProbeSpec, ProbeMedia, ProbeFixture, ProbeImageUrl};
-        use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+        use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
         use sha2::{Digest, Sha256};
         let tokens = vec![1, 5, 5, 6, 5, 5, 7, 2];
-        let image = Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]), processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
+        let image = Arc::new(PreparedImage { key: ImageKey([7; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]), processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h: 4, w: 4 },
             rgb8: Arc::from(vec![0; 4 * 4 * 14 * 14 * 3]), pixels:cuteafd_core::media::ImagePixels::full(56,56), tokens: 6 });
         let probe = Probe::new(ProbeSpec { cold: true, no_speculation: true, score_from: Some(7),
             prompt_ids: Some(tokens.clone()), media: vec![ProbeMedia { start: 1, len: 6, kind: "image".into(),

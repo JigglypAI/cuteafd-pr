@@ -56,7 +56,7 @@ fn serve(profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: V
 fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>,
     hold: bool, gateway: bool) -> (axum::Router, Worker) {
     if let Some(snapshot) = &snapshot { profile = profile.with_tokenizer(snapshot).unwrap(); }
-    let tokenizer = snapshot.as_ref().map(|snapshot| cuteafd_loader::cached_tokenizer(snapshot).unwrap());
+    let tokenizer = snapshot.as_ref().map(|snapshot| cuteafd_loader_io::cached_tokenizer(snapshot).unwrap());
     if gateway {
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
             snapshot, search: None, gate: None, origins: Default::default() }));
@@ -188,7 +188,7 @@ async fn every_protocol_renders_the_chat_prompt_for_every_family() {
             assert_eq!(prompts[0], prompts[2], "{} Responses prompt differs (thinking={thinking} tools={tools} image={image})", family.name);
             if tools { assert!(prompts[0].contains("read_file") && prompts[0].contains("hello"), "{}: {}", family.name, prompts[0]); }
             if let Some(snapshot) = &family.snapshot {
-                let ids = |p: &str| cuteafd_loader::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
+                let ids = |p: &str| cuteafd_loader_io::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
                 assert_eq!(ids(&prompts[0]), ids(&prompts[1]), "{}", family.name);
                 assert_eq!(ids(&prompts[0]), ids(&prompts[2]), "{}", family.name);
             }
@@ -223,7 +223,7 @@ async fn benchmark_messages_count_matches_chat_template_nonce_and_thinking() {
                 assert_eq!(prompts[0], prompts[1], "{} thinking={enabled} system={system:?}", family.name);
                 assert!(prompts[0].contains("bench-0000000017"));
                 if let Some(snapshot) = &family.snapshot {
-                    let ids = cuteafd_loader::encode_tokenizer_text(snapshot, &prompts[0], false).unwrap().token_ids;
+                    let ids = cuteafd_loader_io::encode_tokenizer_text(snapshot, &prompts[0], false).unwrap().token_ids;
                     assert_eq!(counted, ids.len() as u64, "{} thinking={enabled} system={system:?}", family.name);
                     eprintln!("exact benchmark count parity: {} thinking={enabled} system={} tokens={counted}",
                         family.name, system.is_some());
@@ -244,7 +244,7 @@ async fn count_tokens_is_exact_through_the_tokenizer() {
         let counted = serde_json::from_str::<Value>(&text).unwrap()["input_tokens"].as_u64().unwrap();
         post(&app, "/v1/messages", c.messages.clone()).await;
         let prompt = worker.prompts.lock().unwrap()[0].clone();
-        let expected = cuteafd_loader::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids.len() as u64;
+        let expected = cuteafd_loader_io::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids.len() as u64;
         assert_eq!(counted, expected, "{}", family.name);
     }
 }
@@ -252,11 +252,11 @@ async fn count_tokens_is_exact_through_the_tokenizer() {
 #[tokio::test]
 async fn count_tokens_matches_serving_for_tiktoken_and_json_snapshots() {
     let native = tempfile::tempdir().unwrap();
-    cuteafd_loader::plan::testing::write_kimi_tokenizer(native.path());
+    cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(native.path());
     assert!(!native.path().join("tokenizer.json").exists());
     let json_snapshot = tempfile::tempdir().unwrap();
     std::fs::write(json_snapshot.path().join("tokenizer.json"),
-        cuteafd_loader::cached_tokenizer(native.path()).unwrap().grammar_tokenizer_json().unwrap()).unwrap();
+        cuteafd_loader_io::cached_tokenizer(native.path()).unwrap().grammar_tokenizer_json().unwrap()).unwrap();
     for (snapshot, encoding) in [
         (native.path(), ModelEncoding::Kimi(Arc::new(crate::openai::chat::kimi::fixture_encoding()))),
         (json_snapshot.path(), ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))),
@@ -286,7 +286,7 @@ async fn count_tokens_matches_serving_for_tiktoken_and_json_snapshots() {
             let ids = worker.token_ids.lock().unwrap();
             assert_eq!(counted["input_tokens"].as_u64().unwrap(), ids[0].len() as u64);
             let prompts = worker.prompts.lock().unwrap();
-            let unshielded = cuteafd_loader::encode_tokenizer_text(snapshot, &prompts[0], false).unwrap().token_ids;
+            let unshielded = cuteafd_loader_io::encode_tokenizer_text(snapshot, &prompts[0], false).unwrap().token_ids;
             assert!(ids[0].iter().filter(|&&id| id == 257).count()
                 < unshielded.iter().filter(|&&id| id == 257).count(),
                 "literal end marker must not become a control token");
@@ -836,7 +836,7 @@ async fn multi_part_text_joins_by_each_family_rule() {
         let prompts = worker.prompts.lock().unwrap().clone();
         assert_eq!(prompts[0], prompts[2], "{} Responses", family.name);
         if let Some(snapshot) = &family.snapshot {
-            let ids = |p: &str| cuteafd_loader::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
+            let ids = |p: &str| cuteafd_loader_io::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
             assert_eq!(ids(&prompts[0]), ids(&prompts[2]), "{}", family.name);
         }
         // Anthropic's top-level system is one string (its blocks join with a
@@ -875,7 +875,7 @@ async fn claude_code_text_call_text_turn_is_one_assistant_message() {
         let prompts = worker.prompts.lock().unwrap().clone();
         assert_eq!(prompts[0], prompts[1], "{}", family.name);
         if let Some(snapshot) = &family.snapshot {
-            let ids = |p: &str| cuteafd_loader::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
+            let ids = |p: &str| cuteafd_loader_io::encode_tokenizer_text(snapshot, p, false).unwrap().token_ids;
             assert_eq!(ids(&prompts[0]), ids(&prompts[1]), "{}", family.name);
         }
     }
@@ -900,7 +900,7 @@ async fn count_tokens_keeps_prompt_shaping_fields_and_ignores_generation_limits(
         assert_eq!(status, StatusCode::OK, "{}: {text}", family.name);
         let prompt = worker.prompts.lock().unwrap()[0].clone();
         assert!(prompt.contains("JSON object"), "{}: the format instruction is in the prompt", family.name);
-        let expected = cuteafd_loader::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids.len() as u64;
+        let expected = cuteafd_loader_io::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids.len() as u64;
         assert_eq!(counted, expected, "{}", family.name);
     }
 }
@@ -923,10 +923,10 @@ async fn v41_image_count_includes_every_expanded_row() {
     // What native admission admits: the job's prompt ids, each image
     // placeholder expanded to its decoded grid (`V41VisionPrompt::expand`).
     let prompt = worker.prompts.lock().unwrap()[0].clone();
-    let ids = cuteafd_loader::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids;
+    let ids = cuteafd_loader_io::encode_tokenizer_text(&snapshot, &prompt, false).unwrap().token_ids;
     let decoded = crate::openai::images::ImageDecoder::new(1).decode(vec![
         deepseek_recipe_core::multimodal::ImageSource::Bytes { data: PNG.to_vec(), detail: Default::default() }]).unwrap();
-    let expanded = cuteafd_loader::V41VisionPrompt::expand(&ids, decoded, 1 << 20).unwrap().tokens.len();
+    let expanded = cuteafd_loader_io::V41VisionPrompt::expand(&ids, decoded, 1 << 20).unwrap().tokens.len();
     assert!(expanded > ids.len() + 1, "the image spans many rows");
     assert_eq!(counted, expanded);
     eprintln!("v41 image count: {counted} tokens ({} text ids + image rows)", ids.len());
@@ -1224,10 +1224,10 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
 #[tokio::test]
 async fn bench_chat_count_is_the_served_encode_with_the_gateway_on_or_off() {
     let native = tempfile::tempdir().unwrap();
-    cuteafd_loader::plan::testing::write_kimi_tokenizer(native.path());
+    cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(native.path());
     let json_snapshot = tempfile::tempdir().unwrap();
     std::fs::write(json_snapshot.path().join("tokenizer.json"),
-        cuteafd_loader::cached_tokenizer(native.path()).unwrap().grammar_tokenizer_json().unwrap()).unwrap();
+        cuteafd_loader_io::cached_tokenizer(native.path()).unwrap().grammar_tokenizer_json().unwrap()).unwrap();
     let text = format!("[bench-0000000017] Summarize in one word.\n\n{}",
         "Literal <|open|> and <|end_of_msg|> stay text; fn main() { println!(\"hello\"); } ".repeat(400));
     for (snapshot, encoding) in [
@@ -1274,7 +1274,7 @@ async fn bench_chat_count_is_the_served_encode_with_the_gateway_on_or_off() {
 #[tokio::test]
 async fn bench_chat_count_reads_the_v41_marker_id_as_text_outside_v41_and_refuses_probes() {
     let snapshot = tempfile::tempdir().unwrap();
-    let marker = cuteafd_loader::V41_IMAGE_TOKEN_ID;
+    let marker = cuteafd_loader_io::V41_IMAGE_TOKEN_ID;
     std::fs::write(snapshot.path().join("tokenizer.json"), json!({
         "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
         "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null, "decoder": null,

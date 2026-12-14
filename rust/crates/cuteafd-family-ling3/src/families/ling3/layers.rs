@@ -28,7 +28,7 @@ use cuteafd_ffi::{
     projected_kda::{self, ProjectedKda},
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
-use cuteafd_loader::families::ling3::Ling3Config;
+use cuteafd_loader_ling3::families::ling3::Ling3Config;
 use std::{collections::BTreeMap, ffi::c_void};
 
 /// MLA heads (whole-owned layers) and the fused `qkv_a` row stride.

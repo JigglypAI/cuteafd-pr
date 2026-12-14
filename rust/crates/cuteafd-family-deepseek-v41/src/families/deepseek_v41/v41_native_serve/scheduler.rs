@@ -34,7 +34,7 @@ pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
     let image_keys = super::prefix::media_keys(tokens, &[])?;
     let mut request = Active { constraint: None, ticket: console::Ticket::new(id, 0, None), lease,
         job: NativeRequest { prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
-        decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?, anchor,
+        decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?, anchor,
         generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
         tokens: tokens.to_vec(), image_keys, next_after_commit: None,
         reserve: KvReserve::new(cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 4).unwrap(), UNIT_TOKENS)
@@ -74,7 +74,7 @@ pub(super) struct Active<'a> {
     ticket: console::Ticket,
     lease: CacheLease,
     job: NativeRequest,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     anchor: u32,
     generated: usize,
     buffered: usize,
@@ -739,7 +739,7 @@ pub(super) struct Waiting<'a> {
     images: bool,
     ticket: console::Ticket,
     constraint: Option<crate::shared::constraints::State<'a>>,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    decoder: cuteafd_loader_io::StreamingTokenDecoder,
     /// Scores of a packed group this prompt joined (it then needs no call).
     packed: Option<Result<RetainedScores>>,
     /// Its KV reservation's bounds; it joins the running requests with them.
@@ -968,7 +968,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact {
-        let manifest = cuteafd_loader::placement::families::deepseek_v41::owners::native_manifest(
+        let manifest = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::native_manifest(
             &args.native_lib, "V41_FP8_AOT.json")?;
         ensure!(native_coordinator_exact_cap(&manifest)? == NATIVE_COORDINATOR_EXACT_CAP,
             "native coordinator exact cap differs from validated inventory");
@@ -1281,7 +1281,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         prefix_waiters.extend(next_wave);
         stall::mark(stall::Phase::Admission, active.iter().flatten().count() + admitted.len());
         while let Some((prepared, id, lease, slot, image_keys, hit, restore)) = admitted.pop_front() {
-            let lane = cuteafd_loader::plan::decode_lanes::assign(loads, lanes);
+            let lane = cuteafd_loader_plan::plan::decode_lanes::assign(loads, lanes);
             let events = prepared.job.events.clone();
             let admission::Prepared { job, prompt, images } = prepared;
             let mut ticket = console::Ticket::new(id, lane as u8, job.usage.clone());
@@ -1295,7 +1295,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     .map_err(cuteafd_api::openai::NativeFailure::from_admission_error)?;
                 // Nothing dispatched yet: the failure branch below only releases.
                 ensure!(!job.events.is_closed(), ClientGone);
-                let decoder = cuteafd_loader::streaming_token_decoder(&args.snapshot, false)?;
+                let decoder = cuteafd_loader_io::streaming_token_decoder(&args.snapshot, false)?;
                 job.events.send(Ok(InferenceChunk::Ready {
                     system_fingerprint: Some(if draft.is_some() { "cuteafd-native-fp4-kv-dspark" }
                         else { "cuteafd-native-fp4-kv" }.into()),
@@ -2382,7 +2382,7 @@ fn start_admission_lookahead(requests: &mut Requests<'_>, lease: CacheLease, pro
     let replay_end = requests.cache().committed_end(lease).map_or(0, |end| end as usize);
     let result = requests.start_lookahead(lease, prompt, |start| {
         if start >= replay_end && prompt.len() - start <= shape.rows {
-            Ok(cuteafd_loader::TableUnitPlan::new(vec![prompt.len() as u64], 1))
+            Ok(cuteafd_loader_io::TableUnitPlan::new(vec![prompt.len() as u64], 1))
         } else { super::prefill_target::prompt_units(start, replay_end, prompt.len(), shape.rows, shape.waves) }
     });
     if let Err(error) = result { tracing::warn!(%error, "Engram look-ahead not started; rows load on demand"); }
@@ -3182,7 +3182,7 @@ mod sampling_tests {
 
     #[test]
     fn packing_group_matches_boot_sized_suffix_arena_through_c64() {
-        use cuteafd_loader::placement::families::deepseek_v41::owners::packed_suffix_rows;
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::packed_suffix_rows;
         for concurrency in [16, 33, 64] {
             let limits = packing_limits(crate::shared::prefill_packing::PackingMode::Unrestricted,
                 4096, 1048576, None, NATIVE_COORDINATOR_EXACT_CAP);
@@ -3887,7 +3887,7 @@ mod sampling_tests {
                 ticket: console::Ticket::new(id, 0, None),
                 lease: CacheLease::unbound_for_test(id as usize),
                 job,
-                decoder: cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap(),
+                decoder: cuteafd_loader_io::streaming_token_decoder(dir.path(), false).unwrap(),
                 anchor: 0, generated, buffered: 0, finished: false, cacheable: false, failed: false,
                 tokens: Vec::new(), image_keys: super::super::prefix::media_keys(&[], &[]).unwrap(),
                 next_after_commit: None,
@@ -4493,7 +4493,7 @@ mod loop_abort_tests {
             ticket: console::Ticket::new(1, 0, None),
             lease: CacheLease::unbound_for_test(0),
             job,
-            decoder: cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap(),
+            decoder: cuteafd_loader_io::streaming_token_decoder(dir.path(), false).unwrap(),
             anchor: 0, generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
             tokens: Vec::new(), image_keys: super::super::prefix::media_keys(&[], &[]).unwrap(),
             next_after_commit: None,

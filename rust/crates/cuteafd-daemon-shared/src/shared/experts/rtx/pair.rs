@@ -302,7 +302,7 @@ fn run_submission<T>(
     Err(StepFailure::Terminal { cause, drain }.into())
 }
 
-pub use cuteafd_loader::placement::families::glm5::local_physical::PackedRoutes;
+pub use cuteafd_loader_glm5::placement::families::glm5::local_physical::PackedRoutes;
 
 /// Who publishes a layer's canonical routes (and, for a source-only router,
 /// its FP8 K32 wire rows) to the peer.
@@ -332,13 +332,13 @@ impl<'a> Whole<'a> {
     pub fn new(library: &'a NativeLibrary, device: i32,
         backend: Box<dyn RtxExpertLayer + 'a>, hidden: usize, max_rows: usize) -> Result<Self> {
         Self::with_combine(library, device, backend, hidden, max_rows,
-            cuteafd_loader::plan::family::WholeExpertCombine::SumThenRound)
+            cuteafd_loader_plan::plan::family::WholeExpertCombine::SumThenRound)
     }
 
     pub fn with_combine(library: &'a NativeLibrary, device: i32,
         backend: Box<dyn RtxExpertLayer + 'a>, hidden: usize, max_rows: usize,
-        boundary: cuteafd_loader::plan::family::WholeExpertCombine) -> Result<Self> {
-        use cuteafd_loader::plan::family::WholeExpertCombine;
+        boundary: cuteafd_loader_plan::plan::family::WholeExpertCombine) -> Result<Self> {
+        use cuteafd_loader_plan::plan::family::WholeExpertCombine;
         Self::bind(device, backend, hidden, max_rows, |dtype| Ok(match (dtype, boundary) {
             (PartialDtype::Bf16, _) => WholeCombine::Bf16(library.bf16_add()?),
             (PartialDtype::F32, WholeExpertCombine::SumThenRound) => WholeCombine::F32(library.rtx_tp2_combine()?),
@@ -684,7 +684,7 @@ impl<'a> Pair<'a> {
         ensure!(self.active.borrow().iter().all(Option::is_none), "undrained TP2 route diagnostics");
         let storage = (0..self.lanes).map(|_| self.layers.iter().map(|&layer| {
             let hosts = (0..2).map(|rank| self.routes.on(rank, ||
-                HostAllocation::new(self.library, cuteafd_loader::placement::families::glm5::local_physical::route_check_bytes(self.max_rows, self.topk)?, Tag::staging("experts/route-checks")))).collect::<Result<Vec<_>>>()?;
+                HostAllocation::new(self.library, cuteafd_loader_glm5::placement::families::glm5::local_physical::route_check_bytes(self.max_rows, self.topk)?, Tag::staging("experts/route-checks")))).collect::<Result<Vec<_>>>()?;
             Ok((layer, hosts.try_into().map_err(|_| anyhow::anyhow!("two ranks"))?))
         }).collect::<Result<BTreeMap<_, _>>>()).collect::<Result<Vec<_>>>()?;
         *checks = Some(SlotRouteChecks::new(storage, force)?);

@@ -12,7 +12,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::ergo::replies::ErgoPartialPolicy;
+use cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
@@ -222,7 +222,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
+                }, cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3);
                 for (phase, expected) in [(true, prefill), (false, decode)] {
                     let reply = Reply::spark(policy, phase);
                     for rows in [1, 64, 65, 2752, 4096] {
@@ -230,7 +230,7 @@ mod tests {
                         reply.validate_wire(&wire, rows)?;
                         assert_eq!(
                             wire.payload(TOPK, HIDDEN)?.3,
-                            rows * TOPK * cuteafd_loader::families::ergo::replies::PartialFormat::from(expected).row_bytes(HIDDEN)
+                            rows * TOPK * cuteafd_loader_ergo::families::ergo::replies::PartialFormat::from(expected).row_bytes(HIDDEN)
                         );
                         wire.regions[0] = 2;
                         assert!(reply.validate_wire(&wire, rows).is_err());

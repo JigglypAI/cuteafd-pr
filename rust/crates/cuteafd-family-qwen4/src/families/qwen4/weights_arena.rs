@@ -30,9 +30,9 @@ impl<'a> Qwen4Loader<'a> {
             && ranks.iter().map(|(d, _)| d.id).collect::<std::collections::BTreeSet<_>>().len() == ranks.len(),
             "Qwen arena needs distinct devices in one native library");
         let embedding_bytes = if embedding {
-            cuteafd_loader::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint)?
+            cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint)?
         } else { 0 };
-        let layouts = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(
+        let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(
             self.checkpoint, cfg, owners, ranks.len(), mtp,
             resident::Qwen4Representation { fp8_projections: self.fp8_decode, fp8_head }, embedding_bytes)?;
         // Sample every rank and admit all simultaneously live owners before the
@@ -48,7 +48,7 @@ impl<'a> Qwen4Loader<'a> {
             sm120.push(info.compute_capability_major == 12 && info.compute_capability_minor == 0
                 && info.integrated == 0);
             if self.fp8_decode && (owners.contains(&rank) || rank == 0 && mtp) {
-                staging[rank] = cuteafd_loader::shared::dense_read::STEP_BYTES;
+                staging[rank] = cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
             }
         }
         admit_startup(&layouts, &staging, &sm120, &available)?;
@@ -64,7 +64,7 @@ impl<'a> Qwen4Loader<'a> {
     }
 }
 
-fn admit_startup(layouts: &[(usize, cuteafd_loader::serving_capacity::WeightArenaLayout)],
+fn admit_startup(layouts: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)],
     staging: &[usize], sm120: &[bool], available: &[usize]) -> Result<()> {
     ensure!(staging.len() == available.len() && sm120.len() == available.len(),
         "Qwen startup admission rank mismatch");
@@ -87,7 +87,7 @@ fn admit_startup(layouts: &[(usize, cuteafd_loader::serving_capacity::WeightAren
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::serving_capacity::WeightArenaLayout;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
     #[test]
     fn startup_refuses_when_payload_fits_but_backings_and_staging_do_not() -> Result<()> {
@@ -95,7 +95,7 @@ mod tests {
         let mtp = WeightArenaLayout::new("qwen4/mtp/rank0", [("mtp".into(), (1 << 20) + 1)])?;
         let payload = target.payload_bytes() + mtp.payload_bytes();
         let layouts = vec![(0, target), (0, mtp)];
-        let staging = cuteafd_loader::shared::dense_read::STEP_BYTES;
+        let staging = cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
         assert!(payload < 6 << 20);
         assert!(admit_startup(&layouts, &[staging], &[true], &[6 << 20]).is_err());
         assert!(admit_startup(&layouts, &[staging], &[true], &[staging + (6 << 20) - 1]).is_err());
@@ -113,7 +113,7 @@ mod tests {
 /// `single_owner_weights`, compared exactly.
 pub fn retained_backing_bytes(physical: &[i32], model: &Qwen4Weights<'_>,
     embedding: &crate::shared::token_io::TokenEmbedding<'_>) -> Result<u64> {
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, Domain};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Domain};
     let devices = CoordinatorDevices::new(physical)?;
     let mut receipts = model.allocation_receipts(devices)?;
     receipts.extend(embedding.allocation_receipts(devices, "qwen4.embedding")?);
@@ -131,8 +131,8 @@ pub fn retained_backing_bytes(physical: &[i32], model: &Qwen4Weights<'_>,
 /// to the admitted MoE extents. Host placement must never carry an extra device
 /// embedding or an arena that retains the removed embedding suballocation.
 pub fn verify_moe_pinned_core_arenas(physical: &[i32], model: &Qwen4Weights<'_>,
-    admitted: &[cuteafd_loader::placement::planner::Allocation]) -> Result<()> {
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, PhaseOrder};
+    admitted: &[cuteafd_loader_placement::placement::planner::Allocation]) -> Result<()> {
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::PhaseOrder};
     let devices = CoordinatorDevices::new(physical)?;
     let mut census = crate::shared::memory::receipts::Census::default();
     census.owners(model.allocation_receipts(devices)?);
@@ -150,7 +150,7 @@ pub fn verify_moe_pinned_core_arenas(physical: &[i32], model: &Qwen4Weights<'_>,
 
 pub fn probe(library: &NativeLibrary, physical: &[i32], model: &Qwen4Weights<'_>,
     embedding: &crate::shared::token_io::TokenEmbedding<'_>) -> Result<()> {
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, PhaseOrder};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::PhaseOrder};
     let devices = CoordinatorDevices::new(physical)?;
     let mut census = crate::shared::memory::receipts::Census::default();
     census.owners(model.allocation_receipts(devices)?);
@@ -163,10 +163,10 @@ pub fn probe(library: &NativeLibrary, physical: &[i32], model: &Qwen4Weights<'_>
 
 impl Qwen4Weights<'_> {
     pub fn allocation_receipts(&self,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::Lifetime;
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "qwen4.weights",
             Lifetime::RESIDENT, Category::Weights, "coordinator weights");
         for (layer, part) in self.layers.iter().enumerate() {

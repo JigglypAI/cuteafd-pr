@@ -22,13 +22,11 @@ use cuteafd_core::{
 };
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::qwen::HybridAttention;
-use cuteafd_loader::families::qwen3_5::Qwen35Config;
+use cuteafd_loader_io::qwen::HybridAttention;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
 #[cfg(test)]
-use cuteafd_loader::placement::families::qwen3_5::bms_programs;
-use cuteafd_loader::placement::families::qwen3_5::{
-    require_bms_programs, rht128_table_plan, DenseBmsRank,
-};
+use cuteafd_loader_qwen3_5::placement::families::qwen3_5::bms_programs;
+use cuteafd_loader_qwen3_5::{placement::families::qwen3_5::require_bms_programs, placement::families::qwen3_5::rht128_table_plan, placement::families::qwen3_5::DenseBmsRank};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
@@ -478,7 +476,7 @@ impl<'a> DenseBms<'a> {
 // Each dense prefill call enqueues one bounded unit and finishes all local and
 // peer layer issuers before returning. Split logical prefills repeat that call.
 fn check_prefill_extent(rows: usize, slot: i32, slots: usize, plan: &PrefillSealer) -> Result<()> {
-    ensure!((1..=cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS).contains(&rows)
+    ensure!((1..=cuteafd_loader_qwen3_5::placement::families::qwen3_5::PREFILL_ROWS).contains(&rows)
         && usize::try_from(slot).is_ok_and(|slot| slot < slots), "dense Qwen BMS prefill exceeds admitted rows/slot");
     let [before, after] = plan.lists();
     ensure!(before.iter().chain(after).all(|seal| seal.slot == slot), "dense Qwen BMS member slot mismatch");
@@ -497,7 +495,7 @@ fn check_commit_slots(slots: usize, seals: &[BmsSeal]) -> Result<()> {
 mod tests {
     use super::*;
     use cuteafd_core::{GqaBmsKvLayout, PhysicalKvLayout};
-    use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+    use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate, qwen::HybridAttention};
 
     fn qwen38_cfg() -> Qwen35Config {
         let mut attention = Vec::with_capacity(64);
@@ -719,7 +717,7 @@ mod tests {
                         "mode": cuteafd_core::bms_seal_abi(from).2,
                     });
                     cuteafd_ffi::qwen_dense::validate_record_entry(name, &full_entry)?;
-                    let native = cuteafd_loader::placement::families::qwen3_5::NativeProgram {
+                    let native = cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeProgram {
                         name: spec.name,
                         pointers: spec.pointers,
                         scalar_kinds: spec.scalar_kinds,
@@ -728,8 +726,8 @@ mod tests {
                         geometry: spec.geometry,
                     };
                     let op = if from { "bms_seal_from" } else { "bms_seal" };
-                    cuteafd_loader::placement::families::qwen3_5::validate(&cfg, op, 0, layout, &native)?;
-                    cuteafd_loader::placement::families::qwen3_5::validate_abi(op, 0, &native, layout)?;
+                    cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate(&cfg, op, 0, layout, &native)?;
+                    cuteafd_loader_qwen3_5::placement::families::qwen3_5::validate_abi(op, 0, &native, layout)?;
                 }
             }
             // #493 PR 1: rotated `i4mr` reuses base `i4m` sealer cubins via `SealOwner::sealer_suffix`;

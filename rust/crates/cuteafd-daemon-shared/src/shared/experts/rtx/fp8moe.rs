@@ -5,7 +5,7 @@ use crate::shared::experts::fp8::{exact_layout, Fp8Weights, Fp8Layer};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::{Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeWeights};
-use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Slicing};
+use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing};
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use crate::shared::memory::Tag;
 
@@ -31,7 +31,7 @@ fn validate_info(info: &Fp8MoeInfo, tensors: &Fp8ExpertTensors, layers: &[usize]
     Ok(())
 }
 
-fn validate_layers(layers: &[usize], shape: &cuteafd_loader::RoutedExpertShape, rank: usize) -> Result<()> {
+fn validate_layers(layers: &[usize], shape: &cuteafd_loader_io::RoutedExpertShape, rank: usize) -> Result<()> {
     ensure!(rank < 2 && !layers.is_empty() && layers.windows(2).all(|ids| ids[0] < ids[1])
         && layers.iter().all(|&id| (shape.first_layer..shape.layers).contains(&id)),
         "invalid FP8 MoE TP2 rank {rank} or ordered backbone inventory {layers:?}");
@@ -44,7 +44,7 @@ fn validate_installed(layers: &[usize], installed: impl Iterator<Item = usize>) 
     Ok(())
 }
 
-use cuteafd_loader::serving_capacity::fp8moe_tp2_workspace as workspace;
+use cuteafd_loader_placement::serving_capacity::fp8moe_tp2_workspace as workspace;
 
 /// One serialized rank stream shares the package scratch and BF16 output.
 /// Graph owners must be destroyed before this owner, as with NativeTp2.
@@ -98,7 +98,7 @@ impl<'a> Fp8MoeTp2<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn pushed_pair_policy(devices:[Device<'a>;2],tensors:&Fp8ExpertTensors,directory:&Path,
         layers:Vec<usize>,max_rows:usize,budgets:[usize;2],pushed:[Vec<Fp8Layer<'a>>;2],
-        policy:Option<&cuteafd_loader::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
+        policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
         ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
             "invalid pushed FP8 MoE TP2 device pair");
         validate_layers(&layers, tensors.shape(), 0)?;
@@ -115,7 +115,7 @@ impl<'a> Fp8MoeTp2<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn bind_rank(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
-        layers: Vec<usize>, rank: usize, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>, policy:Option<&cuteafd_loader::plan::fp8_prefill::Policy>) -> Result<Self> {
+        layers: Vec<usize>, rank: usize, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>, policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<Self> {
         validate_layers(&layers, tensors.shape(), rank)?;
         let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
         let tensors = &coordinator;
@@ -127,7 +127,7 @@ impl<'a> Fp8MoeTp2<'a> {
             plan.workspace_bytes);
         if pushed.is_none() {
             let layout = crate::shared::experts::weight_layout::layout(device.id, "fp8",
-                cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &layers, 2, rank, plan.slicing)?)?;
+                cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &layers, 2, rank, plan.slicing)?)?;
             crate::shared::experts::weight_layout::admit(&layout, 0, plan.workspace_bytes, budget)?;
         }
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
@@ -160,7 +160,7 @@ impl<'a> Fp8MoeTp2<'a> {
 
     pub fn load_pair_policy(devices:[Device<'a>;2],tensors:&Fp8ExpertTensors,directory:&Path,
         layers:Vec<usize>,max_rows:usize,budgets:[usize;2],
-        policy:Option<&cuteafd_loader::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
+        policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
         ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
             "invalid FP8 MoE TP2 device pair");
         validate_layers(&layers, tensors.shape(), 0)?;
@@ -171,7 +171,7 @@ impl<'a> Fp8MoeTp2<'a> {
         let plans = [Self::plan(tensors, directory, &layers, 0, max_rows)?, Self::plan(tensors, directory, &layers, 1, max_rows)?];
         for rank in 0..2 {
             let layout = crate::shared::experts::weight_layout::layout(devices[rank].id, "fp8",
-                cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &layers, 2, rank, plans[rank].slicing)?)?;
+                cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &layers, 2, rank, plans[rank].slicing)?)?;
             crate::shared::experts::weight_layout::admit(&layout, 0,
                 plans[rank].workspace_bytes, budgets[rank])?;
         }
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn selected_fp8_push_ignores_unselected_bf16_expert_layer() -> Result<()> {
-        use cuteafd_loader::plan::testing::{fp8, t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::t, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let mut weights = Vec::new();
         for layer in 0..2 {
@@ -317,7 +317,7 @@ mod tests {
             }
         }
         write_snapshot(root.path(), &serde_json::json!({}), &weights, None);
-        let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader::RoutedExpertShape {
+        let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader_io::RoutedExpertShape {
             layers: 2, first_layer: 0, experts: 8, topk: 8, hidden: 4096, intermediate: 256,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluClamp10 })?;
         let info = Fp8MoeInfo { hidden: 4096, intermediate: 256, slice: 128, experts: 8, topk: 8,
@@ -339,17 +339,17 @@ mod tests {
 
     #[test]
     fn native_push_refuses_unadmitted_single_expert_plane_padding() -> Result<()> {
-        use cuteafd_loader::plan::testing::{fp8, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::write_snapshot};
         let root = tempfile::tempdir()?;
         let mut weights = Vec::new();
         for (projection, n, k) in [("gate", 256, 4096), ("up", 256, 4096), ("down", 4096, 256)] {
             weights.extend(fp8(&format!("model.layers.0.mlp.experts.0.{projection}_proj"), n, k, None));
         }
         write_snapshot(root.path(), &serde_json::json!({}), &weights, None);
-        let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader::RoutedExpertShape {
+        let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader_io::RoutedExpertShape {
             layers: 1, first_layer: 0, experts: 1, topk: 1, hidden: 4096, intermediate: 256,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped })?;
-        assert_eq!(tensors.scale_region_bytes_with(cuteafd_loader::formats::fp8_experts::Fp8Projection::Gate,
+        assert_eq!(tensors.scale_region_bytes_with(cuteafd_loader_placement::formats::fp8_experts::Fp8Projection::Gate,
             2, 0, Slicing::Blocks(128))?, 128);
         let error = crate::shared::memory::push_fp8::RankPlan::from_tensors(&tensors,
             &[(0, Slicing::Blocks(128))], 2, 0, usize::MAX).err().expect("unaligned scale plane must be refused");
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn sparse_backbone_inventory_preserves_ids_and_rejects_gaps() -> Result<()> {
-        let shape = cuteafd_loader::RoutedExpertShape { layers: 18, first_layer: 3,
+        let shape = cuteafd_loader_io::RoutedExpertShape { layers: 18, first_layer: 3,
             experts: 1, topk: 1, hidden: 256, intermediate: 256, draft_stages: 1, draft_experts: 1,
             activation: cuteafd_core::ExpertActivation::SiluUnclamped };
         let layers = [3, 13, 15];
@@ -381,8 +381,8 @@ mod tests {
 
     #[test]
     fn package_contract_is_geometry_generic_and_rejects_wire_or_wrong_rank() -> Result<()> {
-        use cuteafd_loader::plan::testing::{fp8, mxfp4, nvfp4, write_snapshot};
-        use cuteafd_loader::RoutedExpertShape;
+        use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::mxfp4, plan::testing::nvfp4, plan::testing::write_snapshot};
+        use cuteafd_loader_io::RoutedExpertShape;
         for (format, hidden, intermediate, topk) in [
             (ExpertFormat::Fp8Block128, 4096, 2048, 8),
             (ExpertFormat::Mxfp4, 4096, 1280, 8),
@@ -398,8 +398,8 @@ mod tests {
                 weights.extend(match format {
                     ExpertFormat::Fp8Block128 => fp8(&name, n, k, None),
                     ExpertFormat::Mxfp4 => mxfp4(&name, n, k),
-                    ExpertFormat::Mxfp8 => cuteafd_loader::plan::testing::mxfp8(&name, n, k),
-                    ExpertFormat::Bf16 => vec![cuteafd_loader::plan::testing::t(format!("{name}.weight"), "BF16", &[n,k])],
+                    ExpertFormat::Mxfp8 => cuteafd_loader_placement::plan::testing::mxfp8(&name, n, k),
+                    ExpertFormat::Bf16 => vec![cuteafd_loader_placement::plan::testing::t(format!("{name}.weight"), "BF16", &[n,k])],
                     ExpertFormat::Nvfp4 => nvfp4(&name, n, k),
                 });
             }
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn planner_inventory_matches_runtime_retained_form_scratch() -> Result<()> {
-        use cuteafd_loader::placement::inventory::fp8moe_scratch_bytes;
+        use cuteafd_loader_placement::placement::inventory::fp8moe_scratch_bytes;
         // Measured SM188/170 exports: W8A8 is larger at 1024, auto at 4096.
         let retained = [(1024, 163_779_584), (4096, 734_346_240)];
         let capacities: Vec<_> = retained.iter().map(|&(capacity, scratch)|

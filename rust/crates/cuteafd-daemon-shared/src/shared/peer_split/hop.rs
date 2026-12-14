@@ -1,6 +1,6 @@
 //! The hop primitive (placement P3): one residual move between the two GPUs
 //! at an ownership boundary, sized and placed by the solver's
-//! [`Placement::hops`](cuteafd_loader::placement::Placement).
+//! [`Placement::hops`](cuteafd_loader_placement::placement::Placement).
 //!
 //! A hop has two phases, and the executor queues them where it chooses:
 //! - [`HopLink::send`] queues the push on the source GPU's stream and returns
@@ -22,9 +22,9 @@ use crate::shared::memory::DeviceAllocation;
 use crate::shared::memory::device::{Device, Event, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::placement::{Hop, HopLinkLayout, HopSpec, HopStorage, HOP_SLOTS};
+use cuteafd_loader_placement::{placement::Hop, placement::HopLinkLayout, placement::HopSpec, placement::HopStorage, placement::HOP_SLOTS};
 #[cfg(test)]
-use cuteafd_loader::placement::hop_buffer_bytes;
+use cuteafd_loader_placement::placement::hop_buffer_bytes;
 use std::ffi::c_void;
 use crate::shared::memory::Tag;
 
@@ -177,7 +177,7 @@ impl<'a> HopLink<'a> {
     pub fn new(library: &'a NativeLibrary, ranks: [RankDevice; 2], hops: &[Hop], spec: HopSpec, decode_lane_bytes: usize) -> Result<Self> {
         super::validate_decode_extent(decode_lane_bytes)?;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("residual-hops");
-        ensure!(spec.storage == cuteafd_loader::placement::HopStorage::ReceiveSlots,
+        ensure!(spec.storage == cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
             "HopLink requires receive-slot storage; direct-input hops use the destination's own buffers");
         ensure!(hops.iter().all(|hop| hop.storage == spec.storage), "hop storage differs from spec");
         ensure!(ranks[0].device != ranks[1].device, "a hop moves between two GPUs");
@@ -241,7 +241,7 @@ impl<'a> HopLink<'a> {
 
     /// Serving layer executors borrow the exact same terminal owner as entry
     /// and FFN exchanges; a legacy non-abortable hop cannot be bound to them.
-    pub fn validate_binding(&self, plan: &cuteafd_loader::placement::LayerExecutionPlan,
+    pub fn validate_binding(&self, plan: &cuteafd_loader_placement::placement::LayerExecutionPlan,
         peer: &super::PeerExchange<'_>) -> Result<()> {
         ensure!(self.spec == plan.spec() && self.hops == plan.hops(), "hop storage differs from layer plan");
         let words = [peer.abort_word(0)?.context("rank 0 exchange is not abortable")?,
@@ -366,12 +366,12 @@ fn physical_lane(spec: HopSpec, private: Option<usize>, lane: usize) -> Result<u
 #[cfg(test)]
 mod cuda_tests {
     use super::*;
-    use cuteafd_loader::placement::{plan_hops, FfnMode, LayerMode};
+    use cuteafd_loader_placement::{placement::plan_hops, placement::FfnMode, placement::LayerMode};
 
     #[test]
     fn backing_inventory_matches_individual_admitted_receive_and_control_owners() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::placement::planner::{ComponentKind, Lifetime};
+        use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::Lifetime};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;
@@ -383,7 +383,7 @@ mod cuda_tests {
         let ranks = [RankDevice { device: 0, stream: a.raw }, RankDevice { device: 1, stream: b.raw }];
         let modes = [0, 0, 1, 1].map(|gpu| LayerMode::Whole { gpu, ffn: FfnMode::Split });
         let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 16, rows: 32,
-            lanes: 1, entry_gpu: 0, head_gpu: 1, terminal: cuteafd_loader::placement::TerminalHome::Replicated };
+            lanes: 1, entry_gpu: 0, head_gpu: 1, terminal: cuteafd_loader_placement::placement::TerminalHome::Replicated };
         let hops = plan_hops(&modes, &spec)?;
         let layout = HopLinkLayout::new(&hops, &spec).unwrap();
         let link = HopLink::new(&library, ranks, &hops, spec, 16)?;
@@ -412,11 +412,11 @@ mod cuda_tests {
     fn private_hop_instances_charge_one_lane_and_sum_to_the_admitted_forecast() -> Result<()> {
         let (w0, w1) = (LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner },
             LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner });
-        for lanes in 1..=cuteafd_loader::serving_capacity::prefill_waves::MAX_WAVES {
+        for lanes in 1..=cuteafd_loader_placement::serving_capacity::prefill_waves::MAX_WAVES {
             for modes in [vec![w0, w0], vec![w0, w1], vec![w0, w1, w0, w1, w0, w1]] {
                 let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 16384,
                     rows: 640, lanes, entry_gpu: 0, head_gpu: 0,
-                    terminal: cuteafd_loader::placement::TerminalHome::AttentionOwner };
+                    terminal: cuteafd_loader_placement::placement::TerminalHome::AttentionOwner };
                 let hops = plan_hops(&modes, &spec)?;
                 let admitted = hop_buffer_bytes(&hops, &spec, 2).unwrap();
                 let single = hop_buffer_bytes(&hops, &HopSpec { lanes: 1, ..spec }, 2).unwrap();
@@ -440,7 +440,7 @@ mod cuda_tests {
 
     #[test]
     fn direct_input_binding_rejects_receive_storage_and_wrong_endpoints() -> Result<()> {
-        let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
         let modes: Vec<_> = (0..40).map(|layer| LayerMode::Whole {
             gpu: u8::from(layer >= 20), ffn: FfnMode::Owner,
         }).collect();
@@ -462,7 +462,7 @@ mod cuda_tests {
 
     #[test]
     fn direct_input_extent_always_enforces_admitted_geometry() -> Result<()> {
-        let spec = cuteafd_loader::placement::families::deepseek_v41::execution_hops(2);
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
         let row_bytes = usize::try_from(spec.row_bytes)?;
         for rows in [1, spec.rows as usize] {
             validate_direct_input_extent(spec, [rows * 40960, rows * 16])?;
@@ -483,7 +483,7 @@ mod cuda_tests {
         // SAFETY: every CUDA owner below is dropped before the library.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let (w0, w1) = (LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }, LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner });
-        let spec = HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 4 * 64 * 2, rows: 32, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader::placement::TerminalHome::AttentionOwner };
+        let spec = HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots, row_bytes: 4 * 64 * 2, rows: 32, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader_placement::placement::TerminalHome::AttentionOwner };
         let hops = plan_hops(&[w0, w0, w1, w1], &spec).unwrap();
         assert_eq!(hops.len(), 2);
         library.cuda_set_device(0)?;
@@ -521,7 +521,7 @@ mod cuda_tests {
             let large = HopLinkLayout::new(&hops, &large_spec).unwrap();
             for rank in 0..2 {
                 let bytes = large.receive[rank][0];
-                let expected = cuteafd_loader::placement::planner::sm120_request_backing(bytes)?;
+                let expected = cuteafd_loader_placement::placement::planner::sm120_request_backing(bytes)?;
                 on_device(&library, rank as i32, || {
                     let warm = DeviceAllocation::new(&library, bytes as usize, crate::shared::memory::TEST)?;
                     drop(warm);

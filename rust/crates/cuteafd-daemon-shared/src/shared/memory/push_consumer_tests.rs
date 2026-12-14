@@ -1,11 +1,7 @@
 use super::super::weight_arena::{ArenaLayout, ExpectedCoverage};
 use super::*;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::push_load::{
-    builder::{Builder, Destination, Source},
-    proto::Request,
-    Conn,
-};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, push_load::builder::Source, push_load::proto::Request, push_load::Conn};
 use std::{
     os::fd::AsRawFd,
     sync::atomic::{AtomicUsize, Ordering},
@@ -48,11 +44,8 @@ fn exercise(window: usize, mode: Mode, bytes: usize) -> Result<(usize, f64)> {
         id: 0,
     };
     let dir = tempfile::tempdir()?;
-    use cuteafd_loader::{
-        formats::fp8_experts::{Fp8ExpertTensors, Fp8Projection, Slicing},
-        plan::testing::{fp8, t, write_snapshot},
-        RoutedExpertShape,
-    };
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, plan::testing::fp8, plan::testing::t, plan::testing::write_snapshot};
     use std::os::unix::fs::FileExt;
     // Header-backed TP4 down-column plan: source rows are pitched, destination
     // rows are packed. Compare with the existing mount loader, not Pattern::runs.
@@ -78,7 +71,7 @@ fn exercise(window: usize, mode: Mode, bytes: usize) -> Result<(usize, f64)> {
         None,
     );
     let path = dir.path().join("model-00001-of-00001.safetensors");
-    let metadata = cuteafd_loader::read_safetensors_metadata(&path)?;
+    let metadata = cuteafd_loader_io::read_safetensors_metadata(&path)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -1,11 +1,11 @@
 //! Fixed cold-golden owners, admitted before target/cache/exchange allocation.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
-use cuteafd_loader::{families::minimax_m3::{MiniMaxM3Config, execution::*, weight_layout::CoordinatorWeights},
-    placement::{planner::*, PreparedSparkLink}, plan::Checkpoint};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::*, families::minimax_m3::weight_layout::CoordinatorWeights};
+use cuteafd_loader_placement::{placement::planner::*, placement::PreparedSparkLink, plan::Checkpoint};
 
 fn sync_h2d_bytes(checkpoint: &Checkpoint, weights: &CoordinatorWeights, rows: u32, tokens: u32) -> Result<u64> {
-    use cuteafd_loader::shared::dense_read::{ReadBatch, STEP_BYTES};
+    use cuteafd_loader_placement::{shared::dense_read::ReadBatch, shared::dense_read::STEP_BYTES};
     // One library-wide backing survives DenseLoad::release. The mount source
     // is different storage and is live simultaneously with this copy buffer.
     let mut bytes = (u64::from(tokens) * 256).max(u64::from(rows) * 8).max(16);
@@ -107,11 +107,11 @@ pub fn contract(checkpoint: &Checkpoint, cfg: &MiniMaxM3Config, weights: &Coordi
 
 pub fn admit(contract: &Contract, free: u64, total: u64, host: (u64, u64)) -> Result<Facts> {
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-    let host = cuteafd_loader::placement::families::qwen4::host::HostMemory { total: host.0, available: host.1 };
+    let host = cuteafd_loader_qwen4::placement::families::qwen4::host::HostMemory { total: host.0, available: host.1 };
     let budgets = vec![Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)],
         physical_bytes: total, logical_bytes: policy.gpu_cap_bytes(total),
         baseline: Baseline::Sampled { free, phase: Phase::Load, source: "MiniMax pre-weight CUDA sample after modules".into() },
-        headroom: cuteafd_loader::placement::reserve::gpu("minimax_m3") }, host.budget("MiniMax golden")?];
+        headroom: cuteafd_loader_placement::placement::reserve::gpu("minimax_m3") }, host.budget("MiniMax golden")?];
     let selected = vec![0; contract.variables.len()];
     let facts = contract.facts(&selected, contract.maximum_pages)?;
     let phases = evaluate(&facts, &budgets)?;
@@ -128,17 +128,17 @@ pub fn admit(contract: &Contract, free: u64, total: u64, host: (u64, u64)) -> Re
 /// qualifies (`commands/family.rs`).
 pub mod serve_admission {
     use anyhow::{Context, Result};
-    use cuteafd_loader::families::minimax_m3::admission::{gather, Coordinator, FactsRequest};
-    use cuteafd_loader::placement::families::minimax_m3::{self as shared, AdmittedMiniMax};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::gather, families::minimax_m3::admission::Coordinator, families::minimax_m3::admission::FactsRequest};
+    use cuteafd_loader_minimax_m3::{placement::families::minimax_m3 as shared, placement::families::minimax_m3::AdmittedMiniMax};
 
     /// One GPU's pre-weight sample: (physical total, logical cap, free, code not yet loaded).
     #[derive(Debug, Clone, Copy)]
     pub struct Sample { pub total: u64, pub cap: u64, pub free: u64, pub pending_code: u64 }
 
-    pub fn validate_prefill(shape: cuteafd_loader::placement::planner::PrefillShape)
-        -> std::result::Result<(), cuteafd_loader::families::minimax_m3::admission::Refused> {
+    pub fn validate_prefill(shape: cuteafd_loader_placement::placement::planner::PrefillShape)
+        -> std::result::Result<(), cuteafd_loader_minimax_m3::families::minimax_m3::admission::Refused> {
         if shape.rows == 0 || shape.rows % shared::PAGE_ROWS != 0 || shape.waves == 0 {
-            return Err(cuteafd_loader::families::minimax_m3::admission::Refused {
+            return Err(cuteafd_loader_minimax_m3::families::minimax_m3::admission::Refused {
                 what: format!("MiniMax admitted prefill unit {} rows x {} waves is not positive and 64-row aligned",
                     shape.rows, shape.waves),
                 how: "select a positive multiple-of-64 prefill unit and positive wave count before serving".into(),
@@ -148,14 +148,14 @@ pub mod serve_admission {
     }
 
     pub fn admit(facts: FactsRequest<'_>, samples: &[Sample],
-        onboard: cuteafd_loader::placement::Onboard) -> Result<AdmittedMiniMax> {
+        onboard: cuteafd_loader_placement::placement::Onboard) -> Result<AdmittedMiniMax> {
         Ok(prepare(facts, samples, onboard)?.1)
     }
 
     /// Retain the exact measured facts used to solve; constructors must not
     /// gather again against a different sample or reconstruct selected owners.
     pub fn prepare(mut facts: FactsRequest<'_>, samples: &[Sample],
-        onboard: cuteafd_loader::placement::Onboard)
+        onboard: cuteafd_loader_placement::placement::Onboard)
         -> Result<(shared::MiniMaxInputs, AdmittedMiniMax)> {
         validate_prefill(facts.prefill)?;
         facts.coordinator = Coordinator::Measured {
@@ -163,19 +163,19 @@ pub mod serve_admission {
             loaded_code: samples.iter().map(|s| s.pending_code).collect() };
         let mut inputs = gather(&facts).map_err(|refused| anyhow::anyhow!("{}; {}", refused.what, refused.how))?;
         if !facts.spark_rank_bytes.is_empty() {
-            cuteafd_loader::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets, &facts.spark_rank_bytes)?;
+            cuteafd_loader_placement::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets, &facts.spark_rank_bytes)?;
         }
         let request = shared::request(inputs.context, facts.pool_tokens, onboard, facts.prefill,
-            cuteafd_loader::placement::planner::Operation::Serving, inputs.resident_weight_limit, facts.replies);
+            cuteafd_loader_placement::placement::planner::Operation::Serving, inputs.resident_weight_limit, facts.replies);
         let admitted = inputs.admit_serving(request).context("MiniMax serving admission")?;
-        cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "minimax_m3");
+        cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "minimax_m3");
         Ok((inputs, admitted))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use cuteafd_loader::placement::planner::PrefillShape;
+        use cuteafd_loader_placement::placement::planner::PrefillShape;
 
         #[test]
         fn non_aligned_units_have_a_typed_refusal_before_serving() -> Result<()> {
@@ -198,13 +198,13 @@ mod tests {
     use super::*;
     use crate::shared::memory::receipts::Inventory;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::serving_capacity::WeightArenaLayout;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
     #[test]
     fn explicit_heads_serve_admission_validates_shape_before_programs() -> Result<()> {
-        use cuteafd_loader::families::minimax_m3::admission::{Coordinator, FactsRequest};
-        use cuteafd_loader::placement::{AttentionPlacement, CoordinatorCard, Onboard, ResidentWeights};
-        use cuteafd_loader::placement::families::minimax_m3::ServingRefusal;
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::Coordinator, families::minimax_m3::admission::FactsRequest};
+        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::CoordinatorCard, placement::Onboard, placement::ResidentWeights};
+        use cuteafd_loader_minimax_m3::placement::families::minimax_m3::ServingRefusal;
         let mut config: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?;
         config.as_object_mut().unwrap().remove("vision_config");
@@ -251,12 +251,12 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_snapshot(dir.path(), &config, &headers, None);
+        cuteafd_loader_placement::plan::testing::write_snapshot(dir.path(), &config, &headers, None);
         let checkpoint = Checkpoint::open(dir.path())?;
-        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), cuteafd_loader_minimax_m3::FAMILIES)?;
         let manifest_path = dir.path().join("PROGRAMS.json");
         let manifest = std::sync::Arc::new(serde_json::json!({"programs":[]}));
-        let request = |rows| FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+        let request = |rows| FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: cuteafd_loader_plan::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
             manifest_path: &manifest_path, manifest: manifest.clone(),
             coordinator: Coordinator::Planned { cards: vec![CoordinatorCard {
                 physical_bytes: 96 << 30, logical_bytes: 96 << 30 }; 2] },
@@ -267,7 +267,7 @@ mod tests {
             replies: Default::default(), head: serving::BlasHead::Gemm,
             decode_graphs: true, expert_usage: false, resident_weight_limit: ResidentWeights(80 << 30) };
         let error = serve_admission::admit(request(65), &[], Onboard::Layers(0)).unwrap_err();
-        let refused = error.downcast_ref::<cuteafd_loader::families::minimax_m3::admission::Refused>()
+        let refused = error.downcast_ref::<cuteafd_loader_minimax_m3::families::minimax_m3::admission::Refused>()
             .expect("prefill alignment must fail before measured-device facts or heads admission");
         assert!(refused.what.contains("64-row aligned"));
         assert!(error.downcast_ref::<ServingRefusal>().is_none());
@@ -300,7 +300,7 @@ mod tests {
     fn installed_minimax_cold_contract_admits_before_allocation() -> Result<()> {
         use crate::shared::{memory::device::{Allocation as DeviceAllocation, Device}, placement::spark_rings};
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress, SparkReplyFormat};
-        use cuteafd_loader::placement::{SparkEndpointOwners, SparkIntakeCandidates};
+        use cuteafd_loader_placement::{placement::SparkEndpointOwners, placement::SparkIntakeCandidates};
         use cuteafd_transport::TcpTransportConfig;
         let snapshot = std::path::Path::new("/mnt/sparknest/hf-home/hub/models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e");
         let checkpoint = Checkpoint::open(snapshot)?;
@@ -327,15 +327,15 @@ mod tests {
         impl Recipe for Prepared {
             fn prepare(&self, _: &Request) -> std::result::Result<Contract, Refusal> { Ok(self.0.clone()) }
         }
-        let request = Request { context: cuteafd_loader::placement::planner::Context::pinned(u64::from(tokens)),
+        let request = Request { context: cuteafd_loader_placement::placement::planner::Context::pinned(u64::from(tokens)),
             pool: Pin::Exact(u64::from(tokens.div_ceil(64)) * 64), onboard: Pin::Exact(0),
             prefill: Pin::Exact(decision.prefill), operation: Operation::Scoring,
             resident_weight_limit: None, spark_reply_formats: Default::default() };
         let budgets = vec![Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)],
             physical_bytes: 96 << 30, logical_bytes: 96 << 30,
             baseline: Baseline::Sampled { free: 94 << 30, phase: Phase::Load, source: "CPU fixture".into() },
-            headroom: cuteafd_loader::placement::reserve::gpu("minimax_m3") },
-            cuteafd_loader::placement::families::qwen4::host::HostMemory {
+            headroom: cuteafd_loader_placement::placement::reserve::gpu("minimax_m3") },
+            cuteafd_loader_qwen4::placement::families::qwen4::host::HostMemory {
                 total: 192 << 30, available: 160 << 30 }.budget("MiniMax CPU fixture")?];
         let resolved = solve(request, budgets, &Prepared(contract.clone()))?;
         assert_eq!(resolved.decisions.prefill, decision.prefill);
@@ -346,17 +346,17 @@ mod tests {
         for id in ["residual", "sync-h2d", "head.download", "head.host-logits", "unit.0.residual"] {
             assert!(admitted.allocations.iter().any(|owner| owner.id == id), "missing admitted {id}");
         }
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot,
-            cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-        let exports = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
-        let executions = cuteafd_loader::plan::spark_executions::admit_family("minimax_m3", &exports,
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?;
+        let exports = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
+        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("minimax_m3", &exports,
             None, u64::from(rows), waves as u64)?;
         let model = cuteafd_transport::worker_selection::ModelAdmission::for_clients(
             ExpertGeometry::MINIMAX_M3, endpoint, spark_rings(TcpTransportConfig::default().max_frame_bytes)?,
             1, executions)?;
         crate::shared::placement::SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3,
-            Some(&catalog), &cuteafd_loader::placement::SparkWorkingSet {
+            Some(&catalog), &cuteafd_loader_placement::placement::SparkWorkingSet {
                 rtx_layers: vec![], spark_layers: (3..cfg.layers).collect(), spark_ranks: 4, prefill_lanes: 1 },
             4, model, None)?;
         let fixture = Fixture::build_for_tests()?;
@@ -412,7 +412,7 @@ mod tests {
         }).collect::<Vec<_>>();
         assert_eq!(added, (0..4).map(|rank| (format!("spark.intake.rank.{rank}.storage.tail"),
             (2 << 20) - 4096)).collect::<Vec<_>>());
-        let serving_links = cuteafd_loader::placement::families::minimax_m3::spark_link(0, 4,
+        let serving_links = cuteafd_loader_minimax_m3::placement::families::minimax_m3::spark_link(0, 4,
             PrefillShape { rows: 1024, waves: 3 }, Default::default(), cuteafd_core::SparkIngress::Bf16)?;
         let mut serving = serving_links[0].components(maximum)?;
         fixed_request_tails(&mut serving, maximum, &[])?;
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn sync_upload_owner_takes_maximum_not_sum_or_mount_floor() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_snapshot(dir.path(), &serde_json::json!({"model_type":"fixture"}),
+        cuteafd_loader_placement::plan::testing::write_snapshot(dir.path(), &serde_json::json!({"model_type":"fixture"}),
             &[("weight".into(), "BF16", vec![64, 128])], None);
         let checkpoint = Checkpoint::open(dir.path())?;
         let weights = CoordinatorWeights { rank: 0, layers: vec![], projections: vec![],

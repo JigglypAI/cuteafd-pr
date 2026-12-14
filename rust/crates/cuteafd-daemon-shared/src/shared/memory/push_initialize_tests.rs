@@ -1,10 +1,7 @@
 use super::*;
 use crate::shared::memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena};
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::push_load::{
-    builder::{Builder, Destination, Source},
-    native::NativePlanes,
-};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, push_load::builder::Source, push_load::native::NativePlanes};
 
 #[test]
 fn calibrated_vectors_match_mount_operations_and_reject_bad_scalars() -> Result<()> {
@@ -200,7 +197,7 @@ fn device_binding_failures_quarantine_every_post_done_drain() -> Result<()> {
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> {
-    use cuteafd_loader::{V41Exl3Layer, V41Exl3Load, V41Exl3ResidentBuffer};
+    use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Load, V41Exl3ResidentBuffer};
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     let device = Device {
@@ -211,7 +208,7 @@ fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> 
         layer: V41Exl3Layer::Backbone(0),
         world: 1,
         rank: 0,
-        codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
+        codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
         ling_slice: None, intermediate_start: 0,
         experts: 1,
         intermediate: 128,
@@ -433,7 +430,7 @@ fn native_transform_failures_drain_or_quarantine_before_free() -> Result<()> {
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn exlr8_relocated_and_compact_descriptors_match_mount() -> Result<()> {
-    use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
     let device = Device {
@@ -500,11 +497,8 @@ fn exlr8_relocated_and_compact_descriptors_match_mount() -> Result<()> {
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn fp8_header_plans_widen_pad_and_validate_like_mount() -> Result<()> {
-    use cuteafd_loader::{
-        formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Fp8Projection, Slicing},
-        plan::testing::{fp8, nvfp4, write_snapshot},
-        RoutedExpertShape,
-    };
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, plan::testing::fp8, plan::testing::nvfp4, plan::testing::write_snapshot};
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::build()?;
     let library = fixture.load()?;
@@ -646,8 +640,8 @@ fn fp8_header_plans_widen_pad_and_validate_like_mount() -> Result<()> {
             assert_eq!(actual, expected, "nv={nv} rank={rank}");
         }
     }
-    for convention in [cuteafd_loader::formats::fp8_experts::Nvfp4ScaleConvention::Multiplier,
-        cuteafd_loader::formats::fp8_experts::Nvfp4ScaleConvention::Divisor] {
+    for convention in [cuteafd_loader_placement::formats::fp8_experts::Nvfp4ScaleConvention::Multiplier,
+        cuteafd_loader_placement::formats::fp8_experts::Nvfp4ScaleConvention::Divisor] {
         let raw = [f32::from_bits(0x466c4ec5).to_le_bytes(), 1.0f32.to_le_bytes()].concat();
         let arena = delivered(device, &raw, raw.len())?;
         let ready = initialize(arena, &[Layer::Fp8 { widen: vec![], scalars: vec![0..raw.len()],
@@ -663,7 +657,7 @@ fn fp8_header_plans_widen_pad_and_validate_like_mount() -> Result<()> {
             &[Layer::Fp8 {
                 widen: vec![],
                 scalars: vec![0..4],
-                scalar_convention: cuteafd_loader::formats::fp8_experts::Nvfp4ScaleConvention::Multiplier,
+                scalar_convention: cuteafd_loader_placement::formats::fp8_experts::Nvfp4ScaleConvention::Multiplier,
                 inputs: None,
                 expand: vec![],
             }],
@@ -730,11 +724,8 @@ fn reference_mxfp4(raw: &[u8], plane: usize, width: usize, padded: usize, bytes:
 
 #[test]
 fn ungated_ergo_layer_fp8_accepts_two_scales_and_rejects_three() -> Result<()> {
-    use cuteafd_loader::{
-        formats::fp8_experts::{Fp8ExpertTensors, Fp8Projection, Slicing},
-        plan::testing::{ergo_config, t, write_snapshot},
-        RoutedExpertShape,
-    };
+    use cuteafd_loader_io::RoutedExpertShape;
+    use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, plan::testing::ergo_config, plan::testing::t, plan::testing::write_snapshot};
     let ergo_dir = tempfile::tempdir()?;
     let mut cfg = ergo_config();
     cfg["hidden_size"] = 128.into();

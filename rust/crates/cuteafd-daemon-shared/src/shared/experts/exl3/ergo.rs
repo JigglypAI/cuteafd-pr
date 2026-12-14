@@ -17,7 +17,7 @@ use cuteafd_ffi::{
     },
     programs::Programs,
 };
-use cuteafd_loader::families::ergo::replies::ErgoPartialPolicy;
+use cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::{ffi::c_void, ops::Range};
 
@@ -284,7 +284,7 @@ struct ExpertPlanes<T = Buffer> {
 /// The caller supplies views backed by its arena; CPU tests exercise this same
 /// path with logical byte ranges, never a fabricated device allocation.
 fn bind_plane_geometry<T>(
-    layout: &cuteafd_loader::V41Exl3Residency,
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
     mut view: impl FnMut(usize, usize, usize) -> Result<T>,
 ) -> Result<Vec<ExpertPlanes<T>>> {
     ensure!(
@@ -300,7 +300,7 @@ fn bind_plane_geometry<T>(
         "Ergo rank unit map differs from the expert inventory"
     );
     layout.packing_jobs()?;
-    let mut plane = |load: &cuteafd_loader::V41Exl3Load, owner: &str, suffix: &str, bytes: usize| {
+    let mut plane = |load: &cuteafd_loader_placement::V41Exl3Load, owner: &str, suffix: &str, bytes: usize| {
         // The balanced loader retains fixed maximum-width intermediate
         // rotation slots (zero-filled tail); the rank kernel sees only the
         // actual H128-unit width. Trellis and hidden rotations are exact.
@@ -417,7 +417,7 @@ impl<'a> ErgoRank<'a> {
         capacity: usize,
         formats: &[PartialFormat],
     ) -> Result<()> {
-        let native = cuteafd_loader::families::ergo::NativeSparkFormat::Exl3;
+        let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3;
         ensure!(native.supports(world), "{}", native.refusal(world));
         let exported = |name: &str| -> Result<usize> {
             let rows = programs.spec(name)?.capacity_rows as usize;
@@ -785,9 +785,9 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             !weights.is_empty(),
             "Ergo Spark owner lacks resident layers"
         );
-        let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+        let policy = cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(),
-            cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+            cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3,
         );
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
         let reply = Reply::spark(policy, prefill);
@@ -896,7 +896,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         }
         let expected = self.layers[self.layer].weights.layout.layer;
         ensure!(
-            matches!(expected, cuteafd_loader::V41Exl3Layer::Backbone(layer)
+            matches!(expected, cuteafd_loader_placement::V41Exl3Layer::Backbone(layer)
             if layer == request.layer() as usize),
             "Ergo request layer/weight mismatch"
         );
@@ -966,10 +966,9 @@ mod tests {
     use super::*;
     #[test]
     fn single_tier_ergo_exl3_binds_exact_ungated_planes_and_rejects_mismatches() -> Result<()> {
-        use cuteafd_loader::{
-            plan::testing::write_ergo_mc_snapshot, Exl3Codebook, V41Exl3Layer,
-            V41Exl3ResidentBuffer,
-        };
+        use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3ResidentBuffer};
         let dir = tempfile::tempdir()?;
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
@@ -1022,7 +1021,7 @@ mod tests {
             0,
             cuteafd_core::ErgoSparkExl3Mode::Rank,
         )?;
-        let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
+        let rejected = |layout: &cuteafd_loader_placement::V41Exl3Residency| {
             bind_plane_geometry(layout, |_, _, _| Ok(())).is_err()
         };
         layout.ergo_unit_major = false;

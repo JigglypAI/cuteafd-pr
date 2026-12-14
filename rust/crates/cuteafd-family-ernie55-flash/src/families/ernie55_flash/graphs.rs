@@ -305,8 +305,8 @@ fn live_buckets_resolve_qualified_auto_live_and_fail_on_closed() {
 /// on a ladder that adds at most the 48 rung.
 #[test]
 fn every_bucket_mode_resolves_on_the_admitted_census_reserve() -> Result<()> {
-    use cuteafd_loader::{placement::AttentionPlacement,
-        serving_capacity::ernie55_graphs::{ErnieGraphLayout, reserve_policy}};
+    use cuteafd_loader_ernie55_flash::{serving_capacity::ernie55_graphs::ErnieGraphLayout, serving_capacity::ernie55_graphs::reserve_policy};
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     use decode_graph::{DecodeGraphBuckets::{Auto, Off, On}, DecodeGraphState};
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
         for (gpus, sparks) in [(1, 2), (2, 0)] {
@@ -443,7 +443,7 @@ impl<'a> TargetGraphs<'a> {
         Ok(())
     }
 
-    pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved) -> Result<()> {
+    pub fn attach(&self, policy: cuteafd_loader_placement::placement::graph_reserve::Resolved) -> Result<()> {
         // Decode and verify capture on slot 0 only; further slots are eager prefill units.
         ensure!(
             self.limits.slots >= 1 && !self.bank.borrow().cache_attached(),
@@ -773,7 +773,7 @@ mod tests {
         // Key space check derived from the real ERNIE 5.5 Flash config & Section limits:
         // enumerate every valid TP1 K8 key across target buckets + dSpark buckets and verify
         // bucketing shrinks the 64-row unbucketed key space by >10x.
-        let cfg = cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::from_hf(
+        let cfg = cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::from_hf(
             &serde_json::from_str(include_str!(
                 "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
             ))?,
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn decode_keys_follow_the_executor_walk() -> Result<()> {
         use super::super::executor::spark::{SparkExecutor, unit_ffns};
-        let cfg = cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::from_hf(
+        let cfg = cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::from_hf(
             &serde_json::from_str(include_str!(
                 "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
             ))?,

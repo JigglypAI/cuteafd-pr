@@ -107,7 +107,7 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
         for rank in 0..engine.ranks() {
             for layer in 0..engine.weights.layers.len() {
                 let (attention, buffer, _) = engine.kv_layer_on(rank, layer);
-                if attention == cuteafd_loader::families::mimo_v2::MimoAttention::Sliding {
+                if attention == cuteafd_loader_mimo_v2::families::mimo_v2::MimoAttention::Sliding {
                     Device { library: engine.library, id: buffer.device_id }
                         .run(|| engine.library.cuda_zero_bytes(buffer, buffer.bytes))?;
                 }

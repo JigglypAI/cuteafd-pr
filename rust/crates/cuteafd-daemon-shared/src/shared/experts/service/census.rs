@@ -81,7 +81,7 @@ impl Census {
                 method: "native allocation ledger owner delta; payload bytes, excludes driver granularity".into() });
         }
         let verdict = witness_verdict(&self.samples);
-        let planned_context_bytes = cuteafd_loader::placement::ArchContext::for_device(
+        let planned_context_bytes = cuteafd_loader_placement::placement::ArchContext::for_device(
             "sm_121", self.samples.first().map_or(0, |s| s.system_total_bytes)).context_bytes;
         tracing::info!(target: "cuteafd::spark_memory", %verdict, planned_context_bytes,
             "Spark dual-witness census qualification (quiet-host evidence required externally)");

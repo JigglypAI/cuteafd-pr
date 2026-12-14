@@ -1,14 +1,11 @@
 //! CPU qualification bridge: encoded audio -> canonical PCM and tokenizer geometry.
 use anyhow::{Context, Result};
-use cuteafd_loader::media::{
-    audio::{self, AudioDecodeLimits, AudioFormat},
-    EncoderId,
-};
+use cuteafd_loader_io::{media::audio, media::audio::AudioDecodeLimits, media::audio::AudioFormat, media::EncoderId};
 use std::{io::Write, path::PathBuf};
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() == 4 && args[0] == "dump-fp32" {
-        use cuteafd_loader::media::audio_tower::{AudioStorage, AudioTowerPlan};
+        use cuteafd_loader_io::{media::audio_tower::AudioStorage, media::audio_tower::AudioTowerPlan};
         let plan = AudioTowerPlan::from_snapshot(&PathBuf::from(&args[1]), AudioStorage::Fp32)?;
         let admitted: u64 = args[3].parse().context("admitted weight bytes")?;
         let weights = plan.load_weights(admitted)?;
@@ -28,7 +25,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.len() == 2 && args[0] == "plan" {
-        use cuteafd_loader::media::audio_tower::{AudioStorage, AudioTowerPlan};
+        use cuteafd_loader_io::{media::audio_tower::AudioStorage, media::audio_tower::AudioTowerPlan};
         for storage in [AudioStorage::MixedBf16, AudioStorage::Fp32] {
             let plan = AudioTowerPlan::from_snapshot(&PathBuf::from(&args[1]), storage)?;
             println!(

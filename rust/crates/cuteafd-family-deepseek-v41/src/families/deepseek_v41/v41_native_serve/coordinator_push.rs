@@ -5,7 +5,7 @@
 use crate::shared::experts::rtx::{dense::{self, Records}, push::{CoordinatorPush, PushedExperts, PushPolicy}};
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 
 /// Record coordinator operands when namespace identity requires push.
 /// Nonnamespace checkpoints retain the ordinary mounted loader.

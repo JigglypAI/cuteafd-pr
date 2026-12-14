@@ -6,7 +6,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, KimiKdaGeometry};
 #[cfg(test)]
 use cuteafd_ffi::KimiKda;
-use cuteafd_loader::{families::kimi_k3::config::{KimiAttention, KimiK3Config}, placement::Demand};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config};
+use cuteafd_loader_placement::placement::Demand;
 use std::rc::Rc;
 
 /// Warm the exact single- or multi-sequence closure on valid startup slots.
@@ -126,7 +127,7 @@ impl KdaLayout {
 
     pub fn for_ranks_rows(cfg: &KimiK3Config, slots: usize, marks: usize, lanes: usize, ranks: usize, decode_rows: usize) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2), "Kimi KDA physical rank count");
-        let replay_rows = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
+        let replay_rows = cuteafd_loader_kimi_k3::families::kimi_k3::decode_capacity(decode_rows);
         let geometry = KimiKdaGeometry::new(cfg.kda_heads / ranks)?;
         ensure!(cfg.layers == cfg.attention.len() && cfg.kda_heads == 96
             && cfg.kda_head_dim == 128 && cfg.kda_conv == 4,
@@ -163,7 +164,7 @@ impl KdaLayout {
 
     pub fn demands(&self, rank: u8) -> Result<[Demand; 4]> {
         let [state, conv, replay, marks] = self.extents()?;
-        let demands = cuteafd_loader::families::kimi_k3::allocation::kda_demands_for_heads_rows(
+        let demands = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::kda_demands_for_heads_rows(
             self.layers, self.slots, self.marks, self.lanes, rank, self.geometry.heads(), self.replay_rows)?;
         ensure!(demands.iter().map(|d| d.bytes).collect::<Vec<_>>() ==
             vec![(state + conv) as u64, (replay * self.lanes) as u64, marks as u64,
@@ -364,7 +365,7 @@ mod tests {
             id: std::env::var("CUTEAFD_CACHE_TEST_DEVICE").unwrap_or_else(|_| "0".into()).parse()? };
         let programs = device.run(|| library.programs()?.with_manifest(std::path::Path::new(
             &std::env::var("CUTEAFD_PROGRAM_MANIFEST")?)))?;
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.layers = 1;
         cfg.attention = vec![KimiAttention::Kda];
         cfg.dense = vec![true];
@@ -542,7 +543,7 @@ mod tests {
         let device = Device { library: &library, id: 1 };
         let reader = || Rc::new(Stream { device, raw: std::ptr::null_mut() });
         let readers = vec![reader(), reader()];
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let allocation = || Allocation::new(device, 16, crate::shared::memory::TEST).map(Rc::new);
         let bank = KdaBank { stream: Stream { device, raw: std::ptr::null_mut() }, readers: readers.clone(),
             state: allocation()?, conv: allocation()?, marks: Some(allocation()?),
@@ -576,7 +577,7 @@ mod tests {
 
     #[test]
     fn independent_lanes_never_alias_same_layer_replay_or_commit_inputs() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = KdaLayout::new(&cfg, 2, 2, 2)?;
         let replay_bytes = layout.extents()?[2];
         let buffer = |address, bytes| CuteafdDeviceBuffer { ptr: address as *mut std::ffi::c_void,
@@ -604,7 +605,7 @@ mod tests {
 
     #[test]
     fn single_owner_state_slots_and_marks_cover_full_head_geometry() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let single = KdaLayout::for_ranks(&cfg, 4, 2, 1, 1)?;
         let pair = KdaLayout::new(&cfg, 4, 2, 1)?;
         assert_eq!(single.extents()?, pair.extents()?.map(|bytes| bytes * 2));
@@ -623,7 +624,7 @@ mod tests {
 
     #[test]
     fn native_commit_pools_and_marks_cover_every_kda_byte_without_overlap() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let layout = KdaLayout::new(&cfg, 64, 2, 2)?;
         assert_eq!(layout.layers, 69);
         let [state, conv, replay, marks] = layout.extents()?;

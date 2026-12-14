@@ -30,7 +30,7 @@ impl<'a> V41Link<'a> {
     pub fn prefill_device_bytes(reserve_rows: usize, ranks: usize,
         format: cuteafd_core::SparkReplyFormat) -> Result<usize> {
         ensure!((1..=8).contains(&ranks) && reserve_rows > 0, "invalid V4.1 prefill link geometry");
-        usize::try_from(cuteafd_loader::serving_capacity::prefill_return_bytes_with_format(
+        usize::try_from(cuteafd_loader_placement::serving_capacity::prefill_return_bytes_with_format(
             1, reserve_rows as u64, ranks as u64, 5120, format)?).context("prefill link budget overflow")
     }
     pub fn link(&mut self) -> &mut crate::shared::spark_intake::SparkLink<'a> { &mut self.link }
@@ -168,7 +168,7 @@ impl<'a> NativeTp4Wave<'a> {
             (1..=8).contains(&ranks),
             "native TP wave requires one through eight ranks"
         );
-        usize::try_from(cuteafd_loader::placement::families::deepseek_v41::owners::transport_bytes(
+        usize::try_from(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transport_bytes(
             u64::from(capacity), ranks)?).context("native TP wave budget overflow")
     }
     pub fn new(

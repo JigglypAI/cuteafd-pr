@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use crate::families::kimi_k3::{admission::*, device::{LaneLayout, NativeScratch}};
-use cuteafd_loader::{families::kimi_k3::config::KimiK3Config, placement::*};
+use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config;
+use cuteafd_loader_placement::placement::*;
 
 fn test_unit(rows: usize, waves: usize, unit: Option<usize>) -> usize {
-    cuteafd_loader::families::kimi_k3::allocation::prefill_shape_with(rows, waves, unit).unwrap().unit_rows as usize
+    cuteafd_loader_kimi_k3::families::kimi_k3::allocation::prefill_shape_with(rows, waves, unit).unwrap().unit_rows as usize
 }
 
 fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
@@ -17,10 +18,10 @@ fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
             baseline: Baseline::Measured { free_bytes: 96 << 30 } }; 2],
         devices: [0, 1], peer_access: true, spark_ranks: 6,
         attention: Some(AttentionPlacement::Layers), context: None,
-        serving_context: cuteafd_loader::placement::planner::Context::pinned(1 << 20),
+        serving_context: cuteafd_loader_placement::placement::planner::Context::pinned(1 << 20),
         requested_pool: None, state_slots: 2, prefix_marks: 2, rows: 4096, lanes: 2, waves: 2, unit_rows: None,
         lane_layouts: vec![std::array::from_fn(|_| LaneLayout::for_ranks(
-            &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap(), 4096, 2048, 1_048_576,
+            &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap(), 4096, 2048, 1_048_576,
             NativeScratch { kda: 1024, mla: [512, 0, 1024] }, 2).unwrap()); 2],
         fixed: (0..2).map(|rank| Demand::new(rank as u8, Category::Workspace, "native engine buffers", 1 << 20, Basis::Exact)).collect(),
         startup: vec![], pool_bounded: vec![], rtx: None, pmul_host: Vec::new(),
@@ -46,11 +47,11 @@ fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
         let manifest = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
         let config = serde_json::from_slice(&std::fs::read(snapshot.path().join("config.json"))?)?;
         let cfg = KimiK3Config::from_hf(&config)?;
-        let globals = cuteafd_loader::families::kimi_k3::weight_layout::GlobalLayout::pair(&cfg)?;
+        let globals = cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::GlobalLayout::pair(&cfg)?;
         let layers = (0..cfg.layers).map(|layer|
-            cuteafd_loader::families::kimi_k3::weight_layout::LayerLayout::pair(&cfg, layer, LayerMode::HeadSplit))
+            cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::LayerLayout::pair(&cfg, layer, LayerMode::HeadSplit))
             .collect::<Result<Vec<_>>>()?;
-        let arena = cuteafd_loader::families::kimi_k3::weight_layout::coordinator_arena(0,
+        let arena = cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::coordinator_arena(0,
             &globals[0], &layers.iter().map(|pair| &pair[0]).collect::<Vec<_>>())?;
         let expected = arena.bytes() as u64;
         for (gib, accepted) in [(80u64, true), (1, false)] {
@@ -78,7 +79,7 @@ fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
             i.resident_weight_limit = ResidentWeights(gib << 30);
             i.attention = Some(AttentionPlacement::Heads);
             i.requested_pool = Some(262144);
-            i.serving_context = cuteafd_loader::placement::planner::Context::pinned(262144);
+            i.serving_context = cuteafd_loader_placement::placement::planner::Context::pinned(262144);
             i.prefix_marks = 0;
             i.lanes = 1;
             i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, i.rows,
@@ -90,9 +91,9 @@ fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
                 assert_eq!(admitted?.placement.pool_tokens, 262144);
             } else {
                 let live_error = admitted.err().context("live admission must refuse the cap")?;
-                let typed = live_error.downcast_ref::<cuteafd_loader::placement::planner::Refusal>()
+                let typed = live_error.downcast_ref::<cuteafd_loader_placement::placement::planner::Refusal>()
                     .context("typed live refusal")?;
-                assert_eq!(*typed, cuteafd_loader::placement::planner::Refusal::ResidentWeightLimit {
+                assert_eq!(*typed, cuteafd_loader_placement::placement::planner::Refusal::ResidentWeightLimit {
                     gpu: 0, required: expected, limit: gib << 30 });
                 let plan_error = planned.expect_err("plan command must refuse the same cap");
                 assert!(plan_error.to_string().contains(&typed.to_string()), "{plan_error:#}; {live_error:#}");

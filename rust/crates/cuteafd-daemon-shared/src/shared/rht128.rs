@@ -476,7 +476,7 @@ mod tests {
         let _ledger_guard = RHT128_LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::shared::memory::receipts::Inventory;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Phase};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
 
         let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;

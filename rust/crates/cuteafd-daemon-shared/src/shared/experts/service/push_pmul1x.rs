@@ -6,10 +6,7 @@ use cuteafd_ffi::{
     NativeLibrary,
     pmul1x::{Role, RolePrograms},
 };
-use cuteafd_loader::{
-    plan::exlr8::pmul1x::Pmul1xCatalog,
-    push_load::{PushClient, is_push_shard},
-};
+use cuteafd_loader_placement::{plan::exlr8::pmul1x::Pmul1xCatalog, push_load::PushClient, push_load::is_push_shard};
 use cuteafd_transport::worker_selection::push::Offer;
 use std::{net::TcpStream, rc::Rc};
 
@@ -48,7 +45,7 @@ pub(super) fn load<'a>(
             )?;
             ensure!(
                 expected.heap_bytes()
-                    == cuteafd_loader::push_load::builder::pmul_coverage_bytes(layers.len())?,
+                    == cuteafd_loader_placement::push_load::builder::pmul_coverage_bytes(layers.len())?,
                 "PMUL push receiver coverage differs from admission"
             );
             drop(checked);

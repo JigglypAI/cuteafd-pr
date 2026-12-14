@@ -15,7 +15,7 @@ use crate::shared::memory::DeviceAllocation;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::{Fp8MoeActivation, Fp8MoeProjection, Fp8MoeMetadata, Fp8MoeInfo, Fp8MoeModule, Fp8MoePrefill, Fp8MoeWeights, FP8_MOE_POINTERS};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Fp8Projection, Slicing};
+use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -32,7 +32,7 @@ pub fn validate_reply_formats(format: ExpertFormat,
 #[test]
 fn nvfp4_weights_reject_compressed_reply_selection_at_startup() {
     use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::*};
-    use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+    use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
     for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4)] {
         for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4)] {
             let replies = SparkReplyFormats { prefill, decode };
@@ -71,7 +71,7 @@ pub fn validate_checkpoint_contract(info: &Fp8MoeInfo, tensors: &Fp8ExpertTensor
             "expert layer {layer}: native BF16/NVFP4 weights require BF16 input");
         if weights == Fp8MoeWeights::Nvfp4 {
             use cuteafd_ffi::fp8_moe::Fp8MoeScaleConvention;
-            use cuteafd_loader::formats::fp8_experts::Nvfp4ScaleConvention;
+            use cuteafd_loader_placement::formats::fp8_experts::Nvfp4ScaleConvention;
             let convention = match view.nvfp4_scale_convention() {
                 Nvfp4ScaleConvention::Multiplier => Fp8MoeScaleConvention::Multiplier,
                 Nvfp4ScaleConvention::Divisor => Fp8MoeScaleConvention::Divisor,
@@ -131,7 +131,7 @@ fn installed_variants(module: &Fp8MoeModule)
 }
 
 /// Parallel readers per layer load.
-const READERS: usize = cuteafd_loader::formats::fp8_experts::FP8_LOAD_READERS;
+const READERS: usize = cuteafd_loader_placement::formats::fp8_experts::FP8_LOAD_READERS;
 
 fn validate_layer_ids(layers: &[usize]) -> Result<()> {
     ensure!(layers.windows(2).all(|pair| pair[0] < pair[1]),
@@ -161,7 +161,7 @@ pub(super) fn validate_bf16_package(main: &Fp8MoeInfo, bf16: &Fp8MoeInfo, capaci
 }
 
 /// Keep package defaults format-aware; non-FP8 weights never inherit FP8 activation policy.
-fn prefill_mode(policy: &cuteafd_loader::plan::fp8_prefill::Policy, weights: Fp8MoeWeights) -> Fp8MoePrefill {
+fn prefill_mode(policy: &cuteafd_loader_plan::plan::fp8_prefill::Policy, weights: Fp8MoeWeights) -> Fp8MoePrefill {
     match policy.experts(weights == Fp8MoeWeights::Fp8) {
         None => Fp8MoePrefill::Auto,
         Some(false) => Fp8MoePrefill::W8a16,
@@ -173,7 +173,7 @@ fn prefill_mode(policy: &cuteafd_loader::plan::fp8_prefill::Policy, weights: Fp8
 ///
 /// # Safety
 /// As `Fp8MoeModule::load`.
-unsafe fn load_module(directory: &Path, policy: &cuteafd_loader::plan::fp8_prefill::Policy) -> Result<Fp8MoeModule> {
+unsafe fn load_module(directory: &Path, policy: &cuteafd_loader_plan::plan::fp8_prefill::Policy) -> Result<Fp8MoeModule> {
     let mut module = Fp8MoeModule::load(directory)?;
     let prefill = prefill_mode(policy, module.info().weights);
     module.set_prefill(prefill).with_context(|| format!("{} (FP8_PREFILL)", directory.display()))?;
@@ -221,7 +221,7 @@ fn package_directory_for(native_lib: &Path, tp: usize, format: ExpertFormat,
 /// `<libdir>/fp8/fp8-<geometry>-nvfp4a4/tp1`: mandatory coordinator W4A4
 /// dense-MLP package (one always-selected expert).
 pub fn dense_package_directory(native_lib: &Path, geometry: &str) -> PathBuf {
-    cuteafd_loader::placement::inventory::dense_package_directory(
+    cuteafd_loader_placement::placement::inventory::dense_package_directory(
         native_lib.parent().unwrap_or(Path::new(".")), geometry)
 }
 
@@ -232,7 +232,7 @@ pub fn dense_package_directory(native_lib: &Path, geometry: &str) -> PathBuf {
 /// CUTEAFD_FP8_EXACT_SLICES=0 keeps the padded layout.
 pub fn exact_layout(directory: &Path, tensors: &Fp8ExpertTensors, tp: usize, rank: usize)
     -> (PathBuf, Slicing) {
-    cuteafd_loader::formats::fp8_experts::exact_layout_directory(directory, tensors, tp, rank)
+    cuteafd_loader_placement::formats::fp8_experts::exact_layout_directory(directory, tensors, tp, rank)
 }
 
 /// The exact pre-quantized NVFP4 input sibling of an NVFP4 W4A4 package:
@@ -343,7 +343,7 @@ impl<'a> Fp8Layer<'a> {
         slicing: Slicing) -> Result<Self> {
         let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
         let arena = super::weight_layout::arena(device, "fp8",
-            cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &[layer], tp, rank, slicing)?)?;
+            cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &[layer], tp, rank, slicing)?)?;
         Self::load_into(library, tensors, layer, tp, rank, slicing, &arena)
     }
 
@@ -504,7 +504,7 @@ impl Fp8Modules {
         Ok((scratch, worker::Fp8Worker::io_bytes(info, self.bf16.is_some(), capacity)?))
     }
 
-    pub fn load(directory: &Path, bf16_directory: Option<&Path>, policy: &cuteafd_loader::plan::fp8_prefill::Policy) -> Result<Self> {
+    pub fn load(directory: &Path, bf16_directory: Option<&Path>, policy: &cuteafd_loader_plan::plan::fp8_prefill::Policy) -> Result<Self> {
         // SAFETY: selected trusted AOT packages for the current owner device.
         let module = unsafe { load_module(directory, policy) }?;
         // SAFETY: the sibling has the same trusted-package/current-device contract.
@@ -561,7 +561,7 @@ impl<'a> Fp8Weights<'a> {
         let slicing = tensors.slicing_for_directory(directory, tp);
         if !layers.is_empty() {
             let layout = super::weight_layout::layout(library.cuda_get_device()?, "fp8",
-                cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, layers, tp, rank, slicing)?)?;
+                cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, tp, rank, slicing)?)?;
             super::weight_layout::admit(&layout, 0, 0, budget)?;
         }
         experts.load_mount(library, tensors, layers, slicing)?;
@@ -606,7 +606,7 @@ impl<'a> Fp8Weights<'a> {
         if layers.is_empty() { return Ok(()); }
         let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
         let arena = super::weight_layout::arena(device, "fp8",
-            cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, layers, self.tp, self.rank, slicing)?)?;
+            cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, self.tp, self.rank, slicing)?)?;
         self.load_mount_into(library, tensors, layers, slicing, &arena)
     }
 
@@ -648,7 +648,7 @@ impl<'a> Fp8Weights<'a> {
         }
         let modules = match modules {
             Some(modules) => modules,
-            None => Fp8Modules::load(directory, bf16_directory, &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?,
+            None => Fp8Modules::load(directory, bf16_directory, &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?,
         };
         ensure!(modules.directory == directory && modules.bf16_directory.as_deref() == bf16_directory,
             "FP8 warmed package path mismatch");
@@ -697,7 +697,7 @@ impl<'a> Fp8Weights<'a> {
         use super::paired_load::{self, Fences};
         use crate::shared::memory::device::Device;
         use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
-        use cuteafd_loader::formats::fp8_experts::Fp8MatrixSlice;
+        use cuteafd_loader_placement::formats::fp8_experts::Fp8MatrixSlice;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         let started = std::time::Instant::now();
         ensure!(slicing[0] == slicing[1], "FP8 paired ranks disagree on slicing");
@@ -710,7 +710,7 @@ impl<'a> Fp8Weights<'a> {
         ];
         let layouts = (0..2).map(|rank| {
             let layout = super::weight_layout::layout(devices[rank].id, "fp8",
-                cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, layers, 2, rank, slicing[rank])?)?;
+                cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, 2, rank, slicing[rank])?)?;
             super::weight_layout::admit(&layout, 0, 0, budgets[rank])?;
             Ok(layout)
         }).collect::<Result<Vec<_>>>()?;
@@ -980,12 +980,12 @@ impl<'a> Fp8Experts<'a> {
         layers: &[usize], tp: usize, rank: usize, capacity: usize, budget: usize,
         pushed: Vec<Fp8Layer<'a>>) -> Result<Self> {
         Self::from_pushed_policy(library,tensors,directory,layers,tp,rank,capacity,budget,pushed,
-            &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)
+            &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn from_pushed_policy(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: &[usize],tp:usize,rank:usize,capacity:usize,budget:usize,pushed:Vec<Fp8Layer<'a>>,
-        policy:&cuteafd_loader::plan::fp8_prefill::Policy) -> Result<Self> {
+        policy:&cuteafd_loader_plan::plan::fp8_prefill::Policy) -> Result<Self> {
         let modules=Fp8Modules::load(directory,None,policy)?;
         let weights = Fp8Weights::from_pushed_with_modules(library, tensors, directory, layers, tp, rank,
             capacity, budget, pushed, Some(modules))?;
@@ -998,12 +998,12 @@ impl<'a> Fp8Experts<'a> {
     pub fn load(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: &[usize], tp: usize, rank: usize, capacity: usize, budget: usize) -> Result<Self> {
         Self::load_policy(library,tensors,directory,layers,tp,rank,capacity,budget,
-            &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)
+            &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn load_policy(library: &'a NativeLibrary,tensors:&Fp8ExpertTensors,directory:&Path,
         layers:&[usize],tp:usize,rank:usize,capacity:usize,budget:usize,
-        policy:&cuteafd_loader::plan::fp8_prefill::Policy) -> Result<Self> {
+        policy:&cuteafd_loader_plan::plan::fp8_prefill::Policy) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         let modules=Fp8Modules::load(directory,None,policy)?;
         let mut weights = Fp8Weights::prepare_with_modules(library, tensors, directory, None, layers,
@@ -1013,7 +1013,7 @@ impl<'a> Fp8Experts<'a> {
             ensure!(bytes <= budget, "empty expert window scratch exceeds budget");
         } else {
             let layout = super::weight_layout::layout(library.cuda_get_device()?, "fp8",
-                cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, layers, tp, rank, tensors.slicing_for_directory(directory, tp))?)?;
+                cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, layers, tp, rank, tensors.slicing_for_directory(directory, tp))?)?;
             super::weight_layout::admit(&layout, 0, bytes, budget)?;
         }
         let scratch = Self::allocate_scratch(library, bytes)?;
@@ -1112,7 +1112,7 @@ mod tests {
                         let slicing = Slicing::Padded;
                         let before = native.events()?.matches('D').count();
                         let arena = super::super::weight_layout::arena(device, "fp8",
-                            cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &[1, 2], world, rank, slicing)?)?;
+                            cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &[1, 2], world, rank, slicing)?)?;
                         let layers = device.run(|| [1, 2].into_iter().map(|layer|
                             Fp8Layer::load_into(&library, &tensors.for_layer(layer)?, layer,
                                 world, rank, slicing, &arena)).collect::<Result<Vec<_>>>())?;
@@ -1120,8 +1120,8 @@ mod tests {
                         let layout = arena.layout().clone();
                         drop(arena);
                         let mut inventory = crate::shared::memory::receipts::Inventory::new(
-                            cuteafd_loader::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
-                            cuteafd_loader::placement::planner::Lifetime::TARGET,
+                            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&[1])?, "fixture",
+                            cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
                             cuteafd_core::memory_layout::Category::Experts, "expert fixture");
                         for layer in &layers {
                             layer.allocation_receipts(&mut inventory, &format!("layer.{}", layer.layer))?;
@@ -1167,8 +1167,8 @@ mod tests {
     fn ungated_ergo_mxfp4_mount_and_push_produce_four_planes_and_canonical_pointers() -> anyhow::Result<()> {
         use super::*;
         use crate::shared::memory::{device::Device, push_fp8::RankPlan, weight_arena::{ExpectedCoverage, LoadingArena}, push_initialize, receipts::Inventory};
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
-        use cuteafd_loader::plan::testing::{ergo_config, t, write_snapshot};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
+        use cuteafd_loader_placement::{plan::testing::ergo_config, plan::testing::t, plan::testing::write_snapshot};
         use std::os::unix::fs::FileExt;
         let native = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = native.load()?;
@@ -1226,7 +1226,7 @@ mod tests {
         for world in [1, 2, 6] {
             for rank in 0..world {
                 let slicing = tensors.exact_slicing(world);
-                let regions_spec = cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, &[1, 2], world, rank, slicing)?;
+                let regions_spec = cuteafd_loader_placement::serving_capacity::fp8_expert_regions(&tensors, &[1, 2], world, rank, slicing)?;
                 assert_eq!(regions_spec.len(), 8);
                 let arena = super::super::weight_layout::arena(device, "fp8", regions_spec)?;
                 let layout = arena.layout().clone();
@@ -1300,7 +1300,7 @@ mod tests {
         use super::*;
         use crate::shared::{experts::rtx::{push::tests::receive_pushed, dense::Records},
             memory::{device::Device, push_coordinator::CoordinatorExpertPlan, receipts::Inventory}};
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         let native = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = native.load()?;
         native.immediate_copies(&library)?;
@@ -1314,7 +1314,7 @@ mod tests {
                 for rank in 0..world {
                     let slicing = tensors.exact_slicing(world);
                     let arena = super::super::weight_layout::arena(device, "fp8",
-                        cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, &[1, 2], world, rank, slicing)?)?;
+                        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(&tensors, &[1, 2], world, rank, slicing)?)?;
                     let layout = arena.layout().clone();
                     let mounted = device.run(|| [1, 2].into_iter().map(|layer|
                         Fp8Layer::load_into(&library, &tensors.for_layer_metadata(layer)?, layer,
@@ -1356,7 +1356,7 @@ mod tests {
         use super::*;
         use crate::shared::memory::{device::Device, push_fp8::RankPlan,
             weight_arena::{ExpectedCoverage, LoadingArena}, push_initialize, receipts::Inventory};
-        use cuteafd_loader::{plan::testing::{t, write_snapshot}, placement::planner::{CoordinatorDevices, Lifetime}};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot, placement::planner::CoordinatorDevices, placement::planner::Lifetime};
         use std::os::unix::fs::FileExt;
         let native = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = native.load()?;
@@ -1380,7 +1380,7 @@ mod tests {
             // The general catalog excludes routed experts; inspect their source headers directly.
             let shards = names.iter().map(|name| tensors.push_source(name).map(|(source, _)| source.path))
                 .collect::<Result<std::collections::BTreeSet<_>>>()?;
-            let headers = shards.iter().map(|path| cuteafd_loader::read_safetensors_metadata(path))
+            let headers = shards.iter().map(|path| cuteafd_loader_io::read_safetensors_metadata(path))
                 .collect::<Result<Vec<_>>>()?.into_iter().flatten().filter(|tensor| names.contains(&tensor.name))
                 .map(|tensor| {
                     let dtype = match tensor.dtype {
@@ -1422,11 +1422,11 @@ mod tests {
             for rank in 0..2 {
                 let slicing = tensors.exact_slicing(2);
                 let arena = super::super::weight_layout::arena(device, "fp8",
-                    cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, &[layer], 2, rank, slicing)?)?;
+                    cuteafd_loader_placement::serving_capacity::fp8_expert_regions(&tensors, &[layer], 2, rank, slicing)?)?;
                 let layout = arena.layout().clone();
                 let mounted = device.run(|| Fp8Layer::load_into(&library, &tensors, layer, 2, rank, slicing, &arena))?;
                 let plan = RankPlan::from_tensors(&tensors, &[(layer, slicing)], 2, rank, usize::MAX)?;
-                let mut builder = cuteafd_loader::push_load::builder::Builder::new(root.path(), vec![plan.layout.bytes() as u64]);
+                let mut builder = cuteafd_loader_placement::push_load::builder::Builder::new(root.path(), vec![plan.layout.bytes() as u64]);
                 plan.append_tensors(&mut builder, &tensors, 0, 2, rank, 0)?;
                 let checked = builder.finish()?;
                 let mut loading = LoadingArena::new(device, plan.arena_layout(device.id)?,
@@ -1505,8 +1505,8 @@ mod tests {
     #[test]
     fn native_multilayer_push_admission_uses_each_absolute_layer() -> anyhow::Result<()> {
         use super::Fp8Layer;
-        use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Slicing};
-        use cuteafd_loader::plan::testing::{fp8, mxfp4, nvfp4, t, write_snapshot};
+        use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing};
+        use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::mxfp4, plan::testing::nvfp4, plan::testing::t, plan::testing::write_snapshot};
         use crate::shared::memory::push_fp8::RankPlan;
 
         // MiMo Pro's real onboarded geometry, plus every native storage family.
@@ -1525,7 +1525,7 @@ mod tests {
                         let name = format!("model.layers.{layer}.mlp.experts.{expert}.{projection}_proj");
                         headers.extend(match format {
                             ExpertFormat::Mxfp4 => mxfp4(&name, n, k),
-                            ExpertFormat::Mxfp8 => cuteafd_loader::plan::testing::mxfp8(&name, n, k),
+                            ExpertFormat::Mxfp8 => cuteafd_loader_placement::plan::testing::mxfp8(&name, n, k),
                             ExpertFormat::Fp8Block128 => fp8(&name, n, k, None),
                             ExpertFormat::Nvfp4 => nvfp4(&name, n, k),
                             ExpertFormat::Bf16 => vec![t(format!("{name}.weight"), "BF16", &[n, k])],
@@ -1534,7 +1534,7 @@ mod tests {
                 }
             }
             write_snapshot(root.path(), &serde_json::json!({}), &headers, None);
-            let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader::RoutedExpertShape {
+            let tensors = Fp8ExpertTensors::read(root.path(), cuteafd_loader_io::RoutedExpertShape {
                 layers: 6, first_layer: 1, experts, topk: 8, hidden, intermediate,
                 draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped })?.for_coordinator().for_layer_metadata(layers[0])?;
             for tp in [1, 2] {
@@ -1569,10 +1569,10 @@ mod tests {
     #[test]
     fn native_bf16_load_contract_rejects_wrong_storage_rounding_limit_and_input() {
         use cuteafd_ffi::fp8_moe::{Fp8MoeActivation, Fp8MoeProjection};
-        use cuteafd_loader::plan::testing::{t,write_snapshot};
-        use cuteafd_loader::formats::fp8_experts::{Fp8ExpertTensors,Slicing};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
+        use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing};
         let dir = tempfile::tempdir().unwrap();
-        let shape = cuteafd_loader::RoutedExpertShape { layers:1,first_layer:0,experts:2,topk:1,
+        let shape = cuteafd_loader_io::RoutedExpertShape { layers:1,first_layer:0,experts:2,topk:1,
             hidden:128,intermediate:1536,draft_stages:0,draft_experts:0,activation:cuteafd_core::ExpertActivation::SiluPostClamp7 };
         let fixture = [("gate",1536,128),("up",1536,128),("down",128,1536)].map(|(p,n,k)|
             t(format!("model.layers.0.moe.{p}_proj.weight"),"BF16",&[2,n,k]));
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[test]
     fn native_bf16_package_locator_is_not_the_fp8_bf16_input_sibling() {
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         let root = std::path::Path::new("/exports");
         assert_eq!(root.join(ExpertFormat::Bf16.package_name("step5")),
             std::path::Path::new("/exports/fp8-step5-bf16-weights"));
@@ -1610,7 +1610,7 @@ mod tests {
     #[test]
     fn step5_nvfp4_uses_the_single_native_w4a4_package() {
         use std::path::Path;
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         let library = Path::new("/exports/libcuteafd_native.so");
         for world in [4, 6] {
             assert_eq!(super::package_directory_for(library, world, ExpertFormat::Nvfp4, Some("step5")),
@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn package_family_includes_format_without_changing_existing_families() {
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         assert_eq!(super::package_family(Some("mimo"), ExpertFormat::Mxfp4), "mimof");
         assert_eq!(super::recipe_format("mimof", ExpertFormat::Mxfp4), "fp8");
         assert_eq!(super::recipe_format("mimop", ExpertFormat::Mxfp4), "fp8");
@@ -1656,7 +1656,7 @@ mod tests {
         use anyhow::ensure;
         use crate::shared::memory::device::Device;
         use cuteafd_ffi::fp8_moe::Fp8MoeMetadata;
-        use cuteafd_loader::RoutedExpertShape;
+        use cuteafd_loader_io::RoutedExpertShape;
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_FP8_TP2_SNAPSHOT")?);
         let package = std::path::PathBuf::from(std::env::var("CUTEAFD_FP8_TP2_PACKAGE")?);
         let layer = std::env::var("CUTEAFD_FP8_TP2_LAYER").unwrap_or_else(|_| "3".into()).parse::<usize>()?;
@@ -1742,7 +1742,7 @@ mod tests {
 #[cfg(test)]
 mod shared_prefill_policy_tests {
     use super::*;
-    use cuteafd_loader::plan::fp8_prefill::Policy;
+    use cuteafd_loader_plan::plan::fp8_prefill::Policy;
     #[test]
     fn explicit_policy_overrides_only_fp8_weight_packages() {
         for weights in [Fp8MoeWeights::Mxfp4,Fp8MoeWeights::Nvfp4,Fp8MoeWeights::Bf16] {

@@ -209,7 +209,7 @@ const BANK_CAPACITY: usize = cuteafd_core::expert_geometry::LingFixed64::EXL3_CA
 /// One Ling rank's opened class banks, the manifest sizing their shared arena,
 /// and the whole worker's device workspace bytes.
 pub struct BankPlan<'s> {
-    exports: Vec<&'s cuteafd_loader::families::ling3::kit::LingBank>,
+    exports: Vec<&'s cuteafd_loader_ling3::families::ling3::kit::LingBank>,
     shared: serde_json::Value,
     pub budget: usize,
 }
@@ -415,7 +415,7 @@ impl<'a> Exl3Worker<'a> {
     }
 
     pub fn validate_planned_residency(directory: &Path, capacity: u32,
-        exports: Exl3Exports, layout: &cuteafd_loader::V41Exl3Residency,
+        exports: Exl3Exports, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         for c in Self::capacities(capacity)? {
             Exl3Execution::validate_planned_residency(&exports.directory(directory, c), layout, geometry)?;
@@ -472,7 +472,7 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
-    fn resident_layers<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader::V41Exl3Residency>)
+    fn resident_layers<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader_placement::V41Exl3Residency>)
         -> Result<Vec<usize>> {
         Self::resident_layers_for(layouts, false)
     }
@@ -481,14 +481,14 @@ impl<'a> Exl3Worker<'a> {
     /// banks (`ling`) keep each layer's own rotated window instead of one
     /// intermediate offset and width: each is rechecked against its layer
     /// shard. Legacy owners refuse Ling layouts; Ling owners refuse others.
-    fn resident_layers_for<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader::V41Exl3Residency>,
+    fn resident_layers_for<'w>(layouts: impl IntoIterator<Item = &'w cuteafd_loader_placement::V41Exl3Residency>,
         ling: bool) -> Result<Vec<usize>> {
         let mut layouts = layouts.into_iter();
         let first = layouts.next().context("EXL3 worker has no layers")?;
         Self::validate_rank(first.world, first.rank)?;
         let mut ids = Vec::new();
         for layout in std::iter::once(first).chain(layouts) {
-            let cuteafd_loader::V41Exl3Layer::Backbone(layer) = layout.layer else {
+            let cuteafd_loader_placement::V41Exl3Layer::Backbone(layer) = layout.layer else {
                 anyhow::bail!("EXL3 Spark worker requires backbone layers");
             };
             ensure!(ids.last().is_none_or(|previous| *previous < layer),
@@ -508,7 +508,7 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// A Ling layer's stored window is exactly its checked layer shard.
-    fn ling_window(layout: &cuteafd_loader::V41Exl3Residency, layer: usize) -> Result<()> {
+    fn ling_window(layout: &cuteafd_loader_placement::V41Exl3Residency, layer: usize) -> Result<()> {
         let detail = |what: &str| Exl3BankError::Slice { layer, detail: format!("{what}: {layout:?}") };
         let slice = layout.ling_slice.ok_or_else(|| detail("no explicit slice"))?;
         let shard = cuteafd_core::tp_units::LayerShard::new(slice.class.expert_geometry().intermediate as usize, 128,
@@ -589,7 +589,7 @@ impl<'a> Exl3Worker<'a> {
     /// `modules` are the warmed bank modules in `banks.required()` order. The
     /// owner admits `rows` live rows; its arena always holds the whole export.
     pub fn with_banks(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
-        banks: &cuteafd_loader::plan::experts::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
+        banks: &cuteafd_loader_ling3::plan::experts::ling::LingRankBanks, store: &crate::shared::experts::ling_banks::LingBankStore,
         rows: usize, available_bytes: usize, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Self> {
         const CAPACITY: usize = BANK_CAPACITY;
         ensure!((1..=CAPACITY).contains(&rows), Exl3BankError::Rows { rows, capacity: CAPACITY });
@@ -635,7 +635,7 @@ impl<'a> Exl3Worker<'a> {
 
     /// Check `banks` against their opened exports and size one worker over them,
     /// before any device allocation. Startup admission and [`Self::with_banks`] share it.
-    pub fn plan_banks<'s>(banks: &cuteafd_loader::plan::experts::LingRankBanks,
+    pub fn plan_banks<'s>(banks: &cuteafd_loader_ling3::plan::experts::ling::LingRankBanks,
         store: &'s crate::shared::experts::ling_banks::LingBankStore, world: usize) -> Result<BankPlan<'s>> {
         use crate::shared::experts::ling_banks;
         let exports = banks.required().iter().map(|&key| store.exl3(key)).collect::<Result<Vec<_>>>()?;
@@ -684,9 +684,9 @@ impl<'a> Exl3Worker<'a> {
 
     /// Each required bank's resident layer indices, from the rank's bank table.
     /// The table must bind exactly the resident layers, at their stored slices.
-    fn bank_groups(banks: &cuteafd_loader::plan::experts::LingRankBanks, weights: &[Exl3Weights<'_>],
+    fn bank_groups(banks: &cuteafd_loader_ling3::plan::experts::ling::LingRankBanks, weights: &[Exl3Weights<'_>],
         layer_ids: &[usize]) -> Result<Vec<Vec<usize>>> {
-        use cuteafd_loader::families::ling3::routed::{LingRoutedFormat, LingRoutedRole};
+        use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole};
         ensure!(banks.layers().map(|(layer, _)| layer).eq(layer_ids.iter().copied()),
             Exl3BankError::Bindings(format!("bank table layers differ from resident {layer_ids:?}")));
         let mut groups = vec![Vec::new(); banks.required().len()];

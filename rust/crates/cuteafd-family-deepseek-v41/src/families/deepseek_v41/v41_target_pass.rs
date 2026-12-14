@@ -253,9 +253,9 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         for gate in &mut self.resources.gates { gate.visit_graph_banks(f)?; }
         self.resources.head.visit_graph_banks(f)
     }
-    pub fn bind_execution_plan(&self, placement: &cuteafd_loader::placement::Placement) -> Result<()> {
-        let plan = cuteafd_loader::placement::LayerExecutionPlan::new(placement,
-            cuteafd_loader::placement::families::deepseek_v41::execution_hops(1))?;
+    pub fn bind_execution_plan(&self, placement: &cuteafd_loader_placement::placement::Placement) -> Result<()> {
+        let plan = cuteafd_loader_placement::placement::LayerExecutionPlan::new(placement,
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(1))?;
         let map = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::from_execution_plan(&plan)?;
         ensure!((0..40).all(|layer| map.attention(layer).ok() == Some(0)) && plan.hops().is_empty(),
             "single RTX execution differs from admitted ownership");
@@ -616,7 +616,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
                 let advance_us = prepare_timing.elapsed().as_micros() as u64;
                 if (2..14).contains(&layer) && !self.resources.upload.staged(1)
                     && self.resources.upload.can_enqueue(1)? {
-                    if let cuteafd_loader::EngramGatherPoll::Ready(lease) = requests.with_requests(|r| r.poll_engram_layer(guard.batch, 1))? {
+                    if let cuteafd_loader_placement::EngramGatherPoll::Ready(lease) = requests.with_requests(|r| r.poll_engram_layer(guard.batch, 1))? {
                         self.resources.upload.enqueue_lease(lease, guard.batch.engram_wave()?)?;
                     }
                 }
@@ -630,9 +630,9 @@ impl<'w, 'a> TargetPass<'w, 'a> {
                     if requests.cooperative_completion() || crate::shared::memory::chain::active() {
                         if !self.resources.upload.staged(gate) {
                             match requests.with_requests(|r| r.poll_engram_gather(guard.batch, &self.resources.lane))? {
-                                cuteafd_loader::EngramGatherPoll::Ready(lease) => self.resources.upload.enqueue_lease(lease, guard.batch.engram_wave()?)?,
-                                cuteafd_loader::EngramGatherPoll::Cancelled => anyhow::bail!("engram gather cancelled"),
-                                cuteafd_loader::EngramGatherPoll::Pending => anyhow::bail!("engram gather wait returned pending"),
+                                cuteafd_loader_placement::EngramGatherPoll::Ready(lease) => self.resources.upload.enqueue_lease(lease, guard.batch.engram_wave()?)?,
+                                cuteafd_loader_placement::EngramGatherPoll::Cancelled => anyhow::bail!("engram gather cancelled"),
+                                cuteafd_loader_placement::EngramGatherPoll::Pending => anyhow::bail!("engram gather wait returned pending"),
                             }
                         }
                         let rows = self.resources.upload.consume(gate)?;

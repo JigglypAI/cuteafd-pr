@@ -57,8 +57,8 @@ pub enum IntakeMode {
 }
 
 impl IntakeMode {
-    fn planner_mode(self) -> cuteafd_loader::placement::SparkIntakeMode {
-        use cuteafd_loader::placement::SparkIntakeMode;
+    fn planner_mode(self) -> cuteafd_loader_placement::placement::SparkIntakeMode {
+        use cuteafd_loader_placement::placement::SparkIntakeMode;
         match self { Self::Host => SparkIntakeMode::Host, Self::Pinned => SparkIntakeMode::Pinned,
             Self::Gpu => SparkIntakeMode::Gpu }
     }
@@ -1773,15 +1773,15 @@ pub struct SparkLink<'a> {
     world: cuteafd_transport::expert::SparkWorld,
     world_size: usize,
     capacity: u32,
-    admitted: Option<cuteafd_loader::placement::PreparedSparkLink>,
+    admitted: Option<cuteafd_loader_placement::placement::PreparedSparkLink>,
 }
 
 impl<'a> SparkLink<'a> {
     /// Startup/test-only: observe current transport ownership without progressing it.
-    pub fn allocation_census(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>,
+    pub fn allocation_census(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
         prefix: &str) -> Result<crate::shared::memory::receipts::Census> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::Lifetime;
+        use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut census = crate::shared::memory::receipts::Census::default();
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, prefix,
             Lifetime::TARGET, Category::Transport, "Spark link");
@@ -1850,8 +1850,8 @@ impl<'a> SparkLink<'a> {
     /// receive probe still runs inside with_egress_waves, never in preparation.
     pub fn prepared(library: &'a NativeLibrary, world: cuteafd_transport::expert::SparkWorld,
         peers: &[std::net::SocketAddr], config: cuteafd_transport::TcpTransportConfig,
-        admitted: cuteafd_loader::placement::PreparedSparkLink) -> Result<Self> {
-        use cuteafd_loader::placement::SparkWaveStaging;
+        admitted: cuteafd_loader_placement::placement::PreparedSparkLink) -> Result<Self> {
+        use cuteafd_loader_placement::placement::SparkWaveStaging;
         let spec = admitted.geometry();
         ensure!(spec.intake.ranks == peers.len() && spec.endpoints.endpoint.capacity as u64 == spec.intake.rows
             && config.max_frame_bytes == spec.endpoints.rings.max_frame_bytes,
@@ -1872,7 +1872,7 @@ impl<'a> SparkLink<'a> {
 
     /// Selected retained owner candidate; this is passive metadata from the
     /// already constructed exchange, not a new transport probe.
-    pub fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+    pub fn selected_admission(&self) -> Option<(cuteafd_loader_placement::placement::SparkIntakeMode, bool)> {
         self.exchange.as_ref().map(|waves|
             (self.intake.mode.planner_mode(), waves.has_pinned_landing()))
     }
@@ -1951,7 +1951,7 @@ impl<'a> SparkLink<'a> {
         self.idle_transport()?.bind_model_endpoint(endpoint)
     }
 
-    fn validate_admitted_bootstrap(admitted: &cuteafd_loader::placement::PreparedSparkLink,
+    fn validate_admitted_bootstrap(admitted: &cuteafd_loader_placement::placement::PreparedSparkLink,
         request: &cuteafd_transport::SparkSessionShape, staging: usize,
         egress_enabled: bool) -> Result<()> {
         let spec = admitted.geometry();
@@ -1964,13 +1964,13 @@ impl<'a> SparkLink<'a> {
             && widest == endpoint.ingress.request_row_bytes(request.hidden_dim as usize),
             "Spark bootstrap differs from admitted request geometry");
         let expected = match spec.waves.staging {
-            cuteafd_loader::placement::SparkWaveStaging::Registered { slot_bytes }
-            | cuteafd_loader::placement::SparkWaveStaging::Standalone { slot_bytes } => slot_bytes,
+            cuteafd_loader_placement::placement::SparkWaveStaging::Registered { slot_bytes }
+            | cuteafd_loader_placement::placement::SparkWaveStaging::Standalone { slot_bytes } => slot_bytes,
         };
         ensure!(staging.max(256) as u64 <= expected, "Spark request staging exceeds admission");
         if egress_enabled {
             let expected = match spec.waves.staging {
-                cuteafd_loader::placement::SparkWaveStaging::Registered { slot_bytes } => slot_bytes,
+                cuteafd_loader_placement::placement::SparkWaveStaging::Registered { slot_bytes } => slot_bytes,
                 _ => spec.unused_egress_bytes.context("registered egress missing from admission")?
                     / spec.intake.waves as u64,
             };
@@ -2054,7 +2054,7 @@ impl<'a> SparkLink<'a> {
         };
         if let Some(admitted) = &self.admitted {
             let check = (|| -> Result<()> {
-                use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location, PhaseOrder};
+                use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::PhaseOrder};
                 use cuteafd_core::memory_layout::Category;
                 let physical = [intake.device()];
                 let devices = CoordinatorDevices::new(&physical)?;
@@ -2217,7 +2217,7 @@ mod tests {
     #[test]
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
     fn mimo_endpoint_reservation_matches_allocated_backing() -> Result<()> {
-        use cuteafd_loader::families::mimo_v2::{admission, MimoExpertInput, MimoV2Config};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::admission, families::mimo_v2::MimoExpertInput, families::mimo_v2::MimoV2Config};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
         for hidden in [17, 6144] {
             let cfg = MimoV2Config::from_hf(&serde_json::json!({
@@ -2227,7 +2227,7 @@ mod tests {
                 "sliding_window": 128, "vocab_size": 256, "intermediate_size": 256,
                 "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 128,
             }))?;
-            use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity;
+            use cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoDecodeCapacity;
             // Both boot capacities (#438): the decode endpoint allocates the capacity's rows.
             for capacity in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
             for ranks in [1, 2, 6] { for rows in [1, 64, 256] { for waves in [1, 3, 4] {
@@ -2246,7 +2246,7 @@ mod tests {
                     endpoints[1].capacity as usize, hidden * 2, waves)?;
                 for (intake, slots) in [(&decode, 1), (&prefill, waves)] {
                     let backing: u64 = intake.planes.iter().map(|plane| plane._allocation.buffer.bytes as u64).sum();
-                    assert_eq!(backing, cuteafd_loader::serving_capacity::prefill_return_bytes(
+                    assert_eq!(backing, cuteafd_loader_placement::serving_capacity::prefill_return_bytes(
                         slots as u64, intake.rows as u64, ranks as u64, hidden as u64));
                 }
                 let actual = cuteafd_ffi::memory_ledger::snapshot()
@@ -2283,7 +2283,7 @@ mod tests {
             assert_eq!((offset, bytes), (slot * rows * row_bytes, rows * row_bytes));
             assert!((offset + bytes) as u64 <= backing);
         }
-        assert_eq!(cuteafd_loader::serving_capacity::prefill_return_bytes(
+        assert_eq!(cuteafd_loader_placement::serving_capacity::prefill_return_bytes(
             waves as u64, rows as u64, ranks, row_bytes as u64 / 2), ranks * backing);
         Ok(())
     }
@@ -3141,8 +3141,8 @@ mod tests {
             ExpertProtocolV2RouteEntry, ExpertV2SourceKind, ExpertV2Dtype};
         for rows in [64u32, 1024, 2048, 2752, 4096] {
             for dtype in [ExpertV2Dtype::Bf16, ExpertV2Dtype::Fp8E4m3Ue8m0K32] {
-                let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(
-                    &cuteafd_loader::plan::testing::glm5_config())?;
+                let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(
+                    &cuteafd_loader_placement::plan::testing::glm5_config())?;
                 let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32,
                     experts: cfg.experts as u32, topk: cfg.topk as u32,
                     intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
@@ -3164,8 +3164,8 @@ mod tests {
                 for ranks in [1, 4, 6, 8] {
                     let ingress = if dtype == ExpertV2Dtype::Bf16 { cuteafd_core::SparkIngress::Bf16 }
                         else { cuteafd_core::SparkIngress::Fp8K32 };
-                    let (decode, prefill) = cuteafd_loader::placement::families::glm5::admission::production_links(
-                        &cfg, ranks, cuteafd_loader::placement::planner::PrefillShape { rows: rows as u64, waves: 3 },
+                    let (decode, prefill) = cuteafd_loader_glm5::placement::families::glm5::admission::production_links(
+                        &cfg, ranks, cuteafd_loader_placement::placement::planner::PrefillShape { rows: rows as u64, waves: 3 },
                         ingress, cuteafd_core::SparkRings { max_frame_bytes: 128 << 20, depth: 8,
                             slot_bytes: 8 << 20, alignment: 4096 }, Default::default())?;
                     let mut links = vec![prefill.unwrap()];

@@ -2,11 +2,10 @@
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, BmsOwner, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::serving_capacity::step5::{summary_prefix_bytes, ByteSpan, RegionState, Step5BmsRank, Step5CacheLayout,
-    PAGE_ROWS, PROXY_DIM, REGION_ROWS, SUMMARY_PAGE_BYTES};
+use cuteafd_loader_step5::{serving_capacity::step5::summary_prefix_bytes, serving_capacity::step5::ByteSpan, serving_capacity::step5::RegionState, serving_capacity::step5::Step5BmsRank, serving_capacity::step5::Step5CacheLayout, serving_capacity::step5::PAGE_ROWS, serving_capacity::step5::PROXY_DIM, serving_capacity::step5::REGION_ROWS, serving_capacity::step5::SUMMARY_PAGE_BYTES};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 
-pub(super) use cuteafd_loader::plan::families::step5::admission::Reservation;
+pub(super) use cuteafd_loader_step5::plan::families::step5::admission::Reservation;
 
 /// Maintenance owns its stream; transactions use registered lane streams.
 /// Boundary operations join every live lane before copying shared state, on
@@ -391,7 +390,7 @@ impl<'a> CacheRank<'a> {
     }
 
     pub fn copy_page_rows(&self, from: u32, to: u32, rows: usize) -> Result<()> {
-        ensure!(rows <= cuteafd_loader::serving_capacity::step5::PAGE_ROWS as usize,
+        ensure!(rows <= cuteafd_loader_step5::serving_capacity::step5::PAGE_ROWS as usize,
             "Step-5 CSA tail longer than a page");
         ensure!(from != to, "Step-5 CSA COW requires distinct pages");
         let source = self.page_parts(from, rows as u64)?;
@@ -476,7 +475,7 @@ impl<'a> CacheRank<'a> {
     }
 
     fn snapshot_copies(&self, sequence: u64, slot: u64, frontier: u64, stages: &[u64])
-        -> Result<Vec<cuteafd_loader::serving_capacity::step5::SnapshotCopy>> {
+        -> Result<Vec<cuteafd_loader_step5::serving_capacity::step5::SnapshotCopy>> {
         let mut copies = self.layout.snapshot_copies(self.rank, frontier, stages, self.sequences,
             sequence, self.slots, slot)?;
         if self.pending_bank[sequence as usize].get() {
@@ -613,7 +612,7 @@ impl<'a> CacheRank<'a> {
     }
 
     fn restore_copies(&self, sequence: u64, slot: u64,
-        copies: Vec<cuteafd_loader::serving_capacity::step5::SnapshotCopy>) -> Result<()> {
+        copies: Vec<cuteafd_loader_step5::serving_capacity::step5::SnapshotCopy>) -> Result<()> {
         let marks = self.marks.as_ref().context("Step-5 prefix retention is disabled")?.buffer;
         let open_page = self.open_page_segment(sequence, slot)?;
         let mut guard = self.stream.cancellation_guard("Step-5 cache restore");
@@ -667,8 +666,8 @@ pub(super) mod tests {
     }
 
     /// The Step-5 geometry: 92 layers, every fourth a CSA layer, three MTP stages.
-    pub(in crate::families::step5) fn config() -> cuteafd_loader::plan::families::step5::Config {
-        cuteafd_loader::plan::families::step5::Config {
+    pub(in crate::families::step5) fn config() -> cuteafd_loader_step5::plan::families::step5::Config {
+        cuteafd_loader_step5::plan::families::step5::Config {
             norm_eps: 1e-5, hidden: 4096, vocab: 128896, layers: 92, mtp: 3,
             dense: 13824, experts: 352, intermediate: 1536, shared: 1536, topk: 8,
             heads: 64, groups: 4, dim: 192, window: 512, max_context: 1 << 20,

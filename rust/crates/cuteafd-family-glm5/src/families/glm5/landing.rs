@@ -5,7 +5,7 @@
 //! transform steps stay in the loader.
 use anyhow::{ensure, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

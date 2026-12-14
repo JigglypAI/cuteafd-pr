@@ -16,7 +16,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::Scalar, CuteafdDeviceBuffer as B};
-use cuteafd_loader::families::lfm3::Config;
+use cuteafd_loader_lfm3::families::lfm3::Config;
 use std::{ops::Range, rc::Rc};
 
 /// Fixed KV splits used by decode/verify full-GQA steps so graph keys do not
@@ -907,10 +907,7 @@ mod tests {
     #[test]
     fn rank_programs_load_carries_manifest_split_cap_for_small_unit_rows() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::lfm3::{
-            cache::KvFormats,
-            programs::{synthetic_fused_manifest, RankPrograms},
-        };
+        use cuteafd_loader_lfm3::{families::lfm3::cache::KvFormats, families::lfm3::programs::synthetic_fused_manifest, families::lfm3::programs::RankPrograms};
 
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;

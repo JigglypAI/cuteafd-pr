@@ -3,7 +3,7 @@ use super::*;
 use crate::shared::experts::exlr8::{grouped_decode_from_row, Exlr8Execution, Exlr8Weights};
 use crate::shared::memory::LoadStream;
 use cuteafd_ffi::{exlr8::KernelFamily, CuteafdDeviceBuffer, programs::Programs};
-use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
 use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2ResponseRef,
     ExpertV2Dtype, ProtocolV2RequestDevicePayload};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -99,7 +99,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     let info = library.cuda_device_info(library.cuda_get_device()?)?;
     let capability = (info.compute_capability_major, info.compute_capability_minor);
     let owners = spark_execution_workspace(config, |_, _, _, extent| {
-        let owner = cuteafd_loader::serving_capacity::spark_waves::exlr8_owner_from_specs(
+        let owner = cuteafd_loader_placement::serving_capacity::spark_waves::exlr8_owner_from_specs(
             |name| Ok(programs.spec(name)?.clone()), extent, geometry, unit_limit, config.exlr8_prefill_activations)?;
         Ok((owner.scratch.try_into()?, owner.io.try_into()?, owner.pinned_staging.try_into()?))
     })?;
@@ -203,7 +203,7 @@ impl<'w, 'a> Worker<'w, 'a> {
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         let geometry = cuteafd_core::expert_geometry();
         let row = geometry.hidden * 33 / 32;
-        let layout = cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry, row)?;
+        let layout = cuteafd_loader_placement::serving_capacity::spark_waves::staging_for_input(extent, geometry, row)?;
         if layout.rows == 0 { return Ok(()); }
         if let Some(rows) = extent.segment_rows().filter(|_| extent.staging_rows > K1_ROWS as u32) {
             self.segments = Some(Exlr8Execution::new_segments(self.library, self.programs, self.family,
@@ -521,7 +521,7 @@ mod tests {
         let extent = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752,
             compiled: 4096, staging_rows: 2752, buffered_units: 3 };
         for geometry in [ExpertGeometry::GLM5_FLASH, ExpertGeometry::GLM5] {
-            let layout = cuteafd_loader::serving_capacity::spark_waves::staging(extent, geometry)?;
+            let layout = cuteafd_loader_placement::serving_capacity::spark_waves::staging(extent, geometry)?;
             assert_eq!(layout.rows, 5504);
             assert_eq!(extent.segment_rows(), Some(layout.rows));
         }

@@ -1,6 +1,6 @@
 //! Measure bounded real-checkpoint TP4 staging without loading a GPU or the full model.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{read_official_v41_catalog, V41ExpertSelection};
+use cuteafd_loader_placement::{read_official_v41_catalog, V41ExpertSelection};
 use sha2::{Digest, Sha256};
 use std::os::fd::AsRawFd;
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};

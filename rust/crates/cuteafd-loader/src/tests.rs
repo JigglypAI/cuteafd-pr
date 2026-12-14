@@ -1,5 +1,5 @@
-use super::{encode_tokenizer_text, load_tensor_bytes, load_tensor_bytes_with_options, load_tensor_rows, load_tensor_rows_with_options, model_cache_dir, native_deepseek_v4_attention_tensor_specs, read_safetensors_metadata, read_tensor_bytes_into, read_tensor_bytes_into_with_options, read_tensor_row_prefix_into, read_tensor_row_prefix_into_with_options, read_tensor_row_window_into, read_tensor_rows_into, read_tensor_rows_into_with_options, resolve_snapshot, resolve_snapshot_at_revision, streaming_token_decoder, validate_native_deepseek_v4_attention_catalog, validate_native_fp4_expert_catalog, NativeDeepseekV4AttentionTensorFamily, NativeFp4ProjectionKind, TensorLoadOptions};
-use crate::catalog::{classify_tensor, is_quantization_tensor, read_model_facts, resolve_model_quantization_config, tensor_layer_id};
+use cuteafd_loader_io::{encode_tokenizer_text, load_tensor_bytes, load_tensor_bytes_with_options, load_tensor_rows, load_tensor_rows_with_options, model_cache_dir, native_deepseek_v4_attention_tensor_specs, read_safetensors_metadata, read_tensor_bytes_into, read_tensor_bytes_into_with_options, read_tensor_row_prefix_into, read_tensor_row_prefix_into_with_options, read_tensor_row_window_into, read_tensor_rows_into, read_tensor_rows_into_with_options, resolve_snapshot, resolve_snapshot_at_revision, streaming_token_decoder, validate_native_deepseek_v4_attention_catalog, validate_native_fp4_expert_catalog, NativeDeepseekV4AttentionTensorFamily, NativeFp4ProjectionKind, TensorLoadOptions};
+use cuteafd_loader_io::{catalog::classify_tensor, catalog::is_quantization_tensor, catalog::read_model_facts, catalog::resolve_model_quantization_config, catalog::tensor_layer_id};
 use cuteafd_core::{owner_for_expert, AttentionKind, DType, ModelFacts, ModelVariant, PlacementPolicy, TensorCatalog, TensorInfo, TensorRole, COORDINATOR_HOST, DS4_FLASH_NUM_HIDDEN_LAYERS, DS4_PRO_COMPRESS_RATIOS, GLM52_MTP_LAYER_ID};
 use std::fs::File;
 use std::io::Write;
@@ -458,7 +458,7 @@ fn native_fp4_contract_maps_checkpoint_w3_then_w1_to_sparkinfer_w13() {
     assert_eq!(summary.packed_weight_bytes, 3_072);
     assert_eq!(summary.e8m0_scale_bytes, 192);
 
-    let expert = super::native_fp4_expert(&catalog, 0, 0).unwrap();
+    let expert = cuteafd_loader_io::native_fp4_expert(&catalog, 0, 0).unwrap();
     let w13 = expert.sparkinfer_w13();
     assert_eq!(w13[0].kind, NativeFp4ProjectionKind::Up);
     assert_eq!(w13[0].weight.name, "layers.0.ffn.experts.0.w3.weight");
@@ -980,7 +980,7 @@ fn deepseek_v4_flash_expert_catalog_stages_tp4_shards() -> anyhow::Result<()> {
     let shape = *catalog.routed_experts();
     assert_eq!((shape.layers, shape.experts, shape.topk, shape.hidden, shape.intermediate), (43, 256, 6, 4096, 2048));
     assert_eq!(shape.geometry()?, cuteafd_core::ExpertGeometry::DEEPSEEK_V4_FLASH);
-    let staging = catalog.expert_staging(crate::V41ExpertSelection::BackboneTp {
+    let staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::BackboneTp {
         layer: 42,
         expert: 255,
         rank: 3,
@@ -1002,7 +1002,7 @@ fn deepseek_v4_flash_expert_catalog_stages_tp4_shards() -> anyhow::Result<()> {
 #[ignore]
 fn glm53_exl3_k4_catalog() {
     let snapshot = std::path::Path::new("/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC/snapshots/2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e");
-    let view = crate::plan::checkpoint::CheckpointView::select(snapshot, crate::plan::checkpoint::CoreView::Original).unwrap();
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original).unwrap();
     let catalog = crate::read_expert_catalog_view(&view).unwrap();
     let shape = *catalog.routed_experts();
     assert_eq!((shape.first_layer, shape.layers, shape.experts, shape.topk, shape.hidden, shape.intermediate),
@@ -1016,8 +1016,8 @@ fn glm53_exl3_k4_catalog() {
 #[ignore]
 fn glm53_official_config() {
     let snapshot = std::path::Path::new("/mnt/sparknest/hf-home/hub/models--zai-org--GLM-5.3/snapshots/935644c05e76fc198714f4cca449fd8b970ff6d7");
-    let cfg = crate::families::glm5::GlmDsaConfig::read(snapshot).unwrap();
-    let full = cfg.indexers.iter().filter(|&&i| i == crate::families::glm5::GlmIndexer::Full).count();
+    let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::read(snapshot).unwrap();
+    let full = cfg.indexers.iter().filter(|&&i| i == cuteafd_loader_glm5::families::glm5::GlmIndexer::Full).count();
     assert_eq!((cfg.layers, cfg.hidden, cfg.first_moe_layer, cfg.topk, full), (78, 6144, 3, 8, 21));
     assert_eq!(cfg.rope_theta, 8.0e6);
 }

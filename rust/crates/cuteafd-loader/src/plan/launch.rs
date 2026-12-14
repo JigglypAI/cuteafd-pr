@@ -5,30 +5,14 @@
 //! scripts (which run without a cuteafd binary); both are checked against
 //! `tests/fixtures/launch-families.json`.
 use anyhow::{bail, Result};
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::families::{glm5::GlmDsaConfig, glm5_flash::GlmNextConfig, mimo_v2::MimoV2Config, qwen4::Qwen4Config};
+use cuteafd_loader_glm5::families::glm5::GlmDsaConfig;
+use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
+use cuteafd_loader_mimo_v2::families::mimo_v2::MimoV2Config;
+use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LaunchDescription {
-    pub family: &'static str,
-    pub model_type: String,
-    /// First decoder layer with routed experts.
-    pub first_expert_layer: usize,
-    /// Last decoder layer the Spark ranks serve; `None` through the end
-    /// (MTP/nextn layers included).
-    pub last_expert_layer: Option<usize>,
-}
-
-impl LaunchDescription {
-    /// `FAMILY MODEL_TYPE FIRST LAST` (LAST -1: through the end), as
-    /// checkpoint-family.py prints it.
-    pub fn line(&self) -> String {
-        let last = self.last_expert_layer.map_or("-1".to_string(), |l| l.to_string());
-        format!("{} {} {} {last}", self.family, self.model_type, self.first_expert_layer)
-    }
-}
+pub use cuteafd_loader_plan::plan::spec::LaunchDescription;
 
 /// The launch description of `config.json`.
 pub fn describe(config: &Value) -> Result<LaunchDescription> {
@@ -56,7 +40,7 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             ("qwen4_moe", 0, Some(cfg.layers - 1))
         }
         "qwen3_5" => {
-            let cfg = crate::families::qwen3_5::Qwen35Config::from_hf(config)?;
+            let cfg = cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config::from_hf(config)?;
             ("qwen3_5", cfg.attention.len(), Some(cfg.attention.len() - 1))
         }
         "step5_vl" | "step5" => {
@@ -64,7 +48,7 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             ("step5", first, Some(last))
         }
         "mistral_large4" => {
-            let cfg = crate::families::mistral_large4::Ml4Config::from_hf(config)?;
+            let cfg = cuteafd_loader_glm5::families::mistral_large4::Ml4Config::from_hf(config)?;
             // The bundled mtp_dspark drafter is dense: Sparks serve backbone layers only.
             ("mistral_large4", cfg.first_moe_layer, Some(cfg.layers - 1))
         }
@@ -75,17 +59,17 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
         // `text_config.moe_layer_freq` marks routed layers; the bundled DSpark
         // drafter is dense, so the Sparks serve backbone layers only.
         "inkling2" => {
-            let cfg = crate::families::inkling2::Inkling2Config::from_hf(config)?;
+            let cfg = cuteafd_loader_inkling2::families::inkling2::Inkling2Config::from_hf(config)?;
             // Every Inkling 2 layer is routed; the bundled dSpark drafter is dense.
             ("inkling2", 0, Some(cfg.layers - 1))
         }
         "inkling2_loop" => {
-            let cfg = crate::families::inkling2_mini::Inkling2MiniConfig::from_hf(config)?;
+            let cfg = cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig::from_hf(config)?;
             // Every physical layer is routed (TP1 local); the bundled dSpark drafter is dense.
             ("inkling2_mini", 0, Some(cfg.text.layers - 1))
         }
         "minimax_m3_vl" => {
-            let cfg = crate::families::minimax_m3::MiniMaxM3Config::from_hf(config)?;
+            let cfg = cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config::from_hf(config)?;
             let first = cfg.moe.iter().position(|&moe| moe).unwrap_or(cfg.layers);
             if cfg.moe[first..].iter().any(|&moe| !moe) {
                 bail!("unsupported minimax_m3 MoE layer pattern: dense layer after a routed one");
@@ -94,18 +78,18 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
         }
         // Every Muse decoder layer is a MoE (`mlp_layer_types` all sparse).
         "muse_spark" => {
-            let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(config)?;
+            let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(config)?;
             ("muse_spark", 0, Some(cfg.layers - 1))
         }
         // Ergo: dense prefix (layer 0), then ungated MoE layers 1..=63.
         "ergo" => {
-            let cfg = crate::families::ergo::ErgoConfig::from_hf(config)?;
+            let cfg = cuteafd_loader_ergo::families::ergo::ErgoConfig::from_hf(config)?;
             let first = cfg.dense.iter().position(|dense| !dense).unwrap_or(cfg.layers);
             ("ergo", first, Some(cfg.layers - 1))
         }
         // Hy4: dense prefix (layer 0), then direct MoE layers 1..=77; DFly2 drafter is dense.
         "hy_v4_vl" => {
-            let cfg = crate::families::hy4::Hy4Config::from_hf(config)?;
+            let cfg = cuteafd_loader_hy4::families::hy4::Hy4Config::from_hf(config)?;
             let first = cfg.dense_layer.iter().position(|dense| !dense).unwrap_or(cfg.layers);
             if cfg.dense_layer[first..].iter().any(|dense| *dense) {
                 bail!("unsupported hy4 MoE layer pattern: dense layer after a routed one");
@@ -114,7 +98,7 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
         }
         // Hy4-flash: dense prefix (layer 0), then LatentMoE layers 1..=41; DFly2 drafter is dense.
         "hy_v4_flash" => {
-            let cfg = crate::families::hy4_flash::Hy4FlashConfig::from_hf(config)?;
+            let cfg = cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig::from_hf(config)?;
             let first = cfg.dense_layer.iter().position(|dense| !dense).unwrap_or(cfg.layers);
             if cfg.dense_layer[first..].iter().any(|dense| *dense) {
                 bail!("unsupported hy4_flash MoE layer pattern: dense layer after a routed one");
@@ -122,12 +106,12 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             ("hy4_flash", first, Some(cfg.layers - 1))
         }
         "ernie5_5_moe" => {
-            let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
+            let cfg = cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
             ("ernie55_flash", cfg.first_dense, Some(cfg.layers - 1))
         }
         // Ling: dense prefix (layers 0-3), then routed layers 4..=71; the NextN layer stays off the Sparks.
         "bailing_moe_v3_vl" => {
-            let cfg = crate::families::ling3::Ling3Config::from_hf(config)?;
+            let cfg = cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(config)?;
             ("ling3", cfg.first_dense, Some(cfg.layers - 1))
         }
         // LFM3: dense RTX-only hybrid (short conv + full/sliding GQA); no routed Spark layers.

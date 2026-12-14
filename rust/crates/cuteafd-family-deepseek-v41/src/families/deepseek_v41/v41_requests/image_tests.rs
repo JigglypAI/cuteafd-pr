@@ -1,6 +1,6 @@
 use super::*;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use cuteafd_loader::{V41Image, V41ImageSpan, V41_IMAGE_TOKEN_ID};
+use cuteafd_loader_io::{V41Image, V41ImageSpan, V41_IMAGE_TOKEN_ID};
 
 #[test]
 #[ignore = "requires CUDA, official checkpoint and mapped Engram tables"]
@@ -11,9 +11,9 @@ fn native_request_image_masks_features_and_history() -> Result<()> {
     let model =
         std::path::PathBuf::from(std::env::var_os("CUTEAFD_VISION_MODEL").context("vision model")?);
     let catalog =
-        cuteafd_loader::read_official_v41_catalog(&model)?;
-    let map = cuteafd_loader::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
-    let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader::EngramStagingShape::new(4096, 2, 1)?, 0)? };
+        cuteafd_loader_placement::read_official_v41_catalog(&model)?;
+    let map = cuteafd_loader_io::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
+    let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(4096, 2, 1)?, 0)? };
     let mut requests = Requests::new(
         &lib,
         pipeline,
@@ -31,7 +31,7 @@ fn native_request_image_masks_features_and_history() -> Result<()> {
     )?;
     let mut embedding =
         TargetEmbeddingWave::new(&lib, &table, 4096, TargetEmbeddingWave::device_bytes(4096)?)?;
-    let map = cuteafd_loader::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
+    let map = cuteafd_loader_io::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
     let mut all_tokens = Vec::new();
     let mut expected_masks = Vec::new();
     let mut expected_features = Vec::new();

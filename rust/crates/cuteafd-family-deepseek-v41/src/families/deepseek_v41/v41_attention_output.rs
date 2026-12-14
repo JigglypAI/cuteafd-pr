@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 const ROW_BYTES: [usize; 5] = [65536, 16384, 10240, 8, 256];
 #[cfg(test)]
@@ -725,7 +725,7 @@ mod window_graph_tests {
     fn run(gated: bool) -> Result<()> {
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let layer = 2;
         let weights = AttentionOutputWeights::load(&library, &catalog, layer,
             AttentionOutputWeights::device_bytes(&library, &catalog, layer)?, 1 << 20)?;
@@ -793,7 +793,7 @@ mod tp2_tests {
     #[ignore = "requires checkpoint, two GPUs and projection shard AOT"]
     fn checkpoint_tp2_output_preserves_grouped_rotary() -> Result<()> {
         let library=unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&library,id:0},Device {library:&library,id:1}];
         let runtime=tokio::runtime::Builder::new_current_thread().build()?;
         for (owner,layer) in [(0,2),(1,20)] {
@@ -910,7 +910,7 @@ mod bounded_graph_oracle {
         // SAFETY: library and checkpoint owners outlive all waves and launches.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         library.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let weights = AttentionOutputWeights::load(&library, &catalog, 2,
             AttentionOutputWeights::device_bytes(&library, &catalog, 2)?, 1 << 20)?;

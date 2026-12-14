@@ -81,7 +81,7 @@ def test_exl3_bridge_additive_symbol_and_legacy_isolation(tmp_path):
             write(tmp_path, {**actual, field: bad})
 
 
-# Pinned identically in rust/crates/cuteafd-loader/src/families/ling3/kit/tests.rs.
+# Pinned identically in rust/crates/cuteafd-loader-ling3/src/families/ling3/kit/tests.rs.
 GOLDEN_KIT_SHA256 = "0e0d8aac6af81f7403d76c80545e68b7baf2eb7b1c98a5d716fb7861c48b106c"
 
 
@@ -98,7 +98,7 @@ def test_kit_document_digest_matches_the_rust_reader_golden():
     reordered = json.loads(json.dumps(dict(reversed(list(kit.items())))))
     reordered["banks"][0]["identity"] = dict(reversed(list(reordered["banks"][0]["identity"].items())))
     assert ling.kit_digest(reordered) == GOLDEN_KIT_SHA256
-    rust = (ROOT / "rust/crates/cuteafd-loader/src/families/ling3/kit/tests.rs").read_text()
+    rust = (ROOT / "rust/crates/cuteafd-loader-ling3/src/families/ling3/kit/tests.rs").read_text()
     assert f'const GOLDEN_KIT_SHA256: &str = "{GOLDEN_KIT_SHA256}";' in rust
     kit["banks"].reverse()
     assert ling.kit_digest(kit) != GOLDEN_KIT_SHA256

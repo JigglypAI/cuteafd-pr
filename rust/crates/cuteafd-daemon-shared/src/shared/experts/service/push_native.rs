@@ -6,7 +6,7 @@ use crate::shared::{experts::layer::ExpertLoadBudget, memory::{device::Device,
     weight_arena::ExpectedCoverage}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{NativeLibrary, push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES}};
-use cuteafd_loader::{OfficialV41Catalog, push_load::{JoinArgs, PushClient}};
+use cuteafd_loader_placement::{OfficialV41Catalog, push_load::JoinArgs, push_load::PushClient};
 use cuteafd_transport::worker_selection::push::{self, Offer};
 use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 
@@ -29,7 +29,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         }
         let plan = RankPlan::new(catalog, &slices, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
-        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "native push source is not a SparkNest shard");
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
         let peak = load_peak(plan.layout.bytes(), plan.scratch, plan.host_scratch, headroom)?;
@@ -54,11 +54,11 @@ fn load_peak(resident: usize, scratch: usize, host: usize, headroom: usize) -> R
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan,
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
     selections: &[ExpertLayer], budgets: &[ExpertLoadBudget], rank_id: usize,
-    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader::push_load::Credentials)
+    client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials)
     -> Result<Option<Vec<ExpertWeights<'a>>>> {
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device { library, id: library.cuda_get_device()? };
     tracing::info!(group, rank = rank_id, "Spark native planes push rank joining load group");
     let joined = (|| -> Result<_> {

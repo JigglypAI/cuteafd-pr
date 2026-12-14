@@ -4,7 +4,7 @@ use crate::shared::memory::{device::{Allocation, Device, Event, Stream}};
 use anyhow::{ensure, Context, Result};
 use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use cuteafd_ffi::{CuteafdDeviceBuffer, V41Fp8Plan, V41PeerCopy};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -32,7 +32,7 @@ impl<'a> Weights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         let name = format!("gpu{}.layers.{}.attn.{}.weight", self.device.id, self.layer, self.kind.name());
         self.weight.inventory(inventory, &name)?;
-        self.scales.inventory(inventory, &cuteafd_loader::placement::families::deepseek_v41::weight_layout::packed_scale_name(&name))
+        self.scales.inventory(inventory, &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&name))
     }
     pub fn device_bytes(kind: Kind) -> usize {
         let (k,n)=kind.geometry(); k*(n/2) + k*(n/2)/32
@@ -59,7 +59,7 @@ impl<'a> Weights<'a> {
         let stream=Stream::new(device)?;
         let weight=crate::shared::memory::weight_arena::weight_allocation(device,arena,&weight_name,k*n, ArenaTag::weights("v41/target"))?;
         let scales=crate::shared::memory::weight_arena::weight_allocation(device,arena,
-            &cuteafd_loader::placement::families::deepseek_v41::weight_layout::packed_scale_name(&weight_name),k*n/32, ArenaTag::weights("v41/target"))?;
+            &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&weight_name),k*n/32, ArenaTag::weights("v41/target"))?;
         let dense = crate::shared::experts::rtx::dense::DenseLoad::mount(device.library);
         Self::load_operands(&dense, device.id, super::v41_tensors::half(catalog, &weight_name, 0, rank)?,
             super::v41_tensors::half(catalog, &scale_name, 0, rank)?, k, n, weight.buffer, scales.buffer, stream.raw)?;
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn tp2_query_and_output_push_record_without_mount_reads() -> Result<()> {
         use crate::shared::experts::rtx::dense::{self, Rect, Job};
-        use cuteafd_loader::plan::testing::{t, write_snapshot};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let lib = fixture.load()?;
         let root = tempfile::tempdir_in(fixture.directory())?;
@@ -438,7 +438,7 @@ mod tests {
                 t(&weight, "F8_E4M3", &[2 * n, k]),
                 t(&scale, "F8_E8M0", &[2 * n / 32, k / 32]),
             ], None);
-            let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+            let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
             let whole = Rect::tensor(&checkpoint, &weight, None, None)?;
             let grid = Rect::tensor(&checkpoint, &scale, None, None)?;
             let saved = whole.path.with_extension("held");
@@ -447,7 +447,7 @@ mod tests {
                 let device = Device { library: &lib, id: rank as i32 };
                 let requests = [(weight.clone(), k * n), (scale.clone(), k * n / 32)];
                 let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device,
-                    cuteafd_loader::serving_capacity::WeightArenaLayout::new("projection/push", requests)?,
+                    cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("projection/push", requests)?,
                     ArenaTag::weights("v41/target"))?;
                 let dst = arena.view(&weight, k * n)?;
                 let packed = arena.view(&scale, k * n / 32)?;
@@ -475,7 +475,7 @@ mod tests {
     #[ignore = "requires checkpoint, projection shard AOT and two CUDA GPUs"]
     fn checkpoint_dual_projection_lanes_match_full() -> Result<()> {
         let lib=unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device { library:&lib,id:0 },Device { library:&lib,id:1 }];
         let runtime=tokio::runtime::Builder::new_current_thread().build()?;
         for kind in [Kind::QueryB,Kind::OutputB] {
@@ -645,7 +645,7 @@ mod shared_storage_tests {
     use crate::shared::memory::chain::StageChain;
     fn run(kind: Kind, guarded: bool) -> Result<()> {
         let lib=unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         lib.cuda_set_device(0)?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let weights=[vec![Weights::load(devices[0],&catalog,2,kind,0,Weights::load_peak_device_bytes(kind))?],

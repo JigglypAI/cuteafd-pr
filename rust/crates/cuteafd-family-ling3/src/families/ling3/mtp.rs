@@ -55,7 +55,8 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::{families::ling3::{cache, Ling3Config}, serving_capacity::decode_graph_key::decode_page_stride};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
+use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::{ffi::c_void, rc::Rc};
 
 /// Chained drafts per round: the family's native NextN block (`plan` `decode_rows`).

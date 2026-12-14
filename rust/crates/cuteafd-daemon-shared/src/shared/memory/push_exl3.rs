@@ -5,8 +5,7 @@ pub mod tests;
 use super::{weight_arena::ArenaLayout, weight_validation::ValidationLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::SparkSlice;
-use cuteafd_loader::{push_load::{builder::{Builder, CheckedPlan, Destination}, PushClient, PushGroup},
-    OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup, OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -69,7 +68,7 @@ impl RankPlan {
 }
 
 fn rank_plans(catalog: &OfficialV41Catalog, layers: &[usize],
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer]) -> Result<Vec<RankPlan>> {
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer]) -> Result<Vec<RankPlan>> {
     ensure!(offers.len() == assignments.len(), "push offer world differs from admission");
     let mut plans = Vec::with_capacity(offers.len());
     // Bound CPU/memory concurrency and join in rank order so plan IDs stay deterministic.
@@ -95,10 +94,10 @@ fn rank_plans(catalog: &OfficialV41Catalog, layers: &[usize],
 /// Offers past the Spark assignments are coordinator ranks; `coordinator`
 /// appends their entries (it receives the group's root and those offers).
 pub fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog, layers: &[usize],
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer],
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer],
     coordinator: Option<&CoordinatorRanks>) -> Result<PushGroup> {
     let started = std::time::Instant::now();
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let sparks = assignments.len();
     ensure!(offers.len() == sparks + coordinator.map_or(0, |c| c.ranks), "push offer world differs from admission");
     let plans = rank_plans(catalog, layers, assignments, &offers[..sparks])?;
@@ -110,9 +109,9 @@ pub fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog, layers: &[usize],
     let appended = started.elapsed();
     let checked = builder.finish()?;
     let checked_at = started.elapsed();
-    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "push source is not a SparkNest shard");
-    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
+    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let source_checked = started.elapsed();
@@ -139,14 +138,14 @@ pub struct CoordinatorRanks {
 /// coordinator GPU and `coordinator` appends all of their entries.
 pub fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41Catalog>, offers: &[Offer],
     coordinator: &CoordinatorRanks, client: &PushClient) -> Result<PushGroup> {
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     ensure!(offers.len() == coordinator.ranks, "coordinator push offers differ from its ranks");
     let mut builder = Builder::new(&root, offers.iter().map(|o| o.arena_bytes).collect());
     (coordinator.append)(&mut builder, catalog, offers)?;
     let checked = builder.finish()?;
-    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "coordinator push source is not a SparkNest shard");
-    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
+    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     if catalog.is_some_and(|catalog| catalog.pmul1x().is_some()) {
@@ -157,7 +156,7 @@ pub fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41Catalog>
 }
 
 pub fn validate_offer(offer: &Offer, rank: usize,
-    assignment: &cuteafd_loader::placement::SparkAssignment, expected: &[Placement], logical: u64) -> Result<()> {
+    assignment: &cuteafd_loader_placement::placement::SparkAssignment, expected: &[Placement], logical: u64) -> Result<()> {
     ensure!(offer.rank == rank && assignment.rank as usize == rank && !offer.host.is_empty()
         && offer.arena_bytes == logical && offer.placement == expected
         && offer.placement.iter().map(|p| &p.slice).eq(assignment.slices.iter()),

@@ -22,13 +22,11 @@ use cuteafd_ffi::draft_projection::ProjectionOutput;
 use cuteafd_ffi::native_attention::Fp8Projections;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef, NativeLibrary};
-use cuteafd_loader::families::hy4_common::HEAD_STEM;
-use cuteafd_loader::formats::dense_trellis::TrellisSide;
-use cuteafd_loader::formats::native_attention::{Fp8Role, NativeLayout};
-use cuteafd_loader::formats::trellis_core::{
-    CoreProjection, CoreSplit, CoreWeightLayout as SharedCoreWeightLayout, ProjectionScratchLayout,
-};
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_hy4::families::hy4_common::HEAD_STEM;
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_placement::{formats::native_attention::Fp8Role, formats::native_attention::NativeLayout};
+use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::CoreWeightLayout as SharedCoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
@@ -503,7 +501,7 @@ impl<'a> Hy4NativeCore<'a> {
                 Some(scales.buffer),
             )?;
             let fp8_dense = DenseLoad::mount(device.library);
-            fp8_dense.admit_mount(cuteafd_loader::shared::dense_read::MountLoad::from_headers(
+            fp8_dense.admit_mount(cuteafd_loader_placement::shared::dense_read::MountLoad::from_headers(
                 selected.tensors.iter().map(|t| &t.meta),
                 native.ranks,
             )?)?;

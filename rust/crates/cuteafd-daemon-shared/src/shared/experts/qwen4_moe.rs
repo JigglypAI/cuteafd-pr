@@ -12,11 +12,7 @@ use cuteafd_ffi::{
     qwen4_moe::{ExpertProgram, Operands},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::placement::families::qwen4::moe_experts::{
-    mount::{wire_route_bytes, ExpertSources, UNIT_STAGING_BYTES},
-    programs::{OfflinePrograms, SlotWorkspace},
-    ExpertArena,
-};
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::mount::wire_route_bytes, placement::families::qwen4::moe_experts::mount::ExpertSources, placement::families::qwen4::moe_experts::mount::UNIT_STAGING_BYTES, placement::families::qwen4::moe_experts::programs::OfflinePrograms, placement::families::qwen4::moe_experts::programs::SlotWorkspace, placement::families::qwen4::moe_experts::ExpertArena};
 use cuteafd_transport::{expert::BackboneRequest, ExpertV2Dtype};
 use std::{collections::BTreeMap, ffi::c_void, ops::Range, rc::Rc};
 
@@ -771,8 +767,8 @@ impl<'a> ExpertSlot<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::qwen4::Qwen4Config;
-    use cuteafd_loader::placement::families::qwen4::moe_experts::ExpertHome;
+    use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
+    use cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::ExpertHome;
 
     #[test]
     fn push_arena_is_the_planned_backing_with_only_lookups_generated() -> Result<()> {

@@ -24,7 +24,7 @@ pub fn checkpoint_context(snapshot: &Path, manifest: &Path, family: &str, reques
 
 pub fn checkpoint_context_config(config: &serde_json::Value, manifest: &Path,
     family: &str, requested: usize) -> Result<usize> {
-    let checkpoint: usize = cuteafd_loader::serving_capacity::checkpoint_context_limit(config)?
+    let checkpoint: usize = cuteafd_loader_placement::serving_capacity::checkpoint_context_limit(config)?
         .with_context(|| format!("{family} checkpoint lacks max_position_embeddings"))?.try_into()?;
     let compiled = if family == "mimo_v2" { None } else {
         let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
@@ -45,8 +45,8 @@ pub fn checkpoint_context_config(config: &serde_json::Value, manifest: &Path,
     }
 }
 
-pub fn pool_context(family: &str, context: cuteafd_loader::placement::planner::Context, pool: usize) -> Result<usize> {
-    let supported = cuteafd_loader::serving_capacity::pool_context(context, pool)
+pub fn pool_context(family: &str, context: cuteafd_loader_placement::placement::planner::Context, pool: usize) -> Result<usize> {
+    let supported = cuteafd_loader_placement::serving_capacity::pool_context(context, pool)
         .map_err(|error| anyhow::anyhow!("{family}: {error}"))?;
     if supported as u64 != context.maximum {
         tracing::info!(family, checkpoint_context = context.maximum, admitted_pool = pool, max_context = supported,
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn user_context_is_one_auto_or_pin_contract() {
-        use cuteafd_loader::placement::planner::{Context, Pin};
+        use cuteafd_loader_placement::{placement::planner::Context, placement::planner::Pin};
         assert_eq!(parse_tokens::<u64>("auto").unwrap(), 0);
         assert_eq!(parse_tokens::<usize>("634304").unwrap(), 634304);
         for invalid in ["", "0", "01", "-1", "+1", "1048577", "1M"] {
@@ -132,12 +132,12 @@ mod tests {
             let path = dir.path().join("PROGRAMS.json");
             std::fs::write(&path, value.to_string()).unwrap();
             let full = checkpoint_context(dir.path(), &path, "deepseek_v4", 0).unwrap();
-            assert_eq!(pool_context("deepseek_v4", cuteafd_loader::placement::planner::Context::automatic(full as u64), 32768).unwrap(), 32768);
+            assert_eq!(pool_context("deepseek_v4", cuteafd_loader_placement::placement::planner::Context::automatic(full as u64), 32768).unwrap(), 32768);
             assert_eq!(checkpoint_context(dir.path(), &path, "deepseek_v4", 16384).unwrap(), 16384);
-            assert_eq!(cuteafd_loader::serving_capacity::compiled_c128_width(&value, family).unwrap(), 1024);
+            assert_eq!(cuteafd_loader_deepseek::serving_capacity::compiled_c128_width(&value, family).unwrap(), 1024);
             let mut bad = value.clone();
             bad["programs"][1]["params"]["indexed_width"] = 128.into();
-            assert!(cuteafd_loader::serving_capacity::compiled_c128_width(&bad, family).is_err());
+            assert!(cuteafd_loader_deepseek::serving_capacity::compiled_c128_width(&bad, family).is_err());
         }
     }
 
@@ -170,9 +170,9 @@ mod tests {
         std::fs::write(&manifest, r#"{"capacities":{"max_context":131072}}"#).unwrap();
         assert_eq!(checkpoint_context(dir.path(), &manifest, "qwen4", 0).unwrap(), 131072);
         assert!(checkpoint_context(dir.path(), &manifest, "qwen4", 131073).is_err());
-        assert_eq!(pool_context("mimo_v2", cuteafd_loader::placement::planner::Context::automatic(1048576 as u64), 962560).unwrap(), 962560);
-        assert!(pool_context("mimo_v2", cuteafd_loader::placement::planner::Context::pinned(1048576 as u64), 962560).is_err());
-        assert_eq!(pool_context("glm5", cuteafd_loader::placement::planner::Context::pinned(32768 as u64), 65536).unwrap(), 32768);
-        assert_eq!(pool_context("glm5", cuteafd_loader::placement::planner::Context::automatic(131072 as u64), 64).unwrap(), 64);
+        assert_eq!(pool_context("mimo_v2", cuteafd_loader_placement::placement::planner::Context::automatic(1048576 as u64), 962560).unwrap(), 962560);
+        assert!(pool_context("mimo_v2", cuteafd_loader_placement::placement::planner::Context::pinned(1048576 as u64), 962560).is_err());
+        assert_eq!(pool_context("glm5", cuteafd_loader_placement::placement::planner::Context::pinned(32768 as u64), 65536).unwrap(), 32768);
+        assert_eq!(pool_context("glm5", cuteafd_loader_placement::placement::planner::Context::automatic(131072 as u64), 64).unwrap(), 64);
     }
 }

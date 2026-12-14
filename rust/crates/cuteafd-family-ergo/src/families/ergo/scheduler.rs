@@ -28,7 +28,7 @@ use cuteafd_engine::{
     prefix::{PrefixCache, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::ergo::{ErgoConfig, cache::SWA_RING_STEP, lane::MAX_DECODE_ROWS};
+use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::cache::SWA_RING_STEP, families::ergo::lane::MAX_DECODE_ROWS};
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -1377,7 +1377,7 @@ mod tests {
     fn packed_member_head_reads_library_while_submission_holds_execution() -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
         let shape = Shape {
             unit_rows: 128,
             waves: 3,
@@ -1547,7 +1547,7 @@ mod tests {
         -> Result<T> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let cfg = ErgoConfig::from_hf(&cuteafd_loader::plan::testing::ergo_config())?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
         let shape = Shape { unit_rows: 128, waves: 3, context: 1024, slots, decode_rows: 64, host_prefix_bytes: 0 };
         let log = Rc::new(Log::default());
         let adapter = Adapter {

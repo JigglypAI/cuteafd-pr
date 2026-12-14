@@ -19,8 +19,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsStaging, MlaKvLayout, KV_BMS_MLA_CHANNELS, MLA_ROPE_DIMS};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
-use cuteafd_loader::families::hy4_bms::{BmsOwners, BmsPrograms};
-use cuteafd_loader::families::hy4_common::PAGE_ROWS;
+use cuteafd_loader_hy4::{families::hy4_bms::BmsOwners, families::hy4_bms::BmsPrograms};
+use cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS;
 
 use super::weights::slice_buf;
 use crate::shared::bms_kernels::{bind_mla, MlaOpenWrite, MlaPrograms, MlaSealLayer, ProgramSealer, RankSealer, SealPages};
@@ -553,9 +553,9 @@ mod tests {
     fn one_gpu_bms_launches_load_the_wave_e_exports() {
         use crate::shared::bms_wave_e;
         use cuteafd_core::{check_installed_programs, MlaBmsProgram};
-        use cuteafd_loader::families::hy4_bms::{LATENT_POINTERS, LATENT_STEM};
-        use cuteafd_loader::families::hy4_flash::records::{record_programs as flash_programs, KvFormats};
-        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader_hy4::{families::hy4_bms::LATENT_POINTERS, families::hy4_bms::LATENT_STEM};
+        use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs as flash_programs, families::hy4_flash::records::KvFormats};
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
         const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"];
         const PACK: &[&str] = &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"];
         let manifest = bms_wave_e::manifest();
@@ -564,10 +564,10 @@ mod tests {
             for draft_tp in [None, Some(1)] {
                 let scope = RecordScope { gpus: 1, context_split: false, draft_tp };
                 for (prefix, programs, draft_rows, draft_scratch) in [
-                    ("hy4", cuteafd_loader::families::hy4::records::record_programs(layout, scope), 7 * 64,
-                        cuteafd_loader::families::hy4::draft::attention_scratch_bytes(64, 1)),
+                    ("hy4", cuteafd_loader_hy4::families::hy4::records::record_programs(layout, scope), 7 * 64,
+                        cuteafd_loader_hy4::families::hy4::draft::attention_scratch_bytes(64, 1)),
                     ("hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope), 6 * 64,
-                        cuteafd_loader::families::hy4_flash::draft::attention_scratch_bytes(64, 1))] {
+                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(64, 1))] {
                     let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
                     let stem = |name: &str| name.split_once('_').unwrap().1.trim_end_matches(&format!("_{}", layout.program_tag()))
                         .to_string();
@@ -579,7 +579,7 @@ mod tests {
                             LATENT_STEM => (LATENT_POINTERS, b"i".to_vec(), 4096, None),
                             // The target's per-row split planes (both models admit 64 heads' worth).
                             "mla_dsa_decode" => (ATTENTION, b"iili".to_vec(), 4096,
-                                Some(cuteafd_loader::families::hy4::execution::mla_split_scratch_bytes(1, 1))),
+                                Some(cuteafd_loader_hy4::families::hy4::execution::mla_split_scratch_bytes(1, 1))),
                             // The drafter's batch scratch, over its widest launch.
                             "draft_attention" => (ATTENTION, b"iili".to_vec(), draft_rows, Some(draft_scratch / draft_rows)),
                             "mla_rank_norm_pack" => (PACK, b"i".to_vec(), draft_rows, None),
@@ -630,9 +630,9 @@ mod tests {
     fn context_split_bms_launches_load_the_wave_e_tp2_exports() {
         use crate::shared::bms_wave_e;
         use cuteafd_core::{check_installed_programs, MlaBmsProgram};
-        use cuteafd_loader::families::hy4_bms::{LATENT_POINTERS, LATENT_STEM};
-        use cuteafd_loader::families::hy4_flash::records::{record_programs as flash_programs, KvFormats};
-        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader_hy4::{families::hy4_bms::LATENT_POINTERS, families::hy4_bms::LATENT_STEM};
+        use cuteafd_loader_hy4::{families::hy4_flash::records::record_programs as flash_programs, families::hy4_flash::records::KvFormats};
+        use cuteafd_loader_hy4::families::hy4_records::RecordScope;
         const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"];
         const PACK: &[&str] = &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"];
         let manifest = bms_wave_e::manifest();
@@ -643,14 +643,14 @@ mod tests {
             for draft_tp in [None, Some(2)] {
                 let scope = RecordScope { gpus: 2, context_split: true, draft_tp };
                 for (prefix, tp1, programs, half, reader_row, partial, draft_rows, draft_scratch) in [
-                    ("hy42", "hy4", cuteafd_loader::families::hy4::records::record_programs(layout, scope), 32,
-                        cuteafd_loader::families::hy4::execution::mla_split_scratch_bytes(1, 2),
-                        cuteafd_loader::families::hy4::execution::hy4_dsa_partial_scratch_bytes(64), 7 * 64,
-                        cuteafd_loader::families::hy4::draft::attention_scratch_bytes(64, 2)),
+                    ("hy42", "hy4", cuteafd_loader_hy4::families::hy4::records::record_programs(layout, scope), 32,
+                        cuteafd_loader_hy4::families::hy4::execution::mla_split_scratch_bytes(1, 2),
+                        cuteafd_loader_hy4::families::hy4::execution::hy4_dsa_partial_scratch_bytes(64), 7 * 64,
+                        cuteafd_loader_hy4::families::hy4::draft::attention_scratch_bytes(64, 2)),
                     ("hy4f2", "hy4f", flash_programs(KvFormats { dsa: layout, swa: ring }, scope), 16,
-                        cuteafd_loader::families::hy4_flash::execution::mla_split_scratch_bytes(1, 2),
-                        cuteafd_loader::families::hy4_flash::execution::hy4_dsa_partial_scratch_bytes(64), 6 * 64,
-                        cuteafd_loader::families::hy4_flash::draft::attention_scratch_bytes(64, 2))] {
+                        cuteafd_loader_hy4::families::hy4_flash::execution::mla_split_scratch_bytes(1, 2),
+                        cuteafd_loader_hy4::families::hy4_flash::execution::hy4_dsa_partial_scratch_bytes(64), 6 * 64,
+                        cuteafd_loader_hy4::families::hy4_flash::draft::attention_scratch_bytes(64, 2))] {
                     let bms: std::collections::BTreeMap<_, _> = programs.into_iter().filter(|(_, record)| *record == layout).collect();
                     for name in bms.keys() {
                         let spec = bms_wave_e::spec(name);

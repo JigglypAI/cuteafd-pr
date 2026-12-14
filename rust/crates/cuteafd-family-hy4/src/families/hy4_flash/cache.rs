@@ -14,10 +14,10 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::hy4_flash::{execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES}, records::KvFormats, Hy4FlashConfig};
+use cuteafd_loader_hy4::{families::hy4_flash::execution::CacheLayout, families::hy4_flash::execution::PAGE_ROWS, families::hy4_flash::execution::SWA_RING_PAGES, families::hy4_flash::records::KvFormats, families::hy4_flash::Hy4FlashConfig};
 use crate::families::hy4_common::bms::BmsCache;
 use cuteafd_core::{BmsStaging, KV_BMS_MLA_CHANNELS};
-use cuteafd_loader::families::hy4_bms::BmsOwners;
+use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -359,7 +359,7 @@ impl<'a> Hy4CacheRank<'a> {
 
     pub fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         let location = inventory.location(self.device.id)?;
-        let cuteafd_loader::placement::planner::Device::Coordinator(gpu) = location.device else {
+        let cuteafd_loader_placement::placement::planner::Device::Coordinator(gpu) = location.device else {
             anyhow::bail!("Hy4-flash cache is not coordinator-owned");
         };
         self.dsa_kv.inventory(inventory, &format!("hy4_flash.cache.{gpu}.dsa_kv"))?;
@@ -559,7 +559,7 @@ pub struct Hy4Placement {
     /// so Engram 3-gram hashing resumes byte-identically from any prefix mark or decode step.
     pub engram_tail: [u32; 2],
     /// Interleaved M-RoPE coordinates; text-only requests keep equal axes.
-    pub rope: std::sync::Arc<cuteafd_loader::families::hy4_flash::vision::RopePositions>,
+    pub rope: std::sync::Arc<cuteafd_loader_io::media::vision_contracts::hy4_flash::RopePositions>,
     /// Image spans and their cached features, injected into prompt rows.
     pub media: Option<std::sync::Arc<cuteafd_engine::media::RequestMedia>>,
 }

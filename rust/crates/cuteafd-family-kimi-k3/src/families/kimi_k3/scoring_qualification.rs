@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader::families::kimi_k3::config::KimiK3Config;
+use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
@@ -79,7 +79,7 @@ fn k31_raw_and_streamed_scoring_match_ordinary_c16() -> Result<()> {
     args.prefix.resolve_entries(16);
     let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
     args.attention.validate_view(&view)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
     ensure!(cfg.dsa.is_some(), "paired K3.1 proof requires Gated DSA");
     cfg.release_geometry()?;
@@ -125,15 +125,15 @@ fn k31_raw_and_streamed_scoring_match_ordinary_c16() -> Result<()> {
     // Use the serving working set, not the golden runner's all-layer seed hint.
     // WorkerSelection still loads only the native solver's admitted layers.
     ensure!(options.hosted_layers.is_none(), "paired proof must not override serving ownership");
-    let offline = cuteafd_loader::plan::PlanInput::open_view(&view)?.plan(
-        &cuteafd_loader::plan::PlanOptions {
-            attention_placement: cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    let offline = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_kimi_k3::FAMILIES)?.plan(
+        &cuteafd_loader_plan::plan::PlanOptions {
+            attention_placement: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
                 .map_err(anyhow::Error::msg)?,
-            vision: cuteafd_loader::plan::MediaMode::Off,
-            audio: cuteafd_loader::plan::MediaMode::Off,
-            placement: cuteafd_loader::plan::ExpertPlacement::Sparks { ranks: 6 },
-            layout: Some(cuteafd_loader::plan::layout::LayoutOptions {
-                rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            audio: cuteafd_loader_plan::plan::MediaMode::Off,
+            placement: cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 6 },
+            layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
                 concurrency: 16, workspace_manifest: Some(args.manifest.clone()),
                 mla_kv: args.kv_cache, onboard: Some(args.rtx_expert_layers),
                 spark_allocation_budget_bytes: Some(108 << 30), ..Default::default()

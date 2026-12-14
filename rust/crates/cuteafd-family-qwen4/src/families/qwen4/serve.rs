@@ -32,7 +32,7 @@ pub use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::{qwen4::QwenEncoding, qwen4_moe::Qwen4MoeEncoding}, ModelEncoding, ModelProfile, NativeRequest};
-use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Config};
+use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::Qwen4Config};
 use std::{path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 use tokio::sync::mpsc;
 
@@ -64,11 +64,11 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub api: crate::shared::api::ApiArgs,
     /// Resolved global vision policy, assigned before dispatch.
-    #[arg(skip = cuteafd_loader::plan::MediaMode::Auto)]
-    pub vision: cuteafd_loader::plan::MediaMode,
+    #[arg(skip = cuteafd_loader_plan::plan::MediaMode::Auto)]
+    pub vision: cuteafd_loader_plan::plan::MediaMode,
     /// Original operator vision policy, when the launcher selected a concrete encoder.
     #[arg(long, hide = true)]
-    pub requested_vision: Option<cuteafd_loader::plan::MediaMode>,
+    pub requested_vision: Option<cuteafd_loader_plan::plan::MediaMode>,
     /// Host embedding-cache quota; default min(8 GiB, 5% RAM).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
     pub media_cache_bytes: Option<u64>,
@@ -96,8 +96,8 @@ fn model_id(snapshot: &std::path::Path) -> Option<String> {
 
 /// A launcher may refine Auto or an unpinned encoder to the selected concrete
 /// placement, but cannot turn an explicit non-Off intent into an Off intent.
-pub fn requested_vision_off(vision: cuteafd_loader::plan::MediaMode, requested: Option<cuteafd_loader::plan::MediaMode>) -> Result<bool> {
-    use cuteafd_loader::plan::MediaMode;
+pub fn requested_vision_off(vision: cuteafd_loader_plan::plan::MediaMode, requested: Option<cuteafd_loader_plan::plan::MediaMode>) -> Result<bool> {
+    use cuteafd_loader_plan::plan::MediaMode;
     let intent = requested.unwrap_or(vision);
     anyhow::ensure!(match (intent, vision) {
         (MediaMode::Auto, _) => true,
@@ -121,7 +121,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     }
     let block_drafts = if let Some(snapshot) = &args.engine.draft {
         super::check_draft_target(cfg.architecture, &args.engine)?;
-        let parsed = cuteafd_loader::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
+        let parsed = cuteafd_loader_qwen4::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?;
         let config = parsed.config();
         super::dflash::check_config(config, cfg.hidden, cfg.vocab_size, cfg.layers)?;
         let drafts = config.block - 1;
@@ -239,7 +239,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
     draft: Drafts,
     length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: PrefixArgs,
-    vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
+    vision: cuteafd_loader_plan::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig, warm_prefix: bool) -> Result<()> {
     let opened = match open(&args) {
         Ok(opened) => opened,
@@ -285,10 +285,10 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     }
     args.planner_host_prefix = Some((prefix.clone(), max_sequences));
     if warm_prefix {
-        use cuteafd_loader::families::qwen4::draft_prefix::{WarmAdmission, WarmMarkRule};
+        use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
         let rule = prefix.mark_rule(max_sequences);
         let warm = args.parsed_drafter.as_ref().context("warm DFlash2 requires a validated drafter")
-            .and_then(|parsed| WarmAdmission::resolve(parsed, &opened.checkpoint, &cuteafd_loader::default_hf_home(),
+            .and_then(|parsed| cuteafd_loader_qwen4::families::qwen4::draft_prefix::resolve_warm_admission(parsed, &opened.checkpoint, &cuteafd_loader_io::default_hf_home(),
                 &opened.cfg, args.kv_format, args.draft_kv_cache, WarmMarkRule {
                     lanes: rule.lanes as u64, entries: rule.entries as u64, budget_bytes: rule.budget_bytes,
                     host: rule.host, explicit_slots: None,
@@ -361,8 +361,8 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     -> Result<(Qwen4Prefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>, super::prefix::Frontier>)> {
     let entries = args.prefix_cache_entries;
     let label = match engine.cfg.architecture {
-        cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
-        cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
+        cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
+        cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
     };
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
     let family = Qwen4Prefix::new(engine, |mark| args.mark_rule(lanes).slots(mark))?;
@@ -404,8 +404,8 @@ impl scheduler::Placement for super::engine::Qwen4Placement {
 impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     type Placement = super::engine::Qwen4Placement;
     type Draft = super::speculate::MtpSeq;
-    type History = cuteafd_loader::families::qwen4::NgramHistory;
-    type Coordinates = cuteafd_loader::families::qwen4::RopePositions;
+    type History = cuteafd_loader_qwen4::families::qwen4::NgramHistory;
+    type Coordinates = cuteafd_loader_qwen4::families::qwen4::RopePositions;
     type Encoder = crate::shared::qwen::Encoder;
     type Meta = super::prefix::Frontier;
     type Prefix = Qwen4Prefix<'e, 'a>;
@@ -459,7 +459,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn history(&self, placement: &Self::Placement) -> Self::History { placement.history.clone() }
     fn read_ahead(&self, placement: &Self::Placement, tokens: &[u32], resume: usize, chunk_ends: &[usize])
-        -> Option<cuteafd_loader::LookaheadHandle> {
+        -> Option<cuteafd_loader_io::LookaheadHandle> {
         self.engine.read_ahead_ple(&placement.history, tokens, resume, chunk_ends)
     }
     fn prefetch_decode(&self, members: &[(&[u32], &[u32])]) { self.engine.prefetch_ple_decode(members); }
@@ -548,7 +548,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
 mod launch_argv_tests {
     use clap::Parser;
     use cuteafd_core::GqaRowServingLayout;
-    use cuteafd_loader::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
     #[test]
     fn qwen4_moe_launcher_argv_parses_across_topologies_and_core_views() {
@@ -660,7 +660,7 @@ mod launch_argv_tests {
 #[cfg(test)]
 mod bucket_vision_intent_tests {
     use super::requested_vision_off;
-    use cuteafd_loader::plan::MediaMode::*;
+    use cuteafd_loader_plan::plan::MediaMode::*;
 
     #[test]
     fn bucket_vision_intent_survives_encoder_fallback() -> anyhow::Result<()> {

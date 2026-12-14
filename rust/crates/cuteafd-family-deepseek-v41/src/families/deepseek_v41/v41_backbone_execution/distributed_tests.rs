@@ -93,15 +93,15 @@ fn queued_engram_fixture(runtime: &tokio::runtime::Runtime, requests: &Requests<
         let start = Instant::now();
         loop {
             match requests.poll_engram_gather(batch, lane)? {
-                cuteafd_loader::EngramGatherPoll::Ready(lease) => {
+                cuteafd_loader_placement::EngramGatherPoll::Ready(lease) => {
                     upload.check_cooperative(&lease.view()?).await?;
                     let rows = upload.view()?;
                     unsafe { lane.check_queued_engram(gate, &rows).await?;
                         lane.apply_engram_cooperative(gate, &rows).await?; }
                     return Ok(());
                 }
-                cuteafd_loader::EngramGatherPoll::Cancelled => anyhow::bail!("fixture gather cancelled"),
-                cuteafd_loader::EngramGatherPoll::Pending => {}
+                cuteafd_loader_placement::EngramGatherPoll::Cancelled => anyhow::bail!("fixture gather cancelled"),
+                cuteafd_loader_placement::EngramGatherPoll::Pending => {}
             }
             ensure!(start.elapsed() < Duration::from_secs(120), "fixture gather timeout");
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -123,7 +123,7 @@ fn real_layer_zero_executes_embedding_attention_tp4_and_mhc() -> Result<()> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("four test peers required"))?;
     let lib = unsafe { NativeLibrary::load(path)? };
-    let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model),
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
     )?;
     let start = Instant::now();
     let weights = BackboneLaneWeights::load(
@@ -175,11 +175,11 @@ fn real_layer_zero_executes_embedding_attention_tp4_and_mhc() -> Result<()> {
         80,
         BackboneExecution::workspace_bytes(&lib, 80)?,
     )?;
-    let map = cuteafd_loader::EngramTokenMap::from_file(
+    let map = cuteafd_loader_io::EngramTokenMap::from_file(
         &std::path::Path::new(&model).join("tokenizer.json"),
     )?;
     let pipeline =
-        unsafe { cuteafd_loader::EngramPipeline::new(&lib, &catalog, map, cuteafd_loader::EngramStagingShape::new(80, 2, 1)?, 0)? };
+        unsafe { cuteafd_loader_placement::EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(80, 2, 1)?, 0)? };
     let mut requests = Requests::new(
         &lib,
         pipeline,

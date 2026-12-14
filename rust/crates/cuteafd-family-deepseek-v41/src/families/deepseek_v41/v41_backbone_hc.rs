@@ -3,7 +3,7 @@ use crate::families::deepseek_v41::v41_hc::{HcBinding, HcSublayer};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 pub struct BackboneHcWeights<'a> {
     library: &'a NativeLibrary,
     layer: usize,

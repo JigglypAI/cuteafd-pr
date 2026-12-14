@@ -5,7 +5,7 @@ use cuteafd_ffi::audio::{
     audio_geometry, AudioCodecBlock, AudioLedger, AudioPatchBlock, AudioSpec, NativeAudio,
     AUDIO_ABI, AUDIO_FP32_NUMERICS,
 };
-use cuteafd_loader::media::audio_tower::{AudioStorage, AudioTowerPlan};
+use cuteafd_loader_io::{media::audio_tower::AudioStorage, media::audio_tower::AudioTowerPlan};
 use std::{path::Path, sync::Arc};
 
 /// Immutable validated weight plan; no checkpoint payload is read here.
@@ -120,8 +120,8 @@ pub enum BundledAudioSpec {
 }
 impl BundledAudioSpec {
     pub fn from_snapshot(snapshot: &Path, max_samples: usize) -> Result<Self> {
-        let config: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
-        use cuteafd_loader::media::AudioTowerKind;
+        let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+        use cuteafd_loader_io::media::AudioTowerKind;
         match AudioTowerKind::from_config(&config).map_err(VisionError::Unsupported)? {
             Some(AudioTowerKind::MusePcm) => Ok(Self::Pcm(super::pcm_audio::PcmTowerSpec::from_snapshot(snapshot, max_samples)?)),
             Some(AudioTowerKind::MimoRvq) => Ok(Self::Mimo(AudioTowerSpec::from_snapshot(snapshot, max_samples)?)),

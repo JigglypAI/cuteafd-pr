@@ -4,7 +4,7 @@ use super::*;
 fn changed_worker_placement_is_rejected_before_plan_upload() -> Result<()> {
     let slice = SparkSlice { unit_map: Some("balanced-units".into()), layer: 3, first: 0,
         width: 256, stored_width: 256, tiers: vec![3, 4], projection_counts: vec![[1; 3]; 2] };
-    let assignment = cuteafd_loader::placement::SparkAssignment { rank: 1, resident_bytes: 4096,
+    let assignment = cuteafd_loader_placement::placement::SparkAssignment { rank: 1, resident_bytes: 4096,
         slices: vec![slice.clone().into()], io: Default::default() };
     let expected = vec![Placement { slice: slice.into(), fingerprint: "source-layout-seal".into() }];
     let good = Offer { rank: 1, host: "rank-one".into(), arena_bytes: 4100, placement: expected.clone() };
@@ -55,7 +55,7 @@ fn rendezvous_rejects_changed_worker_placement_for_the_complete_group() -> Resul
     push::coordinate(&mut clients, |offers| {
         for (rank, offer) in offers.iter().enumerate() {
             checked += 1;
-            let assignment = cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
+            let assignment = cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32,
                 resident_bytes: 4096, slices: vec![slice.clone().into()], io: Default::default() };
             validate_offer(offer, rank, &assignment, &expected, 4100)?;
         }
@@ -76,7 +76,7 @@ fn installed_exl3_complete_rank_plans_fit_admission_and_control_frames() -> Resu
     let layers: Vec<_> = (shape.first_layer..shape.layers).collect();
     // Header-only validation also works before the trial namespace exposes
     // ADR-064; production activation still requires that attribute.
-    let root = cuteafd_loader::push_load::namespace(&snapshot).map(|(root, _)| root)
+    let root = cuteafd_loader_placement::push_load::namespace(&snapshot).map(|(root, _)| root)
         .unwrap_or_else(|_| snapshot.clone());
     for world in [2, 4, 6] {
         for rank in 0..world {
@@ -112,7 +112,7 @@ fn installed_exl3_complete_rank_plans_fit_admission_and_control_frames() -> Resu
 
 #[test]
 fn reported_rank_plans_match_balanced_layout_and_checked_sources() -> Result<()> {
-    use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
     let directory = tempfile::tempdir()?;
     let (tensors, _) = qwen4_exl3(1, 4);
     let tensors: Vec<_> = tensors.into_iter().filter(|tensor| !tensor.0.contains(".experts.")
@@ -135,7 +135,7 @@ fn reported_rank_plans_match_balanced_layout_and_checked_sources() -> Result<()>
             let checked = plan.checked(&catalog, directory.path(), world, rank)?;
             assert!(!checked.plan.entries.is_empty());
             assert_eq!(checked.arenas[rank], plan.layout.logical_bytes() as u64);
-            assignments.push(cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
+            assignments.push(cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32,
                 resident_bytes: plan.layout.bytes() as u64,
                 slices: plan.placement.iter().map(|p| p.slice.clone()).collect(), io: Default::default() });
             offers.push(Offer { rank, host: format!("rank-{rank}"),
@@ -164,7 +164,7 @@ fn installed_exl3_tp6_prepare_serial_parallel_equivalence_and_timing() -> Result
     eprintln!("catalog_ms={}", opened.elapsed().as_millis());
     let shape = catalog.routed_experts();
     let layers: Vec<_> = (shape.first_layer..shape.layers).collect();
-    let root = cuteafd_loader::push_load::namespace(&snapshot).map(|(root, _)| root)
+    let root = cuteafd_loader_placement::push_load::namespace(&snapshot).map(|(root, _)| root)
         .unwrap_or_else(|_| snapshot.clone());
     let mut assignments = Vec::new();
     let mut offers = Vec::new();
@@ -173,7 +173,7 @@ fn installed_exl3_tp6_prepare_serial_parallel_equivalence_and_timing() -> Result
         .collect::<Result<Vec<_>>>()?;
     let serial_rank_ms = started.elapsed().as_millis();
     for (rank, plan) in serial.iter().enumerate() {
-        assignments.push(cuteafd_loader::placement::SparkAssignment { rank: rank as u32,
+        assignments.push(cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32,
             resident_bytes: plan.layout.bytes() as u64,
             slices: plan.placement.iter().map(|p| p.slice.clone()).collect(), io: Default::default() });
         offers.push(Offer { rank, host: format!("rank-{rank}"),
@@ -204,13 +204,13 @@ fn installed_exl3_tp6_prepare_serial_parallel_equivalence_and_timing() -> Result
 pub fn coordinator_suffix(
     root: &Path, catalog: &OfficialV41Catalog,
     plans: &[(u64, Vec<Placement>, CheckedPlan)],
-    build: impl Fn(&[cuteafd_loader::placement::SparkAssignment], &[Offer], Option<&CoordinatorRanks>) -> Result<CheckedPlan>,
+    build: impl Fn(&[cuteafd_loader_placement::placement::SparkAssignment], &[Offer], Option<&CoordinatorRanks>) -> Result<CheckedPlan>,
 ) -> Result<()> {
-    use cuteafd_loader::push_load::builder::Source;
+    use cuteafd_loader_placement::push_load::builder::Source;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     let sparks = plans.len();
     let assignments = plans.iter().enumerate().map(|(rank, (resident, placement, _))|
-        cuteafd_loader::placement::SparkAssignment { rank: rank as u32, resident_bytes: *resident,
+        cuteafd_loader_placement::placement::SparkAssignment { rank: rank as u32, resident_bytes: *resident,
             slices: placement.iter().map(|p| p.slice.clone()).collect(), io: Default::default() }).collect::<Vec<_>>();
     let mut offers = plans.iter().enumerate().map(|(rank, (_, placement, checked))| Offer {
         rank, host: format!("spark-{rank}"), arena_bytes: checked.arenas[rank], placement: placement.clone(),

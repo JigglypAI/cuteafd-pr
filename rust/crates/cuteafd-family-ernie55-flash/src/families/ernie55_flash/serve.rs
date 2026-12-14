@@ -3,12 +3,9 @@
 use super::executor::startup::{self, Topology};
 use crate::shared::{console, prefix::{HostBudget, PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
 use anyhow::{Context, Result, ensure};
-use cuteafd_loader::{
-    families::ernie55_flash::{Ernie55FlashConfig, fit, kv::KvFormats},
-    placement::AttentionPlacement,
-    plan::{PlanInput, checkpoint::CoreView, layout::LayoutOptions},
-    serving_capacity::prefill_waves::{PrefillOverrides, PrefillPlan, prefill_shape},
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit, families::ernie55_flash::kv::KvFormats};
+use cuteafd_loader_placement::{placement::AttentionPlacement, plan::checkpoint::CoreView, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan, serving_capacity::prefill_waves::prefill_shape};
+use cuteafd_loader_plan::{plan::PlanInput, plan::layout::LayoutOptions};
 use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};
 
 #[derive(Debug, Clone, clap::Args)]
@@ -23,9 +20,9 @@ pub struct ServeArgs {
     #[arg(long, default_value="auto", env="CUTEAFD_ATTENTION_PLACEMENT")] pub attention_placement: String,
     #[arg(long)] pub pool_tokens: Option<u64>,
     #[arg(long="max-context-tokens", value_parser=crate::shared::context::parse_tokens::<usize>)] pub max_context: Option<usize>,
-    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     #[arg(long, default_value_t=16)] pub max_sequences: usize,
-    #[arg(long, default_value_t=cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)] pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long, default_value_t=cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO)] pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)] pub prefill_rows: Option<usize>,
     #[arg(long)] pub prefill_waves: Option<u8>,
     #[arg(long)] pub prefill_span_rows: Option<usize>,
@@ -51,7 +48,7 @@ pub struct ServeArgs {
 }
 
 pub fn resolve_attention(requested: &str, ranks: usize) -> Result<AttentionPlacement> {
-    let mode = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
+    let mode = cuteafd_loader_placement::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
     fit::resolve_attention(mode, ranks)
 }
 
@@ -116,9 +113,9 @@ impl ServeArgs {
             PrefillOverrides { unit_rows: self.prefill_rows.map(|n| n as u64),
                 waves: self.prefill_waves.map(u64::from), span_rows: self.prefill_span_rows.map(|n| n as u64),
                 reserve_rows: None })?;
-        let decode_rows = cuteafd_loader::plan::decode_rows::resolve(
-            &cuteafd_loader::plan::families::ernie55_flash::ERNIE55_FLASH,
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        let decode_rows = cuteafd_loader_plan::plan::decode_rows::resolve(
+            &cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::ERNIE55_FLASH,
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(), concurrency: self.max_sequences as u64,
                 decode_lanes: 1, rtx_gpus: gpu_bytes.len(),
                 draft_length: self.draft_length.draft_length.map(|n| n as u32),
@@ -176,14 +173,14 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| {
-            let input = PlanInput::open_view(&view)?;
+            let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_ernie55_flash::FAMILIES)?;
             let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
             cuteafd_bench::context::set_family("ernie55_flash");
             cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERNIE55_FLASH)
                 .map_err(|previous| anyhow::anyhow!("ERNIE process geometry already fixed to {previous:?}"))?;
             let gpu_bytes = device_budgets(&worker_args)?;
             let spark_bytes = if worker_args.peers.is_empty() { Vec::new() } else {
-                use cuteafd_loader::serving_capacity::spark_memory;
+                use cuteafd_loader_placement::serving_capacity::spark_memory;
                 let measured = spark_memory::live_bytes(worker_args.peers.len())?
                     .context("ERNIE requires current --spark-memory-samples in peer order")?;
                 let cap = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
@@ -360,8 +357,8 @@ fn publish_drafter(fit: &fit::Fit, devices: &[i32]) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use cuteafd_loader::{plan::{Family, family::RuntimeStatus, testing::SimCluster},
-        placement::OnboardSetting};
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::{plan::Family, plan::family::RuntimeStatus, plan::testing::SimCluster};
 
     fn cfg() -> Result<Ernie55FlashConfig> {
         Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)
@@ -503,7 +500,7 @@ mod tests {
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
-                layout.weight_budget_bytes = cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT.0;
+                layout.weight_budget_bytes = cuteafd_loader_placement::placement::ResidentWeights::DEFAULT_LIMIT.0;
                 layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
                 layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
@@ -537,8 +534,8 @@ mod tests {
                 let args = args(&extra)?;
                 let (served, _) = args.request(&cfg, args.attention.core_view,
                     vec![96 << 30; gpus], vec![115 << 30; sparks], Default::default())?;
-                let planned = cuteafd_loader::plan::resolve_decode_rows("ernie55_flash",
-                    cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                let planned = cuteafd_loader_plan::plan::resolve_decode_rows("ernie55_flash",
+                    cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                         requested: Some(rows), concurrency: 16, decode_lanes: 1,
                         rtx_gpus: gpus, draft_length: None,
                     })?;
@@ -551,7 +548,7 @@ mod tests {
     #[test]
     fn ernie_private_retained_host_keeps_auto_placement_and_exact_marks() -> Result<()> {
         use crate::shared::prefix::budget::HostMemory;
-        use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
+        use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::TargetCacheGeometry;
         use cuteafd_engine::prefix::{FamilyLayout,MarkStore,PageOwners};
         let cfg=cfg()?;
         let memory=HostMemory { total:256<<30, available:256<<30 };
@@ -566,7 +563,7 @@ mod tests {
                 let args=args(&base)?;
                 let (request,_)=args.request(&cfg,args.attention.core_view,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
                 assert!(request.host_cache_enabled && request.graph_reserve.is_empty());
-                assert!(request.pool.requested.is_none() && matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
+                assert!(request.pool.requested.is_none() && matches!(request.onboard,cuteafd_loader_placement::placement::Onboard::Auto));
                 assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
                 let geometry=TargetCacheGeometry::host_geometry(&cfg,gpus,true,KvFormats::DEFAULT)?;
                 let layout=FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows:geometry.unit_rows as usize,pages:8192,
@@ -605,13 +602,13 @@ mod tests {
                 assert!(args.decode_graphs());
                 let (request,_)=args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
                 assert!(request.host_cache_enabled && request.pool.requested.is_none());
-                assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
+                assert!(matches!(request.onboard,cuteafd_loader_placement::placement::Onboard::Auto));
                 assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
                 assert_eq!(request.graph_reserve,off.graph_reserve);
-                let layout=cuteafd_loader::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks, AttentionPlacement::Layers);
+                let layout=cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks, AttentionPlacement::Layers);
                 for (rank,policy) in request.graph_reserve.iter().enumerate() {
-                    let census=cuteafd_loader::serving_capacity::ernie55_graphs::working_set(layout,rank).context("layout census")?;
-                    assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
+                    let census=cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs::working_set(layout,rank).context("layout census")?;
+                    assert_eq!(*policy,cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(
                         None,None,None,rank,census)?);
                 }
             }
@@ -645,7 +642,7 @@ mod tests {
             let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
             let layout = options.layout.as_mut().unwrap();
             layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote;
-            layout.weight_budget_bytes = cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT.0;
+            layout.weight_budget_bytes = cuteafd_loader_placement::placement::ResidentWeights::DEFAULT_LIMIT.0;
             layout.ernie_mla_kv = formats.mla;
             layout.ernie_draft_kv = formats.draft;
             layout.native_mtp_layers = cfg.dspark_stages();
@@ -729,7 +726,7 @@ mod tests {
             let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
             assert!(parsed.decode_graphs() && request.pool.requested.is_none());
-            assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
+            assert!(matches!(request.onboard, cuteafd_loader_placement::placement::Onboard::Auto));
             assert_eq!(request.graph_reserve.len(), gpus);
             for (policy, &(soft_mib, hard_mib)) in request.graph_reserve.iter().zip(&expected) {
                 assert_eq!(policy.source, "working-set reserve");
@@ -745,7 +742,7 @@ mod tests {
                 let (fallback_req, _) = fallback_args.request(&cfg, parsed_view, vec![96 << 30; gpus],
                     vec![115 << 30; sparks], Default::default())?;
                 assert!(fallback_req.pool.requested.is_none());
-                assert!(matches!(fallback_req.onboard, cuteafd_loader::placement::Onboard::Auto));
+                assert!(matches!(fallback_req.onboard, cuteafd_loader_placement::placement::Onboard::Auto));
                 for (policy, &(_, hard_mib)) in fallback_req.graph_reserve.iter().zip(&expected) {
                     assert_eq!(policy.source, "family × ranks envelope");
                     assert_eq!(policy.bytes, hard_mib << 20);
@@ -793,7 +790,7 @@ mod tests {
             let (request, _) = parsed.request(&cfg, parsed.attention.core_view, vec![96 << 30; 2],
                 vec![], Default::default())?;
             assert!(request.pool.requested.is_none());
-            assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
+            assert!(matches!(request.onboard, cuteafd_loader_placement::placement::Onboard::Auto));
             assert_eq!(
                 request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
                 vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],
@@ -865,7 +862,7 @@ mod tests {
             assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],
                 vec![115 << 30; args.peers.len()], Default::default()).is_err(), "{bad:?}");
         }
-        assert_eq!(cuteafd_loader::plan::families::ernie55_flash::ERNIE55_FLASH.runtime(), RuntimeStatus::Serving);
+        assert_eq!(cuteafd_loader_ernie55_flash::plan::families::ernie55_flash::ERNIE55_FLASH.runtime(), RuntimeStatus::Serving);
         assert!(crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));
         Ok(())
     }

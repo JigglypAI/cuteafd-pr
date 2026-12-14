@@ -8,7 +8,7 @@
 use super::*;
 use crate::shared::memory::device::Device;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{placement::FfnMode, plan::Checkpoint};
+use cuteafd_loader_placement::{placement::FfnMode, plan::Checkpoint};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::FileExt;
 
@@ -114,9 +114,9 @@ pub struct Installed {
 }
 
 pub fn installed(snapshot: &std::path::Path) -> Result<Installed> {
-    let checkpoint = Checkpoint::coordinator(snapshot, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_kimi_k3::FAMILIES, snapshot, false, false)?;
     let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-    let core = cuteafd_loader::plan::families::kimi::core_inventory(&checkpoint)?;
+    let core = cuteafd_loader_kimi_k3::plan::families::kimi::core_inventory(&checkpoint)?;
     ensure!(!core.projections.is_empty(), "the golden checkpoint carries the K6 core");
     Ok(Installed { checkpoint, cfg, core })
 }
@@ -224,7 +224,7 @@ fn recorded_for_ranks<'a>(library: &'a NativeLibrary, model: &Installed,
     records.arenas = devices.iter().enumerate().map(|(rank, &device)| {
         let global = globals[rank].shared_layout();
         let layers = selected.iter().map(|layouts| layouts[rank].shared_layout()).collect::<Vec<_>>();
-        let layout = cuteafd_loader::families::kimi_k3::weight_layout::coordinator_arena(
+        let layout = cuteafd_loader_kimi_k3::families::kimi_k3::weight_layout::coordinator_arena(
             rank, &global, &layers.iter().collect::<Vec<_>>())?;
         Ok((device.id, crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, crate::shared::memory::TEST_ARENA)?))
     }).collect::<Result<BTreeMap<_, _>>>()?.into();
@@ -279,7 +279,7 @@ fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> 
     let model = installed(&snapshot)?;
     let library = library()?;
     peers(&library)?;
-    let (root, _) = cuteafd_loader::push_load::namespace(&snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(&snapshot)?;
     let sockets = tempfile::tempdir()?;
     let load = DenseLoad::push(&library);
     let (global, layers) = recorded(&library, &model, &load)?;
@@ -309,9 +309,10 @@ fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> 
 /// payloads, as a SparkNest namespace. Returns the scaled config and the core
 /// inventory from the shards' own headers.
 fn small_checkpoint(root: &std::path::Path, native_fp8: bool) -> Result<(KimiK3Config, CoreInventory)> {
-    use cuteafd_loader::{families::kimi_k3::core::{split, CoreProjection},
-        formats::exl3_storage::{exl3_module, Exl3Codebook}, plan::testing::{t, Tensor}};
-    let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+    use cuteafd_loader_io::{formats::exl3_storage::exl3_module, formats::exl3_storage::Exl3Codebook};
+    use cuteafd_loader_kimi_k3::{families::kimi_k3::core::split, families::kimi_k3::core::CoreProjection};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::Tensor};
+    let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
     cfg.hidden = 256; cfg.heads = 4; cfg.kda_heads = 16; cfg.kda_head_dim = 128; cfg.q_lora_rank = 128;
     cfg.kv_lora_rank = 64; cfg.qk_nope_dim = 64; cfg.qk_rope_dim = 64; cfg.v_head_dim = 128; cfg.latent = 128;
     cfg.experts = 4; cfg.moe_intermediate = 128; cfg.shared_experts = 2; cfg.dense_intermediate = 256;
@@ -333,7 +334,7 @@ fn small_checkpoint(root: &std::path::Path, native_fp8: bool) -> Result<(KimiK3C
                 let suffix = if stem.ends_with("q_b_proj") { "weight_scale_inv" } else { "qscale_weight" };
                 tensors.push(t(format!("{stem}.{suffix}"), "F32", &[n.div_ceil(128), k.div_ceil(128)]));
             }
-            selected_native.insert(stem.clone(), cuteafd_loader::formats::native_attention::NativeProjection {
+            selected_native.insert(stem.clone(), cuteafd_loader_placement::formats::native_attention::NativeProjection {
                 shape: [n, k], fp8: native_fp8, split: split(&stem).expect("fixture native split") });
             return;
         }
@@ -392,7 +393,7 @@ fn small_checkpoint(root: &std::path::Path, native_fp8: bool) -> Result<(KimiK3C
             native(&mut tensors, format!("{m}.shared_experts.{proj}_proj"), n, k, n, book);
         }
     }
-    cuteafd_loader::plan::testing::write_snapshot(root, &serde_json::json!({}), &tensors, None);
+    cuteafd_loader_placement::plan::testing::write_snapshot(root, &serde_json::json!({}), &tensors, None);
     // Pattern every payload; markers carry their codebook, A_log keeps finite
     // live heads and +0 padding.
     let checkpoint = Checkpoint::open(root)?;
@@ -538,7 +539,7 @@ fn checkpoint_rectangle(checkpoint: &Checkpoint, name: &str, dtype: cuteafd_core
 #[test]
 fn native_fp8_arena_bytes_match_checkpoint_tp_rectangles_on_mount_and_push() -> Result<()> {
     use crate::shared::experts::rtx::dense::{DenseLoad, Records};
-    use cuteafd_loader::formats::trellis_core::CoreSplit;
+    use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.immediate_copies(&library)?;
@@ -596,8 +597,8 @@ fn native_fp8_arena_bytes_match_checkpoint_tp_rectangles_on_mount_and_push() -> 
                 assert_eq!(actual, expected, "{} TP{ranks} rank{} push={push}", layout.stem, layout.rank);
                 let ids = [0, 1];
                 let mut inventory = crate::shared::memory::receipts::Inventory::new(
-                    cuteafd_loader::placement::planner::CoordinatorDevices::new(&ids[..ranks])?, "native",
-                    cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+                    cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&ids[..ranks])?, "native",
+                    cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
                     cuteafd_core::memory_layout::Category::Weights, "native attention");
                 owner.inventory(&mut inventory, "plane")?;
                 assert!(inventory.receipts.iter().any(|receipt| receipt.allocation.view.is_some()), "must be an arena view");

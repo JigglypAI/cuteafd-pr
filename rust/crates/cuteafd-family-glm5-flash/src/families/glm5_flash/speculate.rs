@@ -382,7 +382,7 @@ pub(super) fn draft_run(args: &GoldenArgs, opened: &Opened, engine: &GlmfEngine<
         accepted as f64 / steps.max(1) as f64, 100.0 * accepted as f64 / (steps * block).max(1) as f64, steps * block,
         draft_seconds * 1e3 / drafts.len().max(1) as f64, seconds * 1e3 / drafts.len().max(1) as f64);
     if greedy {
-        let text = cuteafd_loader::LoadedTokenizer::from_snapshot(&opened.checkpoint.snapshot)?
+        let text = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.checkpoint.snapshot)?
             .decode_ids(&sequence[prefill..], false).map(|d| d.text).unwrap_or_default();
         println!("generated: {text:?}");
     }
@@ -741,7 +741,7 @@ pub(super) fn replay_check(args: &GoldenArgs, engine: &GlmfEngine<'_>, rows: usi
     let embed = &sequence[prefill..prefill + rows];
     let family = super::prefix::GlmfPrefix::new(engine, super::prefix::PrefixMarks::Arena, |_| 0)?;
     let kda_layers = engine.weights.layers.iter()
-        .filter(|l| l.attention == cuteafd_loader::families::glm5_flash::GlmNextAttention::Kda).count();
+        .filter(|l| l.attention == cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Kda).count();
     // The recurrent part of a slot's state (FP32 or BF16, `--kda-state`), then its conv windows.
     let element = engine.kda_state.bytes();
     let recurrent_bytes = kda_layers * engine.cfg.kda_heads * 128 * 128 * element;

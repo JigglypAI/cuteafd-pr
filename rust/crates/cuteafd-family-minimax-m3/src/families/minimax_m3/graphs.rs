@@ -427,8 +427,8 @@ mod tests {
 
     #[test]
     fn decode_graphs_off_resolves_zero_reserve_skips_prewarm_and_runs_eagerly() -> Result<()> {
-        use cuteafd_loader::families::minimax_m3::{admission::graph_policy, execution::WirePrecision};
-        use cuteafd_loader::placement::{graph_reserve::disabled, AttentionPlacement};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::graph_policy, families::minimax_m3::execution::WirePrecision};
+        use cuteafd_loader_placement::{placement::graph_reserve::disabled, placement::AttentionPlacement};
         for (gpus, attention, wire) in [
             (1, AttentionPlacement::Heads, None),
             (2, AttentionPlacement::Heads, None),

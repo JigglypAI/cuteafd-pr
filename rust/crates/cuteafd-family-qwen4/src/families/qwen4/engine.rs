@@ -21,7 +21,7 @@
 //! gate, and routed experts on this GPU (FP8/NVFP4 packages fully resident
 //! by default, EXL3 packages with their admitted resident window) or on the Sparks.
 use super::programs::{prefix, FixedProgram};
-use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
 use super::weights::{Qwen4Head, Qwen4Layer, Qwen4Weights};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
@@ -35,8 +35,8 @@ use crate::shared::token_io::{DeviceLogits, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
-use cuteafd_loader::families::qwen4::{NgramHistory, Qwen4Attention, Qwen4Config};
+use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
+use cuteafd_loader_qwen4::{families::qwen4::NgramHistory, families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
@@ -72,8 +72,8 @@ fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> 
 /// Parts of the Qwen4 MoE split-K router that `router_partials` writes and the fused
 /// decode select folds; `programs.rs` pins it to the program geometry (#552 stage 3).
 pub const ROUTER_SPLITS: usize = 4;
-pub const DECODE_ROWS: usize = cuteafd_loader::families::qwen4::VERIFY_ROWS;
-use cuteafd_loader::serving_capacity::qwen_graphs::{QwenGraphShapeKey, QWEN_MIN_PAGE_STRIDE};
+pub const DECODE_ROWS: usize = cuteafd_loader_qwen4::families::qwen4::VERIFY_ROWS;
+use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::QwenGraphShapeKey, serving_capacity::qwen_graphs::QWEN_MIN_PAGE_STRIDE};
 /// FP8 decode projection and head span capacity (matches fork `FP8_DECODE_ROWS`).
 const FP8_PROJECTION_SKINNY_ROWS: usize = 64;
 
@@ -351,7 +351,7 @@ pub struct Qwen4Placement {
     pub history: NgramHistory,
     /// Request metadata from native ids/span grids, recomputed on prefix restore.
     /// Never radix keys; rotary coordinates never change logical cache rows.
-    pub rope: cuteafd_loader::families::qwen4::RopePositions,
+    pub rope: cuteafd_loader_qwen4::families::qwen4::RopePositions,
     pub media: Option<cuteafd_engine::media::RequestMedia>,
 }
 
@@ -419,10 +419,10 @@ struct PreparedPrefillPlan {
 }
 
 fn plan_prepared_prefill(p: &Qwen4Placement, rows: usize, span: usize, context: usize,
-    shape: Option<cuteafd_loader::serving_capacity::PrefillShape>, use_units: bool,
+    shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>, use_units: bool,
     resident: usize, layers: usize, slots: usize, pages: usize, pool_pages: usize) -> Result<PreparedPrefillPlan> {
     let start = p.len;
-    let unit_rows = cuteafd_loader::families::qwen4::bms_launch_rows(span, shape);
+    let unit_rows = cuteafd_loader_qwen4::families::qwen4::bms_launch_rows(span, shape);
     validate_prefill_span(rows, start, if use_units { span } else { unit_rows }, context)?;
     let end = start.checked_add(rows).context("Qwen prepared prefill overflow")?;
     validate_prepared_placement(p, end, slots, pages, pool_pages)?;
@@ -506,7 +506,7 @@ fn ngram_history(eos: u32, ngram_size: usize, tokens: &[u32]) -> NgramHistory {
 /// otherwise the monolithic `prefill_rows`).
 pub(super) fn prefill_unit_rows_for(
     prefill_rows: usize,
-    prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+    prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
 ) -> usize {
     prefill_shape.map_or(prefill_rows, |shape| shape.unit_rows as usize)
 }
@@ -521,7 +521,7 @@ pub(super) fn packed_limits_for(
     owners: usize,
     has_hops: bool,
     packs: bool,
-    prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+    prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
     prefill_rows: usize,
     packed_row_cap: Option<usize>,
     has_mtp: bool,
@@ -546,7 +546,7 @@ pub(super) fn packed_limits_for(
 
 /// Actual future host owners against the admitted recipe owners (see
 /// `Qwen4Engine::admit_host_memory`); `units` is the engine's pool pages.
-pub(super) fn validate_admitted_host(host: &cuteafd_loader::placement::families::qwen4::QwenHost,
+pub(super) fn validate_admitted_host(host: &cuteafd_loader_qwen4::placement::families::qwen4::QwenHost,
     tables: &[(String, u64)], prefix_bytes: u64, units: u64) -> Result<()> {
     let mut logits = 0u64;
     for (name, bytes) in tables {
@@ -583,12 +583,12 @@ pub(super) fn validate_admitted_host(host: &cuteafd_loader::placement::families:
 
 #[cfg(test)]
 mod tests {
-    use cuteafd_loader::families::qwen4::NgramHasher;
+    use cuteafd_loader_qwen4::families::qwen4::NgramHasher;
 
     #[test]
     fn qwen_moe_hybrid_state_follows_target_and_mtp_geometry() -> anyhow::Result<()> {
         use super::{hybrid_state_map, Qwen4Config};
-        use cuteafd_loader::families::qwen4::Qwen4Attention::{Full, Gdn};
+        use cuteafd_loader_qwen4::{families::qwen4::Qwen4Attention::Full, families::qwen4::Qwen4Attention::Gdn};
         let hf = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
@@ -610,9 +610,9 @@ mod tests {
     #[test]
     fn packed_limits_follow_the_shared_predicate_on_one_and_two_owners() {
         use super::{packed_limits_for, MTP_PENDING_ROWS};
-        use cuteafd_loader::families::qwen4::packs_prefill;
-        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
-        use cuteafd_loader::serving_capacity::PrefillShape;
+        use cuteafd_loader_qwen4::families::qwen4::packs_prefill;
+        use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture::FlashNext, families::qwen4::config::Qwen4Architecture::Moe};
+        use cuteafd_loader_placement::serving_capacity::PrefillShape;
         // A block drafter keeps each call's last TAP_ROWS rows, wherever the units cut them.
         let taps = crate::shared::speculation::dflash::TAP_ROWS;
         assert_eq!(super::unit_tap_span(100, &(0..100)), Some((0, 100, 0)));
@@ -657,7 +657,7 @@ mod tests {
     fn mtp_source_charge_uses_scheduler_verify_budget() -> anyhow::Result<()> {
         use super::{DECODE_ROWS, MTP_DEFERRED_STEPS};
         use cuteafd_core::{DraftControl, DraftHistory, DrafterSpec, HeadScore};
-        assert_eq!(DECODE_ROWS, cuteafd_loader::families::qwen4::VERIFY_ROWS);
+        assert_eq!(DECODE_ROWS, cuteafd_loader_qwen4::families::qwen4::VERIFY_ROWS);
         let spec = DrafterSpec { block: MTP_DEFERRED_STEPS, head: HeadScore::None, copy: 0 };
         for control in [DraftControl::History, DraftControl::Fixed(MTP_DEFERRED_STEPS)] {
             for requests in 1..=DECODE_ROWS {
@@ -765,7 +765,7 @@ mod tests {
         argv.push("--local-experts".into());
         let args = Command::try_parse_from(argv)?.engine;
         assert_eq!(args.decode_graph_buckets, DecodeGraphBuckets::Auto);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_qwen4::FAMILIES, &args.snapshot, args.local_experts, args.mtp > 0)?;
         let cfg = Qwen4Config::read(&args.snapshot)?;
         let catalog = expert_catalog(&args)?;
         let prefill = args.resolved_prefill()?;
@@ -788,7 +788,7 @@ mod tests {
                 owner: 0, attention, w8: args.fp8_decode, ple_fp8: cfg.ple_layers.contains(&index).then_some(true),
             }));
         assert_eq!(observed.into_inner(), required);
-        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format, live);
+        let selected = |name: &str| cuteafd_loader_qwen4::families::qwen4::selected_program(name, args.kv_format, live);
         let programs = programs.with_attention_plan(attention_plan(&args, true)?, selected)?;
         crate::families::qwen4::programs::validate_selected(&cfg, &programs, args.max_context, args.kv_format, selected)?;
         assert!(required.iter().all(|(_, name)| programs.contains(name) && selected(name)));
@@ -801,7 +801,7 @@ mod tests {
     fn qwen_live_bucket_mode_validates_each_rank_and_projection_boundary() -> anyhow::Result<()> {
         use super::*;
         use crate::shared::decode_graph::{zero_waste_row_buckets, DecodeGraphBuckets::*};
-        use cuteafd_loader::families::qwen4::decode_graph_buckets;
+        use cuteafd_loader_qwen4::families::qwen4::decode_graph_buckets;
         use std::collections::BTreeSet;
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-daemon/tests/fixtures/qwen4_flash_live_decode.json"))?;
         let historical: BTreeSet<_> = manifest["exported_live_names"].as_array().unwrap().iter()
@@ -810,8 +810,8 @@ mod tests {
         let mut required_names = historical;
         for (fp8, prefill, decode) in [(true, "qwen4_ple_fp8", "qwen4_ple_fp8_decode"),
                 (false, "qwen4_ple_bf16", "qwen4_ple_bf16_decode")] {
-            assert_eq!(cuteafd_loader::families::qwen4::flash_ple_program(fp8, false), prefill);
-            assert_eq!(cuteafd_loader::families::qwen4::flash_ple_program(fp8, true), decode);
+            assert_eq!(cuteafd_loader_qwen4::families::qwen4::flash_ple_program(fp8, false), prefill);
+            assert_eq!(cuteafd_loader_qwen4::families::qwen4::flash_ple_program(fp8, true), decode);
             assert!(required_names.remove(&format!("{prefill}_live")));
             assert!(required_names.insert(format!("{decode}_live")));
         }
@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn qwen_step_header_and_graph_key_follow_the_ple_boundary() -> anyhow::Result<()> {
         use super::*;
-        use cuteafd_loader::families::qwen4::{decode_graph_bucket, decode_graph_buckets};
+        use cuteafd_loader_qwen4::{families::qwen4::decode_graph_bucket, families::qwen4::decode_graph_buckets};
         assert_eq!(decode_graph_buckets(64), [1,4,8,16,24,32,48,64]);
         assert_eq!(decode_graph_buckets(128), [1,4,8,16,24,32,48,64,96,128]);
         assert!(StepTables { decode: true, ..Default::default() }.pad_decode(1).is_err());
@@ -922,9 +922,7 @@ mod tests {
     fn qwen4_moe_single_0spark_graph_policy_is_rank_local_unpinned_and_fits_w1_below_soft_cap() -> anyhow::Result<()> {
         use super::*;
         use crate::shared::decode_graph::device::{self, Basis, Cycle, Preference, Site};
-        use cuteafd_loader::serving_capacity::qwen_graphs::{
-            qwen4_moe_resolve_reserve, QwenGraphShapeKey, QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
-        };
+        use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve, serving_capacity::qwen_graphs::QwenGraphShapeKey, serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH};
         let resolved = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
             qwen4_moe_resolve_reserve(QwenGraphShapeKey::Single0Spark, 0)
         })?;
@@ -1034,7 +1032,7 @@ mod tests {
         let plan = super::super::validate_moe_startup_args(
             &cli.engine,
             &cfg,
-            cuteafd_loader::placement::families::qwen4::moe_plan::MountMode::DirectMount,
+            cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode::DirectMount,
         )?;
         assert!(plan.shape.graphs);
         assert_eq!((plan.shape.rtx, plan.shape.sparks, plan.shape.decode_rows), (1, 0, 64));
@@ -1081,7 +1079,7 @@ mod tests {
 
     #[test]
     fn image_rotary_metadata_leaves_logical_slots_and_native_ple_history_unchanged() {
-        use cuteafd_loader::families::qwen4::{ImageSpan, NgramHistory, RopePositions};
+        use cuteafd_loader_qwen4::{families::qwen4::ImageSpan, families::qwen4::NgramHistory, families::qwen4::RopePositions};
         let ids = [10, 248053, 248056, 248056, 248056, 248056, 248056, 248056, 248054];
         let images = [ImageSpan { start: 2, grid: [1, 4, 6] }];
         let hasher = NgramHasher::from_config(248_320, 20_000_000, 3, 8, 0, 1234, 248044);
@@ -1346,7 +1344,7 @@ fn workspace_scratch_programs(
     }
     ensure!(!mtp_only || ple.is_none(), "MTP-only prefill workspace must omit PLE gather storage");
     let ple_program = match (arch, ple) {
-        (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader::families::qwen4::flash_ple_program(ple.fp8, decode)),
+        (Qwen4Architecture::FlashNext, Some(ple)) => Some(cuteafd_loader_qwen4::families::qwen4::flash_ple_program(ple.fp8, decode)),
         (Qwen4Architecture::Moe, Some(ple)) => {
             ensure!(ple.fp8, "Qwen4 MoE requires the checkpoint FP8 PLE table");
             Some(FixedProgram::PleFp8.name(arch))
@@ -1404,7 +1402,7 @@ pub(super) struct HostUploadFlags {
 
 impl HostUploadFlags {
     pub(super) fn new(architecture: Qwen4Architecture, owners: usize, spark: bool, mtp: bool, ple_ids: bool) -> Self {
-        Self { spark, mtp, ple_ids, packs: cuteafd_loader::families::qwen4::packs_prefill(architecture, owners, spark, mtp) }
+        Self { spark, mtp, ple_ids, packs: cuteafd_loader_qwen4::families::qwen4::packs_prefill(architecture, owners, spark, mtp) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1652,7 +1650,7 @@ fn validate_layer_owners(owners: &[usize], devices: usize) -> Result<()> {
     ensure!(!owners.is_empty() && matches!(devices, 1 | 2), "invalid Qwen attention owners");
     ensure!(owners.iter().all(|&owner| owner < devices), "Qwen attention owner out of range");
     if devices == 1 { return Ok(()); }
-    cuteafd_loader::placement::families::qwen4::check_dual_layer_owners(owners)
+    cuteafd_loader_qwen4::placement::families::qwen4::check_dual_layer_owners(owners)
 }
 
 /// Diagnostic runs may load a prefix of the target. Preserve its checkpoint layer order
@@ -1680,11 +1678,11 @@ pub struct Qwen4Engine<'a> {
     rank_streams: Vec<Rc<crate::shared::memory::device::Stream<'a>>>,
     pub max_context: usize,
     pub prefill_rows: usize,
-    pub(super) prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+    pub(super) prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
     pub(super) host_prefix_config: Option<cuteafd_hostcache::config::Config>,
     host_memory_admitted: bool,
     /// Host owners the recipe admitted before allocation; None without a solve.
-    pub(super) admitted_host: Option<cuteafd_loader::placement::families::qwen4::QwenHost>,
+    pub(super) admitted_host: Option<cuteafd_loader_qwen4::placement::families::qwen4::QwenHost>,
     request_id: Cell<u64>,
     pub pages: usize,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
@@ -1736,7 +1734,7 @@ pub struct Qwen4Engine<'a> {
     /// Per-rank program and arena ownership observed by the graph census.
     pub(super) census_owners: Vec<super::graph_census::CensusOwner>,
     /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
-    pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
+    pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
     /// capture and miss accounting are on. Cleared only by `--decode-graphs false`.
     graph_capture: Cell<bool>,
@@ -1850,7 +1848,7 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
         let mut add = |name: &str| { required.insert((layer.owner, format!("{name}_live"))); };
         for op in [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::HcPost] { add(op.name(arch)); }
         if let Some(fp8) = layer.ple_fp8 {
-            add(if arch == Qwen4Architecture::FlashNext { cuteafd_loader::families::qwen4::flash_ple_program(fp8, true) }
+            add(if arch == Qwen4Architecture::FlashNext { cuteafd_loader_qwen4::families::qwen4::flash_ple_program(fp8, true) }
                 else { FixedProgram::PleFp8.name(arch) });
         }
         match layer.attention {
@@ -1881,7 +1879,7 @@ fn resolve_qwen_buckets(family: &str, mode: crate::shared::decode_graph::DecodeG
         LiveDecodeRequirements::checked(Vec::new(), missing)
     }, |buckets| {
         let fp8 = ProjectionThreshold { name: "Qwen FP8 projection", skinny_rows: FP8_PROJECTION_SKINNY_ROWS };
-        let ple_kv = ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader::families::qwen4::PLE_SKINNY_ROWS };
+        let ple_kv = ProjectionThreshold { name: "ple.kv", skinny_rows: cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS };
         if ple {
             decode_graph::check_bucket_thresholds(buckets, &[fp8, ple_kv])
         } else {
@@ -1908,7 +1906,7 @@ impl<'a> Qwen4Engine<'a> {
             |reserves| DecodeGraphState::effective(self.use_graphs, reserves.iter().copied()));
         let ple = self.cfg.ple_layers.iter().any(|&index| index < self.weights.layers.len());
         self.bucketed = resolve_qwen_buckets(self.cfg.family_id(), mode, graphs,
-            cuteafd_loader::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected, reason,
+            cuteafd_loader_qwen4::families::qwen4::decode_graph_buckets(self.decode_rows), ple, selected, reason,
             || required_live_programs(self.cfg.architecture, self.kv_format, self.decode_cap(),
                 self.weights.layers.iter().enumerate().map(|(index, layer)| LiveLayer {
                     owner: self.state_map.layers[index].owner, attention: layer.attention, w8: Self::w8(layer),
@@ -1938,7 +1936,7 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_decode_rows(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
-        prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let device = Device { library, id: library.cuda_get_device()? };
         let owners = vec![0; weights.layers.len()];
@@ -1962,11 +1960,11 @@ impl<'a> Qwen4Engine<'a> {
     pub fn new_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
-        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let allow_rotated_i4mr = cfg.architecture == Qwen4Architecture::Moe
-            && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+            && cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 ranks.len(), 0, kv_format,
             );
         Self::new_placed_with_decode_rows_inner(
@@ -1984,7 +1982,7 @@ impl<'a> Qwen4Engine<'a> {
     pub fn new_bms_candidate_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
-        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_placed_with_decode_rows_inner(
@@ -1997,7 +1995,7 @@ impl<'a> Qwen4Engine<'a> {
     fn new_placed_with_decode_rows_inner(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
-        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
         allow_rotated_i4mr: bool) -> Result<Self> {
@@ -2005,7 +2003,7 @@ impl<'a> Qwen4Engine<'a> {
         if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
             cuteafd_core::require_p3d_row_serving(cfg.family_id(), kv_format, None)?;
         }
-        let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        let decode_rows = cuteafd_loader_qwen4::families::qwen4::decode_capacity(decode_rows);
         if kv_format.bms_layout().is_some() {
             ensure!(weights.mtp.is_none(),
                 "{} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", cfg.family_id());
@@ -2115,7 +2113,7 @@ impl<'a> Qwen4Engine<'a> {
             (None, None, None)
         };
         let bms = if kv_format.bms_layout().is_some() {
-            let launch_rows = cuteafd_loader::families::qwen4::bms_launch_rows(prefill_rows, prefill_shape);
+            let launch_rows = cuteafd_loader_qwen4::families::qwen4::bms_launch_rows(prefill_rows, prefill_shape);
             Some(super::bms::Qwen4Bms::new(
                 &cfg, kv_format, ranks, owners, &kv, pages, UNIT_ROWS, slots,
                 launch_rows, prefill_rows, decode_rows,
@@ -2166,7 +2164,7 @@ impl<'a> Qwen4Engine<'a> {
         for (owner, bank) in self.graphs.borrow_mut().iter_mut().enumerate() {
             let resolved = if self.cfg.architecture == Qwen4Architecture::Moe {
                 if !self.use_graphs {
-                    cuteafd_loader::placement::graph_reserve::disabled(owner)
+                    cuteafd_loader_placement::placement::graph_reserve::disabled(owner)
                 } else {
                     let admitted = self.moe_graph_reserves.as_ref().context(
                         "Qwen4 MoE decode graphs require admitted graph working-set reserves from QwenMoe",
@@ -2174,7 +2172,7 @@ impl<'a> Qwen4Engine<'a> {
                     *admitted.get(owner).context("Qwen4 MoE graph reserve missing for attention owner")?
                 }
             } else {
-                cuteafd_loader::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
+                cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
                     .map_err(anyhow::Error::msg)?
             };
             let mut site = super::graph_spanning::segment(self.cfg.architecture, self.bucketed);
@@ -2353,9 +2351,9 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub fn install_hybrid(&mut self, mut experts: HybridExperts<'a>,
-        placement: &cuteafd_loader::placement::Placement, spec: cuteafd_loader::placement::HopSpec) -> Result<()> {
+        placement: &cuteafd_loader_placement::placement::Placement, spec: cuteafd_loader_placement::placement::HopSpec) -> Result<()> {
         let planned = placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
-            (assignment.experts != cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+            (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         ensure!(experts.local_layers == planned
             && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
             "Qwen resident expert IDs differ from admitted homes");
@@ -2384,11 +2382,11 @@ impl<'a> Qwen4Engine<'a> {
         if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
                 device: self.gdn_banks[rank].device.id, stream: self.gdn_banks[rank].stream });
-            let modes: Vec<_> = self.state_map.layers.iter().map(|home| cuteafd_loader::placement::LayerMode::Whole {
-                gpu: home.owner as u8, ffn: cuteafd_loader::placement::FfnMode::Owner }).collect();
+            let modes: Vec<_> = self.state_map.layers.iter().map(|home| cuteafd_loader_placement::placement::LayerMode::Whole {
+                gpu: home.owner as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner }).collect();
             ensure!(placement.layers.iter().map(|layer| layer.mode).eq(modes.iter().copied()),
                 "Qwen attention owners differ from admission");
-            let hops = cuteafd_loader::placement::plan_hops(&modes, &spec)?;
+            let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
             ensure!(placement.hops == hops && hops.len() == 2, "Qwen cutover and exit must be admitted");
             if experts.local.is_none() {
                 experts.terminal = Some(crate::shared::peer_split::PeerExchange::new_abortable(
@@ -2471,7 +2469,7 @@ impl<'a> Qwen4Engine<'a> {
     /// uploads within their page-linear bounds, pinned logits within the
     /// admitted landing, the PLE table's own staging and cache exactly, and the
     /// resolved host prefix within its admitted quota.
-    fn validate_admitted_host(&self, host: &cuteafd_loader::placement::families::qwen4::QwenHost,
+    fn validate_admitted_host(&self, host: &cuteafd_loader_qwen4::placement::families::qwen4::QwenHost,
         tables: &[(String, u64)], prefix_bytes: u64) -> Result<()> {
         // One pool unit per 256-token pool page, the host curves' page domain.
         validate_admitted_host(host, tables, prefix_bytes, self.pool_pages as u64)
@@ -3181,7 +3179,7 @@ impl<'a> Qwen4Engine<'a> {
     /// in the units the prefill runs: each scheduler chunk (ends `chunk_ends`)
     /// cut as `prefill_units` cuts it, `waves` deep. None without a mapped table.
     pub fn read_ahead_ple(&self, history: &NgramHistory, tokens: &[u32], resume: usize, chunk_ends: &[usize])
-        -> Option<cuteafd_loader::LookaheadHandle> {
+        -> Option<cuteafd_loader_io::LookaheadHandle> {
         let (ple, mapped) = self.ple.as_ref().map(|p| (p, p.mapped()))?;
         if resume >= tokens.len() { return None; }
         let units = match self.ple_units(resume, tokens.len(), chunk_ends) {
@@ -3189,7 +3187,7 @@ impl<'a> Qwen4Engine<'a> {
             Err(error) => { tracing::warn!("PLE look-ahead not started: {error:#}"); return None; }
         };
         let (hasher, mut history) = (ple.hasher.clone(), history.clone());
-        let source = cuteafd_loader::formats::mapped_table::token_table::HashedSource {
+        let source = cuteafd_loader_io::formats::mapped_table::token_table::HashedSource {
             tokens: tokens[resume..].to_vec(),
             hash: move |tokens: &[u32], rows: &mut Vec<u64>| {
                 let mut ids = Vec::with_capacity(tokens.len() * hasher.heads());
@@ -3202,7 +3200,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// The prefill units of `tokens[resume..end]` (absolute ends) and their depth.
-    fn ple_units(&self, resume: usize, end: usize, chunk_ends: &[usize]) -> Result<cuteafd_loader::TableUnitPlan> {
+    fn ple_units(&self, resume: usize, end: usize, chunk_ends: &[usize]) -> Result<cuteafd_loader_io::TableUnitPlan> {
         let (unit_rows, waves) = self.prefill_shape.map_or((self.prefill_rows, 1),
             |shape| (shape.unit_rows as usize, shape.waves as usize));
         let (mut ends, mut calls) = (Vec::new(), Vec::new());
@@ -3217,7 +3215,7 @@ impl<'a> Qwen4Engine<'a> {
             } else { ends.push(chunk_end as u64); }
             at = chunk_end;
         }
-        Ok(cuteafd_loader::TableUnitPlan { ends, depth: waves.max(1), calls })
+        Ok(cuteafd_loader_io::TableUnitPlan { ends, depth: waves.max(1), calls })
     }
 
     /// Read a complete verify round's PLE rows into the row cache now.
@@ -3957,7 +3955,7 @@ impl<'a> Qwen4Engine<'a> {
             embedding_media(&media_rows)?
         } else { Default::default() };
         if self.bucketed && self.use_graphs && graphs && self.graph_capture.get() && on_layer.is_none() && media.indices.is_empty() {
-            tables.pad_decode(cuteafd_loader::families::qwen4::decode_graph_bucket(rows, self.decode_rows)?)?;
+            tables.pad_decode(cuteafd_loader_qwen4::families::qwen4::decode_graph_bucket(rows, self.decode_rows)?)?;
         }
         let tables = Arc::new(tables);
         let logits = self.step(&tables, &tokens, rows, on_layer, None, &media, graphs)?;
@@ -5211,7 +5209,7 @@ impl<'a> Qwen4Engine<'a> {
     /// `name`'s BF16 operand, or with FP8-only projections its E4M3 values and scales.
     fn projection(layer: &Qwen4Layer<'_>, name: &'static str) -> Result<Vec<(&'static str, *mut c_void)>> {
         if Self::w8(layer) {
-            let (q, s) = cuteafd_loader::families::qwen4::resident::fp8_operands(name).context("projection")?;
+            let (q, s) = cuteafd_loader_qwen4::families::qwen4::resident::fp8_operands(name).context("projection")?;
             Ok(vec![(q, layer.ptr(q)?), (s, layer.ptr(s)?)])
         } else {
             Ok(vec![(name, layer.ptr(name)?)])
@@ -5674,7 +5672,7 @@ fn validate_hybrid_i4mr(
 ) -> Result<()> {
     ensure!(
         architecture == Qwen4Architecture::Moe
-            && cuteafd_loader::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+            && cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 rtx, sparks, kv_format,
             ),
         "Qwen4 MoE GQA_KV_CACHE=i4mr requires 1..=2 RTX coordinators and 0..=8 Sparks"
@@ -6243,7 +6241,7 @@ mod prepared_bms_contract_tests {
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
         let mut p = Qwen4Placement::new((1..34).collect(), 3, NgramHistory(vec![0]));
         p.len = 63;
-        let shape = cuteafd_loader::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 };
+        let shape = cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 };
         let plan = plan_prepared_prefill(&p, 8256, 8256, 32768, Some(shape), true,
             cfg.layers, cfg.layers, 8, 256, 64)?;
         assert_eq!(plan.members.len(), 4);
@@ -6277,7 +6275,7 @@ mod prepared_bms_contract_tests {
 
     #[test]
     fn flashnext_prepared_prefill_covers_direct_hooks_and_wave_reuse() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         let mut p = Qwen4Placement::new((1..18).collect(), 3, NgramHistory(vec![0; cfg.ngram_size.saturating_sub(1)]));
         p.len = 63;
         let span = 4096;
@@ -6286,7 +6284,7 @@ mod prepared_bms_contract_tests {
         assert_eq!(direct.lead, Some(1));
         assert_eq!(direct.members.iter().map(|m| m.unit.clone()).collect::<Vec<_>>(), [63..64, 64..4159]);
         let shaped = plan_prepared_prefill(&p, span, span, 32768,
-            Some(cuteafd_loader::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 }),
+            Some(cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 }),
             true, cfg.layers, cfg.layers, 8, 128, 32)?;
         let units = shaped.units.as_ref().context("wave units")?;
         assert_eq!(units.iter().map(|u| u.slot).collect::<Vec<_>>(), [0, 1, 0]);
@@ -6381,7 +6379,7 @@ mod prefill_unit_tests {
         assert_eq!(links.matches("self.spark_link(args, &peers)").count(), 1);
         assert!(links.contains("devices[0].run("));
         assert!(!links.contains("for device in devices"));
-        assert_eq!(cuteafd_loader::plan::layout::spark_endpoints("qwen4", 1), 1);
+        assert_eq!(cuteafd_loader_plan::plan::layout::spark_endpoints("qwen4", 1), 1);
         let source = include_str!("engine.rs");
         let begin = source.split_once("    fn remote_front(").unwrap().1.split_once("    fn remote_wave_send(").unwrap().0;
         assert!(begin.contains("peer.push_planes(1, 0"));
@@ -6545,7 +6543,7 @@ mod prefill_unit_tests {
 
     #[test]
     fn prefill_workspace_allocations_equal_shared_admission_for_all_wave_counts() -> Result<()> {
-        let mut config = cuteafd_loader::plan::testing::qwen4_config(48);
+        let mut config = cuteafd_loader_placement::plan::testing::qwen4_config(48);
         config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
         config["text_config"]["ple_embed_dim"] = 2560.into();
         config["text_config"]["ngram_size"] = 3.into();
@@ -6561,7 +6559,8 @@ mod prefill_unit_tests {
     }
 
     fn prefill_workspace_allocations_equal_shared_admission(cfg: &Qwen4Config) -> Result<()> {
-        use cuteafd_loader::serving_capacity::{PrefillShape, qwen_graphs::{qwen_admission, QwenAdmissionInputs}};
+        use cuteafd_loader_placement::serving_capacity::PrefillShape;
+        use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::qwen_admission, serving_capacity::qwen_graphs::QwenAdmissionInputs};
         let (h, heads, hd, topk) = (cfg.hidden as u64, cfg.heads as u64, cfg.head_dim as u64, cfg.topk as u64);
         for (rows, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4), (512, 4)] {
             let shape = PrefillShape { unit_rows: rows, waves }.validate()?;
@@ -6662,7 +6661,7 @@ mod prefill_unit_tests {
     #[test]
     fn tp2_rank_ple_workspace_gates_on_rank_ple_ownership_and_fails_closed() -> Result<()> {
         use cuteafd_core::GqaRowServingLayout;
-        use cuteafd_loader::serving_capacity::qwen_graphs::qwen_step_workspace_requests;
+        use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::qwen_step_workspace_requests;
         use std::collections::BTreeMap;
 
         let hf: serde_json::Value = serde_json::from_str(include_str!(
@@ -7221,7 +7220,7 @@ mod verify_invariance_tests {
     use cuteafd_core::{
         coordinator_programs::AttentionReductionPlan, GqaRowServingLayout, PhysicalKvLayout,
     };
-    use cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena;
+    use cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::ExpertArena;
 
     #[derive(Debug, PartialEq, Eq)]
     struct DecodeVerifyDispatch {
@@ -7257,7 +7256,7 @@ mod verify_invariance_tests {
         live_rows: usize,
         _spec: bool,
     ) -> Result<DecodeVerifyDispatch> {
-        let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        let decode_rows = cuteafd_loader_qwen4::families::qwen4::decode_capacity(decode_rows);
         if kv_format.bms_layout().is_some() {
             ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
                 "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));

@@ -5,8 +5,8 @@
 //! it launches is exported at that capacity, and unless its KV records can stage a step
 //! of that width (BMS pages seal at most `KV_BMS_SEAL_ROWS` rows a step).
 use anyhow::{ensure, Result};
-use cuteafd_loader::families::mimo_v2::MimoKvFormats;
-use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity;
+use cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats;
+use cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoDecodeCapacity;
 
 /// Refuses a boot capacity whose programs or KV records cannot serve it. `capacity_of`
 /// returns an exported program's `capacity_rows`, `None` when the build lacks it.
@@ -20,7 +20,7 @@ pub(super) fn require(decode: MimoDecodeCapacity, geometries: &[&str], kv: MimoK
         ensure!(rows <= cuteafd_core::KV_BMS_SEAL_ROWS, "MiMo DECODE_ROWS={rows} refused: {}",
             cuteafd_core::BmsError::DecodeRows(rows));
     }
-    let missing = cuteafd_loader::families::mimo_v2::admission::decode_programs(geometries, kv, decode,
+    let missing = cuteafd_loader_mimo_v2::families::mimo_v2::admission::decode_programs(geometries, kv, decode,
         bf16_output, fp8_output).into_iter()
         .filter_map(|name| match capacity_of(&name) {
             Some(capacity) if capacity as usize >= rows => None,
@@ -38,7 +38,7 @@ pub(super) fn require(decode: MimoDecodeCapacity, geometries: &[&str], kv: MimoK
 mod tests {
     use super::*;
     use cuteafd_core::{GqaBmsKvLayout, MimoServingKvLayout};
-    use cuteafd_loader::families::mimo_v2::admission::decode_programs;
+    use cuteafd_loader_mimo_v2::families::mimo_v2::admission::decode_programs;
 
     #[test]
     fn shipping_capacity_keeps_its_existing_checks() {

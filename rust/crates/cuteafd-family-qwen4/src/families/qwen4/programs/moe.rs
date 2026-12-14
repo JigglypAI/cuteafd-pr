@@ -2,7 +2,7 @@
 use super::{prefix, FixedProgram};
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::ProgramSpec;
-use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, kv_record_operation};
+use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::kv_record_operation};
 
 /// The routed table uses an unpadded base64url SHA-256. Its final character
 /// carries four data bits and two zero padding bits (RFC 4648 section 5).
@@ -131,7 +131,7 @@ mod tests {
     use super::super::{packed_inventory, selected, validate, validate_inventory};
     use super::*;
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
-    use cuteafd_loader::families::qwen4::Qwen4Config;
+    use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
     use std::collections::{BTreeMap, BTreeSet};
 
     fn config() -> Result<Qwen4Config> {

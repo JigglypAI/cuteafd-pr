@@ -126,7 +126,7 @@ fn sealed_planes(layout: GqaBmsKvLayout) -> Vec<&'static str> {
 
 /// The seal owner of a rank's planar pages ([`SealOwner::Planes`]), checked against the
 /// loader's staging channels and plane offsets.
-fn seal_owner(plan: cuteafd_loader::families::minimax_m3::execution::MsaBms) -> Result<SealOwner> {
+fn seal_owner(plan: cuteafd_loader_minimax_m3::families::minimax_m3::execution::MsaBms) -> Result<SealOwner> {
     ensure!(plan.layout != GqaBmsKvLayout::I8I4mr, "MiniMax does not support i8:i4mr rotated BMS KV");
     let named = if plan.layout.rotated() { GqaBmsKvLayout::I4mr } else { GqaBmsKvLayout::I4m };
     let owner = SealOwner::Planes { layout: plan.layout, kv_heads: plan.kv_heads as usize, dim: KV_HEAD_DIM, named };
@@ -297,7 +297,7 @@ mod tests {
         // `[K | V]` rows for `i4m` (C = 2 Cp) and `[V]` for `i8:i4m` (C = Cp); each sealed plane
         // reads its Cp channels at `plane * Cp`, so the writer's strides are the shared ones.
         for (layout, planes) in [(I4m, 2), (I8I4m, 1)] {
-            let plan = cuteafd_loader::families::minimax_m3::execution::MsaBms { layout, kv_heads: 4, layers: 3, slots: 2,
+            let plan = cuteafd_loader_minimax_m3::families::minimax_m3::execution::MsaBms { layout, kv_heads: 4, layers: 3, slots: 2,
                 decode_rows: 64, launch_rows: 128, prefill_span_rows: 256, marks: 0 };
             assert_eq!((plan.planes(), plan.plane_channels(), plan.channels()), (planes, 512, planes * 512));
             assert_eq!(plan.plane_offset(1), 512);

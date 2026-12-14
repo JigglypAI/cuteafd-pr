@@ -2,22 +2,20 @@
 //! rank slices, absorption layouts and lossless conversion recipes. Source
 //! staging is load-only; no converted operand retains a raw resident copy.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::plan::exlr8::dense::{DenseComponent, DenseEncoding, DenseRecord,
-    DenseTransform, KvBLayout};
+use cuteafd_loader_placement::{plan::exlr8::dense::DenseComponent, plan::exlr8::dense::DenseEncoding, plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseTransform, plan::exlr8::dense::KvBLayout};
 use std::collections::HashMap;
 use crate::shared::memory::Tag;
 
 // Records and their exact allocation requests are loader recipes, so
 // admission charges the arena this loader binds. This file binds them only.
-use cuteafd_loader::plan::exlr8::dense::requests::{absorbed_bytes, key, plain_pack_layouts, LayerRecords,
-    PlainPack, ABSORBED_NAMES};
+use cuteafd_loader_placement::{plan::exlr8::dense::requests::absorbed_bytes, plan::exlr8::dense::requests::key, plan::exlr8::dense::requests::plain_pack_layouts, plan::exlr8::dense::requests::LayerRecords, plan::exlr8::dense::requests::PlainPack, plan::exlr8::dense::requests::ABSORBED_NAMES};
 
 use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES};
 use crate::shared::memory::{DeviceAllocation, device::{Allocation, Device}};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 
 /// One checkpoint byte range as a single-row rectangle landing whole.
-fn rect(name: &str, range: &cuteafd_loader::plan::exlr8::dense::DenseRange) -> Rect {
+fn rect(name: &str, range: &cuteafd_loader_placement::plan::exlr8::dense::DenseRange) -> Rect {
     Rect { name: name.into(), path: range.path.clone(), base: range.offset, row_bytes: range.bytes,
         rows: 0..1, cols: 0..range.bytes }
 }
@@ -208,7 +206,7 @@ pub fn absorb_with<'a>(library: &'a NativeLibrary, load: &DenseLoad<'a>, kv_b: &
             && owner.buffer.bytes == bytes && !owner.buffer.ptr.is_null(), "native absorption allocation differs from request");
         Ok(DeviceAllocation::from_allocation(owner))
     })?;
-    ensure!(STEP_BYTES == cuteafd_loader::plan::exlr8::dense::DENSE_STEP_BYTES,
+    ensure!(STEP_BYTES == cuteafd_loader_placement::plan::exlr8::dense::DENSE_STEP_BYTES,
         "native dense plan/load staging bound mismatch");
     let per = ((STEP_BYTES - grid.bytes) / ((nope + v) * lat)).max(1);
     let device = library.cuda_get_device()?;
@@ -237,9 +235,8 @@ pub fn absorb_with<'a>(library: &'a NativeLibrary, load: &DenseLoad<'a>, kv_b: &
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
-    use cuteafd_loader::plan::exlr8::dense::{DenseExecution, DenseOwnership, KvBGeometry,
-        DensePlan, DenseSelection, DenseSlice, ShardSide};
-    use cuteafd_loader::plan::exlr8::dense::requests::{packed_plain_layout, NativeDenseRecords, NativeProjection};
+    use cuteafd_loader_placement::{plan::exlr8::dense::DenseExecution, plan::exlr8::dense::DenseOwnership, plan::exlr8::dense::KvBGeometry, plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseSelection, plan::exlr8::dense::DenseSlice, plan::exlr8::dense::ShardSide};
+    use cuteafd_loader_placement::{plan::exlr8::dense::requests::packed_plain_layout, plan::exlr8::dense::requests::NativeDenseRecords, plan::exlr8::dense::requests::NativeProjection};
     use std::collections::BTreeMap;
 
     fn configs() -> serde_json::Value {
@@ -249,7 +246,7 @@ pub mod tests {
     /// Native header-only fixture: published shapes, sparse payload, tiny record
     /// tables. No checkpoint payload or GPU is needed for loader selection.
     pub fn fixture(family: &str) -> tempfile::TempDir {
-        use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
         use serde_json::json;
         use std::io::{Seek, SeekFrom, Write};
         let root = tempfile::tempdir().unwrap();
@@ -263,7 +260,7 @@ pub mod tests {
             let kda = cfg.attention.iter().position(|a| *a == GlmNextAttention::Kda).unwrap();
             (cfg.hidden, cfg.heads, cfg.qk_nope_dim, cfg.v_head_dim, cfg.kv_lora_rank, mla, Some((kda, cfg)))
         } else {
-            let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config).unwrap();
+            let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&config).unwrap();
             (cfg.hidden, cfg.heads, cfg.qk_nope_head_dim, cfg.v_head_dim, cfg.kv_lora_rank, 0, None)
         };
         let mut header = serde_json::Map::new();
@@ -314,7 +311,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn glm_whole_attention_records_and_scratch_follow_owners() -> Result<()> {
-        use cuteafd_loader::families::glm5::{GlmDsaConfig, native};
+        use cuteafd_loader_glm5::{families::glm5::GlmDsaConfig, families::glm5::native};
         let root = fixture("glm");
         let config = serde_json::from_slice(&std::fs::read(root.path().join("config.json"))?)?;
         let cfg = GlmDsaConfig::from_hf(&config)?;
@@ -341,8 +338,8 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn flash_alternating_mla_records_and_residency_follow_both_first_owners() -> Result<()> {
-        use cuteafd_loader::families::glm5_flash::{GlmNextAttention, GlmNextConfig, resident};
-        use cuteafd_loader::plan::exlr8::native::DenseFacts;
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig, families::glm5_flash::resident};
+        use cuteafd_loader_placement::plan::exlr8::native::DenseFacts;
         let root = fixture("flash");
         let cfg = GlmNextConfig::read(root.path())?;
         let config = serde_json::from_slice(&std::fs::read(root.path().join("config.json"))?)?;
@@ -386,7 +383,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn compact_native_reader_dispatch_matches_real_allocations() -> Result<()> {
-        use cuteafd_loader::plan::exlr8::dense::{DenseAxis, DenseWindow};
+        use cuteafd_loader_placement::{plan::exlr8::dense::DenseAxis, plan::exlr8::dense::DenseWindow};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -403,7 +400,7 @@ pub mod tests {
             };
             std::fs::write(&path, data)?;
             Ok(DenseComponent { suffix: suffix.into(), dtype: dtype.into(), shape,
-                source: cuteafd_loader::plan::exlr8::dense::DenseRange { path, offset: 0, bytes }, window: None })
+                source: cuteafd_loader_placement::plan::exlr8::dense::DenseRange { path, offset: 0, bytes }, window: None })
         };
         let mut projections = HashMap::new();
         for (i, (encoding, components)) in [
@@ -453,14 +450,14 @@ pub mod tests {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let named: BTreeMap<_, _> = requests.iter().map(|(name, bytes)| (format!("layers.0.{name}"), *bytes)).collect();
         // Admission charges the loader recipe; it must equal what the binder allocates.
-        let admitted = cuteafd_loader::plan::exlr8::dense::requests::layer_requests(&records, &packs)?;
+        let admitted = cuteafd_loader_placement::plan::exlr8::dense::requests::layer_requests(&records, &packs)?;
         assert_eq!(admitted.len(), named.len(), "loader request list has duplicate or missing owners");
         assert_eq!(admitted.into_iter().collect::<BTreeMap<_, _>>(), named);
         for recording in [false, true] {
             use crate::shared::memory::{weight_arena::DeviceWeightArena, receipts::Inventory};
-            use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Phase};
+            use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Phase};
             let arena = DeviceWeightArena::new(Device { library: &library, id: 0 },
-                cuteafd_loader::serving_capacity::WeightArenaLayout::new("test/exlr8", named.clone())?, crate::shared::memory::TEST_ARENA)?;
+                cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("test/exlr8", named.clone())?, crate::shared::memory::TEST_ARENA)?;
             let load = if recording { DenseLoad::push(&library) } else { DenseLoad::mount(&library) };
             let mut called = BTreeMap::new();
             let packed = load_layer_packed_with(&library, &load, &records, &packs, std::ptr::null_mut(), |name, bytes| {
@@ -558,17 +555,18 @@ pub mod tests {
     #[test]
     #[ignore = "requires CUTEAFD_EXLR8_GLM_SNAPSHOT; headers only, no GPU"]
     fn published_glm_native_owner_totals_match_whole_and_tp2_admission() -> Result<()> {
-        use cuteafd_loader::placement::{families::glm5::weights::WeightInventory, planner::Location};
-        use cuteafd_loader::plan::exlr8::residency::{ExpertSet, MetadataInput};
-        use cuteafd_loader::shared::token_table::native_embedding_owner_bytes;
+        use cuteafd_loader_glm5::placement::families::glm5::weights::WeightInventory;
+        use cuteafd_loader_placement::placement::planner::Location;
+        use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::MetadataInput};
+        use cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes;
         let root = std::path::PathBuf::from(std::env::var_os("CUTEAFD_EXLR8_GLM_SNAPSHOT")
             .context("CUTEAFD_EXLR8_GLM_SNAPSHOT")?);
         let config = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
-        let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config)?;
+        let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&config)?;
         let selection = DenseSelection::from_hf(&config)?;
         let records = DenseRecord::inventory(&root)?.into_iter().filter_map(|record|
             match selection.role(&record.tensor, cfg.layers) {
-                Ok(cuteafd_loader::plan::exlr8::dense::DenseRole::Excluded) => None,
+                Ok(cuteafd_loader_placement::plan::exlr8::dense::DenseRole::Excluded) => None,
                 Ok(_) => Some(Ok(record)),
                 Err(error) => Some(Err(error)),
             }).collect::<Result<Vec<_>>>()?;
@@ -612,7 +610,7 @@ pub mod tests {
                     let layers = cfg.first_moe_layer..cfg.first_moe_layer + onboard;
                     let loaded_experts = layers.clone().map(|layer| metadata.plan(layer, world, rank, ExpertSet::Routed))
                         .collect::<std::result::Result<Vec<_>, _>>()?.iter().map(|p| p.resident_bytes).sum::<usize>();
-                    let admitted_experts = cuteafd_loader::plan::exlr8::routed_expert_costs(
+                    let admitted_experts = cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(
                         &metadata, &layers.collect::<Vec<_>>())?.iter().map(|cost|
                             if world == 1 { cost.whole.resident } else { cost.half[rank].resident })
                         .sum::<u64>() as usize;
@@ -663,7 +661,7 @@ pub mod tests {
     fn packed_plain_records_keep_logical_offsets_and_exact_admitted_bytes() {
         let root = fixture("flash");
         let config = configs()["flash"].clone();
-        let cfg = cuteafd_loader::families::glm5_flash::GlmNextConfig::from_hf(&config).unwrap();
+        let cfg = cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig::from_hf(&config).unwrap();
         for world in [1, 2] { for rank in 0..world {
             let records = NativeDenseRecords::new(root.path(), cfg.layers, world, rank, &BTreeMap::new()).unwrap();
             let layer = &records.layers[0];
@@ -698,7 +696,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn widening_jobs_cover_only_the_admitted_f32_allocation_with_bounded_source_staging() {
-        use cuteafd_loader::plan::exlr8::dense::DenseRange;
+        use cuteafd_loader_placement::plan::exlr8::dense::DenseRange;
         let source_bytes = STEP_BYTES + 8;
         let component = DenseComponent { suffix: "plain".into(), dtype: "BF16".into(), shape: vec![source_bytes / 2],
             source: DenseRange { path: "not-read".into(), offset: 16, bytes: source_bytes }, window: None };
@@ -729,8 +727,8 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn replicated_k_slice_admits_actual_reader_batch_and_cache_only_at_load() {
-        use cuteafd_loader::plan::exlr8::dense::{DenseAxis, DenseRange};
-        use cuteafd_loader::shared::dense_read::{ReadBatch, STEP_BYTES};
+        use cuteafd_loader_placement::{plan::exlr8::dense::DenseAxis, plan::exlr8::dense::DenseRange};
+        use cuteafd_loader_placement::{shared::dense_read::ReadBatch, shared::dense_read::STEP_BYTES};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("native.bin");
         std::fs::write(&path, vec![17u8; 8192]).unwrap();

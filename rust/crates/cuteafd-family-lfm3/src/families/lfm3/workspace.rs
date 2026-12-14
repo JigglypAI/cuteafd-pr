@@ -7,17 +7,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{arena_class::ReadWrite, ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer as B;
-use cuteafd_loader::{
-    families::lfm3::{
-        bms_admission::{RankCandidate, RequestShape},
-        cache::KvFormats,
-        workspace::{
-            bms_candidate_workspace_layout, workspace_id, workspace_layout, BMS_STAGING_SLOTS,
-            ORDERED_UPLOADS, STEP_HEADER_BYTES, STEP_HEADER_PLANE,
-        },
-    },
-    serving_capacity::WeightArenaLayout,
-};
+use cuteafd_loader_lfm3::{families::lfm3::bms_admission::RankCandidate, families::lfm3::bms_admission::RequestShape, families::lfm3::cache::KvFormats, families::lfm3::workspace::bms_candidate_workspace_layout, families::lfm3::workspace::workspace_id, families::lfm3::workspace::workspace_layout, families::lfm3::workspace::BMS_STAGING_SLOTS, families::lfm3::workspace::ORDERED_UPLOADS, families::lfm3::workspace::STEP_HEADER_BYTES, families::lfm3::workspace::STEP_HEADER_PLANE};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
 /// CPU-only bounds check for the signed host positions before any BMS upload.
 fn bms_positions_in_context(positions: &[i64], context: usize) -> bool {

@@ -168,11 +168,11 @@ impl<'a> Engine<'a> {
 
     pub fn packed_limits(&self) -> Limits {
         Limits { rows: self.packed_row_cap.get().unwrap_or(self.prefill_rows), chunk_rows: self.prefill_rows,
-            max_context: self.max_context, taps: self.draft_ready().then_some(cuteafd_loader::serving_capacity::deepseek_v4_tap_rows(self.prefill_rows, true)) }
+            max_context: self.max_context, taps: self.draft_ready().then_some(cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tap_rows(self.prefill_rows, true)) }
     }
 
     pub fn packed_plan(&self, chunks: &[(usize, usize)]) -> Result<Vec<Segment>> {
-        ensure!(chunks.len() <= cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS,
+        ensure!(chunks.len() <= cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS,
             "packed prefill exceeds admitted member count");
         prefill_packing::plan_with_tap_rows(chunks, &self.packed_limits(), TAP_ROWS)
     }

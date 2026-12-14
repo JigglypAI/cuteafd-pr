@@ -17,7 +17,7 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary,
 };
-use cuteafd_loader::serving_capacity::ErgoPartialOwners;
+use cuteafd_loader_placement::serving_capacity::ErgoPartialOwners;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
@@ -751,7 +751,7 @@ mod tests {
     fn ergo_checked_epilogue_prevalidates_wire_refuses_i6_and_ref_and_fails_closed_per_slot() -> Result<()> {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
         use cuteafd_ffi::ergo::{Exl3RotPartial, PartialFormat, EXPERTS, HIDDEN, TOPK};
-        use cuteafd_loader::families::ergo::{replies::ErgoPartialPolicy, NativeSparkFormat};
+        use cuteafd_loader_ergo::{families::ergo::replies::ErgoPartialPolicy, families::ergo::NativeSparkFormat};
 
         let make_entry = |format: PartialFormat, max_region_rows: usize| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };

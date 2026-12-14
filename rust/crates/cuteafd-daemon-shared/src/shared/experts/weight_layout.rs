@@ -1,7 +1,7 @@
 //! Final resident expert views, planned before the first upload. Load staging
 //! and early-release raw scales never belong to an onboarding arena.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
 use cuteafd_core::memory_layout::ArenaTag;
 
@@ -17,12 +17,12 @@ pub fn arena<'a>(device: Device<'a>, format: &str,
 pub fn layout(device: i32, format: &str,
     regions: impl IntoIterator<Item = (String, usize)>) -> Result<WeightArenaLayout> {
     let regions = regions.into_iter().collect::<Vec<_>>();
-    let id = cuteafd_loader::serving_capacity::expert_weight_arena_id(format, device, &regions)?;
+    let id = cuteafd_loader_placement::serving_capacity::expert_weight_arena_id(format, device, &regions)?;
     WeightArenaLayout::new(id, regions)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn assert_receipts(receipts: &[cuteafd_loader::placement::planner::Receipt],
+pub fn assert_receipts(receipts: &[cuteafd_loader_placement::placement::planner::Receipt],
     layouts: &[WeightArenaLayout]) -> Result<()> {
     use cuteafd_core::memory_layout::Category;
     use std::collections::BTreeMap;
@@ -58,8 +58,8 @@ pub fn fits(layout: &WeightArenaLayout, staging: usize, workspace: usize,
     Ok(peak <= available)
 }
 
-pub fn backing_bytes(receipts: &[cuteafd_loader::placement::planner::Receipt]) -> Result<u64> {
-    use cuteafd_loader::placement::planner::Domain;
+pub fn backing_bytes(receipts: &[cuteafd_loader_placement::placement::planner::Receipt]) -> Result<u64> {
+    use cuteafd_loader_placement::placement::planner::Domain;
     receipts.iter().filter(|r| r.allocation.view.is_none()
         && r.allocation.location.domain == Domain::Device).try_fold(0u64, |sum, r|
             sum.checked_add(r.allocation.bytes).context("expert physical residency overflow"))

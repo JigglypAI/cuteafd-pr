@@ -9,7 +9,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::KimiExpertInput;
-use cuteafd_loader::placement::{Demand, Placement};
+use cuteafd_loader_placement::{placement::Demand, placement::Placement};
 use cuteafd_transport::{expert::SparkWorld, ExpertProtocolV2Request,
     ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
     TcpTransportConfig};
@@ -29,8 +29,8 @@ pub fn admitted_demand_on(waves: usize, unit: usize, lane: usize, ranks: usize,
     owner: usize, format: cuteafd_core::SparkReplyFormat) -> Result<Demand> {
     ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&ranks) && owner < 2,
         "Kimi Spark intake requires 1..8 ranks and an actual owner");
-    let shape = cuteafd_loader::serving_capacity::PrefillShape { unit_rows: unit as u64, waves: waves as u64 }.validate()?;
-    cuteafd_loader::families::kimi_k3::allocation::spark_demand_on(shape, lane, ranks, owner as u8, format)
+    let shape = cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: unit as u64, waves: waves as u64 }.validate()?;
+    cuteafd_loader_kimi_k3::families::kimi_k3::allocation::spark_demand_on(shape, lane, ranks, owner as u8, format)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ impl<'a> RoutedLane<'a> {
     pub(super) fn connect(library_owner: &'a Arc<cuteafd_ffi::NativeLibrary>,
         local: &LocalLane<'a>, placement: &Placement, world: SparkWorld,
         peers: Vec<SocketAddr>, config: TcpTransportConfig, waves: usize, unit: usize, decode_handoff: usize,
-        admitted: cuteafd_loader::placement::PreparedSparkLink) -> Result<Self> {
+        admitted: cuteafd_loader_placement::placement::PreparedSparkLink) -> Result<Self> {
         ensure!(std::ptr::eq(library_owner.as_ref(), local.stream().device.library),
             "Kimi Spark library owner differs from admitted device");
         ensure!(cuteafd_core::expert_geometry() == ExpertGeometry::KIMI_K3,
@@ -106,7 +106,7 @@ impl<'a> RoutedLane<'a> {
         ensure!((1..=128).contains(&decode_handoff), "Kimi Spark decode handoff outside 1..=128");
         ensure!(link.world_size() == ranks, "Kimi Spark transport world differs from admission");
         if placement.layers.iter().any(|assignment|
-            assignment.experts == cuteafd_loader::placement::ExpertHome::Spark) {
+            assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark) {
             stream.device.run(|| link.bootstrap(&bootstrap_shape(unit)?))?;
             ensure!(link.installed_grouping()?.len() == ranks,
                 "Kimi bootstrap requires installed grouping from all admitted ranks");
@@ -420,8 +420,8 @@ mod tests {
                     assert_eq!(charge.gpu, 1);
                     assert_eq!(charge.bytes, ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(
                         (3 * 2752 * LATENT * 2) as u64)?);
-                    assert_eq!(charge, cuteafd_loader::families::kimi_k3::allocation::spark_demand(
-                        cuteafd_loader::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 },
+                    assert_eq!(charge, cuteafd_loader_kimi_k3::families::kimi_k3::allocation::spark_demand(
+                        cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 },
                         lane, ranks, format)?);
                     let local = admitted_demand_on(3, 2752, lane, ranks, 0, format)?;
                     assert_eq!(local.gpu, 0);
@@ -455,8 +455,8 @@ mod tests {
             for (rows, waves, unit) in [(8192, 2, 4096), (8256, 3, 2752), (8192, 4, 2048)] {
                 let charge = admitted_demand(waves, unit, 0, ranks, cuteafd_core::SparkReplyFormat::Bf16)?;
                 assert_eq!(charge.bytes, ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes((rows * LATENT * 2) as u64)?);
-                assert_eq!(charge, cuteafd_loader::families::kimi_k3::allocation::spark_demand(
-                    cuteafd_loader::serving_capacity::PrefillShape { unit_rows: unit as u64, waves: waves as u64 }, 0, ranks, cuteafd_core::SparkReplyFormat::Bf16)?);
+                assert_eq!(charge, cuteafd_loader_kimi_k3::families::kimi_k3::allocation::spark_demand(
+                    cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: unit as u64, waves: waves as u64 }, 0, ranks, cuteafd_core::SparkReplyFormat::Bf16)?);
             }
         }
         Ok(())

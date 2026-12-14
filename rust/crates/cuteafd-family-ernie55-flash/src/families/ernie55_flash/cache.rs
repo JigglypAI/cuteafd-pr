@@ -2,8 +2,8 @@
 //! New SWA rows remain disjoint until attention and pool emission complete;
 //! only the final 128 rows of each span are then committed to its ring.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::ernie55_flash::kv::HCA_SOURCE_PAGE;
-use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::HCA_SOURCE_PAGE;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::TargetCacheGeometry;
 use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
 use cuteafd_core::prefix::ReuseRule;
 
@@ -342,7 +342,7 @@ mod tests {
     fn draft_snapshot_registration_excludes_active_state_and_retains_each_rank() -> Result<()> {
         use crate::shared::prefix::cuda_copy::SnapshotOwner;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::KvFormats};
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -368,7 +368,7 @@ mod tests {
         use crate::shared::prefix::CudaCopyEngine;
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::KvFormats};
         // CPU-only native fixture: test exact storage movement, not model
         // arithmetic. A committed 129-token prefix has one complete HCA
         // group and one new pending token.
@@ -484,8 +484,7 @@ mod tests {
         use crate::shared::{memory::device::{Allocation, Device}, prefix::CudaCopyEngine};
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
         use cuteafd_ffi::{memory_ledger::Tag, native_library_lifetime_fixture::Fixture};
-        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats,
-            fit::{draft_context_arena, draft_ring_arena}};
+        use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::KvFormats, families::ernie55_flash::fit::draft_context_arena, families::ernie55_flash::fit::draft_ring_arena};
         // Physical copy fixture only: the published checkpoint config supplies
         // distinct initialized bytes, not an invented model-output oracle.
         let fixture = Fixture::build_for_tests()?;
@@ -757,9 +756,9 @@ use crate::shared::prefix::{PrefixCopies, Reader};
 use crate::shared::memory::slice_buf;
 use cuteafd_engine::prefix::{BoxError, MarkSlot, PrefixFamily, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ernie55_flash::kv::{hca_page_bytes, mla_tail_segments, mla_token_bytes, HCA_RECORD_BYTES, INDEXER_KEY_BYTES};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::kv::hca_page_bytes, families::ernie55_flash::kv::mla_tail_segments, families::ernie55_flash::kv::mla_token_bytes, families::ernie55_flash::kv::HCA_RECORD_BYTES, families::ernie55_flash::kv::INDEXER_KEY_BYTES};
 use std::{cell::RefCell, rc::Rc};
-use cuteafd_loader::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use super::draft_context::DraftContext;
 
 const STATE_PLANE_BYTES: usize = 256 * 512 * 4;
@@ -913,8 +912,8 @@ impl<'a> CacheRank<'a> {
             RankSealer, SealPages};
         let Some(bms) = &self.bms else { return Ok(()) };
         let format = self.mla_format();
-        let (names, owner) = cuteafd_loader::families::ernie55_flash::kv::mla_bms_programs(format)
-            .zip(cuteafd_loader::families::ernie55_flash::kv::mla_bms_owner(format)).context("ERNIE BMS owners on a non-BMS record")?;
+        let (names, owner) = cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::mla_bms_programs(format)
+            .zip(cuteafd_loader_ernie55_flash::families::ernie55_flash::kv::mla_bms_owner(format)).context("ERNIE BMS owners on a non-BMS record")?;
         let rows = launch_rows.context("ERNIE BMS seals without the section's latent rows")?;
         ensure!(rows.device_id == stream.device.id && rows.bytes >= self.stage_rows * cuteafd_core::KV_BMS_MLA_CHANNELS * 2,
             "ERNIE BMS launch rows are not this rank's {}-row latent", self.stage_rows);

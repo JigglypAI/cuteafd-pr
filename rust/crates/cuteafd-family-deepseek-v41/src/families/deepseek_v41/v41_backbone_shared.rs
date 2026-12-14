@@ -10,7 +10,7 @@ use crate::families::deepseek_v41::v41_shared_ffn::{SharedFfn, SharedFfnStorage}
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use crate::shared::memory::row_window::RowWindow;
@@ -520,7 +520,7 @@ mod shared_storage_tests {
     fn run(ordered: bool) -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         lib.cuda_set_device(0)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let weights = BackboneSharedWeights::load(&lib, &catalog, 2, usize::MAX, 1 << 20)?;
         let (rows, unit, reserve) = (13usize, 16u32, 48u32);
         let inputs = [0, 1].map(|seed| -> Result<_> {

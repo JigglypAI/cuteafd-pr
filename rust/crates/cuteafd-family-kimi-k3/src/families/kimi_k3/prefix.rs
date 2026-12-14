@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, TailCopy};
 use cuteafd_ffi::{CuteafdDeviceBuffer, MLA_PAGE_ROWS};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::kimi_k3::config::{KimiAttention, KimiK3Config};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config};
 use std::{cell::RefCell, rc::Rc};
 
 pub(super) fn diagnostic_pool(layout: FamilyLayout) -> cuteafd_engine::prefix::RefPagePool {
@@ -103,7 +103,7 @@ impl<'a> KimiPrefix<'a> {
             else if resident.iter().all(|&layers| layers == cfg.mla_layers()) { cuteafd_core::KvSplit::Heads { ranks } }
             else { cuteafd_core::KvSplit::Layers { ranks } };
         ensure!(mla.iter().all(|bank| bank.parity() == parity), "Kimi prefix page ownership differs between ranks");
-        let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(
+        let geometry = cuteafd_loader_kimi_k3::families::kimi_k3::kda::cache_geometry_for_ranks(
             cfg, &resident, mla[0].format(), parity)?;
         let page_bytes: usize = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes as usize).sum();
         let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes as usize).sum();
@@ -469,7 +469,7 @@ mod tests {
     use super::*;
     use crate::shared::memory::device::{Device, Stream};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::placement::AttentionPlacement;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
 
     #[test]
     fn diagnostic_pool_matches_prefix_cache_ownership_and_reservations() -> Result<()> {
@@ -502,13 +502,14 @@ mod tests {
     /// in every MLA record (BF16, FP8 and the K1 integer records).
     #[test]
     fn planner_equals_daemon_owned_head_split_and_context_host_layout() -> Result<()> {
-        use cuteafd_loader::{plan::{checkpoint::Checkpoint, family}, serving_capacity::{CacheOptions, KvPlacement}};
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, serving_capacity::CacheOptions, serving_capacity::KvPlacement};
+        use cuteafd_loader_plan::plan::family;
         let checkpoint = Checkpoint { view: None, snapshot: Default::default(),
-            config: cuteafd_loader::plan::testing::kimi_k3_config(), quantize_config: None,
-            weight_map: cuteafd_loader::plan::testing::kimi_k3_tensors(false).into_iter()
+            config: cuteafd_loader_placement::plan::testing::kimi_k3_config(), quantize_config: None,
+            weight_map: cuteafd_loader_placement::plan::testing::kimi_k3_tensors(false).into_iter()
                 .map(|(name, ..)| (name, "fixture.safetensors".into())).collect(),
             tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
-        let model = family::detect(&checkpoint).context("Kimi family")?.open(&checkpoint)?;
+        let model = cuteafd_loader_kimi_k3::FAMILIES.iter().copied().find(|f| f.detect(&checkpoint)).context("Kimi family")?.open(&checkpoint)?;
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
         for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads, AttentionPlacement::Context]
             .into_iter().flat_map(|attention| <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter().map(move |&format| (attention, format))) {
@@ -528,7 +529,7 @@ mod tests {
             }
             let admitted = super::super::admission::admit(input)?;
             if !context {
-                let executor = cuteafd_loader::placement::families::executor("kimi_k3")
+                let executor = cuteafd_loader_placement::placement::executor_modes::executor("kimi_k3")
                     .context("Kimi serve executor registry entry")?;
                 executor.check(&admitted.placement)?;
                 assert_eq!(executor.attention, AttentionPlacement::Layers);
@@ -597,7 +598,7 @@ mod tests {
 
         const INTEGER: [MlaKvLayout; 4] = [MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
         let fixture = Fixture::build_for_tests()?;
-        let base_cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let base_cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         // The first 128 bytes of every integer record and index key row, over all cases.
         let mut all_rows = std::collections::BTreeSet::<Vec<u8>>::new();
         for (ranks, attention, context, cache_format) in [
@@ -630,8 +631,8 @@ mod tests {
                 AttentionPlacement::Heads
             } else { AttentionPlacement::Layers });
             inputs.cache_format = cache_format;
-            inputs.serving_context = cuteafd_loader::placement::planner::Context::pinned(context as u64);
-            let unit = cuteafd_loader::families::kimi_k3::allocation::prefill_shape_with(
+            inputs.serving_context = cuteafd_loader_placement::placement::planner::Context::pinned(context as u64);
+            let unit = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::prefill_shape_with(
                 inputs.rows, inputs.waves, inputs.unit_rows)?.unit_rows as usize;
             for layouts in &mut inputs.lane_layouts {
                 for layout in layouts {
@@ -645,24 +646,24 @@ mod tests {
             if attention == AttentionPlacement::Context {
                 for (kind, assignment) in cfg.attention.iter().zip(&mut placement.layers) {
                     if *kind == KimiAttention::Mla {
-                        assignment.mode = cuteafd_loader::placement::LayerMode::ContextSplit;
+                        assignment.mode = cuteafd_loader_placement::placement::LayerMode::ContextSplit;
                     }
                 }
             }
             if ranks == 1 {
                 for layer in &mut placement.layers {
-                    layer.mode = cuteafd_loader::placement::LayerMode::Whole {
-                        gpu: 0, ffn: cuteafd_loader::placement::FfnMode::Owner };
+                    layer.mode = cuteafd_loader_placement::placement::LayerMode::Whole {
+                        gpu: 0, ffn: cuteafd_loader_placement::placement::FfnMode::Owner };
                 }
             }
             if indexer {
-                cfg.dsa = Some(cuteafd_loader::families::kimi_k3::config::KimiDsaConfig {
+                cfg.dsa = Some(cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiDsaConfig {
                     heads: 32, head_dim: 128, topk: 2048 });
             }
             if sizes.is_some() && ranks == 1 {
                 // The cache layout only, not a full launch.
-                for (name, mode) in [("heads", cuteafd_loader::placement::LayerMode::HeadSplit),
-                    ("context", cuteafd_loader::placement::LayerMode::ContextSplit)] {
+                for (name, mode) in [("heads", cuteafd_loader_placement::placement::LayerMode::HeadSplit),
+                    ("context", cuteafd_loader_placement::placement::LayerMode::ContextSplit)] {
                     let mut refused = placement.clone();
                     for (kind, layer) in cfg.attention.iter().zip(&mut refused.layers) {
                         if *kind == KimiAttention::Mla { layer.mode = mode; }
@@ -921,7 +922,7 @@ mod tests {
             let fixture = if indexer { Fixture::build_for_tests()? } else { Fixture::build()? };
             let library = fixture.load()?;
             fixture.immediate_copies(&library)?;
-            let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
             cfg.layers = 3;
             cfg.attention = vec![KimiAttention::Kda, KimiAttention::Mla, KimiAttention::Mla];
             cfg.dense.truncate(3);
@@ -934,15 +935,15 @@ mod tests {
             for (layer, assignment) in placement.layers.iter_mut().enumerate() {
                 if cfg.attention[layer] == KimiAttention::Mla {
                     assignment.mode = match attention {
-                        AttentionPlacement::Heads => cuteafd_loader::placement::LayerMode::HeadSplit,
-                        AttentionPlacement::Context => cuteafd_loader::placement::LayerMode::ContextSplit,
-                        AttentionPlacement::Layers => cuteafd_loader::placement::LayerMode::Whole {
-                            gpu: (layer - 1) as u8, ffn: cuteafd_loader::placement::FfnMode::Split },
+                        AttentionPlacement::Heads => cuteafd_loader_placement::placement::LayerMode::HeadSplit,
+                        AttentionPlacement::Context => cuteafd_loader_placement::placement::LayerMode::ContextSplit,
+                        AttentionPlacement::Layers => cuteafd_loader_placement::placement::LayerMode::Whole {
+                            gpu: (layer - 1) as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Split },
                     };
                 }
             }
             if indexer {
-                cfg.dsa = Some(cuteafd_loader::families::kimi_k3::config::KimiDsaConfig {
+                cfg.dsa = Some(cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiDsaConfig {
                     heads: 32, head_dim: 128, topk: 2048 });
             }
             let bank = |rank| -> Result<_> {
@@ -1113,28 +1114,28 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let context = 8192usize;
-        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         cfg.layers = 3;
         cfg.attention = vec![KimiAttention::Kda, KimiAttention::Mla, KimiAttention::Mla];
         cfg.dense.truncate(3);
         let mut inputs = super::super::admission::tests::inputs(&cfg);
         inputs.attention = Some(AttentionPlacement::Layers);
         inputs.cache_format = cuteafd_core::MlaKvLayout::Bf16;
-        inputs.serving_context = cuteafd_loader::placement::planner::Context::pinned(context as u64);
-        let unit = cuteafd_loader::families::kimi_k3::allocation::prefill_shape_with(
+        inputs.serving_context = cuteafd_loader_placement::placement::planner::Context::pinned(context as u64);
+        let unit = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::prefill_shape_with(
             inputs.rows, inputs.waves, inputs.unit_rows)?.unit_rows as usize;
         for layouts in &mut inputs.lane_layouts {
             for layout in layouts {
                 *layout = super::super::device::LaneLayout::new(
-                    &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?,
+                    &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?,
                     inputs.rows, unit, context, super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] })?;
             }
         }
         let mut placement = super::super::admission::admit(inputs)?.placement;
         placement.pool_tokens = 512;
         for layer in &mut placement.layers {
-            layer.mode = cuteafd_loader::placement::LayerMode::Whole { gpu: 0,
-                ffn: cuteafd_loader::placement::FfnMode::Owner };
+            layer.mode = cuteafd_loader_placement::placement::LayerMode::Whole { gpu: 0,
+                ffn: cuteafd_loader_placement::placement::FfnMode::Owner };
         }
         let device = Device { library: &library, id: 0 };
         let readers = (0..2).map(|_| Stream::new(device).map(Rc::new)).collect::<Result<Vec<_>>>()?;

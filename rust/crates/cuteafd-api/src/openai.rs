@@ -163,7 +163,7 @@ pub struct ModelProfile {
     /// Process diagnostics collected only by `/v1/stats` on a blocking worker.
     pub stats_diagnostics: Option<fn(&mut Value)>,
     pub expert_usage: cuteafd_core::expert_usage::Reader,
-    pub literal_tokens: Arc<cuteafd_loader::LiteralTokens>,
+    pub literal_tokens: Arc<cuteafd_loader_io::LiteralTokens>,
     pub engine_health: Option<health::HealthWitness>,
     /// Live readiness for remote vision; absent on existing local serving paths.
     pub vision_health: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -216,7 +216,7 @@ impl ModelProfile {
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
         Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
-            literal_tokens: Arc::new(cuteafd_loader::LiteralTokens::new([
+            literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
                 "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜",
                 "<|image_pad|>", "<|image|>", "<|audio_pad|>", "<|im_start|>", "<|im_end|>",
@@ -227,7 +227,7 @@ impl ModelProfile {
     /// Load the complete added-token vocabulary, including non-special media
     /// markers. Serving installs this independently of gateway availability.
     pub fn with_tokenizer(mut self, snapshot: &std::path::Path) -> anyhow::Result<Self> {
-        self.literal_tokens = Arc::new(cuteafd_loader::LiteralTokens::from_snapshot(snapshot)?);
+        self.literal_tokens = Arc::new(cuteafd_loader_io::LiteralTokens::from_snapshot(snapshot)?);
         self.tokenizer_snapshot = Some(snapshot.to_path_buf());
         Ok(self)
     }
@@ -375,7 +375,7 @@ impl NativeFailure {
     /// Preserve request faults while leaving tokenizer loading and internal span bugs as 500s.
     pub fn from_admission_error(error: anyhow::Error) -> Self {
         if let Some(failure) = error.downcast_ref::<Self>() { return failure.clone(); }
-        if error.downcast_ref::<cuteafd_loader::PromptEncodingError>().is_some() {
+        if error.downcast_ref::<cuteafd_loader_io::PromptEncodingError>().is_some() {
             Self::BadRequest(format!("{error:#}"))
         } else {
             Self::Worker(format!("{error:#}"))
@@ -427,13 +427,13 @@ impl FinishDetail {
 pub struct NativeRequest {
     pub prefill_timing: Option<Box<PrefillTiming>>,
     pub prompt: String,
-    pub literal_spans: cuteafd_loader::LiteralSpans,
+    pub literal_spans: cuteafd_loader_io::LiteralSpans,
     pub constraint: Option<NativeConstraint>,
-    pub images: Vec<cuteafd_loader::V41Image>,
+    pub images: Vec<cuteafd_loader_io::V41Image>,
     /// Generic-family media, in template order. V4.1 only uses `images`.
-    pub image_groups: Vec<cuteafd_loader::media::PreparedImageGroup>,
-    pub media: Vec<Arc<cuteafd_loader::media::PreparedImage>>,
-    pub audio: Vec<Arc<cuteafd_loader::media::audio::PreparedAudio>>,
+    pub image_groups: Vec<cuteafd_loader_io::media::PreparedImageGroup>,
+    pub media: Vec<Arc<cuteafd_loader_io::media::PreparedImage>>,
+    pub audio: Vec<Arc<cuteafd_loader_io::media::audio::PreparedAudio>>,
     pub max_tokens: usize,
     /// Resolved target-sampling parameters. `TargetSamplingParams::greedy()`
     /// keeps the legacy device-argmax route; anything else selects from the
@@ -453,7 +453,7 @@ pub struct NativeRequest {
 }
 impl NativeRequest {
     /// The single encoding boundary for every family's rendered chat requests.
-    pub fn encode_prompt(&self, tokenizer: &cuteafd_loader::LoadedTokenizer) -> anyhow::Result<Vec<u32>> {
+    pub fn encode_prompt(&self, tokenizer: &cuteafd_loader_io::LoadedTokenizer) -> anyhow::Result<Vec<u32>> {
         tokenizer.encode_prompt(&self.prompt, &self.literal_spans)
     }
 }
@@ -465,7 +465,7 @@ pub(crate) struct NativeState {
     limits: NativeLimits,
     images: images::ImageDecoder,
     stats: SharedStats,
-    tables: cuteafd_loader::MappedTableStatsReader,
+    tables: cuteafd_loader_io::MappedTableStatsReader,
     admission: admission::Admission,
     recorded_health: health::HealthWitness,
     profile: Arc<ModelProfile>,
@@ -514,7 +514,7 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
             .or_else(|| health_queue.is_closed().then(|| "scheduler stopped".into()))
     }));
     profile.engine_health = Some(witness.clone());
-    let tables = cuteafd_loader::MappedTableStatsReader::registered();
+    let tables = cuteafd_loader_io::MappedTableStatsReader::registered();
     let admission = admission::Admission::new(queue.max_capacity(), wait);
     let images = images::ImageDecoder::new(queue.max_capacity());
     let expert_routes = expert_usage::routes(console.clone(), profile.expert_usage.clone());
@@ -629,7 +629,7 @@ async fn thermal_route(axum::extract::Query(q): axum::extract::Query<ThermalWind
 }
 // Preserve scheduler-published interval/device diagnostics; refresh only the
 // cumulative counters and backend metadata, including before the first publish.
-fn refresh_mapped_tables(value: &mut Value, reader: &cuteafd_loader::MappedTableStatsReader) {
+fn refresh_mapped_tables(value: &mut Value, reader: &cuteafd_loader_io::MappedTableStatsReader) {
     let tables = reader.snapshot();
     if tables.is_empty() { return; }
     let fresh = tables.into_iter().map(|table| {
@@ -899,7 +899,7 @@ struct MediaWork {
     images: Vec<deepseek_recipe_core::multimodal::ImageSource>,
     /// Generic-family images, in template order.
     media: Vec<media::MediaSource>,
-    audio: Vec<(String, cuteafd_loader::media::audio::AudioFormat)>,
+    audio: Vec<(String, cuteafd_loader_io::media::audio::AudioFormat)>,
 }
 
 /// A chat request after protocol conversion and prompt rendering: everything
@@ -908,7 +908,7 @@ struct MediaWork {
 pub(crate) struct Built {
     receipt: Option<Receipt>,
     prompt: String,
-    literal_spans: cuteafd_loader::LiteralSpans,
+    literal_spans: cuteafd_loader_io::LiteralSpans,
     constraint: Option<NativeConstraint>,
     max_tokens: usize,
     sampling: TargetSamplingParams,
@@ -1553,7 +1553,7 @@ fn build_shielded(
     if !image_sources.is_empty() && profile.vision_health.as_ref().is_some_and(|h| !h.load(Ordering::Acquire)) {
         return Err(Rejection::unavailable("vision encoder unavailable"));
     }
-    if image_sources.len() > cuteafd_loader::V41_MAX_IMAGES {
+    if image_sources.len() > cuteafd_loader_io::V41_MAX_IMAGES {
         return Err(Rejection::bad("at most 16 images are supported"));
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
@@ -1565,10 +1565,10 @@ fn build_shielded(
 
 /// Prepared media for one request (decoded on blocking threads).
 struct Prepared {
-    image_groups: Vec<cuteafd_loader::media::PreparedImageGroup>,
-    images: Vec<cuteafd_loader::V41Image>,
-    media: Vec<Arc<cuteafd_loader::media::PreparedImage>>,
-    audio: Vec<Arc<cuteafd_loader::media::audio::PreparedAudio>>,
+    image_groups: Vec<cuteafd_loader_io::media::PreparedImageGroup>,
+    images: Vec<cuteafd_loader_io::V41Image>,
+    media: Vec<Arc<cuteafd_loader_io::media::PreparedImage>>,
+    audio: Vec<Arc<cuteafd_loader_io::media::audio::PreparedAudio>>,
 }
 
 impl Prepared {
@@ -1882,7 +1882,7 @@ async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std
             Err(e) => return Err(Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, e)),
         }
     };
-    let ids = tokio::task::spawn_blocking(move || cuteafd_loader::encode_tokenizer_prompt(&snapshot, &prompt, &literal_spans))
+    let ids = tokio::task::spawn_blocking(move || cuteafd_loader_io::encode_tokenizer_prompt(&snapshot, &prompt, &literal_spans))
         .await.map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, format!("token counting failed: {e:#}")))?;
     // Without images every id is text (as the scheduler, which expands only
@@ -1891,7 +1891,7 @@ async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std
         return u32::try_from(ids.len()).map_err(|_| Rejection::bad("prompt too long"));
     }
     // Each placeholder becomes the image's full span (`V41VisionPrompt::expand`).
-    let placeholders = ids.iter().filter(|&&id| id == cuteafd_loader::V41_IMAGE_TOKEN_ID).count();
+    let placeholders = ids.iter().filter(|&&id| id == cuteafd_loader_io::V41_IMAGE_TOKEN_ID).count();
     if placeholders != images.len() { return Err(Rejection::bad("image placeholder count differs from supplied images")); }
     let count = ids.len() + images.iter().map(|image| image.grid().tokens() - 1).sum::<usize>();
     u32::try_from(count).map_err(|_| Rejection::bad("prompt too long"))
@@ -2234,7 +2234,7 @@ mod tests {
 
     #[tokio::test]
     async fn stats_read_live_tables_before_first_publish_and_after_idle_batch() {
-        use cuteafd_loader::{MappedTable, RowFormat, TablePart};
+        use cuteafd_loader_io::{MappedTable, RowFormat, TablePart};
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(4096).unwrap();
         // SAFETY: the test owns the file and keeps its length fixed while mapped.
@@ -2283,7 +2283,7 @@ mod tests {
         let (queue, _receive) = mpsc::channel(4);
         let state = NativeState { queue, limits: NativeLimits::default(),
             images: images::ImageDecoder::new(4), stats: Arc::new(Mutex::new(published.clone())),
-            tables: cuteafd_loader::MappedTableStatsReader::default(),
+            tables: cuteafd_loader_io::MappedTableStatsReader::default(),
             admission: admission::Admission::new(4, std::time::Duration::from_secs(25)),
             recorded_health: Default::default(),
             profile: Arc::new(ModelProfile::default()) };
@@ -2311,7 +2311,7 @@ mod tests {
             let health = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let profile = ModelProfile::new("mimo-audio-test", ModelEncoding::Qwen(encoding.clone()))
                 .with_loaded_audio(Arc::new(media::audio::AudioPreparer::new(
-                    cuteafd_loader::media::EncoderId([1;32]), Arc::new(tokio::sync::Semaphore::new(1)))), health.clone());
+                    cuteafd_loader_io::media::EncoderId([1;32]), Arc::new(tokio::sync::Semaphore::new(1)))), health.clone());
             let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
             let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
                 std::time::Duration::from_secs(25), ConsoleHub::disabled(), profile);
@@ -3143,7 +3143,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_vision_failure_rejects_images_but_keeps_text_and_live_health() {
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         use std::sync::atomic::AtomicBool;
         let preparer = Arc::new(media::MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::Mimo),
             EncoderId([1; 32]), media::ImageUrlFetch::Off, 1).unwrap());
@@ -3285,7 +3285,7 @@ mod tests {
     #[tokio::test]
     async fn expanded_audio_probe_binds_ordinary_sources_without_chat_rendering() {
         use base64::Engine;
-        use cuteafd_loader::media::EncoderId;
+        use cuteafd_loader_io::media::EncoderId;
         let mut wav = Vec::new();
         wav.extend(b"RIFF"); wav.extend(48036u32.to_le_bytes()); wav.extend(b"WAVEfmt ");
         wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
@@ -3293,7 +3293,7 @@ mod tests {
         wav.extend(16u16.to_le_bytes()); wav.extend(b"data"); wav.extend(48000u32.to_le_bytes()); wav.resize(48044,0);
         let source = base64::engine::general_purpose::STANDARD.encode(wav);
         let preparer = Arc::new(media::audio::AudioPreparer::new(EncoderId([1;32]), Arc::new(tokio::sync::Semaphore::new(1))));
-        let clip = preparer.prepare(&[media::audio::AudioSource { data: &source, format: cuteafd_loader::media::audio::AudioFormat::Wav }]).unwrap().clips.remove(0);
+        let clip = preparer.prepare(&[media::audio::AudioSource { data: &source, format: cuteafd_loader_io::media::audio::AudioFormat::Wav }]).unwrap().clips.remove(0);
         let spec = probe::ProbeSpec { prompt_ids: Some(vec![1;11]), audio: vec![probe::ProbeAudio { start:2,len:7,samples:24000,
             key: clip.key.0.iter().map(|v| format!("{v:02x}")).collect(), pcm_sha256:"ab".repeat(32) }], ..Default::default() };
         for source_present in [false,true] {
@@ -3323,7 +3323,7 @@ mod tests {
     async fn fidelity_preparer_never_enables_public_vision_or_ordinary_image_chat() {
         use base64::Engine;
         use sha2::{Digest, Sha256};
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let preparer = Arc::new(media::MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::Mimo),
             EncoderId([1; 32]), media::ImageUrlFetch::Off, 1).unwrap());
         let bytes = include_bytes!("openai/fixtures/black.png");
@@ -3390,7 +3390,7 @@ mod tests {
     #[tokio::test]
     async fn grouped_step_image_chat_preserves_local_global_jobs_at_api_boundary() {
         use base64::Engine;
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbImage::from_pixel(896,812,image::Rgb([83;3]))
             .write_to(&mut png,image::ImageFormat::Png).unwrap();
@@ -3424,7 +3424,7 @@ mod tests {
     #[tokio::test]
     async fn expanded_media_probe_prepares_sources_without_chat_rendering() {
         use base64::Engine;
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let preparer = Arc::new(media::MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::Mimo),
             EncoderId([1; 32]), media::ImageUrlFetch::Off, 1).unwrap());
         let bytes = include_bytes!("openai/fixtures/black.png");
@@ -3468,7 +3468,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires CUTEAFD_TEST_MEDIA_REQUEST and CUTEAFD_TEST_MEDIA_SNAPSHOT"]
     async fn replay_native_media_probe_request_without_gpu() {
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_TEST_MEDIA_SNAPSHOT").unwrap());
         let request: Value = serde_json::from_slice(&std::fs::read(
             std::env::var_os("CUTEAFD_TEST_MEDIA_REQUEST").unwrap()).unwrap()).unwrap();
@@ -3511,7 +3511,7 @@ mod tests {
     #[tokio::test]
     async fn native_still_image_chat_uses_grouped_preparation_and_off_rejects() {
         use base64::Engine;
-        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ProcessorConfig};
         let preparer=Arc::new(media::MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::MiniMax),
             EncoderId([1;32]),media::ImageUrlFetch::Off,1).unwrap());
         let root=tempfile::tempdir().unwrap();

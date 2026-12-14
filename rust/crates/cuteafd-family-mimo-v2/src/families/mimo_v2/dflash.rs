@@ -26,20 +26,18 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use super::head::BorrowedHead;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::read_safetensors_metadata;
-use cuteafd_loader::families::mimo_v2::draft_representation::{
-    MimoDraftCapacity, MimoDraftRepresentation, MimoDraftRuntimeLayout,
-};
+use cuteafd_loader_io::read_safetensors_metadata;
+use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation, families::mimo_v2::draft_representation::MimoDraftRuntimeLayout};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 type Dev<'a> = DeviceAllocation<'a>;
 
-pub use cuteafd_loader::families::mimo_v2::draft_config::{RING, TAP_ROWS};
+pub use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_config::RING, families::mimo_v2::draft_config::TAP_ROWS};
 const WEIGHTS: &str = "dflash_draft_model.safetensors";
 
-pub use cuteafd_loader::families::mimo_v2::draft_config::DflashConfig;
+pub use cuteafd_loader_mimo_v2::families::mimo_v2::draft_config::DflashConfig;
 
 fn draft_fp8_scratch<'a>(library: &'a NativeLibrary, layout: &MimoDraftRuntimeLayout)
     -> Result<Option<Dev<'a>>> {
@@ -347,7 +345,7 @@ mod mask_tests {
 
     #[test]
     fn bundled_drafter_headers_cover_every_bf16_class_and_sink_choice() -> Result<()> {
-        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
         for sinks in [false, true] {
             let c = DflashConfig { sinks, ..cfg() };
             let root = tempfile::tempdir()?;
@@ -371,7 +369,7 @@ mod mask_tests {
     /// TP2 halves split the sharded projections and replicate the rest.
     #[test]
     fn drafter_arena_names_each_loaded_operand_at_its_extent() -> Result<()> {
-        use cuteafd_loader::families::mimo_v2::weight_arena::dflash_arena_requests;
+        use cuteafd_loader_mimo_v2::families::mimo_v2::weight_arena::dflash_arena_requests;
         for sinks in [false, true] {
             let c = DflashConfig { sinks, ..cfg() };
             for representation in [MimoDraftRepresentation::Bf16Only, MimoDraftRepresentation::Fp8Only] {
@@ -407,7 +405,7 @@ mod mask_tests {
     #[test]
     fn bundled_and_external_drafters_select_their_own_namespace_and_normalize_aliases() -> Result<()> {
         use crate::shared::experts::rtx::push::PushPolicy;
-        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
         let root = tempfile::tempdir()?;
         let namespace = root.path().join("namespace");
@@ -448,7 +446,7 @@ mod mask_tests {
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
     fn bundled_bf16_drafter_records_without_payload_and_replays_mount_bytes() -> Result<()> {
         use crate::shared::{experts::rtx::dense, memory::device::Device};
-        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
         use std::os::unix::fs::FileExt;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
         let library = fixture.load()?;
@@ -629,7 +627,7 @@ impl<'a> MimoDrafter<'a> {
         // One planned arena per rank (DraftLoad, after target KV); views retain it.
         let device = Device { library, id: library.cuda_get_device()? };
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device,
-            cuteafd_loader::families::mimo_v2::weight_arena::dflash_arena_requests(&source_cfg, representation, rank, ranks)?, cuteafd_core::memory_layout::ArenaTag::drafter_weights("mimo/dflash"))?;
+            cuteafd_loader_mimo_v2::families::mimo_v2::weight_arena::dflash_arena_requests(&source_cfg, representation, rank, ranks)?, cuteafd_core::memory_layout::ArenaTag::drafter_weights("mimo/dflash"))?;
         let mut allocate = |id: i32, name: &str, bytes: usize| {
             ensure!(id == device.id, "MiMo DFlash rank {rank} allocates on GPU {id}, not {}", device.id);
             arena.view(name, bytes)
@@ -737,9 +735,9 @@ impl<'a> MimoDrafter<'a> {
 
     /// Drafter weights as their `mimo.dflash.rank{r}` arena backing plus view
     /// aliases, live from DraftLoad (after target KV) through Growth.
-    pub fn allocation_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
-        use cuteafd_loader::placement::planner::{Lifetime, Phase};
+    pub fn allocation_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "mimo.dflash",
             Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
             cuteafd_core::memory_layout::Category::Drafter, "drafter weights");

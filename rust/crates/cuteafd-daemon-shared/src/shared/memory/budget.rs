@@ -1,7 +1,7 @@
 //! Checked byte and reservation inputs shared by native startup admission.
 use anyhow::{Context, Result, ensure};
 use std::{fmt, str::FromStr, sync::OnceLock};
-use cuteafd_loader::placement::ResidentWeights;
+use cuteafd_loader_placement::placement::ResidentWeights;
 
 static RESIDENT_WEIGHT_LIMIT: OnceLock<ResidentWeights> = OnceLock::new();
 
@@ -43,8 +43,8 @@ pub enum LocalLayers {
 impl LocalLayers {
     /// Resolve against the target's routed-expert layer count, so `all` is an
     /// exact pin rather than a priority mode.
-    pub fn onboard(self, routed: usize) -> cuteafd_loader::placement::Onboard {
-        use cuteafd_loader::placement::Onboard;
+    pub fn onboard(self, routed: usize) -> cuteafd_loader_placement::placement::Onboard {
+        use cuteafd_loader_placement::placement::Onboard;
         match self {
             Self::Auto => Onboard::Auto,
             Self::All => Onboard::Layers(routed),
@@ -126,13 +126,13 @@ fn releasable_capacity(held: u64, ledger: &cuteafd_core::memory_layout::HostLayo
 
 fn sample_host_layout(cache: u64, tables: &[(&str, u64)], formulas: &[(&str, u64)], deferred_logits: u64, headroom: u64)
     -> Result<cuteafd_core::memory_layout::HostLayout> {
-    let memory = cuteafd_loader::formats::mapped_preload::host_memory()?;
+    let memory = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
     let snapshot = cuteafd_ffi::memory_ledger::snapshot();
     let mut resident = host_resident_items(pinned_by_label(&snapshot), formulas);
     // One singleton serves every mapped table and GPU owner in this process.
     // Its reusable buffers are lazy, so retain the full future reservation.
     append_table_reactor(&mut resident, usize::from(
-        cuteafd_loader::formats::mapped_table::table_reactor_started()));
+        cuteafd_loader_io::formats::mapped_table::table_reactor_started()));
     host_layout(memory, resident, cache, tables, deferred_logits, headroom)
 }
 
@@ -152,7 +152,7 @@ fn pinned_by_label(snapshot: &cuteafd_ffi::memory_ledger::Snapshot)
 
 fn append_table_reactor(items: &mut Vec<cuteafd_core::memory_layout::Item>, mapped_tables: usize) {
     use cuteafd_core::memory_layout::{Basis, Category, Item, ItemLifetime};
-    let bytes = cuteafd_loader::formats::mapped_table::table_reactor_workspace_bytes(mapped_tables);
+    let bytes = cuteafd_loader_io::formats::mapped_table::table_reactor_workspace_bytes(mapped_tables);
     if bytes > 0 {
         items.push(Item::new(Category::Workspace, "workspace/table-read-reactor", "process-wide", bytes as u64,
             Basis::Formula).with_lifetime(ItemLifetime::PostReadyReserve));
@@ -181,7 +181,7 @@ fn host_layout((total, available): (u64, u64),
     resident.extend(tables.iter().map(|&(name, bytes)| host_table_item(name, bytes)));
     resident.push(Item::new(Category::Workspace, "scoring/full-logits", "FP32", deferred_logits, Basis::Formula)
         .with_lifetime(ItemLifetime::PostReadyReserve));
-    HostLayout::new(total, available, cuteafd_loader::placement::reserve::host(total, headroom), cache, resident)
+    HostLayout::new(total, available, cuteafd_loader_placement::placement::reserve::host(total, headroom), cache, resident)
         .context("host admission byte count overflow")
 }
 
@@ -244,7 +244,7 @@ mod tests {
     fn mapped_table_host_workspace_remains_deferred_at_every_depth() -> Result<()> {
         for depth in 1..=4 {
             for row_bytes in [160, 320] {
-                let shape = cuteafd_loader::formats::mapped_table::MappedStaging::new(
+                let shape = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(
                     2752 * 16, depth, 64 * 16, row_bytes)?;
                 let payload = shape.slot_bytes().sum::<usize>() as u64;
                 let workspace = shape.workspace_bytes as u64;
@@ -268,7 +268,7 @@ mod tests {
     fn engram_host_formula_replaces_payload_attribution_without_double_charge() -> Result<()> {
         for k in 1..=4 {
             let rows = 8192usize.div_ceil(k.max(2)).div_ceil(64) * 64;
-            let shape = cuteafd_loader::EngramStagingShape::new(rows, k, 1)?;
+            let shape = cuteafd_loader_placement::EngramStagingShape::new(rows, k, 1)?;
             let formulas = [("v41/engram-prefill", shape.host_resident_bytes() as u64),
                 ("v41/engram-decode", shape.decode_host_resident_bytes() as u64)];
             let pinned = std::collections::BTreeMap::from([
@@ -358,7 +358,7 @@ mod tests {
     }
     #[test]
     fn local_layers_parse_auto_all_and_exact_counts() {
-        use cuteafd_loader::placement::Onboard;
+        use cuteafd_loader_placement::placement::Onboard;
         assert_eq!("all".parse::<LocalLayers>().unwrap().onboard(40), Onboard::Layers(40));
         assert_eq!("auto".parse::<LocalLayers>().unwrap().onboard(40), Onboard::Auto);
         assert_eq!("40".parse::<LocalLayers>().unwrap().onboard(40), Onboard::Layers(40));

@@ -1,0 +1,32 @@
+[package]
+name = "cuteafd-loader-placement"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+test-support = ["cuteafd-loader-io/test-support"]
+dev-fault-hooks = []
+
+[dependencies]
+anyhow.workspace = true
+cuteafd-core = { path = "../cuteafd-core" }
+cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+libc.workspace = true
+nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
+rayon.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xxhash-rust = { version = "=0.8.15", default-features = false, features = ["xxh64", "xxh3"] }
+
+[dev-dependencies]
+cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
+socket2 = { version = "0.6.4", features = ["all"] }
+tempfile.workspace = true

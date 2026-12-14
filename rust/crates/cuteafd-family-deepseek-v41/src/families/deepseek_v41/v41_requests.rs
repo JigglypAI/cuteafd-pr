@@ -12,7 +12,7 @@ mod prefetch;
 mod images;
 pub use images::RequestImages;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{EngramPipeline, EngramRequestTokens, EngramWave};
+use cuteafd_loader_placement::{EngramPipeline, EngramRequestTokens, EngramWave};
 use cuteafd_transport::ExpertV2SourceKind;
 
 /// The `slots` index of `lease`.
@@ -28,7 +28,7 @@ struct Request {
     images: RequestImages,
     /// The prompt's Engram rows being read ahead (`Requests::start_lookahead`):
     /// commits move its window; release or the prompt's last commit ends it.
-    lookahead: Option<cuteafd_loader::LookaheadHandle>,
+    lookahead: Option<cuteafd_loader_io::LookaheadHandle>,
 }
 /// A request's part of a prefix snapshot besides its device mark: the backbone's frontiers and
 /// the Engram lookback, as plain data.
@@ -356,7 +356,7 @@ impl<'a> Requests<'a> {
     /// `units(start)` gives the prompt's prefill units from `start` (absolute
     /// ends) and their pipeline depth.
     pub fn start_lookahead(&mut self, lease: CacheLease, prompt: &[u32],
-        units: impl FnOnce(usize) -> Result<cuteafd_loader::TableUnitPlan>) -> Result<()> {
+        units: impl FnOnce(usize) -> Result<cuteafd_loader_io::TableUnitPlan>) -> Result<()> {
         let request = self.request(lease)?;
         if !request.images.is_empty() || request.lookahead.is_some() { return Ok(()); }
         let start = usize::try_from(request.history.position())?;
@@ -797,7 +797,7 @@ impl<'a> Requests<'a> {
     /// Poll only the I/O gather under the shared request borrow. The returned
     /// lease owns its staging so GPU upload/gating can finish outside that borrow.
     pub fn poll_engram_gather(&self, batch: &mut RequestBatch,
-        lane: &BackboneLane<'_, '_>) -> Result<cuteafd_loader::EngramGatherPoll> {
+        lane: &BackboneLane<'_, '_>) -> Result<cuteafd_loader_placement::EngramGatherPoll> {
         self.validate(batch)?;
         let (pending_layer, positions) = lane.pending_engram()?;
         let layer = cuteafd_core::ENGRAM_LAYERS
@@ -817,7 +817,7 @@ impl<'a> Requests<'a> {
     }
     /// Poll a future Engram layer before the lane reaches it. Generation and
     /// private preparation-frontier validation are identical to the gate poll.
-    pub fn poll_engram_layer(&self, batch: &mut RequestBatch, layer: usize) -> Result<cuteafd_loader::EngramGatherPoll> {
+    pub fn poll_engram_layer(&self, batch: &mut RequestBatch, layer: usize) -> Result<cuteafd_loader_placement::EngramGatherPoll> {
         self.validate(batch)?;
         let histories = if batch.prepared.is_empty() {
             batch.leases.iter().map(|&l| Ok(&self.request(l)?.history)).collect::<Result<Vec<_>>>()?
@@ -949,9 +949,9 @@ mod tests {
         );
         let lib = unsafe { NativeLibrary::load(path)? };
         let catalog =
-            cuteafd_loader::read_official_v41_catalog(&model)?;
-        let map = cuteafd_loader::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
-        let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader::EngramStagingShape::new(80, 2, 1)?, 0)? };
+            cuteafd_loader_placement::read_official_v41_catalog(&model)?;
+        let map = cuteafd_loader_io::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
+        let pipeline = unsafe { EngramPipeline::new(&lib, &catalog, map, cuteafd_loader_placement::EngramStagingShape::new(80, 2, 1)?, 0)? };
         let mut requests = Requests::new(
             &lib,
             pipeline,
@@ -1056,7 +1056,7 @@ mod tests {
         let mut second = requests.reserve_encoder(&input)?;
         assert!(requests.reserve_encoder(&input).is_err());
         assert!(requests.prepare(&input).is_err());
-        let map = cuteafd_loader::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
+        let map = cuteafd_loader_io::EngramTokenMap::from_file(&model.join("tokenizer.json"))?;
         let all_tokens = tokens.repeat(2);
         let all_mask = mask.repeat(2);
         for (i, &lease) in queued.iter().enumerate() {

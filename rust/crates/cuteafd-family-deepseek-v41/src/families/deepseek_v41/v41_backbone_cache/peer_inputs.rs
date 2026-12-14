@@ -24,7 +24,7 @@ mod tests {
     #[ignore = "requires compact attention, SM peer copy, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
     fn checkpoint_private_inputs_reach_peer_with_original_bindings()->Result<()> {
         let lib=unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let map=CachePlacement::encoder_decoder();
         for layer in [2,20] {
             let source=Device { library:&lib,id:map.attention(layer)? as i32 };
@@ -246,7 +246,7 @@ mod shared_cache_tests {
     use crate::shared::memory::{chain::StageChain,device::Stream,row_window::ScratchGuard};
     fn run(guarded:bool)->Result<()> {
         let lib=unsafe {NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};lib.cuda_set_device(0)?;
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let map=CachePlacement::encoder_decoder();let source=Device {library:&lib,id:map.attention(2)? as i32};
         let peer=Device {library:&lib,id:1-source.id};
         let mut bank=BackboneCache::new_replicated(&lib,map,2,[2;4],BackboneCache::replicated_device_bytes(map,2,[2;4])?)?;

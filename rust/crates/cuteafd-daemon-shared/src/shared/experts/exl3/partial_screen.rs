@@ -204,7 +204,7 @@ fn partial_reply_screen() -> Result<()> {
     let package = std::path::PathBuf::from(std::env::var("CUTEAFD_EXL3_AOT")?);
     let dir = tempfile::tempdir_in(std::env::var("CUTEAFD_SCREEN_DIR")?)?;
     // Every layer's expert headers (the catalog reads each indexed shard); payloads stay sparse holes.
-    cuteafd_loader::plan::testing::write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
+    cuteafd_loader_placement::plan::testing::write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
     fill_layer0(dir.path())?;
     let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
     ensure!(catalog.per_expert_output_norm(), "screen snapshot lacks its post-expert norm");

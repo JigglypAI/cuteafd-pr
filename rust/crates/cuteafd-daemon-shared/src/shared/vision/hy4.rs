@@ -4,16 +4,16 @@
 use super::*;
 use anyhow::Context;
 use cuteafd_ffi::vision::{TowerExtension, TowerNorm, TowerProjector};
-use cuteafd_loader::families::hy4_flash::vision::{VisionContract, MAX_MERGED_ROWS, POSITION_EDGE};
+use cuteafd_loader_io::media::vision_contracts::hy4_flash::{VisionContract, MAX_MERGED_ROWS, POSITION_EDGE};
 
 impl TowerSpec {
     fn hy4_tower(
         snapshot: &Path,
         max_output_rows: usize,
-        family: cuteafd_loader::media::ImageFamily,
+        family: cuteafd_loader_io::media::ImageFamily,
         contract: VisionContract,
-        packed: cuteafd_loader::families::hy4_flash::vision::PackedVision,
-        catalog: BTreeMap<String, (PathBuf, cuteafd_loader::SafetensorsTensorMetadata)>,
+        packed: cuteafd_loader_io::media::vision_contracts::hy4_flash::PackedVision,
+        catalog: BTreeMap<String, (PathBuf, cuteafd_loader_io::SafetensorsTensorMetadata)>,
     ) -> anyhow::Result<Self> {
         let mut reads = Vec::with_capacity(packed.tensors.len());
         for tensor in &packed.tensors {
@@ -109,14 +109,14 @@ impl TowerSpec {
     pub fn hy4_flash(snapshot: &Path, max_output_rows: usize) -> anyhow::Result<Self> {
         anyhow::ensure!((1..=MAX_MERGED_ROWS).contains(&max_output_rows),
             "Hy4-flash vision merged capacity must be 1..={MAX_MERGED_ROWS}");
-        let cfg = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let contract = VisionContract::from_config(&cfg)?;
         let catalog = tower_catalog(snapshot, "vit.")?;
         let packed = contract.pack(catalog.values().map(|(_, metadata)| metadata))?;
         Self::hy4_tower(
             snapshot,
             max_output_rows,
-            cuteafd_loader::media::ImageFamily::Hy4Flash,
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash,
             contract,
             packed,
             catalog,
@@ -126,17 +126,17 @@ impl TowerSpec {
     pub fn hy4(snapshot: &Path, max_output_rows: usize) -> anyhow::Result<Self> {
         anyhow::ensure!((1..=MAX_MERGED_ROWS).contains(&max_output_rows),
             "Hy4 vision merged capacity must be 1..={MAX_MERGED_ROWS}");
-        let cfg = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
-        let contract = cuteafd_loader::families::hy4::vision::vision_contract(&cfg)?;
+        let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+        let contract = cuteafd_loader_io::media::vision_contracts::hy4::vision_contract(&cfg)?;
         let catalog = tower_catalog(snapshot, "vit.")?;
-        let packed = cuteafd_loader::families::hy4::vision::pack(
+        let packed = cuteafd_loader_io::media::vision_contracts::hy4::pack(
             &contract,
             catalog.values().map(|(_, metadata)| metadata),
         )?;
         Self::hy4_tower(
             snapshot,
             max_output_rows,
-            cuteafd_loader::media::ImageFamily::Hy4,
+            cuteafd_loader_io::media::ImageFamily::Hy4,
             contract,
             packed,
             catalog,
@@ -179,7 +179,7 @@ pub mod tests {
     fn hy4_headers_build_a_valid_generic_tower_without_lm_reads() {
         let dir = snapshot();
         let spec = TowerSpec::from_snapshot(dir.path(), MAX_MERGED_ROWS).unwrap();
-        assert_eq!(spec.image_family(), cuteafd_loader::media::ImageFamily::Hy4Flash);
+        assert_eq!(spec.image_family(), cuteafd_loader_io::media::ImageFamily::Hy4Flash);
         assert_eq!(spec.reads.len(), 441);
         assert!(spec.reads.iter().all(|r| r.destination % 256 == 0 && r.transform == ReadTransform::Direct));
         let tower = spec.native.tower.unwrap();
@@ -235,8 +235,8 @@ pub mod tests {
         let snapshot = std::path::PathBuf::from(std::env::var("VISION_SNAPSHOT").unwrap());
         let library = std::path::PathBuf::from(std::env::var("VISION_LIBRARY").unwrap());
         let golden = std::path::PathBuf::from(std::env::var("HY4_VISION_GOLDEN").unwrap()).join("vision");
-        let processor = cuteafd_loader::media::ProcessorConfig::from_snapshot(&snapshot,
-            cuteafd_loader::media::ImageFamily::Hy4Flash).unwrap();
+        let processor = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&snapshot,
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash).unwrap();
         let lut = normalization_lut(&processor);
         let spec = TowerSpec::hy4_flash(&snapshot, MAX_MERGED_ROWS).unwrap();
         let depth = spec.native.depth as i32;
@@ -366,7 +366,7 @@ pub mod tests {
             }
         });
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let contract = cuteafd_loader::families::hy4::vision::vision_contract(&cfg).unwrap();
+        let contract = cuteafd_loader_io::media::vision_contracts::hy4::vision_contract(&cfg).unwrap();
         let mut header = serde_json::Map::new();
         let mut end = 0u64;
         for (name, shape) in contract.tensor_shapes() {
@@ -385,7 +385,7 @@ pub mod tests {
             serde_json::to_vec(&serde_json::json!({"weight_map": map})).unwrap()).unwrap();
 
         let spec = TowerSpec::from_snapshot(dir.path(), MAX_MERGED_ROWS).unwrap();
-        assert_eq!(spec.image_family(), cuteafd_loader::media::ImageFamily::Hy4);
+        assert_eq!(spec.image_family(), cuteafd_loader_io::media::ImageFamily::Hy4);
         assert_eq!(spec.reads.len(), 649);
         assert_eq!(
             (spec.native.hidden, spec.native.depth, spec.native.head_dim, spec.native.output_width),
@@ -400,8 +400,8 @@ pub mod tests {
         let snapshot = std::path::PathBuf::from(std::env::var("VISION_SNAPSHOT").unwrap());
         let library = std::path::PathBuf::from(std::env::var("VISION_LIBRARY").unwrap());
         let golden = std::path::PathBuf::from(std::env::var("HY4_VISION_GOLDEN").unwrap()).join("vision");
-        let processor = cuteafd_loader::media::ProcessorConfig::from_snapshot(&snapshot,
-            cuteafd_loader::media::ImageFamily::Hy4).unwrap();
+        let processor = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&snapshot,
+            cuteafd_loader_io::media::ImageFamily::Hy4).unwrap();
         let lut = normalization_lut(&processor);
         let spec = TowerSpec::hy4(&snapshot, MAX_MERGED_ROWS).unwrap();
         let depth = spec.native.depth as i32;

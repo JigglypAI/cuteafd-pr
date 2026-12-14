@@ -37,7 +37,7 @@ const fn prefill_unit_rows(has_drafter: bool) -> usize {
     if has_drafter {
         TAP_ROWS
     } else {
-        cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS
+        cuteafd_loader_qwen3_5::placement::families::qwen3_5::PREFILL_ROWS
     }
 }
 
@@ -140,12 +140,12 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
     /// (with its embedding and head) and the separately admitted drafter arena.
     fn weight_census(&self, _device: i32) -> Result<crate::shared::memory::receipts::Census> {
         let physical = self.engine.borrow().devices();
-        let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
         let mut census = crate::shared::memory::receipts::Census::default();
         census.owners(self.engine.borrow().weight_receipts(devices)?);
         if let Some(drafter) = &self.drafter { census.owners(super::dspark::weight_receipts(drafter, devices)?); }
         if let Some(mtp) = &self.mtp { census.owners(mtp.weight_receipts(devices)?); }
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         Ok(census)
     }
 
@@ -339,7 +339,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         }
         Some(crate::shared::prefill_packing::Limits {
             // The small and prefill FP8 FFNs have different projection arithmetic.
-            rows: if self.packing == crate::shared::prefill_packing::PackingMode::Exact { 64 } else { cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS },
+            rows: if self.packing == crate::shared::prefill_packing::PackingMode::Exact { 64 } else { cuteafd_loader_qwen3_5::placement::families::qwen3_5::PREFILL_ROWS },
             chunk_rows: self.geometry().prefill_rows, max_context: self.engine.borrow().cfg.max_context,
             taps: self.drafter.as_ref().map(|_| TAP_ROWS),
         })
@@ -639,7 +639,7 @@ pub struct ServeArgs {
     pub max_sequences: u8,
     /// Total anchor and draft rows in one live verify step; native M64 owners are unchanged.
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     #[arg(long)]
     pub model_id: Option<String>,
     #[command(flatten)]
@@ -655,9 +655,9 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
-    fn decode_shape(&self) -> Result<cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape> {
-        use cuteafd_loader::{placement::families::qwen3_5::decode::DecodeShape,
-            plan::decode_rows::DecodeRowsRequest};
+    fn decode_shape(&self) -> Result<cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeShape> {
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeShape;
         let decode = DecodeShape::resolve_public(DecodeRowsRequest {
             requested: self.decode_rows.as_option(), concurrency: u64::from(self.max_sequences),
             decode_lanes: 1, rtx_gpus: 1 + usize::from(self.split_device.is_some()),
@@ -668,7 +668,7 @@ impl ServeArgs {
         Ok(decode)
     }
 
-    fn serving_config(&self, decode: cuteafd_loader::placement::families::qwen3_5::decode::DecodeShape) -> ServingConfig<'_> {
+    fn serving_config(&self, decode: cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeShape) -> ServingConfig<'_> {
         ServingConfig { prefix: &self.prefix, concurrency: usize::from(self.max_sequences), decode,
             device_sampling: self.token_io.token_select == crate::shared::token_io::SelectPlacement::Device,
             context: self.max_context }
@@ -688,8 +688,8 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let ranks = 1 + usize::from(args.split_device.is_some());
     if args.kv_cache.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
         let allowed = ranks == 1 && args.kv_cache == cuteafd_core::GqaRowServingLayout::I4mr && {
-            let cfg = cuteafd_loader::families::qwen3_5::Qwen35Config::read(&args.snapshot)?;
-            cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(&cfg, args.kv_cache, ranks)
+            let cfg = cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config::read(&args.snapshot)?;
+            cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(&cfg, args.kv_cache, ranks)
         };
         if !allowed {
             cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
@@ -728,15 +728,15 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| -> Result<()> {
-            let header = cuteafd_loader::families::qwen3_5::Qwen35Checkpoint::read(&engine_args.snapshot)?;
+            let header = cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Checkpoint::read(&engine_args.snapshot)?;
             let worker_ranks = 1 + usize::from(engine_args.split_device.is_some());
-            if !cuteafd_loader::placement::families::qwen3_5::is_public_rht128_i4mr(
+            if !cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(
                 &header.config, engine_args.kv_cache, worker_ranks,
             ) {
                 cuteafd_core::require_p3d_row_serving("qwen3_5", engine_args.kv_cache, None)?;
             }
             cuteafd_bench::context::set_family(header.config.family_id());
-            let checkpoint = cuteafd_loader::plan::checkpoint::Checkpoint::open(&engine_args.snapshot)?;
+            let checkpoint = cuteafd_loader_placement::plan::checkpoint::Checkpoint::open(&engine_args.snapshot)?;
             // SAFETY: library remains loaded until programs, executor and prefix-copy owners drop.
             let library = unsafe { NativeLibrary::load(&engine_args.native_lib)? };
             library.cuda_set_device(engine_args.device)?;
@@ -860,8 +860,8 @@ mod tests {
 
     #[test]
     fn dense_scheduler_budget_contract() -> Result<()> {
-        use cuteafd_loader::{plan::decode_rows::DecodeRowsRequest,
-            placement::families::qwen3_5::decode::DecodeCapacity};
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeCapacity;
         for ranks in [1, 2] {
             for (setting, requested, concurrency) in [("auto", None, 16), ("1", Some(1), 1),
                 ("16", Some(16), 16), ("32", Some(32), 16), ("32", Some(32), 32),
@@ -876,7 +876,7 @@ mod tests {
                     if let Some(length) = length.as_ref() { argv.extend(["--draft-length", length]); }
                     let args = Cli::try_parse_from(argv)?.serve;
                     let decode = args.decode_shape()?;
-                    let planned = cuteafd_loader::plan::resolve_decode_rows("qwen3_5", DecodeRowsRequest {
+                    let planned = cuteafd_loader_plan::plan::resolve_decode_rows("qwen3_5", DecodeRowsRequest {
                         requested, concurrency, decode_lanes: 1, rtx_gpus: ranks, draft_length: draft,
                     })?;
                     assert_eq!(decode.rows(), planned as usize);
@@ -903,12 +903,9 @@ mod tests {
     #[test]
     #[ignore = "requires genuine pinned dense checkpoint headers and exact stock PROGRAMS.json; CPU-only"]
     fn dense_scheduler_budget_real_plan_and_daemon_recipe_agree() -> Result<()> {
-        use cuteafd_loader::{
-            families::qwen3_5::{Qwen35Checkpoint, weight_layout::{self, DenseFormat}},
-            plan::{self, checkpoint::Checkpoint, ExpertPlacement, MediaMode, PlanOptions, layout::LayoutOptions},
-            placement::{ResidentWeights, families::qwen3_5::{self, DenseFacts, NativeBuffers, NativeWeights},
-                planner::{self, Operation, Pin, PrefillShape, Request, Location, Device, Domain}},
-        };
+        use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, placement::ResidentWeights, placement::planner, placement::planner::Operation, placement::planner::Pin, placement::planner::PrefillShape, placement::planner::Request, placement::planner::Location, placement::planner::Device, placement::planner::Domain};
+        use cuteafd_loader_plan::{plan, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions, plan::layout::LayoutOptions};
+        use cuteafd_loader_qwen3_5::{families::qwen3_5::Qwen35Checkpoint, families::qwen3_5::weight_layout, families::qwen3_5::weight_layout::DenseFormat, placement::families::qwen3_5, placement::families::qwen3_5::DenseFacts, placement::families::qwen3_5::NativeBuffers, placement::families::qwen3_5::NativeWeights};
         let root = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN_DENSE_SNAPSHOT_ROOT")?);
         let manifest_path = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN_DENSE_STOCK_MANIFEST")?);
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
@@ -957,7 +954,7 @@ mod tests {
                             dense_qwen_kv: kv, dense_qwen_mtp: false, native_mtp_layers: 0,
                             workspace_manifest: Some(manifest_path.clone()), ..Default::default() }),
                         ..Default::default() };
-                    let report = plan::plan(&snapshot, &options)?;
+                    let report = cuteafd_loader_plan::plan::testing::plan_with_families(&snapshot, &options, cuteafd_loader_qwen3_5::FAMILIES)?;
                     ensure!(report.fits && report.executable(), "{model}/{ranks}/{setting}: {:?}", report.hints);
                     assert_eq!(report.decode_rows as usize, decode.rows());
                     assert_eq!(report.host_budget_bytes, 0);
@@ -968,7 +965,7 @@ mod tests {
                     let memory = report.memory_layout.as_ref().context("memory layout")?;
                     let ledger = report.phase_ledger.as_ref().context("phase ledger")?;
                     let facts = DenseFacts { cfg: &cfg, weights: &weights, target_arena: &arena, buffers: &buffers, slots,
-                        graph_variant: cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv),
+                        graph_variant: cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv),
                         graphs_enabled: args.decode_graphs, target_pool: None,
                         record_bytes: kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, drafter: None,
                         blas_head: planner::serving::BlasHead::TensorLt, serving: Some(serving.selector_facts()),
@@ -1059,7 +1056,7 @@ mod tests {
             .split_once("    /// Retained weight owners").unwrap().0;
         assert!(prefill.contains("prefill_call_units(self.bms_sealer.is_some(), self.drafter.is_some(), placement.len, tokens.len())"));
         assert_eq!(prefill_unit_rows(true), TAP_ROWS);
-        assert_eq!(prefill_unit_rows(false), cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS);
+        assert_eq!(prefill_unit_rows(false), cuteafd_loader_qwen3_5::placement::families::qwen3_5::PREFILL_ROWS);
         assert!(prefill.contains("if direct { logit_rows } else { 0 }"));
         assert!(prefill.find("engine.prefill_tapped").unwrap() < prefill.find("engine.project_prefill_head_into").unwrap());
         assert!(prefill.find("engine.project_prefill_head_into").unwrap() < prefill.find("mtp.update_captured").unwrap());
@@ -1121,7 +1118,7 @@ mod tests {
     #[test]
     fn prefill_call_units_are_page_aligned_for_all_drafter_and_bms_modes() -> Result<()> {
         const PAGE: usize = cuteafd_core::KV_BMS_SEAL_ROWS;
-        assert_eq!(prefill_unit_rows(false), cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS);
+        assert_eq!(prefill_unit_rows(false), cuteafd_loader_qwen3_5::placement::families::qwen3_5::PREFILL_ROWS);
         assert_eq!(prefill_unit_rows(true), TAP_ROWS);
         assert_eq!(prefill_unit_rows(false) % PAGE, 0);
         assert_eq!(prefill_unit_rows(true) % PAGE, 0);
@@ -1231,14 +1228,15 @@ mod tests {
             ensure!(output.status.success(), "isolated dense reconciliation test failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
-        use cuteafd_loader::placement::{families::qwen3_5, planner};
+        use cuteafd_loader_placement::placement::planner;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5;
         use cuteafd_core::memory_layout::{Basis, Category, Item};
         let budgets = qwen3_5::sampled_budgets(80 << 30, 96 << 30, None,
-            cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram)?;
+            cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?;
         let gpu = &budgets[0];
         assert_eq!(gpu.id, "rtx0");
         assert_eq!(gpu.locations, vec![planner::Location::coordinator(0)]);
-        let owners = cuteafd_loader::placement::reserve::breakdown(gpu.id.clone(),
+        let owners = cuteafd_loader_placement::placement::reserve::breakdown(gpu.id.clone(),
             cuteafd_core::memory_policy::DeviceKind::Gpu, gpu.physical_bytes, gpu.headroom,
             &[Item::new(Category::Weights, "dense target arena", "", 8 << 30, Basis::Exact),
                 Item::new(Category::Reserved, "graph reserve", "graph reserve: qwen3_5.graphs.0",
@@ -1279,7 +1277,8 @@ mod tests {
     #[test]
     #[ignore = "requires dense target/drafter checkpoints, matching native library and allocated GPU"]
     fn dense_dspark_prefix_frontiers_are_byte_exact() -> Result<()> {
-        use cuteafd_loader::{families::qwen3_5::Qwen35Config, plan::checkpoint::Checkpoint};
+        use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+        use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_DENSE_TEST_SNAPSHOT")?);
         let draft_snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_DENSE_TEST_DRAFT")?);
         let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_DENSE_TEST_MANIFEST")?);
@@ -1314,7 +1313,8 @@ mod tests {
     #[test]
     #[ignore = "requires dense MTP checkpoint, matching native library and allocated GPU"]
     fn dense_mtp_serving_prefix_frontiers_are_byte_exact() -> Result<()> {
-        use cuteafd_loader::{families::qwen3_5::Qwen35Config, plan::checkpoint::Checkpoint};
+        use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+        use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
         use super::super::engine::mtp::{Admission, MtpCache};
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_DENSE_TEST_SNAPSHOT")?);
         let manifest = std::path::PathBuf::from(std::env::var("CUTEAFD_DENSE_TEST_MANIFEST")?);

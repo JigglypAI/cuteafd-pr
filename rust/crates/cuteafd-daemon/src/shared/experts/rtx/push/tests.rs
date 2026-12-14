@@ -7,7 +7,7 @@ fn packed_head_push_delivers_transient_source_before_arena_pack() -> Result<()> 
     use crate::families::deepseek_v41::v41_tensors::{Fp8Head, HeadCopy, VocabularyShard};
     use crate::shared::experts::rtx::dense::{Recorder, Rect};
     use crate::shared::memory::{Tag, device::Device, weight_arena::DeviceWeightArena};
-    use cuteafd_loader::plan::testing::{t, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_snapshot};
 
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -16,12 +16,12 @@ fn packed_head_push_delivers_transient_source_before_arena_pack() -> Result<()> 
     let root = tempfile::tempdir_in(fixture.directory())?;
     let rows = 16;
     write_snapshot(root.path(), &serde_json::json!({}), &[t("head.weight", "BF16", &[rows, 5120])], None);
-    let checkpoint = cuteafd_loader::plan::Checkpoint::open(root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
     let whole = Rect::tensor(&checkpoint, "head.weight", None, None)?;
     let layout = cuteafd_core::packed_head::PackedHeadLayout::new(rows, 5120)?;
     let arena = DeviceWeightArena::new(
         Device { library: &library, id: 0 },
-        cuteafd_loader::serving_capacity::WeightArenaLayout::new(
+        cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
             "v41/push/head",
             [("head.packed12".into(), layout.total_bytes())],
         )?,

@@ -31,7 +31,7 @@
 //!   it.
 use std::borrow::Cow;
 
-use cuteafd_loader::LiteralSpans;
+use cuteafd_loader_io::LiteralSpans;
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
 use deepseek_recipe_core::multimodal::{ImageSource, IMAGE_SPECIAL_TOKEN};
@@ -1024,7 +1024,7 @@ mod tests {
         let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
             .with_v41_turns(V41Turns::DropCompletedIsolated);
         let (dir, tok_ids, sp_lt_id, gt_comma_id, gt_dot_id) = synthetic_v41_tokenizer();
-        let synthetic = cuteafd_loader::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let synthetic = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
 
         // 1. User text with fake special/grounding tokens merges across " <", ">," and ">."
         //    instead of splitting at marker boundaries, and emits zero fake control IDs.
@@ -1083,7 +1083,7 @@ mod tests {
                  CUTEAFD_DEPLOYMENT_TEST_HF_HOME, or HF_HOME (or cache under /mnt/sparknest/hf-home)"
             )
         });
-        let real_tok = cuteafd_loader::LoadedTokenizer::from_snapshot(&real_snapshot).unwrap();
+        let real_tok = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&real_snapshot).unwrap();
         let cases = fixture["cases"].as_array().unwrap();
         for case in cases {
             let id = case["id"].as_str().unwrap();
@@ -1138,7 +1138,7 @@ mod tests {
         let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
             .with_v41_turns(V41Turns::DropCompletedIsolated);
         let (dir, tok_ids, _, _, _) = synthetic_v41_tokenizer();
-        let synthetic = cuteafd_loader::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let synthetic = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
         let tricky = "CUTEAFD_V41_IMG_END literal <｜image｜> and <｜deepseek_image｜>";
         let got = built(&profile, &json!({
             "thinking": {"type": "disabled"},
@@ -1218,7 +1218,7 @@ mod tests {
         let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
             .with_v41_turns(V41Turns::DropCompletedIsolated);
         let (dir, tok_ids, _, _, _) = synthetic_v41_tokenizer();
-        let synthetic = cuteafd_loader::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let synthetic = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
 
         // json_object inserts a leading empty system message before q1; completed
         // turn r1 must still be dropped while r2 is not present in this turn.
@@ -1498,7 +1498,7 @@ mod tests {
         let snap = std::path::PathBuf::from(hf_home)
             .join("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170");
         assert!(snap.is_dir(), "missing 1017 snapshot at {}", snap.display());
-        let tok = cuteafd_loader::LoadedTokenizer::from_snapshot(&snap).unwrap();
+        let tok = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&snap).unwrap();
         let profile = ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
             .with_v41_turns(V41Turns::DropCompleted)
             .with_tokenizer(&snap)

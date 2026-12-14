@@ -6,7 +6,7 @@ use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 #[cfg(test)]
 thread_local! {
@@ -33,7 +33,7 @@ impl<'a> AttentionQueryWeights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)?;
         for (index, scales) in self.scales.iter().enumerate() {
-            scales.inventory(inventory, &cuteafd_loader::placement::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[index * 2]))?;
+            scales.inventory(inventory, &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[index * 2]))?;
         }
         Ok(())
     }
@@ -99,7 +99,7 @@ impl<'a> AttentionQueryWeights<'a> {
         for (i, (k, n)) in MATRICES.into_iter().take(if split_query_b {1} else {2}).enumerate() {
             let kernel = library.v41_fp8_matrix_kernel(1, k, n)?;
             let scale = super::v41_tensors::allocation(library, arena,
-                &cuteafd_loader::placement::families::deepseek_v41::weight_layout::packed_scale_name(&names[i * 2]),
+                &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&names[i * 2]),
                 kernel.info().packed_weight_scale_bytes as usize)?;
             let launched = unsafe {
                 crate::shared::experts::rtx::dense::v41_pack_scales(&kernel, tensors.get(&names[i * 2 + 1])?, scale.buffer, stream.raw)
@@ -782,7 +782,7 @@ mod tp2_tests {
     #[ignore = "requires checkpoint, two GPUs and projection shard AOT"]
     fn checkpoint_tp2_query_preserves_rank_and_rotary() -> Result<()> {
         let library=unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog=cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device { library:&library,id:0 },Device { library:&library,id:1 }];
         let runtime=tokio::runtime::Builder::new_current_thread().build()?;
         let read=|device:Device,output:AttentionQueryOutput<'_>|->Result<Vec<Vec<u8>>> {
@@ -884,7 +884,7 @@ mod guarded_scratch_tests {
     /// overwrite A's outputs before A's reader: the test can fail.
     fn run(reader_device: i32, guarded: bool) -> Result<()> {
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         library.cuda_set_device(0)?;
         let weights = AttentionQueryWeights::load(&library, &catalog, 2,
             AttentionQueryWeights::device_bytes(&library, &catalog, 2)?, 1 << 20)?;
@@ -1081,7 +1081,7 @@ mod bounded_graph_tests {
 mod real_weight_tests {
     use super::*;
     use crate::families::deepseek_v41::{v41_attention_query, v41_hc, v41_tensors};
-    use cuteafd_loader::read_official_v41_catalog;
+    use cuteafd_loader_placement::read_official_v41_catalog;
     fn read(lib: &NativeLibrary, b: CuteafdDeviceBuffer) -> Result<Vec<u8>> {
         let mut v = vec![0; b.bytes];
         lib.copy_d2h_quiescent(&mut v, b)?;

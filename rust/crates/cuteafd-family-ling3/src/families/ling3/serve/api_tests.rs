@@ -18,7 +18,7 @@ async fn installed_ling_streams_constrained_calls_after_reasoning() -> Result<()
     let model = "inclusionAI/Ling-3.2-flash";
     let (profile, eos) = model_profile(&snapshot, model.to_owned())?;
     assert_eq!(eos, [156892, 156895]);
-    let tokenizer = cuteafd_loader::cached_tokenizer(&snapshot)?;
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
     let mut compiler = crate::shared::constraints::Compiler::with_vocab(
         &library, snapshot.join("tokenizer.json"), cfg.vocab, eos);
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);

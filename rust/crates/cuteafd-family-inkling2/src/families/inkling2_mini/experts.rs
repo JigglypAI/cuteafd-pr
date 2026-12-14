@@ -2,7 +2,7 @@
 use crate::shared::memory::{device::Stream, receipts::Inventory};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::placement::families::inkling2_mini::LocalBacking;
+use cuteafd_loader_inkling2::placement::families::inkling2_mini::LocalBacking;
 use std::{path::Path, rc::Rc};
 
 const HIDDEN: usize = 2304;
@@ -188,7 +188,7 @@ impl Drop for Resident<'_> {
 /// (NVFP4 layers 0..20 and MXFP8 layers 20..24), sharing one arena and scratch per group.
 pub fn serving_dispatchers<'a>(
     stream: Rc<Stream<'a>>,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     native_lib: &Path,
     backings: &[LocalBacking],
     rows: usize,

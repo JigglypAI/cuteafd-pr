@@ -4,7 +4,7 @@ use super::*;
 use crate::families::deepseek_v41::v41_backbone_cache::CachePlacement;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;
 use crate::shared::memory::device::{Device, DeviceOwner};
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 
 pub struct PlacedEngramWeights<'a> {
     weights: [DeviceOwner<'a, EngramLayerWeights<'a>>; 2],
@@ -283,7 +283,7 @@ mod tests {
     #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
     fn placed_engram_budgets_share_uploads_only_within_gpu() -> Result<()> {
         let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
         let same = CachePlacement::encoder_decoder();

@@ -15,14 +15,9 @@ use cuteafd_bench::{
 };
 use cuteafd_engine::prefix::{PrefixFamily, RefPagePool};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    families::ernie55_flash::{Ernie55FlashConfig, KvFormats, fit::FitRequest, kv::{HCA_SOURCE_PAGE, UNIT_TOKENS}},
-    placement::{Onboard, PoolFacts, reserve},
-    plan::{
-        PlanInput,
-        checkpoint::{CheckpointView, CoreView},
-    },
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::KvFormats, families::ernie55_flash::fit::FitRequest, families::ernie55_flash::kv::HCA_SOURCE_PAGE, families::ernie55_flash::kv::UNIT_TOKENS};
+use cuteafd_loader_placement::{placement::Onboard, placement::PoolFacts, placement::reserve, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
+use cuteafd_loader_plan::plan::PlanInput;
 use serde_json::json;
 use std::{
     fs,
@@ -72,7 +67,7 @@ fn check_window(w: &Window) -> Result<()> {
 fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
     let capacity = cuteafd_core::serving_capacity::CapacityPolicy { concurrency, ..Default::default() };
     Ok(FitRequest {
-        attention: cuteafd_loader::placement::AttentionPlacement::Layers,
+        attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
         device_sampling: None,
         gpu_bytes: budgets,
         resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(),
@@ -99,10 +94,10 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
 #[test]
 #[ignore = "reads the sealed ERNIE reference and installed original checkpoint on CPU"]
 fn published_a00_inputs() -> Result<()> {
-    let input = PlanInput::open_view(&CheckpointView::select(
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(
         &path("CUTEAFD_SNAPSHOT")?,
         CoreView::Original,
-    )?)?;
+    )?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let reference = load_published_reference(
         &path("ERNIE55_REFERENCE")?,
@@ -120,12 +115,12 @@ fn published_a00_inputs() -> Result<()> {
     let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
     let request = pilot_request(
         &cfg,
-        vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+        vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
         KvFormats::DEFAULT, 64,
     )?;
     let inventory =
-        cuteafd_loader::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
-    let fit = cuteafd_loader::families::ernie55_flash::fit::solve(
+        cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
+    let fit = cuteafd_loader_ernie55_flash::families::ernie55_flash::fit::solve(
         &cfg,
         &input,
         &inventory,
@@ -268,7 +263,7 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
             == Some("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"),
         "pilot checkpoint revision"
     );
-    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, view)?)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&snapshot, view)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let reference = load_published_reference(
         &path("ERNIE55_REFERENCE")?,
@@ -403,7 +398,7 @@ fn scheduler_resident_a00() -> Result<()> {
     let snapshot = path("CUTEAFD_SNAPSHOT")?;
     ensure!(snapshot.file_name().and_then(|p| p.to_str()) ==
         Some("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"), "checkpoint revision");
-    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&snapshot, CoreView::Original)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let reference = load_published_reference(&path("ERNIE55_REFERENCE")?, cfg.vocab,
         dataset::ERNIE55_FLASH_CONFIG, dataset::ERNIE55_FLASH_MANIFEST_SHA256, "ERNIE scheduler")?;
@@ -518,13 +513,13 @@ fn scheduler_resident_a00() -> Result<()> {
 fn published_min_max_eager_serving_fit() -> Result<()> {
     use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
     use clap::Parser;
-    use cuteafd_loader::{families::ernie55_flash::fit,
-        plan::testing::SimCluster,
-        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit;
+    use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_plan::plan::testing::SimCluster;
     #[derive(Parser)]
     struct Args { #[command(flatten)] prefix: PrefixArgs }
     let args = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off"])?;
-    let input = PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
@@ -552,12 +547,12 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides::default())?;
             assert_eq!((prefill.unit_rows, prefill.waves), match (sparks, drafter) {
                 (0, true) => (fit::TP2_DRAFT_UNIT_ROWS as u64, 1), (0, false) => (4096, 1), _ => (2752, 3) });
-            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
-            let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
+            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
+            let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
             let report = input.plan(&options)?;
             let planned = report.memory_layout.as_ref().context("missing ERNIE planned fit")?;
-            ensure!(report.runtime == Some(cuteafd_loader::plan::family::RuntimeStatus::Serving)
+            ensure!(report.runtime == Some(cuteafd_loader_plan::plan::family::RuntimeStatus::Serving)
                 && report.fits && report.placement_supported, "ERNIE supported topology must fit");
             assert_eq!(report.prefill_unit_rows, Some(prefill.unit_rows));
             assert_eq!(report.prefill_waves, Some(prefill.waves));
@@ -601,13 +596,13 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
 fn published_min_max_private_graph_fit() -> Result<()> {
     use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
     use clap::Parser;
-    use cuteafd_loader::{families::ernie55_flash::fit,
-        placement::{OnboardSetting, inventory::GRAPH_GROWTH}, plan::testing::SimCluster,
-        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit;
+    use cuteafd_loader_placement::{placement::OnboardSetting, placement::inventory::GRAPH_GROWTH, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_plan::plan::testing::SimCluster;
     #[derive(Parser)]
     struct Args { #[command(flatten)] prefix: PrefixArgs }
     let args = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off"])?;
-    let input = PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
@@ -640,7 +635,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         let mut prefix = args.prefix.clone();
         prefix.resolve_entries(64);
         let original_mark_budget = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
-        let one_mark = cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry::budget_mark_bytes(
+        let one_mark = cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::TargetCacheGeometry::budget_mark_bytes(
             &cfg, rtx, true, KvFormats::DEFAULT);
         prefix.prefix_cache_mark_mib = usize::try_from((42 * one_mark).div_ceil(1 << 20))?;
         layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
@@ -650,13 +645,13 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.prefill_lanes = 1;
         let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
             PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
-        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
-        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 64, &mut prefix, SelectPlacement::Device, true)?;
+        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
+        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact, request, 64, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report = input.plan(&options)?;
         let planned = report.memory_layout.as_ref().context("missing ERNIE graph planned fit")?;
         assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&header.devices)?);
-        assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
+        assert_eq!(report.runtime, Some(cuteafd_loader_plan::plan::family::RuntimeStatus::Serving));
         let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?, Some(&manifest))
             .map_err(anyhow::Error::msg)?;
         let layout_reserve: Vec<u64> = if rtx == 1 { vec![188 << 20] } else { vec![282 << 20, 280 << 20] };
@@ -717,7 +712,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             let measured_pool = if rtx == 1 { 2_315_264 } else { 5_570_304 };
             assert_eq!(measured.pool_tokens, measured_pool);
             if rtx == 2 {
-                use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
+                use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::TargetCacheGeometry;
                 let previous_slots = cuteafd_core::prefix::mark_slots_with_host(16,
                     prefix.prefix_cache_entries as u64,
                     TargetCacheGeometry::total_mark_bytes(&cfg, rtx, true, request.formats),
@@ -739,8 +734,9 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             }
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
-            use cuteafd_loader::{placement::graph_reserve::resolve_working_set, serving_capacity::ernie55_graphs};
-            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks, cuteafd_loader::placement::AttentionPlacement::Layers);
+            use cuteafd_loader_ernie55_flash::serving_capacity::ernie55_graphs;
+            use cuteafd_loader_placement::placement::graph_reserve::resolve_working_set;
+            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
             let total = layout_reserve.iter().enumerate().map(|(rank, bytes)| format!("gpu{rank}={bytes}"))
                 .collect::<Vec<_>>().join(",");
             let mut explicit = request.clone();
@@ -768,12 +764,12 @@ fn published_min_max_private_graph_fit() -> Result<()> {
 fn published_min_max_private_host_fit() -> Result<()> {
     use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
     use clap::Parser;
-    use cuteafd_loader::{families::ernie55_flash::fit,
-        placement::{OnboardSetting,planner::Location},plan::testing::SimCluster,
-        serving_capacity::prefill_waves::{prefill_shape,PrefillOverrides}};
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit;
+    use cuteafd_loader_placement::{placement::OnboardSetting, placement::planner::Location, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_plan::plan::testing::SimCluster;
     #[derive(Parser)] struct Args { #[command(flatten)] prefix: PrefixArgs }
     let args=Args::try_parse_from(["test","--host-cache-bytes","1GiB","--prefix-partial","off"])?;
-    let input=PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?,CoreView::K8Compact)?)?;
+    let input=cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?,CoreView::K8Compact)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg=Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let inventory=fit::ExpertInventory::read(input.checkpoint())?;
     let manifest=path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
@@ -803,13 +799,13 @@ fn published_min_max_private_host_fit() -> Result<()> {
         layout.prefill_lanes=1;
         let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true,sparks),
             PrefillOverrides { unit_rows:Some(128),waves:Some(1),..Default::default() })?;
-        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT,cuteafd_loader::placement::AttentionPlacement::Layers)?;
-        let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
+        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT,cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
+        let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
         let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report=input.plan(&options)?;
         let planned=report.memory_layout.as_ref().context("missing ERNIE retained host planned fit")?;
         assert_eq!(serde_json::to_value(&planned.devices)?,serde_json::to_value(&header.devices)?);
-        assert_eq!(report.runtime,Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
+        assert_eq!(report.runtime,Some(cuteafd_loader_plan::plan::family::RuntimeStatus::Serving));
         let host=report.host_ledger.as_ref().context("missing ERNIE offline host ledger")?;
         assert_eq!(host.host_budget_bytes,1<<30);
         assert_eq!(host.shortfall_bytes,0);
@@ -862,12 +858,12 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
     use crate::shared::{prefix::{PrefixArgs, budget::HostMemory}, token_io::SelectPlacement};
     use clap::Parser;
     use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
-    use cuteafd_loader::{families::ernie55_flash::fit,
-        placement::{OnboardSetting, inventory::GRAPH_GROWTH}, plan::testing::SimCluster,
-        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::fit;
+    use cuteafd_loader_placement::{placement::OnboardSetting, placement::inventory::GRAPH_GROWTH, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+    use cuteafd_loader_plan::plan::testing::SimCluster;
     #[derive(Parser)]
     struct Args { #[command(flatten)] prefix: PrefixArgs }
-    let input = PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?)?;
+    let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?, cuteafd_loader_ernie55_flash::FAMILIES)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
@@ -903,7 +899,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             layout.prefill_lanes = waves;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
                 PrefillOverrides { unit_rows: Some(unit_rows), waves: Some(waves), ..Default::default() })?;
-            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers);
+            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
             let report = input.plan(&options)?;
             let host_on = host != "0";
             // Graphs are admitted at every shape with retained host off or on:
@@ -914,7 +910,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             assert_eq!(request.host_cache_enabled, host_on);
             let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
             let planned = report.memory_layout.as_ref().context("missing ERNIE planned fit")?;
-            assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
+            assert_eq!(report.runtime, Some(cuteafd_loader_plan::plan::family::RuntimeStatus::Serving));
             assert!(report.fits && report.placement_supported, "{:?}", report.hints);
             assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&header.devices)?);
             assert_eq!((planned.pool_tokens, report.onboard_layers), (header.pool_tokens, Some(header.onboarded)));

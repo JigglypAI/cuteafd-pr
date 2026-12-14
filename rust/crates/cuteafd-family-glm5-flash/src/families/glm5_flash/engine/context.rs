@@ -36,8 +36,7 @@ use crate::shared::memory::Tag;
 use crate::shared::peer_split::context::{commit_blocks, local_pages, page_owner,
     CommitPlane, ContextExchange};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::placement::families::glm5_flash::{context_buffers_rows, context_commit_units,
-    context_workspace_rows, GlmfAttention};
+use cuteafd_loader_glm5_flash::{placement::families::glm5_flash::context_buffers_rows, placement::families::glm5_flash::context_commit_units, placement::families::glm5_flash::context_workspace_rows, placement::families::glm5_flash::GlmfAttention};
 
 /// Pool-key page bytes: 64 x 128 E4M3 keys, then 64 FP32 scales.
 pub(super) const POOL_PAGE_BYTES: usize = PAGE_ROWS * 132;

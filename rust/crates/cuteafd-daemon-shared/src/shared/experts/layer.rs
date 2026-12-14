@@ -6,11 +6,11 @@ pub mod nvfp4;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{NativeLibrary, V41ExpertKernel, V41_EXPERT_POINTER_COUNT};
-use cuteafd_loader::{OfficialV41Catalog, V41ExpertSelection};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection};
 use std::ffi::c_void;
 
 // Bound disk concurrency and pinned staging independently of model layer count.
-pub use cuteafd_loader::EXPERT_READ_LANES;
+pub use cuteafd_loader_io::EXPERT_READ_LANES;
 
 pub fn native_weight_windows(rect: crate::shared::experts::rtx::dense::Rect, device: i32,
     hidden: usize, intermediate: u32, projection: u32, dst: cuteafd_ffi::CuteafdDeviceBuffer,
@@ -601,7 +601,7 @@ impl<'a> ExpertWeights<'a> {
         let packer = library.v41_expert_packer(info.logical_intermediate)?;
         let coded = catalog.mxfp4_scale_codes();
         let strides = if coded {
-            cuteafd_loader::formats::scale_codes::expert_planes(info.hidden_size as usize,
+            cuteafd_loader_io::formats::scale_codes::expert_planes(info.hidden_size as usize,
                 info.logical_intermediate as usize, info.kernel_intermediate as usize)
                 .context("invalid coded expert geometry")?.map(|n| n as u64)
         } else { packer.packed_bytes() };
@@ -611,11 +611,11 @@ impl<'a> ExpertWeights<'a> {
                 .context("resident expert allocation overflow")?;
         }
         let resident_bytes = usize::try_from(if coded {
-            cuteafd_loader::formats::scale_codes::expert_bytes(experts as u64,
+            cuteafd_loader_io::formats::scale_codes::expert_bytes(experts as u64,
                 info.hidden_size as u64, info.logical_intermediate as u64)
                 .context("coded expert residency overflow")?
         } else {
-            cuteafd_loader::placement::families::deepseek_v41::resident_bytes(
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_bytes(
                 info.hidden_size as u64, info.kernel_intermediate as u64, experts as u64, false)?
         })?;
         ensure!(sizes.iter().sum::<usize>() == resident_bytes,
@@ -632,7 +632,7 @@ impl<'a> ExpertWeights<'a> {
                 .minimum_read_scratch_bytes()
                 .checked_mul(64 * EXPERT_READ_LANES)
                 .context("expert read scratch overflow")?
-                .max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES),
+                .max(cuteafd_loader_io::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES),
         };
         Ok((budget, sizes, info.logical_intermediate, experts))
     }
@@ -653,7 +653,7 @@ impl<'a> ExpertWeights<'a> {
 
     pub fn arena_layout(device: crate::shared::memory::device::Device<'_>,
         catalog: &OfficialV41Catalog, layers: impl IntoIterator<Item = ExpertLayer>)
-        -> Result<cuteafd_loader::serving_capacity::WeightArenaLayout> {
+        -> Result<cuteafd_loader_placement::serving_capacity::WeightArenaLayout> {
         let mut regions = Vec::new();
         for layer in layers {
             let (_, mut sizes, _, experts) = device.run(|| Self::layout(device.library, catalog, layer))?;
@@ -829,7 +829,7 @@ impl<'a> ExpertWeights<'a> {
                 }
                 if let Some(kernels) = &mut scale_kernels {
                     use crate::shared::fp8_load_quant::ScaleCodeTarget;
-                    use cuteafd_loader::formats::scale_codes::Rows;
+                    use cuteafd_loader_io::formats::scale_codes::Rows;
                     let hidden = catalog.routed_experts().hidden;
                     let logical = intermediate as usize;
                     let stored = cuteafd_core::mxfp4_layouts::stored_width(hidden, logical)
@@ -1110,7 +1110,7 @@ impl<'a> ExpertWeights<'a> {
                             }
                             if let Some(kernels) = &mut *scale_kernels[rank] {
                                 use crate::shared::fp8_load_quant::ScaleCodeTarget;
-                                use cuteafd_loader::formats::scale_codes::Rows;
+                                use cuteafd_loader_io::formats::scale_codes::Rows;
                                 let hidden = catalog.routed_experts().hidden;
                                 let logical = rank_plans[rank][lane].intermediate_size();
                                 let stored = cuteafd_core::mxfp4_layouts::stored_width(hidden, logical)
@@ -1181,7 +1181,7 @@ impl<'a> ExpertWeights<'a> {
     }
     pub fn from_push(library: &'a NativeLibrary,
         rank: std::rc::Rc<crate::shared::memory::weight_arena::ReadyArena<'a>>,
-        region: usize, layer: ExpertLayer, layout: &cuteafd_loader::push_load::native::NativePlanes,
+        region: usize, layer: ExpertLayer, layout: &cuteafd_loader_placement::push_load::native::NativePlanes,
         mut budget: ExpertLoadBudget) -> Result<Self> {
         ensure!(rank.region(region)?.buffer().bytes == layout.bytes && layout.bytes == budget.resident_bytes,
             "native pushed layer differs from admission");

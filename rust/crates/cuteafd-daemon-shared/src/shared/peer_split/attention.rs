@@ -3,7 +3,7 @@
 use super::context::{combine_order, slot, ContextExchange};
 use super::{hop::HopLink, PeerExchange, DIRECT};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode, Placement};
+use cuteafd_loader_placement::{placement::FfnMode, placement::Hop, placement::HopPoint, placement::LayerExecutionPlan, placement::LayerMode, placement::Placement};
 use std::ffi::c_void;
 
 /// Replicate the producer's already-rounded residual into existing peer storage.
@@ -810,7 +810,7 @@ fn layer_pipeline_instances<K: PipelineKernels>(_scope: &crate::shared::experts:
 }
 
 fn validate_pipeline_selection(plan: &LayerExecutionPlan, lanes: &[usize], rows: &[usize], count: usize) -> Result<()> {
-    cuteafd_loader::placement::validate_layer_pipeline_lanes(plan.spec().lanes,
+    cuteafd_loader_placement::placement::validate_layer_pipeline_lanes(plan.spec().lanes,
         usize::try_from(plan.spec().lanes)?)?;
     ensure!(!lanes.is_empty() && lanes.len() == count && lanes.len() == rows.len()
         && lanes.len() as u64 <= plan.spec().lanes, "layer pipeline needs a nonempty subset of admitted lanes");
@@ -1307,13 +1307,13 @@ pub mod tests {
     }
 
     fn placement(modes: &[LayerMode]) -> Placement {
-        use cuteafd_loader::placement::{plan_hops, ExpertHome, HopSpec, LayerAssignment};
+        use cuteafd_loader_placement::{placement::plan_hops, placement::ExpertHome, placement::HopSpec, placement::LayerAssignment};
         Placement {
-            pool_tokens: 0, pool_limits: cuteafd_loader::placement::PoolLimits(vec![]), attention_placement: cuteafd_loader::placement::AttentionPlacement::Layers,
+            pool_tokens: 0, pool_limits: cuteafd_loader_placement::placement::PoolLimits(vec![]), attention_placement: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             attention_by_kind: vec![], peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,
             layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Dense }).collect(),
             movables: vec![], expert_ranges: vec![], residual: vec![], tp2: None, draft_experts: None, items: vec![],
-            hops: plan_hops(modes, &HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows: 6, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader::placement::TerminalHome::Replicated } }).unwrap(),
+            hops: plan_hops(modes, &HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows: 6, lanes: 2, entry_gpu: 0, head_gpu: 0, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader_placement::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader_placement::placement::TerminalHome::Replicated } }).unwrap(),
         }
     }
 
@@ -1545,8 +1545,8 @@ pub mod tests {
     }
 
     pub fn execution_plan_shape(modes: &[LayerMode], entry: u8, head: u8, rows: u64, lanes: u64) -> LayerExecutionPlan {
-        use cuteafd_loader::placement::{plan_hops, HopSpec, ResidualHome};
-        let spec = HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows, lanes, entry_gpu: entry, head_gpu: head, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader::placement::TerminalHome::Replicated } };
+        use cuteafd_loader_placement::{placement::plan_hops, placement::HopSpec, placement::ResidualHome};
+        let spec = HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows, lanes, entry_gpu: entry, head_gpu: head, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader_placement::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader_placement::placement::TerminalHome::Replicated } };
         let mut p = placement(modes);
         p.hops = plan_hops(modes, &spec).unwrap();
         p.residual = vec![ResidualHome::Owned(entry)];
@@ -1559,7 +1559,7 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn execution_plan_rejects_stale_hops_residuals_and_prefix_owners() {
-        use cuteafd_loader::placement::LayerPlanError;
+        use cuteafd_loader_placement::placement::LayerPlanError;
         let modes = [LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }, LayerMode::HeadSplit];
         let plan = execution_plan(&modes, 0, 1);
         plan.validate_state_owners(0, &[1]).unwrap();
@@ -1585,7 +1585,7 @@ pub mod tests {
             wrong.hops[index].from = 1 - wrong.hops[index].from;
             assert_eq!(LayerExecutionPlan::new(&wrong, plan.spec()), Err(LayerPlanError::Hops));
         }
-        p.residual[1] = cuteafd_loader::placement::ResidualHome::Owned(1);
+        p.residual[1] = cuteafd_loader_placement::placement::ResidualHome::Owned(1);
         assert_eq!(LayerExecutionPlan::new(&p, plan.spec()), Err(LayerPlanError::Residual));
     }
 
@@ -1880,7 +1880,7 @@ pub mod tests {
     #[test]
     fn short_prompt_runs_one_active_lane_at_every_admitted_wave_count() {
         use crate::shared::experts::rtx::pair::submit_scoped;
-        use cuteafd_loader::serving_capacity::prefill_waves::{unit_rows, MAX_WAVES};
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::unit_rows, serving_capacity::prefill_waves::MAX_WAVES};
         let modes = [LayerMode::HeadSplit, LayerMode::Whole { gpu: 1, ffn: FfnMode::Split },
             LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }];
         for waves in 1..=MAX_WAVES {
@@ -2106,7 +2106,7 @@ pub mod tests {
         fixture.configure_memory(&library, 1, 1 << 28)?;
         fixture.peer_ordering_model(&library)?;
 
-        let buffers = cuteafd_loader::placement::ContextBuffers {
+        let buffers = cuteafd_loader_placement::placement::ContextBuffers {
             query_row_bytes: 64,
             partial_row_bytes: 4 * (super::super::context::PARTIAL_DIM as u64 * 2 + 4),
             candidate_row_bytes: 16,

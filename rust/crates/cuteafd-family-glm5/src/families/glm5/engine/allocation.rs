@@ -2,7 +2,7 @@
 //! This is not a complete family census and cannot by itself authorize Ready.
 use super::*;
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader::placement::planner::{Allocation, CoordinatorDevices, Lifetime, Location, Phase, Receipt, View};
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::Receipt, placement::planner::View};
 use std::collections::BTreeMap;
 
 pub(super) struct Census<'a> {
@@ -383,7 +383,7 @@ impl GlmEngine<'_> {
             owner: "host-heap (unattributed)".into(),
             reason: "process RSS phase observations, excluding named pinned and mapped-file residency, are missing".into(),
         });
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::DRAFT_THEN_TARGET)?;
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::DRAFT_THEN_TARGET)?;
         Ok(census)
     }
 

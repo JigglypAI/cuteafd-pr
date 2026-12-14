@@ -135,8 +135,8 @@ impl BmsMarks<'_> {
 
 /// Bytes ahead of a draft-window mark: the captured canonical frontier (u64 little endian;
 /// `u64::MAX` when the drafter's history was not canonical and the restore must start cold).
-/// Admission charges marks with it ([`cuteafd_loader::placement::families::glm5::draft_window_mark_bytes`]).
-use cuteafd_loader::placement::families::glm5::DRAFT_MARK_HEADER;
+/// Admission charges marks with it ([`cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes`]).
+use cuteafd_loader_glm5::placement::families::glm5::DRAFT_MARK_HEADER;
 
 struct DraftMarks<'a> {
     storage: DeviceAllocation<'a>,
@@ -209,10 +209,10 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
     }
 
     pub fn allocation_receipts(&self,
-        devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>)
-        -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+        devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>)
+        -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Lifetime, Phase};
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.prefix",
             Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Prefix, "prefix owners");
         self.scratch.inventory(&mut inventory, "scratch")?;
@@ -896,8 +896,8 @@ mod ownership_tests {
                 assert_eq!(proposals[0], proposals[1], "full/tail native proposals at {length}");
                 println!("ML4 native full/tail {length}: raw owner bytes, frontier and proposals identical");
             }
-            let params = cuteafd_loader::plan::checkpoint::read_json(&opened.snapshot.join("params.json"))?;
-            let cfg = cuteafd_loader::families::mistral_large4::dspark::Ml4DsparkConfig::from_params(
+            let params = cuteafd_loader_placement::plan::checkpoint::read_json(&opened.snapshot.join("params.json"))?;
+            let cfg = cuteafd_loader_glm5::families::mistral_large4::dspark::Ml4DsparkConfig::from_params(
                 &params, engine.cfg.layers)?;
             // Cross the page-rounded (window + block) ring and retain a partial target page.
             let prefix_len = (cfg.window + cfg.depth).div_ceil(PAGE_ROWS) * PAGE_ROWS + 3;
@@ -1309,10 +1309,10 @@ mod ownership_tests {
     #[test]
     fn every_record_saves_and_restores_its_own_bytes() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
-        for config in [cuteafd_loader::plan::testing::glm5_full_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
+        for config in [cuteafd_loader_placement::plan::testing::glm5_full_config(), cuteafd_loader_placement::plan::testing::mistral_large4_config()] {
             let mut identities = Vec::new();
             for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
-                let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
+                let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
                 let paged: Vec<PagedBuffers> = super::super::engine::paged_layers(&cfg, &vec![true; cfg.layers]).into_iter()
                     .map(|(layer, bytes)| (0, bytes.map(|bytes| (buffer((layer + 1) << 32, 4 * PAGE_ROWS * bytes, 0), bytes)), None))
                     .collect();

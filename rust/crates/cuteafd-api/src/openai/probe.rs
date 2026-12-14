@@ -160,7 +160,7 @@ pub struct ProbeMedia {
 }
 
 impl ProbeImageIdentity {
-    pub fn prepared(image: &cuteafd_loader::media::PreparedImage) -> Self {
+    pub fn prepared(image: &cuteafd_loader_io::media::PreparedImage) -> Self {
         Self { encoder: hex(&image.encoder.0), processor: hex(&image.processor.0) }
     }
 }
@@ -172,8 +172,8 @@ fn digest(value: &str) -> anyhow::Result<[u8; 32]> {
     Ok(bytes)
 }
 impl ProbeMedia {
-    pub fn verify_image(&self, image: &cuteafd_loader::media::PreparedImage) -> anyhow::Result<()> {
-        use cuteafd_loader::media::{EncoderId, PreparedImage, PreprocessId};
+    pub fn verify_image(&self, image: &cuteafd_loader_io::media::PreparedImage) -> anyhow::Result<()> {
+        use cuteafd_loader_io::{media::EncoderId, media::PreparedImage, media::PreprocessId};
         let key = if let Some(identity) = &self.identity {
             let processor = PreprocessId(digest(&identity.processor)?);
             anyhow::ensure!(processor == image.processor, "probe image processor differs");
@@ -253,17 +253,17 @@ impl ProbeSpec {
         if self.audio.is_empty() { return Ok(()); }
         anyhow::ensure!(self.media.is_empty(), "mixed expanded image/audio probes are not supported");
         let tokens = self.prompt_ids.as_ref().ok_or_else(|| anyhow::anyhow!("probe audio requires prompt_ids"))?;
-        anyhow::ensure!(self.audio.len() <= cuteafd_loader::media::audio::MAX_CLIPS, "too many probe audio clips");
+        anyhow::ensure!(self.audio.len() <= cuteafd_loader_io::media::audio::MAX_CLIPS, "too many probe audio clips");
         let mut previous = 0;
         let mut samples = 0usize;
         for span in &self.audio {
-            let geometry = cuteafd_loader::media::audio::AudioGeometry::for_policy(span.samples, policy)?;
+            let geometry = cuteafd_loader_io::media::audio::AudioGeometry::for_policy(span.samples, policy)?;
             let end = span.start.checked_add(span.len).ok_or_else(|| anyhow::anyhow!("probe audio extent overflow"))?;
             anyhow::ensure!(span.len == geometry.tokens && span.start >= previous && end <= tokens.len()
                 && self.score_from.is_none_or(|from| end <= from), "probe audio spans must match geometry and precede scoring");
             anyhow::ensure!(sha256_hex(&span.key) && sha256_hex(&span.pcm_sha256), "invalid probe audio identity");
             samples = samples.checked_add(span.samples).ok_or_else(|| anyhow::anyhow!("probe audio sample overflow"))?;
-            anyhow::ensure!(samples <= cuteafd_loader::media::audio::MAX_REQUEST_SAMPLES, "probe audio history exceeds sample bound");
+            anyhow::ensure!(samples <= cuteafd_loader_io::media::audio::MAX_REQUEST_SAMPLES, "probe audio history exceeds sample bound");
             previous = end;
         }
         Ok(())
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(tensor["dtype"], "F32");
         let vocab = tensor["shape"][0].as_u64().unwrap() as usize;
         assert_eq!(tensor["data_offsets"], serde_json::json!([0, vocab * 4]));
-        let metadata = cuteafd_loader::read_safetensors_metadata(path).unwrap();
+        let metadata = cuteafd_loader_io::read_safetensors_metadata(path).unwrap();
         assert_eq!(metadata.len(), 1, "the engine loader accepts the dump");
         assert_eq!(metadata[0].name, "log_probs");
         assert_eq!(metadata[0].shape, vec![vocab]);

@@ -3370,10 +3370,9 @@ mod tests {
     use cuteafd_ffi::memory_ledger;
     use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
     use cuteafd_ffi::thp_arena::unregistered_thp_bytes;
-    use cuteafd_loader::formats::mapped_table::{
-        row_cache::RowCache, ReadPriority, TableStats,
-    };
-    use cuteafd_loader::{EngramTable, MappedTable, RowFormat, SparkEngramReader};
+    use cuteafd_loader_io::{formats::mapped_table::row_cache::RowCache, formats::mapped_table::ReadPriority, formats::mapped_table::TableStats};
+    use cuteafd_loader_io::{MappedTable, RowFormat};
+    use cuteafd_loader_placement::{EngramTable, SparkEngramReader};
 
     #[test]
     fn blocking_control_socket_classifies_timeout_without_retrying_io() {

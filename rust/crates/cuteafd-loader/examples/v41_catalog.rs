@@ -1,6 +1,6 @@
 //! Inspect the official catalog and fixed storage placement without loading weights.
 use anyhow::{Context, Result};
-use cuteafd_loader::read_official_v41_catalog;
+use cuteafd_loader_placement::read_official_v41_catalog;
 use std::path::PathBuf;
 fn main() -> Result<()> {
     let snapshot = PathBuf::from(

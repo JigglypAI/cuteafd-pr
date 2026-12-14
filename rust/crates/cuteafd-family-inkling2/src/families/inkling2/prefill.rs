@@ -2,7 +2,7 @@
 use super::{experts::Dispatcher, graphs::{self, DecodeGraphs, Mode, Section}, layers::{self, Kernels}, owners::UnitBuffers, weights::TargetWeights};
 use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units, FfnRoute, PrefillHooks, Unit};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_loader::families::inkling2::Inkling2Config;
+use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
 
 /// Persistent whole-rank prefill over shared Spark waves. Each in-flight unit
 /// has an admitted scratch owner; global pages and causal histories are shared
@@ -259,7 +259,7 @@ impl Stateful<'_, '_> {
         members(unit).into_iter().map(|member| {
             let placement = &self.placements[member.sequence];
             Ok(super::owners::PackedMember { sequence: placement.slot, rows: member.rows,
-                metadata: cuteafd_loader::families::inkling2::execution::UnitMetadata::new(self.cfg,
+                metadata: cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata::new(self.cfg,
                     member.tokens, &placement.units, self.cache.layout.pool_pages)? })
         }).collect()
     }

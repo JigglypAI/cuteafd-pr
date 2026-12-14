@@ -31,7 +31,7 @@ impl Site {
         match self {
             Site::GatherTimeout => "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT",
             Site::BeforeSubmission => "CUTEAFD_DIAG_FAULT_BEFORE_SUBMISSION",
-            Site::DropPeerPush => cuteafd_loader::serving_capacity::DROP_PEER_PUSH_FAULT,
+            Site::DropPeerPush => cuteafd_loader_placement::serving_capacity::DROP_PEER_PUSH_FAULT,
         }
     }
 }
@@ -105,7 +105,7 @@ pub fn fire(site: Site) -> bool {
 pub fn drop_push_wait_timeout() -> Option<std::time::Duration> {
     #[cfg(feature = "dev-fault-hooks")]
     {
-        if !cuteafd_loader::serving_capacity::drop_peer_push_fault_armed() { return None; }
+        if !cuteafd_loader_placement::serving_capacity::drop_peer_push_fault_armed() { return None; }
         let ms = std::env::var("CUTEAFD_DIAG_FAULT_PEER_WAIT_TIMEOUT_MS").ok()
             .and_then(|value| value.parse::<u64>().ok()).filter(|&ms| ms > 0).unwrap_or(1000);
         tracing::warn!(ms, "dev fault hook shortens the device peer-wait timeout");

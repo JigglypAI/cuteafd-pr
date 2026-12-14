@@ -20,7 +20,7 @@ pub mod head;
 mod precision;
 pub mod native;
 pub mod weights;
-use cuteafd_loader::families::glm5_flash::weight_layout;
+use cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout;
 
 /// Whether this launch's coordinator operands can join a push group: every
 /// representation the push path records (BF16 operands, GPU FP8 copies,
@@ -65,14 +65,14 @@ fn bms_flash_gap(args: &EngineArgs) -> Option<&'static str> {
 }
 
 pub fn resolve_prefill(args: &mut EngineArgs, complete: bool) -> Result<()> {
-    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillLimits, PrefillOverrides, MAX_WAVES};
+    use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillLimits, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::MAX_WAVES};
     resolve_bms(args);
     let ranks = args.peers.as_deref().map_or(0, |peers| peers.split(',').count());
-    cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?;
     let shape = prefill_shape(if complete { ranks } else { 0 }, PrefillLimits {
         max_waves: if !complete || ranks == 0 { 1 } else { MAX_WAVES },
-        ..cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::glm::GLM5_FLASH)
+        ..cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH)
     }, PrefillOverrides {
         unit_rows: (args.prefill_rows > 0).then_some(args.prefill_rows as u64),
         waves: (args.prefill_waves > 0).then_some(args.prefill_waves as u64),
@@ -88,9 +88,9 @@ pub fn resolve_prefill(args: &mut EngineArgs, complete: bool) -> Result<()> {
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
-use cuteafd_loader::families::glm5_flash::GlmNextConfig;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
+use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -128,7 +128,7 @@ pub struct EngineArgs {
     pub exlr8_manifest: Option<String>,
     /// Native Flash preserves the checkpoint's A16 activation numerics.
     #[arg(long, default_value = "a16", value_parser = native::prefill_activations)]
-    pub exlr8_prefill_activations: cuteafd_loader::plan::exlr8::PrefillActivations,
+    pub exlr8_prefill_activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     /// Second GPU of a two-GPU head split: each GPU runs half the KDA and MLA heads (its
@@ -180,7 +180,7 @@ pub struct EngineArgs {
     /// Global decode/verify row budget (`DECODE_ROWS`): `auto` (64), or 1..=128 on one or two GPUs
     /// (steps above 64 rows run the wide `_m128` programs; steps up to 64 keep `_m64`).
     #[arg(long, default_value = "auto")]
-    pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    pub decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Numerical decode/verify reduction rows, independent of execution capacity.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLAN_ROWS")]
     pub attention_plan_rows: Option<usize>,
@@ -213,7 +213,7 @@ pub struct EngineArgs {
     /// Routed layer onboarding: auto (pool first), all (every routed-expert
     /// layer of the target model), or an exact N.
     #[arg(long, env = "RTX_EXPERT_LAYERS", value_parser = parse_onboard)]
-    pub rtx_expert_layers: Option<cuteafd_loader::placement::OnboardSetting>,
+    pub rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
     #[arg(long)]
     pub experts_snapshot: Option<PathBuf>,
     /// TP1 FP8 package directory (default `<libdir>/fp8/fp8-glmf/tp1`).
@@ -283,11 +283,11 @@ pub struct EngineArgs {
     pub exl3_window: usize,
     /// Prefill activation precision over resident FP8 weights: auto, off or projection groups.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
-    pub fp8_prefill: cuteafd_loader::plan::fp8_prefill::Policy,
+    pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
     /// FITQ dense core prefill: `int8` (A8 IMMA activations, the default) or `exact` (A16).
     /// Decode/verify stay exact; other codebooks ignore it.
     #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader::plan::fitq_prefill::Policy,
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
     #[arg(long, hide = true)]
@@ -299,7 +299,7 @@ pub struct EngineArgs {
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Maximum members of one draft batch, independent of context slots.
-    #[arg(long, default_value_t = cuteafd_loader::families::glm5::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = cuteafd_loader_plan::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
     pub draft_sequences: usize,
     /// Context slots: one ring per sequence under serve-glmf (--max-sequences; the draft batch
     /// then takes at most that many), max(20, draft_sequences) for glmf-golden. The target head
@@ -349,7 +349,7 @@ pub struct EngineArgs {
     #[arg(skip)]
     pub serving_media_bytes: u64,
     #[arg(skip)]
-    pub serving_encoder: Option<cuteafd_loader::plan::encoder::EncoderPlacement>,
+    pub serving_encoder: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
     #[arg(skip)]
     pub serving_spark_peers: Vec<String>,
 }
@@ -562,12 +562,12 @@ mod draft_cli_tests {
                 native::publish_resolved(&args);
                 resolve_prefill(&mut args, true)?;
                 served_index_cache(args.index_cache, false,
-                    cuteafd_loader::placement::AttentionPlacement::Heads);
+                    cuteafd_loader_placement::placement::AttentionPlacement::Heads);
                 Ok(())
             }).unwrap();
         assert_eq!(args.slots, 16);
         assert_eq!(served_index_cache(engine::IndexCache::Keys, true,
-            cuteafd_loader::placement::AttentionPlacement::Context), engine::IndexCache::Compact);
+            cuteafd_loader_placement::placement::AttentionPlacement::Context), engine::IndexCache::Compact);
     }
 
     #[test]
@@ -743,9 +743,8 @@ mod draft_cli_tests {
 
     #[test]
     fn native_workspace_is_invariant_to_legacy_conversion_flags() -> Result<()> {
-        use cuteafd_loader::serving_capacity::{glmf_core_step_scratch, GlmfScratchOptions,
-            GlmfCoreScratch, GlmfStepShape};
-        let cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(45))?;
+        use cuteafd_loader_glm5_flash::{serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfCoreScratch, serving_capacity::GlmfStepShape};
+        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(45))?;
         let mut ordinary = parse(&[]);
         let mut converted = ordinary.clone();
         converted.kda_fp8 = fp8::KdaFp8::Row128;
@@ -772,7 +771,7 @@ mod draft_cli_tests {
             let mask = GlmfCoreScratch { kda: true, mla: true, ffn: true };
             let decode = glmf_core_step_scratch(|_| Some(4096), &cfg, options, 64, true, mask)?;
             let prefill = glmf_core_step_scratch(|_| Some(4096), &cfg, options, 4096, false, mask)?;
-            Ok(cuteafd_loader::placement::families::glm5_flash::step_workspace_demands(&cfg, 3, 4096, 64,
+            Ok(cuteafd_loader_glm5_flash::placement::families::glm5_flash::step_workspace_demands(&cfg, 3, 4096, 64,
                 GlmfStepShape { lead: true, split: false, local_experts: false, tp2_experts: false,
                     spark: true, partial_bytes: if args.kda_fp32_partials { 4 } else { 2 },
                     output_shard: args.kda_output_shard, table_pages: 512, table_pool_pages: 512 },
@@ -780,7 +779,7 @@ mod draft_cli_tests {
         };
         assert_eq!(demands(&ordinary)?, demands(&converted)?);
         assert_eq!(step_settings(&ordinary, ordinary.index_cache).kda_fp32_partials, false);
-        assert_eq!(converted.fp8_prefill, cuteafd_loader::plan::fp8_prefill::Policy::Off);
+        assert_eq!(converted.fp8_prefill, cuteafd_loader_plan::plan::fp8_prefill::Policy::Off);
         Ok(())
     }
 
@@ -888,12 +887,12 @@ mod draft_cli_tests {
     #[test]
     fn runtime_host_embedding_inventory_preserves_target_head_and_peer_weights() {
         use crate::shared::token_io::EmbedPlacement;
-        use cuteafd_loader::families::glm5_flash::resident::GlmfRepresentation;
-        use cuteafd_loader::plan::checkpoint::CheckpointTensor;
-        let config = cuteafd_loader::plan::testing::glm5_flash_config(2);
+        use cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation;
+        use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
+        let config = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
         let cfg = GlmNextConfig::from_hf(&config).unwrap();
         let mut offset = 0;
-        let mut tensors: Vec<CheckpointTensor> = cuteafd_loader::plan::testing::glm5_flash_tensors(&config)
+        let mut tensors: Vec<CheckpointTensor> = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&config)
             .into_iter().map(|(name, dtype, shape)| {
                 let (dtype, width) = match dtype {
                     "BF16" => (cuteafd_core::DType::Bf16, 2),
@@ -903,7 +902,7 @@ mod draft_cli_tests {
                 };
                 let byte_length = shape.iter().product::<usize>() as u64 * width;
                 let tensor = CheckpointTensor { shard: "fixture".into(),
-                    meta: cuteafd_loader::SafetensorsTensorMetadata { name,
+                    meta: cuteafd_loader_io::SafetensorsTensorMetadata { name,
                         dtype, shape, byte_length, byte_offset: offset } };
                 offset += byte_length;
                 tensor
@@ -924,11 +923,11 @@ mod draft_cli_tests {
             }
         }
         for first_owner in [0, 1] {
-            let attention = engine::GlmfAttention { mode: cuteafd_loader::placement::AttentionPlacement::Layers,
+            let attention = engine::GlmfAttention { mode: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
                 first_owner, ..Default::default() };
             let actual = runtime_resident_weights(&checkpoint, &cfg, cfg.layers, 2,
                 Default::default(), EmbedPlacement::Gpu, attention).unwrap();
-            let expected = cuteafd_loader::families::glm5_flash::resident::resident_weights_placed(
+            let expected = cuteafd_loader_glm5_flash::families::glm5_flash::resident::resident_weights_placed(
                 &checkpoint, &cfg, cfg.layers, 2, Default::default(), attention.mode, first_owner as usize).unwrap();
             assert_eq!(actual.iter().map(|r| (r.embedding, r.weights)).collect::<Vec<_>>(),
                 expected.iter().map(|r| (r.embedding, r.weights)).collect::<Vec<_>>());
@@ -945,7 +944,7 @@ mod draft_cli_tests {
 
     #[test]
     fn served_index_cache_preserves_whole_owner_compact_state_without_changing_heads() {
-        use cuteafd_loader::placement::AttentionPlacement::{Context, Heads, Layers};
+        use cuteafd_loader_placement::{placement::AttentionPlacement::Context, placement::AttentionPlacement::Heads, placement::AttentionPlacement::Layers};
         use engine::IndexCache::{Compact, Keys};
         for requested in [Compact, Keys] {
             assert_eq!(served_index_cache(requested, true, Heads), Keys);
@@ -1126,9 +1125,9 @@ mod draft_cli_tests {
     /// on one GPU; a head split is refused before any checkpoint or native work.
     #[test]
     fn decode_rows_default_to_64_and_take_128_on_one_gpu() {
-        assert_eq!(parse(&[]).decode_rows, cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO);
+        assert_eq!(parse(&[]).decode_rows, cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO);
         assert_eq!(parse(&[]).resolved_decode_rows(), engine::DECODE_ROWS);
-        assert_eq!(parse(&["--decode-rows", "auto"]).decode_rows, cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO);
+        assert_eq!(parse(&["--decode-rows", "auto"]).decode_rows, cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::AUTO);
         let wide = parse(&["--decode-rows", "128"]);
         assert_eq!(wide.resolved_decode_rows(), engine::WIDE_DECODE_ROWS);
         check_options(&wide).unwrap();
@@ -1153,7 +1152,7 @@ mod draft_cli_tests {
     #[test]
     fn wide_launches_name_the_wide_programs_of_their_configuration() {
         let cfg = GlmNextConfig { vocab_size: 154880, hidden: 4096, layers: 45,
-            attention: vec![cuteafd_loader::families::glm5_flash::GlmNextAttention::Kda; 45], dense: vec![false; 45],
+            attention: vec![cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention::Kda; 45], dense: vec![false; 45],
             dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048, routed_scale: 2.5,
             swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4, kda_heads: 64, kda_head_dim: 128, heads: 64,
             q_lora_rank: 1536, kv_lora_rank: 512, qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048,
@@ -1209,10 +1208,10 @@ mod draft_cli_tests {
     fn the_wide_selector_reserve_is_what_the_selector_allocates() {
         use crate::shared::sampler::TargetSamplingWave;
         for rows in [engine::DECODE_ROWS, engine::WIDE_DECODE_ROWS] {
-            assert_eq!(cuteafd_loader::serving_capacity::glmf_selector_bytes(rows as u64, 154_880),
+            assert_eq!(cuteafd_loader_glm5_flash::serving_capacity::glmf_selector_bytes(rows as u64, 154_880),
                 (rows * 12 + TargetSamplingWave::device_bytes(rows.min(128), 154_880)) as u64);
         }
-        let over = |rows: usize| cuteafd_loader::serving_capacity::glmf_selector_bytes(rows as u64, 154_880);
+        let over = |rows: usize| cuteafd_loader_glm5_flash::serving_capacity::glmf_selector_bytes(rows as u64, 154_880);
         assert_eq!(over(engine::WIDE_DECODE_ROWS) - over(engine::DECODE_ROWS), 3_209_984);
     }
 
@@ -1244,7 +1243,7 @@ mod draft_cli_tests {
         // A whole reserve is one allocation per rank, even when a wider
         // verify step leaves its physical backing in the same allocation quantum.
         for waves in [3, 4] {
-            let bytes = cuteafd_loader::serving_capacity::prefill_return_bytes(waves, 64, 4, 4096);
+            let bytes = cuteafd_loader_placement::serving_capacity::prefill_return_bytes(waves, 64, 4, 4096);
             assert_eq!(bytes, 4 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(
                 waves * 64 * 4096 * 2).unwrap());
         }
@@ -1252,13 +1251,13 @@ mod draft_cli_tests {
 
     #[test]
     fn expert_capacity_reserves_layer_free_sessions_and_charges_wider_intake() -> Result<()> {
-        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(8))?;
+        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(8))?;
         cfg.dense = (0..8).map(|layer| layer < 3).collect();
         cfg.hidden = 64;
         for (prefill, decode, capacity) in [(32, 64, 64), (64, 128, 128), (128, 128, 128), (256, 64, 256)] {
             let mut args = parse(&["--peers", "127.0.0.1:19441"]);
             args.prefill_rows = prefill;
-            args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(decode as u32);
+            args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(decode as u32);
             args.prefill_waves = 3;
             assert_eq!(args.expert_rows(), capacity);
             for bf16 in [false, true] {
@@ -1270,7 +1269,7 @@ mod draft_cli_tests {
             }
             for ranks in [1u64, 4] {
                 use cuteafd_core::serving_capacity::spark_intake_allocation_bytes;
-                use cuteafd_loader::serving_capacity::prefill_return_bytes;
+                use cuteafd_loader_placement::serving_capacity::prefill_return_bytes;
                 let waves = args.prefill_waves as u64;
                 let hidden = cfg.hidden as u64;
                 let charged = |rows| prefill_return_bytes(waves, rows, ranks, hidden);
@@ -1319,13 +1318,13 @@ mod draft_cli_tests {
             assert_eq!(parse(&["--rtx-expert-layers", option]).rtx_expert_layers.unwrap().to_string(), expected);
         }
         for option in ["max", "50%", "x"] {
-            assert!(option.parse::<cuteafd_loader::placement::OnboardSetting>().is_err(), "{option}");
+            assert!(option.parse::<cuteafd_loader_placement::placement::OnboardSetting>().is_err(), "{option}");
         }
     }
 
     #[test]
     fn native_local_default_preserves_automatic_pool_policy_and_explicit_pins() {
-        use cuteafd_loader::placement::Onboard;
+        use cuteafd_loader_placement::placement::Onboard;
         let local = parse(&["--local-experts", "--split-device", "1"]);
         assert_eq!(runtime_onboard(&local, true, 42, 42), Onboard::Auto);
         assert_eq!(runtime_onboard(&local, false, 42, 42), Onboard::Layers(42));
@@ -1349,9 +1348,9 @@ mod draft_cli_tests {
         for ranks in [0, 1, 2, 4, 5, 6, 8] {
             let peers = (0..ranks).map(|rank| format!("127.0.0.1:{}", 19441 + rank)).collect::<Vec<_>>().join(",");
             let args = if ranks == 0 { parse(&[]) } else { parse(&["--peers", &peers]) };
-            let waves = cuteafd_loader::serving_capacity::prefill_waves::depth(ranks, Default::default());
+            let waves = cuteafd_loader_placement::serving_capacity::prefill_waves::depth(ranks, Default::default());
             assert_eq!((args.prefill_waves as u64, args.prefill_rows as u64),
-                (waves, cuteafd_loader::serving_capacity::prefill_waves::unit_rows(waves)));
+                (waves, cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(waves)));
         }
         let four = parse(&["--peers", SPARKS[1], "--prefill-waves", "4", "--prefill-rows", "2048"]);
         assert_eq!((four.prefill_waves, four.prefill_rows), (4, 2048));
@@ -1369,7 +1368,7 @@ mod draft_cli_tests {
 
     #[test]
     fn layers_prefill_uses_shared_topology_and_pinned_waves() {
-        use cuteafd_loader::serving_capacity::prefill_waves::{unit_rows, PrefillError, MAX_WAVES};
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::unit_rows, serving_capacity::prefill_waves::PrefillError, serving_capacity::prefill_waves::MAX_WAVES};
         for complete in [false, true] {
             for ranks in 0..=8 {
                 let peers = (0..ranks).map(|rank| format!("worker{rank}:1")).collect::<Vec<_>>().join(",");
@@ -1380,7 +1379,7 @@ mod draft_cli_tests {
                     if ranks > 0 { argv.extend(["--peers", peers.as_str()]); }
                     if let Some(value) = &wave_flag { argv.extend(["--prefill-waves", value.as_str()]); }
                     let mut args = Parse::try_parse_from(argv).unwrap().engine;
-                    let waves = requested.unwrap_or_else(|| cuteafd_loader::serving_capacity::prefill_waves::depth(if complete { ranks } else { 0 }, Default::default()));
+                    let waves = requested.unwrap_or_else(|| cuteafd_loader_placement::serving_capacity::prefill_waves::depth(if complete { ranks } else { 0 }, Default::default()));
                     let result = resolve_prefill(&mut args, complete);
                     if (!complete || ranks == 0) && waves > 1 {
                         assert!(matches!(result.unwrap_err().downcast_ref::<PrefillError>(),
@@ -1407,8 +1406,8 @@ mod draft_cli_tests {
 
     #[test]
     fn solved_spark_selection_excludes_dense_and_local_layers_and_keeps_absolute_ids() {
-        use cuteafd_loader::placement::{ExpertHome, LayerAssignment, LayerMode};
-        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(2)).unwrap();
+        use cuteafd_loader_placement::{placement::ExpertHome, placement::LayerAssignment, placement::LayerMode};
+        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(2)).unwrap();
         cfg.layers = 45;
         cfg.dense = (0..45).map(|layer| layer < 3).collect();
         let mut assignments = vec![LayerAssignment { mode: LayerMode::HeadSplit, experts: ExpertHome::Spark }; 45];
@@ -1436,8 +1435,8 @@ mod draft_cli_tests {
 
     #[test]
     fn whole_push_inventory_follows_solved_owners_and_keeps_dense_only_ranks() -> Result<()> {
-        use cuteafd_loader::placement::{ExpertHome, LayerAssignment, LayerMode};
-        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(8))?;
+        use cuteafd_loader_placement::{placement::ExpertHome, placement::LayerAssignment, placement::LayerMode};
+        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(8))?;
         cfg.dense = (0..8).map(|layer| layer < 3).collect();
         for (gpus, owner) in [(1, 0), (2, 0), (2, 1)] {
             let mut assignments = vec![LayerAssignment { mode: LayerMode::HeadSplit, experts: ExpertHome::Spark }; 8];
@@ -1456,9 +1455,8 @@ mod draft_cli_tests {
 
     #[test]
     fn step_experts_ignore_empty_rtx_ranges() -> Result<()> {
-        use cuteafd_loader::placement::{AttentionPlacement, ExpertHome, ExpertRange, FfnMode,
-            LayerAssignment, LayerMode, Placement, PoolLimits};
-        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(45))?;
+        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::ExpertHome, placement::ExpertRange, placement::FfnMode, placement::LayerAssignment, placement::LayerMode, placement::Placement, placement::PoolLimits};
+        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(45))?;
         cfg.dense = (0..45).map(|layer| layer < 3).collect();
         // The small-budget NVFP4 placement retains one empty range per RTX GPU.
         let mut placement = Placement {
@@ -1493,8 +1491,8 @@ mod draft_cli_tests {
     #[test]
     fn sparse_admission_partitions_backends_without_loading_gaps() -> Result<()> {
         use crate::shared::placement::layers::{BackendLayers, ExpertRouting};
-        use cuteafd_loader::placement::{ExpertHome, LayerAssignment, LayerMode};
-        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader::plan::testing::glm5_flash_config(18))?;
+        use cuteafd_loader_placement::{placement::ExpertHome, placement::LayerAssignment, placement::LayerMode};
+        let mut cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(18))?;
         cfg.dense = (0..18).map(|layer| layer < 3).collect();
         let mut assignments = vec![LayerAssignment { mode: LayerMode::HeadSplit, experts: ExpertHome::Spark }; 18];
         let local_home = ExpertHome::RtxWhole { gpu: 0 };
@@ -1750,8 +1748,8 @@ mod replay_cli_tests {
 /// first-request captures attach to every device row. Admission publishes it
 /// once the placement is resolved; both captures early-return without it.
 fn reconciliation_provenance(manifest: &std::path::Path, native_lib: &std::path::Path, layout: String,
-    devices: &[cuteafd_loader::placement::RuntimeSample], spark_world: usize,
-    onboard_layers: &[Vec<usize>], prefill: &cuteafd_loader::placement::planner::PrefillShape)
+    devices: &[cuteafd_loader_placement::placement::RuntimeSample], spark_world: usize,
+    onboard_layers: &[Vec<usize>], prefill: &cuteafd_loader_placement::placement::planner::PrefillShape)
     -> Result<serde_json::Value> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
@@ -1776,8 +1774,8 @@ mod reconciliation_tests {
     use super::reconciliation_provenance;
     use anyhow::Context as _;
 
-    fn sample(device: i32) -> cuteafd_loader::placement::RuntimeSample {
-        cuteafd_loader::placement::RuntimeSample { device, total_bytes: 96 << 30, free_bytes: 90 << 30,
+    fn sample(device: i32) -> cuteafd_loader_placement::placement::RuntimeSample {
+        cuteafd_loader_placement::placement::RuntimeSample { device, total_bytes: 96 << 30, free_bytes: 90 << 30,
             context_bytes: 577 << 20, module_bytes: 12 << 20, sms: 188, arch: "sm_120".into(), driver: "test".into() }
     }
 
@@ -1788,7 +1786,7 @@ mod reconciliation_tests {
         let native = dir.path().join("libcuteafd.so");
         std::fs::write(&manifest, b"{\"families\":{}}")?;
         std::fs::write(&native, b"native")?;
-        let prefill = cuteafd_loader::placement::planner::PrefillShape { rows: 4096, waves: 1 };
+        let prefill = cuteafd_loader_placement::placement::planner::PrefillShape { rows: 4096, waves: 1 };
         let value = reconciliation_provenance(&manifest, &native, "layout/test".into(),
             &[sample(0), sample(1)], 2, &[vec![0, 1], vec![2, 3]], &prefill)?;
         let _publications = crate::shared::memory_report::reconcile::test_remote_arena_lock();
@@ -1814,7 +1812,7 @@ mod reconciliation_tests {
 
 /// Resolve through the same policy and family groups used by offline admission.
 fn fp8_prefill_policy(args: &EngineArgs, kda: bool) -> engine::Fp8Prefill {
-    use cuteafd_loader::plan::fp8_prefill::{resolve, Mode, GLMF_GROUPS};
+    use cuteafd_loader_plan::{plan::fp8_prefill::resolve, plan::fp8_prefill::Mode, plan::fp8_prefill::GLMF_GROUPS};
     let enabled = |name, fp8| {
         let group = *GLMF_GROUPS.iter().find(|group| group.name == name).unwrap();
         resolve(&args.fp8_prefill, group, fp8, true, Some("GLMF prefill program scratch")).mode == Mode::W8a8
@@ -1825,11 +1823,11 @@ fn fp8_prefill_policy(args: &EngineArgs, kda: bool) -> engine::Fp8Prefill {
 
 /// Option combinations rejected before any checkpoint or native work.
 fn check_options(args: &EngineArgs) -> Result<()> {
-    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+    let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
         .map_err(anyhow::Error::msg)?;
-    let executor = cuteafd_loader::placement::families::executor("glm5_flash").context("GLM Flash executor")?;
+    let executor = cuteafd_loader_placement::placement::executor_modes::executor("glm5_flash").context("GLM Flash executor")?;
     executor.check_attention(requested, 1 + usize::from(args.split_device.is_some()), args.split_device.is_some())?;
-    ensure!(requested != Some(cuteafd_loader::placement::AttentionPlacement::Context)
+    ensure!(requested != Some(cuteafd_loader_placement::placement::AttentionPlacement::Context)
         || args.prefix_marks == prefix::PrefixMarks::Arena,
         "--attention-placement context keeps prefix marks in the arena (--prefix-marks arena)");
     let precise = args.kda_fp32_partials || args.kda_output_shard;
@@ -1883,7 +1881,7 @@ impl EngineArgs {
     /// `--prefill-rows` or a decode or verify step of `--decode-rows` (with `--prefill-rows 64
     /// --decode-rows 128`, a verify step's 127 rows).
     pub fn expert_rows(&self) -> usize {
-        cuteafd_loader::serving_capacity::glmf_expert_rows(self.prefill_rows as u64, self.program_decode_rows() as u64) as usize
+        cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(self.prefill_rows as u64, self.program_decode_rows() as u64) as usize
     }
 }
 
@@ -1910,23 +1908,23 @@ pub fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
             || (split && stem.starts_with("glmf2_") && (wide || !stem.ends_with("_m128"))))
 }
 
-fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
+fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader_placement::placement::OnboardSetting, String> {
     text.parse()
 }
 
 fn runtime_onboard(args: &EngineArgs, native: bool, routed: usize, experts: usize)
-    -> cuteafd_loader::placement::Onboard {
+    -> cuteafd_loader_placement::placement::Onboard {
     args.rtx_expert_layers.map(|setting| setting.resolve(routed)).unwrap_or_else(|| {
-        if args.local_experts && !native { cuteafd_loader::placement::Onboard::Layers(experts) }
-        else { cuteafd_loader::placement::families::glm5_flash::default_onboard() }
+        if args.local_experts && !native { cuteafd_loader_placement::placement::Onboard::Layers(experts) }
+        else { cuteafd_loader_glm5_flash::placement::families::glm5_flash::default_onboard() }
     })
 }
 
 fn runtime_resident_weights(checkpoint: &Checkpoint, cfg: &GlmNextConfig, layers: usize, ranks: usize,
-    representation: cuteafd_loader::families::glm5_flash::resident::GlmfRepresentation,
+    representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation,
     embedding: crate::shared::token_io::EmbedPlacement, attention: engine::GlmfAttention)
-    -> Result<Vec<cuteafd_loader::families::glm5_flash::resident::GlmfResidentRank>> {
-    let mut resident = cuteafd_loader::families::glm5_flash::resident::resident_weights_placed(
+    -> Result<Vec<cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfResidentRank>> {
+    let mut resident = cuteafd_loader_glm5_flash::families::glm5_flash::resident::resident_weights_placed(
         checkpoint, cfg, layers, ranks, representation, attention.mode, attention.first_owner as usize).map_err(anyhow::Error::msg)?;
     if embedding == crate::shared::token_io::EmbedPlacement::Host {
         checkpoint.require_untied_embedding("model.language_model.embed_tokens.weight")?;
@@ -1943,8 +1941,8 @@ fn validate_expert_layers(cfg: &GlmNextConfig, served: usize, layers: &[usize]) 
     Ok(())
 }
 
-fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader::placement::LayerAssignment],
-    home: cuteafd_loader::placement::ExpertHome, skip: bool) -> Result<Vec<usize>> {
+fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader_placement::placement::LayerAssignment],
+    home: cuteafd_loader_placement::placement::ExpertHome, skip: bool) -> Result<Vec<usize>> {
     ensure!(assignments.len() <= cfg.layers && cfg.dense.len() == cfg.layers,
         "GLM Flash expert selection has invalid layer bounds");
     // Dense assignments may carry the solver's default Spark home but own no routed experts.
@@ -1956,46 +1954,46 @@ fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader::pl
 
 /// FITQ routed prefill activations of the whole-layer (1-RTX and onboarded) EXL3 package:
 /// the same `FITQ_PREFILL` rule as the TP2 ranks and the Spark workers (#587).
-fn whole_prefill(args: &EngineArgs, catalog: &cuteafd_loader::OfficialV41Catalog) -> crate::shared::experts::exl3::execution::Exl3Prefill {
+fn whole_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> crate::shared::experts::exl3::execution::Exl3Prefill {
     catalog.exl3().map_or(crate::shared::experts::exl3::execution::Exl3Prefill::A16, |exl3| crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))
 }
 
-fn admitted_whole_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader::placement::LayerAssignment],
+fn admitted_whole_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader_placement::placement::LayerAssignment],
     gpus: usize, skip: bool) -> Result<Vec<Vec<usize>>> {
     ensure!((1..=2).contains(&gpus), "GLM Flash coordinator rank count");
     ensure!(skip || assignments.iter().enumerate().all(|(layer, assigned)|
         cfg.dense.get(layer).copied().unwrap_or(false)
-            || !matches!(assigned.experts, cuteafd_loader::placement::ExpertHome::RtxWhole { gpu } if usize::from(gpu) >= gpus)),
+            || !matches!(assigned.experts, cuteafd_loader_placement::placement::ExpertHome::RtxWhole { gpu } if usize::from(gpu) >= gpus)),
         "GLM Flash whole expert owner is outside the coordinator group");
     (0..gpus).map(|rank| admitted_expert_layers(cfg, assignments,
-        cuteafd_loader::placement::ExpertHome::RtxWhole { gpu: rank as u8 }, skip)).collect()
+        cuteafd_loader_placement::placement::ExpertHome::RtxWhole { gpu: rank as u8 }, skip)).collect()
 }
 
-fn admitted_spark_layers(cfg: &GlmNextConfig, layers: &[cuteafd_loader::placement::LayerAssignment],
+fn admitted_spark_layers(cfg: &GlmNextConfig, layers: &[cuteafd_loader_placement::placement::LayerAssignment],
     skip: bool) -> Result<Vec<usize>> {
-    admitted_expert_layers(cfg, layers, cuteafd_loader::placement::ExpertHome::Spark, skip)
+    admitted_expert_layers(cfg, layers, cuteafd_loader_placement::placement::ExpertHome::Spark, skip)
 }
 
-fn admitted_step_experts(cfg: &GlmNextConfig, placement: &cuteafd_loader::placement::Placement,
+fn admitted_step_experts(cfg: &GlmNextConfig, placement: &cuteafd_loader_placement::placement::Placement,
     skip: bool, fp8: bool) -> Result<engine::StepExperts> {
     Ok(engine::StepExperts {
         local_fp8: fp8 && !admitted_expert_layers(cfg, &placement.layers,
-            cuteafd_loader::placement::ExpertHome::RtxWhole { gpu: 0 }, skip)?.is_empty(),
+            cuteafd_loader_placement::placement::ExpertHome::RtxWhole { gpu: 0 }, skip)?.is_empty(),
         spark: !admitted_spark_layers(cfg, &placement.layers, skip)?.is_empty(),
         tp2: !admitted_expert_layers(cfg, &placement.layers,
-            cuteafd_loader::placement::ExpertHome::RtxTp2, skip)?.is_empty(),
+            cuteafd_loader_placement::placement::ExpertHome::RtxTp2, skip)?.is_empty(),
     })
 }
 
 /// The checkpoint and native library, opened on the calling thread.
 pub struct Opened {
-    pub view: cuteafd_loader::plan::checkpoint::CheckpointView,
-    pub expert_view: cuteafd_loader::plan::checkpoint::CheckpointView,
+    pub view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    pub expert_view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     pub checkpoint: Checkpoint,
     pub cfg: GlmNextConfig,
     pub library: std::sync::Arc<NativeLibrary>,
     /// The FP8 expert catalog for --local-experts.
-    pub experts: Option<cuteafd_loader::OfficialV41Catalog>,
+    pub experts: Option<cuteafd_loader_placement::OfficialV41Catalog>,
     pub native: bool,
 }
 
@@ -2008,8 +2006,8 @@ impl Opened {
 pub fn open(args: &EngineArgs) -> Result<Opened> {
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
-    let format = cuteafd_loader::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
-    let native = format == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
+    let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
+    let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
     let record = args.mla_kv_cache.glm_flash()?;
     if native { check_native_record(record)?; }
     let mut resolved = args.clone();
@@ -2021,10 +2019,10 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         ensure!(args.exlr8_manifest.is_some(), "native Flash requires --exlr8-manifest k2, k3 or k4");
         ensure!(args.kda_state == engine::KdaState::F32, "native Flash requires F32 KDA state programs");
     } else { ensure!(args.exlr8_manifest.is_none(), "--exlr8-manifest requires a native EXLR8 checkpoint"); }
-    let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &view, false, false)?;
     let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(record)?;
     let core = if native { Default::default() } else {
-        cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)? };
+        cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)? };
     native::normalize_head(&mut resolved, core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"));
     native::publish_resolved(&resolved);
     let args = &resolved;
@@ -2061,10 +2059,10 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     };
     let experts = if args.layers.unwrap_or(cfg.layers) > cfg.dense.iter().take_while(|&&d| d).count() {
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
-        let mut catalog = cuteafd_loader::read_expert_catalog_view(&expert_view)?;
-        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&expert_view, cuteafd_loader_glm5_flash::FAMILIES)?;
+        cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
         ensure!(catalog.fp8().is_some() || catalog.exl3().is_some()
-            || catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8,
+            || catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8,
             "Flash experts need FP8, EXL3 or native EXLR8; {} has none", source.display());
         Some(catalog)
     } else {
@@ -2082,8 +2080,8 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
 /// Heads on two GPUs needs token keys; context needs compact pools. Whole MLA
 /// owners can serve either cache, with compact tails only on the actual owner.
 pub fn served_index_cache(requested: engine::IndexCache, split: bool,
-    attention: cuteafd_loader::placement::AttentionPlacement) -> engine::IndexCache {
-    use cuteafd_loader::placement::AttentionPlacement;
+    attention: cuteafd_loader_placement::placement::AttentionPlacement) -> engine::IndexCache {
+    use cuteafd_loader_placement::placement::AttentionPlacement;
     let cache = match attention {
         AttentionPlacement::Context => engine::IndexCache::Compact,
         AttentionPlacement::Heads if split => engine::IndexCache::Keys,
@@ -2098,12 +2096,12 @@ pub fn served_index_cache(requested: engine::IndexCache, split: bool,
 /// the build's context programs), with its programs' scratch.
 fn resolve_attention(args: &EngineArgs, available: Option<engine::GlmfAttention>, split: bool)
     -> Result<engine::GlmfAttention> {
-    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
-    let attention = cuteafd_loader::placement::families::glm5_flash::resolve_attention(requested,
+    let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
+    let attention = cuteafd_loader_glm5_flash::placement::families::glm5_flash::resolve_attention(requested,
         1 + usize::from(split), available)?;
     // Auto with pool marks keeps heads (context keeps marks in the arena).
     if requested.is_none() && args.prefix_marks == prefix::PrefixMarks::Pool {
-        return Ok(engine::GlmfAttention { mode: cuteafd_loader::placement::AttentionPlacement::Heads, ..attention });
+        return Ok(engine::GlmfAttention { mode: cuteafd_loader_placement::placement::AttentionPlacement::Heads, ..attention });
     }
     Ok(attention)
 }
@@ -2147,14 +2145,14 @@ fn check_native_record(record: cuteafd_core::MlaKvLayout) -> Result<()> {
 
 impl Opened {
     fn core_admission(&self, args: &EngineArgs, layers: usize, ranks: usize,
-        attention: engine::GlmfAttention, manifest: &serde_json::Value) -> Result<Option<cuteafd_loader::families::glm5_flash::core_admission::CoreCharges>> {
-        use cuteafd_loader::families::glm5_flash::{core::CoreInventory, core_admission::CoreCharges, GlmNextAttention};
+        attention: engine::GlmfAttention, manifest: &serde_json::Value) -> Result<Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>> {
+        use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::GlmNextAttention};
         if self.native { return Ok(None); }
-        let headers = Checkpoint::coordinator_view(&self.view, false, false)?;
+        let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
         let core = CoreInventory::from_checkpoint(&self.cfg, &headers)?;
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
         ensure!(args.kda_state == engine::KdaState::F32, "native K6 requires F32 KDA state programs");
-        let owners = (attention.mode == cuteafd_loader::placement::AttentionPlacement::Layers).then(|| {
+        let owners = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Layers).then(|| {
             let mut next = attention.first_owner as u8;
             self.cfg.attention[..layers].iter().map(|kind| {
                 let owner = next;
@@ -2164,7 +2162,7 @@ impl Opened {
         });
         let draft_rows = args.draft.as_ref().map(|path| -> Result<usize> {
             let config = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-            Ok(cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config,
+            Ok(cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config,
                 args.draft_context_slots, args.draft_sequences)?.block_rows)
         }).transpose()?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, ranks, owners.as_deref(),
@@ -2182,7 +2180,7 @@ impl Opened {
         let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
-            native_code.extend(cuteafd_loader::plan::exlr8::dense::programs::vocabulary(
+            native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
                 programs, self.cfg.hidden, self.cfg.vocab_size)?);
         }
         crate::shared::inventory::RuntimeInventory::measure(&self.library, &devices,
@@ -2208,29 +2206,29 @@ impl Opened {
 
     #[allow(clippy::too_many_arguments)]
     fn admit_candidate(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>, layers: usize,
-        index: engine::IndexCache, marks: usize, peer: Option<i32>, context: cuteafd_loader::placement::planner::Context,
+        index: engine::IndexCache, marks: usize, peer: Option<i32>, context: cuteafd_loader_placement::placement::planner::Context,
         remote_draft: bool, attention: engine::GlmfAttention,
         native_admission: Option<&native::Admission>,
         inventory: &crate::shared::inventory::RuntimeInventory,
         selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest)
-        -> Result<(cuteafd_loader::placement::Placement,
-            cuteafd_loader::placement::families::glm5_flash::admission::GlmfGraphs,
-            cuteafd_loader::placement::families::glm5_flash::GlmfWorkingSet,
+        -> Result<(cuteafd_loader_placement::placement::Placement,
+            cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::GlmfGraphs,
+            cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfWorkingSet,
             Option<cuteafd_hostcache::config::Config>,
-            Option<cuteafd_loader::placement::families::glm5_flash::admission::NativeLoad>,
-            Option<cuteafd_loader::shared::dense_read::MountLoad>,
-            cuteafd_loader::placement::planner::ResolvedPlan)> {
-        use cuteafd_loader::placement::{self, families::glm5_flash as admission};
-        use cuteafd_loader::families::glm5_flash::resident::GlmfRepresentation;
-        use cuteafd_loader::serving_capacity::{glmf_core_step_scratch, glmf_table_pages,
-            GlmfScratchOptions, GlmfStepShape};
+            Option<cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::NativeLoad>,
+            Option<cuteafd_loader_placement::shared::dense_read::MountLoad>,
+            cuteafd_loader_placement::placement::planner::ResolvedPlan)> {
+        use cuteafd_loader_glm5_flash::placement::families::glm5_flash as admission;
+        use cuteafd_loader_placement::placement;
+        use cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation;
+        use cuteafd_loader_glm5_flash::{serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_table_pages, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
         ensure!(args.expert_window.is_none(), "solver admission does not support diagnostic expert paging");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
         let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
-            native_code.extend(cuteafd_loader::plan::exlr8::dense::programs::vocabulary(
+            native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
                 programs, self.cfg.hidden, self.cfg.vocab_size)?);
         }
         let local_tp2_exl3 = split && args.peers.is_none() && !args.skip_experts
@@ -2251,7 +2249,7 @@ impl Opened {
                 split, rank as u8, arch, Some(&program_set));
             code.pending(sample.context_bytes, arch.context_bytes)
         }).collect();
-        let headers = Checkpoint::coordinator_view(&self.view, false, false)?;
+        let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
         let representation = GlmfRepresentation { kda_fp8: args.kda_fp8 != fp8::KdaFp8::Off,
             head: args.head_format, output_shard: args.kda_output_shard };
         let resident = if let Some(native) = native_admission { native.resident.clone() } else {
@@ -2265,14 +2263,14 @@ impl Opened {
             kda_prefill_expanded: args.kda_prefill_expanded, index_compact: index == engine::IndexCache::Compact,
             kda_state: args.kda_state.into() };
         let core = if self.native { Default::default() } else {
-            cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &headers)? };
-        let native = if self.native { cuteafd_loader::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
+            cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &headers)? };
+        let native = if self.native { cuteafd_loader_glm5_flash::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
             else { core.scratch_mask(&self.cfg, layers) };
         let decode_program_rows = args.program_decode_rows();
         let decode = glmf_core_step_scratch(lookup, &self.cfg, scratch, decode_program_rows as u64, true, native)?;
         let mut prefill = glmf_core_step_scratch(lookup, &self.cfg, scratch, args.prefill_rows as u64, false, native)?;
         if args.replay_records == engine::ReplayRecords::Shared {
-            prefill.programs = prefill.programs.max(cuteafd_loader::serving_capacity::glm_flash_kda_replay_bytes_rows(
+            prefill.programs = prefill.programs.max(cuteafd_loader_glm5_flash::serving_capacity::glm_flash_kda_replay_bytes_rows(
                 &self.cfg, layers, devices.len(), decode_program_rows as u64)?);
         }
         let (table_pages, table_pool_pages) = glmf_table_pages(args.max_context as u64);
@@ -2305,14 +2303,14 @@ impl Opened {
         }
         let mut experts = if let Some(native) = native_admission {
             let routed = (0..layers).filter(|&layer| !self.cfg.dense[layer]).collect::<Vec<_>>();
-            cuteafd_loader::plan::exlr8::routed_expert_costs(&native.metadata, &routed)?
+            cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(&native.metadata, &routed)?
         } else { self.experts.as_ref().map(|c| admission::expert_costs(c, split)).transpose()?.unwrap_or_default() };
         experts.truncate(self.cfg.dense[..layers].iter().filter(|&&d| !d).count());
         if args.skip_experts { for cost in &mut experts { cost.whole = Default::default(); cost.half = Default::default(); } }
         let mut tp2_workspace = [0; 2];
         let mut expert_workspace = 0;
         if let Some(native) = native_admission.filter(|_| !args.skip_experts) {
-            let bytes = cuteafd_loader::plan::exlr8::native::flash_routed_workspace(&native.metadata,
+            let bytes = cuteafd_loader_glm5_flash::families::glm5_flash::exlr8_native::flash_routed_workspace(&native.metadata,
                 &self.cfg, selected.raw(), devices.len(), args.expert_rows() as u64)?;
             if split { tp2_workspace = [bytes; 2]; } else { expert_workspace = bytes; }
         } else if let Some(catalog) = self.experts.as_ref().filter(|_| !args.skip_experts) {
@@ -2336,19 +2334,19 @@ impl Opened {
         let mut draft_tp2 = Vec::new();
         let (drafter_bytes, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge) = args.draft.as_ref().map(|path| -> Result<_> {
             let config = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-            let capacity = cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config,
+            let capacity = cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config,
                 args.draft_context_slots, args.draft_sequences)?;
             let (slots, batch) = (capacity.context_slots, capacity.max_batch_sequences);
             if args.tp2_dflash {
                 draft_tp2 = admission::drafter_tp2_inventory(path, capacity, &draft_sms,
-                    cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8),
+                    cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8),
                     args.draft_linear.code() as u8, args.draft_kv_cache)?;
                 return Ok((0, placement::ResidentWeights::default(), vec![0; devices.len()], None, None));
             }
-            let representation = cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8);
+            let representation = cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8);
             let (bytes, scratch) = admission::drafter_inventory(&config, slots, batch, &draft_sms,
                 representation, args.draft_linear.code() as u8, args.draft_kv_cache)?;
-            let requests = cuteafd_loader::families::glm5::draft_physical::draft_device_requests(
+            let requests = cuteafd_loader_plan::draft_physical::draft_device_requests(
                 &config, slots, batch, &draft_sms, representation,
                 args.draft_linear.code() as u8, args.draft_kv_cache)?;
             let bridge = if remote_draft { admission::drafter_bridge_inventory(&config, slots, batch)? }
@@ -2362,7 +2360,7 @@ impl Opened {
             resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), context, attention, cfg: &self.cfg, layers, local_tp2_exl3: local_tp2_exl3 && core_charge.is_none(),
             gpus: inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),
-            pending_code, headroom_bytes: cuteafd_loader::placement::reserve::gpu("glm5_flash"), spark_ranks,
+            pending_code, headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks,
             prefill_lanes: lanes as u64, prefill_rows: args.prefill_rows as u64, decode_rows: decode_program_rows as u64,
             partial_bytes: if args.kda_fp32_partials { 4 } else { 2 }, max_context: args.max_context as u64,
             sequences: sequences.min(decode_program_rows) as u64, speculation, state_slots: args.slots as u64,
@@ -2374,8 +2372,8 @@ impl Opened {
             drafter_bytes, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge, requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64), onboard,
 
  };
-        let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
-        let headroom = cuteafd_loader::placement::reserve::host(host.0, args.serving_prefix.as_ref().map_or(cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, |prefix| prefix.host_cache_headroom_bytes));
+        let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
+        let headroom = cuteafd_loader_placement::placement::reserve::host(host.0, args.serving_prefix.as_ref().map_or(cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, |prefix| prefix.host_cache_headroom_bytes));
         let mut process = admission::admission::ProcessOwners::new(host, headroom);
         if split && attention.mode == placement::AttentionPlacement::Layers && native_admission.is_none()
             && core_charge.is_none() {
@@ -2404,7 +2402,7 @@ impl Opened {
             args.peers.as_deref().unwrap_or("").split(',')
                 .filter(|peer| !peer.is_empty()).map(str::to_owned).collect::<Vec<_>>()
         } else { args.serving_spark_peers.clone() };
-        process.spark_rank_caps = cuteafd_loader::serving_capacity::spark_memory::runtime_physical_bytes(
+        process.spark_rank_caps = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_physical_bytes(
             &expert_peers, process.physical_sparks.max(spark_ranks))?;
         process.media_cache_bytes = args.serving_media_bytes;
         process.serving(&inputs, host_config.as_ref().map_or(0, |c| c.bytes),
@@ -2419,7 +2417,7 @@ impl Opened {
         process.draft_tp2 = draft_tp2;
         if let Some(path) = &args.draft {
             process.draft(path,
-                cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8),
+                cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8),
                 devices.len(), args.tp2_dflash)?;
         }
         process.draft_push = self.draft_push(args)?;
@@ -2429,13 +2427,13 @@ impl Opened {
         let admitted = admission::admission::prepare(&inputs, sms, true, process)?.admit()?;
         // Under TP2_DFLASH auto both drafter candidates are admitted; each logs its breakdown.
         tracing::info!(target: "cuteafd::memory_policy", tp2_dflash = args.tp2_dflash, "GLM Flash admission candidate");
-        cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "glm5_flash");
+        cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "glm5_flash");
         tracing::info!(graph_reserve = ?admitted.graphs.charges(), prewarm_shapes = 0,
             phases = ?admitted.solved.phases, "GLM Flash admitted exact physical owners");
         let (placement, graphs, working) = (admitted.placement, admitted.graphs, admitted.working);
         ensure!(placement.movables.iter().all(|(id, gpu)| *gpu == 0 || *id == placement::MovableId::Drafter),
             "GLM Flash placement has no matching movable executor");
-        placement::draft::require_home(&placement, "GLM Flash",
+        cuteafd_loader_plan::placement::draft::require_home(&placement, "GLM Flash",
             if remote_draft { &[0, 1] } else { &[0] })?;
         Ok((placement, graphs, working, host_config, admitted.native_load,
             admitted.mount_load, admitted.solved))
@@ -2461,7 +2459,7 @@ impl Opened {
         let mut resolved = args.clone();
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
         let core = if self.native { Default::default() } else {
-            cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &self.checkpoint)? };
+            cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &self.checkpoint)? };
         if self.native { native::normalize(&mut resolved); }
         if core.scratch_mask(&self.cfg, layers).kda {
             // Native K6 reduces unrotated F32 cores, not FP8 KDA partials.
@@ -2623,9 +2621,9 @@ impl Opened {
             || split_device.is_some(),
             "KDA partial/expanded options require native head-split programs (missing glmf2_kda_m64)");
         // Resolve card-specific recipes before choosing cache and operand owners.
-        let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
+        let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let available_manifest = if split_device.is_some() && !matches!(requested,
-            Some(cuteafd_loader::placement::AttentionPlacement::Heads | cuteafd_loader::placement::AttentionPlacement::Layers))
+            Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads | cuteafd_loader_placement::placement::AttentionPlacement::Layers))
             && !(requested.is_none() && args.prefix_marks == prefix::PrefixMarks::Pool) {
             Some(launch.manifest())
         } else { None };
@@ -2633,13 +2631,13 @@ impl Opened {
             let sms = std::iter::once(args.device).chain(split_device).map(|device|
                 crate::shared::peer_split::on_device(&self.library, device, || self.library.sm_count()))
                 .collect::<Result<Vec<_>>>()?;
-            cuteafd_loader::placement::families::glm5_flash::manifest_context_for_cards_rows(
+            cuteafd_loader_glm5_flash::placement::families::glm5_flash::manifest_context_for_cards_rows(
                 manifest, self.cfg.heads, &sms, attention_plan, args.program_decode_rows() as u64)
         }).transpose()?.flatten();
         let attention = resolve_attention(args, available, split_device.is_some())?;
-        let context_manifest = (attention.mode == cuteafd_loader::placement::AttentionPlacement::Context)
+        let context_manifest = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Context)
             .then_some(available_manifest).flatten();
-        let context_mode = (attention.mode == cuteafd_loader::placement::AttentionPlacement::Context).then_some(attention);
+        let context_mode = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Context).then_some(attention);
         let index_cache = served_index_cache(args.index_cache, split_device.is_some(), attention.mode);
         if args.program_decode_rows() > engine::DECODE_ROWS && index_cache == engine::IndexCache::Compact {
             let cap = format!("m{}", engine::WIDE_DECODE_ROWS);
@@ -2693,14 +2691,14 @@ impl Opened {
                 attention, index_cache, launch.raw())
         }).transpose()?;
         if native_admission.is_some() {
-            use cuteafd_loader::plan::family::Family;
-            cuteafd_loader::plan::families::glm::GLM5_FLASH.exlr8_execution()
+            use cuteafd_loader_plan::plan::family::Family;
+            cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH.exlr8_execution()
                 .check(1 + usize::from(split_device.is_some()), false)?;
         }
         let inventory = self.admission_inventory(args, &programs, layers, split_device, attention,
             native_admission.as_ref(), &launch)?;
         let admitted = self.admit_candidate(args, &programs, layers, index_cache, mark_slots,
-            split_device, cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context),
+            split_device, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context),
             remote_draft, attention, native_admission.as_ref(), &inventory, &launch)?;
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (placement, admitted_graphs, working, admitted_host, admitted_native_load,
@@ -2717,13 +2715,13 @@ impl Opened {
                 &admitted_plan.decisions.prefill)?
         }));
         let media = prepare_media(split_device)?;
-        cuteafd_loader::placement::families::GLM5_FLASH.check(&placement)?;
+        cuteafd_loader_placement::placement::executor_modes::GLM5_FLASH.check(&placement)?;
         if native_admission.is_some() {
-            use cuteafd_loader::plan::family::Family;
-            cuteafd_loader::plan::families::glm::GLM5_FLASH.exlr8_execution()
+            use cuteafd_loader_plan::plan::family::Family;
+            cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH.exlr8_execution()
                 .check(1 + usize::from(split_device.is_some()), placement.onboard_layers > 0)?;
         }
-        let attention = cuteafd_loader::placement::families::glm5_flash::placed_attention(attention, &placement);
+        let attention = cuteafd_loader_glm5_flash::placement::families::glm5_flash::placed_attention(attention, &placement);
         ensure!(placement.attention_placement == attention.mode,
             "GLM Flash admission placed {} attention, the engine serves {}",
             placement.attention_placement, attention.mode);
@@ -2743,13 +2741,13 @@ impl Opened {
             "layer_modes": placement.layers.iter().map(|layer| layer.mode).collect::<Vec<_>>(),
         }), "GLM Flash startup plan");
         cuteafd_bench::context::set_rtx_expert_layers(placement.onboard_layers);
-        let draft_gpu = cuteafd_loader::placement::draft::home(&placement).unwrap_or(0);
+        let draft_gpu = cuteafd_loader_plan::placement::draft::home(&placement).unwrap_or(0);
         let mut prepared_draft = if draft_gpu == 1 {
             ensure!(remote_draft, "remote drafter was not declared before admission");
             let path = args.draft.as_ref().context("admitted remote draft checkpoint")?;
             let (device, peer_stream) = peer_stream.context("remote draft needs the peer target stream")?;
             let config = serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
-            let capacity = cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config,
+            let capacity = cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config,
                 args.draft_context_slots, args.draft_sequences)?;
             let draft = crate::shared::speculation::dflash::DflashConfig::read(path)?;
             Some(crate::shared::draft::remote::Prepared::new(&self.library,
@@ -2771,13 +2769,13 @@ impl Opened {
                 "GLM Flash runtime Spark selection disagrees with admitted working set");
             let rtx_layers = placement.layers.iter().enumerate().filter_map(|(layer, assigned)|
                 (!self.cfg.dense[layer] && matches!(assigned.experts,
-                    cuteafd_loader::placement::ExpertHome::RtxWhole { .. }
-                    | cuteafd_loader::placement::ExpertHome::RtxTp2)).then_some(layer)).collect::<Vec<_>>();
+                    cuteafd_loader_placement::placement::ExpertHome::RtxWhole { .. }
+                    | cuteafd_loader_placement::placement::ExpertHome::RtxTp2)).then_some(layer)).collect::<Vec<_>>();
             ensure!(rtx_layers == working.rtx_layers,
                 "GLM Flash runtime RTX selection disagrees with admitted working set");
         }
         let tp2_layers = admitted_expert_layers(&self.cfg, &placement.layers,
-            cuteafd_loader::placement::ExpertHome::RtxTp2, args.skip_experts)?;
+            cuteafd_loader_placement::placement::ExpertHome::RtxTp2, args.skip_experts)?;
         ensure!(tp2_layers.is_empty() || args.decode_graphs,
             "GLM Flash TP2 experts require the decode graph cache; use --decode-graphs true");
         let tp2_devices = || -> Result<[crate::shared::memory::device::Device<'_>; 2]> {
@@ -2789,23 +2787,23 @@ impl Opened {
             let budgets = placement.tp2.context("TP2 arena admission")?.peak_bytes;
             Ok([usize::try_from(budgets[0])?, usize::try_from(budgets[1])?])
         };
-        let tp2_package = |manifest: &cuteafd_loader::V41Exl3Manifest| crate::shared::experts::exl3::aot_layout_directory_for(
+        let tp2_package = |manifest: &cuteafd_loader_placement::V41Exl3Manifest| crate::shared::experts::exl3::aot_layout_directory_for(
             &args.native_lib, manifest.decoder_tiers(), manifest.codebook(), "rtx-tp2");
-        let execution = cuteafd_loader::placement::LayerExecutionPlan::new(&placement,
-            cuteafd_loader::placement::HopSpec {
-                storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
+        let execution = cuteafd_loader_placement::placement::LayerExecutionPlan::new(&placement,
+            cuteafd_loader_placement::placement::HopSpec {
+                storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
                 row_bytes: 4 * self.cfg.hidden as u64 * 2,
                 rows: args.prefill_rows.max(args.program_decode_rows()) as u64,
                 lanes: working.prefill_lanes,
                 entry_gpu: 0, head_gpu: 0,
-                terminal: if peer_stream.is_some() { cuteafd_loader::placement::TerminalHome::Replicated }
-                    else { cuteafd_loader::placement::TerminalHome::AttentionOwner },
+                terminal: if peer_stream.is_some() { cuteafd_loader_placement::placement::TerminalHome::Replicated }
+                    else { cuteafd_loader_placement::placement::TerminalHome::AttentionOwner },
             })?;
         use crate::shared::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushedExperts, PushPolicy, WholeOwner};
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
         // Native checkpoints describe their row-FP8 vocabulary in the native manifest.
         let embed = native::legacy_embedding_source(native_admission.is_some(), || self.embed_source())?;
-        let embedding_rank = cuteafd_loader::placement::families::glm5_flash::embedding_home(&placement) as usize;
+        let embedding_rank = cuteafd_loader_glm5_flash::placement::families::glm5_flash::embedding_home(&placement) as usize;
         let embedding_device = crate::shared::memory::device::Device { library: &self.library,
             id: if embedding_rank == 0 { args.device } else { split_device.context("embedding peer GPU")? } };
         // Every dense rank participates, including ranks without routed experts.
@@ -2821,7 +2819,7 @@ impl Opened {
         } else {
             let embedding = (args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu)
                 .then(|| embed.as_ref().context("Flash embedding source").and_then(|source|
-                    source.allocation_request("embedding.table", cuteafd_loader::placement::planner::EmbeddingHome::Device(embedding_rank as u8))))
+                    source.allocation_request("embedding.table", cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(embedding_rank as u8))))
                 .transpose()?.map(|request| (embedding_rank, request.bytes as usize));
             weight_layout::target(&self.checkpoint, &self.cfg, execution.modes(), gpus, args.kda_fp8 != fp8::KdaFp8::Off,
                 args.kda_output_shard, args.head_format, embedding)?
@@ -2849,7 +2847,7 @@ impl Opened {
             let catalog = self.experts.as_ref();
             if !tp2_layers.is_empty() {
                 ensure!(placement.layers.iter().enumerate().all(|(layer, assigned)| self.cfg.dense[layer]
-                    || !matches!(assigned.experts, cuteafd_loader::placement::ExpertHome::RtxWhole { .. })),
+                    || !matches!(assigned.experts, cuteafd_loader_placement::placement::ExpertHome::RtxWhole { .. })),
                     "GLM Flash combined whole and TP2 expert push requires a mixed coordinator plan");
                 let catalog = catalog.context("TP2 expert catalog")?;
                 let budgets = tp2_budgets()?;
@@ -2899,7 +2897,7 @@ impl Opened {
             Ok((!owners.is_empty()).then_some(CoordinatorExperts::Whole { owners }))
         };
         let local_layers = admitted_expert_layers(&self.cfg, &placement.layers,
-            cuteafd_loader::placement::ExpertHome::RtxWhole { gpu: 0 }, args.skip_experts)?;
+            cuteafd_loader_placement::placement::ExpertHome::RtxWhole { gpu: 0 }, args.skip_experts)?;
         let native_local_budget = || -> Result<usize> {
             usize::try_from(placement.expert_ranges.first().context("native local expert admission")?.peak_bytes)
                 .context("native local expert budget exceeds address space")
@@ -2910,7 +2908,7 @@ impl Opened {
             ensure!(tp2_layers.is_empty() || local_layers.is_empty(), "native Flash mixed whole/TP2 expert homes");
             let native = native_admission.as_ref().context("native expert admission")?;
             let world = if tp2_layers.is_empty() { 1 } else { 2 };
-            let workspace = usize::try_from(cuteafd_loader::plan::exlr8::native::flash_routed_workspace(
+            let workspace = usize::try_from(cuteafd_loader_glm5_flash::families::glm5_flash::exlr8_native::flash_routed_workspace(
                 &native.metadata, &self.cfg, launch.raw(), world, args.expert_rows() as u64)?)?;
             let peaks = if world == 1 { vec![native_local_budget()?] } else { tp2_budgets()?.to_vec() };
             let budgets = peaks.into_iter().map(|peak| peak.checked_sub(workspace)
@@ -2946,9 +2944,9 @@ impl Opened {
             let ingress = if self.checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
                 else { cuteafd_core::SparkIngress::Fp8K32 };
             let catalog = self.experts.as_ref().context("GLM Flash Spark admission requires routed expert headers")?;
-            let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+            let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
             let decode_handoff = backend.decode_handoff_rows(u32::try_from(args.resolved_decode_rows())?);
-            let executions = cuteafd_loader::plan::spark_executions::admit_family("glm5_flash",
+            let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
                 &backend.exports(), Some(decode_handoff), args.prefill_rows as u64, args.prefill_waves as u64)?;
             let model = cuteafd_transport::worker_selection::ModelAdmission::new(
                 vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }],
@@ -3009,7 +3007,7 @@ impl Opened {
                 let pushed = pushed.context("native TP2 expert destination missing")?;
                 Tp2Weights::Exlr8(crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_pair(
                     devices, &programs, tp2_layers.clone(), args.expert_rows(), budgets,
-                    cuteafd_loader::plan::exlr8::PrefillActivations::A16,
+                    cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16,
                     pushed.into_iter().map(PushedExperts::exlr8).collect::<Result<Vec<_>>>()?.try_into()
                         .map_err(|_| anyhow::anyhow!("two committed EXLR8 coordinator ranks required"))?)?)
             } else if let Some(manifest) = catalog.exl3() {
@@ -3070,7 +3068,7 @@ impl Opened {
                     let weights = ranks.pop().context("native RTX expert rank")?.exlr8()?;
                     native_local = Some(crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_rank(
                         devices[0], &programs, local_layers.clone(), args.expert_rows(), native_local_budget()?,
-                        cuteafd_loader::plan::exlr8::PrefillActivations::A16, 1, 0, weights)?);
+                        cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16, 1, 0, weights)?);
                 }
                 let tp2 = if tp2_layers.is_empty() { None } else { Some(tp2_weights(pushed)?) };
                 Ok((loaded.0, (loaded.1, tp2)))
@@ -3099,7 +3097,7 @@ impl Opened {
             })?
         };
         embedding.validate_residency(embedding_device.id, admitted_plan.facts.allocations.iter()
-            .filter(|owner| owner.location == cuteafd_loader::placement::planner::Location::coordinator(embedding_rank as u8)
+            .filter(|owner| owner.location == cuteafd_loader_placement::placement::planner::Location::coordinator(embedding_rank as u8)
                 && owner.category == cuteafd_core::memory_layout::Category::Embedding
                 && owner.group == "embedding" && owner.view.is_some())
             .map(|owner| owner.bytes).sum::<u64>()).context("GLM Flash embedding admission")?;
@@ -3117,11 +3115,11 @@ impl Opened {
             weights::GlmfWeights { layers: body, norm, head }
         } else { model };
         let physical = devices.iter().map(|device| device.id).collect::<Vec<_>>();
-        let receipt_devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+        let receipt_devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
         let mut weight_census = crate::shared::memory::receipts::Census::default();
         weight_census.owners(model.allocation_receipts(&shares, receipt_devices)?);
         weight_census.owners(embedding.allocation_receipts(receipt_devices, "glm5_flash.embedding")?);
-        weight_census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+        weight_census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         tracing::info!(owners = weight_census.receipts.iter().filter(|r| r.allocation.view.is_none()).count(),
             aliases = weight_census.receipts.iter().filter(|r| r.allocation.view.is_some()).count(),
             "GLM Flash retained weight arena census");
@@ -3131,10 +3129,10 @@ impl Opened {
         let single = model.check_single_residency(args.kda_fp8, args.head_format)?;
         // Header-only resident inventory uses the actual loader flags, not launcher defaults.
         if native_admission.is_none() && args.kda_nvfp4_gate.is_none() {
-            let headers = cuteafd_loader::plan::Checkpoint::coordinator_view(&self.view, false, false)?;
-            let expected = cuteafd_loader::families::glm5_flash::resident::resident_weights_placed(
+            let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
+            let expected = cuteafd_loader_glm5_flash::families::glm5_flash::resident::resident_weights_placed(
                 &headers, &self.cfg, layers, 1 + usize::from(peer_stream.is_some()),
-                cuteafd_loader::families::glm5_flash::resident::GlmfRepresentation {
+                cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation {
                     kda_fp8: args.kda_fp8 != fp8::KdaFp8::Off, head: args.head_format,
                     output_shard: args.kda_output_shard,
                 }, attention.mode, attention.first_owner as usize).map_err(anyhow::Error::msg)?;
@@ -3158,9 +3156,9 @@ impl Opened {
             "GLM 5.3 Flash coordinator weights validated after Spark admission (one copy each; elapsed includes wait)");
         let moe = (0..layers).any(|l| !self.cfg.dense[l]);
         let reserved_units = if args.prefix_marks == prefix::PrefixMarks::Pool {
-            cuteafd_loader::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS } else { 0 };
+            cuteafd_loader_placement::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS } else { 0 };
         let pool_tokens = usize::try_from(placement.pool_tokens)?;
-        let max_context = crate::shared::context::pool_context("glm5_flash", cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
+        let max_context = crate::shared::context::pool_context("glm5_flash", cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
         let step_experts = admitted_step_experts(&self.cfg, &placement, args.skip_experts, self.fp8().is_some())?;
         let early_workspaces = if args.replay_records == engine::ReplayRecords::Shared {
             let mut settings = step_settings(args, index_cache);
@@ -3209,7 +3207,7 @@ impl Opened {
         }
         probe("core-bind")?;
         engine.validate_attention_homes(&execution)?;
-        if attention.mode == cuteafd_loader::placement::AttentionPlacement::Layers {
+        if attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Layers {
             engine.bind_layer_execution(execution)?;
         }
         if let Some(manifest) = context_manifest {
@@ -3256,7 +3254,7 @@ impl Opened {
             // The Spark workers run FITQ prefill units above 128 rows on the FITQ WS A8 fused
             // direct-reduce (#587), which replies BF16 token sums: it has no rotated FC2 rows for
             // the fused compressed reply. Refuse the combination here, before any unit is sent.
-            cuteafd_loader::plan::fitq_prefill::check_spark_replies(args.fitq_prefill,
+            cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(args.fitq_prefill,
                 self.experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()), spark,
                 cuteafd_core::spark_reply::requested().prefill(false))?;
             if spark || args.skip_experts {
@@ -3354,10 +3352,10 @@ impl Opened {
         let Some(snapshot) = &args.draft else { return Ok(None) };
         let read = read.context("the drafter read was not started with --draft")?;
         let started = Instant::now();
-        let representation = cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation
+        let representation = cuteafd_loader_plan::draft_representation::GlmDraftRepresentation
             ::from_fp8_option(args.draft_fp8);
         let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-        let capacity = cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config,
+        let capacity = cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config,
             args.draft_context_slots, args.draft_sequences)?;
         let (slots, batch) = (capacity.context_slots, capacity.max_batch_sequences);
         // Admitted standalone push group of the drafter's own GPU, after the target
@@ -3411,8 +3409,8 @@ impl Opened {
         }
         let mut census = crate::shared::memory::receipts::Census::default();
         census.owners(drafter.allocation_receipts(
-            cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?)?);
-        census.normalize(cuteafd_loader::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
+            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?)?);
+        census.normalize(cuteafd_loader_placement::placement::planner::PhaseOrder::TARGET_THEN_DRAFT)?;
         tracing::info!(owners = census.receipts.iter().filter(|r| r.allocation.view.is_none()).count(),
             aliases = census.receipts.iter().filter(|r| r.allocation.view.is_some()).count(),
             "GLM Flash retained draft arena census");
@@ -3424,10 +3422,10 @@ impl Opened {
     /// The drafter's standalone push owners from its headers alone (None: no
     /// drafter, or a snapshot outside a push namespace, which mounts).
     fn draft_push(&self, args: &EngineArgs)
-        -> Result<Option<cuteafd_loader::placement::families::glm5_flash::admission::DraftPush>> {
+        -> Result<Option<cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::DraftPush>> {
         let Some(snapshot) = &args.draft else { return Ok(None) };
-        cuteafd_loader::placement::families::glm5_flash::admission::DraftPush::for_snapshot(snapshot,
-            cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8))?
+        cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::DraftPush::for_snapshot(snapshot,
+            cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8))?
             .map(|push| push.for_tp(if args.tp2_dflash { 2 } else { 1 })).transpose()
     }
 
@@ -3484,7 +3482,7 @@ impl Opened {
                     ensure!(selections.len() == selected.len(), "committed EXL3 inventory exceeds admission");
                     let weights = pushed.exl3()?;
                     ensure!(weights.len() == selected.len() && weights.iter().zip(selected).all(|(weight, &layer)|
-                        matches!(weight.layout.layer, cuteafd_loader::V41Exl3Layer::Backbone(id) if id == layer)
+                        matches!(weight.layout.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(id) if id == layer)
                             && weight.layout.world == 1 && weight.layout.rank == 0),
                         "committed GLM Flash whole EXL3 payload differs from solved inventory");
                     let local = crate::shared::experts::exl3::local::LocalExperts::from_exl3_weights(
@@ -3520,7 +3518,7 @@ impl Opened {
         tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "Spark expert transport warm");
         let decode_handoff = match &self.experts {
             Some(catalog) => usize::try_from(
-                cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?
+                cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?
                     .decode_handoff_rows(u32::try_from(args.resolved_decode_rows())?),
             )?,
             None => args.resolved_decode_rows(),
@@ -3888,8 +3886,8 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::GlmfEngine<'_
         std::fs::write(dir.join("attention.json"), serde_json::to_vec_pretty(&serde_json::json!({
             "mode": opened.view.mode(), "bundle_fingerprint": opened.view.fingerprint(),
             "config": opened.view.config_name(), "index": opened.view.index_name(),
-            "fp8_recipe": (opened.view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Fp8Compact)
-                .then_some(cuteafd_loader::plan::checkpoint::view::FP8_RECIPE),
+            "fp8_recipe": (opened.view.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Fp8Compact)
+                .then_some(cuteafd_loader_placement::plan::checkpoint::view::FP8_RECIPE),
         }))?)?;
     }
     let Some(golden) = reference.as_ref() else {

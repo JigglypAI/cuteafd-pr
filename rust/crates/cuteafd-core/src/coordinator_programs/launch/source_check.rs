@@ -42,8 +42,8 @@ const ENTRY_POINTS: [(&str, &str, &str, usize); 16] = [
     ("cuteafd-family-glm5-flash/src/families/glm5_flash/mod.rs", "select_launch", "from_manifest_bytes", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_mla_record", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_sparse_mla_precision", 1),
-    ("cuteafd-loader/src/plan/layout/glm5.rs", "select_launch", "from_planner_manifest", 1),
-    ("cuteafd-loader/src/plan/layout/glm5_flash.rs", "layout_with_native", "from_planner_manifest", 1),
+    ("cuteafd-loader-glm5/src/plan/layout/glm5.rs", "select_launch", "from_planner_manifest", 1),
+    ("cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs", "layout_with_native", "from_planner_manifest", 1),
 ];
 /// The method definitions, inside `impl` blocks.
 const METHODS: [(&str, &str, &str, usize); 2] = [
@@ -54,8 +54,8 @@ const METHODS: [(&str, &str, &str, usize); 2] = [
 const PRECISION_CALLS: [(&str, &str, &str, usize); 4] = [
     ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "load", "select_sparse_mla_manifest", 1),
     ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "with_engine", "with_sparse_mla_precision", 1),
-    ("cuteafd-loader/src/plan/layout.rs", "select_card_plans", "select_sparse_mla_manifest", 1),
-    ("cuteafd-loader/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
+    ("cuteafd-loader-plan/src/plan/layout.rs", "select_card_plans", "select_sparse_mla_manifest", 1),
+    ("cuteafd-loader-glm5/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
 ];
 
 const TARGETS: [&str; 6] = [RECORD[0], RECORD[1], PRECISION[0], PRECISION[1], RAW[0], RAW[1]];

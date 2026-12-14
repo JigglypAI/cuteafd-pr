@@ -20,7 +20,7 @@ fn kv_arena_allocates_once_per_device_and_views_retain_the_generation() -> Resul
     }), 3)?;
     for rank in 0..2 {
         library.cuda_set_device(rank)?;
-        let layout = cuteafd_loader::serving_capacity::V4KvLayout::new(&cfg, 1, 1, 2,
+        let layout = cuteafd_loader_deepseek::serving_capacity::V4KvLayout::new(&cfg, 1, 1, 2,
             true, if rank == 0 { 3 } else { 0 }, 128, 3, 64)?;
         let names = layout.views().keys().cloned().collect::<Vec<_>>();
         let arena = KvArena::new(&library, layout)?;
@@ -122,7 +122,7 @@ fn packed_members_keep_singleton_tables_and_disjoint_state() -> Result<()> {
 #[test]
 fn independent_draft_tails_allow_sixteen_short_prompts() -> Result<()> {
     let limits = Limits { rows: 4096, chunk_rows: 4096, max_context: 8192,
-        taps: Some(cuteafd_loader::serving_capacity::deepseek_v4_tap_rows(4096, true)) };
+        taps: Some(cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tap_rows(4096, true)) };
     let segments = prefill_packing::plan_with_tap_rows(&[(300, 200); 16], &limits, TAP_ROWS)?;
     assert_eq!(segments.last().map(|s| (s.tap_offset, s.tap_rows)), Some((15 * TAP_ROWS, TAP_ROWS)));
     assert_eq!(segments.iter().map(|s| s.rows).sum::<usize>(), 3200);
@@ -207,7 +207,7 @@ fn cancellation_stays_member_local_and_exact_unknown_routes_run_alone() -> Resul
 #[test]
 fn aligned_private_metadata_fits_admitted_arenas_for_sixteen_members() -> Result<()> {
     use super::packing::table_fields;
-    use cuteafd_loader::serving_capacity::V4_PACKED_TABLE_EXTRA_ROWS;
+    use cuteafd_loader_deepseek::serving_capacity::V4_PACKED_TABLE_EXTRA_ROWS;
     for width in [1, 29, 31, 64, 127, 200, 256] {
         let rows = 16 * width;
         let storage = rows + V4_PACKED_TABLE_EXTRA_ROWS;

@@ -145,10 +145,10 @@ impl<'a> GlmDrafter<'a> {
         match self { Self::Local(_) => Ok(()), Self::Remote(d) => d.synchronize() }
     }
 
-    pub fn allocation_receipts(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>,
-        prefix: &str) -> Result<Vec<cuteafd_loader::placement::planner::Receipt>> {
+    pub fn allocation_receipts(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
+        prefix: &str) -> Result<Vec<cuteafd_loader_placement::placement::planner::Receipt>> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{Lifetime, Phase};
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Phase};
         let mut receipts = (**self).allocation_receipts(devices, prefix)?;
         // The shared contract covers push: its draft survives later Load work.
         for receipt in &mut receipts {

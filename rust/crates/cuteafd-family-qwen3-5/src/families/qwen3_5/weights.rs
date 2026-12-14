@@ -3,20 +3,20 @@ use crate::shared::memory::{device::{Allocation, Device}, receipts::Inventory, w
 use crate::shared::qwen::weights::WeightReader;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::families::qwen::HybridAttention;
-use cuteafd_loader::{families::qwen3_5::Qwen35Config, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_io::qwen::HybridAttention;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
 #[cfg(test)]
-use cuteafd_loader::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use std::{collections::HashMap, ffi::c_void};
 use cuteafd_core::memory_layout::{arena_class, ArenaTag};
 
 const PREFIX: &str = "model.language_model.";
 
-use cuteafd_loader::families::qwen3_5::weight_layout::{layer_requests, native_operands,
-    validate_native_matrices, Storage};
-pub use cuteafd_loader::families::qwen3_5::weight_layout::{mtp_arena, target_arena, DenseFormat};
+use cuteafd_loader_qwen3_5::{families::qwen3_5::weight_layout::layer_requests, families::qwen3_5::weight_layout::native_operands, families::qwen3_5::weight_layout::validate_native_matrices, families::qwen3_5::weight_layout::Storage};
+pub use cuteafd_loader_qwen3_5::{families::qwen3_5::weight_layout::mtp_arena, families::qwen3_5::weight_layout::target_arena, families::qwen3_5::weight_layout::DenseFormat};
 #[cfg(test)]
-use cuteafd_loader::families::qwen3_5::weight_layout::layer_operands;
+use cuteafd_loader_qwen3_5::families::qwen3_5::weight_layout::layer_operands;
 
 pub struct DenseLayer<'a> {
     pub attention: HybridAttention,
@@ -123,7 +123,7 @@ pub trait DenseWeightReader<'a> {
 impl<'a> DenseWeightReader<'a> for WeightReader<'a> {
     fn dense_native(&self, cfg: &Qwen35Config, norm_dtype: DType, format: DenseFormat,
         allocate: &mut Allocate<'a, '_>) -> Result<DenseWeights<'a>> {
-        cuteafd_loader::placement::families::qwen3_5::NativeWeights::native(self.checkpoint, cfg, norm_dtype)?;
+        cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeWeights::native(self.checkpoint, cfg, norm_dtype)?;
         let norm_name = format!("{PREFIX}norm.weight");
         let head_name = if cfg.tied_embeddings { format!("{PREFIX}embed_tokens.weight") } else { "lm_head.weight".into() };
         let layers = cfg.attention.iter().enumerate().map(|(index, &kind)|
@@ -134,7 +134,7 @@ impl<'a> DenseWeightReader<'a> for WeightReader<'a> {
 
     fn dense_native_placed(&self, cfg: &Qwen35Config, norm_dtype: DType, format: DenseFormat,
         owners: &[u8], devices: &[Device<'a>], arenas: &[ScopeArena<'a>]) -> Result<DenseWeights<'a>> {
-        cuteafd_loader::placement::families::qwen3_5::NativeWeights::native(self.checkpoint, cfg, norm_dtype)?;
+        cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeWeights::native(self.checkpoint, cfg, norm_dtype)?;
         ensure!(owners.len() == cfg.attention.len() && devices.len() == arenas.len(), "dense weight owner geometry");
         let layers = cfg.attention.iter().enumerate().map(|(index, &kind)| {
             let rank = usize::from(owners[index]);
@@ -183,8 +183,9 @@ mod tests {
     use super::*;
 
     fn fixture(format: DenseFormat, tied_embeddings: bool) -> (Checkpoint, Qwen35Config) {
-        use cuteafd_loader::{families::qwen::{GdnGeometry, GdnOutputGate}, plan::checkpoint::CheckpointTensor,
-            SafetensorsTensorMetadata};
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointTensor};
+        use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate};
         let cfg = Qwen35Config { hidden: 128, intermediate: 128, vocab: 128,
             attention: vec![HybridAttention::Gdn, HybridAttention::Full], heads: 1, kv_heads: 1, head_dim: 256,
             gdn: GdnGeometry { key_heads: 1, value_heads: 1, key_dim: 128, value_dim: 128,
@@ -294,8 +295,8 @@ mod tests {
 
     #[test]
     fn native_arena_admission_equals_loaded_target_and_mtp_backings() -> Result<()> {
-        use cuteafd_loader::placement::{families::qwen3_5::{self, DenseFacts, DrafterBytes, NativeBuffers, NativeWeights},
-            planner::{CoordinatorDevices, Lifetime, Operation, Phase, Pin, Request}};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Operation, placement::planner::Phase, placement::planner::Pin, placement::planner::Request};
+        use cuteafd_loader_qwen3_5::{placement::families::qwen3_5, placement::families::qwen3_5::DenseFacts, placement::families::qwen3_5::DrafterBytes, placement::families::qwen3_5::NativeBuffers, placement::families::qwen3_5::NativeWeights};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -323,11 +324,11 @@ mod tests {
             let request = Request { context: 4096.into(), pool: Pin::Exact(4096), onboard: Pin::Auto,
                 prefill: Pin::Auto, operation: Operation::Serving, resident_weight_limit: None,
                 spark_reply_formats: Default::default() };
-            let plan = qwen3_5::admit(request, qwen3_5::forecast_budgets(&cuteafd_loader::placement::ARCH_CONTEXTS[1],
-                96 << 30, 0, cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram)?, DenseFacts { target_pool: None, graph_variant: "fixture".into(), graphs_enabled: true, cfg: &cfg, weights: &weights,
+            let plan = qwen3_5::admit(request, qwen3_5::forecast_budgets(&cuteafd_loader_placement::placement::ARCH_CONTEXTS[1],
+                96 << 30, 0, cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?, DenseFacts { target_pool: None, graph_variant: "fixture".into(), graphs_enabled: true, cfg: &cfg, weights: &weights,
                 target_arena: &target, buffers: &buffers, slots: 1, record_bytes: 1024, drafter: Some(draft),
-                blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
-                serving: None, host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners {
+                blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+                serving: None, host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
                     quota_bytes: 0, chunk_bytes: 0 }, verify_check: false })?;
             device.run(|| -> Result<()> {
                 let reader = WeightReader { library: &library, checkpoint: &checkpoint };
@@ -380,16 +381,16 @@ mod tests {
         let format = if gate.meta.dtype == DType::F8E4M3 { DenseFormat::Fp8 } else { DenseFormat::Bf16 };
         let norm = checkpoint.tensors.iter().find(|t| t.meta.name == format!("{PREFIX}layers.0.linear_attn.norm.weight"))
             .context("missing GDN norm")?.meta.dtype.clone();
-        use cuteafd_loader::placement::{families::qwen3_5::{self, DenseFacts, DrafterBytes, NativeBuffers, NativeWeights},
-            planner::{Lifetime, Operation, Phase, Pin, Request, allocation_granularity_forecast, ALLOCATION_GRANULARITY_GROUP}};
+        use cuteafd_loader_placement::{placement::planner::Lifetime, placement::planner::Operation, placement::planner::Phase, placement::planner::Pin, placement::planner::Request, placement::planner::allocation_granularity_forecast, placement::planner::ALLOCATION_GRANULARITY_GROUP};
+        use cuteafd_loader_qwen3_5::{placement::families::qwen3_5, placement::families::qwen3_5::DenseFacts, placement::families::qwen3_5::DrafterBytes, placement::families::qwen3_5::NativeBuffers, placement::families::qwen3_5::NativeWeights};
         let target = target_arena(&checkpoint, &cfg, norm.clone(), format)?;
         let programs = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
             .context("set CUTEAFD_DEPLOYMENT_TEST_PROGRAMS to installed exports")?;
-        let mut options = cuteafd_loader::plan::PlanOptions {
-            placement: cuteafd_loader::plan::ExpertPlacement::Local,
-            vision: cuteafd_loader::plan::MediaMode::Off, audio: cuteafd_loader::plan::MediaMode::Off,
-            layout: Some(cuteafd_loader::plan::layout::LayoutOptions {
-                rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES], host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), concurrency: 1,
+        let mut options = cuteafd_loader_plan::plan::PlanOptions {
+            placement: cuteafd_loader_plan::plan::ExpertPlacement::Local,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off, audio: cuteafd_loader_plan::plan::MediaMode::Off,
+            layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES], host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), concurrency: 1,
                 state_slots: Some(1), prefix_slots: Some(0), host_cache_bytes: Some(0), native_mtp_layers: 0,
                 pool_tokens: Some(262144), workspace_manifest: Some(programs.into()),
                 dense_qwen_kv: cuteafd_core::GqaRowServingLayout::Bf16, ..Default::default()
@@ -408,7 +409,7 @@ mod tests {
             let snapshot = std::path::Path::new(&draft);
             let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
             let mut requests = DsparkDrafter::arena_requests(snapshot,
-                cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only, 0)?;
+                cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::Bf16Only, 0)?;
             layouts.push(WeightArenaLayout::new("qwen3_5/dspark/gpu0", requests.remove(&0).context("dSpark device")?)?);
             drafts.push(Some(DrafterBytes::block_dspark(snapshot, &config, 1, 142, cfg.max_context,
                 cuteafd_core::GqaPlaneKvLayout::Bf16)?));
@@ -434,11 +435,11 @@ mod tests {
             let request = Request { context: 4096.into(), pool: Pin::Exact(4096), onboard: Pin::Auto,
                 prefill: Pin::Auto, operation: Operation::Serving, resident_weight_limit: None,
                 spark_reply_formats: Default::default() };
-            let plan = qwen3_5::admit(request, qwen3_5::forecast_budgets(&cuteafd_loader::placement::ARCH_CONTEXTS[1],
-                96 << 30, 0, cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram)?, DenseFacts { target_pool: None, graph_variant: "fixture".into(), graphs_enabled: true, cfg: &cfg, weights: &weights,
+            let plan = qwen3_5::admit(request, qwen3_5::forecast_budgets(&cuteafd_loader_placement::placement::ARCH_CONTEXTS[1],
+                96 << 30, 0, cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?, DenseFacts { target_pool: None, graph_variant: "fixture".into(), graphs_enabled: true, cfg: &cfg, weights: &weights,
                 target_arena: &target, buffers: &buffers, slots: 1, record_bytes: 4096, drafter,
-                blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
-                serving: None, host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners {
+                blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+                serving: None, host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners {
                     quota_bytes: 0, chunk_bytes: 0 }, verify_check: false })?;
             assert_eq!(plan.facts.resident_weights.len(), expected.len());
             assert_eq!(plan.facts.allocation_granularity.len(), expected.len());

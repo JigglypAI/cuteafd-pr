@@ -1,0 +1,493 @@
+//! Pure config-driven checkpoint header and derived-FP8 selection policy.
+//!
+//! Mirrors the config-only `Family` hooks (`eager_native_core_headers`,
+//! `eager_expert_header`, `fp8_native_tensor`) without requiring the Layer-3
+//! family registry, so `CheckpointView` and `Checkpoint` operate identically in
+//! Layer-1 crates, isolated family crates, and `cuteafd-transport`.
+//! Verified 1-for-1 against `plan::family::registry()` in `cuteafd-loader`.
+use serde_json::Value;
+
+use super::opt_usize_field;
+use crate::plan::names::indexed;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderFamily {
+    Glm5,
+    Glm5Flash,
+    Qwen4Moe,
+    Step5,
+    Kimi,
+    MuseSpark,
+    Ergo,
+    MistralLarge4,
+    Inkling2,
+    Inkling2Mini,
+    Hy4Flash,
+    Hy4,
+    Ernie55Flash,
+}
+
+fn has_arch(config: &Value, target: &str) -> bool {
+    config
+        .get("architectures")
+        .and_then(Value::as_array)
+        .is_some_and(|archs| archs.iter().any(|a| a.as_str() == Some(target)))
+}
+
+fn model_type(config: &Value) -> Option<&str> {
+    config.get("model_type").and_then(Value::as_str)
+}
+
+pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
+    if has_arch(config, "GlmMoeDsaForCausalLM") {
+        return Some(HeaderFamily::Glm5);
+    }
+    if has_arch(config, "Glm5NextForConditionalGeneration") {
+        return Some(HeaderFamily::Glm5Flash);
+    }
+    if has_arch(config, "Qwen4MoeForConditionalGeneration") {
+        return Some(HeaderFamily::Qwen4Moe);
+    }
+    if has_arch(config, "Step5ForConditionalGeneration")
+        || has_arch(config, "Step5ForCausalLM")
+        || matches!(model_type(config), Some("step5_vl" | "step5"))
+    {
+        return Some(HeaderFamily::Step5);
+    }
+    if has_arch(config, "KimiK3ForConditionalGeneration")
+        || has_arch(config, "KimiK31ForConditionalGeneration")
+        || matches!(model_type(config), Some("kimi_k3" | "kimi_k31"))
+    {
+        return Some(HeaderFamily::Kimi);
+    }
+    if config["model_type"] == "muse_spark"
+        || config["text_config"]["model_type"] == "muse_spark_text"
+        || has_arch(config, "MuseSparkForConditionalGeneration")
+    {
+        return Some(HeaderFamily::MuseSpark);
+    }
+    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    if text["model_type"] == "ergo"
+        || config["model_type"] == "ergo"
+        || has_arch(config, "ErgoForCausalLM")
+    {
+        return Some(HeaderFamily::Ergo);
+    }
+    if has_arch(config, "MistralLarge4ForConditionalGeneration")
+        || model_type(config) == Some("mistral_large4")
+    {
+        return Some(HeaderFamily::MistralLarge4);
+    }
+    if has_arch(config, "Inkling2ForConditionalGeneration")
+        || model_type(config) == Some("inkling2")
+    {
+        return Some(HeaderFamily::Inkling2);
+    }
+    if has_arch(config, "Inkling2LoopForConditionalGeneration")
+        || model_type(config) == Some("inkling2_loop")
+    {
+        return Some(HeaderFamily::Inkling2Mini);
+    }
+    if has_arch(config, "HYV4FlashForConditionalGeneration")
+        || model_type(config) == Some("hy_v4_flash")
+    {
+        return Some(HeaderFamily::Hy4Flash);
+    }
+    if has_arch(config, "HYV4VLForConditionalGeneration")
+        || model_type(config) == Some("hy_v4_vl")
+    {
+        return Some(HeaderFamily::Hy4);
+    }
+    if model_type(config) == Some("ernie5_5_moe")
+        || has_arch(config, "Ernie5_5_MoeForCausalLM")
+    {
+        return Some(HeaderFamily::Ernie55Flash);
+    }
+    None
+}
+
+pub fn eager_native_core_headers(config: &Value) -> bool {
+    matches!(
+        detect_header_family(config),
+        Some(
+            HeaderFamily::Glm5
+                | HeaderFamily::Glm5Flash
+                | HeaderFamily::Kimi
+                | HeaderFamily::MuseSpark
+                | HeaderFamily::Ergo
+                | HeaderFamily::MistralLarge4
+                | HeaderFamily::Hy4Flash
+                | HeaderFamily::Hy4
+                | HeaderFamily::Ernie55Flash
+        )
+    )
+}
+
+pub fn eager_expert_header(config: &Value, name: &str) -> bool {
+    match detect_header_family(config) {
+        Some(HeaderFamily::Inkling2) => {
+            let Some(tail) = name.strip_prefix("model.llm.layers.") else {
+                return false;
+            };
+            let Some((layer, tail)) = tail.split_once(".mlp.experts.") else {
+                return false;
+            };
+            layer.parse::<usize>().is_ok()
+                && matches!(
+                    tail,
+                    "w13_weight"
+                        | "w2_weight"
+                        | "0.gate_proj.trellis"
+                        | "0.up_proj.trellis"
+                        | "0.down_proj.trellis"
+                )
+        }
+        Some(HeaderFamily::Inkling2Mini) => {
+            let Some(tail) = name.strip_prefix("model.llm.layers.") else {
+                return false;
+            };
+            let Some((layer, tail)) = tail.split_once(".mlp.experts.") else {
+                return false;
+            };
+            layer.parse::<usize>().is_ok() && matches!(tail, "w13_weight" | "w2_weight")
+        }
+        Some(HeaderFamily::Hy4Flash) => {
+            let Some(tail) = name.strip_prefix("model.layers.") else {
+                return false;
+            };
+            let Some((layer, tail)) = tail.split_once(".mlp.experts.") else {
+                return false;
+            };
+            layer.parse::<usize>().is_ok()
+                && matches!(
+                    tail,
+                    "0.gate_proj.trellis"
+                        | "0.gate_proj.mul1"
+                        | "0.gate_proj.weight"
+                        | "0.up_proj.trellis"
+                        | "0.down_proj.trellis"
+                )
+        }
+        Some(HeaderFamily::Hy4) => {
+            let Some(tail) = name.strip_prefix("model.layers.") else {
+                return false;
+            };
+            let Some((layer, tail)) = tail.split_once(".mlp.experts.") else {
+                return false;
+            };
+            layer.parse::<usize>().is_ok()
+                && matches!(
+                    tail,
+                    "0.gate_proj.trellis"
+                        | "0.gate_proj.mul1"
+                        | "0.gate_proj.weight"
+                        | "0.up_proj.trellis"
+                        | "0.down_proj.trellis"
+                        | "gate_up_proj"
+                        | "down_proj"
+                )
+        }
+        Some(HeaderFamily::Ernie55Flash) => {
+            let Some((_, tail)) = indexed(name, "model.layers.") else {
+                return false;
+            };
+            matches!(
+                tail.strip_prefix("block_sparse_moe.experts.0."),
+                Some("w1.trellis" | "w1.mul1")
+            )
+        }
+        _ => false,
+    }
+}
+
+pub fn fp8_native_tensor(config: &Value, name: &str) -> bool {
+    match detect_header_family(config) {
+        Some(HeaderFamily::Glm5) => {
+            let text = config.get("text_config").unwrap_or(config);
+            let Some(first) = opt_usize_field(text, "num_hidden_layers") else {
+                return false;
+            };
+            let Some(count) = opt_usize_field(text, "num_nextn_predict_layers") else {
+                return false;
+            };
+            let Some(end) = first.checked_add(count) else {
+                return false;
+            };
+            indexed(name, "model.layers.").is_some_and(|(layer, _)| (first..end).contains(&layer))
+        }
+        Some(HeaderFamily::Glm5Flash) => {
+            let text = config.get("text_config").unwrap_or(config);
+            let Some(first) = opt_usize_field(text, "num_hidden_layers") else {
+                return false;
+            };
+            let Some(count) = opt_usize_field(text, "num_nextn_predict_layers") else {
+                return false;
+            };
+            let Some(end) = first.checked_add(count) else {
+                return false;
+            };
+            indexed(name, "model.language_model.layers.")
+                .is_some_and(|(layer, _)| (first..end).contains(&layer))
+        }
+        Some(HeaderFamily::Hy4Flash | HeaderFamily::Hy4) => {
+            let Some(layers) = config
+                .get("dfly_num_hidden_layers")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+            else {
+                return false;
+            };
+            layers > 0
+                && indexed(name, "model.dfly_layers.")
+                    .is_some_and(|(layer, _)| (0..layers).contains(&layer))
+        }
+        Some(HeaderFamily::Ernie55Flash) => name.starts_with("model.mtp."),
+        Some(HeaderFamily::Qwen4Moe) => matches!(
+            name,
+            "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj"
+        ),
+        // Step5 has fp8_mtp_core_qualified() == true, so fp8_native_tensor returns false.
+        _ => false,
+    }
+}
+
+/// LM head tensor stems for every recognized model family (matching `Component::LmHead`
+/// in `Family::classify`), returning `None` for unrecognized architectures so callers fail closed.
+pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
+    if has_arch(config, "DeepseekV4ForCausalLM") || has_arch(config, "DeepseekV41ForCausalLM") {
+        return Some(&["head"]);
+    }
+    if has_arch(config, "GlmMoeDsaForCausalLM")
+        || has_arch(config, "Glm5NextForConditionalGeneration")
+        || has_arch(config, "MiMoV2FlashForCausalLM")
+        || has_arch(config, "MiMoV2ForCausalLM")
+        || has_arch(config, "MiMoV2ProForCausalLM")
+        || has_arch(config, "Qwen4ExpForConditionalGeneration")
+        || has_arch(config, "Qwen4ExpForCausalLM")
+        || has_arch(config, "Qwen4MoeForConditionalGeneration")
+        || has_arch(config, "Qwen3_5ForConditionalGeneration")
+        || model_type(config) == Some("qwen3_5")
+        || has_arch(config, "Lfm3ForCausalLM")
+        || model_type(config) == Some("lfm3")
+        || has_arch(config, "Step5ForConditionalGeneration")
+        || has_arch(config, "Step5ForCausalLM")
+        || matches!(model_type(config), Some("step5_vl" | "step5"))
+        || config["model_type"] == "muse_spark"
+        || config["text_config"]["model_type"] == "muse_spark_text"
+        || has_arch(config, "MuseSparkForConditionalGeneration")
+        || has_arch(config, "HYV4FlashForConditionalGeneration")
+        || model_type(config) == Some("hy_v4_flash")
+        || has_arch(config, "HYV4VLForConditionalGeneration")
+        || model_type(config) == Some("hy_v4_vl")
+        || model_type(config) == Some("bailing_moe_v2_5")
+    {
+        return Some(&["lm_head"]);
+    }
+    if model_type(config) == Some("ernie5_5_moe") || has_arch(config, "Ernie5_5_MoeForCausalLM") {
+        return Some(&["lm_head", "model.lm_head"]);
+    }
+    if has_arch(config, "KimiK3ForConditionalGeneration")
+        || has_arch(config, "KimiK31ForConditionalGeneration")
+        || matches!(model_type(config), Some("kimi_k3" | "kimi_k31"))
+        || has_arch(config, "MiniMaxM3SparseForConditionalGeneration")
+        || (model_type(config) == Some("minimax_m3_vl") && config.get("vision_config").is_some())
+    {
+        return Some(&["language_model.lm_head"]);
+    }
+    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    if text["model_type"] == "ergo"
+        || config["model_type"] == "ergo"
+        || has_arch(config, "ErgoForCausalLM")
+        || has_arch(config, "MistralLarge4ForConditionalGeneration")
+        || model_type(config) == Some("mistral_large4")
+    {
+        return Some(&["output"]);
+    }
+    if has_arch(config, "Inkling2ForConditionalGeneration")
+        || model_type(config) == Some("inkling2")
+        || has_arch(config, "Inkling2LoopForConditionalGeneration")
+        || model_type(config) == Some("inkling2_loop")
+    {
+        return Some(&["model.llm.unembed"]);
+    }
+    if has_arch(config, "DFlash2DraftModel")
+        || config.get("speculators_model_type").and_then(Value::as_str) == Some("dspark")
+        || has_arch(config, "DSparkDraftModel")
+        || has_arch(config, "Qwen3DSparkModel")
+    {
+        return Some(&[]);
+    }
+    None
+}
+
+/// Family ID matching `plan::family::detect(checkpoint).map(|f| f.id())`, computed
+/// purely from `config.json` without depending on Layer-3 `REGISTRY`.
+pub fn detect_family_id(config: &Value) -> Option<&'static str> {
+    if has_arch(config, "DeepseekV41ForCausalLM") { return Some("deepseek_v41"); }
+    if has_arch(config, "DeepseekV4ForCausalLM") { return Some("deepseek_v4"); }
+    if has_arch(config, "GlmMoeDsaForCausalLM") { return Some("glm5"); }
+    if has_arch(config, "Glm5NextForConditionalGeneration") { return Some("glm5_flash"); }
+    if has_arch(config, "MiMoV2FlashForCausalLM")
+        || has_arch(config, "MiMoV2ForCausalLM")
+        || has_arch(config, "MiMoV2ProForCausalLM")
+    {
+        return Some("mimo_v2");
+    }
+    if has_arch(config, "Qwen4ExpForConditionalGeneration")
+        || has_arch(config, "Qwen4ExpForCausalLM")
+    {
+        return Some("qwen4");
+    }
+    if has_arch(config, "Qwen4MoeForConditionalGeneration") { return Some("qwen4_moe"); }
+    if has_arch(config, "Qwen3_5ForConditionalGeneration") || model_type(config) == Some("qwen3_5") {
+        return Some("qwen3_5");
+    }
+    if model_type(config) == Some("lfm3") || has_arch(config, "Lfm3ForCausalLM") {
+        return Some("lfm3");
+    }
+    if has_arch(config, "Step5ForConditionalGeneration")
+        || has_arch(config, "Step5ForCausalLM")
+        || matches!(model_type(config), Some("step5_vl" | "step5"))
+    {
+        return Some("step5");
+    }
+    if has_arch(config, "KimiK3ForConditionalGeneration")
+        || has_arch(config, "KimiK31ForConditionalGeneration")
+        || matches!(model_type(config), Some("kimi_k3" | "kimi_k31"))
+    {
+        return Some("kimi_k3");
+    }
+    if config["model_type"] == "muse_spark"
+        || config["text_config"]["model_type"] == "muse_spark_text"
+        || has_arch(config, "MuseSparkForConditionalGeneration")
+    {
+        return Some("muse_spark");
+    }
+    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    if text["model_type"] == "ergo"
+        || config["model_type"] == "ergo"
+        || has_arch(config, "ErgoForCausalLM")
+    {
+        return Some("ergo");
+    }
+    if has_arch(config, "MistralLarge4ForConditionalGeneration")
+        || model_type(config) == Some("mistral_large4")
+    {
+        return Some("mistral_large4");
+    }
+    if has_arch(config, "MiniMaxM3SparseForConditionalGeneration")
+        || (model_type(config) == Some("minimax_m3_vl") && config.get("vision_config").is_some())
+    {
+        return Some("minimax_m3");
+    }
+    if has_arch(config, "Inkling2ForConditionalGeneration") || model_type(config) == Some("inkling2") {
+        return Some("inkling2");
+    }
+    if has_arch(config, "Inkling2LoopForConditionalGeneration")
+        || model_type(config) == Some("inkling2_loop")
+    {
+        return Some("inkling2_mini");
+    }
+    if has_arch(config, "HYV4FlashForConditionalGeneration")
+        || model_type(config) == Some("hy_v4_flash")
+    {
+        return Some("hy4_flash");
+    }
+    if has_arch(config, "HYV4VLForConditionalGeneration") || model_type(config) == Some("hy_v4_vl") {
+        return Some("hy4");
+    }
+    if model_type(config) == Some("ernie5_5_moe") || has_arch(config, "Ernie5_5_MoeForCausalLM") {
+        return Some("ernie55_flash");
+    }
+    if model_type(config) == Some("bailing_moe_v2_5") {
+        return Some("ling3");
+    }
+    if has_arch(config, "DFlash2DraftModel") { return Some("dflash2"); }
+    if config.get("speculators_model_type").and_then(Value::as_str) == Some("dspark")
+        || has_arch(config, "DSparkDraftModel")
+        || has_arch(config, "Qwen3DSparkModel")
+    {
+        return Some("dspark");
+    }
+    None
+}
+
+/// Per-layer routed-expert FFN activations derived purely from `checkpoint.config`,
+/// matching the family config parsers without depending on Layer-2 family crates.
+pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<Vec<cuteafd_core::FfnActivation>> {
+    use anyhow::{ensure, Context};
+    use cuteafd_core::FfnActivation;
+    let family = detect_family_id(&checkpoint.config);
+    let text = checkpoint.config.get("text_config").filter(|v| v.is_object()).unwrap_or(&checkpoint.config);
+    match family {
+        Some("ling3") => {
+            let layers = text["num_hidden_layers"].as_u64().context("Ling-3.2-flash lacks num_hidden_layers")? as usize;
+            let first_dense = text.get("first_k_dense_replace").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let routed = text["expert_swiglu_limit_list"].as_array().context("Ling-3.2-flash lacks expert_swiglu_limit_list")?;
+            let shared = text["share_expert_swiglu_limit_list"].as_array().context("Ling-3.2-flash lacks share_expert_swiglu_limit_list")?;
+            ensure!(routed.len() == layers && shared.len() == layers, "Ling-3.2-flash swiglu_limit_list length mismatch");
+            let mtp = checkpoint.contains_tensor(&format!("model.layers.{layers}.eh_proj.weight"));
+            let mut out = Vec::with_capacity(layers + usize::from(mtp));
+            for layer in 0..layers + usize::from(mtp) {
+                let is_shared = layer < first_dense;
+                let list = if is_shared { shared } else { routed };
+                let limit = list.get(layer).and_then(Value::as_f64).filter(|&v| v > 0.0).map(|v| v as f32);
+                out.push(match limit {
+                    Some(limit) => FfnActivation::SiluPostClampFp32Product { limit },
+                    None if is_shared => FfnActivation::SiluBf16Product { limit: None },
+                    None => FfnActivation::SiluFp32Once,
+                });
+            }
+            Ok(out)
+        }
+        Some("step5") => {
+            let layers = text["num_hidden_layers"].as_u64().context("Step-5 requires num_hidden_layers")? as usize;
+            let mtp = text["num_nextn_predict_layers"].as_u64().context("missing num_nextn_predict_layers")? as usize;
+            let total = layers + mtp;
+            let arr = text["swiglu_limits"].as_array().context("Step-5 requires swiglu_limits")?;
+            ensure!(arr.len() == total, "Step-5 swiglu_limits length mismatch");
+            arr.iter().map(|v| {
+                let limit = v.as_f64().context("invalid SwiGLU limit")? as f32;
+                FfnActivation::SiluPostClampFp32Product { limit }.validate().map_err(anyhow::Error::msg)
+            }).collect()
+        }
+        Some("minimax_m3") => {
+            let layers = text["num_hidden_layers"].as_u64().context("MiniMax M3 lacks num_hidden_layers")? as usize;
+            let alpha = text["swiglu_alpha"].as_f64().filter(|x| x.is_finite() && *x > 0.0).context("MiniMax M3 swiglu_alpha")? as f32;
+            let limit = text["swiglu_limit"].as_f64().filter(|x| x.is_finite() && *x > 0.0).context("MiniMax M3 swiglu_limit")? as f32;
+            Ok(vec![FfnActivation::SwigluOai { alpha, beta: 1.0, limit }; layers])
+        }
+        Some("inkling2" | "inkling2_mini") => {
+            let layers = text["num_hidden_layers"].as_u64().context("Inkling2 lacks num_hidden_layers")? as usize;
+            let beta = text["mlp_gate_softcap"].as_f64().filter(|x| x.is_finite()).context("Inkling2 mlp_gate_softcap")? as f32;
+            let linear_beta = text["mlp_up_softcap"].as_f64().filter(|x| x.is_finite()).context("Inkling2 mlp_up_softcap")? as f32;
+            Ok(vec![FfnActivation::Situ { beta, linear_beta: Some(linear_beta) }; layers])
+        }
+        Some("ergo") => {
+            let layers = text["num_hidden_layers"].as_u64().context("Ergo lacks num_hidden_layers")? as usize;
+            Ok(vec![FfnActivation::Relu2; layers])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// External-drafter GLMs never own the original view's native MTP core.
+pub fn is_unused_glm_mtp_tensor(config: &Value, name: &str) -> bool {
+    if !matches!(
+        detect_header_family(config),
+        Some(HeaderFamily::Glm5 | HeaderFamily::Glm5Flash)
+    ) {
+        return false;
+    }
+    let text = config.get("text_config").unwrap_or(config);
+    let Some(layers) = text["num_hidden_layers"].as_u64().map(|n| n as usize) else {
+        return false;
+    };
+    let Some(stripped) = name
+        .strip_prefix("model.language_model.")
+        .or_else(|| name.strip_prefix("model."))
+    else {
+        return false;
+    };
+    indexed(stripped, "layers.").is_some_and(|(layer, _)| layer >= layers)
+}

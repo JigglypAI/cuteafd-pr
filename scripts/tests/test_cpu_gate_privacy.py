@@ -1243,7 +1243,7 @@ def test_with_subtests(subtests):
 # ---- Launch scripts started by Rust tests (settings only; this is not a launcher sandbox) ----
 LIVE_ROOT_SETTINGS = ('CUTEAFD_BUILD_ROOT', 'CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES', 'PEERSWARM_ROOT',
                       'PEERSWARM_STATE_DIR', 'PEERSWARM_BIN')
-PROCESS_HELPERS = 'rust/crates/cuteafd-loader/src/plan/testing/process.rs'
+PROCESS_HELPERS = 'rust/crates/cuteafd-loader-placement/src/plan/testing/process.rs'
 
 
 def test_rust_tests_start_launchers_only_through_the_helpers():
@@ -1255,7 +1255,13 @@ def test_rust_tests_start_launchers_only_through_the_helpers():
         + '\n'
         + (ROOT / 'rust/crates/cuteafd-daemon/src/shared/spark_topology/tests.rs').read_text()
     )
-    testing = (ROOT / 'rust/crates/cuteafd-loader/src/plan/testing.rs').read_text()
+    testing = (
+        (ROOT / 'rust/crates/cuteafd-loader-plan/src/plan/testing.rs').read_text()
+        + '\n'
+        + (ROOT / 'rust/crates/cuteafd-loader-placement/src/plan/testing.rs').read_text()
+        + '\n'
+        + (ROOT / 'rust/crates/cuteafd-loader/src/plan/testing.rs').read_text()
+    )
     # Every process of these tests starts through test_process(); every one that imports the launch helper
     # also gets a private HOME and TMPDIR.
     for name, source in (('budget_cli.rs', budget), ('spark_topology.rs', topology), ('testing.rs', testing)):

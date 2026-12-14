@@ -2,8 +2,9 @@
 //! scheduler takes the joined first-request sample after request retirement.
 use crate::shared::{console, inventory::RuntimeInventory};
 use anyhow::{Result, ensure};
-use cuteafd_loader::placement::{families::ergo::AdmittedErgo, graph_reserve::Resolved};
-use cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan;
+use cuteafd_loader_ergo::placement::families::ergo::AdmittedErgo;
+use cuteafd_loader_placement::placement::graph_reserve::Resolved;
+use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
 use std::path::{Path, PathBuf};
 
 pub fn publish_inputs(
@@ -27,7 +28,7 @@ pub fn publish_inputs(
     // Shared planner emits alias-free growth owners, device breakdowns and
     // KV geometry from the allocating plan. Without these rows the existing
     // Ready/First reconciler has provenance but nothing to join it to.
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "ergo");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "ergo");
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version":1,"family":"ergo","source_commit":cuteafd_core::build_identity().commit(),"source_dirty":cuteafd_core::build_identity().dirty(),
@@ -117,19 +118,14 @@ mod tests {
     #[test]
     fn ready_bound_enforcement_fails_closed_when_observed_or_tracked_exceeds_fit() -> Result<()> {
         use cuteafd_core::spark_reply::SparkReplyFormats;
-        use cuteafd_loader::{
-            families::ergo::{ErgoConfig, cache::ErgoCacheLayout, core::CoreInventory, weight_layout},
-            placement::{
-                self, Onboard, PoolFacts, PoolMemory, ResidentWeights, families::ergo as fit,
-                planner::{Context, EmbeddingHome, Operation, Phase, PrefillShape},
-            },
-            plan::{PlanInput, testing},
-            serving_capacity::prefill_waves::PrefillPlan,
-        };
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::core::CoreInventory, families::ergo::weight_layout, placement::families::ergo as fit};
+        use cuteafd_loader_placement::{placement, placement::Onboard, placement::PoolFacts, placement::PoolMemory, placement::ResidentWeights, placement::planner::Context, placement::planner::EmbeddingHome, placement::planner::Operation, placement::planner::Phase, placement::planner::PrefillShape, serving_capacity::prefill_waves::PrefillPlan};
+        use cuteafd_loader_plan::plan::PlanInput;
         const GIB: u64 = 1 << 30;
         let dir = tempfile::tempdir()?;
         testing::write_ergo_mxfp4_snapshot(dir.path());
-        let input = PlanInput::open(dir.path())?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), cuteafd_loader_ergo::FAMILIES)?;
         let cp = input.checkpoint();
         let cfg = ErgoConfig::from_hf(&cp.config)?;
         let core = CoreInventory::from_checkpoint(&cfg, cp)?;
@@ -184,7 +180,7 @@ mod tests {
             host: fit::HostInput {
                 total: 512 * GIB,
                 available: 512 * GIB,
-                reserve: cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR,
+                reserve: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
                 prefix_bytes: Some(0),
                 prefix_entries: 0,
                 device_sampling: true,

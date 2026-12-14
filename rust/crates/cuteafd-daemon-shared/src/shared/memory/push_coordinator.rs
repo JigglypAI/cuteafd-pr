@@ -5,8 +5,7 @@
 //! whole group commits; failures drain every unpublished owner before startup fails.
 use super::{weight_arena::ArenaLayout, weight_validation::ValidationLayout};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{push_load::builder::{Builder, CheckedPlan, Destination}, OfficialV41Catalog, V41Exl3Layer,
-    V41Exl3Residency};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 
 /// One coordinator GPU's admitted expert layers, laid out as today's mount
 /// arenas, one region per layer: EXL3 residencies of TP2 halves or of whole
@@ -15,9 +14,9 @@ use cuteafd_loader::{push_load::builder::{Builder, CheckedPlan, Destination}, Of
 pub struct CoordinatorExpertPlan {
     pub residencies: Vec<V41Exl3Residency>,
     pub pmul1x: Option<(super::push_pmul1x::RankPlan,cuteafd_ffi::pmul1x::RolePrograms)>,
-    pub exlr8: Vec<cuteafd_loader::plan::exlr8::residency::Residency>,
+    pub exlr8: Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>,
     /// Native planes per layer (empty for EXL3).
-    pub native: Vec<cuteafd_loader::push_load::native::NativePlanes>,
+    pub native: Vec<cuteafd_loader_placement::push_load::native::NativePlanes>,
     pub native_layers: Vec<crate::shared::experts::layer::ExpertLayer>,
     pub fp8: Option<super::push_fp8::RankPlan>,
     pub layers: Vec<usize>,
@@ -32,8 +31,8 @@ pub struct CoordinatorExpertPlan {
 
 /// One Qwen4 MoE coordinator rank set and the checkpoint its entries are read from.
 pub struct Qwen4MoeSet {
-    pub sources: std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>,
-    pub arena: cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena,
+    pub sources: std::sync::Arc<cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources>,
+    pub arena: cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::ExpertArena,
 }
 
 impl CoordinatorExpertPlan {
@@ -171,7 +170,7 @@ impl CoordinatorExpertPlan {
             };
             let width = if nvfp4 { catalog.nvfp4_expert_staging(selection.expert(0))?.intermediate_size() }
                 else { catalog.expert_staging(selection.expert(0))?.intermediate_size() };
-            cuteafd_loader::push_load::native::NativePlanes::with_scale_codes(catalog.routed_experts().hidden,
+            cuteafd_loader_placement::push_load::native::NativePlanes::with_scale_codes(catalog.routed_experts().hidden,
                 width, width.div_ceil(128) * 128, experts, nvfp4, !nvfp4 && catalog.mxfp4_scale_codes())
         }).collect::<Result<Vec<_>>>()?;
         let layout = ArenaLayout::new(native.iter().map(|p| p.bytes), admitted)?;

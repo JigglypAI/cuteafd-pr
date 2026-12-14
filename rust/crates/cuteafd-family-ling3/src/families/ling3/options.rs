@@ -8,13 +8,11 @@
 use crate::shared::{decode_graph::DecodeGraphBuckets, prefix::{PrefixArgs, Toggle}};
 use super::rope::{Rope, Yarn};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::{
-    families::ling3::{cache::{self, KdaState}, Ling3Config},
-    plan::{decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting}, families::ling3::{prefill_limits, LING3}, PlanError},
-    serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides, PrefillPlan},
-};
+use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::cache::KdaState, families::ling3::Ling3Config, plan::families::ling3::prefill_limits, plan::families::ling3::LING3};
+use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillError, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
+use cuteafd_loader_plan::{plan::decode_rows, plan::decode_rows::DecodeRowsRequest, plan::decode_rows::DecodeRowsSetting, plan::PlanError};
 
-pub use cuteafd_loader::plan::families::ling3::MAX_PREFILL_WAVES as MAX_WAVES;
+pub use cuteafd_loader_ling3::plan::families::ling3::MAX_PREFILL_WAVES as MAX_WAVES;
 /// YaRN scaling factor of the long-context option (HF `rope_scaling.factor`).
 pub const YARN_FACTOR: u64 = 4;
 

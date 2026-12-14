@@ -1,10 +1,7 @@
 //! Inspect Qwen4-35B-A3B-FP8 without loading tensor payloads or opening any device.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8;
-use cuteafd_loader::placement::families::qwen4::moe_experts::{
-    programs::{OfflinePrograms, SlotWorkspace},
-    ExpertHome, PACKAGE,
-};
+use cuteafd_loader_qwen4::families::qwen4::moe_fp8::Qwen4MoeFp8;
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::programs::OfflinePrograms, placement::families::qwen4::moe_experts::programs::SlotWorkspace, placement::families::qwen4::moe_experts::ExpertHome, placement::families::qwen4::moe_experts::PACKAGE};
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);

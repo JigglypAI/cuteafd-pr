@@ -5,7 +5,7 @@
 //!   `RowCache` local landing MR lifecycle.
 //! - Post-load 1,024-row per-column byte-exact spot-check (`spot_check_spark_engram`) over
 //!   `REMOTE_READ`-only `ENGRAM_SERVING` MRs, followed by `MappedTable::drop_cached`.
-//! - Runtime [`RemoteEngramLayerReader`] implementing [`cuteafd_loader::SparkEngramReader`],
+//! - Runtime [`RemoteEngramLayerReader`] implementing [`cuteafd_loader_placement::SparkEngramReader`],
 //!   landing cached rows directly into `RowCache` slots under [`DmaHold`], uncached rows into
 //!   the per-lane registered scratch pool, and failing over cleanly on `#408` rank death.
 
@@ -17,9 +17,9 @@ use cuteafd_core::remote_arena::{
     EngramColumnMap, RemoteArenaContractError, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
 };
 use cuteafd_ffi::remote_arena::{RemoteArenaAccess, RemoteArenaOpcode};
-use cuteafd_loader::formats::mapped_table::row_cache::{DmaHold, RowCache};
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::{EngramTable, SparkEngramRead, SparkEngramReader};
+use cuteafd_loader_io::{formats::mapped_table::row_cache::DmaHold, formats::mapped_table::row_cache::RowCache};
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_placement::{EngramTable, SparkEngramRead, SparkEngramReader};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -563,7 +563,7 @@ struct CombinedLandingHold {
 }
 
 /// Runtime Spark RemoteArena reader for one Engram layer (`layer 0` or `layer 1`),
-/// implementing [`cuteafd_loader::SparkEngramReader`] (RFC #425 R2 §§ 3, 4c).
+/// implementing [`cuteafd_loader_placement::SparkEngramReader`] (RFC #425 R2 §§ 3, 4c).
 pub struct RemoteEngramLayerReader<B: RemoteArenaBackend + 'static> {
     layer: usize,
     column_map: Arc<EngramColumnMap>,
@@ -1078,8 +1078,9 @@ mod tests {
     const TEST_WC_REM_ACCESS_ERR: u32 = 10;
     const TEST_WC_REM_OP_ERR: u32 = 11;
     use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
-    use cuteafd_loader::formats::mapped_table::row_cache::{Lookup, RowClass};
-    use cuteafd_loader::{EngramBatchStaging, EngramLookahead, MappedTable, RowFormat, TableUnitPlan};
+    use cuteafd_loader_io::{formats::mapped_table::row_cache::Lookup, formats::mapped_table::row_cache::RowClass};
+    use cuteafd_loader_io::{MappedTable, RowFormat, TableUnitPlan};
+    use cuteafd_loader_placement::{EngramBatchStaging, EngramLookahead};
     use std::collections::BTreeMap;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::AtomicUsize;
@@ -1637,7 +1638,7 @@ Committed_AS:     1000000 kB\n"
         (files, [t0, t1], column_map)
     }
 
-    use cuteafd_loader::EngramEncoding;
+    use cuteafd_loader_placement::EngramEncoding;
 
     fn setup_prepopulated_spark_arenas(
         tables: &[&EngramTable],
@@ -1647,7 +1648,7 @@ Committed_AS:     1000000 kB\n"
         let grant = column_map.per_rank_grant();
         let sources: Vec<_> = tables
             .iter()
-            .map(|table| cuteafd_loader::push_load::builder::EngramLayerSource::from_engram_table(table))
+            .map(|table| cuteafd_loader_placement::push_load::builder::EngramLayerSource::from_engram_table(table))
             .collect();
         let staged: Vec<_> = (0..column_map.num_ranks())
             .map(|rank| {
@@ -1657,7 +1658,7 @@ Committed_AS:     1000000 kB\n"
                     &TestThpSystem,
                 )
                 .expect("test prepopulated Engram ThpHostArena");
-                cuteafd_loader::push_load::builder::load_rank_engram_from_local_mount(
+                cuteafd_loader_placement::push_load::builder::load_rank_engram_from_local_mount(
                     arena.as_mut_slice(),
                     column_map,
                     &sources,
@@ -3004,7 +3005,7 @@ Committed_AS:     1000000 kB\n"
 
     /// Regression test for Review #1233 [IMPORTANT #6]:
     /// Exercises the exact production `EngramPipeline` Spark table wiring
-    /// (`cuteafd_loader::configure_engram_tables_with_placement`) over BOTH official-sized sparse
+    /// (`cuteafd_loader_placement::configure_engram_tables_with_placement`) over BOTH official-sized sparse
     /// layers, proving:
     /// (a) Strict 2 MiB THP `RowCache`s are installed BEFORE the reader factory runs, real
     ///     `RemoteEngramLayerReader`s register `tables[i].cache()`, and RDMA READ bytes land into
@@ -3180,8 +3181,8 @@ Committed_AS:     1000000 kB\n"
                 .collect()
         };
 
-        let shape = cuteafd_loader::EngramStagingShape::new(64, 1, 1).unwrap();
-        let placement = cuteafd_loader::formats::mapped_preload::MappedPlacement::resolve(4, 2, 0, 0, 0);
+        let shape = cuteafd_loader_placement::EngramStagingShape::new(64, 1, 1).unwrap();
+        let placement = cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(4, 2, 0, 0, 0);
         let decision = cuteafd_core::remote_arena::EngramPlacementDecision {
             requested: cuteafd_core::remote_arena::EngramPlacementMode::Spark,
             resolved: cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark,
@@ -3200,7 +3201,7 @@ Committed_AS:     1000000 kB\n"
         let map_ok = Arc::clone(&column_map);
         let rkeys_ok = rkeys.clone();
         let scratch_ok = Arc::clone(&scratch_pool);
-        let (wired_tables, _) = cuteafd_loader::configure_engram_tables_with_placement(
+        let (wired_tables, _) = cuteafd_loader_placement::configure_engram_tables_with_placement(
             open_tables(),
             shape,
             placement.clone(),
@@ -3265,12 +3266,12 @@ Committed_AS:     1000000 kB\n"
         let foreign_cache = RowCache::new(
             ENGRAM_FP8_ROW_BYTES,
             [64, 32],
-            Arc::new(cuteafd_loader::TableStats::default()),
+            Arc::new(cuteafd_loader_io::TableStats::default()),
         )
         .unwrap();
         let reg_bad = Arc::clone(&local_reg);
         let rkeys_bad = rkeys.clone();
-        let err = cuteafd_loader::configure_engram_tables_with_placement(
+        let err = cuteafd_loader_placement::configure_engram_tables_with_placement(
             open_tables(),
             shape,
             placement,

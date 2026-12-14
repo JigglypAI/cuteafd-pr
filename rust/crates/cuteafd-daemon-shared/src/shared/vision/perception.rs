@@ -1,11 +1,11 @@
 //! Header-only PE packing. Runtime dispatch stays gated until encoder oracles pass.
 use super::*;
 use cuteafd_ffi::vision::PerceptionSpec;
-use cuteafd_loader::media::perception_vision::{PerceptionGeometry, PerceptionKind};
+use cuteafd_loader_io::{media::perception_vision::PerceptionGeometry, media::perception_vision::PerceptionKind};
 
 impl TowerSpec {
     pub fn perception(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
+        let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let g = PerceptionGeometry::from_config(&cfg).map_err(VisionError::Unsupported)?;
         if !(1..=4096).contains(&max_tokens) {
             return Err(VisionError::Unsupported(
@@ -266,7 +266,7 @@ mod tests {
         for inkling in [true, false] {
             let directory = sparse_snapshot(inkling);
             let cfg =
-                cuteafd_loader::read_json_file(&directory.path().join("config.json")).unwrap();
+                cuteafd_loader_io::read_json_file(&directory.path().join("config.json")).unwrap();
             let geometry = PerceptionGeometry::from_config(&cfg).unwrap();
             let capacities: &[usize] = if inkling {
                 &[1, 20, 169, 4096]
@@ -288,8 +288,8 @@ mod tests {
     }
     #[test]
     fn grouped_pe_requests_expand_features_and_native_markers_once() -> anyhow::Result<()> {
-        use cuteafd_loader::media::{DecodedPixels, EncoderId, ImageFamily, ProcessorConfig, RgbImage};
-        fn request(groups: Vec<cuteafd_loader::media::PreparedImageGroup>) -> cuteafd_api::openai::NativeRequest {
+        use cuteafd_loader_io::{media::DecodedPixels, media::EncoderId, media::ImageFamily, media::ProcessorConfig, media::RgbImage};
+        fn request(groups: Vec<cuteafd_loader_io::media::PreparedImageGroup>) -> cuteafd_api::openai::NativeRequest {
             let (events, _) = tokio::sync::mpsc::unbounded_channel();
             cuteafd_api::openai::NativeRequest { prefill_timing: None, prompt: String::new(), literal_spans: vec![], constraint: None,
                 images: vec![], media: groups.iter().flat_map(|g| g.images.iter().cloned()).collect(), image_groups: groups,
@@ -301,8 +301,8 @@ mod tests {
             (false, ImageFamily::Step5, [896,812], 4096, 493, 504),
         ] {
             let root = sparse_snapshot(inkling);
-            cuteafd_loader::plan::testing::write_kimi_tokenizer(root.path());
-            let mut config: serde_json::Value = cuteafd_loader::read_json_file(&root.path().join("tokenizer_config.json"))?;
+            cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(root.path());
+            let mut config: serde_json::Value = cuteafd_loader_io::read_json_file(&root.path().join("tokenizer_config.json"))?;
             for (id, token) in [(258,"<|unused_200054|>"),(259,"<im_patch>"),(260,"<patch_start>"),
                 (261,"<patch_end>"),(262,"<patch_newline>"),(263,"<im_start>"),(264,"<im_end>")] {
                 config["added_tokens_decoder"][id.to_string()] = serde_json::json!({"content":token});
@@ -343,7 +343,7 @@ mod tests {
     fn qualified_pe_towers_have_explicit_shared_dispatch() {
         let source=include_str!("../vision.rs");
         assert!(source.contains("Some(\"inkling2\"|\"inkling2_loop\"|\"step5_vl\") => Self::perception"));
-        for (inkling,family) in [(true,cuteafd_loader::media::ImageFamily::Inkling2),(false,cuteafd_loader::media::ImageFamily::Step5)] {
+        for (inkling,family) in [(true,cuteafd_loader_io::media::ImageFamily::Inkling2),(false,cuteafd_loader_io::media::ImageFamily::Step5)] {
             let directory=sparse_snapshot(inkling);
             let tower=TowerSpec::from_snapshot(directory.path(),169).unwrap();
             assert_eq!(tower.image_family(),family);
@@ -370,7 +370,7 @@ mod tests {
         file.write_all(&hbytes).unwrap();
         file.set_len(8 + hbytes.len() as u64 + end).unwrap();
         let mini_tower = TowerSpec::from_snapshot(mini_dir.path(), 169).unwrap();
-        assert_eq!(mini_tower.image_family(), cuteafd_loader::media::ImageFamily::Inkling2);
+        assert_eq!(mini_tower.image_family(), cuteafd_loader_io::media::ImageFamily::Inkling2);
         assert_eq!(mini_tower.native.output_width, 2304);
     }
 }
@@ -378,15 +378,15 @@ mod tests {
 /// Checkpoint-native PE prompt markers. Crop construction stays in the shared
 /// processor; this adapter supplies only the family's tokenizer layout.
 pub struct Binding {
-    processor: cuteafd_loader::media::ProcessorConfig,
-    layout: cuteafd_loader::media::ImagePromptLayout,
+    processor: cuteafd_loader_io::media::ProcessorConfig,
+    layout: cuteafd_loader_io::media::ImagePromptLayout,
     enabled: bool,
 }
 impl Binding {
-    pub fn new(snapshot: &Path, family: cuteafd_loader::media::ImageFamily, enabled: bool,
+    pub fn new(snapshot: &Path, family: cuteafd_loader_io::media::ImageFamily, enabled: bool,
         vocabulary: u32) -> anyhow::Result<Self> {
-        use cuteafd_loader::media::{ImageFamily, ImagePromptLayout, ProcessorConfig};
-        let tokenizer = cuteafd_loader::cached_tokenizer(snapshot)?;
+        use cuteafd_loader_io::{media::ImageFamily, media::ImagePromptLayout, media::ProcessorConfig};
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
         let marker = |name: &str| -> anyhow::Result<u32> {
             let ids = tokenizer.encode_ids(name)?;
             anyhow::ensure!(ids.len() == 1 && ids[0] < vocabulary, "PE marker {name} is not one native token");

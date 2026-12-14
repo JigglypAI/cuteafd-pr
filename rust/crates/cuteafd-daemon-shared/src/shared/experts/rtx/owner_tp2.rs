@@ -22,7 +22,7 @@ impl Tp2Rows {
         partial: crate::shared::experts::rtx::PartialDtype) -> Result<Self> {
         use crate::shared::experts::rtx::PartialDtype;
         let element_bytes = match partial { PartialDtype::F32 => 4, PartialDtype::Bf16 => 2 };
-        let layout = cuteafd_loader::serving_capacity::OwnerTp2Rows::with_partial(
+        let layout = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::with_partial(
             hidden as u64, topk as u64, rows as u64, wire, element_bytes)?;
         Ok(Self { input: usize::try_from(layout.input)?, ids: usize::try_from(layout.ids)?,
             weights: usize::try_from(layout.weights)?, bytes: usize::try_from(layout.bytes)?,
@@ -341,7 +341,7 @@ mod tests {
             for rows in [1, 3, 64, 4096] {
                 let partial = if wire { PartialDtype::F32 } else { PartialDtype::Bf16 };
                 let p = Tp2Rows::new(2560, 10, rows, wire, partial)?;
-                let planned = cuteafd_loader::serving_capacity::OwnerTp2Rows::new(
+                let planned = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::new(
                     2560, 10, rows as u64, wire)?;
                 assert_eq!(p.exchange_slot_bytes as u64, planned.exchange_slot_bytes);
                 assert_eq!(p.reduction_bytes as u64, planned.reduction_bytes);
@@ -356,7 +356,7 @@ mod tests {
         assert!(Tp2Rows::new(2561, 10, 64, true, PartialDtype::F32).is_err());
         for (wire, partial, element) in [(false, PartialDtype::F32, 4), (true, PartialDtype::Bf16, 2)] {
             let actual = Tp2Rows::new(2560, 10, 64, wire, partial)?;
-            let planned = cuteafd_loader::serving_capacity::OwnerTp2Rows::with_partial(2560, 10, 64, wire, element)?;
+            let planned = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::with_partial(2560, 10, 64, wire, element)?;
             assert_eq!(actual.partial_bytes as u64, planned.partial_bytes);
             assert_eq!(actual.exchange_slot_bytes as u64, planned.exchange_slot_bytes);
         }
@@ -371,7 +371,7 @@ mod tests {
                 for rows in [1, 16, 64] {
                     let partial = if wire { PartialDtype::F32 } else { PartialDtype::Bf16 };
                     let actual = Tp2Rows::new(hidden, 8, rows, wire, partial)?;
-                    let planned = cuteafd_loader::serving_capacity::OwnerTp2Rows::new(
+                    let planned = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::new(
                         hidden as u64, 8, rows as u64, wire)?;
                     assert_eq!(actual.transfer_bytes() as u64, planned.bytes.max(planned.partial_bytes));
                     assert!(actual.transfer_bytes() as u64 <= planned.exchange_slot_bytes);

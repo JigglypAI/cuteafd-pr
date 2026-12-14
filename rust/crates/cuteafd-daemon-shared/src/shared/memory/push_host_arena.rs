@@ -13,7 +13,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
 use cuteafd_ffi::{CuteafdDeviceBuffer, thp_arena::ThpHostArena};
-use cuteafd_loader::push_load::builder::CheckedPlan;
+use cuteafd_loader_placement::push_load::builder::CheckedPlan;
 
 /// Host-resident arena storage backing a [`HostArenaPushDestination`].
 ///
@@ -318,16 +318,10 @@ mod tests {
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_ffi::push_ring::RegisteredRing;
     use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
-    use cuteafd_loader::push_load::builder::{
-        Builder, Destination, EngramLayerSource, EngramPushPassKind, Source,
-        build_engram_host_push_plan, interleave_rank_paired_blocks_parallel,
-    };
-    use cuteafd_loader::push_load::{
-        Conn, Poll,
-        proto::{Event, Request},
-        slot,
-    };
-    use cuteafd_loader::{EngramEncoding, EngramTable, MappedTable, RowFormat, TablePart};
+    use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::Destination, push_load::builder::EngramLayerSource, push_load::builder::EngramPushPassKind, push_load::builder::Source, push_load::builder::build_engram_host_push_plan, push_load::builder::interleave_rank_paired_blocks_parallel};
+    use cuteafd_loader_placement::{push_load::Conn, push_load::Poll, push_load::proto::Event, push_load::proto::Request, push_load::slot};
+    use cuteafd_loader_io::{MappedTable, RowFormat, TablePart};
+    use cuteafd_loader_placement::{EngramEncoding, EngramTable};
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     use std::path::Path;

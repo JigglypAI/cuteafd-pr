@@ -50,9 +50,9 @@ enum Package {
 impl Package {
     fn write_snapshot(self, dir: &Path) -> Result<()> {
         match self {
-            Self::Mxfp4 => cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir),
+            Self::Mxfp4 => cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(dir),
             Self::Exl3K4Mc => {
-                cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir);
+                cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot(dir);
                 write_mul1_markers(dir)?;
             }
         }
@@ -225,7 +225,7 @@ fn worker(sandbox: &Path, snapshot: &Path, rank: usize, port: u16) -> Result<()>
     let crate::cli::Commands::Expertd(args) = cli.command else { anyhow::bail!("expertd argv") };
     // main.rs applies --spark-carveout before dispatching expertd.
     cuteafd_ffi::attic::set_enabled(false);
-    cuteafd_loader::serving_capacity::spark_memory::set_carveout_enabled(false);
+    cuteafd_loader_placement::serving_capacity::spark_memory::set_carveout_enabled(false);
     let result = tokio::runtime::Runtime::new()?.block_on(crate::shared::experts::service::run(args));
     drop(library);
     result
@@ -311,10 +311,10 @@ fn dry_run(package: Package, onboard: usize, input_rows: cuteafd_core::ErgoExper
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let admitted = (|| -> Result<()> {
-        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
-            cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-        let input = cuteafd_loader::plan::PlanInput::open_view(&view)?;
-        let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(&input.checkpoint().config)?;
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&view, cuteafd_loader_ergo::FAMILIES)?;
+        let cfg = cuteafd_loader_ergo::families::ergo::ErgoConfig::from_hf(&input.checkpoint().config)?;
         let peer_list = peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
         let cli = crate::cli::Cli::try_parse_from([
             "cuteafd", "serve-ergo", "--snapshot", snapshot.to_str().context("snapshot")?,
@@ -327,28 +327,28 @@ fn dry_run(package: Package, onboard: usize, input_rows: cuteafd_core::ErgoExper
         ])?;
         let crate::cli::Commands::ServeErgo(args) = cli.command else { anyhow::bail!("serve-ergo argv") };
         let prefill = args.prefill()?;
-        let decode = cuteafd_loader::plan::decode_rows::resolve(&cuteafd_loader::plan::families::ergo::ERGO,
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        let decode = cuteafd_loader_plan::plan::decode_rows::resolve(&cuteafd_loader_ergo::plan::families::ergo::ERGO,
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: args.decode_rows.as_option(), concurrency: args.max_sequences as u64,
                 decode_lanes: 1, rtx_gpus: args.devices().len(), draft_length: None,
             })?;
         ensure!((prefill.unit_rows, prefill.waves, prefill.span_rows, decode) == (2752, 3, 8256, 64),
             "witness shape changed: {prefill:?} decode {decode}");
         let first = cfg.num_dense_blocks;
-        let spark = cuteafd_loader::placement::SparkWorkingSet {
+        let spark = cuteafd_loader_placement::placement::SparkWorkingSet {
             rtx_layers: (first..first + onboard).collect(),
             spark_layers: (first + onboard..cfg.layers).collect(),
             spark_ranks: WORLD,
-            prefill_lanes: cuteafd_loader::placement::families::ergo::LANES,
+            prefill_lanes: cuteafd_loader_ergo::placement::families::ergo::LANES,
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
         // Set in the coordinator only: workers learn the rows from their admission.
         cuteafd_core::set_ergo_expert_input(input_rows).map_err(anyhow::Error::msg)?;
-        let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+        let policy = cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(), match package {
-                Package::Mxfp4 => cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
-                Package::Exl3K4Mc => cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+                Package::Mxfp4 => cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Mxfp4,
+                Package::Exl3K4Mc => cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3,
             });
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.

@@ -2,8 +2,8 @@
 //! No candidate unit maps, packers, lookup tables or GPU kernels participate.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, ExpertGeometry};
-use cuteafd_loader::{OfficialV41Catalog, V41Exl3ProjectionKind};
-use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Fp8Projection};
+use cuteafd_loader_placement::{OfficialV41Catalog, V41Exl3ProjectionKind};
+use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8Projection};
 use cuteafd_transport::ExpertV2Dtype;
 
 pub(super) fn bf16(value: f64) -> f64 {
@@ -257,7 +257,7 @@ fn hadamard(values: &mut [f64]) {
 
 // Tail-biting MCG / MUL1 code and lane order, independently ported from the
 // public GPTQModel/ExLlamaV3 reference (Apache-2.0).
-fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader::Exl3Codebook) -> Result<[f64; 256]> {
+fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Result<[f64; 256]> {
     ensure!(matches!(bits, 2..=6) && bytes.len() == 32 * bits, "invalid EXL3 tile");
     let words: Vec<_> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     let mut symbols = [0u32; 256];
@@ -284,17 +284,17 @@ fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader::Exl3Codeboo
             row * 16 + column + 8, (row + 1) * 16 + column + 8,
             (row + 8) * 16 + column + 8, (row + 9) * 16 + column + 8];
         decoded[offsets[index % 8]] = match codebook {
-            cuteafd_loader::Exl3Codebook::Mcg => {
+            cuteafd_loader_io::Exl3Codebook::Mcg => {
                 let raw = 0x3b603b60 ^ (state.wrapping_mul(0xcbac1fed) & 0x8fff8fff);
                 f16(raw as u16) + f16((raw >> 16) as u16)
             }
-            cuteafd_loader::Exl3Codebook::Mul1 => {
+            cuteafd_loader_io::Exl3Codebook::Mul1 => {
                 let prod = state.wrapping_mul(0x83dcd12d);
                 let byte_sum = (prod & 0xff) + ((prod >> 8) & 0xff) + ((prod >> 16) & 0xff) + (prod >> 24);
                 let h = f16((0x6400u32 + byte_sum) as u16);
                 round_f16(h.mul_add(f16(0x1eee), f16(0xc931)))
             }
-            cuteafd_loader::Exl3Codebook::Fitq => anyhow::bail!("the EXL3 routed-expert oracle has no FITQ decode"),
+            cuteafd_loader_io::Exl3Codebook::Fitq => anyhow::bail!("the EXL3 routed-expert oracle has no FITQ decode"),
         };
     }
     Ok(decoded)
@@ -446,17 +446,17 @@ fn trellis_tiles_match_independent_numpy_source_vectors() -> Result<()> {
     ] {
         let bytes: Vec<_> = (0..16 * bits).flat_map(|j|
             ((j * 7919 + 12345) as u16).to_le_bytes()).collect();
-        let tile = trellis_tile(&bytes, bits, cuteafd_loader::Exl3Codebook::Mcg)?;
+        let tile = trellis_tile(&bytes, bits, cuteafd_loader_io::Exl3Codebook::Mcg)?;
         let mut hash = Sha256::new();
         for value in tile { hash.update(value.to_le_bytes()); }
         assert_eq!(format!("{:x}", hash.finalize()), expected, "K{bits}");
 
-        let mul1 = trellis_tile(&bytes, bits, cuteafd_loader::Exl3Codebook::Mul1)?;
+        let mul1 = trellis_tile(&bytes, bits, cuteafd_loader_io::Exl3Codebook::Mul1)?;
         assert!(mul1.iter().all(|v| v.is_finite() && v.abs() <= 3.5));
         assert_ne!(mul1, tile);
     }
-    assert!(trellis_tile(&[0; 32], 1, cuteafd_loader::Exl3Codebook::Mcg).is_err());
-    assert!(trellis_tile(&[0; 32], 1, cuteafd_loader::Exl3Codebook::Mul1).is_err());
+    assert!(trellis_tile(&[0; 32], 1, cuteafd_loader_io::Exl3Codebook::Mcg).is_err());
+    assert!(trellis_tile(&[0; 32], 1, cuteafd_loader_io::Exl3Codebook::Mul1).is_err());
     Ok(())
 }
 

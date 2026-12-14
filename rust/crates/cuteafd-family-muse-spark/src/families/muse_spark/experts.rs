@@ -18,9 +18,9 @@ use anyhow::{ensure, Context, Result};
 /// The combine launches one wave needs: one per non-empty region, by format
 /// (`muse_tp_combine_{bf16,nvfp4,fp8}`), each with its region's row count. A
 /// region with no rows is skipped here, never launched with zero rows.
-pub fn combine_launches(plan: &cuteafd_loader::families::muse_spark::replies::ReplyPlan)
+pub fn combine_launches(plan: &cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan)
     -> Vec<(&'static str, usize)> {
-    use cuteafd_loader::families::muse_spark::replies::PartialFormat;
+    use cuteafd_loader_muse_spark::families::muse_spark::replies::PartialFormat;
     let wide = match plan.wide { PartialFormat::Bf16 => "tp_combine_bf16", PartialFormat::Nvfp4 => "tp_combine_nvfp4",
         PartialFormat::Fp8 => "tp_combine_fp8" };
     [("tp_combine_bf16", plan.bf16_rows.len()), (wide, plan.wide_rows.len()),
@@ -29,7 +29,7 @@ pub fn combine_launches(plan: &cuteafd_loader::families::muse_spark::replies::Re
 }
 
 /// Most expert holders one combine reads (Spark ranks 2..8, an RTX pair, one RTX).
-pub const MAX_RANKS: usize = cuteafd_loader::placement::families::muse_spark::MAX_COMBINE_RANKS;
+pub const MAX_RANKS: usize = cuteafd_loader_muse_spark::placement::families::muse_spark::MAX_COMBINE_RANKS;
 
 /// Device layout of one wave's combine operands, written in one upload: the
 /// BF16, wide and other compressed `rank_regions` tables (i64 device addresses, `MAX_RANKS`
@@ -40,7 +40,7 @@ pub struct CombineTables { pub capacity: usize }
 impl CombineTables {
     pub const TABLE_BYTES: usize = MAX_RANKS * 8;
     /// The admitted extent (`shared::combine_tables_bytes`, charged where allocated).
-    pub fn bytes(self) -> usize { cuteafd_loader::placement::families::muse_spark::combine_tables_bytes(self.capacity) }
+    pub fn bytes(self) -> usize { cuteafd_loader_muse_spark::placement::families::muse_spark::combine_tables_bytes(self.capacity) }
     /// Byte offsets of (bf16, wide, other) tables followed by their row maps.
     pub fn offsets(self) -> [usize; 6] {
         let maps = 3 * Self::TABLE_BYTES;
@@ -87,12 +87,12 @@ pub struct ReplyPlanView<'p> {
 
 /// The combine launches of one wave over the uploaded tables: per non-empty
 /// region, (program stem, table offset, map offset, region rows).
-pub fn combine_plan(tables: CombineTables, plan: &cuteafd_loader::families::muse_spark::replies::ReplyPlan)
+pub fn combine_plan(tables: CombineTables, plan: &cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan)
     -> Vec<(&'static str, usize, usize, usize)> {
     let [bf16_table, wide_table, other_table, bf16_map, wide_map, other_map] = tables.offsets();
     combine_launches(plan).into_iter().map(|(stem, rows)| if stem == "tp_combine_bf16" {
         (stem, bf16_table, bf16_map, rows)
-    } else if (stem == "tp_combine_fp8") == (plan.wide == cuteafd_loader::families::muse_spark::replies::PartialFormat::Fp8) {
+    } else if (stem == "tp_combine_fp8") == (plan.wide == cuteafd_loader_muse_spark::families::muse_spark::replies::PartialFormat::Fp8) {
         (stem, wide_table, wide_map, rows)
     } else {
         (stem, other_table, other_map, rows)
@@ -110,9 +110,9 @@ pub const WIRE_ROW_BYTES: usize = WIDTH + WIDTH / 32;
 pub struct WaveSegment { pub request: u64, pub rows: usize }
 
 /// One canonical region declaration for request encoding, completion and combine offsets.
-pub fn wire_plan(plan: &cuteafd_loader::families::muse_spark::replies::ReplyPlan)
+pub fn wire_plan(plan: &cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan)
     -> Result<cuteafd_transport::PartialReplyPlan> {
-    use cuteafd_loader::families::muse_spark::replies::PartialFormat;
+    use cuteafd_loader_muse_spark::families::muse_spark::replies::PartialFormat;
     use cuteafd_transport::{PartialReplyPlan, PartialWire};
     let mut regions = vec![0u8; plan.rows()];
     for &row in &plan.wide_rows { regions[row as usize] = 1; }
@@ -126,10 +126,10 @@ pub fn wire_plan(plan: &cuteafd_loader::families::muse_spark::replies::ReplyPlan
 /// and each row's partial-reply region from the shared per-request rule
 /// (`ReplyPlan`), carried explicitly so the worker never derives it.
 pub fn wave_request(layer: usize, sequence: u64, kind: cuteafd_transport::ExpertV2SourceKind,
-    segments: &[WaveSegment], cutoff: cuteafd_loader::families::muse_spark::replies::Cutoff,
+    segments: &[WaveSegment], cutoff: cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff,
     routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>, wire: bytes::Bytes)
     -> Result<cuteafd_transport::ExpertProtocolV2Request> {
-    use cuteafd_loader::families::muse_spark::replies::ReplyPlan;
+    use cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan;
     use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor, ExpertV2Dtype};
     let rows = segments.iter().map(|s| s.rows).sum::<usize>();
     ensure!(layer < 62 && (1..=4096).contains(&rows) && sequence > 0, "Muse Spark wave geometry or sequence");
@@ -192,7 +192,7 @@ pub struct LandedWave {
     pub tables: cuteafd_ffi::CuteafdDeviceBuffer,
     pub layout: CombineTables,
     pub ranks: usize,
-    pub plan: cuteafd_loader::families::muse_spark::replies::ReplyPlan,
+    pub plan: cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan,
 }
 
 #[cfg(test)]
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn empty_regions_are_never_launched() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, ReplyPlan, WideFormat};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::ReplyPlan, families::muse_spark::replies::WideFormat};
         let cutoff = Cutoff::with_wide(64, 8, WideFormat::Nvfp4)?;
         assert_eq!(combine_launches(&ReplyPlan::new(cutoff, &[1, 8])), [("tp_combine_bf16", 9)]);
         assert_eq!(combine_launches(&ReplyPlan::new(cutoff, &[2752])), [("tp_combine_nvfp4", 2752)]);
@@ -218,7 +218,7 @@ mod tests {
     /// launch plan points each region at its own table and map.
     #[test]
     fn combine_tables_point_every_rank_at_its_regions_in_place() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, ReplyPlan};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::ReplyPlan};
         let tables = CombineTables { capacity: 2752 };
         let plan = ReplyPlan::new(Cutoff::new(64, 8)?, &[1, 8, 70]);
         let bf16_bytes = plan.bf16_rows.len() * TOPK * WIDTH * 2;
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn three_region_combines_use_their_own_tables_and_maps() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{PartialFormat, ReplyPlan};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::PartialFormat, families::muse_spark::replies::ReplyPlan};
         for wide in [PartialFormat::Nvfp4, PartialFormat::Fp8] {
             let plan = ReplyPlan { bf16_rows: vec![1], wide_rows: vec![0, 3], other_rows: vec![2], wide };
             let wire = wire_plan(&plan)?;
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn every_phase_pair_reaches_the_partial_wire_without_small_row_fallback() -> Result<()> {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::{Bf16, Fp8, Nvfp4}};
-        use cuteafd_loader::families::muse_spark::replies::Cutoff;
+        use cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff;
         use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertV2SourceKind, PartialWire};
         let segments = [WaveSegment { request: 11, rows: 1 }, WaveSegment { request: 12, rows: 8 }];
         let rows = 9;
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn wave_requests_carry_each_rows_region_and_round_trip() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{Cutoff, WideFormat};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::WideFormat};
         use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertV2SourceKind, PartialWire};
         let segments = [WaveSegment { request: 11, rows: 1 }, WaveSegment { request: 12, rows: 70 },
             WaveSegment { request: 13, rows: 8 }];

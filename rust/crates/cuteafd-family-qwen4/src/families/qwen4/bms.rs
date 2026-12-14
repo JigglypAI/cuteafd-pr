@@ -21,9 +21,7 @@ use cuteafd_core::{
 };
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::qwen4::{
-    config::Qwen4Architecture, rht128_table_plan, Qwen4Attention, Qwen4BmsRank, Qwen4Config,
-};
+use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::rht128_table_plan, families::qwen4::Qwen4Attention, families::qwen4::Qwen4BmsRank, families::qwen4::Qwen4Config};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::Range;
@@ -41,7 +39,7 @@ pub(super) fn arch_prefix(arch: Qwen4Architecture) -> &'static str {
 /// Every BMS program Qwen4 / Qwen4-MoE requires for `layout`; empty for non-BMS layouts.
 #[cfg(test)]
 pub(super) fn programs(arch: Qwen4Architecture, layout: GqaRowServingLayout) -> Vec<String> {
-    cuteafd_loader::families::qwen4::bms_programs(arch_prefix(arch), layout)
+    cuteafd_loader_qwen4::families::qwen4::bms_programs(arch_prefix(arch), layout)
 }
 
 /// Fail closed with [`BmsKernelsNotExported`] while the manifest lacks any required BMS program.
@@ -50,7 +48,7 @@ pub(super) fn require_programs(
     layout: GqaRowServingLayout,
     exported: impl Fn(&str) -> bool,
 ) -> Result<(), BmsKernelsNotExported> {
-    cuteafd_loader::families::qwen4::require_bms_programs(
+    cuteafd_loader_qwen4::families::qwen4::require_bms_programs(
         arch.family_id(),
         arch_prefix(arch),
         layout,
@@ -249,7 +247,7 @@ fn prepared_owner_map(cfg: &Qwen4Config, owners: &[usize], full: &[bool], ranks:
     ensure!(owners.len() == full.len() && full.len() <= cfg.attention.len() && ranks > 0
         && owners.iter().all(|&owner| owner < ranks), "Qwen prepared BMS owner extent");
     ensure!(full.iter().enumerate().all(|(layer, &full)|
-        full == (cfg.attention[layer] == cuteafd_loader::families::qwen4::Qwen4Attention::Full)),
+        full == (cfg.attention[layer] == cuteafd_loader_qwen4::families::qwen4::Qwen4Attention::Full)),
         "Qwen prepared BMS actual full-layer ownership differs from config");
     let mut next = 0;
     Ok((0..ranks).map(|rank| {
@@ -561,7 +559,7 @@ mod tests {
 
     #[test]
     fn qwen4_moe_prepared_rank_map_and_exact_admitted_banks() -> Result<()> {
-        use cuteafd_loader::families::qwen4::Qwen4Attention;
+        use cuteafd_loader_qwen4::families::qwen4::Qwen4Attention;
         let hf = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
         let full = cfg.attention.iter().map(|&a| a == Qwen4Attention::Full).collect::<Vec<_>>();
@@ -591,7 +589,7 @@ mod tests {
 
     #[test]
     fn flashnext_prepared_owner_map_and_whole_call_accounting() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         let full = cfg.attention.iter().map(|&a| a == Qwen4Attention::Full).collect::<Vec<_>>();
         let first_full = full.iter().position(|&is_full| is_full).context("first full layer")?;
         let owners = (0..full.len()).map(|layer| usize::from(layer >= first_full)).collect::<Vec<_>>();
@@ -727,7 +725,7 @@ mod tests {
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
         ))?;
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
-        let full_layers = cfg.attention.iter().filter(|&&k| k == cuteafd_loader::families::qwen4::Qwen4Attention::Full).count();
+        let full_layers = cfg.attention.iter().filter(|&&k| k == cuteafd_loader_qwen4::families::qwen4::Qwen4Attention::Full).count();
         for (layout, bms, stride, channels) in [
             (GqaRowServingLayout::I4m, GqaBmsKvLayout::I4m, 38_016usize, 1024usize),
             (GqaRowServingLayout::I8I4m, GqaBmsKvLayout::I8I4m, 53_312, 512),
@@ -902,7 +900,7 @@ mod tests {
     /// `rht128_prefix_digest` machinery keys rank-1 sign words by global HF `layer_idx` (#788).
     #[test]
     fn qwen4_moe_2rtx_i4mr_global_layer_idx_sign_words_match_1rtx_and_differ_from_rank0() -> Result<()> {
-        use cuteafd_loader::families::qwen4::{rht128_prefix_digest, rht128_table_plan, Qwen4Attention};
+        use cuteafd_loader_qwen4::{families::qwen4::rht128_prefix_digest, families::qwen4::rht128_table_plan, families::qwen4::Qwen4Attention};
 
         let hf = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"

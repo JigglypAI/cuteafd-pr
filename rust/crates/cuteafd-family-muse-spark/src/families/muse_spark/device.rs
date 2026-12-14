@@ -11,20 +11,20 @@
 //! link's device), which leaves the combined expert rows in `combined`; rank
 //! 0 pushes them to rank 1, which projects straight from its receive slot.
 //! Every exchange lands in the peer's round-robin receive slots
-//! (`cuteafd_loader::families::muse_spark::tp2::RECEIVE_SLOTS`, proven by its
+//! (`cuteafd_loader_muse_spark::families::muse_spark::tp2::RECEIVE_SLOTS`, proven by its
 //! interleaving model).
 use super::{core::CorePrograms, experts::SparkExperts, lane::LaneViews, programs, step::StepMetadata,
     weights::LayerWeights};
-use cuteafd_loader::families::muse_spark::tp2::Channel;
+use cuteafd_loader_muse_spark::families::muse_spark::tp2::Channel;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Program, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::muse_spark::{MuseAttention, MuseSparkConfig};
+use cuteafd_loader_muse_spark::{families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
 use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
 use std::{collections::BTreeMap, ffi::c_void};
 
 /// One rank's end of the TP2 exchange (implemented over the shared
 /// `PeerExchange`, one receive slot per [`Channel`] as the interleaving model in
-/// `cuteafd_loader::families::muse_spark::tp2` proves): every call queues on
+/// `cuteafd_loader_muse_spark::families::muse_spark::tp2` proves): every call queues on
 /// this rank's stream only, and the host enqueues both ranks in the same order.
 pub trait PeerExchange {
     /// This rank's `local` to the peer's `channel` slot, then a wait for the
@@ -490,7 +490,7 @@ impl RankDevice<'_, '_> {
                 1024
             } else {
                 let splits = if full { full_splits.max_splits } else { swa_splits.max_splits };
-                cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+                cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_bytes(
                     self.cfg.heads / self.ranks, range.len(), splits)?
             };
             ensure!(!scratch.ptr.is_null() && scratch.bytes >= required_scratch,
@@ -567,7 +567,7 @@ impl RankDevice<'_, '_> {
 
     fn native_k_split(&self, channel: Channel, rows: usize, input: Buffer, weight: &super::weights::NativeWeights<'_>,
         output: Buffer, peer: &mut dyn PeerExchange) -> Result<()> {
-        use cuteafd_loader::formats::trellis_core::CoreSplit;
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
         ensure!(weight.layout.ranks == 2 && weight.layout.rank == self.rank
             && weight.layout.split == CoreSplit::Input && weight.layout.shape[0] == self.cfg.hidden,
             "Muse native TP2 projection differs from admitted input split");
@@ -738,7 +738,7 @@ impl RankDevice<'_, '_> {
     /// [`CombineTables::image`]: super::experts::CombineTables::image
     pub fn combine(&self, layer: usize, rows: usize, ranks: usize, tables: Buffer,
         layout: super::experts::CombineTables,
-        plan: &cuteafd_loader::families::muse_spark::replies::ReplyPlan) -> Result<()> {
+        plan: &cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan) -> Result<()> {
         ensure!((1..=super::experts::MAX_RANKS).contains(&ranks) && tables.bytes >= layout.bytes()
             && plan.rows() == rows, "Muse combine geometry");
         let norm = self.weights(layer)?.buffer("moe.post_expert_norm")?;
@@ -882,8 +882,8 @@ impl RankDevice<'_, '_> {
     pub fn local_combine(&self, layer: usize, rows: usize, onboarded: &mut super::onboard::OnboardedExperts<'_>,
         planes: &[u64]) -> Result<()> {
         onboarded.tables_for(self.library, planes, self.stream)?;
-        let reply = cuteafd_loader::families::muse_spark::replies::ReplyPlan { bf16_rows: (0..rows as u32).collect(),
-            wide_rows: Vec::new(), other_rows: Vec::new(), wide: cuteafd_loader::families::muse_spark::replies::PartialFormat::Nvfp4 };
+        let reply = cuteafd_loader_muse_spark::families::muse_spark::replies::ReplyPlan { bf16_rows: (0..rows as u32).collect(),
+            wide_rows: Vec::new(), other_rows: Vec::new(), wide: cuteafd_loader_muse_spark::families::muse_spark::replies::PartialFormat::Nvfp4 };
         self.combine(layer, rows, planes.len(), onboarded.tables.buffer, onboarded.layout, &reply)
     }
 
@@ -935,7 +935,7 @@ impl RankDevice<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::families::muse_spark::lane::LanePlanes;
+    use cuteafd_loader_muse_spark::families::muse_spark::lane::LanePlanes;
 
     /// #693 R1: admission's spec probe never looks up a twin on BMS full pages (their
     /// writers and readers have none), so a twin spec error cannot fail a BMS launch; on
@@ -1000,7 +1000,7 @@ mod tests {
     /// the step's rows (rank heads under TP2): `[rows, ...]` operands by row bytes.
     #[test]
     fn launch_planes_cover_each_operand_extent() -> Result<()> {
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for ranks in [1usize, 2] {
             let planes = LanePlanes::new(&cfg, ranks, 2752)?;
             let row = |name: &str| planes.planes[name] / planes.rows;
@@ -1012,7 +1012,7 @@ mod tests {
                 // v (H_kv) then the attention output (H_q) share the attention plane.
                 ("attention", (hq * d * 2).max(hkv * d * 2)),
                 ("gate", hq * d * 2), ("gated", hq * d * 2),
-                ("kv_step", cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.record_bytes(hkv, d)),
+                ("kv_step", cuteafd_loader_muse_spark::families::muse_spark::cache::DEFAULT_KV.record_bytes(hkv, d)),
                 ("attended", h * 2), ("hidden", h * 2), ("normed", h * 2), ("residual", h * 2),
                 ("router_logits", cfg.experts * 4), ("route_ids", cfg.topk * 4), ("route_weights", cfg.topk * 4),
                 // pre_expert_proj stages in `combined` (E wide) before the experts land there.
@@ -1032,10 +1032,10 @@ mod tests {
             // Dedicated attention split scratch covers full decode (max_splits=32), SWA decode (2 splits),
             // and prefill placeholder (1 KiB) at admitted decode row budgets without sizing to prefill rows.
             for decode_rows in [64usize, 128] {
-                let scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_for_rank(
-                    &cfg, ranks, decode_rows, cuteafd_loader::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS)?;
-                assert!(scratch >= cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 32)?);
-                assert!(scratch >= cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 2)?);
+                let scratch = cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_for_rank(
+                    &cfg, ranks, decode_rows, cuteafd_loader_muse_spark::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS)?;
+                assert!(scratch >= cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 32)?);
+                assert!(scratch >= cuteafd_loader_muse_spark::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 2)?);
                 assert!(scratch >= 1024);
             }
         }
@@ -1051,16 +1051,16 @@ mod weight_tests {
     #[test]
     fn device_reads_only_packed_layer_operands() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_muse_spark_snapshot(dir.path(), &[]);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::inventory(dir.path())?;
-        let cfg = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(&checkpoint.config)?;
-        let core = cuteafd_loader::families::muse_spark::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        cuteafd_loader_placement::plan::testing::write_muse_spark_snapshot(dir.path(), &[]);
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::inventory(dir.path())?;
+        let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(&checkpoint.config)?;
+        let core = cuteafd_loader_muse_spark::families::muse_spark::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         let read = ["moe.router", "moe.bias", "moe.pre_expert_norm", "moe.post_expert_norm", "norm.input", "norm.pre_ffn",
             "norm.post_ffn", "gate.attention.alpha", "gate.attention.beta", "gate.ffn.alpha", "gate.ffn.beta"];
         let projected = ["attn.q", "attn.k", "attn.v", "attn.gate", "attn.o", "moe.pre_expert", "moe.post_expert"];
         for ranks in [1, 2] {
             for layer in [0, 1, 61] {
-                for layout in cuteafd_loader::families::muse_spark::weight_layout::LayerLayout::ranks(&cfg, layer, ranks, &core)? {
+                for layout in cuteafd_loader_muse_spark::families::muse_spark::weight_layout::LayerLayout::ranks(&cfg, layer, ranks, &core)? {
                     for name in read { assert!(layout.operands.contains_key(name), "{name} not packed (ranks {ranks})"); }
                     for name in projected {
                         assert!(layout.core.contains_key(name) || (name == "attn.gate" && layout.operands.contains_key(name)),

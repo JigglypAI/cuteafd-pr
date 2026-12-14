@@ -12,10 +12,8 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar, VocabularyHead},
     CuteafdDeviceBuffer,
 };
-use cuteafd_loader::plan::{
-    checkpoint::Checkpoint,
-    families::step5::{Config, coordinator::{RankWeightLayout, WeightOperand}},
-};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand};
 
 const H: usize = 4096;
 const V: usize = 128896;
@@ -37,7 +35,7 @@ pub(super) struct HeadPlan {
 
 impl HeadPlan {
     fn plane_bytes(rows: usize) -> Result<[usize; 4]> {
-        cuteafd_loader::plan::families::step5::native::head_planes(rows)
+        cuteafd_loader_step5::plan::families::step5::native::head_planes(rows)
     }
 
     pub fn prepare(programs: &Programs<'_>, checkpoint: &Checkpoint, rows: usize) -> Result<Self> {
@@ -45,13 +43,13 @@ impl HeadPlan {
     }
 
     pub fn for_execution(programs: &Programs<'_>, checkpoint: &Checkpoint, rows: usize,
-        ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
+        ownership: &cuteafd_loader_step5::plan::families::step5::ownership::ExecutionOwnership,
         layout: &RankWeightLayout) -> Result<Self> {
         Self::prepare_layout(programs, checkpoint, rows, layout.clone(), None, ownership.execution().spec().rows as usize)
     }
 
     pub(super) fn for_mtp_stage(programs: &Programs<'_>, checkpoint: &Checkpoint,
-        stage: usize, rows: usize, contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract) -> Result<Self> {
+        stage: usize, rows: usize, contract: &cuteafd_loader_step5::plan::families::step5::coordinator::CoordinatorContract) -> Result<Self> {
         Self::prepare_layout(programs, checkpoint, rows,
             RankWeightLayout::mtp_stage_from_contract(checkpoint, contract, stage)?, Some(stage), rows)
     }
@@ -93,7 +91,7 @@ impl HeadPlan {
             &planes, kernel_rows)?;
         if fp8 {
             let executor = target_head::BlockFp8Head::load(programs,[V,H])?;
-            ensure!(executor.scratch_bytes()? == cuteafd_loader::plan::families::step5::native::FP8_HEAD_SCRATCH_BYTES,
+            ensure!(executor.scratch_bytes()? == cuteafd_loader_step5::plan::families::step5::native::FP8_HEAD_SCRATCH_BYTES,
                 "Step-5 FP8 head program scratch differs from canonical owner");
             bytes = bytes.checked_add(executor.scratch_bytes()? as u64).context("Step-5 FP8 head scratch overflow")?;
         }
@@ -101,11 +99,11 @@ impl HeadPlan {
             predictor: stage.is_some(), kernel_rows })
     }
 
-    fn owner_bytes(weights: &[WeightOperand], native: Option<&cuteafd_loader::formats::trellis_core::CoreWeightLayout>,
+    fn owner_bytes(weights: &[WeightOperand], native: Option<&cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout>,
         planes: &[usize; 4], kernel_rows: usize) -> Result<u64> {
         let native_bytes = native.map(|core| -> Result<u64> {
             (core.bytes as u64).checked_add(
-                cuteafd_loader::formats::head::native_private_scratch_for_weight(core, kernel_rows)?.packed_bytes()? as u64)
+                cuteafd_loader_placement::formats::head::native_private_scratch_for_weight(core, kernel_rows)?.packed_bytes()? as u64)
                 .context("Step-5 native head overflow")
         }).transpose()?.unwrap_or(0);
         weights.iter().map(|w| w.allocation_bytes)
@@ -134,9 +132,9 @@ impl HeadPlan {
     }
 
     pub(super) fn private_scratch_bytes(&self) -> Result<u64> {
-        if self.fp8 { return Ok(cuteafd_loader::plan::families::step5::native::FP8_HEAD_SCRATCH_BYTES as u64); }
+        if self.fp8 { return Ok(cuteafd_loader_step5::plan::families::step5::native::FP8_HEAD_SCRATCH_BYTES as u64); }
         self.native.as_ref().map(|name| -> Result<u64> {
-            Ok(cuteafd_loader::formats::head::native_private_scratch_for_weight(
+            Ok(cuteafd_loader_placement::formats::head::native_private_scratch_for_weight(
                 &self.layout.core[name], self.kernel_rows)?.packed_bytes()? as u64)
         }).transpose().map(|bytes| bytes.unwrap_or(0))
     }
@@ -192,7 +190,7 @@ impl<'a> TargetHeadOwner<'a> {
             let native = plan.native.as_ref().map(|name| -> Result<_> {
                 let mut layer = super::native::NativeLayer::load(device, programs, checkpoint, &plan.layout,
                     plan.kernel_rows, |n| n == name, weights_arena)?;
-                let layout = cuteafd_loader::formats::head::native_private_scratch_for_weight(
+                let layout = cuteafd_loader_placement::formats::head::native_private_scratch_for_weight(
                     &plan.layout.core[name], plan.kernel_rows)?;
                 let linear = std::rc::Rc::try_unwrap(layer.linears.remove(name).context("native head")?)
                     .map_err(|_| anyhow::anyhow!("native head aliased"))?;
@@ -445,9 +443,9 @@ pub(super) mod tests {
 
     #[test]
     fn native_k6_head_plan_matches_private_owner_and_reusable_planes() -> Result<()> {
-        use cuteafd_loader::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook,
-            trellis_core::CoreWeightLayout};
-        use cuteafd_loader::plan::families::step5::coordinator::WeightSlice;
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+        use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
+        use cuteafd_loader_step5::plan::families::step5::coordinator::WeightSlice;
         let core_bytes = V * H * 6 / 8 + 2 * (V + H);
         let native = CoreWeightLayout { stem: "lm_head".into(), side: TrellisSide::Output,
             rank: 0, ranks: 1, shape: [V, H], bytes: core_bytes, bits: 6,
@@ -463,7 +461,7 @@ pub(super) mod tests {
                 core: [("lm_head.weight".into(), native.clone())].into(), resident_bytes: 0 },
                 weights, native: Some("lm_head.weight".into()), fp8: false, planes, rows: logits,
                 epsilon: 1e-5, bytes, predictor: false, kernel_rows: unit };
-            let owner_layout = cuteafd_loader::formats::head::native_private_scratch(native.shape, unit)?;
+            let owner_layout = cuteafd_loader_placement::formats::head::native_private_scratch(native.shape, unit)?;
             assert_eq!(owner_layout.rows, unit);
             assert_eq!(owner_layout.packed_bytes()? as u64, private_scratch);
             assert_eq!(plan.immutable_bytes(), (H * 4 + core_bytes) as u64 + private_scratch);

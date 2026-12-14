@@ -2,9 +2,7 @@
 mod moe;
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen4::{
-    config::Qwen4Architecture, kv_record_operation, kv_record_operation_matches, Qwen4Config,
-};
+use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::kv_record_operation, families::qwen4::kv_record_operation_matches, families::qwen4::Qwen4Config};
 use serde_json::{json, Value};
 
 pub(super) fn prefix(arch: Qwen4Architecture) -> &'static str {
@@ -41,7 +39,7 @@ fixed_programs! {
 
 pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
     if arch == Qwen4Architecture::FlashNext {
-        return cuteafd_loader::families::qwen4::selected_program(name, layout, true);
+        return cuteafd_loader_qwen4::families::qwen4::selected_program(name, layout, true);
     }
     name.strip_prefix(prefix(arch)).is_some_and(|op| {
         let op = op.strip_suffix("_live").unwrap_or(op);
@@ -110,7 +108,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
 }
 
 pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
-    if ple { cap.min(cuteafd_loader::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
+    if ple { cap.min(cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
 }
 
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
@@ -157,7 +155,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "router_partials" if cfg.architecture == Qwen4Architecture::Moe => json!({"hidden":cfg.hidden,
             "experts":cfg.experts,"top_k":cfg.topk,"splits":super::engine::ROUTER_SPLITS}),
         "shared" => {
-            let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+            let layout = cuteafd_loader_qwen4::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
             json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":layout.rows})
         }
         "add" => json!({"hidden":cfg.hidden}),
@@ -375,11 +373,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("PROGRAMS.json");
         std::fs::write(&path, serde_json::to_vec(&json!({"programs": rows}))?)?;
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         let plan = AttentionReductionPlan::new(64, Some(3), None)?;
         assert_eq!(plan.rows(), 4);
         let layout = GqaRowServingLayout::Bf16;
-        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, layout, true);
+        let selected = |name: &str| cuteafd_loader_qwen4::families::qwen4::selected_program(name, layout, true);
         let programs = library.programs()?.with_manifest(&path)?.with_attention_plan(plan, selected)?;
         validate_selected(&cfg, &programs, 1_048_576, layout, selected)?;
         for (cap, bytes) in [(64, 50_530_304), (128, 101_058_560)] {
@@ -408,7 +406,7 @@ mod tests {
 
     #[test]
     fn live_program_preserves_base_operands_and_scratch_contract() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         let name = "qwen4_hc_pre";
         let exact = ProgramSpec { name: name.into(), pointers: vec!["residual".into(), "scratch".into()],
             scalar_kinds: vec![b'i'], scratch: [("scratch".into(), 128)].into_iter().collect(),
@@ -441,7 +439,7 @@ mod tests {
         assert_eq!((hc["hidden"].as_u64(), hc["streams"].as_u64(), hc["lowrank"].as_u64()),
             (Some(2048), Some(4), Some(256)));
         assert_eq!(expected(&cfg, "qwen4moe_shared")?["rows"], 1025);
-        let packed = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(&cfg)?;
+        let packed = cuteafd_loader_qwen4::families::qwen4::weight_layout::SharedGateUpLayout::new(&cfg)?;
         assert_eq!((packed.rows, packed.padding_rows), (1025, 0));
         let gdn = expected(&cfg, "qwen4moe_gdn_m64")?;
         assert_eq!((gdn["key_heads"].as_u64(), gdn["value_heads"].as_u64(), gdn["in_width"].as_u64()),
@@ -457,7 +455,7 @@ mod tests {
 
     #[test]
     fn pinned_exporter_attention_geometry_is_accepted_independently() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         // Literal fields from compile_qwen4_attn_post_aot, not expected().
         let mut spec = ProgramSpec { name: "qwen4_attn_post_kv_fp8".into(),
             pointers: vec![], scalar_kinds: vec![], scratch: Default::default(), capacity_rows: 4096,
@@ -476,7 +474,7 @@ mod tests {
 
     #[test]
     fn integer_record_names_and_literal_k1_geometry_are_validated() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         use crate::shared::prefill_packing::ProgramRows::SequenceLocal;
         // K1 frozen layout table: H=2, D=256. Independent of expected().
         for (suffix, format, bytes) in [("_kv_i8", "i8", 1072),
@@ -513,7 +511,7 @@ mod tests {
 
     #[test]
     fn qwen_geometry_rejects_stale_fields_and_missing_context() -> Result<()> {
-        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         for op in ["hc_pre", "hc_post_pre", "hc_post", "head", "head_fp8", "mtp_feedback", "router_scores",
             "shared", "add", "expert_input_quant", "ple_bf16", "ple_fp8", "ple_bf16_decode", "ple_fp8_decode", "ple_commit", "gdn_commit",
             "index_expand", "gdn_m64", "gdn_m4096", "gdn_w8_m64", "gdn_w8_m4096", "gdn_fp8_m64",

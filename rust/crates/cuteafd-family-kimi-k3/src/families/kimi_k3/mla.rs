@@ -5,7 +5,8 @@ use anyhow::{ensure, Context, Result};
 use crate::shared::{memory::{device::{Allocation, Device, Stream}, Tag}, placement::layers::AttentionShare, prefix::view};
 use cuteafd_core::prefix::ReuseRule;
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer, KimiMla, KimiMlaBatch, KimiMlaMode, KimiMlaWeights, MLA_PAGE_ROWS, MLA_RECORD_BYTES};
-use cuteafd_loader::{families::kimi_k3::config::{KimiAttention, KimiK3Config}, placement::{FfnMode, LayerMode, Placement}};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiAttention, families::kimi_k3::config::KimiK3Config};
+use cuteafd_loader_placement::{placement::FfnMode, placement::LayerMode, placement::Placement};
 use std::{ffi::c_void, rc::Rc};
 
 /// MLA pages alone could resume at a page boundary, but KDA recurrent state
@@ -47,7 +48,7 @@ impl<'a> Mla<'a> {
     }
     pub fn max_context(&self) -> usize {
         match &self.native { MlaNative::Dense(native) => native.max_context(),
-            MlaNative::Sparse { .. } => cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT }
+            MlaNative::Sparse { .. } => cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT }
     }
     pub fn splits(&self) -> usize {
         match &self.native { MlaNative::Dense(native) => native.splits(), MlaNative::Sparse { .. } => 16 }
@@ -269,16 +270,15 @@ impl CacheLayout {
     /// resident-layer inventory as the page bank. Not allocated while BMS is
     /// disabled; BMS owner IDs and byte extents are fixed here for admission.
     pub fn bms_owners(&self, slots: usize, marks: usize, decode_rows: usize, unit_rows: usize,
-        metadata_banks: usize) -> Result<Option<cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners>> {
+        metadata_banks: usize) -> Result<Option<cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners>> {
         let layers = self.layers.iter().enumerate().filter_map(|(layer, owner)| owner.is_some().then_some(layer)).collect();
-        cuteafd_loader::families::kimi_k3::bms::KimiBmsOwners::new(self.format, self.rank, layers, slots,
+        cuteafd_loader_kimi_k3::families::kimi_k3::bms::KimiBmsOwners::new(self.format, self.rank, layers, slots,
             marks, decode_rows, unit_rows, metadata_banks, self.parity)
     }
 
 
     fn backing_bytes(bytes: usize) -> u64 {
-        use cuteafd_loader::placement::planner::{SM120_ALLOCATION_GRANULARITY_BYTES as G,
-            SM120_SHARED_REQUEST_BYTES as SMALL};
+        use cuteafd_loader_placement::{placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES as G, placement::planner::SM120_SHARED_REQUEST_BYTES as SMALL};
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if bytes <= SMALL { bytes } else { bytes.div_ceil(G).saturating_mul(G) }
     }
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn context_pages_have_one_physical_owner_and_compact_offsets() -> Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-            let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
             let mut placement = super::super::admission::admit(super::super::admission::tests::inputs(&cfg))?.placement;
             for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
                 if *kind == KimiAttention::Mla { layer.mode = LayerMode::ContextSplit; }
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn bms_page_ranges_include_headers_and_refuse_partial_copies() -> Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-            let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
             let mut placement = super::super::admission::admit(super::super::admission::tests::inputs(&cfg))?.placement;
             for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
                 if *kind == KimiAttention::Mla { layer.mode = LayerMode::ContextSplit; }
@@ -560,8 +560,8 @@ mod tests {
     #[test]
     fn k31_context_index_cache_follows_page_parity() -> Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-            use cuteafd_loader::families::kimi_k3::config::KimiDsaConfig;
-            let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+            use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiDsaConfig;
+            let mut cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
             let mut placement = super::super::admission::admit(super::super::admission::tests::inputs(&cfg))?.placement;
             cfg.dsa = Some(KimiDsaConfig { heads: 32, head_dim: 128, topk: 2048 });
             for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn native_cache_bytes_and_recurrent_prefix_policy() {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap();
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap();
         assert_eq!(cfg.mla_record_values() * 2, MLA_RECORD_BYTES);
         assert_eq!(cfg.mla_layers() * MLA_RECORD_BYTES, 27 * 1024);
         assert!(!PREFIX_REUSE.partial());

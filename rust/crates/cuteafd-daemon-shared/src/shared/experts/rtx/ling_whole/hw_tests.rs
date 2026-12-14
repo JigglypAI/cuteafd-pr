@@ -5,7 +5,7 @@ use super::*;
 use crate::shared::experts::ling_hw::{self, Mode, ROW_BYTES, TOPK};
 use crate::shared::memory::device::Stream;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::plan::experts::{ling_bank_recipe, LingHome};
+use cuteafd_loader_ling3::{plan::experts::ling::ling_bank_recipe, plan::experts::ling::LingHome};
 
 #[test]
 #[ignore = "requires an SM120 GPU (CUTEAFD_LING_DEVICE), CUTEAFD_NATIVE_LIB, CUTEAFD_LING_FP8_SNAPSHOT \

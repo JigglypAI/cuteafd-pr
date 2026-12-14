@@ -10,8 +10,8 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
     #[test]
     fn eight_rank_user_launch_chain_has_no_hidden_count_caps() -> Result<()> {
         use clap::Parser;
-        use cuteafd_loader::plan::{testing, ExpertPlacement, PlanOptions,
-            deployment::{DeploymentOptions, DeploymentSpec}, layout::LayoutOptions};
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanOptions, plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions};
         let source = cuteafd_core::paths::repo_root();
         let data: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../../scripts/build/spark-package-ranges.json"))?;
@@ -19,7 +19,7 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
             .unwrap_or_else(|| cuteafd_core::paths::cache_root().expect("HOME")
                 .join("gate-venv/bin/python"));
         ensure!(python.is_file(), "CUTEAFD_TEST_PYTHON must name the gate Python");
-        let mut spark_rank_bytes = cuteafd_loader::serving_capacity::spark_memory::serving_bytes();
+        let mut spark_rank_bytes = cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes();
         // The two simulated ranks repeat the first measured serving host.
         spark_rank_bytes.extend([spark_rank_bytes[0]; 2]);
         let entries: Vec<String> = data["entries"].as_object().unwrap().keys().filter(|key| {
@@ -94,9 +94,9 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                 else if family == "kimik3" { Some(testing::write_kimi_installed_inventory(root.path(), false)) }
                 else if family == "ml4" {
                     // Its K6 core plans against the native programs of its own geometry.
-                    let checkpoint = cuteafd_loader::plan::Checkpoint::open(&snapshot)?;
-                    let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?;
-                    let core = cuteafd_loader::families::glm5::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+                    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&snapshot)?;
+                    let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?;
+                    let core = cuteafd_loader_glm5::families::glm5::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
                     let path = root.path().join("PROGRAMS.json");
                     std::fs::write(&path, testing::glm_k6_programs(&cfg, &core)?.to_string())?;
                     Some(path)
@@ -111,13 +111,13 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                 else { None };
             let options = PlanOptions {
                 // This topology fixture publishes owned-MLA programs, not Context kernels.
-                attention_placement: (family == "kimik3").then_some(cuteafd_loader::placement::AttentionPlacement::Layers),
+                attention_placement: (family == "kimik3").then_some(cuteafd_loader_placement::placement::AttentionPlacement::Layers),
                 placement: ExpertPlacement::from_spark_ranks(8),
-                draft_ownership: Some(cuteafd_loader::plan::spec::DraftOwnership::None),
-                vision: cuteafd_loader::plan::MediaMode::Off, audio: cuteafd_loader::plan::MediaMode::Off,
+                draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None),
+                vision: cuteafd_loader_plan::plan::MediaMode::Off, audio: cuteafd_loader_plan::plan::MediaMode::Off,
                 mapped_scale_host_budget_bytes: Some(64 << 30),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                    rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; gpus], host_cache_bytes: Some(0), pool_tokens: Some(262_144),
+                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus], host_cache_bytes: Some(0), pool_tokens: Some(262_144),
                     spark_rank_bytes: spark_rank_bytes.clone(),
                     context_tokens: 262_144, prefill_rows: 4096, prefill_lanes: 1,
                     workspace_manifest: manifest, glm5_drafter_disabled: true, glmf_drafter_disabled: true,
@@ -138,7 +138,7 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
             if key == "minimax:nvfp4" {
                 // When MiniMax becomes servable, replace this refusal witness with the
                 // complete N8 launch/count-cap chain below rather than silently accepting it.
-                assert_eq!(report.runtime, Some(cuteafd_loader::plan::RuntimeStatus::Planned), "{key}: qualify the real launch chain");
+                assert_eq!(report.runtime, Some(cuteafd_loader_plan::plan::RuntimeStatus::Planned), "{key}: qualify the real launch chain");
                 assert!(!report.wip_launchable(), "{key}: qualify the real launch chain");
                 assert!(report.hints.iter().any(|hint| hint.what
                     == "planned family has no executable serving admission in this build"),
@@ -177,7 +177,7 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
             // Coverage follows each family's own runtime status: a Planned family must
             // be refused at deployment until it serves; flipping it to Serving puts it
             // through the whole chain below (and requires its launch dispatch).
-            if report.runtime == Some(cuteafd_loader::plan::RuntimeStatus::Planned) {
+            if report.runtime == Some(cuteafd_loader_plan::plan::RuntimeStatus::Planned) {
                 let refused = DeploymentOptions { rtx_gpus: gpus,
                     peers: (0..8).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
                     speculator: "off".into(), ..Default::default() };
@@ -266,10 +266,10 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
             let hidden = catalog.routed_experts().geometry()?.hidden as u64;
             let rows = deployment.prefill_unit_rows;
             let waves = deployment.prefill_waves;
-            let intake = cuteafd_loader::serving_capacity::prefill_return_bytes(waves, rows, peers as u64, hidden);
+            let intake = cuteafd_loader_placement::serving_capacity::prefill_return_bytes(waves, rows, peers as u64, hidden);
             assert_eq!(intake, 8 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(waves * rows * hidden * 2)?, "{key}");
             if family == "v41" {
-                use cuteafd_loader::placement::families::deepseek_v41::owners;
+                use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
                 let charged = owners::transports_bytes(64, 2, rows, peers, waves as usize, cuteafd_core::SparkReplyFormat::Bf16)?;
                 assert_eq!(charged, 2 * (8 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(64 * 5120 * 2)?
                     + 2 * 64 * 5120 * 2) + rows * waves * 5120 * 2
@@ -280,13 +280,13 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 // joint contract, not an exact item in the old host ledger.
                 let ledger = report.phase_ledger.as_ref().expect("joint V4.1 physical ledger");
                 let host = ledger.budgets.iter().find(|budget|
-                    budget.locations.contains(&cuteafd_loader::placement::planner::Location::HOST))
+                    budget.locations.contains(&cuteafd_loader_placement::placement::planner::Location::HOST))
                     .expect("shared host budget");
                 let intake = rows * waves * hidden * 4 * peers as u64 * 3;
                 let router = (rows + 64) * (hidden * 2 + 8 * 8);
                 let staging = (rows + 64) * hidden * 8 + (2 << 20);
                 let ready = ledger.phases.iter().find(|phase| phase.budget == host.id
-                    && phase.phase == cuteafd_loader::placement::planner::Phase::Ready)
+                    && phase.phase == cuteafd_loader_placement::placement::planner::Phase::Ready)
                     .expect("ready host phase");
                 assert_eq!(ready.opaque, intake + router + staging,
                     "{key}: shared PINNED intake estimate omits a rank or wave");
@@ -342,21 +342,21 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 let (group, expected) = if matches!(family, "mimo" | "mimof" | "mimop") {
                     ("mimo/spark-intake-upper-bound", (rows * waves + 64) * hidden * 2 * 8)
                 } else if family == "muse" {
-                    use cuteafd_loader::families::muse_spark::{MuseSparkConfig, replies::Cutoff};
-                    let checkpoint = cuteafd_loader::plan::Checkpoint::open(&snapshot)?;
+                    use cuteafd_loader_muse_spark::{families::muse_spark::MuseSparkConfig, families::muse_spark::replies::Cutoff};
+                    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&snapshot)?;
                     let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
                     let layout = options.layout.as_ref().unwrap();
-                    let prefill = cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan {
+                    let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan {
                         unit_rows: rows, waves, span_rows: rows * waves,
                     };
                     let cutoff = Cutoff::with_formats(layout.muse_partial_bf16_max_rows,
-                        cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+                        cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
                         layout.spark_reply_formats)?;
-                    let transport = cuteafd_loader::placement::families::muse_spark::host_transport(
+                    let transport = cuteafd_loader_muse_spark::placement::families::muse_spark::host_transport(
                         &cfg, prefill, cutoff, layout.resolved_state_slots("muse_spark") as usize, peers)?;
                     ("spark-intake", transport.intake)
                 } else {
-                    let endpoints = cuteafd_loader::plan::layout::spark_endpoints(
+                    let endpoints = cuteafd_loader_plan::plan::layout::spark_endpoints(
                         report.family.as_deref().unwrap(), report.prefill_transports.unwrap()) as u64;
                     ("spark-intake", rows * waves * hidden * 2 * 8 * endpoints)
                 };

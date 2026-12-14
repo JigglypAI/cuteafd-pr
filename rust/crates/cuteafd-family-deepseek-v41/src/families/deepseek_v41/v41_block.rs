@@ -873,7 +873,7 @@ mod input_storage_tests {
     fn windowed_input_units_match_private_runs_behind_a_gated_stream() -> Result<()> {
         // SAFETY: the library outlives all allocations, streams and weights.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let names = ["embed.weight".to_owned()];
         let table = NativeRtxTensors::load(&library, &catalog, &names,
@@ -922,7 +922,7 @@ mod input_storage_tests {
                 .map(|i| (42 + i * 7919 + seed * 103 + cycle * 97) as u32 % 129280).collect());
             let features: [Vec<u8>; 2] = std::array::from_fn(|seed| (0..5120)
                 .flat_map(|i| (0x3f00u16 + ((i + seed * 17) % 128) as u16).to_ne_bytes()).collect());
-            if cycle == 2 { for ids in &mut tokens { ids[rows - 1] = cuteafd_loader::V41_IMAGE_TOKEN_ID; } }
+            if cycle == 2 { for ids in &mut tokens { ids[rows - 1] = cuteafd_loader_io::V41_IMAGE_TOKEN_ID; } }
             let images = |seed: usize| if cycle == 2 { vec![(rows - 1, features[seed].as_slice())] }
                 else { Vec::new() };
             let positions: [Vec<u64>; 2] = std::array::from_fn(|seed| (0..rows)
@@ -932,10 +932,10 @@ mod input_storage_tests {
             let scales: [Vec<u8>; 2] = std::array::from_fn(|seed| vec![if cycle == 1 { 0x38 + seed as u8 } else { 127 };
                 rows * 24 * if cycle == 1 { 16 } else { 8 }]);
             let masks: [Vec<u8>; 2] = std::array::from_fn(|seed| (0..rows).map(|i| ((seed + i) % 2) as u8).collect());
-            let gathered = |seed: usize| cuteafd_loader::EngramGatherView {
+            let gathered = |seed: usize| cuteafd_loader_placement::EngramGatherView {
                 weights: &packed[seed], scales: &scales[seed], text_mask: &masks[seed], rows,
-                layer_index: 0, encoding: if cycle == 1 { cuteafd_loader::EngramEncoding::Nvfp4 }
-                    else { cuteafd_loader::EngramEncoding::Fp8 }, global_scale: 1.0,
+                layer_index: 0, encoding: if cycle == 1 { cuteafd_loader_placement::EngramEncoding::Nvfp4 }
+                    else { cuteafd_loader_placement::EngramEncoding::Fp8 }, global_scale: 1.0,
             };
             for slot in 0..2 {
                 let start = if (slot + cycle) % 2 == 0 { 0 } else { unit };
@@ -1024,7 +1024,7 @@ mod input_storage_tests {
         use crate::shared::memory::{DeviceAllocation, device::{Device, Stream}};
         // SAFETY: the library outlives every allocation and stream below.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
             &std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let names = ["embed.weight".to_owned()];
         let table = NativeRtxTensors::load(&library, &catalog, &names,
@@ -1049,9 +1049,9 @@ mod input_storage_tests {
         let packed: [Vec<u8>; 2] = std::array::from_fn(|seed| vec![0x28 + seed as u8; widths[seed] * 24 * 256]);
         let scales: [Vec<u8>; 2] = std::array::from_fn(|seed| vec![127; widths[seed] * 24 * 8]);
         let masks: [Vec<u8>; 2] = std::array::from_fn(|seed| vec![1; widths[seed]]);
-        let gathered = |seed: usize| cuteafd_loader::EngramGatherView {
+        let gathered = |seed: usize| cuteafd_loader_placement::EngramGatherView {
             weights: &packed[seed], scales: &scales[seed], text_mask: &masks[seed], rows: widths[seed],
-            layer_index: 0, encoding: cuteafd_loader::EngramEncoding::Fp8, global_scale: 1.0,
+            layer_index: 0, encoding: cuteafd_loader_placement::EngramEncoding::Fp8, global_scale: 1.0,
         };
         // Gate inputs are private and fully prepared before any reader is gated.
         let mut private_uploads = [EngramDeviceRows::new(&library, unit, usize::MAX)?,

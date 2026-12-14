@@ -1,11 +1,10 @@
 use super::*;
-use cuteafd_loader::push_load::builder::Builder;
+use cuteafd_loader_placement::push_load::builder::Builder;
 use crate::shared::memory::device::Device;
 use anyhow::Context;
-use cuteafd_loader::push_load::Credentials;
+use cuteafd_loader_placement::push_load::Credentials;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, push_ring::DEFAULT_SLOT_BYTES};
-use cuteafd_loader::{plan::testing::{qwen4_config, qwen4_exl3, write_snapshot},
-    push_load::{proto::{Event, Request}, slot, PushClient}};
+use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
 use std::{fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
 
 
@@ -44,7 +43,7 @@ fn stalled_sparknest_join_times_out_with_rank_and_ring_bytes() -> Result<()> {
     let ring = tempfile::tempfile()?;
     let started = std::time::Instant::now();
     let result = join_stage(7, 6, 0, "SparkNest client.join", 128 << 20, || {
-        Ok(client.join(cuteafd_loader::push_load::JoinArgs { group: 7, token: 11, rank: 6,
+        Ok(client.join(cuteafd_loader_placement::push_load::JoinArgs { group: 7, token: 11, rank: 6,
             ring_fd: ring.as_raw_fd(), slots: 128, slot_bytes: 1 << 20 })?)
     });
     drop(release);
@@ -117,9 +116,9 @@ fn whole_owners_preserve_checkpoint_shards_on_either_dense_rank() -> Result<()> 
 #[cfg(test)]
 #[test]
 fn exlr8_coordinator_plan_uses_actual_world_and_committed_native_inventory() -> Result<()> {
-    use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
+    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
     let root = tempfile::tempdir()?;
-    cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+    cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
     let catalog = crate::shared::memory::push_exlr8::tests::fixture_catalog(root.path())?;
     for world in [1, 2] {
         let budgets = (0..world).map(|rank| Residency::plan(root.path(), "mixed", 3,
@@ -475,7 +474,7 @@ fn combined_rank_lands_dense_operands_and_tp2_halves_exactly() -> Result<()> {
     let mut builder = Builder::new(root.path(), arenas);
     for (name, &(start, bytes)) in dense_names.iter().zip(&planned) {
         builder.contiguous(&Builder::v41_source(&catalog, name)?, 0, bytes,
-            cuteafd_loader::push_load::builder::Destination { rank: rank as u32, offset: start, bytes })?;
+            cuteafd_loader_placement::push_load::builder::Destination { rank: rank as u32, offset: start, bytes })?;
     }
     plan.append_at(&mut builder, &catalog, rank as u32, base)?;
     let combined = builder.finish()?;
@@ -577,11 +576,11 @@ fn dense_planning_error_sends_the_whole_group_to_mount() -> Result<()> {
     // Non-EXL3 groups carry dense-only coordinator ranks, not EXL3 TP2 halves.
     let root = tempfile::tempdir_in(fixture.directory())?;
     let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(),
-        cuteafd_loader::formats::fp8_experts::ExpertFormat::Fp8Block128, false)?;
+        cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Fp8Block128, false)?;
     mark(root.path(), c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
     dense_error_mount_group(&library, root.path(), &catalog, false)?;
     let root = tempfile::tempdir_in(fixture.directory())?;
-    cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+    cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
     let catalog = crate::shared::memory::push_exlr8::tests::fixture_catalog(root.path())?;
     mark(root.path(), c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
     dense_error_mount_group(&library, root.path(), &catalog, false)?;
@@ -594,7 +593,7 @@ fn dense_error_mount_group(library: &cuteafd_ffi::NativeLibrary, root: &std::pat
     if tp2 { for gpu in 0..2 {
         let plan = CoordinatorExpertPlan::new(catalog, &[0, 1], gpu, usize::MAX)?;
         let checked = plan.checked(Some(catalog), root, sparks + 2, sparks + gpu)?;
-        assert!(checked.plan.files.iter().all(|f| cuteafd_loader::push_load::is_push_shard(&root.join(f))),
+        assert!(checked.plan.files.iter().all(|f| cuteafd_loader_placement::push_load::is_push_shard(&root.join(f))),
             "without the dense error the TP2 halves would be offered");
     } }
     let (push, coordinator_streams, _) = CoordinatorPush::prepare(root, Some(catalog), 2,
@@ -774,13 +773,13 @@ fn sparknest_model_one_coordinator_rank_beside_spark_ranks() {
 /// the group driver lays them out) received through a ring from a fake
 /// SparkNest that streams the rank's checked plan in plan order, then
 /// committed. For installed-checkpoint goldens on real or fake devices.
-pub fn receive_pushed<'a>(device: Device<'a>, catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+pub fn receive_pushed<'a>(device: Device<'a>, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
     root: &std::path::Path, socket_dir: &std::path::Path, records: &crate::shared::experts::rtx::dense::Records,
     tp2: Option<CoordinatorExpertPlan>, sparks: usize, gpu: usize) -> Result<PushedExperts<'a>> {
     single_set(receive_pushed_sets(device, catalog, root, socket_dir, records, tp2.into_iter().collect(), sparks, gpu)?)
 }
 
-pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
     root: &std::path::Path, _socket_dir: &std::path::Path, records: &crate::shared::experts::rtx::dense::Records,
     tp2: Vec<CoordinatorExpertPlan>, sparks: usize, gpu: usize) -> Result<Vec<PushedExperts<'a>>> {
     use crate::shared::experts::rtx::dense::RankLayout;
@@ -881,7 +880,7 @@ pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_load
         &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES);
     if !server.is_finished() {
         // A rank that failed before joining never connects: wake the fake source.
-        let _ = cuteafd_loader::push_load::Conn::connect(&socket);
+        let _ = cuteafd_loader_placement::push_load::Conn::connect(&socket);
     }
     let served = server.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked"))?;
     let received = received?;
@@ -1249,7 +1248,7 @@ fn coordinator_ranks_alone_push_dense_records_exactly() -> Result<()> {
             }
         }
         coordinator.send_event(&Event::Planned(Default::default()))?;
-        let plan = cuteafd_loader::push_load::plan::Plan { files, patterns, entries };
+        let plan = cuteafd_loader_placement::push_load::plan::Plan { files, patterns, entries };
         let joined = joins.join().map_err(|_| anyhow::anyhow!("join acceptor panicked"))??;
         for (rank, conn, ring, slots, slot_bytes) in &joined {
             let mut runs = Vec::new();
@@ -1401,7 +1400,7 @@ fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()
     std::fs::write(fixture.directory().join("events"), b"")?;
     for padded in [false, true] {
         let root = tempfile::tempdir_in(fixture.directory())?;
-        cuteafd_loader::plan::testing::exlr8::fixture(root.path(), padded);
+        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), padded);
         let catalog = fixture_catalog(root.path())?;
         for gpu in 0..2 {
             for fail in [false, true] {
@@ -1414,9 +1413,9 @@ fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()
                 let mut builder = Builder::new(root.path(), arenas);
                 let dense_source = root.path().join("dense/exlr8-dense-000.safetensors");
                 let dense_bytes = std::fs::read(&dense_source)?[..32].to_vec();
-                builder.contiguous(&cuteafd_loader::push_load::builder::Source {
+                builder.contiguous(&cuteafd_loader_placement::push_load::builder::Source {
                     path: dense_source, offset: 0, bytes: dense_bytes.len() as u64 }, 0, dense_bytes.len() as u64,
-                    cuteafd_loader::push_load::builder::Destination { rank: rank as u32, offset: 0,
+                    cuteafd_loader_placement::push_load::builder::Destination { rank: rank as u32, offset: 0,
                         bytes: dense_bytes.len() as u64 })?;
                 plan.append_at(&mut builder, &catalog, rank as u32, base)?;
                 let combined = builder.finish()?;
@@ -1497,10 +1496,10 @@ fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()
 #[cfg(test)]
 #[test]
 fn selected_view_group_rejects_cross_mode_expert_catalog() -> Result<()> {
-    use cuteafd_loader::plan::checkpoint::{CoreView, CheckpointView};
+    use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
     let root = tempfile::tempdir()?;
     let (tensors, _) = qwen4_exl3(1, 4);
-    cuteafd_loader::plan::testing::write_mc_snapshot(root.path(), &qwen4_config(1), &tensors,
+    cuteafd_loader_placement::plan::testing::write_mc_snapshot(root.path(), &qwen4_config(1), &tensors,
         &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]));
     let original = CheckpointView::select(root.path(), CoreView::Original)?;
     let compact = CheckpointView::select(root.path(), CoreView::K8Compact)?;

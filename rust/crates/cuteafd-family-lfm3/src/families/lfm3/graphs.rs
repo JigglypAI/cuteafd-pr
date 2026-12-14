@@ -14,10 +14,8 @@ use crate::shared::{
     memory::device::Stream,
 };
 use anyhow::{bail, ensure, Result};
-use cuteafd_loader::{
-    families::lfm3::REDUCE_SLOTS,
-    placement::graph_reserve::{Resolved, GRAPH_CHUNK},
-};
+use cuteafd_loader_lfm3::families::lfm3::REDUCE_SLOTS;
+use cuteafd_loader_placement::{placement::graph_reserve::Resolved, placement::graph_reserve::GRAPH_CHUNK};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -253,7 +251,7 @@ fn capture_cycle(cycle: Cycle) -> bool {
 pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>> {
     Ok((0..ranks)
         .map(|index| {
-            cuteafd_loader::serving_capacity::lfm3_graphs::policy(ranks, index, decode_graphs)
+            cuteafd_loader_lfm3::serving_capacity::lfm3_graphs::policy(ranks, index, decode_graphs)
         })
         .collect::<std::result::Result<_, _>>()?)
 }
@@ -586,7 +584,7 @@ impl<'a> Graphs<'a> {
         if !capture_cycle(self.cycle.get()) {
             return eager("cycle");
         }
-        if cuteafd_loader::serving_capacity::peer_graph_host_hooks() {
+        if cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks() {
             return eager("peer_host_hooks");
         }
         self.limits.validate(key)?;

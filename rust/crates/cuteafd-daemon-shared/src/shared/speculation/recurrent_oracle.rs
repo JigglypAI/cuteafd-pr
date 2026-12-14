@@ -5,13 +5,13 @@ use crate::shared::{experts::rtx::dense::{DenseLoad,Operand,Rect},
     memory::{device::{Allocation,Device,Stream},Tag,weight_arena::DeviceWeightArena}};
 use anyhow::{ensure,Context,Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::{formats::block_dspark::recurrent::{loading::RecurrentSource,runtime::RecurrentRuntimeLayout},
-    plan::checkpoint::{CheckpointView,Checkpoint,CoreView},serving_capacity::WeightArenaLayout};
+use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::Checkpoint, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::loading::RecurrentSource, families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::{collections::BTreeMap,path::Path,rc::Rc,os::unix::fs::FileExt};
 
 fn tensor(path:&Path,name:&str)->Result<Vec<u8>> {
-    let header=cuteafd_loader::read_safetensors_metadata(path)?.into_iter().find(|t|t.name==name).context("oracle fixture tensor absent")?;
+    let header=cuteafd_loader_io::read_safetensors_metadata(path)?.into_iter().find(|t|t.name==name).context("oracle fixture tensor absent")?;
     let mut bytes=vec![0;usize::try_from(header.byte_length)?];
     std::fs::File::open(path)?.read_exact_at(&mut bytes,header.byte_offset)?;Ok(bytes)
 }

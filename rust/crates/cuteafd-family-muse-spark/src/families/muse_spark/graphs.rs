@@ -45,7 +45,7 @@ impl<'a> Graphs<'a> {
                 "Muse bucketed graphs need a decode width within {} rows and a same-device step header",
                 super::live_rows::MAX_ROWS);
         }
-        let reserve = cuteafd_loader::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, true,
+        let reserve = cuteafd_loader_muse_spark::serving_capacity::muse_graphs::policy(ranks, onboard_layers, rank, true,
             charged_buckets)?;
         let mut bank = GraphBank::new();
         bank.attach_device(device.library, device.id, reserve.bytes, Site {

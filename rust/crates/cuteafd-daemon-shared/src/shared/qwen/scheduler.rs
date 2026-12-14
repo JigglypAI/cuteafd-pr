@@ -143,7 +143,7 @@ pub trait Backend<'a> {
     /// `tokens[resume..]` in chunks ending at `chunk_ends` (the scheduler's
     /// plan), from admission on. The handle's commits move its window.
     fn read_ahead(&self, _placement: &Self::Placement, _tokens: &[u32], _resume: usize, _chunk_ends: &[usize])
-        -> Option<cuteafd_loader::LookaheadHandle> { None }
+        -> Option<cuteafd_loader_io::LookaheadHandle> { None }
     /// Read one complete decode round's table rows, each member's tokens after its history.
     fn prefetch_decode(&self, _members: &[(&[u32], &[u32])]) {}
     fn require_live(&self) -> Result<()>;
@@ -245,7 +245,7 @@ use tokio::sync::mpsc;
 /// marker spellings). Other Qwen scheduler users retain text detokenization.
 enum Output {
     TokenIds,
-    Text { decoder: cuteafd_loader::StreamingTokenDecoder, buffered: usize },
+    Text { decoder: cuteafd_loader_io::StreamingTokenDecoder, buffered: usize },
 }
 
 impl Output {
@@ -254,7 +254,7 @@ impl Output {
             Ok(Self::TokenIds)
         } else {
             Ok(Self::Text {
-                decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?,
+                decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?,
                 buffered: 0,
             })
         }
@@ -459,7 +459,7 @@ struct Prefill<'a, P, D> {
     prompt_row: Option<Vec<f32>>,
     started: Instant,
     /// The prompt's table rows being read ahead; commits follow `done`.
-    ahead: Option<cuteafd_loader::LookaheadHandle>,
+    ahead: Option<cuteafd_loader_io::LookaheadHandle>,
     /// Seconds in this prompt's chunks, and their engine phases.
     busy: f64,
     phases: [f64; 2],
@@ -1205,7 +1205,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let cache = cache;
-        let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(snapshot)?;
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
         let mut selector = TokenSelector::new(engine.library(), select, geometry.vocab_size, geometry.decode_rows)?;
         engine.selector_ready(&mut selector)?;
         let shared = if width > 0 {
@@ -2561,7 +2561,7 @@ mod loop_abort_tests {
         use tower::ServiceExt;
 
         let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?);
-        let tokenizer = cuteafd_loader::LoadedTokenizer::from_tiktoken_snapshot(&snapshot)?;
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_tiktoken_snapshot(&snapshot)?;
         let dir = byte_tokenizer();
         // Test transport/control semantics, not a numerical reference. The
         // checkpoint-native tokenizer supplies ordinary token IDs, including a

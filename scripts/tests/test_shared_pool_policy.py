@@ -6,7 +6,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = ROOT / "rust/crates"
-CORE = Path("cuteafd-loader/src/placement")
+CORE = Path("cuteafd-loader-placement/src/placement")
 EXCEPTIONS = ()
 FIELDS = "context|compiled_context|requested|target|floor|ceiling|max|unit_rows"
 
@@ -68,13 +68,14 @@ def test_source_audit_accepts_fact_inputs_and_read_only_policy():
 
 
 def test_memory_policy_bounds_have_one_placement_call_site():
+    from loader_sources import loader_rs_files
     calls = []
-    for path in (CRATES / "cuteafd-loader/src").rglob("*.rs"):
+    for path in loader_rs_files(ROOT):
         for line, text in enumerate(path.read_text().splitlines(), 1):
             if re.search(r"\.kv\s*\(|MemoryPolicy\s*::\s*kv\s*\(", text):
                 calls.append((path.relative_to(CRATES).as_posix(), line))
     assert len(calls) == 1, calls
-    assert calls[0][0] == "cuteafd-loader/src/placement/pool.rs", calls
-    source = (CRATES / "cuteafd-loader/src/placement/pool.rs").read_text()
+    assert calls[0][0] == "cuteafd-loader-placement/src/placement/pool.rs", calls
+    source = (CRATES / "cuteafd-loader-placement/src/placement/pool.rs").read_text()
     for field in ["target", "floor", "max", "ceiling"]:
         assert f"pub(super) {field}:" in source

@@ -140,7 +140,7 @@ pub fn resolve(requested: DecodeGraphBuckets, qualified: bool, graphs: impl Into
 /// `graphs` is the effective state from the reserve [`super::graphs::reserve`]
 /// resolves: a zero reserve runs decode eagerly, so `on` fails closed.
 pub fn resolve_launch(requested: DecodeGraphBuckets, graphs: DecodeGraphState, programs: &cuteafd_ffi::programs::Programs<'_>,
-    world: usize, formats: cuteafd_loader::families::lfm3::cache::KvFormats, capacity: usize, decode_rows: usize) -> Result<bool> {
+    world: usize, formats: cuteafd_loader_lfm3::families::lfm3::cache::KvFormats, capacity: usize, decode_rows: usize) -> Result<bool> {
     resolve(requested, false, graphs, decode_rows,
         || Ok(requirements(super::programs::missing_live(programs, world, formats)?, capacity, decode_rows)))
 }
@@ -238,7 +238,7 @@ mod tests {
         assert!(error.contains("--decode-graphs true") && error.contains(FAMILY), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, false, 64, ready).unwrap());
         // `CUTEAFD_GPU_GRAPH_RESERVE=0` runs decode eagerly: `on` fails closed, `auto` stays padded.
-        let zero = DecodeGraphState::effective(true, [cuteafd_loader::placement::graph_reserve::disabled(0)]);
+        let zero = DecodeGraphState::effective(true, [cuteafd_loader_placement::placement::graph_reserve::disabled(0)]);
         let error = resolve(DecodeGraphBuckets::On, false, zero, 64, ready).unwrap_err().to_string();
         assert!(error.contains("GPU_GRAPH_RESERVE"), "{error}");
         assert!(!resolve(DecodeGraphBuckets::Auto, true, zero, 64, ready).unwrap());
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn ladder_is_the_shared_ladder_clamped_and_every_edge_is_a_rung() {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS;
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS;
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
         assert_eq!(ladder(1), [1]);

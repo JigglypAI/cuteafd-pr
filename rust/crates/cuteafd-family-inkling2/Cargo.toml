@@ -19,7 +19,11 @@ cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-engine = { path = "../cuteafd-engine" }
-cuteafd-loader = { path = "../cuteafd-loader" }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2" }
+cuteafd-loader-io = { path = "../cuteafd-loader-io" }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4" }
 cuteafd-transport = { path = "../cuteafd-transport" }
 io-uring.workspace = true
 libc.workspace = true
@@ -36,7 +40,11 @@ async-stream.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared", features = ["test-support"] }
-cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
+cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["test-support"] }
+cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
+cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
+cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
+cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
 tempfile.workspace = true

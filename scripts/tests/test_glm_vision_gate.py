@@ -172,7 +172,7 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
     runtime = module.split("blas_head: args.resolved_target_head().blas_head(", 1)[1].split("representation, resident", 1)[0]
     assert '!self.native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head"))' in runtime
     assert "representation.head == head::GlmfHeadFormat::Bf16" in runtime
-    layout = (ROOT / "rust/crates/cuteafd-loader/src/plan/layout/glm5_flash.rs").read_text()
+    layout = (ROOT / "rust/crates/cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs").read_text()
     assert layout.index("representation.head.resolve(") < layout.index("blas_head:")
     selection = layout.split("blas_head:", 1)[1].split("resident, workspace", 1)[0]
     assert 'exlr8.is_some() || core.get_weight("lm_head").is_some()' in selection
@@ -224,11 +224,11 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     # Scoring borrows ordinary lazy prefill lanes; it has no startup-only owner.
     assert "pub fn prepare_scoring_prefill(" not in source
     # Retained handles are named owners, not a mixed per-workspace residual.
-    graphs = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/glmf_graphs.rs").read_text()
+    graphs = (ROOT / "rust/crates/cuteafd-loader-glm5-flash/src/serving_capacity/glmf_graphs.rs").read_text()
     assert "WORKSPACE_RUNTIME_OVERHEAD_BYTES" not in graphs
-    admission = (ROOT / "rust/crates/cuteafd-loader/src/placement/families/glm5_flash/admission.rs").read_text()
+    admission = (ROOT / "rust/crates/cuteafd-loader-glm5-flash/src/placement/families/glm5_flash/admission.rs").read_text()
     assert 'p::serving::blas_components("sm_120"' in admission
-    search = (ROOT / "rust/crates/cuteafd-loader/src/placement/planner/search.rs").read_text()
+    search = (ROOT / "rust/crates/cuteafd-loader-placement/src/placement/planner/search.rs").read_text()
     solve = search.split("pub fn solve(", 1)[1]
     assert solve.index("recipe.prepare(&request)?") < solve.index("contract.add_driver_page_tables()")
     assert solve.index("contract.add_driver_page_tables()") < solve.index("apply_reserve_override(")

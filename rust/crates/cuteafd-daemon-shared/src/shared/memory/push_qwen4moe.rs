@@ -3,9 +3,9 @@
 //! the first_unit lookups are generated on the receiving rank.
 use super::weight_arena::ArenaLayout;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::qwen4::Qwen4Config;
-use cuteafd_loader::placement::families::qwen4::moe_experts::{mount::ExpertSources, ExpertArena, ExpertHome};
-use cuteafd_loader::push_load::{builder::{Builder, CheckedPlan}, PushClient, PushGroup};
+use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
+use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::mount::ExpertSources, placement::families::qwen4::moe_experts::ExpertArena, placement::families::qwen4::moe_experts::ExpertHome};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::PushClient, push_load::PushGroup};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::{ops::Range, path::Path};
@@ -51,7 +51,7 @@ impl RankPlan {
 
 /// The whole group's plan: every offer must be exactly the rank the admission assigned.
 fn checked_plan(root: &Path, sources: &ExpertSources, layers: Range<usize>,
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer]) -> Result<CheckedPlan> {
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer]) -> Result<CheckedPlan> {
     let world = assignments.len();
     ensure!(offers.len() == world, "Qwen4 MoE push world differs from admission");
     let mut builder = Builder::new(root, offers.iter().map(|offer| offer.arena_bytes).collect());
@@ -66,13 +66,13 @@ fn checked_plan(root: &Path, sources: &ExpertSources, layers: Range<usize>,
 }
 
 pub fn prepare(snapshot: &Path, layers: Range<usize>,
-    assignments: &[cuteafd_loader::placement::SparkAssignment], offers: &[Offer]) -> Result<PushGroup> {
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    assignments: &[cuteafd_loader_placement::placement::SparkAssignment], offers: &[Offer]) -> Result<PushGroup> {
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let sources = ExpertSources::open(snapshot)?;
     let checked = checked_plan(&root, &sources, layers, assignments, offers)?;
-    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+    ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "Qwen4 MoE push source is not a SparkNest shard");
-    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader::push_load::proto::RankSpec {
+    let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
     let group = PushClient::default().create(ranks, &checked.plan)?;
@@ -82,7 +82,7 @@ pub fn prepare(snapshot: &Path, layers: Range<usize>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::SparkAssignment;
+    use cuteafd_loader_placement::placement::SparkAssignment;
 
     #[test]
     fn worker_offers_match_the_admitted_rank_arena_and_seal_each_rank() -> Result<()> {

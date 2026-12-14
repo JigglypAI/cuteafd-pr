@@ -245,13 +245,13 @@ pub fn report(record: &serde_json::Value) -> Result<()> {
 }
 
 /// The Ling config of an installed snapshot.
-pub fn config(snapshot: &Path) -> Result<cuteafd_loader::families::ling3::Ling3Config> {
-    cuteafd_loader::families::ling3::Ling3Config::from_hf(&serde_json::from_slice::<serde_json::Value>(
+pub fn config(snapshot: &Path) -> Result<cuteafd_loader_ling3::families::ling3::Ling3Config> {
+    cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(&serde_json::from_slice::<serde_json::Value>(
         &std::fs::read(snapshot.join("config.json"))?)?)
 }
 
 /// Every routed layer except the gated ones (the other home of the recipe).
-pub fn other_layers(cfg: &cuteafd_loader::families::ling3::Ling3Config) -> Vec<usize> {
+pub fn other_layers(cfg: &cuteafd_loader_ling3::families::ling3::Ling3Config) -> Vec<usize> {
     cfg.routed_layers().into_iter().filter(|layer| !LAYERS.contains(layer)).collect()
 }
 

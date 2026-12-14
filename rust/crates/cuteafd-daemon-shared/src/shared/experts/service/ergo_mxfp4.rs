@@ -20,10 +20,7 @@ use cuteafd_ffi::{
     ergo::{EXPERTS, ExpertActivations, HIDDEN, INTERMEDIATE, Mxfp4InputFormat, TOPK},
     programs::Programs,
 };
-use cuteafd_loader::{
-    OfficialV41Catalog,
-    formats::fp8_experts::{ExpertFormat, Slicing},
-};
+use cuteafd_loader_placement::{OfficialV41Catalog, formats::fp8_experts::ExpertFormat, formats::fp8_experts::Slicing};
 use std::collections::BTreeMap;
 
 pub(super) fn is_checkpoint(catalog: &OfficialV41Catalog) -> Result<bool> {
@@ -35,9 +32,9 @@ pub(super) fn is_checkpoint(catalog: &OfficialV41Catalog) -> Result<bool> {
 
 fn reply(prefill: bool) -> Reply {
     Reply::spark(
-        cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+        cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(),
-            cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
+            cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Mxfp4,
         ),
         prefill,
     )
@@ -62,7 +59,7 @@ pub(super) fn validate_exports<'a>(
     capacity: usize,
     merged_wave_rows: Option<usize>,
 ) -> Result<()> {
-    let native = cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4;
+    let native = cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Mxfp4;
     ensure!(native.supports(world), "{}", native.refusal(world));
     let activations = cuteafd_ffi::ergo::expert_activations();
     for width in widths(world)? {
@@ -128,7 +125,7 @@ pub(super) fn load<'a>(
         host = host.max(load.host);
         pinned = pinned.max(load.pinned);
     }
-    let regions = cuteafd_loader::serving_capacity::fp8_expert_regions(
+    let regions = cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
         tensors,
         &layers,
         config.world,
@@ -143,7 +140,7 @@ pub(super) fn load<'a>(
     let resident = layout.bytes();
     let workspace = spark_execution_workspace(config, |_, _, _, extent| {
         let b =
-            cuteafd_loader::placement::families::ergo::owner_bytes(false, config.world, extent)?;
+            cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, config.world, extent)?;
         Ok((b.scratch as usize, b.io as usize, b.pinned_staging as usize))
     })?
     .total()
@@ -385,7 +382,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             cuteafd_core::ExecutionOwner::Prefill
         ));
         let capacity = extent.capacity as usize;
-        let waves_plan = cuteafd_loader::placement::families::ergo::mxfp4_waves(extent)?;
+        let waves_plan = cuteafd_loader_ergo::placement::families::ergo::mxfp4_waves(extent)?;
         let wave_rows = usize::try_from(waves_plan.rows)?;
         let merging = waves_plan.io > 0;
         let widths = widths(world)?;
@@ -442,7 +439,7 @@ impl<'w, 'a> Worker<'w, 'a> {
         let io = base_io
             .checked_add(usize::try_from(waves_plan.io)?)
             .context("Ergo MXFP4 owner I/O overflow")?;
-        let planned = cuteafd_loader::placement::families::ergo::owner_bytes(false, world, extent)?;
+        let planned = cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, world, extent)?;
         ensure!(
             planned.scratch == scratch_bytes as u64
                 && planned.io == io as u64
@@ -823,13 +820,13 @@ mod tests {
                 ..extent
             };
             let bytes =
-                cuteafd_loader::placement::families::ergo::owner_bytes(false, world, extent)
+                cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, world, extent)
                     .unwrap();
             let alone =
-                cuteafd_loader::placement::families::ergo::owner_bytes(false, world, single)
+                cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, world, single)
                     .unwrap();
             let widest = *widths(world).unwrap().last().unwrap();
-            let waves = cuteafd_loader::placement::families::ergo::mxfp4_waves(extent).unwrap();
+            let waves = cuteafd_loader_ergo::placement::families::ergo::mxfp4_waves(extent).unwrap();
             let base_io = 2752 * (HIDDEN * 33 / 32 + (TOPK + 1) * 4) as u64;
             assert_eq!(
                 alone.scratch,
@@ -1002,7 +999,7 @@ mod tests {
             staging_rows: 64,
             buffered_units: 3,
         };
-        let planned = cuteafd_loader::placement::families::ergo::owner_bytes(false, 6, extent)?;
+        let planned = cuteafd_loader_ergo::placement::families::ergo::owner_bytes(false, 6, extent)?;
         let mut worker = Worker::new(&programs, &library, &layers, 6, extent, 1usize << 32)?;
         worker.defer(3, 64, extent.owner)?;
         worker.prepare_waves(extent)?;

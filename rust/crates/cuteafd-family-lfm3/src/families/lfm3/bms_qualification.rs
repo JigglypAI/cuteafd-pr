@@ -21,15 +21,8 @@ use cuteafd_engine::prefix::{
     ReuseRule, SnapshotKind,
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    families::lfm3::{
-        bms_admission::{CandidateAdmission, RequestShape},
-        cache::KvFormats,
-        Config,
-    },
-    placement::{self, families::lfm3 as shared, planner as p},
-    plan::Checkpoint,
-};
+use cuteafd_loader_lfm3::{families::lfm3::bms_admission::CandidateAdmission, families::lfm3::bms_admission::RequestShape, families::lfm3::cache::KvFormats, families::lfm3::Config, placement::families::lfm3 as shared};
+use cuteafd_loader_placement::{placement, placement::planner as p, plan::Checkpoint};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Permissions},
@@ -312,7 +305,7 @@ fn solve(
             head_rows: HEADS,
             mark_slots: MARKS,
             device_sampling: false,
-            peer_diagnostics: cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
+            peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix,
             graphs: &graphs,

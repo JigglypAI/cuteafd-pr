@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cuteafd_core::{NodeRole, EXPERT_HOSTS};
-use cuteafd_loader::resolve_snapshot;
+use cuteafd_loader_io::resolve_snapshot;
 use serde::Serialize;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;

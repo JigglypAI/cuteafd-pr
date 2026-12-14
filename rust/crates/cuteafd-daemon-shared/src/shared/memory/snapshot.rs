@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn snapshot_census_charges_shared_backing_once_without_native_work() -> Result<()> {
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime, Location};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
         let (_directory, fixture) = super::super::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let pool = SnapshotPool::new(&library, 513, 3)?;

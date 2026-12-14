@@ -6,8 +6,8 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::vision::NativeVision;
-use cuteafd_loader::media::ProcessorConfig;
-use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+use cuteafd_loader_io::media::ProcessorConfig;
+use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -36,7 +36,7 @@ pub fn parse_plan_hash(value: &str) -> Result<[u8; 32]> {
 pub fn image_handshake(
     spec: &TowerSpec,
     processor: &ProcessorConfig,
-    encoder_id: cuteafd_loader::media::EncoderId,
+    encoder_id: cuteafd_loader_io::media::EncoderId,
     plan_hash: [u8; 32],
 ) -> EncoderHandshake {
     EncoderHandshake {
@@ -163,7 +163,7 @@ pub fn start_encoders(
         .map(|_| -> Result<_> {
             let spec = super::audio::BundledAudioSpec::from_snapshot(
                 snapshot,
-                cuteafd_loader::media::audio::MAX_CLIP_SAMPLES,
+                cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
             )?;
             let bytes = spec.required_bytes(&library)?;
             bundled_audio_reservation(spec.geometry(), bytes, budget)
@@ -197,7 +197,7 @@ pub fn start_encoders(
         );
         let audio_spec = super::audio::BundledAudioSpec::from_snapshot(
             snapshot,
-            cuteafd_loader::media::audio::MAX_CLIP_SAMPLES,
+            cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
         )?;
         let backend = audio_spec.backend(&library)?;
         let audio_handshake =
@@ -311,7 +311,7 @@ pub fn start_audio(
 ) -> Result<(EncoderServer, u64)> {
     let spec = super::audio::BundledAudioSpec::from_snapshot(
         snapshot,
-        cuteafd_loader::media::audio::MAX_CLIP_SAMPLES,
+        cuteafd_loader_io::media::audio::MAX_CLIP_SAMPLES,
     )?;
     let sm = architecture(&library)?;
     ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
@@ -387,9 +387,9 @@ mod tests {
     #[test]
     fn mistral_replica_and_coordinator_agree_on_the_span_handshake() {
         let dir = tempfile::tempdir().unwrap();
-        cuteafd_loader::plan::testing::write_mistral_large4_snapshot(dir.path(), Some(&[1]), true);
+        cuteafd_loader_placement::plan::testing::write_mistral_large4_snapshot(dir.path(), Some(&[1]), true);
         let processor =
-            ProcessorConfig::from_snapshot(dir.path(), cuteafd_loader::media::ImageFamily::Mistral)
+            ProcessorConfig::from_snapshot(dir.path(), cuteafd_loader_io::media::ImageFamily::Mistral)
                 .unwrap();
         let worker = TowerSpec::from_snapshot(dir.path(), processor.max_image_tokens).unwrap();
         let coordinator = TowerSpec::mistral_large4(
@@ -422,7 +422,7 @@ mod tests {
         let snapshot = std::path::PathBuf::from(std::env::var("VISION_SNAPSHOT").unwrap());
         let library = std::path::PathBuf::from(std::env::var("VISION_LIBRARY").unwrap());
         let processor =
-            ProcessorConfig::from_snapshot(&snapshot, cuteafd_loader::media::ImageFamily::Mistral)
+            ProcessorConfig::from_snapshot(&snapshot, cuteafd_loader_io::media::ImageFamily::Mistral)
                 .unwrap();
         let config = EncoderWorkerConfig {
             listen: "127.0.0.1:0".into(),

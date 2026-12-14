@@ -66,7 +66,7 @@ def test_default_exports_and_qualification_follow_the_launcher():
     keys = (ROOT / "scripts" / "lib" / "family-keys.sh").read_text()
     launcher = {name: re.search(rf"^{name}=\(([^)]*)\)", keys, re.M).group(1).split()
                 for name in ("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES", "DECODE_GRAPH_BUCKET_WIRED_FAMILIES")}
-    loader = ROOT / "rust" / "crates" / "cuteafd-loader" / "src"
+    loader = ROOT / "rust" / "crates" / "cuteafd-loader-hy4" / "src"
     for family, census in (("hy4", loader / "families" / "hy4" / "graph_reserve.rs"),
                            ("hy4_flash", loader / "serving_capacity" / "hy4_graphs.rs")):
         constant = re.search(r"pub const BUCKETS_QUALIFIED: bool = (true|false);", census.read_text())
@@ -80,7 +80,7 @@ def test_default_exports_and_qualification_follow_the_launcher():
 
 def test_loader_twin_proof_mirrors_the_seal_selection(scopes):
     """The loader proves an installed twin set from the same op lists the seal checks (#648)."""
-    text = (ROOT / "rust" / "crates" / "cuteafd-loader" / "src" / "families" / "hy4_common.rs").read_text()
+    text = (ROOT / "rust" / "crates" / "cuteafd-loader-hy4" / "src" / "families" / "hy4_common.rs").read_text()
     def rust_list(name):
         body = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
         return re.findall(r'"([^"]+)"', body)

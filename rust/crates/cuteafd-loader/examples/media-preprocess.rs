@@ -1,6 +1,6 @@
 //! CPU-only G1 runner for scripts/qualify/media/preprocess-goldens.py.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::media::{EncoderId, ImageFamily, ImageProcessor, ProcessorConfig};
+use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ImageProcessor, media::ProcessorConfig};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 fn digest(bytes: &[u8]) -> String {

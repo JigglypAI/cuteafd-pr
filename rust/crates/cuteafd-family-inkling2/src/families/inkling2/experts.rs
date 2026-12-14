@@ -4,8 +4,8 @@ use crate::shared::{experts::rtx::dense::{DenseLoad, Operand, Rect},
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, memory_layout::ArenaTag};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, fp8_moe::{Fp8MoeMetadata, Fp8MoeModule, Fp8MoeWeights}};
-use cuteafd_loader::{families::inkling2::Inkling2Config, plan::Checkpoint,
-    serving_capacity::WeightArenaLayout, shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES}};
+use cuteafd_loader_inkling2::families::inkling2::Inkling2Config;
+use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout, shared::dense_read::MountLoad, shared::dense_read::ReadBatch, shared::dense_read::STEP_BYTES};
 use std::{path::Path, rc::Rc};
 
 /// The forward knows only normalized inputs/routes and the stream-ordered
@@ -40,8 +40,8 @@ impl<'a> Resident<'a> {
     }
     /// Bind already committed push payloads through the shared whole executor;
     /// there is no load/mount fallback and no duplicate family weight arena.
-    pub fn from_pushed(stream: Rc<Stream<'a>>, catalog: &cuteafd_loader::OfficialV41Catalog,
-        native_lib: &Path, backing: &cuteafd_loader::placement::families::inkling2::LocalBacking,
+    pub fn from_pushed(stream: Rc<Stream<'a>>, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        native_lib: &Path, backing: &cuteafd_loader_inkling2::placement::families::inkling2::LocalBacking,
         rows: usize, pushed: crate::shared::experts::rtx::push::PushedExperts<'a>) -> Result<Vec<Self>> {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2, whole::Whole, RtxExpertLayer, RtxSelectionPolicy};
         ensure!(backing.gpu == 0 && !backing.layers.is_empty(), "Inkling whole backend differs from selected rank");
@@ -122,10 +122,10 @@ impl Dispatcher for SplitResident<'_> {
 }
 
 pub fn serving_dispatchers<'a>(stream: Rc<Stream<'a>>, peer: Option<Rc<Stream<'a>>>,
-    catalog: &cuteafd_loader::OfficialV41Catalog, native: &Path,
-    backings: &[cuteafd_loader::placement::families::inkling2::LocalBacking], rows: usize,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog, native: &Path,
+    backings: &[cuteafd_loader_inkling2::placement::families::inkling2::LocalBacking], rows: usize,
     pushed: Vec<Vec<crate::shared::experts::rtx::push::PushedExperts<'a>>>, cfg: &Inkling2Config,
-    admitted: &cuteafd_loader::placement::planner::ResolvedPlan)
+    admitted: &cuteafd_loader_placement::placement::planner::ResolvedPlan)
     -> Result<Vec<Box<dyn Dispatcher + 'a>>> {
     use crate::shared::experts::rtx::{exl3::Exl3Tp2, fp8moe::Fp8MoeTp2, owner_tp2::OwnerTp2,
         push::PushedExperts, RtxExpertLayer, RtxSelectionPolicy};
@@ -179,7 +179,7 @@ pub fn serving_dispatchers<'a>(stream: Rc<Stream<'a>>, peer: Option<Rc<Stream<'a
                 let spec = admitted.facts.allocations.iter().find(|allocation| allocation.id == id)
                     .with_context(|| format!("Inkling TP2 expert exchange owner not admitted: {id}"))?;
                 ensure!(spec.bytes == buffer.bytes as u64 && buffer.device_id == devices[rank].id
-                    && spec.location == cuteafd_loader::placement::planner::Location::coordinator(rank as u8),
+                    && spec.location == cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8),
                     "Inkling TP2 expert exchange owner differs: {id}");
             }
             let owner = Rc::new(std::cell::RefCell::new(owner));

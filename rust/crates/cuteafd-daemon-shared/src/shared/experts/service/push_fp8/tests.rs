@@ -1,12 +1,6 @@
 use super::*;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::{
-    formats::fp8_experts::{ExpertFormat, Slicing},
-    push_load::{
-        proto::{Event, Request},
-        slot, Listener,
-    },
-};
+use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Slicing, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::Listener};
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
 fn read_control(stream: &TcpStream) -> Result<serde_json::Value> {
@@ -158,7 +152,7 @@ fn native_ring_commit_failure_and_scalar_rejection_drop_before_mount_barrier() -
         });
         let client = PushClient::at(socket, Duration::from_secs(10))?;
         let layers = receive(&library, plan, &checked, 5, &client, &mut worker,
-            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 5 })?;
+            cuteafd_loader_placement::push_load::Credentials { group: 7, token: 11, rank: 5 })?;
         server
             .join()
             .map_err(|_| anyhow::anyhow!("fake native push server panicked"))??;

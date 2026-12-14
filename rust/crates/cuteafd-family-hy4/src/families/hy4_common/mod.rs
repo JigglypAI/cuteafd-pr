@@ -8,7 +8,7 @@
 use crate::shared::token_io::DeviceLogits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, ProgramSpec, Programs};
-use cuteafd_loader::families::hy4_records::RecordPrograms;
+use cuteafd_loader_hy4::families::hy4_records::RecordPrograms;
 
 pub mod bms;
 pub mod golden;
@@ -19,7 +19,7 @@ pub mod weights;
 /// Tokens a launch serves: each of the `context_ranks` ranks a ContextSplit launch spreads the
 /// context over holds `max_pages` parity pages; any other placement keeps it on one rank (#483).
 pub fn served_context_tokens(max_pages: usize, context_ranks: usize) -> usize {
-    max_pages * context_ranks * cuteafd_loader::families::hy4_common::PAGE_ROWS
+    max_pages * context_ranks * cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS
 }
 
 /// The served context fits the checkpoint and the engine's [`served_context_tokens`].

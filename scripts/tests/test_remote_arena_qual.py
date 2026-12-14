@@ -1385,7 +1385,7 @@ def test_refusal_patterns_exist_verbatim_in_live_repo_sources():
     release_common_src = (ROOT / "scripts/lib/release-common.sh").read_text(encoding="utf-8")
     remote_arena_rs = (ROOT / "rust/crates/cuteafd-core/src/remote_arena.rs").read_text(encoding="utf-8")
     loader_v41_admission_rs = (
-        ROOT / "rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs"
+        ROOT / "rust/crates/cuteafd-loader-deepseek/src/placement/families/deepseek_v41/admission.rs"
     ).read_text(encoding="utf-8")
     daemon_v41_admission_rs = (
         ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/admission.rs"
@@ -9022,7 +9022,7 @@ def test_g5a_coupled_moe_spark_vs_dedicated_engram_modes_and_strict_gates(
 def test_verified_auto_engram_cells_match_rust_constant(tmp_path: Path):
     """Python VERIFIED_AUTO_ENGRAM_CELLS must stay in exact lockstep with Rust admission.rs."""
     mod = load_module()
-    rust_path = ROOT / "rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs"
+    rust_path = ROOT / "rust/crates/cuteafd-loader-deepseek/src/placement/families/deepseek_v41/admission.rs"
     rust_src = rust_path.read_text(encoding="utf-8")
     block = mod.re.search(
         r"pub\s+const\s+VERIFIED_AUTO_ENGRAM_CELLS\s*:[^=]+=\s*&\[(?P<body>[^\]]+)\];",

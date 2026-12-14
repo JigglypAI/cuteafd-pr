@@ -7,8 +7,7 @@ use crate::shared::{dense_trellis::{CoreWeights, Projection, ProjectionLayout, P
     memory::{device::{Allocation, Device}, Tag}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{dense_trellis::TrellisDType, programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::muse_spark::weight_layout::{projection_key, ProjectionKey, ProjectionOutput,
-    RankProjections};
+use cuteafd_loader_muse_spark::{families::muse_spark::weight_layout::projection_key, families::muse_spark::weight_layout::ProjectionKey, families::muse_spark::weight_layout::ProjectionOutput, families::muse_spark::weight_layout::RankProjections};
 use std::{collections::BTreeMap, ffi::c_void};
 
 pub struct CorePrograms<'a> {
@@ -35,7 +34,7 @@ impl<'a> NativePrograms<'a> {
     fn bind(programs: &'a Programs<'a>, device: Device<'a>, admitted: &RankProjections) -> Result<(Self, usize)> {
         use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput as Output};
         use cuteafd_ffi::native_attention::Fp8Projections;
-        use cuteafd_loader::placement::planner::native_attention::NativeResolution;
+        use cuteafd_loader_placement::placement::planner::native_attention::NativeResolution;
         ensure!(admitted.native.is_empty() || admitted.native_programs.resolution == NativeResolution::Exact,
             "Muse runtime requires exact native export admission");
         let shapes = |fp8, output| admitted.native.iter().filter(|request|
@@ -72,7 +71,7 @@ impl<'a> NativePrograms<'a> {
     fn launch(&self, rows: usize, input: Buffer, weight: &super::weights::NativeWeights<'_>,
         output: Buffer, stream: *mut c_void) -> Result<()> {
         use cuteafd_ffi::draft_projection::ProjectionOutput as Output;
-        use cuteafd_loader::formats::trellis_core::CoreSplit;
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
         let dtype = if weight.layout.ranks > 1 && weight.layout.split == CoreSplit::Input {
             Output::F32
         } else { Output::Bf16 };
@@ -194,7 +193,7 @@ impl<'a> CorePrograms<'a> {
     }
 
     fn projection(&self, weights: &CoreWeights<'_>, output: ProjectionOutput) -> Result<&Projection<'a>> {
-        let key = projection_key(&cuteafd_loader::formats::trellis_core::CoreWeightLayout {
+        let key = projection_key(&cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout {
             stem: String::new(), side: weights.side, rank: 0, ranks: 1, shape: weights.shape, bytes: 0,
             bits: weights.bits, codebook: weights.codebook });
         self.projections.get(&(key, output)).with_context(|| format!("Muse K6 program {key:?} {output:?} not admitted"))
@@ -279,9 +278,9 @@ mod tests {
     #[test]
     fn native_registries_preserve_output_stage_rows_and_exact_scratch() -> Result<()> {
         use cuteafd_ffi::{draft_projection::ProjectionOutput as Output, native_library_lifetime_fixture::Fixture};
-        use cuteafd_loader::{families::muse_spark::{core::NativeLayout, weight_layout::NativeRequest},
-            formats::trellis_core::CoreSplit, placement::inventory::ProgramsManifest};
-        use cuteafd_loader::placement::planner::native_attention::{NativeProgram, NativePrograms as Resolved};
+        use cuteafd_loader_muse_spark::{families::muse_spark::core::NativeLayout, families::muse_spark::weight_layout::NativeRequest};
+        use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::inventory::ProgramsManifest};
+        use cuteafd_loader_placement::{placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms as Resolved};
         use serde_json::json;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -366,8 +365,7 @@ mod tests {
     #[test]
     fn native_head_uses_m64_registry_without_limiting_body_rows() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader::{formats::{native_attention::NativeLayout, trellis_core::CoreSplit},
-            placement::{inventory::ProgramsManifest, planner::native_attention::{NativeProgram, NativePrograms}}};
+        use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::trellis_core::CoreSplit, placement::inventory::ProgramsManifest, placement::planner::native_attention::NativeProgram, placement::planner::native_attention::NativePrograms};
         use cuteafd_ffi::draft_projection::ProjectionOutput as Output;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -395,7 +393,7 @@ mod tests {
         let mut selected = NativePrograms::resolve(&[NativeProgram { layout:&body,output:Output::Bf16 }],2752,Some(&typed))?;
         selected.programs.extend(NativePrograms::resolve(&[NativeProgram { layout:&head,output:Output::F32 }],64,Some(&typed))?.programs);
         let admitted = RankProjections { programs:Default::default(),scratch:None,native_rows:2752,
-            native:vec![cuteafd_loader::families::muse_spark::weight_layout::NativeRequest::new(body)],
+            native:vec![cuteafd_loader_muse_spark::families::muse_spark::weight_layout::NativeRequest::new(body)],
             native_head:Some(head),native_programs:selected };
         let device = Device { library:&library,id:0 };
         let (_, _, cap, _, _) = CorePrograms::bind(&programs,device,&admitted)?;
@@ -406,11 +404,10 @@ mod tests {
     #[test]
     fn tp2_package_admission_preserves_f32_until_post_egress_narrowing() -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_output_buffers, validate_package_geometry, DenseTrellisError};
-        use cuteafd_loader::families::muse_spark::{core::CoreInventory, lane::LanePlanes, tp2::{slot_bytes, Channel},
-            weight_layout::projections, MuseSparkConfig};
+        use cuteafd_loader_muse_spark::{families::muse_spark::core::CoreInventory, families::muse_spark::lane::LanePlanes, families::muse_spark::tp2::slot_bytes, families::muse_spark::tp2::Channel, families::muse_spark::weight_layout::projections, families::muse_spark::MuseSparkConfig};
         let snapshot = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_muse_spark_snapshot(snapshot.path(), &[]);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::inventory(snapshot.path())?;
+        cuteafd_loader_placement::plan::testing::write_muse_spark_snapshot(snapshot.path(), &[]);
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::inventory(snapshot.path())?;
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let inventory = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         // Exact relevant program/policy records extracted from the coherent be1726 seal.

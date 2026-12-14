@@ -5,7 +5,7 @@
 //! alone: the routed serving core and the 64-row grouped instance both keep
 //! K1's per-row numerics, so a row that changes with its wave's width means a
 //! kernel read scratch another group or another stage wrote.
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use anyhow::{ensure, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_transport::{protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
@@ -86,8 +86,8 @@ fn native_exlr8_decode_widths_finite_and_row_invariant() -> Result<()> {
     let peers = std::env::var("CUTEAFD_GOLDEN_PEERS")?.split(',')
         .map(str::parse).collect::<std::result::Result<Vec<_>, _>>()?;
     ensure!(peers.len() == world && !layers.is_empty(), "decode gate world disagrees with launched peers");
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot,
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     ensure!(catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2),
         "decode gate requires the E4M3 V2 EXLR8 codec, found {:?}", catalog.exlr8_codec());
@@ -104,7 +104,7 @@ fn native_exlr8_decode_widths_finite_and_row_invariant() -> Result<()> {
         cuteafd_transport::expert::native_frame_budget(geometry, MAX_ROWS as u32)?, ..Default::default() };
     let spark_world = crate::shared::spark_topology::world(world)?;
     SparkAdmission::plan_view(&view, geometry, Some(&catalog),
-        &cuteafd_loader::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: layers.clone(),
+        &cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: vec![], spark_layers: layers.clone(),
             spark_ranks: world, prefill_lanes: 1 }, world,
         ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: MAX_ROWS as u32,
                 ingress: SparkIngress::Fp8K32, partial_reply_bytes: None }],

@@ -9,8 +9,8 @@ use crate::shared::mapped_table::MappedTableDevice;
 use anyhow::{ensure, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::families::qwen4::{NgramHasher, Qwen4Config};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_qwen4::{families::qwen4::NgramHasher, families::qwen4::Qwen4Config};
 use std::time::Instant;
 
 pub struct PleTable<'a> {
@@ -31,7 +31,7 @@ impl<'a> PleTable<'a> {
     /// Token rows per admitted prefill wave and per decode/verify step.
     pub fn load(library: &'a NativeLibrary, checkpoint: &Checkpoint, cfg: &Qwen4Config, layer: usize,
         prefill_rows: usize, prefill_slots: usize, decode_rows: usize,
-        admitted: Option<&cuteafd_loader::formats::mapped_preload::MappedPlacement>) -> Result<Self> {
+        admitted: Option<&cuteafd_loader_io::formats::mapped_preload::MappedPlacement>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("ple");
         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("ple-mapping");
         let loader = super::weights::Qwen4Loader { library, checkpoint, fp8_decode: false,
@@ -66,7 +66,7 @@ impl<'a> PleTable<'a> {
         let started = Instant::now();
         let tensors: Vec<_> = shards.iter().map(|s| (s.shard.as_str(), &s.meta)).collect();
         // SAFETY: checkpoint snapshots are immutable while the server runs.
-        let mapped = unsafe { cuteafd_loader::MappedTable::from_tensors(&checkpoint.snapshot, &tensors)? };
+        let mapped = unsafe { cuteafd_loader_io::MappedTable::from_tensors(&checkpoint.snapshot, &tensors)? };
         ensure!(mapped.row_bytes() == row_bytes && mapped.rows() as usize == rows, "mapped PLE table geometry");
         if let Some(admitted) = admitted {
             ensure!(admitted.mapped == 1 && admitted.preloaded == 0
@@ -78,8 +78,8 @@ impl<'a> PleTable<'a> {
         tracing::info!(gib = total as f64 / (1u64 << 30) as f64, fp8, parts = shards.len(),
             elapsed_ms = started.elapsed().as_millis() as u64, "PLE n-gram table ready");
         cuteafd_bench::context::set_mapped_placement(admitted.cloned().unwrap_or_else(||
-            cuteafd_loader::formats::mapped_preload::MappedPlacement::resolve(
-                cfg.ple_layers.len(), 0, 0, cuteafd_loader::formats::mapped_preload::DEFAULT_CAP_BYTES, 0)));
+            cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(
+                cfg.ple_layers.len(), 0, 0, cuteafd_loader_io::formats::mapped_preload::DEFAULT_CAP_BYTES, 0)));
         Ok(Self { mapped, device, fp8, rows, row_bytes, hasher })
     }
 }

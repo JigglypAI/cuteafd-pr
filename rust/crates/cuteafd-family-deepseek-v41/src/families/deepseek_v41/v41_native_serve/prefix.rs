@@ -645,7 +645,7 @@ pub fn exhausted(error: &anyhow::Error) -> bool {
 
 /// The engine's media spans of a V4.1 prompt's images (full 256-bit identities) and the prompt's
 /// media-keyed token copy for the radix.
-pub fn media_keys(tokens: &[u32], images: &[cuteafd_loader::V41ImageSpan])
+pub fn media_keys(tokens: &[u32], images: &[cuteafd_loader_io::V41ImageSpan])
     -> Result<cuteafd_engine::media::MediaKeys> {
     let spans: Vec<MediaSpan> = images.iter().map(|span| MediaSpan {
         start: span.start,
@@ -699,9 +699,7 @@ mod tests {
 
     #[test]
     fn arena_device_bytes_match_loader_dmabuf_charges_and_propagate_overflow() -> Result<()> {
-        use cuteafd_loader::placement::families::deepseek_v41::resident::{
-            draft_prefix_arena_bytes, prefix_arena_bytes,
-        };
+        use cuteafd_loader_deepseek::{placement::families::deepseek_v41::resident::draft_prefix_arena_bytes, placement::families::deepseek_v41::resident::prefix_arena_bytes};
         assert_eq!(Arenas::draft_mark_bytes(0)?, 0);
         assert_eq!(Arenas::device_bytes(0, false)?, 0);
         assert_eq!(Arenas::device_bytes(0, true)?, 0);

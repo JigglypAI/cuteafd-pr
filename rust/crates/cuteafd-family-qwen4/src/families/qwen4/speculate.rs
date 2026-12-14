@@ -19,7 +19,7 @@ use super::engine::{
     MTP_PENDING_ROWS,
 };
 use anyhow::{ensure, Result};
-use cuteafd_loader::families::qwen4::NgramHistory;
+use cuteafd_loader_qwen4::families::qwen4::NgramHistory;
 
 /// A sequence's MTP bookkeeping: stash rows (position, token at position + 1)
 /// whose pairs are not in the MTP's history yet.

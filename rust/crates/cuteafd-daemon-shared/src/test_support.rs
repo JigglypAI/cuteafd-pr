@@ -6,8 +6,8 @@ use std::path::Path;
 /// (`config.json`, `experts/exlr8-layer-001.index.safetensors`, and
 /// `manifests/exlr8-manifest-k1p5.json`).
 pub fn seed_synthetic_kimi_exlr8_v4(snapshot: &Path) -> Result<()> {
-    use cuteafd_loader::plan::exlr8::{pmul1x, v4};
-    let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
+    use cuteafd_loader_placement::{plan::exlr8::pmul1x, plan::exlr8::v4};
+    let mut cfg = cuteafd_loader_placement::plan::testing::kimi_k3_config();
     cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
     let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
     cfg["text_config"]["dsa_config"] = serde_json::json!({

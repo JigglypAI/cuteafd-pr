@@ -18,7 +18,7 @@ use super::experts::{wave_request, wire_plan, CombineTables, LandedWave, ReplyPl
 use crate::shared::{experts::staging::RouteStaging, memory::{device::{Allocation, Stream}, Tag}, spark_intake::SparkLink,
     spark_waves::WaveTicket};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::muse_spark::replies::{Cutoff, ReplyPlan};
+use cuteafd_loader_muse_spark::{families::muse_spark::replies::Cutoff, families::muse_spark::replies::ReplyPlan};
 use cuteafd_transport::{expert::SparkWorld, ExpertV2SourceKind, TcpTransportConfig};
 use std::{collections::VecDeque, net::SocketAddr, rc::Rc, sync::Arc};
 
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn wave_payload_matches_the_declared_partial_plan_not_padded_intake_rows() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::{intake_row_bytes, WideFormat};
+        use cuteafd_loader_muse_spark::{families::muse_spark::replies::intake_row_bytes, families::muse_spark::replies::WideFormat};
         let cutoff = Cutoff::new(64, 8)?;
         let stride = intake_row_bytes(cutoff, 2752, 16, TOPK, WIDTH);
         assert_eq!(stride, 34_864);

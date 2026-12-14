@@ -1,5 +1,5 @@
 //! Resolve an explicitly requested physical head split before allocation.
-use cuteafd_loader::families::mimo_v2::MimoV2Config;
+use cuteafd_loader_mimo_v2::families::mimo_v2::MimoV2Config;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -32,7 +32,7 @@ mod tests {
     use super::*;
 
     fn pro() -> MimoV2Config {
-        MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap()
+        MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_pro_config()).unwrap()
     }
 
     #[test]
@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn qualified_flash_and_pro_splits_keep_the_requested_physical_device() {
         for (cfg, expected) in [(pro(), "mimop2_o_m64"),
-            (MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap(), "mimo2_o_m64")] {
+            (MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config()).unwrap(), "mimo2_o_m64")] {
             let mut names = Vec::new();
             assert_eq!(requested_device(&cfg, 0, Some(1), |name| {
                 names.push(name.to_string()); name == expected

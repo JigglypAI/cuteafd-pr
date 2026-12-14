@@ -1,12 +1,12 @@
 //! Initialize only installed code; keep owners alive through execution teardown.
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use super::*;
 use crate::shared::experts::{
     exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
     fp8::{self, Fp8Modules},
     ling_banks::LingBankStore,
 };
-use cuteafd_loader::{families::ling3::routed::LingRoutedRole, plan::experts::LingRankBanks};
+use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
 
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
@@ -48,11 +48,11 @@ impl<'a> LingModules<'a> {
 /// Code and immutable preflight for one homogeneous native group. The module
 /// phase validates every package before warming any of them or loading weights.
 pub(super) struct Fp8Group {
-    pub tensors: cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors,
+    pub tensors: cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors,
     pub layers: Vec<usize>,
     pub directory: std::path::PathBuf,
     pub bf16_directory: Option<std::path::PathBuf>,
-    pub slicing: cuteafd_loader::formats::fp8_experts::Slicing,
+    pub slicing: cuteafd_loader_placement::formats::fp8_experts::Slicing,
     pub scratch: usize,
     pub io: usize,
     pub modules: Option<Fp8Modules>,
@@ -68,7 +68,7 @@ impl Fp8Group {
         config: &NativeExpertServiceConfig,
         geometry_family: Option<&'static str>,
     ) -> Result<Vec<Self>> {
-        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
         let tensors = catalog.fp8().context("native expert groups require checkpoint tensors")?;
         config.spark_world()?;
         let layers = config.resident_layers(catalog.routed_experts().layers)?;
@@ -93,7 +93,7 @@ impl Fp8Group {
             let format = fp8::recipe_format(family, tensors.format());
             super::backend::validate_fp8_recipe(&format!("{family}:{format}"), tensors.shape().intermediate,
                 config.world, &directory,
-                cuteafd_loader::plan::experts::spark_serving_recipe(&format!("{family}:{format}"),
+                cuteafd_loader_placement::plan::experts_core::spark_serving_recipe(&format!("{family}:{format}"),
                     tensors.shape().intermediate, config.world)?.rank_for_layer(config.rank, layer), slicing,
                 tensors.rank_width(config.world, config.rank, slicing)?)?;
             fp8::validate_reply_exports(&directory, tensors.format())?;
@@ -166,8 +166,8 @@ impl<'a> WarmModules<'a> {
         if catalog.exl3().is_some()
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
-            let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-                cuteafd_core::spark_reply::requested(), cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
+            let policy = cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
+                cuteafd_core::spark_reply::requested(), cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3);
             let formats = [policy.prefill, policy.decode].map(|f|
                 cuteafd_ffi::ergo::PartialFormat::from_reply_format(f.into()))
                 .into_iter().collect::<Result<Vec<_>>>()?;
@@ -240,7 +240,7 @@ impl<'a> WarmModules<'a> {
                 decode_rows, 16)?;
             if config.capacity as usize > cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS {
                 crate::shared::experts::exlr8::Exlr8Execution::workspace_bytes_with_limit(programs, family,
-                    config.capacity as usize, cuteafd_loader::plan::exlr8::residency::ExpertSet::Routed, 16,
+                    config.capacity as usize, cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed, 16,
                     config.exlr8_prefill_activations)?;
                 programs.program(family.program(cuteafd_ffi::exlr8::KernelKind::GroupedGroup), &["ids", "x", "signs_in", "group_expert", "route_slots", "route_group_lane", "group_count", "activation"])?;
             }
@@ -253,7 +253,7 @@ impl<'a> WarmModules<'a> {
             );
             let mut groups = Fp8Group::plan(catalog, config)?;
             for group in &mut groups {
-                group.modules = Some(Fp8Modules::load(&group.directory, group.bf16_directory.as_deref(), &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
+                group.modules = Some(Fp8Modules::load(&group.directory, group.bf16_directory.as_deref(), &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
             }
             return Ok(Self::Fp8(Some(groups)));
         }
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn ergo_mxfp4_workers_resolve_the_program_table_with_default_replies() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(root.path());
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(root.path());
         let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
         assert!(super::super::ergo_mxfp4::is_checkpoint(&catalog)?);
         // The epilogue alone does not ask for programs: it is an EXL3 notion.
@@ -415,7 +415,7 @@ mod tests {
         let library = fixture.load()?;
         let sandbox = tempfile::tempdir_in(fixture.directory())?;
         let snapshot = sandbox.path().join("ergo-mxfp4");
-        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(&snapshot);
+        cuteafd_loader_placement::plan::testing::write_ergo_mxfp4_snapshot(&snapshot);
         let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
         assert!(catalog.fp8().is_some());
         assert!(catalog.per_expert_output_norm());
@@ -477,7 +477,7 @@ mod tests {
         let default_dir = super::fp8::package_directory(&config.library, 4, layer_tensors.format());
         let (selected_dir, slicing) = super::fp8::exact_layout(&default_dir, &layer_tensors, 4, 0);
         assert_eq!(selected_dir, tp4_w1024);
-        assert_eq!(slicing, cuteafd_loader::formats::fp8_experts::Slicing::Blocks(32));
+        assert_eq!(slicing, cuteafd_loader_placement::formats::fp8_experts::Slicing::Blocks(32));
         super::fp8::package_metadata(&tp4_w1024, &layer_tensors, &[1], 4, 0, slicing)?;
 
         let plan_err = format!("{:#}", super::Fp8Group::plan(&catalog, &config).err().context("unexported ergo:mxfp4 must fail serving plan")?);

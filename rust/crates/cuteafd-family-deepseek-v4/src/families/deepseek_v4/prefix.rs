@@ -803,14 +803,14 @@ mod tests {
 
     #[test]
     fn context_host_quota_matches_planner_and_stores_one_mark_with_peer_replica() {
-        use cuteafd_loader::plan::{self, layout::LayoutOptions, PlanOptions};
-        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::PlanOptions};
+        use cuteafd_loader_placement::placement::AttentionPlacement;
         use cuteafd_core::prefix::HostCacheGeometry;
         let buffer = CuteafdDeviceBuffer::default();
         for stages in [0, 3] {
             let dir = tempfile::tempdir().unwrap();
-            plan::testing::write_v4_snapshot_with_dspark(dir.path(), stages);
-            let cfg = cuteafd_loader::families::deepseek_v4::DeepseekV4Config::read(dir.path(), stages).unwrap();
+            cuteafd_loader_deepseek::plan::testing::write_v4_snapshot_with_dspark(dir.path(), stages);
+            let cfg = cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config::read(dir.path(), stages).unwrap();
             let layer = |rank: usize, ratio: usize| LayerBuffers { rank, main: buffer,
                 compressed: (ratio > 0).then_some((ratio, buffer)), index: (ratio == 4).then_some(buffer),
                 states: match ratio {
@@ -840,12 +840,12 @@ mod tests {
                     "dsv4f_paged_staging_gather_index", "dsv4f_sparse_mla_partial_h0_s4_m64",
                     "dsv4f_sparse_mla_partial_h32_s4_m64"].map(|name| serde_json::json!({"name": name}));
                 std::fs::write(&programs, serde_json::json!({"programs": names}).to_string()).unwrap();
-                let options = LayoutOptions { rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2], context_tokens: 4096,
+                let options = LayoutOptions { rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2], context_tokens: 4096,
                     pool_tokens: Some(8192), concurrency, native_mtp_layers: stages,
                     workspace_manifest: Some(programs),
-                    host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
-                let report = plan::plan(dir.path(), &PlanOptions { layout: Some(options),
-                    attention_placement: Some(AttentionPlacement::Context), ..Default::default() }).unwrap();
+                    host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
+                let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions { layout: Some(options),
+                    attention_placement: Some(AttentionPlacement::Context), ..Default::default() }, cuteafd_loader_deepseek::FAMILIES).unwrap();
                 let expected = host.resolve(None, 4096, concurrency, 128 << 30, host.chunk_bytes()).unwrap();
                 assert_eq!(report.host_budget_bytes, expected, "stages={stages}, C={concurrency}: {}", plan::render(&report));
                 let note = format!("host prefix: {} B per mark;", marks[0]);

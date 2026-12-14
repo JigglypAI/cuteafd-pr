@@ -10,9 +10,10 @@ struct Cli {
 
     #[test]
     fn explicit_plan_and_serve_host_quotas_have_identical_recipe_owners() -> Result<()> {
-        use cuteafd_loader::placement::{families::qwen3_5::{self, DenseFacts, NativeBuffers, NativeWeights},
-            planner::{self, Operation, Pin, PrefillShape, Request}};
-        use cuteafd_loader::families::{qwen::{GdnGeometry, GdnOutputGate, HybridAttention}, qwen3_5::Qwen35Config};
+        use cuteafd_loader_placement::{placement::planner, placement::planner::Operation, placement::planner::Pin, placement::planner::PrefillShape, placement::planner::Request};
+        use cuteafd_loader_qwen3_5::{placement::families::qwen3_5, placement::families::qwen3_5::DenseFacts, placement::families::qwen3_5::NativeBuffers, placement::families::qwen3_5::NativeWeights};
+        use cuteafd_loader_io::{qwen::GdnGeometry, qwen::GdnOutputGate, qwen::HybridAttention};
+        use cuteafd_loader_qwen3_5::families::qwen3_5::Qwen35Config;
         let cfg = Qwen35Config { hidden: 4096, intermediate: 12288, vocab: 64,
             attention: vec![HybridAttention::Gdn, HybridAttention::Full], heads: 16, kv_heads: 4, head_dim: 256,
             gdn: GdnGeometry { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128,
@@ -20,7 +21,7 @@ struct Cli {
             rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 0, tied_embeddings: false };
         let buffers = NativeBuffers::new(&cfg, 1024, 4, 2)?;
         let weights = NativeWeights { layers: vec![256; 2], norm: 256, head: 256, embedding: 256 };
-        let target_arena = cuteafd_loader::serving_capacity::WeightArenaLayout::new("qwen3_5/target/gpu0",
+        let target_arena = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("qwen3_5/target/gpu0",
             [("target".into(), 5 * 256)])?;
         // A fixed host inventory: the unit test never samples live memory. Full-context draft
         // pages (a native MTP's records and hidden sidecar) take their own slab in both paths.
@@ -55,11 +56,11 @@ struct Cli {
                 pool: Pin::Exact(cfg.max_context as u64), onboard: Pin::Auto,
                 prefill: Pin::Exact(PrefillShape { rows: 4096, waves: 1 }), operation: Operation::Serving,
                 resident_weight_limit: None, spark_reply_formats: Default::default() },
-                qwen3_5::forecast_budgets(cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30),
-                    96 << 30, 0, cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram)?,
+                qwen3_5::forecast_budgets(cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", 96 << 30),
+                    96 << 30, 0, cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?,
                 DenseFacts { target_pool: None, graph_variant: "fixture".into(), graphs_enabled: true, cfg: &cfg, weights: &weights, target_arena: &target_arena, buffers: &buffers, slots: 4,
                     record_bytes: 4096, drafter: None,
-                    blas_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt, serving: None, host_prefix: owner, verify_check: false })?;
+                    blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt, serving: None, host_prefix: owner, verify_check: false })?;
             assert_eq!(admitted.request.context, requested_context);
             assert_eq!(admitted.served_context(), if context == "auto" { cfg.max_context as u64 } else { 131072 });
             let pinned: u64 = admitted.facts.allocations.iter().filter(|a| a.id.starts_with("host.prefix."))

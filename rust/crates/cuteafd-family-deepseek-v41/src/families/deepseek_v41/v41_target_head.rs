@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41Hc, V41VocabularyProjection,
 };
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{ffi::c_void, marker::PhantomData};
 const STRIDES: [usize; 7] = [40960, 16, 10240, 10240, 517120, 4, 4];
 

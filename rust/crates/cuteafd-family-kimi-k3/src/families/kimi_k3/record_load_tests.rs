@@ -8,8 +8,7 @@ use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, KimiFfnMode};
-use cuteafd_loader::families::kimi_k3::{config::KimiK3Config, core::CoreInventory,
-    records::{integer_record_programs, record_programs, DraftKv, KvFormats}};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiK3Config, families::kimi_k3::core::CoreInventory, families::kimi_k3::records::integer_record_programs, families::kimi_k3::records::record_programs, families::kimi_k3::records::DraftKv, families::kimi_k3::records::KvFormats};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -102,7 +101,7 @@ fn needed(k31: bool, format: MlaKvLayout, ranks: usize) -> BTreeSet<String> {
 }
 
 fn configs() -> Result<[(&'static str, KimiK3Config); 2]> {
-    let k3 = cuteafd_loader::plan::testing::kimi_k3_config();
+    let k3 = cuteafd_loader_placement::plan::testing::kimi_k3_config();
     let mut k31 = k3.clone();
     k31["model_type"] = json!("kimi_k31");
     k31["text_config"]["dsa_config"] = json!({
@@ -117,7 +116,7 @@ fn installed_bf16_and_fp8_startups_load_exactly_todays_programs() -> Result<()> 
     let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
     let published: Value = serde_json::from_slice(&std::fs::read(&path)
         .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-    let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&published);
+    let (baseline, full) = cuteafd_loader_kimi_k3::plan::testing::kimi_record_manifests(&published);
     let integer = integer_record_programs();
     let records = |format: MlaKvLayout| record_programs(format).into_iter().collect::<BTreeSet<_>>();
     let cfgs = configs()?;

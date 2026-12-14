@@ -13,12 +13,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::{
-    families::ergo::replies::ErgoPartialPolicy,
-    placement::families::ergo::{
-        MAX_COMBINE_RANKS, combine_ordered_upload_bytes, combine_tables_bytes,
-    },
-};
+use cuteafd_loader_ergo::{families::ergo::replies::ErgoPartialPolicy, placement::families::ergo::MAX_COMBINE_RANKS, placement::families::ergo::combine_ordered_upload_bytes, placement::families::ergo::combine_tables_bytes};
 use cuteafd_transport::{
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind,
@@ -439,7 +434,7 @@ mod tests {
                 let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
                     prefill: Some(prefill),
                     decode: Some(decode),
-                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
+                }, cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3);
                 for (kind, selected) in [
                     (ExpertV2SourceKind::Prefill, prefill),
                     (ExpertV2SourceKind::Decode, decode),
@@ -467,7 +462,7 @@ mod tests {
                     reply.validate_wire(partial, rows)?;
                     assert_eq!(
                         partial.layout(K, H)?.total,
-                        rows * K * cuteafd_loader::families::ergo::replies::PartialFormat::from(selected).row_bytes(H)
+                        rows * K * cuteafd_loader_ergo::families::ergo::replies::PartialFormat::from(selected).row_bytes(H)
                     );
                     assert_eq!(ExpertProtocolV2Request::decode(&req.encode()?)?, req);
                 }

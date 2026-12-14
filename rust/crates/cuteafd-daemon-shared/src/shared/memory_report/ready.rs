@@ -1,7 +1,7 @@
 //! Readiness checks shared by families using the allocating planner and target selector.
 use crate::shared::inventory::RuntimeInventory;
 use anyhow::{Result, ensure};
-use cuteafd_loader::placement::planner::{Allocation, Location, Receipt};
+use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Location, placement::planner::Receipt};
 
 pub fn hash_file(path: &std::path::Path) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -35,10 +35,10 @@ fn selector_receipt_key(id: &str) -> Result<String> {
 pub fn selector_ready(
     selector: &mut crate::shared::token_io::TokenSelector<'_>,
     physical: &[i32],
-    planned: &[cuteafd_loader::placement::planner::Allocation],
+    planned: &[cuteafd_loader_placement::placement::planner::Allocation],
 ) -> Result<()> {
     use crate::shared::memory::receipts::Inventory;
-    use cuteafd_loader::placement::planner::{CoordinatorDevices, serving::ServingOwners};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::serving::ServingOwners};
     ensure!(!planned.is_empty(), "selector missing from allocating plan");
     selector.reserve_sampler()?;
     let mut inventory = Inventory::new(
@@ -88,13 +88,13 @@ fn check_selector(planned: &[Allocation], receipts: &[Receipt]) -> Result<()> {
 }
 
 pub fn check_sample_bounds(
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
     rank: usize,
     device: i32,
     observed: u64,
     tracked: u64,
 ) -> Result<()> {
-    use cuteafd_loader::placement::planner::{Phase, reconcile_usage};
+    use cuteafd_loader_placement::{placement::planner::Phase, placement::planner::reconcile_usage};
     let budget = format!("rtx{rank}");
     reconcile_usage(plan, &budget, Phase::Ready, observed)?;
     let charge = plan
@@ -130,7 +130,7 @@ pub fn check_sample_bounds(
 pub fn check_usage(
     library: &cuteafd_ffi::NativeLibrary,
     physical: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan,
 ) -> Result<()> {
     use crate::shared::inventory::InventoryPhase;
     use cuteafd_ffi::memory_ledger::{self, Space};
@@ -151,7 +151,7 @@ pub fn check_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::placement::planner::serving::{SelectorOwners, ServingOwners};
+    use cuteafd_loader_placement::{placement::planner::serving::SelectorOwners, placement::planner::serving::ServingOwners};
 
     #[test]
     fn selector_checks_every_physical_receipt() -> Result<()> {

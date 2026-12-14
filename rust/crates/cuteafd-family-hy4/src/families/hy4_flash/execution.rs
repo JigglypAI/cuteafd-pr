@@ -40,23 +40,17 @@ use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{
     Bf16Add, Bf16F32Add, CuteafdDeviceBuffer, CuteafdHostBuffer, DecodeStepHeaderDeviceRef, F32Add, F32Bf16Narrow,
 };
-use cuteafd_loader::families::hy4_flash::engram::advance_tail;
-use cuteafd_loader::families::hy4_flash::execution::{
-    context_commit_limit, hy4_context_buffers, hy4_dsa_partial_scratch_bytes,
-    hy4_peer_ffn_routed_offset, hy4_peer_slot_sizes, mla_split_scratch_bytes,
-    wave_metadata_layout_for_rank, ContextStagingLayout, SharedScratchLayout, WaveScratchLayout,
-    CONTEXT_COMMIT_PLANES, HEAD_TILE_ROWS, INDEX_GROUP_RECORD_BYTES, PAGE_ROWS, WAVE_METADATA,
-    WAVE_METADATA_CONTEXT,
-};
-use cuteafd_loader::placement::AttentionPlacement;
-use cuteafd_loader::placement::families::hy4_flash::{DECODE_ROWS, WIDE_DECODE_ROWS};
-use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_loader_hy4::families::hy4_flash::engram::advance_tail;
+use cuteafd_loader_hy4::{families::hy4_flash::execution::context_commit_limit, families::hy4_flash::execution::hy4_context_buffers, families::hy4_flash::execution::hy4_dsa_partial_scratch_bytes, families::hy4_flash::execution::hy4_peer_ffn_routed_offset, families::hy4_flash::execution::hy4_peer_slot_sizes, families::hy4_flash::execution::mla_split_scratch_bytes, families::hy4_flash::execution::wave_metadata_layout_for_rank, families::hy4_flash::execution::ContextStagingLayout, families::hy4_flash::execution::SharedScratchLayout, families::hy4_flash::execution::WaveScratchLayout, families::hy4_flash::execution::CONTEXT_COMMIT_PLANES, families::hy4_flash::execution::HEAD_TILE_ROWS, families::hy4_flash::execution::INDEX_GROUP_RECORD_BYTES, families::hy4_flash::execution::PAGE_ROWS, families::hy4_flash::execution::WAVE_METADATA, families::hy4_flash::execution::WAVE_METADATA_CONTEXT};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_hy4::{placement::families::hy4_flash::DECODE_ROWS, placement::families::hy4_flash::WIDE_DECODE_ROWS};
+use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader::families::hy4_flash::records::KvFormats;
-use cuteafd_loader::formats::mapped_table::ReadPriority;
-use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
-use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_transport::{
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
     ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
@@ -2698,7 +2692,7 @@ impl<'a> Hy4Engine<'a> {
         ensure!(self.verify_keys.is_none(), "Hy4 DFly2 verify keys already allocated");
         self.verify_keys = Some(self.ranks.iter().map(|rank| {
             Allocation::new(rank.device,
-                cuteafd_loader::families::hy4_flash::draft::verify_key_bytes(&self.cfg, self.decode_rows),
+                cuteafd_loader_hy4::families::hy4_flash::draft::verify_key_bytes(&self.cfg, self.decode_rows),
                 Tag::workspace("hy4_flash/dfly2/verify-keys"))
         }).collect::<Result<Vec<_>>>()?);
         Ok(())
@@ -2832,7 +2826,7 @@ impl<'a> Hy4Engine<'a> {
 
     pub fn configure_graphs(
         &mut self,
-        layout: Option<cuteafd_loader::serving_capacity::hy4_graphs::Hy4GraphLayout>,
+        layout: Option<cuteafd_loader_hy4::serving_capacity::hy4_graphs::Hy4GraphLayout>,
         decode_graphs: bool,
         buckets: bool,
     ) -> Result<()> {
@@ -2842,7 +2836,7 @@ impl<'a> Hy4Engine<'a> {
         // launch resolves buckets.
         self.buckets_charged = buckets;
         let policies: Vec<_> = (0..ranks)
-            .map(|rank| cuteafd_loader::serving_capacity::hy4_graphs::reserve_policy_for_rows(
+            .map(|rank| cuteafd_loader_hy4::serving_capacity::hy4_graphs::reserve_policy_for_rows(
                 layout, ranks, rank, tp2_dfly2, self.decode_rows as u32, decode_graphs, buckets,
             ))
             .collect::<std::result::Result<_, _>>()?;
@@ -2885,7 +2879,7 @@ impl<'a> Hy4Engine<'a> {
         let width = live::resolve(
             "hy4_flash",
             mode,
-            cuteafd_loader::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
+            cuteafd_loader_hy4::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
             self.graph_state,
             self.decode_rows,
             |rungs| {
@@ -2977,7 +2971,7 @@ impl<'a> Hy4Engine<'a> {
     fn bind_bms_ranks(ranks: &mut [RankRuntime<'a>], programs: &'a Programs<'a>, cfg: &Hy4FlashConfig, formats: KvFormats,
         context_split: bool, sequences: usize, decode_rows: usize, rows: usize, waves: usize)
         -> Result<Option<Rc<BmsRanks<'a>>>> {
-        use cuteafd_loader::families::hy4_bms::BmsOwners;
+        use cuteafd_loader_hy4::families::hy4_bms::BmsOwners;
         if !formats.dsa.is_bms() { return Ok(None); }
         ensure!(ranks.len() == 1 || context_split, "Hy4-flash MLA_KV_CACHE={} on two GPUs needs ATTENTION_PLACEMENT=context",
             formats.dsa);
@@ -7247,7 +7241,7 @@ mod tests {
     #[test]
     fn staged_engram_tails_advance_on_stage_across_waves_1_2_3() -> Result<()> {
         use crate::shared::prefill_pipeline::{prefill_schedule, sequence_units, Step};
-        use cuteafd_loader::families::hy4_flash::engram::{Hy4EngramHasher, Hy4EngramHistory};
+        use cuteafd_loader_hy4::{families::hy4_flash::engram::Hy4EngramHasher, families::hy4_flash::engram::Hy4EngramHistory};
 
         let pad = 0u32;
         let prompt_a: Vec<u32> = (0..1536u32).map(|i| 100 + (i * 37) % 1000).collect();

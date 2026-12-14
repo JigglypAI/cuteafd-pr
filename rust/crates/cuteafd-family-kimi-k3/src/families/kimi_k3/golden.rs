@@ -8,7 +8,7 @@ use crate::shared::inventory::{InventoryPhase, RuntimeInventory};
 use cuteafd_core::ExpertGeometry;
 #[cfg(test)]
 use cuteafd_core::memory_layout::Basis;
-use cuteafd_loader::families::kimi_k3::config::KimiK3Config;
+use cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config;
 
 const HIDDEN: usize = 7168;
 const REVISION: &str = "f831ab66814297da540d832a5235f8e904f29d06";
@@ -54,7 +54,7 @@ pub struct GoldenArgs {
         value_parser = ["auto", "heads", "context", "layers"])] attention_placement: String,
     #[arg(long)] check_headers: bool,
     /// Routed layers on coordinator GPUs: auto (startup planner), all or N.
-    #[arg(long, default_value = "auto")] rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value = "auto")] rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     /// Informational F32 comparison only; direct gate/up is the speed-first default.
     #[arg(long, env = "CUTEAFD_KIMI_COMPENSATED_FFN")]
     compensated_ffn: bool,
@@ -68,7 +68,7 @@ pub struct GoldenArgs {
     /// the C1 serving verify shape, with the prompt prefilled up to score_from.
     #[arg(long, group = "step_scored", requires = "nll", value_parser = clap::value_parser!(u16).range(2..=128))] verify_rows: Option<u16>,
     /// Maximum decode/verify batch rows admitted for this golden run (`auto`, `64`, or `128`).
-    #[arg(long, default_value = "auto")] decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long, default_value = "auto")] decode_rows: cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting,
     /// Multi-sequence 128-row verify + KDA commit + graphed replay parity oracle (16 x 8 = 128 rows).
     #[arg(long, group = "step_scored", requires = "nll")] wide_batch: bool,
     /// With --decode or --verify-rows: replay startup graphs (on) or run eagerly (off).
@@ -222,10 +222,10 @@ impl GoldenArgs {
         else { cuteafd_ffi::KimiFfnMode::default() }
     }
 
-    fn prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
-        Ok(prefill_shape(self.peers.len(), cuteafd_loader::plan::Family::prefill_limits(
-            &cuteafd_loader::plan::families::kimi::KIMI_K3), PrefillOverrides {
+    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
+        Ok(prefill_shape(self.peers.len(), cuteafd_loader_plan::plan::Family::prefill_limits(
+            &cuteafd_loader_kimi_k3::plan::families::kimi::KIMI_K3), PrefillOverrides {
             unit_rows: self.prefill_rows.map(|rows| rows as u64),
             waves: self.prefill_waves.map(u64::from), span_rows: None, reserve_rows: None,
         })?)
@@ -233,9 +233,9 @@ impl GoldenArgs {
 
     fn resolved_decode_rows(&self) -> Result<usize> {
         let gpus = 1 + usize::from(self.split_device.is_some());
-        let rows = cuteafd_loader::plan::resolve_decode_rows(
+        let rows = cuteafd_loader_plan::plan::resolve_decode_rows(
             "kimi_k3",
-            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: 16,
                 decode_lanes: 1,
@@ -247,7 +247,7 @@ impl GoldenArgs {
     }
 
     fn startup_graphs(&self) -> Result<bool> {
-        let context = self.resolved_attention() == cuteafd_loader::placement::AttentionPlacement::Context;
+        let context = self.resolved_attention() == cuteafd_loader_placement::placement::AttentionPlacement::Context;
         ensure!(!context || self.graphs == "on", "Kimi context cannot score without startup decode graphs");
         Ok((context || self.decode || self.verify_rows.is_some() || self.wide_batch) && self.graphs == "on")
     }
@@ -259,7 +259,7 @@ impl GoldenArgs {
     fn hosted(&self, cfg: &KimiK3Config) -> Result<Option<Vec<usize>>> {
         if self.skip_routed_experts {
             ensure!(self.peers.is_empty() && matches!(self.rtx_expert_layers,
-                cuteafd_loader::placement::OnboardSetting::Auto | cuteafd_loader::placement::OnboardSetting::Layers(0)),
+                cuteafd_loader_placement::placement::OnboardSetting::Auto | cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
                 "Kimi skipped-routed golden refuses real peers and explicit expert onboarding");
             return Ok(None);
         }
@@ -300,13 +300,13 @@ impl GoldenArgs {
             "decode": self.decode,
             "wide_batch": self.wide_batch,
             "decode_rows": self.resolved_decode_rows().ok(),
-            "verify_rows": self.verify_rows, "graphs": (self.decode || self.verify_rows.is_some() || self.wide_batch || self.resolved_attention() == cuteafd_loader::placement::AttentionPlacement::Context).then_some(&self.graphs),
+            "verify_rows": self.verify_rows, "graphs": (self.decode || self.verify_rows.is_some() || self.wide_batch || self.resolved_attention() == cuteafd_loader_placement::placement::AttentionPlacement::Context).then_some(&self.graphs),
             "decode_graph_buckets": self.decode_graph_buckets.as_str(),
             "grouped_kda": self.grouped_kda,
             "verify_limit": self.verify_limit, "prefill_rows": self.prefill_rows, "prefill_waves": self.prefill_waves})
     }
 
-    fn selected_provenance(&self, view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> Value {
+    fn selected_provenance(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Value {
         let mut provenance = self.provenance();
         for (name, value) in crate::cli::core_view_settings(view) {
             provenance[name.replace('-', "_")] = serde_json::json!(value);
@@ -314,7 +314,7 @@ impl GoldenArgs {
         provenance
     }
 
-    fn loaded_provenance(&self, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    fn loaded_provenance(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         full: &KimiK3Config, cfg: &KimiK3Config, ownership: &super::startup::Ownership,
         decode_graph_buckets_active: bool) -> Value {
         let mut provenance = self.selected_provenance(view);
@@ -335,9 +335,9 @@ impl GoldenArgs {
         provenance
     }
 
-    fn resolved_attention(&self) -> cuteafd_loader::placement::AttentionPlacement {
-        cuteafd_loader::families::kimi_k3::resolve_attention(
-            cuteafd_loader::placement::attention::parse(&self.attention_placement).expect("clap validated attention"),
+    fn resolved_attention(&self) -> cuteafd_loader_placement::placement::AttentionPlacement {
+        cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(
+            cuteafd_loader_placement::placement::attention::parse(&self.attention_placement).expect("clap validated attention"),
             if self.split_device.is_some() { 2 } else { 1 })
     }
 
@@ -345,10 +345,10 @@ impl GoldenArgs {
     /// libraries or weights. BF16 and FP8 runs are unaffected.
     pub fn validate_integer_kv(
         &self,
-        checkpoint: &cuteafd_loader::plan::Checkpoint,
+        checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
         full: &KimiK3Config,
     ) -> Result<()> {
-        use cuteafd_loader::families::kimi_k3::records::{IntegerKvSetup};
+        use cuteafd_loader_kimi_k3::families::kimi_k3::records::IntegerKvSetup;
         let formats = super::kv_programs::formats(self.kv_cache, None)?;
         if !formats.is_integer() { return Ok(()); }
         let gpus = 1 + usize::from(self.split_device.is_some());
@@ -361,9 +361,9 @@ impl GoldenArgs {
         let has_split_core = if full.dsa.is_some() {
             true
         } else if !checkpoint.tensors.is_empty() {
-            cuteafd_loader::plan::families::kimi::core_inventory(checkpoint)?.has_split_core()
+            cuteafd_loader_kimi_k3::plan::families::kimi::core_inventory(checkpoint)?.has_split_core()
         } else if let Some(view) = checkpoint.view.as_ref() {
-            cuteafd_loader::families::kimi_k3::core::CoreInventory::view_has_split_core(view)?
+            cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::view_has_split_core(view)?
         } else {
             false
         };
@@ -460,13 +460,13 @@ pub(super) fn hosted_layers(value: &str) -> Result<Vec<usize>> {
     value.split(',').map(|s| s.parse::<usize>().context("Kimi hosted layer ID")).collect()
 }
 
-fn check_hosted_hint(setting: cuteafd_loader::placement::OnboardSetting,
+fn check_hosted_hint(setting: cuteafd_loader_placement::placement::OnboardSetting,
     cfg: &KimiK3Config, hosted: &[usize]) -> Result<()> {
     let routed = cfg.dense.iter().enumerate().filter_map(|(layer, dense)| (!dense).then_some(layer))
         .collect::<Vec<_>>();
     ensure!(hosted.iter().all(|layer| routed.binary_search(layer).is_ok()),
         "Kimi worker layer hint includes a non-routed layer");
-    if let cuteafd_loader::placement::Onboard::Layers(count) = setting.resolve(routed.len()) {
+    if let cuteafd_loader_placement::placement::Onboard::Layers(count) = setting.resolve(routed.len()) {
         ensure!(count <= routed.len(), "Kimi onboarding exceeds routed layer count");
         super::startup::check_hosted_layers(setting, &routed[count..], hosted)?;
     } else {
@@ -496,7 +496,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         .unwrap_or_else(|| args.attention.select_with_manifest(
             &args.snapshot, args.exlr8_manifest.as_deref()))?;
     args.attention.validate_view(&view)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     println!("Kimi run provenance: {}", args.selected_provenance(checkpoint.view.as_ref()
         .context("Kimi golden requires the immutable selected checkpoint view")?));
     let full = KimiK3Config::from_hf(&checkpoint.config)?;
@@ -666,7 +666,7 @@ fn full_run(args: GoldenArgs) -> Result<()> {
         .unwrap_or_else(|| args.attention.select_with_manifest(
             &args.snapshot, args.exlr8_manifest.as_deref()))?;
     args.attention.validate_view(&view)?;
-    let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     let full = KimiK3Config::from_hf(&checkpoint.config)?;
     full.release_geometry()?;
     args.validate_integer_kv(&checkpoint, &full)?;
@@ -703,7 +703,7 @@ fn full_run(args: GoldenArgs) -> Result<()> {
 
 fn forward_chunks(tokens: usize, capacity: usize) -> Result<Vec<std::ops::Range<usize>>> {
     ensure!((2..=16384).contains(&tokens)
-        && (1..=cuteafd_loader::families::kimi_k3::allocation::LANE_ROWS_MAX).contains(&capacity),
+        && (1..=cuteafd_loader_kimi_k3::families::kimi_k3::allocation::LANE_ROWS_MAX).contains(&capacity),
         "Kimi causal window/chunk extent differs");
     let count = tokens - 1;
     Ok((0..count).step_by(capacity).map(|first| first..(first + capacity).min(count)).collect())
@@ -1181,29 +1181,29 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
 }
 
 fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cuteafd_ffi::NativeLibrary>,
-    opened: &'a super::kv_programs::Opened<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+    opened: &'a super::kv_programs::Opened<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     full: &KimiK3Config, cfg: &KimiK3Config, devices: [i32; RANKS],
-    prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, graphs: bool, verify: usize)
+    prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan, graphs: bool, verify: usize)
     -> Result<super::startup::Loaded<'a>> {
     let decode_rows = args.resolved_decode_rows()?;
     ensure!(verify <= decode_rows, "Kimi golden --verify-rows {verify} exceeds resolved --decode-rows {decode_rows}");
     let slots = if args.wide_batch { 16 } else { 1 };
     super::startup::load_opened(library, opened, checkpoint, full, cfg, super::startup::Options { media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
         cache_format: args.kv_cache, devices,
-        attention: cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
+        attention: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
         native_lib: args.native_lib.as_deref().context("--native-lib required")?,
         manifest: &args.manifest,
         peers: args.peers.clone(), rtx_expert_layers: args.rtx_expert_layers,
         rows: usize::try_from(prefill.span_rows)?, waves: usize::try_from(prefill.waves)?,
         prefill_rows: Some(usize::try_from(prefill.unit_rows)?),
-        context: cuteafd_loader::placement::planner::Context::pinned(cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT as u64), slots, marks: 1, max_context: cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT,
+        context: cuteafd_loader_placement::placement::planner::Context::pinned(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT as u64), slots, marks: 1, max_context: cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT,
         pool_tokens: Some(1_048_576), graphs, decode_graphs: graphs, decode_graph_buckets: args.decode_graph_buckets, draft: None, ffn_mode: args.ffn_mode(),
         hosted_layers: args.hosted(cfg)?, verify_rows: verify, decode_rows, prefix: None,
         #[cfg(test)] prove_serve_admission: false,
     })
 }
 
-fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader::plan::Checkpoint,
+fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     full: &KimiK3Config, cfg: &KimiK3Config, reference: Reference,
     scoring: Option<&[cuteafd_bench::reference::Window]>) -> Result<()> {
     cuteafd_core::set_expert_geometry(ExpertGeometry::KIMI_K3)
@@ -1363,7 +1363,7 @@ mod tests {
         assert_eq!(parsed.last_layer, Some(3));
         assert_eq!(parsed.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert_eq!(parsed.split_device, None);
-        use cuteafd_loader::placement::OnboardSetting;
+        use cuteafd_loader_placement::placement::OnboardSetting;
         assert_eq!(parsed.rtx_expert_layers, OnboardSetting::Auto);
         for (value, expected) in [("auto", OnboardSetting::Auto), ("all", OnboardSetting::All),
             ("0", OnboardSetting::Layers(0)), ("5", OnboardSetting::Layers(5))] {
@@ -1446,7 +1446,7 @@ mod tests {
     }
 
     fn skipped_fixture(root: &Path, k31: bool) -> Result<(KimiK3Config, Value)> {
-        let mut config = cuteafd_loader::plan::testing::kimi_k3_config();
+        let mut config = cuteafd_loader_placement::plan::testing::kimi_k3_config();
         if k31 {
             config["model_type"] = json!("kimi_k31");
             config["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
@@ -1581,7 +1581,7 @@ mod tests {
         let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from(base)?.command
             else { panic!("Kimi golden"); };
         assert!(args.role().skip_routed_experts());
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         assert!(args.hosted(&cfg)?.is_none());
         assert!(crate::cli::Cli::try_parse_from(base.into_iter().chain(["--peers", "127.0.0.1:1234"])).is_err());
         let serve = ["cuteafd", "serve-kimi", "--snapshot", "/checkpoint", "--native-lib", "/native",
@@ -1629,15 +1629,15 @@ mod tests {
     #[test]
     fn golden_provenance_binds_selected_mode_bundle_and_fp8_recipe() -> Result<()> {
         use clap::Parser;
-        use cuteafd_loader::plan::checkpoint::{CoreView, CheckpointView};
+        use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
         let dir = tempfile::tempdir()?;
-        let config = cuteafd_loader::plan::testing::kimi_k3_config();
-        let tensors = cuteafd_loader::plan::testing::kimi_k3_tensors(false);
+        let config = cuteafd_loader_placement::plan::testing::kimi_k3_config();
+        let tensors = cuteafd_loader_placement::plan::testing::kimi_k3_tensors(false);
         let expected = tensors.iter().map(|(name, _, shape)| (name.clone(), shape.clone())).collect();
         let shapes = tensors.iter().filter(|(name, ..)| name.strip_suffix(".weight")
-            .is_some_and(|stem| cuteafd_loader::families::kimi_k3::core::split(stem).is_some()))
+            .is_some_and(|stem| cuteafd_loader_kimi_k3::families::kimi_k3::core::split(stem).is_some()))
             .map(|(name, _, shape)| (name.clone(), shape.clone())).collect();
-        cuteafd_loader::plan::testing::write_mc_snapshot(dir.path(), &config, &tensors, &shapes);
+        cuteafd_loader_placement::plan::testing::write_mc_snapshot(dir.path(), &config, &tensors, &shapes);
         let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from([
             "cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
             "--golden", "/reference", "--save-logits", "/output"])?.command
@@ -1650,9 +1650,9 @@ mod tests {
             assert_eq!(provenance["core_view_fingerprint"], view.fingerprint());
             assert_eq!(provenance["core_fp8_recipe"], "none");
             if mode == CoreView::Original {
-                let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
+                let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
                 let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-                let core = cuteafd_loader::families::kimi_k3::core::CoreInventory::from_checkpoint(
+                let core = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::from_checkpoint(
                     &cfg, &checkpoint, &expected)?;
                 assert!(core.native.is_empty(), "original view must schedule zero FP8 conversions");
             }
@@ -1663,11 +1663,11 @@ mod tests {
         let provenance = args.selected_provenance(&view);
         assert_eq!(provenance["core_view"], "fp8-compact");
         assert_eq!(provenance["core_view_fingerprint"], view.fingerprint());
-        assert_eq!(provenance["core_fp8_recipe"], cuteafd_loader::plan::checkpoint::view::FP8_RECIPE);
+        assert_eq!(provenance["core_fp8_recipe"], cuteafd_loader_placement::plan::checkpoint::view::FP8_RECIPE);
         assert!(fingerprints.insert(view.fingerprint().to_owned()));
-        let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-        let core = cuteafd_loader::families::kimi_k3::core::CoreInventory::from_checkpoint(&cfg, &checkpoint, &expected)?;
+        let core = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::from_checkpoint(&cfg, &checkpoint, &expected)?;
         assert!(core.projections.is_empty());
         assert_eq!(core.native.len(), shapes.len());
         assert!(core.native.keys().all(|stem| shapes.contains_key(&format!("{stem}.weight"))));
@@ -1723,8 +1723,8 @@ mod tests {
                 assert_eq!(args.startup_graphs()?, context);
                 assert_eq!(args.provenance()["graphs"], if context { serde_json::json!("on") }
                     else { serde_json::Value::Null });
-                assert_eq!(args.resolved_attention(), cuteafd_loader::families::kimi_k3::resolve_attention(
-                    cuteafd_loader::placement::attention::parse(mode).unwrap(), ranks));
+                assert_eq!(args.resolved_attention(), cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(
+                    cuteafd_loader_placement::placement::attention::parse(mode).unwrap(), ranks));
                 for graphs in ["on", "off"] {
                     let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from(argv.iter().copied()
                         .chain(["--attention-placement", mode, "--verify-rows", "8", "--graphs", graphs]))?.command
@@ -1788,7 +1788,7 @@ mod tests {
         let parsed = crate::cli::Cli::try_parse_from(["cuteafd", "kimi-golden", "--snapshot", "/checkpoint",
             "--nll", "--golden", &root, "--save-logits", "/output"])?;
         let crate::cli::Commands::KimiGolden(mut args) = parsed.command else { panic!("Kimi command"); };
-        let windows = full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?)?;
+        let windows = full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?)?;
         assert_eq!(windows.len(), 8);
         assert_eq!(windows.iter().map(|w| w.positions.len()).sum::<usize>(), 4096);
         for id in cuteafd_bench::fidelity_dataset::QUICK_WINDOWS {
@@ -1798,9 +1798,9 @@ mod tests {
             assert!(window.positions.iter().all(|p| positions.contains(&p.pos)));
         }
         args.window = Some("legacy".into());
-        assert_eq!(full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?)?.len(), 1);
+        assert_eq!(full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?)?.len(), 1);
         args.window = Some("a01".into());
-        assert!(full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?).is_err());
+        assert!(full_reference(&args, &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?).is_err());
         Ok(())
     }
 
@@ -1878,7 +1878,7 @@ mod tests {
 
     #[test]
     fn selected_code_allowance_excludes_private_head_and_peer_storage() -> Result<()> {
-        use cuteafd_loader::placement::{ArchContext, ProgramSet, inventory::loaded_code_allowance};
+        use cuteafd_loader_placement::{placement::ArchContext, placement::ProgramSet, placement::inventory::loaded_code_allowance};
         let arch = ArchContext::for_device("sm_120", 96 << 30);
         let programs = ProgramSet::from_names(&["kimik3"], ["kimik3_kda_m64", "other_m64"]);
         for rank in 0..2 {
@@ -1976,7 +1976,7 @@ mod tests {
     #[test]
     fn direct_kimi_golden_enforces_shared_integer_kv_refusals_and_preserves_float_kv() -> Result<()> {
         use clap::Parser;
-        use cuteafd_loader::plan::{checkpoint::{CheckpointView, CoreView}, Checkpoint};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::Checkpoint};
 
         let parse = |extra: &[&str]| -> Result<GoldenArgs> {
             let base = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
@@ -1988,18 +1988,18 @@ mod tests {
         };
 
         let k3_bf16_dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_snapshot(k3_bf16_dir.path(), false);
+        cuteafd_loader_kimi_k3::plan::testing::write_kimi_snapshot(k3_bf16_dir.path(), false);
         let k3_bf16_view = CheckpointView::select(k3_bf16_dir.path(), CoreView::Original)?;
-        let k3_bf16_cp = Checkpoint::coordinator_view(&k3_bf16_view, false, false)?;
+        let k3_bf16_cp = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &k3_bf16_view, false, false)?;
         let k3_cfg = KimiK3Config::from_hf(&k3_bf16_cp.config)?;
 
         let k3_k6_dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_core_snapshot(k3_k6_dir.path(), false);
+        cuteafd_loader_kimi_k3::plan::testing::write_kimi_core_snapshot(k3_k6_dir.path(), false);
         let k3_k6_view = CheckpointView::select(k3_k6_dir.path(), CoreView::Original)?;
-        let k3_k6_cp = Checkpoint::coordinator_view(&k3_k6_view, false, false)?;
+        let k3_k6_cp = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &k3_k6_view, false, false)?;
 
         let k31_dir = tempfile::tempdir()?;
-        let mut k31_json = cuteafd_loader::plan::testing::kimi_k3_config();
+        let mut k31_json = cuteafd_loader_placement::plan::testing::kimi_k3_config();
         k31_json["model_type"] = serde_json::json!("kimi_k31");
         k31_json["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
         let full_layers = k31_json["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
@@ -2079,7 +2079,7 @@ mod tests {
     #[test]
     fn golden_provenance_records_decode_graph_buckets_mode_and_active_state() -> Result<()> {
         use clap::Parser;
-        use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 
         let parse = |extra: &[&str]| -> Result<GoldenArgs> {
             let base = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
@@ -2100,9 +2100,9 @@ mod tests {
         assert!(default_args.provenance().get("decode_graph_buckets_active").is_none());
 
         let snap = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_kimi_snapshot(snap.path(), false);
+        cuteafd_loader_kimi_k3::plan::testing::write_kimi_snapshot(snap.path(), false);
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let ownership = super::super::startup::Ownership {
             rtx_expert_layers: 0,
             spark_layers: vec![],

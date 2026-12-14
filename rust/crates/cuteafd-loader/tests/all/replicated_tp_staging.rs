@@ -23,10 +23,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
-use cuteafd_loader::{
-    read_official_v41_catalog, resolve_snapshot, OfficialV41Catalog, V41ExpertSelection,
-    V41ExpertStaging, V41TensorPlacement,
-};
+use cuteafd_loader_io::resolve_snapshot;
+use cuteafd_loader_placement::{read_official_v41_catalog, OfficialV41Catalog, V41ExpertSelection, V41ExpertStaging, V41TensorPlacement};
 
 const HIDDEN: usize = 5120;
 const INTERMEDIATE: usize = 2304;

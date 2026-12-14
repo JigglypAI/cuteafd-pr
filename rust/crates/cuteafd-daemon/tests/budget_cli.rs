@@ -2,12 +2,12 @@
 use std::process::Command;
 
 fn test_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
-    cuteafd_loader::plan::testing::SimulatedHost::raptor().plan_command(binary)
+    cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().plan_command(binary)
 }
 
 /// A process that starts a launcher: no live root setting, and HOME and TMPDIR inside `private`.
 fn launcher_command(binary: impl AsRef<std::ffi::OsStr>, private: &tempfile::TempDir) -> Command {
-    cuteafd_loader::plan::testing::SimulatedHost::raptor().launcher_command(binary, private.path())
+    cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().launcher_command(binary, private.path())
 }
 
 /// Seconds `timeout` lets a planner subprocess run: a hang guard only. Concurrent CPU gates
@@ -224,7 +224,8 @@ fn settings_only_needs_config_not_checkpoint_inventory() {
 
 #[test]
 fn budgeted_inventory_plans_carry_their_host_across_crate_boundaries() {
-    use cuteafd_loader::plan::{self, testing::{self, BudgetedPlanInput, SimulatedHost}};
+    use cuteafd_loader::{plan::testing, plan::testing::BudgetedPlanInput};
+    use cuteafd_loader_plan::{plan, plan::testing::SimulatedHost};
     let snapshot = tempfile::tempdir().unwrap();
     let mut config = testing::qwen4_config(4);
     config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
@@ -268,14 +269,14 @@ fn direct_family_concurrency_matches_logical_capacity_and_explicit_launcher_inpu
     for family in ["serve-glmf", "serve-glm", "serve-mimo"] {
         // Selected-view validation precedes concurrency for the GLM target.
         let config = if family == "serve-glm" {
-            cuteafd_loader::plan::testing::glm5_config()
+            cuteafd_loader_placement::plan::testing::glm5_config()
         } else {
             serde_json::json!({"model_type": "glm5_next"})
         };
         if family == "serve-glm" {
-            cuteafd_loader::plan::testing::write_snapshot(snapshot.path(), &config,
-                &cuteafd_loader::plan::testing::glm5_tensors(|name, n, k|
-                    cuteafd_loader::plan::testing::fp8(name, n, k, None)), None);
+            cuteafd_loader_placement::plan::testing::write_snapshot(snapshot.path(), &config,
+                &cuteafd_loader_placement::plan::testing::glm5_tensors(|name, n, k|
+                    cuteafd_loader_placement::plan::testing::fp8(name, n, k, None)), None);
         } else {
             std::fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         }
@@ -353,7 +354,8 @@ fn global_resident_weight_flag_reaches_plan_admission() {
 
 #[test]
 fn simulated_host_reaches_the_real_plan_binary() {
-    use cuteafd_loader::plan::testing::{self, SimulatedHost};
+    use cuteafd_loader::plan::testing;
+    use cuteafd_loader_plan::plan::testing::SimulatedHost;
     let snapshot = tempfile::tempdir().unwrap();
     testing::write_kimi_snapshot(snapshot.path(), true);
     let package = tempfile::tempdir().unwrap();
@@ -511,8 +513,7 @@ fn mimo_pro_max_plan_deployment_is_accepted_by_release_prefill_shape() {
         &testing::mimo_pro_tensors(), Some(8));
     let manifest = snapshot.path().join("PROGRAMS.json");
     std::fs::write(&manifest, br#"{"capacities":{"prefill_rows":4096}}"#).unwrap();
-    use cuteafd_loader::plan::{deployment::{DeploymentOptions, DeploymentSpec},
-        layout::LayoutOptions, MediaMode, PlanInput, PlanOptions};
+    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
     let example = include_str!("../../../../examples/configs/mimo-v26-pro-mxfp4-max.config");
     let config = example.lines().filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
     let gpus = config["RTX_GPUS"].parse::<usize>().unwrap();
@@ -520,12 +521,12 @@ fn mimo_pro_max_plan_deployment_is_accepted_by_release_prefill_shape() {
     let options = PlanOptions {
         vision: MediaMode::Off, audio: MediaMode::Off,
         layout: Some(LayoutOptions {
-            host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-            rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; gpus],
+            host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
             prefill_rows: 2752, workspace_manifest: Some(manifest), ..Default::default()
         }), ..Default::default()
     };
-    let report = PlanInput::open(snapshot.path()).unwrap().plan_spark_count(&options, ranks, Some(ranks)).unwrap();
+    let report = cuteafd_loader::plan::open(snapshot.path()).unwrap().plan_spark_count(&options, ranks, Some(ranks)).unwrap();
     let launch = DeploymentOptions { rtx_gpus: gpus, speculator: "off".into(), ..Default::default() };
     let deployment = release_accepts_prefill(&serde_json::to_vec(
         &DeploymentSpec::from_report(&report, &launch).unwrap()).unwrap());
@@ -549,22 +550,21 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
     // stalled network mount under gate load is not this contract (#35).
     let drafter = snapshot.path().join("drafter");
     testing::write_glm5_dflash2_drafter(&drafter);
-    use cuteafd_loader::plan::{deployment::{DeploymentOptions, DeploymentSpec},
-        layout::LayoutOptions, MediaMode, PlanInput, PlanOptions};
-    let input = PlanInput::open(snapshot.path()).unwrap();
+    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
+    let input = cuteafd_loader::plan::open(snapshot.path()).unwrap();
     let mut options = PlanOptions {
         vision: MediaMode::Off, audio: MediaMode::Off,
         layout: Some(LayoutOptions {
             // Shape contracts must not depend on the test runner's live cgroup.
-            host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-            rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+            host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
             head_split: true, workspace_manifest: Some(manifest), glm5_drafter_snapshot: Some(drafter),
             ..Default::default()
         }), ..Default::default()
     };
     let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
     let report = input.plan_spark_count(&options, 6, Some(6)).unwrap();
-    assert!(report.executable(), "{}", cuteafd_loader::plan::render(&report));
+    assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
     let deployment = release_accepts_prefill(&serde_json::to_vec(
         &DeploymentSpec::from_report(&report, &launch).unwrap()).unwrap());
     // The fixed depth: three units of the 8192-row reserve.
@@ -590,7 +590,7 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
 
 fn installed_example_snapshot(model_id: &str, revision: Option<&str>, hf_home: &std::path::Path)
     -> Option<std::path::PathBuf> {
-    let cache = cuteafd_loader::model_cache_dir(hf_home, model_id);
+    let cache = cuteafd_loader_io::model_cache_dir(hf_home, model_id);
     let snapshots = cache.join("snapshots");
     // Inventory keys spell an unpinned example "main". The loader resolves refs/main
     // in default-revision mode. Without a ref, retain the exact snapshot lookup.
@@ -601,7 +601,7 @@ fn installed_example_snapshot(model_id: &str, revision: Option<&str>, hf_home: &
     if !snapshots.is_dir() || revision.is_some_and(|revision| !snapshots.join(revision).is_dir()) {
         return None;
     }
-    cuteafd_loader::resolve_snapshot_at_revision(model_id, Some(hf_home), revision)
+    cuteafd_loader_io::resolve_snapshot_at_revision(model_id, Some(hf_home), revision)
         .unwrap_or_else(|error| panic!("{model_id}: {error:#}")).snapshot_path
 }
 
@@ -611,7 +611,7 @@ fn installed_example_inventory_detects_absent_checkpoints_and_revisions() {
     let model = "test/installed";
     assert!(installed_example_snapshot(model, None, home.path()).is_none());
     assert!(installed_example_snapshot(model, Some("missing"), home.path()).is_none());
-    let cache = cuteafd_loader::model_cache_dir(home.path(), model);
+    let cache = cuteafd_loader_io::model_cache_dir(home.path(), model);
     let snapshot = cache.join("snapshots/present");
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::create_dir_all(cache.join("snapshots/unreferenced")).unwrap();
@@ -643,7 +643,7 @@ fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &
         .expect("HOME is supplied, so the builds root resolves")
         .join("placement-inputs/current/share/PROGRAMS.json")
     });
-    cuteafd_loader::plan::inputs::validate_placement_inputs(&manifest)
+    cuteafd_loader_placement::plan::inputs::validate_placement_inputs(&manifest)
         .unwrap_or_else(|error| panic!("{error:#}"));
     manifest
 }
@@ -701,7 +701,7 @@ fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_ho
         return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
     };
     let family = installed_checkpoint_detect(&snapshot);
-    if family.runtime() != cuteafd_loader::plan::family::RuntimeStatus::Planned { return None; }
+    if family.runtime() != cuteafd_loader_plan::plan::family::RuntimeStatus::Planned { return None; }
     let (_, required) = OPT_IN_PLANNED_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
     let programs = programs?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
@@ -730,7 +730,7 @@ fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
     let revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e";
     let config = [("MODEL_ID", model), ("MODEL_REVISION", revision)]
         .into_iter().collect::<std::collections::BTreeMap<_, _>>();
-    let snapshot = cuteafd_loader::model_cache_dir(home.path(), model).join("snapshots").join(revision);
+    let snapshot = cuteafd_loader_io::model_cache_dir(home.path(), model).join("snapshots").join(revision);
     // A pinned missing checkpoint must not be exempt.
     assert!(draft_config_exemption(&config, home.path(), None).is_none());
     std::fs::create_dir_all(&snapshot).unwrap();
@@ -750,8 +750,9 @@ fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
 
 #[test]
 fn installed_qwen_hybrid_min_sim_and_dual_publish_exact_layer_homes() {
-    use cuteafd_loader::{plan::{testing::BudgetedPlanInput, layout::LayoutOptions,
-        ExpertPlacement, MediaMode, PlanOptions}, placement::{ExpertHome, OnboardSetting}};
+    use cuteafd_loader::plan::testing::BudgetedPlanInput;
+    use cuteafd_loader_placement::{placement::ExpertHome, placement::OnboardSetting};
+    use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(std::path::PathBuf::from)
         .unwrap_or_else(|| home.join(".cache/huggingface"));
@@ -764,13 +765,13 @@ fn installed_qwen_hybrid_min_sim_and_dual_publish_exact_layer_homes() {
         (1, 34_145_991_884, OnboardSetting::Auto), (2, 95u64 << 30, OnboardSetting::Layers(5)),
         (2, 95u64 << 30, OnboardSetting::Layers(0))] {
         let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 4 },
-            attention_placement: (gpus == 2).then_some(cuteafd_loader::placement::AttentionPlacement::Layers),
+            attention_placement: (gpus == 2).then_some(cuteafd_loader_placement::placement::AttentionPlacement::Layers),
             vision: MediaMode::Off, audio: MediaMode::Off,
             layout: Some(LayoutOptions { rtx_bytes: vec![capacity; gpus], head_split: gpus == 2,
                 onboard: Some(onboard), native_mtp_layers: 0, host_cache_bytes: Some(0),
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.clone()),
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.clone()),
                 ..Default::default() }), ..Default::default() }).unwrap();
-        assert!(report.executable(), "{}", cuteafd_loader::plan::render(&report));
+        assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
         let placement = report.solver_placement.as_ref().expect("admitted layer homes");
         let expected = match onboard { OnboardSetting::All => 48, OnboardSetting::Layers(count) => count,
             OnboardSetting::Auto => placement.onboard_layers };
@@ -785,7 +786,7 @@ fn installed_qwen_hybrid_min_sim_and_dual_publish_exact_layer_homes() {
             for rank in 0..2 {
                 let owners = placement.items[rank].iter().filter(|item| item.group == "Qwen terminal exchange").collect::<Vec<_>>();
                 assert_eq!(owners.len(), 1);
-                assert_eq!(owners[0].bytes, if cuteafd_loader::serving_capacity::peer_wait_diagnostics() { 1024 } else { 768 });
+                assert_eq!(owners[0].bytes, if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() { 1024 } else { 768 });
             }
         }
     }
@@ -1005,8 +1006,8 @@ fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::P
 fn v41_sim5090_overlay_uses_uniform_target_and_memory_pool_for_all_and_packed() {
     let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let snapshot = tempfile::tempdir().unwrap();
-    cuteafd_loader::plan::testing::write_v41_snapshot(snapshot.path());
-    let programs = cuteafd_loader::plan::testing::write_v41_workspaces(snapshot.path());
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(snapshot.path());
+    let programs = cuteafd_loader_placement::plan::testing::write_v41_workspaces(snapshot.path());
     assert_v41_sim5090_head_pools(&root, snapshot.path(), &programs, snapshot.path());
 }
 
@@ -1046,7 +1047,7 @@ profile="$(release_coordinator_profile "$2" "$3")" || exit
 read -r cap concurrency <<<"$profile"
 printf '%s %s' "$cap" "$(release_gib "$cap")"
 "#, "installed-launcher-budget"]).arg(root)
-        .arg(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES.to_string())
+        .arg(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES.to_string())
         .arg(configured_cap).output().unwrap();
     assert!(output.status.success(), "launcher memory profile: {}", String::from_utf8_lossy(&output.stderr));
     let values = String::from_utf8(output.stdout).unwrap().split_whitespace()
@@ -1064,7 +1065,7 @@ printf '%s %s' "$cap" "$(release_gib "$cap")"
 #[test]
 fn installed_example_memory_args_share_launcher_profile_and_weight_budget() {
     let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
-    let physical = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
+    let physical = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
     for (configured, expected) in [("", physical), ("32GiB", 32u64 << 30), ("128GiB", physical)] {
         let args = installed_launcher_memory_args(&root, configured, "glm5");
         assert_eq!(args[1].parse::<u64>().unwrap(), expected);
@@ -1254,7 +1255,7 @@ if args[1].name == "qwen38-exl3-min.config":
         eprintln!("installed plan: {name} wall_seconds={:.3} cpu_seconds={:.3}", elapsed.as_secs_f64(), cpu.as_secs_f64());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name}: {stderr}");
-        let limit = cuteafd_loader::plan::testing::PLAN_CPU_LIMIT;
+        let limit = cuteafd_loader_placement::plan::testing::PLAN_CPU_LIMIT;
         assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
         let deployment = release_accepts_prefill(&output.stdout);
         assert_unique_deployment_devices(&deployment, name);
@@ -1295,15 +1296,15 @@ fn installed_checkpoint_family(snapshot: &std::path::Path) -> &'static str {
     installed_checkpoint_detect(snapshot).id()
 }
 
-fn installed_checkpoint_detect(snapshot: &std::path::Path) -> &'static dyn cuteafd_loader::plan::family::Family {
-    use cuteafd_loader::plan::{family, Checkpoint};
+fn installed_checkpoint_detect(snapshot: &std::path::Path) -> &'static dyn cuteafd_loader_plan::plan::family::Family {
+    use cuteafd_loader_placement::plan::Checkpoint;
 
     // Family detection is configuration-only; never read model payloads here.
     let checkpoint = Checkpoint { view: None, config: serde_json::from_slice(
         &std::fs::read(snapshot.join("config.json")).unwrap()).unwrap(), snapshot: snapshot.to_owned(),
         quantize_config: None, weight_map: Default::default(), tensors: Vec::new(),
         missing_shards: Vec::new(), shard_bytes: 0 };
-    family::detect(&checkpoint).expect("installed checkpoint family")
+    cuteafd_loader::plan::family_registry::detect(&checkpoint).expect("installed checkpoint family")
 }
 
 fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<String> {
@@ -1351,11 +1352,12 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
     let grouped: Vec<(std::path::PathBuf, Vec<(String, usize)>)> = by_snapshot.into_iter().collect();
     let tested = std::sync::atomic::AtomicUsize::new(0);
     run_bounded_parallel(budget_cli_workers(), &grouped, |(snapshot, cells)| {
-        use cuteafd_loader::plan::{family, format, spec::Component, Checkpoint};
+        use cuteafd_loader_placement::{plan::format, plan::Checkpoint};
+        use cuteafd_loader_plan::plan::spec::Component;
         // Exercise production recipe construction from real tensor headers without
         // running the unrelated memory-placement search for every matrix entry.
         let checkpoint = Checkpoint::open(snapshot).unwrap();
-        let family = family::detect(&checkpoint).unwrap();
+        let family = cuteafd_loader::plan::family_registry::detect(&checkpoint).unwrap();
         let model = family.open(&checkpoint).unwrap();
         let Some(moe) = model.spec().moe.as_ref() else {
             tested.fetch_add(cells.len(), std::sync::atomic::Ordering::Relaxed);
@@ -1377,7 +1379,7 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
                 } else { packages.insert(contract.package); }
             }
         }
-        let is_exlr8 = cuteafd_loader::plan::exlr8::recognizes(snapshot).unwrap();
+        let is_exlr8 = cuteafd_loader_placement::plan::exlr8::recognizes(snapshot).unwrap();
         for (entry_name, ranks) in cells {
             tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if is_exlr8 {
@@ -1390,11 +1392,11 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
                 // Local-only coordinators need no Spark TP1 package, but their IDs
                 // must parse against a registered Spark world (fixed-width or unit-lookup).
                 let world = if *ranks == 0 {
-                    cuteafd_loader::plan::experts::TRANSPORT_WORLDS.into_iter()
-                        .find(|&world| cuteafd_loader::plan::experts::spark_package_recipe(package, moe.intermediate, world).is_ok())
+                    cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.into_iter()
+                        .find(|&world| cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, moe.intermediate, world).is_ok())
                         .unwrap_or_else(|| panic!("{entry_name}: unrecognized recipe {package}"))
                 } else { *ranks };
-                cuteafd_loader::plan::experts::spark_package_recipe(package, moe.intermediate, world)
+                cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, moe.intermediate, world)
                     .unwrap_or_else(|error| panic!("{entry_name}: {package}: {error}"));
             }
         }
@@ -1454,7 +1456,7 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
     let snapshot = require_installed_snapshot("K3.1 integer records", "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
         Some("1455b31b0acc53f36df916864fb541d9f536b3f8"), &hf_home);
     let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
-    let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&published);
+    let (baseline, full) = cuteafd_loader_kimi_k3::plan::testing::kimi_record_manifests(&published);
     // `installed_example_programs` checked the publication's key above. Each copy keeps its other
     // files (expert metadata, lib) beside a changed manifest, but not its provenance (INPUTS.json):
     // a copy is test data, and the key check must refuse it as a publication.
@@ -1473,7 +1475,7 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         }
         std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
         assert!([&copy, &share].iter().all(|folder| folder.join("INPUTS.json").symlink_metadata().is_err()), "{label}");
-        let error = format!("{:#}", cuteafd_loader::plan::inputs::validate_placement_inputs(&share.join("PROGRAMS.json"))
+        let error = format!("{:#}", cuteafd_loader_placement::plan::inputs::validate_placement_inputs(&share.join("PROGRAMS.json"))
             .unwrap_err());
         assert!(error.contains("missing placement provenance"), "{label}: {error}");
         copy
@@ -1833,8 +1835,8 @@ fn installed_kimi_tp1_automatic_plan_finishes_within_ten_seconds() {
 
 #[test]
 fn installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners() {
-    use cuteafd_loader::plan::{testing::BudgetedPlanInput, layout::LayoutOptions,
-        ExpertPlacement, MediaMode, PlanOptions};
+    use cuteafd_loader::plan::testing::BudgetedPlanInput;
+    use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let hf = require_installed_hf_home("installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners",
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
@@ -1847,9 +1849,9 @@ fn installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners() {
             vision: MediaMode::Off, audio: MediaMode::Off,
             layout: Some(LayoutOptions { rtx_bytes: vec![95 << 30; ranks], head_split: ranks == 2,
                 concurrency: 16, native_mtp_layers: 0, host_cache_bytes: Some(0),
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor() }.host_ram), workspace_manifest: Some(programs.clone()),
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor() }.host_ram), workspace_manifest: Some(programs.clone()),
                 ..Default::default() }), ..Default::default() }).unwrap();
-        assert!(report.executable(), "{}", cuteafd_loader::plan::render(&report));
+        assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
         let memory = report.memory_layout.as_ref().unwrap();
         assert_eq!(memory.devices.len(), ranks);
         assert_eq!(memory.devices.iter().flat_map(|device| &device.items)
@@ -1857,7 +1859,7 @@ fn installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners() {
         assert!(report.phase_ledger.as_ref().unwrap().phases.iter().all(|phase|
             phase.owned + phase.opaque <= phase.available));
         if ranks == 2 {
-            assert_eq!(report.attention_placement, cuteafd_loader::placement::AttentionPlacement::Layers);
+            assert_eq!(report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
             assert!(memory.devices.iter().all(|device| device.items.iter().any(|item| item.group == "residual hops")));
         }
     }
@@ -1961,7 +1963,7 @@ fn installed_ernie55_public_planner_selects_the_bundled_dspark() {
 
 #[test]
 fn qwen4_moe_bms_auto_speculator_settings_only_and_launcher_parity() {
-    use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+    use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::MODEL_ID, families::qwen4::draft_prefix::REVISION};
 
     let work = tempfile::tempdir().unwrap();
     let target = work.path().join("target");

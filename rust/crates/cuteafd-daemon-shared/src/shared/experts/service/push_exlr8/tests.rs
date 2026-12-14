@@ -1,12 +1,7 @@
 use super::*;
 use anyhow::Context;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::{
-    push_load::{
-        proto::{Event, Request},
-        slot, Listener,
-    },
-};
+use cuteafd_loader_placement::{push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::Listener};
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
 fn read_control(stream: &TcpStream) -> Result<serde_json::Value> {
@@ -29,7 +24,7 @@ fn exlr8_ring_commit_corruption_and_failure_drain_before_mount() -> Result<()> {
     let library = fixture.load()?;
     std::fs::write(fixture.directory().join("events"), b"")?;
     let root = tempfile::tempdir_in(fixture.directory())?;
-    cuteafd_loader::plan::testing::exlr8::fixture(root.path(), false);
+    cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
     // Success, all-rank commit rejection, source failure, invalid sign structure.
     for outcome in 0..4 {
         let plan = RankPlan::new(root.path(), "mixed", &[3], 4, 3, usize::MAX)?;
@@ -145,7 +140,7 @@ fn exlr8_ring_commit_corruption_and_failure_drain_before_mount() -> Result<()> {
         });
         let client = PushClient::at(socket, Duration::from_secs(10))?;
         let layers = receive(&library, plan, &checked, &budgets, 3, &client, &mut worker,
-            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 3 })?;
+            cuteafd_loader_placement::push_load::Credentials { group: 7, token: 11, rank: 3 })?;
         server
             .join()
             .map_err(|_| anyhow::anyhow!("fake native push server panicked"))??;

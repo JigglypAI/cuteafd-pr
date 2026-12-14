@@ -678,7 +678,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cuteafd-core",
- "cuteafd-loader",
+ "cuteafd-loader-io",
  "cuteafd-transport",
  "deepseek-recipe",
  "deepseek-recipe-core",
@@ -724,6 +724,12 @@ dependencies = [
  "cuteafd-core",
  "cuteafd-ffi",
  "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-io",
+ "cuteafd-loader-mimo-v2",
+ "cuteafd-loader-muse-spark",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "futures",
  "jsonschema",
@@ -790,6 +796,23 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-deepseek",
+ "cuteafd-loader-ergo",
+ "cuteafd-loader-ernie55-flash",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-hy4",
+ "cuteafd-loader-inkling2",
+ "cuteafd-loader-io",
+ "cuteafd-loader-kimi-k3",
+ "cuteafd-loader-lfm3",
+ "cuteafd-loader-mimo-v2",
+ "cuteafd-loader-muse-spark",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen3-5",
+ "cuteafd-loader-qwen4",
+ "cuteafd-loader-step5",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -826,6 +849,21 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-deepseek",
+ "cuteafd-loader-ergo",
+ "cuteafd-loader-ernie55-flash",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-inkling2",
+ "cuteafd-loader-io",
+ "cuteafd-loader-kimi-k3",
+ "cuteafd-loader-ling3",
+ "cuteafd-loader-mimo-v2",
+ "cuteafd-loader-muse-spark",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen4",
+ "cuteafd-loader-step5",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -875,7 +913,10 @@ dependencies = [
  "cuteafd-engine",
  "cuteafd-ffi",
  "cuteafd-hostcache",
- "cuteafd-loader",
+ "cuteafd-loader-deepseek",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -911,6 +952,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-deepseek",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -946,6 +991,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-ergo",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -981,6 +1030,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-ernie55-flash",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1016,6 +1069,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1049,7 +1106,11 @@ dependencies = [
  "cuteafd-engine",
  "cuteafd-ffi",
  "cuteafd-hostcache",
- "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1083,7 +1144,10 @@ dependencies = [
  "cuteafd-engine",
  "cuteafd-ffi",
  "cuteafd-hostcache",
- "cuteafd-loader",
+ "cuteafd-loader-hy4",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1117,7 +1181,11 @@ dependencies = [
  "cuteafd-engine",
  "cuteafd-ffi",
  "cuteafd-hostcache",
- "cuteafd-loader",
+ "cuteafd-loader-inkling2",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen4",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1152,6 +1220,11 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-io",
+ "cuteafd-loader-kimi-k3",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1187,6 +1260,9 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-lfm3",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1220,7 +1296,10 @@ dependencies = [
  "cuteafd-engine",
  "cuteafd-ffi",
  "cuteafd-hostcache",
- "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-ling3",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1255,6 +1334,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-mimo-v2",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1290,6 +1373,12 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-kimi-k3",
+ "cuteafd-loader-minimax-m3",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen4",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1324,6 +1413,11 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-io",
+ "cuteafd-loader-muse-spark",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1359,6 +1453,11 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen3-5",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1394,6 +1493,11 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen3-5",
+ "cuteafd-loader-qwen4",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1429,6 +1533,10 @@ dependencies = [
  "cuteafd-ffi",
  "cuteafd-hostcache",
  "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-step5",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -1483,15 +1591,29 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "claxon",
  "cuteafd-core",
  "cuteafd-ffi",
- "daachorse",
- "hound",
+ "cuteafd-loader-deepseek",
+ "cuteafd-loader-ergo",
+ "cuteafd-loader-ernie55-flash",
+ "cuteafd-loader-glm5",
+ "cuteafd-loader-glm5-flash",
+ "cuteafd-loader-hy4",
+ "cuteafd-loader-inkling2",
+ "cuteafd-loader-io",
+ "cuteafd-loader-kimi-k3",
+ "cuteafd-loader-lfm3",
+ "cuteafd-loader-ling3",
+ "cuteafd-loader-mimo-v2",
+ "cuteafd-loader-minimax-m3",
+ "cuteafd-loader-muse-spark",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-loader-qwen3-5",
+ "cuteafd-loader-qwen4",
+ "cuteafd-loader-step5",
  "image",
- "io-uring",
  "libc",
- "nanomp3",
  "nest-push",
  "rayon",
  "rustix",
@@ -1503,8 +1625,381 @@ dependencies = [
  "thiserror 1.0.69",
  "tokenizers",
  "tracing",
- "turbojpeg",
  "xxhash-rust",
+]
+
+[[package]]
+name = "cuteafd-loader-deepseek"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-ergo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-ernie55-flash"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-glm5"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-glm5-flash"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-hy4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-inkling2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-io"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "claxon",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "daachorse",
+ "hound",
+ "image",
+ "io-uring",
+ "libc",
+ "nanomp3",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokenizers",
+ "tracing",
+ "turbojpeg",
+]
+
+[[package]]
+name = "cuteafd-loader-kimi-k3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-lfm3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-ling3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-mimo-v2"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-minimax-m3"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-muse-spark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-placement"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "libc",
+ "nest-push",
+ "rayon",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "cuteafd-loader-plan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-qwen3-5"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-step5"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -1515,7 +2010,8 @@ dependencies = [
  "bytes",
  "cuteafd-core",
  "cuteafd-ffi",
- "cuteafd-loader",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
  "futures",
  "rayon",
  "rustix",

@@ -3,7 +3,7 @@
 use crate::shared::memory::{device::{Allocation,Stream},Tag};
 use anyhow::{ensure,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig;
+use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::RecurrentBlockConfig;
 use std::{collections::BTreeMap,rc::Rc};
 
 pub struct TapBuffer<'a>{

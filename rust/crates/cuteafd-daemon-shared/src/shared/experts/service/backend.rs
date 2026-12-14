@@ -4,7 +4,7 @@ use crate::shared::experts::execution::ExpertExecution;
 use crate::shared::experts::exl3::{execution::Exl3Epilogue, worker::Exl3Worker, Exl3Weights};
 use crate::shared::experts::fp8::{worker::Fp8Worker, Fp8Weights};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::OfficialV41Catalog;
+use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2ResponseRef};
 use std::rc::Rc;
 
@@ -70,7 +70,7 @@ impl<'a> Weights<'a> {
             Self::Pmul1x(weights) => Ok(weights.iter().map(|weight| weight.layer()).collect()),
             Self::Exlr8(weights) => Ok(weights.iter().map(|weight| weight.layout.layer).collect()),
             Self::Exl3(weights) => weights.iter().map(|weight| match weight.layout.layer {
-                cuteafd_loader::V41Exl3Layer::Backbone(layer) => Ok(layer),
+                cuteafd_loader_placement::V41Exl3Layer::Backbone(layer) => Ok(layer),
                 _ => anyhow::bail!("draft layer in resident Spark backbone"),
             }).collect(),
             Self::Fp8(experts) => {
@@ -103,7 +103,7 @@ impl<'a> Weights<'a> {
             Self::Exl3(weights) => for weight in weights.iter() {
                 let plan = &weight.layout;
                 let layer = match plan.layer {
-                    cuteafd_loader::V41Exl3Layer::Backbone(layer) => layer,
+                    cuteafd_loader_placement::V41Exl3Layer::Backbone(layer) => layer,
                     _ => anyhow::bail!("draft layer in resident Spark backbone"),
                 };
                 resident = resident.checked_add(u64::try_from(weight.resident_bytes())?)
@@ -158,8 +158,8 @@ impl<'a> Weights<'a> {
         // once, for both mount arenas and unchanged ReadyArena push owners.
         let physical = [library.cuda_get_device()?];
         let mut inventory = crate::shared::memory::receipts::Inventory::new(
-            cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Experts, "expert weights");
         match self {
             Self::Full(weights) => for (index, weight) in weights.iter().enumerate() {
@@ -266,11 +266,11 @@ impl<'a> Weights<'a> {
             let waves = match self {
                 Self::Full(weights) => {
                     let info = weights.first().context("native weights empty")?.layer.select_info(library, compiled, false)?;
-                    cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry,
+                    cuteafd_loader_placement::serving_capacity::spark_waves::staging_for_input(extent, geometry,
                         info.input_row_bytes()?.try_into()?)?
                 }
                 Self::Qwen4Moe(weights) => super::qwen4_moe::wave_layout(extent, weights.geometry())?,
-                _ => cuteafd_loader::serving_capacity::spark_waves::staging(extent, geometry)?,
+                _ => cuteafd_loader_placement::serving_capacity::spark_waves::staging(extent, geometry)?,
             };
             // `remaining` is device_budget minus resident weight arena (and
             // retained EXLR8 host descriptors), NOT minus admitted workspace.
@@ -282,13 +282,13 @@ impl<'a> Weights<'a> {
                     let manifest = serde_json::from_reader(std::fs::File::open(path)?)?;
                     let widths = weights.iter().map(|weight| weight.layer.native_shard().map(|shard| shard.width))
                         .collect::<Result<Vec<_>>>()?;
-                    cuteafd_loader::serving_capacity::spark_waves::native_scratch(&manifest, extent, geometry, widths)?
+                    cuteafd_loader_placement::serving_capacity::spark_waves::native_scratch(&manifest, extent, geometry, widths)?
                 }
                 Self::Exlr8(weights) if extent.segment_rows().is_some() && extent.staging_rows > 64 => {
                     let path = config.library.parent().context("EXLR8 library directory")?.join("../share/PROGRAMS.json");
                     let manifest = serde_json::from_reader(std::fs::File::open(path)?)?;
                     let units = weights.iter().map(|weight| weight.layout.compact_unit_limit()).max().context("EXLR8 weights empty")?;
-                    cuteafd_loader::serving_capacity::spark_waves::exlr8_scratch(&manifest, extent, geometry, units,
+                    cuteafd_loader_placement::serving_capacity::spark_waves::exlr8_scratch(&manifest, extent, geometry, units,
                         config.exlr8_prefill_activations)?
                 }
                 Self::Qwen4Moe(weights) => u64::try_from(super::qwen4_moe::merged_io_bytes(extent, weights.geometry())?)?,
@@ -463,7 +463,7 @@ impl ExpertGroupBytes {
         self.scratch = self.scratch.max(scratch);
         Ok(())
     }
-    fn load(&mut self, load: cuteafd_loader::formats::fp8_experts::Fp8LayerLoad) {
+    fn load(&mut self, load: cuteafd_loader_placement::formats::fp8_experts::Fp8LayerLoad) {
         self.host = self.host.max(load.host);
         self.pinned = self.pinned.max(load.pinned);
     }
@@ -795,7 +795,7 @@ mod admission_tests {
     #[test]
     fn group_admission_sums_retained_storage_but_maxes_load_transients() {
         let mut bytes = super::ExpertGroupBytes::default();
-        use cuteafd_loader::formats::fp8_experts::Fp8LayerLoad;
+        use cuteafd_loader_placement::formats::fp8_experts::Fp8LayerLoad;
         bytes.add(1000, 3, 100).unwrap();
         bytes.load(Fp8LayerLoad { resident: 1000, host: 2000, pinned: 1000 });
         bytes.add(2000, 2, 500).unwrap();
@@ -809,7 +809,7 @@ mod admission_tests {
 
     #[test]
     fn step5_mixed_load_projection_owners_fit_unchanged_100_gib_budget() {
-        use cuteafd_loader::formats::fp8_experts::Fp8LayerLoad;
+        use cuteafd_loader_placement::formats::fp8_experts::Fp8LayerLoad;
         let mut bytes = super::ExpertGroupBytes::default();
         // The rejected max-card receipt: remove only its old fictitious load
         // transient and retain the identical native resident/scratch owners.
@@ -837,8 +837,8 @@ pub(super) fn native_slot_io_bytes(info: &cuteafd_ffi::fp8_moe::Fp8MoeInfo,
 // Installation can narrow the checkpoint's qualified recipe, never widen it.
 pub(super) fn validate_fp8_recipe(package: &str, intermediate: usize, world: usize,
     directory: &std::path::Path, rank: usize,
-    slicing: cuteafd_loader::formats::fp8_experts::Slicing, width: usize) -> Result<()> {
-    let recipe = cuteafd_loader::plan::experts::spark_serving_recipe(package, intermediate, world)?;
+    slicing: cuteafd_loader_placement::formats::fp8_experts::Slicing, width: usize) -> Result<()> {
+    let recipe = cuteafd_loader_placement::plan::experts_core::spark_serving_recipe(package, intermediate, world)?;
     let root = directory.parent().context("Spark package layout has no package root")?;
     recipe.validate_installed(root, rank, slicing, width)
         .context("installed Spark packages do not match the planner recipe; padded fallback cannot widen rank storage")
@@ -892,7 +892,7 @@ pub(super) fn load_fp8<'a>(
         Ok((scratch, io, pinned))
     })?;
     let workspace = usize::try_from(workspace.total().context("native owner workspace overflow")?)?;
-    let regions = groups.iter().map(|group| cuteafd_loader::serving_capacity::fp8_expert_regions(
+    let regions = groups.iter().map(|group| cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
         &group.tensors, &group.layers, config.world, config.rank, group.slicing))
         .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
     let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
@@ -967,7 +967,7 @@ pub(super) fn load_exl3<'a>(
         // entire F32 route plane and the admitted request rows.
         let input = ergo_rank_input(config)?;
         spark_execution_workspace(config, |_, _, _, extent| {
-            let bytes = cuteafd_loader::placement::families::ergo::owner_bytes_for(true, config.world, extent, input)?;
+            let bytes = cuteafd_loader_ergo::placement::families::ergo::owner_bytes_for(true, config.world, extent, input)?;
             Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
         })?
     } else {
@@ -989,7 +989,7 @@ pub(super) fn load_exl3<'a>(
             let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
             let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
             let (partial_device, partial_pinned) = if ergo_grouped {
-                let owners = cuteafd_loader::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
+                let owners = cuteafd_loader_placement::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
                 (
                     usize::try_from(owners.device_bytes()?)?,
                     usize::try_from(owners.pinned_bytes_per_unit()?)?,
@@ -1081,8 +1081,7 @@ pub(super) fn load_exl3<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::{formats::fp8_experts::Slicing,
-        plan::experts::{InstalledSparkRecipeRefusal, SparkRecipeRefusal}};
+    use cuteafd_loader_placement::{formats::fp8_experts::Slicing, plan::experts_core::InstalledSparkRecipeRefusal, plan::experts_core::SparkRecipeRefusal};
 
     #[test]
     fn rotated_width_groups_bind_in_absolute_layer_order() -> Result<()> {

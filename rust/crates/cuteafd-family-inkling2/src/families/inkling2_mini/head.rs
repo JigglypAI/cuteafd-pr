@@ -11,7 +11,7 @@ use crate::shared::{
 use anyhow::{ensure, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{inkling2::producers::Precision, programs::VocabularyHead, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::inkling2_mini::Inkling2MiniConfig;
+use cuteafd_loader_inkling2::families::inkling2_mini::Inkling2MiniConfig;
 use std::rc::Rc;
 
 const HIDDEN: usize = 2304;

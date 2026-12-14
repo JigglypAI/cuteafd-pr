@@ -7,10 +7,7 @@ use crate::shared::memory::{HostAllocation, Tag, device::Stream, weight_arena::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ernie55_flash::{
-    Ernie55FlashConfig,
-    fit::{self, DRAFT_VERIFY_ROWS, WIDE_VERIFY_ROWS},
-};
+use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit, families::ernie55_flash::fit::DRAFT_VERIFY_ROWS, families::ernie55_flash::fit::WIDE_VERIFY_ROWS};
 use std::rc::Rc;
 
 pub(super) struct Accepted {
@@ -102,7 +99,7 @@ impl<'a> DeferredHca<'a> {
         rank: usize,
         cfg: &Ernie55FlashConfig,
         capacity: usize,
-        admitted: &cuteafd_loader::serving_capacity::WeightArenaLayout,
+        admitted: &cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
     ) -> Result<Self> {
         let layers = cfg.hca_layers();
         let capacity = capacity.max(DRAFT_VERIFY_ROWS);

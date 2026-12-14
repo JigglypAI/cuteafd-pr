@@ -30,13 +30,13 @@ mod live;
 pub use live::{decide, effective_mode, missing_live, required_programs, wide_live_ineligible, LiveFacts, LiveLayer};
 use super::weights::{MimoLayer, MimoWeights};
 use super::head::BorrowedHead;
-use cuteafd_loader::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;
-use cuteafd_loader::placement::inventory::GraphMemorySample;
+use cuteafd_loader_mimo_v2::families::mimo_v2::workspace::MimoPrefillKvShadowPlan;
+use cuteafd_loader_placement::placement::inventory::GraphMemorySample;
 use crate::shared::experts::fp8::{Fp8Experts, Fp8Layer};
 use crate::shared::experts::rtx::fp8moe::Fp8MoeTp2;
 use crate::shared::experts::rtx::{ExpertInput as RtxInput, FusedCombine,
     ExchangeDtype, RouteCheck, RouteIdentity, RouteSource, Routes, RtxExpertLayer};
-use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
+use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, Tag};
 use crate::shared::memory::device::{Allocation, Device};
@@ -49,7 +49,7 @@ use cuteafd_transport::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config, MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoAttention, families::mimo_v2::MimoKvFormats, families::mimo_v2::MimoV2Config, families::mimo_v2::MimoAttentionWorkspace, families::mimo_v2::MimoPrefillOutput, families::mimo_v2::MimoWorkspaceLayout, families::mimo_v2::MimoWorkspaceOptions};
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use crate::shared::bms_kernels::PreparedScope;
 use crate::shared::bms_seal::PrefillSealer;
@@ -76,11 +76,11 @@ impl<'a> Dev<'a> {
 pub const PAGE_ROWS: usize = 64;
 pub const RING_ROWS: usize = 256;
 
-pub(super) use cuteafd_loader::families::mimo_v2::bms::prefill_span_rows;
+pub(super) use cuteafd_loader_mimo_v2::families::mimo_v2::bms::prefill_span_rows;
 /// Rows of the default decode-route programs (`_m64`); a launch's own capacity is
 /// [`MimoEngine::decode_rows`] ([`MimoDecodeCapacity`]).
-pub const DECODE_ROWS: usize = cuteafd_loader::families::mimo_v2::decode_graph::MIMO_DECODE_ROWS;
-pub use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity;
+pub const DECODE_ROWS: usize = cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MIMO_DECODE_ROWS;
+pub use cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoDecodeCapacity;
 /// Expert scratch and transport must fit every decode/verify row shape even
 /// when prompts are deliberately processed through a narrower workspace.
 pub(super) fn expert_capacity(prefill_rows: usize, decode: MimoDecodeCapacity) -> usize {
@@ -105,11 +105,11 @@ pub enum ExpertInput {
 
 impl ExpertInput {
     pub fn bf16(self, decode: bool) -> bool {
-        cuteafd_loader::families::mimo_v2::MimoExpertInput::from(self).bf16(decode)
+        cuteafd_loader_mimo_v2::families::mimo_v2::MimoExpertInput::from(self).bf16(decode)
     }
 }
 
-impl From<ExpertInput> for cuteafd_loader::families::mimo_v2::MimoExpertInput {
+impl From<ExpertInput> for cuteafd_loader_mimo_v2::families::mimo_v2::MimoExpertInput {
     fn from(input: ExpertInput) -> Self {
         match input {
             ExpertInput::Fp8 => Self::Fp8,
@@ -143,7 +143,7 @@ pub use crate::shared::experts::rtx::pair::StepFailure;
 /// unsplit target layer, so shrink it only when every target layer is split.
 pub(super) fn attention_workspace_geometry(rank: usize, ranks: usize, decode: bool,
     all_target_layers_split: bool) -> MimoAttentionWorkspace {
-    cuteafd_loader::families::mimo_v2::admission::attention_workspace_geometry(
+    cuteafd_loader_mimo_v2::families::mimo_v2::admission::attention_workspace_geometry(
         rank, ranks, decode, all_target_layers_split)
 }
 
@@ -919,7 +919,7 @@ pub struct MimoEngine<'a> {
     /// exact-row launch binds its exact program and operands.
     live_ptr: Cell<*const u32>,
     /// Provisional per-layout prewarm rows, pins, reserve and bootstrap.
-    pub(super) graph_layout: Option<cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout>,
+    pub(super) graph_layout: Option<cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoGraphLayout>,
     /// Startup capture in progress: a miss captures without launching.
     graphs_warming: Cell<bool>,
     /// The startup prewarm completed; serving misses capture-or-run-eager.
@@ -1056,7 +1056,7 @@ impl<'a> MimoEngine<'a> {
             })
         }).collect::<Result<Vec<_>>>()?;
         // BMS pages: this rank's staging, launch rows and seal list, beside its pools.
-        let bms = cuteafd_loader::families::mimo_v2::bms::MimoBmsRank::new(&share, kv_cache, weights.layers.len())
+        let bms = cuteafd_loader_mimo_v2::families::mimo_v2::bms::MimoBmsRank::new(&share, kv_cache, weights.layers.len())
             .map(|rank| -> Result<_> {
                 let attention: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
                 let mut bms = super::bms::MimoBms::plan(rank, &attention, rings, prefill_rows, prefill_span_rows, decode.rows())?;
@@ -1192,16 +1192,16 @@ impl<'a> MimoEngine<'a> {
         let exchange = {
             let _owner = cuteafd_ffi::memory_ledger::owner("mimo/transport/peer");
             let exchange = PeerExchange::new_abortable_sized(library, [RankDevice { device: self.device, stream: self.stream },
-            RankDevice { device, stream }], &cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(rows, prefill_lanes, self.cfg.hidden, self.decode)?,
+            RankDevice { device, stream }], &cuteafd_loader_mimo_v2::families::mimo_v2::admission::peer_slot_bytes(rows, prefill_lanes, self.cfg.hidden, self.decode)?,
             decode_peer_bytes(self.cfg.hidden, self.decode)?)?;
             let ledger = cuteafd_ffi::memory_ledger::snapshot();
             for (rank, gpu) in [self.device, device].into_iter().enumerate() {
-                let planned = cuteafd_loader::families::mimo_v2::admission::transport_reservations(
+                let planned = cuteafd_loader_mimo_v2::families::mimo_v2::admission::transport_reservations(
                     &self.cfg, 2, rank, rows, prefill_lanes, 0, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), self.decode)?.iter().map(|r| r.bytes).sum::<u64>();
                 let actual = ledger.by_owner(cuteafd_ffi::memory_ledger::Space::Device, gpu)
                     .get("mimo/transport/peer").copied().unwrap_or(0) as u64;
-                let diagnostics = if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
-                    ((cuteafd_loader::families::mimo_v2::admission::peer_slots(prefill_lanes) + 1)
+                let diagnostics = if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+                    ((cuteafd_loader_mimo_v2::families::mimo_v2::admission::peer_slots(prefill_lanes) + 1)
                         * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256) as u64
                 } else { 0 };
                 ensure!(actual == planned + diagnostics,
@@ -2549,7 +2549,7 @@ impl<'a> MimoEngine<'a> {
     /// layout's reserve and one byte basis for the whole device. MiMo has no
     /// #1612 node calibration, so every capture is priced from bytes.
     pub fn configure_graph_cache(&self, reserves: &[u64], bootstraps: &[u64],
-        policies: &[cuteafd_loader::placement::graph_reserve::Resolved]) -> Result<()> {
+        policies: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> Result<()> {
         use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
         ensure!(reserves.len() == self.ranks() && bootstraps.len() == self.ranks() && policies.len() == self.ranks(),
             "MiMo graph cache needs one reserve, bootstrap and policy per physical rank");
@@ -2842,7 +2842,7 @@ impl<'a> MimoEngine<'a> {
         self.graphs_first_touch.set(true);
         let first_touch = (|| -> Result<()> {
             for &t in &rows {
-                for head in cuteafd_loader::families::mimo_v2::decode_graph::MIMO_DECODE_TAIL_HEAD_VARIANTS {
+                for head in cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MIMO_DECODE_TAIL_HEAD_VARIANTS {
                     startup_step(t, head)?;
                 }
             }
@@ -2858,7 +2858,7 @@ impl<'a> MimoEngine<'a> {
         self.graphs_warming.set(true);
         let captured = (|| -> Result<()> {
             for &t in &rows {
-                for head in cuteafd_loader::families::mimo_v2::decode_graph::MIMO_DECODE_TAIL_HEAD_VARIANTS {
+                for head in cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MIMO_DECODE_TAIL_HEAD_VARIANTS {
                     startup_step(t, head)?;
                 }
             }
@@ -3823,8 +3823,8 @@ mod tests {
         fixture.immediate_copies(&library)?;
         let programs = library.programs()?;
         let stream = Stream::new(Device { library: &library, id: 7 })?;
-        let mut cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config())?;
-        let mut layout = cuteafd_loader::families::mimo_v2::decode_graph::graph_layout(&cfg, 1, true, true)?;
+        let mut cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config())?;
+        let mut layout = cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::graph_layout(&cfg, 1, true, true)?;
         layout.rows.clear();
         layout.pinned.clear();
         layout.executables_per_rank.fill(0);
@@ -3899,7 +3899,7 @@ mod tests {
 
     #[test]
     fn graph_growth_excludes_separately_owned_device_allocations() {
-        use cuteafd_loader::placement::inventory::GraphMemorySample;
+        use cuteafd_loader_placement::placement::inventory::GraphMemorySample;
         let sample = |free, tracked_device| GraphMemorySample {
             total: 1024, free, tracked_device, tracked_pinned: 0, tracked_managed: 0,
         };
@@ -4550,7 +4550,7 @@ mod decode_extent_tests {
 
     #[test]
     fn declared_decode_extent_matches_native_decode_planes() -> Result<()> {
-        use cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes;
+        use cuteafd_loader_mimo_v2::families::mimo_v2::admission::peer_slot_bytes;
         // Both boot capacities: the m64 shipping planes and the m128 (#438) wide ones.
         for decode in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
             for hidden in [4096, 7168] {
@@ -4568,14 +4568,14 @@ mod decode_extent_tests {
 }
 
 fn decode_peer_bytes(hidden: usize, decode: MimoDecodeCapacity) -> Result<usize> {
-    Ok(cuteafd_loader::families::mimo_v2::admission::peer_slot_bytes(1, 1, hidden, decode)?[0])
+    Ok(cuteafd_loader_mimo_v2::families::mimo_v2::admission::peer_slot_bytes(1, 1, hidden, decode)?[0])
 }
 
 #[cfg(test)]
 mod bms_route_tests {
     use super::{attention_program, verify_tables, MimoPlacement, PAGE_ROWS};
     use cuteafd_core::{GqaBmsKvLayout, MimoKvLayout, MimoServingKvLayout};
-    use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats};
+    use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoAttention, families::mimo_v2::MimoKvFormats};
 
     /// Fields drop in declaration order: the BMS sealers drop before the pools they seal, and
     /// each stream after every owner that launches on it.

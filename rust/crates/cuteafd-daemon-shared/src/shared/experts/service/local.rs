@@ -1,5 +1,5 @@
 //! The GPU owner polls admitted QPs and sends results without work queues.
-use cuteafd_loader::plan::checkpoint::Exlr8Codec;
+use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use super::*;
 use cuteafd_transport::{LocalVerbsExpertConnection, ProtocolV2ExecutorResponseRef};
 use super::backend::{Execution, Weights};
@@ -38,7 +38,7 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
 pub(super) fn admit_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection, catalog: &OfficialV41Catalog) -> Result<()> {
     if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8V4 {
+        if catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8V4 {
             ensure!(config.exlr8_manifest.is_some(),
                 "native EXLR8 v4 Kimi PMUL1x-F16 worker requires --exlr8-manifest");
         } else {
@@ -241,7 +241,7 @@ mod selection_tests {
         };
         use cuteafd_core::memory_layout::ArenaTag;
         use cuteafd_ffi::{attic, memory_ledger, native_library_lifetime_fixture::Fixture};
-        use cuteafd_loader::serving_capacity::WeightArenaLayout;
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
         let make_lease = |bytes: u64| -> Result<attic::Lease> {
             let mut fds = [0i32; 2];
@@ -766,8 +766,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // The checkpoint fixes the process expert geometry before the native
     // library loads, so its helpers and every wire size agree with it.
     let view = config.attention.select_with_manifest(&config.snapshot, config.exlr8_manifest.as_deref())?;
-    let inventory = cuteafd_loader::plan::Checkpoint::inventory_view(&view)?;
-    let family = cuteafd_loader::plan::family::detect(&inventory).map_or("", |family| family.id());
+    let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&view)?;
+    let family = cuteafd_loader::plan::family_registry::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
     let mut experts = super::Experts::open(&config, &view, family)?;
     experts.require_wire(config.spark_world()?)?;
@@ -1158,9 +1158,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let _memory_scope = cuteafd_ffi::memory_ledger::scope(
                     if index < owners.decode.len() { "experts/workspace/decode" } else { "experts/workspace/prefill" });
                 let epilogue = if geometry.family() == Some("ergo") {
-                    let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+                    let policy = cuteafd_loader_ergo::families::ergo::replies::ErgoPartialPolicy::from_formats(
                         cuteafd_core::spark_reply::requested(),
-                        cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
+                        cuteafd_loader_ergo::families::ergo::NativeSparkFormat::Exl3,
                     );
                     let reply = crate::shared::experts::exl3::ergo::Reply::spark(
                         policy,

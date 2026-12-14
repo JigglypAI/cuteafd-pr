@@ -23,7 +23,7 @@ use crate::shared::memory::{device::Device, push_consumer::PushDestination,
 use crate::shared::fp8_load_quant::LoadKernels;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::push_load::builder::{Builder, CheckedPlan, Destination, Source};
+use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::builder::Source};
 use std::ffi::c_void;
 
 /// `rect`'s rows as plan entries landing at `offset` of rank `rank`.
@@ -327,7 +327,7 @@ struct VerifiedPushBlock {
     logical_end: u64,
     device_buffer: CuteafdDeviceBuffer,
     device_offset: usize,
-    checksums: std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseBlockChecksums>,
+    checksums: std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseBlockChecksums>,
     block_index: usize,
     state: PushBlockState,
 }
@@ -336,7 +336,7 @@ enum PushBlockState {
     Pending,
     Streaming {
         next_offset: u64,
-        hasher: cuteafd_loader::plan::exlr8::v4::DenseBlockByteHasher,
+        hasher: cuteafd_loader_placement::plan::exlr8::v4::DenseBlockByteHasher,
     },
     DeferredD2h,
     Verified,
@@ -352,10 +352,10 @@ struct PushBlockVerifier {
 impl PushBlockVerifier {
     fn new(
         layout: &RankLayout,
-        index: &cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex,
+        index: &cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex,
         allow_split_rects: bool,
     ) -> Result<Self> {
-        use cuteafd_loader::plan::exlr8::v4::{DENSE_BLOCK_ROWS};
+        use cuteafd_loader_placement::plan::exlr8::v4::DENSE_BLOCK_ROWS;
         let mut blocks = Vec::new();
         for (operand_start, operand) in &layout.operands {
             for (rect, at) in &operand.lands {
@@ -424,7 +424,7 @@ impl PushBlockVerifier {
     }
 
     fn inspect(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        use cuteafd_loader::plan::exlr8::v4::DenseBlockByteHasher;
+        use cuteafd_loader_placement::plan::exlr8::v4::DenseBlockByteHasher;
         let frag_end = offset
             .checked_add(bytes.len() as u64)
             .context("push dense fragment end overflow")?;
@@ -520,7 +520,7 @@ pub struct DenseArena<'a> {
     coverage: Coverage,
     kernels: LoadKernels<'a>,
     stream: *mut c_void,
-    dense_checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+    dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
     split_steps: Option<std::sync::Arc<SplitPushCollector>>,
     allow_split_rects: bool,
     push_verifier: Option<PushBlockVerifier>,
@@ -546,7 +546,7 @@ impl<'a> DenseArena<'a> {
         device: Device<'a>,
         layout: RankLayout,
         expected: ExpectedCoverage,
-        dense_checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+        dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
         split_steps: Option<std::sync::Arc<SplitPushCollector>>,
         allow_split_rects: bool,
     ) -> Result<Self> {
@@ -862,7 +862,7 @@ pub fn plan_records<'a>(snapshot: &std::path::Path, records: Records,
 #[allow(clippy::type_complexity)]
 pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Records,
     devices: &[Device<'a>], sparks: usize,
-    dense_checksums: Option<std::sync::Arc<cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>>,
+    dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
     split_steps: Option<std::sync::Arc<SplitPushCollector>>)
     -> Result<(Vec<super::push::DensePlan>, Vec<DenseArena<'a>>)> {
     let Records { operands, host_operands, steps, finishes, peer_copies } = records;
@@ -877,7 +877,7 @@ pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Reco
         && devices.iter().any(|d| d.id == copy.destination_device)), "peer load copy outside the push group");
     ensure!(finishes.iter().all(|f| devices.iter().any(|d| d.id == f.device())),
         "dense finish on a GPU outside the push group");
-    let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let world = sparks + devices.len();
     let allow_split_rects = devices.len() > 1 || split_steps.is_some();
     let mut operands = operands;
@@ -893,7 +893,7 @@ pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Reco
         hosts = rest;
         let layout = RankLayout::new(mine, my_steps, device.id)?.with_finishes(&finishes).with_hosts(my_hosts)?;
         let checked = layout.checked(&root, world, sparks + gpu)?;
-        ensure!(checked.plan.files.iter().all(|f| cuteafd_loader::push_load::is_push_shard(&root.join(f))),
+        ensure!(checked.plan.files.iter().all(|f| cuteafd_loader_placement::push_load::is_push_shard(&root.join(f))),
             "coordinator dense source is not a SparkNest shard");
         let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(sparks + gpu)?)?;
         let mut plan = layout.plan();
@@ -919,10 +919,10 @@ pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Reco
 pub fn verify_split_pushed_dense_blocks(
     devices: &[Device<'_>],
     records: &Records,
-    index: &cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex,
+    index: &cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex,
     split_steps: Option<&SplitPushCollector>,
 ) -> Result<()> {
-    use cuteafd_loader::plan::exlr8::v4::{DenseBlockChecksums, DENSE_BLOCK_ROWS};
+    use cuteafd_loader_placement::{plan::exlr8::v4::DenseBlockChecksums, plan::exlr8::v4::DENSE_BLOCK_ROWS};
     use std::collections::{BTreeMap, BTreeSet};
 
     enum PieceSource<'r> {
@@ -1365,9 +1365,9 @@ pub mod testing {
     }
 
     impl FakeRank {
-        pub fn new(plan: &cuteafd_loader::push_load::builder::CheckedPlan, mount: &std::path::Path, rank: u32,
+        pub fn new(plan: &cuteafd_loader_placement::push_load::builder::CheckedPlan, mount: &std::path::Path, rank: u32,
             ring: &cuteafd_ffi::push_ring::RegisteredRing<'_>) -> Result<Self> {
-            use cuteafd_loader::push_load::slot;
+            use cuteafd_loader_placement::push_load::slot;
             let slot_bytes = ring.slot_bytes();
             let sources = plan.plan.files.iter().map(|f| std::fs::File::open(mount.join(f))).collect::<std::io::Result<Vec<_>>>()?;
             let (mut slots, mut packer) = (Vec::new(), slot::Packer::new(vec![0; slot_bytes]));
@@ -1394,8 +1394,8 @@ pub mod testing {
     }
 
     impl crate::shared::memory::push_consumer::RankEvents for FakeRank {
-        fn next(&self) -> std::io::Result<cuteafd_loader::push_load::proto::Event> {
-            use cuteafd_loader::push_load::proto::Event;
+        fn next(&self) -> std::io::Result<cuteafd_loader_placement::push_load::proto::Event> {
+            use cuteafd_loader_placement::push_load::proto::Event;
             let i = self.next.get();
             let Some(bytes) = self.slots.get(i) else { return Ok(Event::Done) };
             let slot = (i % self.capacity) as u32;
@@ -1406,13 +1406,13 @@ pub mod testing {
             self.next.set(i + 1);
             Ok(Event::Filled { slot, len: bytes.len() as u32 })
         }
-        fn try_next(&self) -> std::io::Result<cuteafd_loader::push_load::Poll> {
+        fn try_next(&self) -> std::io::Result<cuteafd_loader_placement::push_load::Poll> {
             // Slots fill only after releases: report empty while every slot is in flight.
             let i = self.next.get();
             if i < self.slots.len() && i >= self.capacity && !self.released.borrow().contains(&((i % self.capacity) as u32)) {
-                return Ok(cuteafd_loader::push_load::Poll::Empty);
+                return Ok(cuteafd_loader_placement::push_load::Poll::Empty);
             }
-            self.next().map(cuteafd_loader::push_load::Poll::Ready)
+            self.next().map(cuteafd_loader_placement::push_load::Poll::Ready)
         }
         fn release(&self, slot: u32) -> std::io::Result<()> {
             self.released.borrow_mut().insert(slot);
@@ -1442,10 +1442,7 @@ pub mod testing {
         matrices: &[(&str, usize, usize, &[u8])],
         plain: &[(&str, &str, &[usize], &[u8])],
     ) -> Result<()> {
-        use cuteafd_loader::plan::exlr8::v4::{
-            dense_block_xxh64, DATA_START, DENSE_BLOCK_ROWS, RECORD_CODE_BF16,
-            RECORD_SIDE_REPLICATED,
-        };
+        use cuteafd_loader_placement::{plan::exlr8::v4::dense_block_xxh64, plan::exlr8::v4::DATA_START, plan::exlr8::v4::DENSE_BLOCK_ROWS, plan::exlr8::v4::RECORD_CODE_BF16, plan::exlr8::v4::RECORD_SIDE_REPLICATED};
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

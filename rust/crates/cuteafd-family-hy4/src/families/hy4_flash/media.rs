@@ -4,8 +4,8 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
-use cuteafd_loader::{families::hy4_flash::vision::{ImageSpan, RopePositions, VisionContract},
-    media::{MediaSpan, SpanExpander}};
+use cuteafd_loader_io::{media::vision_contracts::hy4_flash::ImageSpan, media::vision_contracts::hy4_flash::RopePositions, media::vision_contracts::hy4_flash::VisionContract};
+use cuteafd_loader_io::{media::MediaSpan, media::SpanExpander};
 use std::sync::Arc;
 
 /// Expand native images (or bind a probe's already-expanded ids) into spans.
@@ -20,7 +20,7 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
         }
         Some(contract) if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() && !p.spec.media.is_empty()) => {
             let probe = job.probe.as_ref().expect("checked probe");
-            probe.spec.validate_media_geometry(cuteafd_loader::media::ImageFamily::Hy4Flash.token_geometry())?;
+            probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Hy4Flash.token_geometry())?;
             ensure!(probe.spec.media.len() == job.media.len() && tokens.len() <= context
                 && tokens.iter().all(|&id| id < vocabulary), "Hy4 expanded probe media/context differs");
             let mut spans = Vec::with_capacity(job.media.len());
@@ -71,7 +71,7 @@ pub(super) fn rope_positions(tokens: &[u32], job: &NativeRequest, media: &Reques
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader::media::{ImageGrid, ImageKey, PreparedImage};
+    use cuteafd_loader_io::{media::ImageGrid, media::ImageKey, media::PreparedImage};
 
     fn contract() -> (serde_json::Value, VisionContract) {
         let cfg: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json")).unwrap();
@@ -85,8 +85,8 @@ mod tests {
             events: tokio::sync::mpsc::unbounded_channel().0, usage: None, probe: None }
     }
     fn image(key: u8, h: u32, w: u32) -> Arc<PreparedImage> {
-        Arc::new(PreparedImage { key: ImageKey([key; 32]), encoder: cuteafd_loader::media::EncoderId([0; 32]),
-            processor: cuteafd_loader::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h, w },
+        Arc::new(PreparedImage { key: ImageKey([key; 32]), encoder: cuteafd_loader_io::media::EncoderId([0; 32]),
+            processor: cuteafd_loader_io::media::PreprocessId([0; 32]), grid: ImageGrid { t: 1, h, w },
             rgb8: Arc::from(vec![0; (h * w * 768) as usize]), pixels: cuteafd_core::media::ImagePixels::full(w * 16, h * 16),
             tokens: (h as usize / 2) * (w as usize / 2 + 1) })
     }
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn probe_spans_admit_newline_rows() {
         // A 512x512 image is a 32x32 patch grid: 16 rows of 16 merged tokens plus a newline each.
-        let geometry = cuteafd_loader::media::ImageFamily::Hy4Flash.token_geometry();
+        let geometry = cuteafd_loader_io::media::ImageFamily::Hy4Flash.token_geometry();
         assert_eq!(geometry.extent([1, 32, 32]).map(|(_, _, rows)| rows), Some(272));
         assert_eq!(geometry.extent([1, 30, 40]).map(|(_, _, rows)| rows), Some(315));
         let (_, c) = contract();

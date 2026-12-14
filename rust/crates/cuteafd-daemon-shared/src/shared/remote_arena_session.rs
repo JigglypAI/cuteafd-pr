@@ -8,7 +8,7 @@
 //! - [`SparkEngramServingSession`]: attaching Spark-prepopulated `ENGRAM_SERVING` arenas
 //!   (from either single-pass contiguous SparkNest bulk push or Spark-local parallel mount read),
 //!   running the mandatory 1,024-row per-column spot-check + `drop_cached`, and building the
-//!   [`cuteafd_loader::SparkEngramReaderFactory`] passed into
+//!   [`cuteafd_loader_placement::SparkEngramReaderFactory`] passed into
 //!   `EngramPipeline::new_admitted_with_placement`.
 
 use crate::shared::memory::device::Device;
@@ -18,9 +18,7 @@ use cuteafd_core::remote_arena::{
     EngramColumnMap, RemoteArenaOwner, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::{
-    EngramStagingShape, EngramTable, SparkEngramReader, SparkEngramReaderFactory,
-};
+use cuteafd_loader_placement::{EngramStagingShape, EngramTable, SparkEngramReader, SparkEngramReaderFactory};
 use cuteafd_transport::fabric::{self, RdmaSelection};
 use cuteafd_transport::remote_arena::{
     release_remote_arena_peers_with_deadline, spot_check_spark_engram, ArenaRegistrar,
@@ -191,10 +189,10 @@ impl SparkEngramReader for TrackedSparkEngramReader {
         &self,
         cached_rows: &[u64],
         cached_slots: &[u32],
-        hold: Option<cuteafd_loader::formats::mapped_table::row_cache::DmaHold>,
+        hold: Option<cuteafd_loader_io::formats::mapped_table::row_cache::DmaHold>,
         uncached_rows: &[u64],
-        priority: cuteafd_loader::formats::mapped_table::ReadPriority,
-    ) -> Result<Box<dyn cuteafd_loader::SparkEngramRead>> {
+        priority: cuteafd_loader_io::formats::mapped_table::ReadPriority,
+    ) -> Result<Box<dyn cuteafd_loader_placement::SparkEngramRead>> {
         self.inner
             .start_read(cached_rows, cached_slots, hold, uncached_rows, priority)
     }
@@ -207,7 +205,7 @@ impl SparkEngramReader for TrackedSparkEngramReader {
         self.inner.scratch_bytes_per_lane()
     }
 
-    fn cache(&self) -> &Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache> {
+    fn cache(&self) -> &Arc<cuteafd_loader_io::formats::mapped_table::row_cache::RowCache> {
         self.inner.cache()
     }
 
@@ -722,10 +720,10 @@ mod tests {
     use cuteafd_core::DType;
     use cuteafd_ffi::remote_arena::RemoteArenaAccess;
     use cuteafd_ffi::thp_arena::ThpHostArena;
-    use cuteafd_loader::configure_engram_tables_with_placement;
-    use cuteafd_loader::formats::mapped_preload::MappedPlacement;
-    use cuteafd_loader::formats::mapped_table::ReadPriority;
-    use cuteafd_loader::{MappedTable, RowFormat};
+    use cuteafd_loader_placement::configure_engram_tables_with_placement;
+    use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
+    use cuteafd_loader_io::formats::mapped_table::ReadPriority;
+    use cuteafd_loader_io::{MappedTable, RowFormat};
     use cuteafd_transport::remote_arena::control::test_fabric::{
         LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
     };
@@ -1581,7 +1579,7 @@ mod tests {
     fn tracked_spark_engram_reader_forwards_fail_and_drain_idempotently() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct CountingReader {
-            cache: Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache>,
+            cache: Arc<cuteafd_loader_io::formats::mapped_table::row_cache::RowCache>,
             drains: Arc<AtomicUsize>,
             last_reason: Arc<Mutex<Option<String>>>,
         }
@@ -1590,10 +1588,10 @@ mod tests {
                 &self,
                 _: &[u64],
                 _: &[u32],
-                _: Option<cuteafd_loader::formats::mapped_table::row_cache::DmaHold>,
+                _: Option<cuteafd_loader_io::formats::mapped_table::row_cache::DmaHold>,
                 _: &[u64],
-                _: cuteafd_loader::formats::mapped_table::ReadPriority,
-            ) -> Result<Box<dyn cuteafd_loader::SparkEngramRead>> {
+                _: cuteafd_loader_io::formats::mapped_table::ReadPriority,
+            ) -> Result<Box<dyn cuteafd_loader_placement::SparkEngramRead>> {
                 anyhow::bail!("unused in drain forwarding test")
             }
             fn is_active(&self) -> bool {
@@ -1602,7 +1600,7 @@ mod tests {
             fn scratch_bytes_per_lane(&self) -> usize {
                 0
             }
-            fn cache(&self) -> &Arc<cuteafd_loader::formats::mapped_table::row_cache::RowCache> {
+            fn cache(&self) -> &Arc<cuteafd_loader_io::formats::mapped_table::row_cache::RowCache> {
                 &self.cache
             }
             fn fail_and_drain(&self, reason: &str) {
@@ -1612,8 +1610,8 @@ mod tests {
             }
         }
 
-        let stats = Arc::new(cuteafd_loader::formats::mapped_table::TableStats::default());
-        let cache = cuteafd_loader::formats::mapped_table::row_cache::RowCache::new(
+        let stats = Arc::new(cuteafd_loader_io::formats::mapped_table::TableStats::default());
+        let cache = cuteafd_loader_io::formats::mapped_table::row_cache::RowCache::new(
             264,
             [16, 16],
             stats,

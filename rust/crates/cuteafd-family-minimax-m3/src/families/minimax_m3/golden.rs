@@ -9,9 +9,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_bench::{fidelity_dataset, fidelity_rows, reference::{Fidelity, Window}};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress, SparkReplyFormat,
     memory_layout::{Category, Tag}};
-use cuteafd_loader::{families::minimax_m3::{MiniMaxM3Config, execution::*, weight_layout::CoordinatorWeights},
-    placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates, SparkWorkingSet,
-        planner::{CoordinatorDevices, Lifetime}}, plan::{Checkpoint, checkpoint::CheckpointView}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::*, families::minimax_m3::weight_layout::CoordinatorWeights};
+use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::SparkIntakeCandidates, placement::SparkWorkingSet, placement::planner::CoordinatorDevices, placement::planner::Lifetime, plan::Checkpoint, plan::checkpoint::CheckpointView};
 use cuteafd_transport::{ExpertV2Dtype, SparkSessionShape, TcpTransportConfig,
     expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16}, worker_selection::ModelAdmission};
 use sha2::{Digest, Sha256};
@@ -65,9 +64,9 @@ pub struct GoldenArgs {
 }
 
 /// The golden's Spark ingress: the serving header decision, optionally forced.
-fn golden_ingress(args: &GoldenArgs, catalog: &cuteafd_loader::OfficialV41Catalog, cfg: &MiniMaxM3Config,
-    manifest: &serde_json::Value) -> Result<cuteafd_loader::families::minimax_m3::admission::SparkIngressPlan> {
-    use cuteafd_loader::families::minimax_m3::admission::{spark_ingress, SparkIngressPlan};
+fn golden_ingress(args: &GoldenArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog, cfg: &MiniMaxM3Config,
+    manifest: &serde_json::Value) -> Result<cuteafd_loader_minimax_m3::families::minimax_m3::admission::SparkIngressPlan> {
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::spark_ingress, families::minimax_m3::admission::SparkIngressPlan};
     let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
     let plan = spark_ingress(catalog, cfg, &routed, manifest)?;
     Ok(match args.expert_ingress.as_str() {
@@ -84,7 +83,7 @@ fn golden_ingress(args: &GoldenArgs, catalog: &cuteafd_loader::OfficialV41Catalo
 /// The cold golden runs any packaged MiniMax Spark world (the min card's three
 /// ranks as well as the historical four), never an unpackaged one.
 fn golden_world(cfg: &MiniMaxM3Config, ranks: usize) -> Result<()> {
-    let worlds = cuteafd_loader::plan::experts::spark_worlds("minimax:nvfp4a4", cfg.moe_intermediate);
+    let worlds = cuteafd_loader_placement::plan::experts_core::spark_worlds("minimax:nvfp4a4", cfg.moe_intermediate);
     ensure!(worlds.contains(&ranks), "MiniMax golden needs a packaged Spark world {worlds:?}, not {ranks}");
     Ok(())
 }
@@ -154,7 +153,7 @@ fn split_selection(args: &GoldenArgs) -> Result<Option<([i32; 2], WirePrecision)
     let wire = match args.wire.as_deref() {
         Some("bf16") => WirePrecision::Bf16,
         Some("fp32") => WirePrecision::F32,
-        _ => return Err(cuteafd_loader::placement::families::minimax_m3::ServingRefusal::SplitWireNotQualified.into()),
+        _ => return Err(cuteafd_loader_minimax_m3::placement::families::minimax_m3::ServingRefusal::SplitWireNotQualified.into()),
     };
     Ok(Some(([args.device, peer], wire)))
 }
@@ -182,7 +181,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
-    let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
+    let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_minimax_m3::FAMILIES, &view, false, false)?;
     let cfg = MiniMaxM3Config::from_hf(&checkpoint.config)?;
     cfg.release_geometry()?;
     let windows = reference(&args.golden, args.window.as_deref(), cfg.vocab_size)?;
@@ -210,7 +209,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     golden_world(&cfg, args.peers.len())?;
     ensure!(!args.save_logits.try_exists()? && args.save_logits.parent().is_some_and(Path::is_dir),
         "MiniMax logits output needs an existing parent and a new directory");
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     // SAFETY: every program, allocation and Spark terminal owner remains within
     // the library lifetime; terminal ownership retains an Arc during failures.
     let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&args.native_lib)? });
@@ -220,7 +219,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let sample = &runtime.gpus[0];
     let device = Device { library: &library, id: args.device };
     let config = TcpTransportConfig::default();
-    let ingress = golden_ingress(&args, &cuteafd_loader::read_expert_catalog_view(&view)?, &cfg, &manifest)?;
+    let ingress = golden_ingress(&args, &cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?, &cfg, &manifest)?;
     let endpoint = SparkEndpoint { ring_depth: None, capacity: args.prefill_rows,
         ingress: ingress.ingress, partial_reply_bytes: None };
     let rings = spark_rings(config.max_frame_bytes)?;
@@ -231,7 +230,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let mut contract = admission::contract(&checkpoint, &cfg, &weights, &manifest,
         args.prefill_rows, tokens, waves, &link_layout, &sample.arch, args.kv_layout)?;
     if !args.tap_layers.is_empty() {
-        use cuteafd_loader::placement::planner::{Allocation as PlannedAllocation, ByteCurve, Component, Location};
+        use cuteafd_loader_placement::{placement::planner::Allocation as PlannedAllocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::Location};
         let bytes = LayerTaps::host_bytes(args.prefill_rows);
         contract.components.push(Component::allocation(PlannedAllocation::buffer("golden.layer-taps",
             Location::HOST, bytes, Lifetime::TARGET, Category::Workspace, "diagnostic layer download"),
@@ -239,23 +238,23 @@ fn run(args: GoldenArgs) -> Result<()> {
     }
     use crate::shared::{experts::rtx::push::PushPolicy,
         token_io::{EmbedPlacement, TokenEmbedding}};
-    use cuteafd_loader::placement::planner::{ByteCurve, Component, ComponentKind};
+    use cuteafd_loader_placement::{placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind};
     let policy = PushPolicy::for_snapshot(view.snapshot())?;
     if policy == PushPolicy::Required {
         contract.components.retain(|component| !matches!(&component.kind,
             ComponentKind::Allocation { template, .. } if template.group == "target mount"));
         let bytes = u64::from(args.prefill_rows) * 4;
-        let allocation = cuteafd_loader::placement::planner::Allocation::buffer(EMBEDDING_UPLOAD,
-            cuteafd_loader::placement::planner::Location::PINNED, bytes, Lifetime::TARGET,
+        let allocation = cuteafd_loader_placement::placement::planner::Allocation::buffer(EMBEDDING_UPLOAD,
+            cuteafd_loader_placement::placement::planner::Location::PINNED, bytes, Lifetime::TARGET,
             Category::Staging, "ordered embedding ids");
         contract.components.push(Component::allocation(allocation,
             ByteCurve::fixed(bytes, contract.maximum_pages), false, contract.maximum_pages));
         contract.add_driver_page_tables();
     }
     let facts = admission::admit(&contract, sample.free_bytes, sample.total_bytes, host)?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-    let exports = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
-    let executions = cuteafd_loader::plan::spark_executions::admit_family("minimax_m3", &exports,
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?;
+    let exports = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("minimax_m3", &exports,
         None, u64::from(args.prefill_rows), waves as u64)?;
     let model = ModelAdmission::for_clients(ExpertGeometry::MINIMAX_M3, endpoint, rings, 1, executions)?;
     let admission = SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
@@ -328,7 +327,7 @@ fn run(args: GoldenArgs) -> Result<()> {
             .context("MiniMax ordered embedding staging was not admitted")?;
         ensure!(buffer.bytes as u64 == planned.bytes && buffer.bytes == args.prefill_rows as usize * 4,
             "MiniMax ordered embedding staging differs from exact admitted extent");
-        inventory.receipts.push(cuteafd_loader::placement::planner::Receipt {
+        inventory.receipts.push(cuteafd_loader_placement::placement::planner::Receipt {
             allocation: planned.clone(), address: buffer.ptr as u64 });
     }
     admission::reconcile_sync_h2d(&library, &facts, &mut inventory)?;
@@ -369,7 +368,7 @@ fn run(args: GoldenArgs) -> Result<()> {
 }
 
 fn split_spark_budgets(peers: &[SocketAddr], check_headers: bool) -> Result<Vec<u64>> {
-    use cuteafd_loader::serving_capacity::spark_memory::{runtime_bytes, SERVING_HOSTS};
+    use cuteafd_loader_placement::{serving_capacity::spark_memory::runtime_bytes, serving_capacity::spark_memory::SERVING_HOSTS};
     let hosts = if check_headers {
         // Header-only plans can use placeholder endpoints without a running cluster.
         SERVING_HOSTS.get(..peers.len()).context("too many MiniMax golden Spark ranks")?
@@ -384,19 +383,19 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     cfg: MiniMaxM3Config, windows: Vec<Window>, tokens: u32) -> Result<()> {
     use super::{cache::{Placement, RequestStreams}, engine::{Requests, RoutedBinding, ServingPrefill, ServingRequest},
         experts::Dispatcher, owners::{LoadedRank, Owners}};
-    use cuteafd_loader::{families::minimax_m3::admission::{gather, Coordinator, FactsRequest},
-        placement::{AttentionPlacement, Onboard, ResidentWeights, planner::{Context as ModelContext, Operation, PrefillShape}}};
+    use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::gather, families::minimax_m3::admission::Coordinator, families::minimax_m3::admission::FactsRequest};
+    use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard, placement::ResidentWeights, placement::planner::Context as ModelContext, placement::planner::Operation, placement::planner::PrefillShape};
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     let (devices, wire) = split_selection(&args)?.context("MiniMax split golden peer missing")?;
     let attention = if args.attention_placement == "layers" { AttentionPlacement::Layers }
         else { AttentionPlacement::Heads };
     ensure!(!args.decode || args.tap_layers.is_empty(), "MiniMax split layer taps require prefill scoring");
     let manifest: Arc<serde_json::Value> = Arc::new(serde_json::from_slice(&std::fs::read(&args.manifest)?)?);
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let rank_budgets = split_spark_budgets(&args.peers, args.check_headers)?;
     let budget = rank_budgets.iter().copied().max().unwrap_or(0);
-    let fact_request = |coordinator| FactsRequest { kv_layout: args.kv_layout, target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: rank_budgets.clone(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+    let fact_request = |coordinator| FactsRequest { kv_layout: args.kv_layout, target_pool_tokens: None, vision: cuteafd_loader_plan::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: rank_budgets.clone(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
         manifest_path: &args.manifest, manifest: Arc::clone(&manifest), coordinator,
         attention: Some(attention), split_wire: Some(wire), physical_devices: &devices,
         spark_ranks: args.peers.len(), spark_bytes: budget,
@@ -406,10 +405,10 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
         head: crate::shared::target_head::TargetHead::configured().blas_head(true), decode_graphs: args.decode_graphs, expert_usage: false,
         resident_weight_limit: ResidentWeights::DEFAULT_LIMIT };
     let planned = gather(&fact_request(Coordinator::Planned { cards: devices.iter().map(|_| {
-        cuteafd_loader::placement::CoordinatorCard { physical_bytes: 96 << 30, logical_bytes: 96 << 30 }
+        cuteafd_loader_placement::placement::CoordinatorCard { physical_bytes: 96 << 30, logical_bytes: 96 << 30 }
     }).collect() })).map_err(|error| anyhow::anyhow!("{}; {}", error.what, error.how))?;
     if args.check_headers {
-        planned.admit(cuteafd_loader::placement::families::minimax_m3::request(planned.context,
+        planned.admit(cuteafd_loader_minimax_m3::placement::families::minimax_m3::request(planned.context,
             Some(u64::from(tokens).div_ceil(64) * 64), Onboard::Layers(0), planned.prefill,
             Operation::Serving, None, Default::default()))?;
         let mut target = Vec::new();
@@ -448,24 +447,24 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     let inputs = gather(&fact_request(Coordinator::Measured { samples: runtime.gpus.iter().map(|sample|
         (sample.total_bytes, policy.gpu_cap_bytes(sample.total_bytes), sample.free_bytes)).collect(),
         loaded_code: vec![0; 2] })).map_err(|error| anyhow::anyhow!("{}; {}", error.what, error.how))?;
-    let admitted = inputs.admit(cuteafd_loader::placement::families::minimax_m3::request(inputs.context,
+    let admitted = inputs.admit(cuteafd_loader_minimax_m3::placement::families::minimax_m3::request(inputs.context,
         Some(u64::from(tokens).div_ceil(64) * 64), Onboard::Layers(0), inputs.prefill,
         Operation::Serving, None, Default::default()))?;
     if !args.tap_layers.is_empty() {
-        use cuteafd_loader::placement::planner::{Allocation as PlannedAllocation, Location};
+        use cuteafd_loader_placement::{placement::planner::Allocation as PlannedAllocation, placement::planner::Location};
         let mut diagnostic = admitted.solved.facts.clone();
         diagnostic.allocations.push(PlannedAllocation::buffer("golden.layer-taps", Location::HOST,
             LayerTaps::host_bytes(args.prefill_rows), Lifetime::TARGET, Category::Workspace,
             "diagnostic layer download"));
-        cuteafd_loader::placement::planner::evaluate(&diagnostic, &inputs.budgets)?;
+        cuteafd_loader_placement::placement::planner::evaluate(&diagnostic, &inputs.budgets)?;
     }
     let endpoint = SparkEndpoint { ring_depth: None, capacity: args.prefill_rows,
         ingress: SparkIngress::Bf16, partial_reply_bytes: None };
     let config = TcpTransportConfig::default();
     let rings = spark_rings(config.max_frame_bytes)?;
     let waves = usize::from(args.prefill_waves);
-    let exports = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
-    let executions = cuteafd_loader::plan::spark_executions::admit_family("minimax_m3", &exports,
+    let exports = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?.exports();
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("minimax_m3", &exports,
         (args.decode_rows > 64).then_some(args.decode_rows), u64::from(args.prefill_rows), waves as u64)?;
     let model = ModelAdmission::for_clients(ExpertGeometry::MINIMAX_M3, endpoint, rings, 1, executions)?;
     let spark_admission = SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
@@ -811,12 +810,12 @@ mod tests {
     fn peer_checkpoint_preserves_the_canonical_cold_spark_operand_headers() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (whole, cfg) = super::super::owners::tests::snapshot(directory.path())?;
-        let view = CheckpointView::select(directory.path(), cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-        let peer = Checkpoint::coordinator_view(&view, false, false)?;
+        let view = CheckpointView::select(directory.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let peer = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_minimax_m3::FAMILIES, &view, false, false)?;
         let layers = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
-        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-        let charges = |checkpoint: &Checkpoint| cuteafd_loader::families::minimax_m3::admission::spark_charges(
-            checkpoint, &catalog, &layers, 4, cuteafd_loader::placement::planner::PrefillShape { rows: 1024, waves: 3 }, cuteafd_core::SparkIngress::Bf16);
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?;
+        let charges = |checkpoint: &Checkpoint| cuteafd_loader_minimax_m3::families::minimax_m3::admission::spark_charges(
+            checkpoint, &catalog, &layers, 4, cuteafd_loader_placement::placement::planner::PrefillShape { rows: 1024, waves: 3 }, cuteafd_core::SparkIngress::Bf16);
         assert_eq!(charges(&peer)?, charges(&whole)?);
         let scalar = "language_model.model.layers.2.block_sparse_moe.experts.0.w1.input_global_scale";
         assert!(peer.header(scalar).is_none(), "target load remains coordinator-scoped");
@@ -830,14 +829,14 @@ mod tests {
         let home = std::env::var_os("HF_HOME").map(PathBuf::from).unwrap_or_else(||
             PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/huggingface"));
         let snapshot = home.join("hub/models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e");
-        let view = CheckpointView::select(&snapshot, cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-        let peer = Checkpoint::coordinator_view(&view, false, false)?;
+        let view = CheckpointView::select(&snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let peer = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_minimax_m3::FAMILIES, &view, false, false)?;
         let whole = Checkpoint::open_view(&view)?;
         let cfg = MiniMaxM3Config::from_hf(&whole.config)?;
-        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_minimax_m3::FAMILIES)?;
         let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
-        let prefill = cuteafd_loader::placement::planner::PrefillShape { rows: 1024, waves: 3 };
-        let charges = |checkpoint: &Checkpoint| cuteafd_loader::families::minimax_m3::admission::spark_charges(
+        let prefill = cuteafd_loader_placement::placement::planner::PrefillShape { rows: 1024, waves: 3 };
+        let charges = |checkpoint: &Checkpoint| cuteafd_loader_minimax_m3::families::minimax_m3::admission::spark_charges(
             checkpoint, &catalog, &routed, 4, prefill, cuteafd_core::SparkIngress::Bf16);
         assert_eq!(charges(&peer)?, charges(&whole)?);
         Ok(())

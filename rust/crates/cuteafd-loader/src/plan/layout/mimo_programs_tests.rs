@@ -1,7 +1,9 @@
-use super::{program_families, runtime_charge, Basis, MIB};
-use crate::families::mimo_v2::MimoKvFormats;
-use crate::placement::{inventory::loaded_code_allowance, ArchContext, ProgramSet};
-use crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES;
+use cuteafd_core::memory_layout::Basis;
+use cuteafd_loader_mimo_v2::plan::layout::mimo::runtime_charge;
+use cuteafd_loader_plan::plan::layout::{program_families, MIB};
+use cuteafd_loader_mimo_v2::families::mimo_v2::MimoKvFormats;
+use cuteafd_loader_placement::{placement::inventory::loaded_code_allowance, placement::ArchContext, placement::ProgramSet};
+use cuteafd_loader_mimo_v2::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES;
 use cuteafd_core::{GqaRowIntKvLayout as Int, MimoKvLayout as Legacy, MimoServingKvLayout as Record};
 
 // Actual whole and head-split names shared by the published Flash and Pro exports.
@@ -104,8 +106,8 @@ fn flash_and_pro_code_totals_match_their_rank_and_record_inventory() {
 
 #[test]
 fn p3c_128_programs_leave_default_names_and_code_charges_unchanged() {
-    use crate::placement::families::muse_spark::program_set_with_formats as muse_program_set;
-    use crate::serving_capacity::step5::Step5KvFormats;
+    use cuteafd_loader_muse_spark::placement::families::muse_spark::program_set_with_formats as muse_program_set;
+    use cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats;
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout};
 
     let mut p3c_128: Vec<String> = Vec::new();
@@ -214,7 +216,7 @@ fn p3c_128_programs_leave_default_names_and_code_charges_unchanged() {
     // (b) Step-5 default (`fp8`/`fp8`): exact program names, scratch, and loaded/pending code allowance unchanged!
     let step5_default = Step5KvFormats::from(GqaPlaneKvLayout::Fp8);
     for ranks in [1, 2] {
-        let prefixes = crate::plan::families::step5::native::program_prefixes(ranks == 2);
+        let prefixes = cuteafd_loader_step5::plan::families::step5::native::program_prefixes(ranks == 2);
         let before = ProgramSet::from_manifest_filtered(&legacy_manifest, prefixes, |n| step5_default.program_enabled(n));
         let after = ProgramSet::from_manifest_filtered(&p3c_manifest, prefixes, |n| step5_default.program_enabled(n));
         assert_eq!(after.names, before.names, "Step-5 TP{ranks} default program names drifted");

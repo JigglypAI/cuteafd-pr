@@ -33,7 +33,7 @@
 //! the draft wave (still unmodeled, entered through `enter_external`) share
 //! one ledger.
 use anyhow::{Result, ensure};
-use cuteafd_loader::families::ernie55_flash::execution::PairTransportAdmission as Slots;
+use cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::PairTransportAdmission as Slots;
 
 /// One exchange operation on a rank's stream, by receive slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +201,7 @@ impl Ledger {
 mod tests {
     use super::*;
     use crate::shared::prefill_pipeline::{FfnRoute, Step, prefill_schedule, sequence_units};
-    use cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig;
+    use cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig;
 
     fn cfg() -> Result<Ernie55FlashConfig> {
         Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(

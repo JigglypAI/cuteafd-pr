@@ -213,7 +213,7 @@ impl<'a> NativeTarget<'a> {
         table_stride: usize,
         stream: &Stream<'_>,
     ) -> Result<()> {
-        let per_row = cuteafd_loader::families::ernie55_flash::execution::hca_attention_scratch_per_row(64 / self.heads)?;
+        let per_row = cuteafd_loader_ernie55_flash::families::ernie55_flash::execution::hca_attention_scratch_per_row(64 / self.heads)?;
         ensure!(rows > 0 && rows <= self.capacity && table_stride > 0, "ERNIE HCA launch extent");
         ensure!(
             b.scratch.device_id == stream.device.id

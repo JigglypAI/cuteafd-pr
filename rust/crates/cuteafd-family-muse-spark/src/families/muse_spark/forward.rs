@@ -14,7 +14,7 @@
 use super::{device::{PeerExchange, StepPlanes}, engine::RankResources, experts::SparkExperts, step::StepMetadata};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::Scalar, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
 use std::ffi::c_void;
 
 fn view(base: Buffer, offset: usize, bytes: usize) -> Buffer {

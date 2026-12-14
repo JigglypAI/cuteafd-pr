@@ -1,6 +1,6 @@
 //! JSON-line qualification bridge. Serving calls the same loader API directly.
 use anyhow::Result;
-use cuteafd_loader::{V41Image, V41ImageGrid};
+use cuteafd_loader_io::{V41Image, V41ImageGrid};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead};

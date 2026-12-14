@@ -12,7 +12,7 @@ use crate::shared::{
     memory::device::Stream,
 };
 use anyhow::Result;
-use cuteafd_loader::placement::graph_reserve::Resolved;
+use cuteafd_loader_placement::placement::graph_reserve::Resolved;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -343,7 +343,7 @@ pub(super) fn step<'a>(
 /// `Verify 1..=decode_rows` when `has_draft` is true), matching
 /// `inkling2_mini_graphs::KeySpace`.
 pub(super) fn shipping_prewarm_keys(max_sequences: usize, decode_rows: usize, has_draft: bool) -> Vec<(usize, Mode)> {
-    let space = cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
+    let space = cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::KeySpace::for_config(
         max_sequences as u64,
         decode_rows,
         has_draft,
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn shipping_prewarm_covers_all_dspark_verify_rows_and_decode_bands() {
-        use cuteafd_loader::serving_capacity::inkling2_mini_graphs::KeySpace;
+        use cuteafd_loader_inkling2::serving_capacity::inkling2_mini_graphs::KeySpace;
         for decode_rows in [64usize, 128] {
             for max_seq in [1, 16, 32, 48, 64] {
                 for has_draft in [false, true] {

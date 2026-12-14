@@ -6,10 +6,9 @@ use anyhow::{ensure,Context,Result};
 use cuteafd_core::{DType,TensorInfo,TensorRole};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer,NativeLibrary,programs::Programs,
     dense_trellis::TrellisDType,KimiKda,KimiKdaBatch,KimiKdaCore,KimiKdaCoreBatch,KimiKdaCoreWeights};
-use cuteafd_loader::{LoadedTensor,read_safetensors_metadata,
-    families::kimi_k3::{config::KimiK3Config,core::{CoreProjection,CoreSplit},kda},
-    formats::{dense_trellis::TrellisSide,exl3_storage::derive_storage_map},
-    kda::{KdaOperand,KdaTensor}};
+use cuteafd_loader_io::{LoadedTensor, read_safetensors_metadata, formats::dense_trellis::TrellisSide, formats::exl3_storage::derive_storage_map};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiK3Config, families::kimi_k3::core::CoreProjection, families::kimi_k3::core::CoreSplit, families::kimi_k3::kda};
+use cuteafd_loader_placement::{kda::KdaOperand, kda::KdaTensor};
 use std::{collections::BTreeMap,fs::File,os::unix::fs::FileExt,path::{Path,PathBuf}};
 
 fn read(path:&Path,name:&str)->Result<LoadedTensor> {
@@ -289,7 +288,8 @@ fn kda_layer(device:Device<'_>,base:&Programs<'_>,programs:&Programs<'_>,source:
 
 fn mla_layer(device:Device<'_>,base:&Programs<'_>,programs:&Programs<'_>,source:&Source,cfg:&KimiK3Config,rows:usize)->Result<()> {
     use cuteafd_ffi::{KimiMla,KimiMlaMode,KimiMlaBatch,KimiMlaWeights,KimiMlaSplit,KimiMlaRankBatch};
-    use cuteafd_loader::{families::kimi_k3::mla,formats::mla::MlaOperand};
+    use cuteafd_loader_io::formats::mla::MlaOperand;
+    use cuteafd_loader_kimi_k3::families::kimi_k3::mla;
     let stream=Stream::new(device)?;
     let attention=device.run(||Ok(KimiMla::load(base,96,64,KimiMlaMode::Verify,cuteafd_core::MlaKvLayout::Bf16)?))?;
     let split=device.run(||Ok(KimiMlaSplit::load(programs,["mla_rank_norm_kv640_m4096",
@@ -371,7 +371,7 @@ fn compare_ffn_truth(source:&Source,device:Device<'_>,actual:Buffer,count:usize,
 fn shared_ffn(device:Device<'_>,base:&Programs<'_>,programs:&Programs<'_>,source:&Source,cfg:&KimiK3Config,
     layer:usize,rows:usize)->Result<()> {
     use cuteafd_ffi::{KimiFfn,KimiFfnMode,KimiFfnBatch,KimiSitu};
-    use cuteafd_loader::families::kimi_k3::w8;
+    use cuteafd_loader_kimi_k3::families::kimi_k3::w8;
     let stream=Stream::new(device)?;
     let packed=w8::pack_ffn(cfg,layer,2,|name|source.weight(name))?;
     let fused=device.run(||Ok(KimiFfn::load(base,3072,KimiFfnMode::Direct)?))?;

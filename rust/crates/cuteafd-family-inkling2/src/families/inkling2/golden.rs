@@ -3,10 +3,11 @@ use super::{admission, experts::{Dispatcher, Mxfp8, Mxfp8Layout, Resident}, head
     owners::UnitOwner, weights::TargetWeights};
 use crate::shared::{experts::{self, exl3::Exl3Weights, layer::ExpertLayer,
     rtx::{exl3::Exl3Tp2, RtxSelectionPolicy}}, memory::device::{Device, Stream}};
-use cuteafd_loader::{OfficialV41Catalog, serving_capacity::WeightArenaLayout, shared::dense_read::MountLoad};
+use cuteafd_loader_placement::{OfficialV41Catalog, serving_capacity::WeightArenaLayout, shared::dense_read::MountLoad};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::Fp8MoeMetadata;
-use cuteafd_loader::{families::inkling2::{execution::UnitLayout, weight_layout::CoordinatorWeights, Inkling2Config}, plan::Checkpoint};
+use cuteafd_loader_inkling2::{families::inkling2::execution::UnitLayout, families::inkling2::weight_layout::CoordinatorWeights, families::inkling2::Inkling2Config};
+use cuteafd_loader_placement::plan::Checkpoint;
 use std::{path::PathBuf, rc::Rc};
 
 #[derive(Debug, clap::Args)]
@@ -47,7 +48,7 @@ pub struct GoldenArgs {
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value_t=64)] pub prefill: usize,
     #[arg(long, value_delimiter=',')] pub peers: Vec<std::net::SocketAddr>,
-    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
     #[arg(long)] pub pool_tokens: Option<u64>,
     #[arg(long, default_value_t=16)] pub max_sequences: usize,
     #[arg(long, default_value_t=4096)] pub prefill_rows: usize,
@@ -74,7 +75,7 @@ impl GoldenArgs {
             "Small BMS requires eager --width-invariance with --commit-invariance");
         ensure!(self.swa_format == cuteafd_core::GqaRowServingLayout::I8
             && self.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Fp8
-            && self.attention.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && self.attention.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original
             && self.prefix.host_cache_bytes == HostBudget::Bytes(0),
             "Small BMS commit verification requires original MC, i8 SWA, fp8 draft and --host-cache-bytes 0");
         ensure!(self.prefill_waves == 1 && (64..=4096).contains(&self.prefill_rows)
@@ -186,7 +187,7 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
     let rows = tokens.len()-1;
     let unit_layout = UnitLayout::with_formats(&cfg, rows, tokens.len().max(64), args.kv_format, args.swa_format, 1)?;
     let target_layout = CoordinatorWeights::golden(&checkpoint, &cfg, &(0..=args.last_layer).collect::<Vec<_>>())?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_inkling2::FAMILIES)?;
     let geometry = catalog.routed_experts().geometry()?;
     ensure!(geometry == cuteafd_core::ExpertGeometry::INKLING2, "Inkling golden expert geometry differs from the released model");
     cuteafd_core::set_expert_geometry(geometry).map_err(|previous| anyhow::anyhow!("Inkling golden requires isolated expert geometry: {previous:?}"))?;
@@ -241,7 +242,7 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
         ensure!(loaded == compact_programs.len(), "Inkling golden compact program table differs from manifest");
         library.cuda_memory_info()
     })?;
-    let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
     let fp8_bytes = fp8_programs.into_values().max().unwrap_or(0);
     let (expert_arena, expert_scratch, expert_mount) = expert_layouts[0].facts();
     let plan = admission::admit(&checkpoint, &cfg, &target_layout, expert_arena, &expert_scratch, expert_mount,
@@ -314,29 +315,29 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
                 "topk":cfg.topk,"local":cfg.local[index],"provenance":"exact native F32 input partial and residual arena, copied before layer"}))?)?;
         }
         let physical = [args.device];
-        let devices = cuteafd_loader::placement::planner::CoordinatorDevices::new(&physical)?;
+        let devices = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "inkling2",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Weights, "cold native weights");
         weights.inventory(&mut inventory, "target")?;
         let mut expert_inventory = crate::shared::memory::receipts::Inventory::new(devices, "inkling2",
-            cuteafd_loader::placement::planner::Lifetime::RESIDENT,
+            cuteafd_loader_placement::placement::planner::Lifetime::RESIDENT,
             cuteafd_core::memory_layout::Category::Experts, "cold native experts");
         experts.inventory(&mut expert_inventory)?;
         inventory.receipts.extend(expert_inventory.receipts);
         let mut working = crate::shared::memory::receipts::Inventory::new(devices, "inkling2",
-            cuteafd_loader::placement::planner::Lifetime::TARGET,
+            cuteafd_loader_placement::placement::planner::Lifetime::TARGET,
             cuteafd_core::memory_layout::Category::Workspace, "cold native workspaces");
         owner.inventory(&mut working, "unit")?;
         head.inventory(&mut working, "head")?;
         kernels.compact_inventory(&mut working, "target")?;
         experts.workspace_inventory(&mut working)?;
         let measured = inventory.receipts.iter().chain(&working.receipts)
-            .filter(|r| r.allocation.view.is_none() && r.allocation.location == cuteafd_loader::placement::planner::Location::coordinator(0))
+            .filter(|r| r.allocation.view.is_none() && r.allocation.location == cuteafd_loader_placement::placement::planner::Location::coordinator(0))
             .map(|r| r.allocation.bytes).sum::<u64>();
         let admitted = plan.facts.allocations.iter().filter(|a| a.view.is_none()
-            && a.location == cuteafd_loader::placement::planner::Location::coordinator(0)
-            && a.lifetime.contains(cuteafd_loader::placement::planner::Phase::PostTargetKv, plan.facts.phase_order)).map(|a| a.bytes).sum::<u64>();
+            && a.location == cuteafd_loader_placement::placement::planner::Location::coordinator(0)
+            && a.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::PostTargetKv, plan.facts.phase_order)).map(|a| a.bytes).sum::<u64>();
         let receipts = inventory.receipts.iter().chain(&working.receipts).cloned().collect::<Vec<_>>();
         admission::reconcile_native(plan, devices, &receipts)?;
         ensure!(measured == admitted, "Inkling measured device owners differ from cold admission: {measured}/{admitted}");
@@ -419,7 +420,7 @@ fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
             }};
         }
         args.check_headers = false;
-        refuse!(attention.core_view, cuteafd_loader::plan::checkpoint::CoreView::K8Compact);
+        refuse!(attention.core_view, cuteafd_loader_placement::plan::checkpoint::CoreView::K8Compact);
         refuse!(prefix.host_cache_bytes, crate::shared::prefix::budget::HostBudget::Auto);
         refuse!(prefix.host_cache_bytes, crate::shared::prefix::budget::HostBudget::Bytes(1));
         refuse!(decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::Auto);

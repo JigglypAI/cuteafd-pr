@@ -3,11 +3,7 @@
 use super::{options::Resolved, serve::ServeArgs};
 use crate::shared::{inventory::RuntimeInventory, memory_report::ready::hash_file};
 use anyhow::{Result, ensure};
-use cuteafd_loader::placement::{
-    SparkWorkingSet, graph_reserve,
-    planner::{Location, ResolvedPlan},
-    reserve, sampled_baseline,
-};
+use cuteafd_loader_placement::{placement::SparkWorkingSet, placement::graph_reserve, placement::planner::Location, placement::planner::ResolvedPlan, placement::reserve, placement::sampled_baseline};
 use serde_json::{Value, json};
 use std::path::Path;
 

@@ -1,0 +1,234 @@
+//! Generic family-parameterized expert catalog dispatch and draft filtering (Layer 1C).
+use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::read_official_v41_catalog, families::deepseek_v41::v41_catalog::MissingBundledDspark, families::deepseek_v41::v41_catalog::OfficialV41Catalog};
+use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
+use crate::{plan::family::Family, plan::spec::DraftOwnership, plan::spec::SpeculatorSpec, plan::Component};
+use anyhow::{ensure, Context, Result};
+use std::path::Path;
+
+pub fn read_expert_catalog_view_with_families(
+    view: &CheckpointView,
+    families: &[&'static dyn Family],
+) -> Result<OfficialV41Catalog> {
+    if view.hybrid_codec().is_some() {
+        for family in families {
+            if let Some(res) = family.read_hybrid_expert_catalog(view) {
+                return res;
+            }
+        }
+        anyhow::bail!("no registered family supports hybrid codec catalog");
+    }
+    let (checkpoint, validation) = Checkpoint::open_view_with_header_validation(view)?;
+    expert_catalog_from_checkpoint_with_families(&checkpoint, &validation, families)
+}
+
+pub fn read_expert_catalog_with_families_snapshot(
+    snapshot: &Path,
+    families: &[&'static dyn Family],
+) -> Result<OfficialV41Catalog> {
+    let config = CheckpointView::select_config(snapshot, CoreView::Original)?;
+    read_expert_catalog_with_families(snapshot, &config, None, families)
+}
+
+pub fn expert_catalog_from_checkpoint_with_families(
+    checkpoint: &Checkpoint,
+    validation: &Result<(), String>,
+    families: &[&'static dyn Family],
+) -> Result<OfficialV41Catalog> {
+    if checkpoint.config["quantization_config"]["quant_method"] == "exl3"
+        || cuteafd_loader_placement::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config) == Some("ling3")
+    {
+        validation.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+        ensure!(
+            checkpoint.missing_shards.is_empty(),
+            "expert catalog needs readable shards: {:?}",
+            checkpoint.missing_shards
+        );
+    }
+    let mut catalog = read_expert_catalog_with_families(
+        &checkpoint.snapshot,
+        &checkpoint.config,
+        Some(checkpoint),
+        families,
+    )?;
+    if let Some(view) = &checkpoint.view {
+        catalog.set_selected_source(view.clone());
+    }
+    Ok(catalog)
+}
+
+pub fn read_expert_catalog_with_families(
+    snapshot: &Path,
+    config: &serde_json::Value,
+    checkpoint: Option<&Checkpoint>,
+    families: &[&'static dyn Family],
+) -> Result<OfficialV41Catalog> {
+    // Check explicit non-fallback families first (matching original precedence before
+    // V4.1's generic `text_config` fallback and the trailing model_type match).
+    for family in families {
+        if matches!(family.id(), "deepseek_v41" | "deepseek_v4" | "glm5" | "mimo_v2") {
+            continue;
+        }
+        if family.matches_expert_catalog_config(config) {
+            if let Some(res) = family.read_expert_catalog(snapshot, config, checkpoint) {
+                return res;
+            }
+        }
+    }
+    if config.get("text_config").is_some() {
+        return read_official_v41_catalog(snapshot);
+    }
+    for family in families {
+        if !matches!(family.id(), "deepseek_v4" | "glm5" | "mimo_v2") {
+            continue;
+        }
+        if family.matches_expert_catalog_config(config) {
+            if let Some(res) = family.read_expert_catalog(snapshot, config, checkpoint) {
+                return res;
+            }
+        }
+    }
+    let other = config.get("model_type").and_then(serde_json::Value::as_str);
+    anyhow::bail!(
+        "the Spark expert service does not know model_type {other:?}; add a family          reader next to read_deepseek_v4_expert_catalog that maps its routed expert          tensors onto the six-region W1,W3,W2,S1,S3,S2 staging plan"
+    )
+}
+
+pub fn bundled_dspark_ownership_with_family(
+    catalog: &OfficialV41Catalog,
+    family: &dyn Family,
+    requested: bool,
+) -> Result<DraftOwnership> {
+    if !requested {
+        return Ok(DraftOwnership::None);
+    }
+    let checkpoint = catalog.inventory()?;
+    let model = family.open(&checkpoint)?;
+    let bundled = matches!(
+        model.spec().speculator,
+        Some(SpeculatorSpec::BundledDspark { .. } | SpeculatorSpec::Dspark { .. })
+    ) && catalog.has_tensor_matching(|name| {
+        family
+            .classify(model.spec(), name)
+            .is_some_and(|role| role.component == Component::Speculator)
+    });
+    if !bundled {
+        return Err(MissingBundledDspark.into());
+    }
+    Ok(DraftOwnership::BundledDspark)
+}
+
+pub fn select_catalog_draft_with_family(
+    catalog: &mut OfficialV41Catalog,
+    family: &dyn Family,
+    ownership: DraftOwnership,
+) -> Result<()> {
+    if catalog.ensure_exlr8_draft_allowed(ownership.uses_checkpoint())? {
+        return Ok(());
+    }
+    if ownership.uses_checkpoint() {
+        return Ok(());
+    }
+    let checkpoint = catalog.inventory()?;
+    let model = family.open(&checkpoint)?;
+    catalog.retain_non_draft(|name| {
+        family
+            .classify(model.spec(), name)
+            .is_none_or(|role| ownership.includes(role.component))
+    })
+}
+
+/// Validate every hosted routed operand against `family` and derive one qualified
+/// Spark storage recipe without inspecting any installed package tree.
+pub fn checkpoint_spark_recipe_with_family(
+    checkpoint: &Checkpoint,
+    family: &dyn Family,
+    world: usize,
+    layers: &[usize],
+) -> Result<cuteafd_loader_placement::plan::experts_core::SparkRecipe> {
+    checkpoint_spark_recipe_impl_with_family(checkpoint, family, world, layers, false)
+}
+
+/// Header validation for Ergo's private, source-locked native registry only.
+pub fn checkpoint_ergo_native_recipe_with_family(
+    checkpoint: &Checkpoint,
+    family: &dyn Family,
+    world: usize,
+    layers: &[usize],
+) -> Result<cuteafd_loader_placement::plan::experts_core::SparkRecipe> {
+    checkpoint_spark_recipe_impl_with_family(checkpoint, family, world, layers, true)
+}
+
+fn checkpoint_spark_recipe_impl_with_family(
+    checkpoint: &Checkpoint,
+    family: &dyn Family,
+    world: usize,
+    layers: &[usize],
+    ergo_native: bool,
+) -> Result<cuteafd_loader_placement::plan::experts_core::SparkRecipe> {
+    use cuteafd_loader_placement::{plan::experts_core::spark_recipe, plan::experts_core::spark_serving_recipe, plan::experts_core::SparkRecipe};
+    ensure!(!ergo_native || family.id() == "ergo", "native Ergo recipe requires an Ergo checkpoint");
+    let model = family.open(checkpoint)?;
+    let intermediate = model.spec().moe.as_ref().context("Spark admission: checkpoint has no routed experts")?.intermediate;
+    ensure!(!layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "Spark admission: hosted layers must be nonempty, sorted and unique");
+    for &layer in layers {
+        ensure!(model.spec().layers.get(layer).is_some_and(|spec| spec.ffn == crate::plan::spec::FfnKind::Moe),
+            "Spark admission: hosted layer {layer} is not a routed target layer");
+    }
+    let modelopt = cuteafd_loader_placement::formats::modelopt::ModelOpt::read(&checkpoint.snapshot, &checkpoint.config)?;
+    let required = crate::plan::files::required_tensors_for_family(
+        family,
+        checkpoint,
+        crate::plan::files::ReadRole::Spark { rank: 0, world },
+    )?
+        .into_iter().filter(|name| family.classify(model.spec(), name)
+            .and_then(|role| role.layer).is_some_and(|layer| layers.binary_search(&layer).is_ok()))
+        .collect::<std::collections::BTreeSet<_>>();
+    for &layer in layers {
+        ensure!(required.iter().any(|name| family.classify(model.spec(), name)
+            .and_then(|role| role.layer) == Some(layer)),
+            "Spark admission: hosted layer {layer} has no routed expert headers");
+    }
+    let tensors = checkpoint.tensors.iter().filter(|tensor| required.contains(&tensor.meta.name))
+        .cloned().collect::<Vec<_>>();
+    let present = tensors.iter().map(|tensor| tensor.meta.name.as_str()).collect::<std::collections::BTreeSet<_>>();
+    for name in &required {
+        ensure!(present.contains(name.as_str()), "Spark admission: missing routed expert tensor header {name}");
+    }
+    let groups = cuteafd_loader_placement::plan::format::group_by_stem(&tensors);
+    ensure!(!groups.is_empty(), "Spark admission: missing routed expert tensor headers");
+    let mut selected: Option<(String, SparkRecipe)> = None;
+    for (stem, members) in groups {
+        let member = members.values().next().context("Spark admission: empty routed operand")?;
+        let role = family.classify(model.spec(), &member.meta.name)
+            .context("Spark admission: routed operand lost its family role")?;
+        let mut operand = cuteafd_loader_placement::plan::format::detect(&members)?;
+        if let Some(modelopt) = &modelopt {
+            modelopt.check(&stem, &operand).map_err(anyhow::Error::msg)
+                .with_context(|| format!("Spark admission tensor {stem}"))?;
+        }
+        model.accepts(&role, &stem, &mut operand).map_err(anyhow::Error::msg)
+            .with_context(|| format!("Spark admission tensor {stem}"))?;
+        let contract = model.experts(&operand)
+            .with_context(|| format!("Spark admission tensor {stem}: no package for {}", operand.label()))?;
+        let recipe = if ergo_native {
+            let supported = if operand.is_mxfp4(32) {
+                contract.package == "ergo:mxfp4" && cuteafd_loader_placement::family_options::NativeSparkFormat::Mxfp4.supports(world)
+            } else {
+                operand.exl3_routed() == Some((4, cuteafd_loader_io::Exl3Codebook::Mul1))
+                    && contract.package == "ergo:exl3-k45-mul1"
+                    && cuteafd_loader_placement::family_options::NativeSparkFormat::Exl3.supports(world)
+            };
+            ensure!(supported, "Ergo native Spark registry has no exact checkpoint program for {} TP{world}", contract.package);
+            spark_recipe(&contract.package, intermediate, world)
+        } else {
+            spark_serving_recipe(&contract.package, intermediate, world)
+        }.with_context(|| format!("Spark admission tensor {stem}"))?;
+        ensure!(selected.as_ref().is_none_or(|(previous_pkg, previous)| {
+            previous.same_ownership(&recipe)
+                && (!previous_pkg.contains(":exl3-") || previous_pkg == &contract.package)
+        }), "Spark admission tensor {stem}: routed formats require conflicting Spark recipes");
+        selected = Some((contract.package, recipe));
+    }
+    selected.map(|(_, recipe)| recipe).context("Spark admission: missing routed expert storage recipe")
+}

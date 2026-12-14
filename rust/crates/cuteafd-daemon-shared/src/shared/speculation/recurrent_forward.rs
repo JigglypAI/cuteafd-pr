@@ -7,8 +7,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{draft_projection::{DraftProjections, ProjectionOutput},
     dense_trellis::TrellisDType, programs::Programs, recurrent_draft::{Op, Primitive}, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::formats::block_dspark::recurrent::{RecurrentBlockConfig,
-    runtime::RecurrentRuntimeLayout};
+use cuteafd_loader_inkling2::{families::inkling2::recurrent_draft::RecurrentBlockConfig, families::inkling2::recurrent_draft::runtime::RecurrentRuntimeLayout};
 use std::{collections::BTreeMap, ffi::c_void, rc::Rc};
 
 type Shape = (usize,usize);
@@ -52,8 +51,8 @@ impl<'a> ProgramsForRank<'a> {
         let mut compressed=BTreeMap::new();
         let mut required:Option<ProjectionLayout>=None;
         for (name,core) in &weights.layout.core {
-            let side=match core.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
-                cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+            let side=match core.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
+                cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
             let book=core.codebook.marker();
             let projection=Projection::load_geometry_bits(programs,core.shape[1],core.shape[0],side,
                 core.bits,book,rows,TrellisDType::Bf16)?;
@@ -62,7 +61,7 @@ impl<'a> ProgramsForRank<'a> {
             compressed.insert(name.clone(),projection);
         }
         let trellis_add = weights.layout.core.values().any(|core|
-            core.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input)
+            core.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
             .then(|| device.library.f32_add()).transpose()?;
         let compressed_scratch=required.map(|layout|layout.allocate_packed(device,Tag::drafter_workspace("shared/recurrent-projection"))).transpose()?;
         let fp8 = if weights.layout.fp8.is_empty() { None } else {
@@ -121,7 +120,7 @@ impl<'a> ProgramsForRank<'a> {
     pub(super) fn project_row_parallel(&self, name: &str, weights: &ProjectionWeight<'_>,
         input: Buffer, output: Buffer, rows: usize, shape: Shape, stream: *mut c_void) -> Result<()> {
         match weights {
-            ProjectionWeight::Trellis(w) if w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input => {
+            ProjectionWeight::Trellis(w) if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input => {
                 let (projection, scratch) = self.trellis_parts(name)?;
                 projection.core_into(rows, input, w, scratch, output, stream)
             }
@@ -157,7 +156,7 @@ impl<'a> ProgramsForRank<'a> {
 
 /// Host-written metadata planes: reserved for ordered upload at allocation.
 pub(super) const UPLOADED: [&str; 6] =
-    cuteafd_loader::formats::block_dspark::recurrent::runtime::ORDERED_UPLOAD_PLANES;
+    cuteafd_loader_inkling2::families::inkling2::recurrent_draft::runtime::ORDERED_UPLOAD_PLANES;
 
 pub struct Rank<'a> {
     pub weights:Weights<'a>,
@@ -222,7 +221,7 @@ impl<'a> Rank<'a> {
     }
     pub(super) fn row_partial(&self, weight: &ProjectionWeight<'_>) -> Result<Buffer> {
         let name = if matches!(weight, ProjectionWeight::Trellis(w)
-            if w.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input) {
+            if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input) {
             "step.partial_f32"
         } else { "step.partial" };
         self.buffer(name)
@@ -253,7 +252,7 @@ impl<'a> Rank<'a> {
         let ends=Buffer{ptr:tables.ptr.wrapping_byte_add(sequences*8),bytes:sequences*4,..tables};
         let key=self.buffer(&format!("cache.layer.{index}.k"))?;
         let value=self.buffer(&format!("cache.layer.{index}.v"))?;
-        ensure!(matches!(self.config.context[index],cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full)
+        ensure!(matches!(self.config.context[index],cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full)
             || max_keys<=self.config.transformer.window+self.config.transformer.block,
             "local recurrent attention requires clamped committed lengths");
         // SAFETY: caller sets slot/length/end metadata for exact committed
@@ -261,13 +260,13 @@ impl<'a> Rank<'a> {
         // Recurrent local masks are block-anchored: committed context is already
         // clamped above, and every query sees the entire block (not a row window).
         unsafe{match self.config.context[index] {
-            cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::BlockAnchoredWindow(window)=>
+            cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::BlockAnchoredWindow(window)=>
                 lib.block_dspark_attention(self.buffer("step.query")?.ptr,self.buffer("step.key")?.ptr,
                     self.buffer("step.value")?.ptr,key.ptr,value.ptr,tables.ptr,lengths.ptr,ends.ptr,
                     self.buffer("step.attention")?.ptr,self.buffer("step.attention_workspace")?.ptr,
                     sequences,c.block,rank.heads,rank.kv_heads,window,max_keys.min(window+c.block),0,false,
                     c.head_dim,1./(c.head_dim as f32).sqrt(),self.layout.kv_cache,self.stream.raw),
-            cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full=>
+            cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy::Full=>
                 lib.block_dspark_attention_paged(self.buffer("step.query")?.ptr,self.buffer("step.key")?.ptr,
                     self.buffer("step.value")?.ptr,key.ptr,value.ptr,tables.ptr,lengths.ptr,ends.ptr,
                     self.buffer("cache.tables")?.ptr,self.buffer("step.attention")?.ptr,

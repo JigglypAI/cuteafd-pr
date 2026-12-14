@@ -19,10 +19,7 @@ use cuteafd_ffi::{
     push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES},
     NativeLibrary,
 };
-use cuteafd_loader::{
-    push_load::{JoinArgs, PushClient},
-    OfficialV41Catalog,
-};
+use cuteafd_loader_placement::{push_load::JoinArgs, push_load::PushClient, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::{self, Offer};
 use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -53,7 +50,7 @@ pub(super) fn load_layers<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig,
-    layers: &[(usize, cuteafd_loader::formats::fp8_experts::Slicing)],
+    layers: &[(usize, cuteafd_loader_placement::formats::fp8_experts::Slicing)],
     resident: usize,
     read_scratch: usize,
     admitted: &SparkAdmissionBudget,
@@ -67,7 +64,7 @@ pub(super) fn load_layers<'a>(
                 .plan
                 .files
                 .iter()
-                .all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+                .all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "native push source is not a SparkNest shard"
         );
         // Execution scratch is allocated only after the weight transaction completes.
@@ -100,13 +97,13 @@ pub(super) fn load_layers<'a>(
 fn receive<'a>(
     library: &'a NativeLibrary,
     plan: RankPlan,
-    checked: &cuteafd_loader::push_load::builder::CheckedPlan,
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
-    credentials: cuteafd_loader::push_load::Credentials,
+    credentials: cuteafd_loader_placement::push_load::Credentials,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
-    let cuteafd_loader::push_load::Credentials { group, token, rank: member } = credentials;
+    let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device {
         library,
         id: library.cuda_get_device()?,

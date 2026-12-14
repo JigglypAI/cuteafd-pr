@@ -4,7 +4,8 @@ use crate::shared::vision::remote::{EncoderHandshake, EncoderServer, RemoteEncod
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ImageKey;
 use cuteafd_engine::media::{EncodeJob, EncodeOutput, EncoderClient, EncoderTicket, MediaError};
-use cuteafd_loader::{OfficialV41Catalog, V41Image, V41ImageGrid};
+use cuteafd_loader_io::{V41Image, V41ImageGrid};
+use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -39,7 +40,7 @@ pub fn handshake(
         })
         .collect::<Result<_>>()?;
     Ok(EncoderHandshake {
-        encoder_id: cuteafd_loader::media::EncoderId::derive(
+        encoder_id: cuteafd_loader_io::media::EncoderId::derive(
             "deepseek_v41",
             revision,
             &headers,
@@ -61,7 +62,7 @@ pub fn handshake(
 /// carry the coordinator-only Engram shards.
 fn vision_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
     let names: HashSet<String> = VisionRuntime::names().into_iter().collect();
-    cuteafd_loader::read_official_v41_role_catalog(snapshot, "vision", |name| names.contains(name))
+    cuteafd_loader_placement::read_official_v41_role_catalog(snapshot, "vision", |name| names.contains(name))
 }
 
 fn validate_job(job: &EncodeJob) -> std::result::Result<V41ImageGrid, MediaError> {
@@ -162,7 +163,7 @@ impl LocalEncoder {
                     let info = lib.cuda_device_info(device)?;
                     let sm = info.compute_capability_major * 10 + info.compute_capability_minor;
                     let overhead = if sm == 121 {
-                        cuteafd_loader::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES as usize
+                        cuteafd_loader_plan::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES as usize
                     } else {
                         0
                     };
@@ -516,7 +517,7 @@ mod tests {
         let output = PathBuf::from(std::env::var_os("CUTEAFD_VISION_OUTPUT").context("output")?);
         ensure!(!output.exists(), "preserve qualification evidence");
         std::fs::create_dir_all(&output)?;
-        let catalog = cuteafd_loader::read_official_v41_catalog(&snapshot,
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(&snapshot,
         )?;
         let sm = crate::shared::vision::worker::architecture(&library)?;
         let identity = handshake(
@@ -528,7 +529,7 @@ mod tests {
         let bytes = VisionRuntime::device_bytes(&catalog, CAPACITY)?;
         let budget = bytes
             + if sm == 121 {
-                cuteafd_loader::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES as usize
+                cuteafd_loader_plan::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES as usize
             } else {
                 0
             };

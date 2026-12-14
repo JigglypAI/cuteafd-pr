@@ -22,7 +22,7 @@ use crate::shared::decode_graph::{check_bucket_thresholds, effective_zero_waste_
 use anyhow::Result;
 use cuteafd_core::GqaRowServingLayout as Kv;
 use cuteafd_ffi::LiveDecodeAbiRequirements;
-use cuteafd_loader::families::inkling2::{live_twins::{self, LIVE_DECODE_ROWS}, weight_layout::CoordinatorWeights};
+use cuteafd_loader_inkling2::{families::inkling2::live_twins, families::inkling2::live_twins::LIVE_DECODE_ROWS, families::inkling2::weight_layout::CoordinatorWeights};
 
 /// Family name the shared resolver logs and errors with.
 pub const FAMILY: &str = "inkling2";
@@ -30,7 +30,7 @@ pub const FAMILY: &str = "inkling2";
 /// Inkling 2 bucketed decode graphs cleared bitwise `spec == decode`, lossless, fidelity,
 /// graph-memory and ABBA qualification on the inkling2-exl3-min card (#650), so the default
 /// `auto` resolves like `on` and falls back to exact rows instead of failing.
-pub const QUALIFIED: bool = cuteafd_loader::serving_capacity::inkling2_graphs::BUCKETS_QUALIFIED;
+pub const QUALIFIED: bool = cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::BUCKETS_QUALIFIED;
 
 /// The head, greedy selection and drafter taps stay outside the graphs at exact rows.
 pub const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy = BucketedTailCapturePolicy::ExactRowOutsideGraph;
@@ -140,8 +140,8 @@ mod tests {
     use super::*;
     use crate::shared::decode_graph::{zero_waste_row_bucket, zero_waste_row_buckets};
     use cuteafd_ffi::draft_projection::ProjectionOutput;
-    use cuteafd_loader::placement::graph_reserve::disabled;
-    use cuteafd_loader::serving_capacity::{decode_graph_buckets::{twinned_manifest, without_program}, WeightArenaLayout};
+    use cuteafd_loader_placement::placement::graph_reserve::disabled;
+    use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::twinned_manifest, serving_capacity::decode_graph_buckets::without_program, serving_capacity::WeightArenaLayout};
 
     /// One rank whose core keeps BF16 projections.
     fn targets() -> [CoordinatorWeights; 1] {
@@ -189,8 +189,8 @@ mod tests {
     /// the same packages: every twin installed, and not with any one of them absent.
     #[test]
     fn planner_and_startup_agree_on_every_partial_package() -> Result<()> {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode;
-        let planned = |manifest: &serde_json::Value| cuteafd_loader::families::inkling2::buckets_resolved(
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
+        let planned = |manifest: &serde_json::Value| cuteafd_loader_inkling2::families::inkling2::buckets_resolved(
             false, BucketsMode::Auto, true, 64, Kv::I8, Kv::I8,
             || live_twins::proof(Some(manifest), Kv::I8, Kv::I8, 64, &targets()));
         let full = package();
@@ -218,7 +218,7 @@ mod tests {
         facts.missing.push("inkling2_gate_h6144_f32_live (load failed)".into());
         assert!(!decide(DecodeGraphBuckets::Auto, &facts)?);
         assert!(decide(DecodeGraphBuckets::On, &facts).unwrap_err().to_string().contains("inkling2_gate_h6144_f32_live"));
-        use cuteafd_loader::serving_capacity::inkling2_graphs::policy;
+        use cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy;
         let reserve = |buckets| policy(0, 1, true, buckets).unwrap().bytes;
         assert!(reserve(true) < reserve(false), "exact rows never run in the bucketed reserve");
 
@@ -243,7 +243,7 @@ mod tests {
             for swa in [Kv::Bf16, Kv::I8, Kv::Fp8] {
                 for rows in [1, 17, 64, 65, 128] {
                     assert_eq!(ineligible(kv, swa, rows).is_empty(),
-                        cuteafd_loader::families::inkling2::buckets_eligible(kv, swa, rows), "{kv:?}/{swa:?}/{rows}");
+                        cuteafd_loader_inkling2::families::inkling2::buckets_eligible(kv, swa, rows), "{kv:?}/{swa:?}/{rows}");
                 }
             }
         }

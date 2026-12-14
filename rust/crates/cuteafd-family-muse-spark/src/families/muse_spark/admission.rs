@@ -5,9 +5,10 @@
 //! and depth, the typed owners), and the coordinator transport's frame budget.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertGeometry;
-use cuteafd_loader::families::muse_spark::replies::Cutoff;
-use cuteafd_loader::placement::{families::muse_spark as shared, ExpertHome, Placement, SparkWorkingSet};
-use cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan;
+use cuteafd_loader_muse_spark::families::muse_spark::replies::Cutoff;
+use cuteafd_loader_muse_spark::placement::families::muse_spark as shared;
+use cuteafd_loader_placement::{placement::ExpertHome, placement::Placement, placement::SparkWorkingSet};
+use cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan;
 use cuteafd_transport::worker_selection::ModelAdmission;
 
 /// The Spark side of one admitted placement.
@@ -49,7 +50,7 @@ mod tests {
     /// (the native budget admits partial-reply frames up to the all-BF16 bound).
     #[test]
     fn coordinator_frame_is_within_the_native_budget() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::replies::WideFormat;
+        use cuteafd_loader_muse_spark::families::muse_spark::replies::WideFormat;
         let budget = cuteafd_transport::expert::native_frame_budget(ExpertGeometry::MUSE_SPARK, 2752)?;
         for wide in [WideFormat::Nvfp4, WideFormat::Fp8] {
             for sequences in [1, 16, 64] {

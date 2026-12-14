@@ -1,8 +1,7 @@
 //! Inspect one compressed layer plan; optionally read every bounded staging job.
 use anyhow::{Context, Result};
-use cuteafd_loader::{
-    read_expert_catalog, V41Exl3Layer,
-};
+use cuteafd_loader::read_expert_catalog;
+use cuteafd_loader_placement::V41Exl3Layer;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 

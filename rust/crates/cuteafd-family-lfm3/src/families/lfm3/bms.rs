@@ -10,7 +10,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsLaunchRows, BmsPreparedSealBanks, BmsStaging, GqaRowServingLayout, KV_BMS_SEAL_ROWS};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::lfm3::{cache::BmsFullPlan, Layer};
+use cuteafd_loader_lfm3::{families::lfm3::cache::BmsFullPlan, families::lfm3::Layer};
 use std::{collections::HashSet, ops::Range};
 
 /// Exact full-layer pool, staging and positional mark views on one rank.

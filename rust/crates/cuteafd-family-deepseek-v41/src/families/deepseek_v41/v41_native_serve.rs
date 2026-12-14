@@ -63,7 +63,7 @@ pub async fn run(args: crate::cli::NativeServeArgs) -> Result<()> {
     Ok(())
 }
 
-fn drafter_report(lead: u8, devices: &[i32], plan: &cuteafd_loader::placement::planner::ResolvedPlan)
+fn drafter_report(lead: u8, devices: &[i32], plan: &cuteafd_loader_placement::placement::planner::ResolvedPlan)
     -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Kind, Placement};
     // A distributed terminal uses both vocabulary shards even if the routed
@@ -164,14 +164,14 @@ fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
         "V4.1 uses built-in bounded replay for partial matches; --prefix-partial is MiMo-only");
     args.prefix.resolve_entries(args.concurrency as usize);
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
-    let lanes = cuteafd_loader::plan::resolve_decode_lanes(
+    let lanes = cuteafd_loader_plan::plan::resolve_decode_lanes(
         "deepseek_v41", args.decode_lanes, u64::from(args.concurrency), args.rtx_gpus as usize)?;
     // Every later owner, admission and scheduler reads the resolved count.
     args.decode_lanes = Some(lanes);
     cuteafd_bench::context::set_resolved("decode-lanes", &lanes.to_string());
-    let decode_rows = cuteafd_loader::plan::resolve_decode_rows(
+    let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         "deepseek_v41",
-        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+        cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
             concurrency: u64::from(args.concurrency),
             decode_lanes: lanes,
@@ -180,10 +180,10 @@ fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
         },
     )?;
     let requested = args.decode_rows.as_option();
-    let auto_target = cuteafd_loader::plan::decode_rows::auto_target("deepseek_v41", lanes, args.rtx_gpus as usize);
+    let auto_target = cuteafd_loader_plan::plan::decode_rows::auto_target("deepseek_v41", lanes, args.rtx_gpus as usize);
     tracing::info!(lanes, decode_rows, auto_target, capped_by_boot_demand = requested.is_none() && decode_rows < auto_target,
         requested = ?requested, "V4.1 resolved decode geometry");
-    args.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(decode_rows);
+    args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(decode_rows);
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
     Ok(lanes)
 }
@@ -505,19 +505,19 @@ fn ensure_inactive_spark_engram_admission_with(
 /// (and skips preloaded tables).
 fn engram_pipeline(
     lib: &NativeLibrary,
-    catalog: &cuteafd_loader::OfficialV41Catalog,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     args: &crate::cli::NativeServeArgs,
     admitted: &admission::Admitted,
     spark_engram: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
-) -> Result<cuteafd_loader::EngramPipeline> {
+) -> Result<cuteafd_loader_placement::EngramPipeline> {
     // Consume the single resolved ENGRAM_PLACEMENT decision from admission (`HostFacts`) so
     // admission accounting and pipeline placement can never disagree.
     let decision = admitted.host.engram_decision.clone();
-    let map = cuteafd_loader::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
+    let map = cuteafd_loader_io::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
     let reader_factory =
         spark_engram.map(|session| session.into_reader_factory(admitted.host.engram_shape));
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
-    let mut pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted_with_placement(
+    let mut pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new_admitted_with_placement(
         lib,
         catalog,
         map,
@@ -604,10 +604,10 @@ fn worker(
     let decode_rows = args.resolved_decode_rows();
     super::graph_policy::set_prefill_rows(args.prefill_batch_tokens)?;
     super::graph_policy::set_decode_rows(decode_rows)?;
-    let mut catalog = cuteafd_loader::read_official_v41_catalog(&args.snapshot,
+    let mut catalog = cuteafd_loader_placement::read_official_v41_catalog(&args.snapshot,
     )?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
-    catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::selected("deepseek_v41",
+    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41",
         if args.dspark { "dspark" } else { "off" }))?;
 
     // The resolved decode lanes (one or two) at decode width, and `slots`
@@ -1167,7 +1167,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
 /// Rows of a decode lane's private owners: the compiled cover of the widest
 /// decode/verify step (`V41_VERIFY_ROWS`, which every verify selection and
 /// draft trim already bounds).
-pub const DECODE_LANE_ROWS: u32 = cuteafd_loader::placement::families::deepseek_v41::owners::DECODE_LANE_ROWS as u32;
+pub const DECODE_LANE_ROWS: u32 = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DECODE_LANE_ROWS as u32;
 
 /// Smallest exported V4.1 target AOT expert capacity covering `decode_rows`
 /// (single-GPU local expert waves require an exact `V41_TARGET_CAPACITIES` bucket).
@@ -1205,8 +1205,8 @@ impl AdmittedPrefill {
     /// prefill policy (the planner's own resolution). The unit is
     /// `--prefill-batch-tokens`.
     pub fn resolve(args: &crate::cli::NativeServeArgs) -> Result<Self> {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, RESERVE_ROWS};
-        let limits = cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::deepseek::DEEPSEEK_V41);
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::RESERVE_ROWS};
+        let limits = cuteafd_loader_plan::plan::Family::prefill_limits(&cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41);
         let reserve = u64::from(args.prefill_reserve_rows);
         let plan = prefill_shape(args.peers.len(), limits, PrefillOverrides {
             unit_rows: Some(u64::from(args.prefill_batch_tokens)), waves: Some(u64::from(args.prefill_waves)),
@@ -1465,7 +1465,7 @@ mod admitted_prefill_tests {
         assert_eq!((one.unit_cap, one.waves, one.reserve_rows()), (4096, 1, 4096));
         let capped = resolve(&["--prefill-waves", "3", "--prefill-batch-tokens", "1792", "--prefill-reserve-rows", "5376"]);
         assert_eq!((capped.unit_cap, capped.waves, capped.reserve_rows()), (1792, 3, 5376));
-        assert!(cuteafd_loader::placement::families::deepseek_v41::owners::transports_bytes(80, 2, 4096, 4, 1, cuteafd_core::SparkReplyFormat::Bf16).is_ok());
+        assert!(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports_bytes(80, 2, 4096, 4, 1, cuteafd_core::SparkReplyFormat::Bf16).is_ok());
     }
 }
 
@@ -1483,7 +1483,7 @@ mod spark_lane_tests {
         use cuteafd_transport::{worker_selection::{execution_owner, ExecutionOwner}, ExpertV2SourceKind::*};
         for (slots, unit) in [(2u64, 4096u64), (3, 2752), (4, 2048)] {
             for lanes in [1u8, 2] {
-                let executions = cuteafd_loader::plan::spark_executions::admit_family_lanes("deepseek_v41",
+                let executions = cuteafd_loader_plan::plan::spark_executions::admit_family_lanes("deepseek_v41",
                     &cuteafd_core::EXL3_CAPACITIES, None, unit, slots, lanes).unwrap();
                 for lane in 0..u32::from(lanes) {
                     for (kind, rows) in [(Decode, 1), (MtpVerify, 8)] {

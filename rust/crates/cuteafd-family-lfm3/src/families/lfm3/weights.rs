@@ -9,11 +9,8 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_loader::{
-    families::lfm3::{weights::RankWeights, Config, ModelWeights},
-    plan::Checkpoint,
-    shared::dense_read::MountLoad,
-};
+use cuteafd_loader_lfm3::{families::lfm3::weights::RankWeights, families::lfm3::Config, families::lfm3::ModelWeights};
+use cuteafd_loader_placement::{plan::Checkpoint, shared::dense_read::MountLoad};
 
 pub struct Weights<'a> {
     arena: DeviceWeightArena<'a>,
@@ -189,7 +186,7 @@ impl<'a> Target<'a> {
 impl<'a> Weights<'a> {
     /// The resolved views retain their shared device backing independently.
     pub fn target(&self, cfg: &Config) -> Result<Target<'a>> {
-        use cuteafd_loader::families::lfm3::Layer;
+        use cuteafd_loader_lfm3::families::lfm3::Layer;
         let mut blocks = Vec::with_capacity(cfg.layer_types.len());
         for (index, kind) in cfg.layer_types.iter().enumerate() {
             let get = |name: &str| self.get(&format!("model.layers.{index}.{name}.weight"));

@@ -12,7 +12,7 @@ use cuteafd_engine::prefix::{
 };
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader::families::lfm3::cache::PAGE_ROWS;
+use cuteafd_loader_lfm3::families::lfm3::cache::PAGE_ROWS;
 use std::rc::Rc;
 
 #[derive(Clone, Default)]

@@ -242,7 +242,7 @@ fn read_chat_template(snapshot: &Path) -> Result<(String, PathBuf)> {
 fn vision_markers(config: &Value, tokenizer: &Value) -> Result<[String; 3]> {
     let text = config.get("text_config").unwrap_or(config);
     let vocabulary = text["vocab_size"].as_u64().and_then(|n| u32::try_from(n).ok()).context("GLM Flash vocab_size")?;
-    let markers = cuteafd_loader::media::SpanExpander::from_config(config, vocabulary)?;
+    let markers = cuteafd_loader_io::media::SpanExpander::from_config(config, vocabulary)?;
     let added = tokenizer["added_tokens"].as_array().context("tokenizer.json added_tokens")?;
     let marker = |id: u32| -> Result<String> {
         let mut matches = added.iter().filter(|token| token["id"].as_u64() == Some(u64::from(id)));
@@ -255,10 +255,10 @@ fn vision_markers(config: &Value, tokenizer: &Value) -> Result<[String; 3]> {
 }
 
 fn supports_images(encoding: &GlmEncoding, snapshot: &Path, config: &Value, markers: &[String; 3]) -> Result<bool> {
-    let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(snapshot)?;
+    let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
     let text = config.get("text_config").unwrap_or(config);
     let vocabulary = u32::try_from(text["vocab_size"].as_u64().context("vocab_size")?)?;
-    let span = cuteafd_loader::media::SpanExpander::from_config(&config, vocabulary)?;
+    let span = cuteafd_loader_io::media::SpanExpander::from_config(&config, vocabulary)?;
     let options = GlmPromptOptions { thinking: true, reasoning_effort: None, tool_names: vec![], tool_choice: GlmToolChoice::Auto, response_format: None };
     for kind in ["image", "image_url"] {
         let body = json!({"messages":[{"role":"user","content":[
@@ -300,7 +300,7 @@ fn resolve_template_snapshot(source: &str, hf_home: Option<&Path>) -> Result<Pat
     anyhow::ensure!(parts.len() == 2 && parts.iter().all(|part| !part.is_empty() && *part != "." && *part != ".."
         && part.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))),
         "CHAT_TEMPLATE_FROM must name an existing snapshot directory or ORG/MODEL HF id: {source:?}");
-    cuteafd_loader::resolve_snapshot(source, hf_home)?.snapshot_path
+    cuteafd_loader_io::resolve_snapshot(source, hf_home)?.snapshot_path
         .with_context(|| format!("CHAT_TEMPLATE_FROM={source} has no cached snapshot; download it or supply a snapshot path"))
 }
 

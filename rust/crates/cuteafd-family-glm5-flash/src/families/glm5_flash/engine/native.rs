@@ -2,11 +2,11 @@
 use super::*;
 use crate::shared::{experts::exlr8::{self, dense_execution::{NativeOut, NativePrograms, ScratchOwner},
     NativeExperts}, memory::{device::{Allocation, Device}, Tag}};
-use cuteafd_loader::plan::exlr8::dense::requests::key;
+use cuteafd_loader_placement::plan::exlr8::dense::requests::key;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, F32Bf16Narrow,
     glm_stage::{Buffers as KvBuffers, GlmStage}, projected_index::{self, ProjectedIndex, ProjectedKeys},
     projected_kda::{self, ProjectedKda}};
-use cuteafd_loader::plan::exlr8::native::{FlashCharges, FlashRankLayout, FlashStageLayout};
+use cuteafd_loader_glm5_flash::families::glm5_flash::exlr8_native::{FlashCharges, FlashRankLayout, FlashStageLayout};
 use std::collections::{BTreeMap, BTreeSet};
 
 // GlmfIndexPost and GlmfIndexPostRows in b12x/integration/cuteafd/_glmf_kernels.py
@@ -31,7 +31,7 @@ struct Scratch<'a> {
     stages: BTreeMap<&'static str, Allocation<'a>>,
 }
 impl<'a> Scratch<'a> {
-    fn new(device: Device<'a>, linear: &cuteafd_loader::plan::exlr8::dense::scratch::LinearScratchLayout,
+    fn new(device: Device<'a>, linear: &cuteafd_loader_placement::plan::exlr8::dense::scratch::LinearScratchLayout,
         stages: &FlashStageLayout) -> Result<Self> {
         Ok(Self { linear: ScratchOwner::new(device, linear)?, stages: stages.extents.iter()
             .map(|(&name, &bytes)| Ok((name, Allocation::new(device, bytes, Tag::workspace("glmf/native-stages"))?)))

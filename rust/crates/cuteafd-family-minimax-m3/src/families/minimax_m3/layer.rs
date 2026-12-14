@@ -4,9 +4,7 @@ use crate::shared::memory::{device::{Allocation, Device, Stream}, receipts::Inve
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, minimax_m3::{forward, producers}, programs::Programs};
-use cuteafd_loader::families::minimax_m3::{MiniMaxM3Config,
-    execution::{AttentionLayout, ForwardPrograms, HeadsLayout, PartialFfnLayout, ProducerPrograms, RouterLayout, RouteReceiveLayout, SplitLayout, UnitLayout, WirePrecision},
-    weight_layout::{CoordinatorWeights, Mxfp8Projection}};
+use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::AttentionLayout, families::minimax_m3::execution::ForwardPrograms, families::minimax_m3::execution::HeadsLayout, families::minimax_m3::execution::PartialFfnLayout, families::minimax_m3::execution::ProducerPrograms, families::minimax_m3::execution::RouterLayout, families::minimax_m3::execution::RouteReceiveLayout, families::minimax_m3::execution::SplitLayout, families::minimax_m3::execution::UnitLayout, families::minimax_m3::execution::WirePrecision, families::minimax_m3::weight_layout::CoordinatorWeights, families::minimax_m3::weight_layout::Mxfp8Projection};
 use std::{collections::BTreeMap, rc::Rc};
 
 /// Device-only post-FFN taps. Every graph pins its UnitOwner, which retains
@@ -410,7 +408,7 @@ impl<'a> UnitOwner<'a> {
     }
     pub fn rows(&self) -> u32 { self.rows }
     #[cfg(test)]
-    pub fn validate_split(&self, inputs: &cuteafd_loader::placement::families::minimax_m3::MiniMaxInputs,
+    pub fn validate_split(&self, inputs: &cuteafd_loader_minimax_m3::placement::families::minimax_m3::MiniMaxInputs,
         gpu: usize) -> Result<()> {
         let split = self.split.as_ref().context("MiniMax split owner missing")?;
         ensure!(split.layout.wire == inputs.split_wire.context("MiniMax selected wire")?
@@ -420,7 +418,7 @@ impl<'a> UnitOwner<'a> {
         }
         for layer in 0..inputs.cfg.layers {
             let roles = inputs.roles(layer, gpu, self.rows)?;
-            ensure!(roles.iter().any(|r| r.role == cuteafd_loader::families::minimax_m3::execution::ExecutionRole::WholeAttention)
+            ensure!(roles.iter().any(|r| r.role == cuteafd_loader_minimax_m3::families::minimax_m3::execution::ExecutionRole::WholeAttention)
                 == (inputs.owners[layer] as usize == gpu), "MiniMax attention role differs");
         }
         Ok(())
@@ -1137,11 +1135,11 @@ mod tests {
     #[test]
     #[ignore = "requires MiniMax checkpoint and two native SM120 devices through golden-run --native-test"]
     fn native_split_ffn_bucket_padding_preserves_real_rows() -> Result<()> {
-        use cuteafd_loader::{families::minimax_m3::{execution::WirePrecision,
-            weight_layout::SplitFfnWeights}, plan::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::WirePrecision, families::minimax_m3::weight_layout::SplitFfnWeights};
+        use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
         use std::path::Path;
         let snapshot = std::env::var("CUTEAFD_MINIMAX_SNAPSHOT")?;
-        let checkpoint = Checkpoint::coordinator(Path::new(&snapshot), false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_minimax_m3::FAMILIES, Path::new(&snapshot), false, false)?;
         let cfg = MiniMaxM3Config::from_hf(&checkpoint.config)?;
         // SAFETY: runner supplies the native library; all owners retire first.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
@@ -1151,7 +1149,7 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
         let programs = library.programs()?.with_manifest(Path::new(&manifest_path))?;
         let mut layouts = SplitFfnWeights::plan(&checkpoint, &cfg, &vec![0; cfg.layers],
-            cuteafd_loader::placement::planner::EmbeddingHome::Device(0))?;
+            cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0))?;
         for layout in &mut layouts {
             let selected = |name: &str| name.starts_with("language_model.model.layers.0.")
                 || name.starts_with("language_model.model.layers.3.");
@@ -1227,10 +1225,10 @@ mod tests {
     #[ignore = "requires MiniMax checkpoint and native SM120 exports through golden-run --native-test"]
     fn native_layer_packed_segments_and_decode_match_independent_extend() -> Result<()> {
         use super::super::cache::Cache;
-        use cuteafd_loader::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
         use std::path::Path;
         let snapshot = std::env::var("CUTEAFD_MINIMAX_SNAPSHOT").context("set CUTEAFD_MINIMAX_SNAPSHOT")?;
-        let checkpoint = Checkpoint::coordinator(Path::new(&snapshot), false, false)?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_minimax_m3::FAMILIES, Path::new(&snapshot), false, false)?;
         let cfg = MiniMaxM3Config::from_hf(&checkpoint.config)?;
         cfg.release_geometry()?;
         let mut weights = CoordinatorWeights::plan(&checkpoint, &cfg, 1, &vec![0; cfg.layers])?

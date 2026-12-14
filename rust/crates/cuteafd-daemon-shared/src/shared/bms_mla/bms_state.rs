@@ -23,8 +23,8 @@ use cuteafd_core::{KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL
     KV_BMS_STAGING_SLOTS_OWNER};
 use cuteafd_ffi::programs::{Programs, Scalar};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::glm5::GlmDsaConfig;
-use cuteafd_loader::placement::families::glm5::buffers::GlmBmsCharges;
+use cuteafd_loader_glm5::families::glm5::GlmDsaConfig;
+use cuteafd_loader_glm5::placement::families::glm5::buffers::GlmBmsCharges;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ops::Range;
@@ -89,9 +89,9 @@ impl<'a> GlmBms<'a> {
         let mut held = 0;
         let staging_layer: Vec<Option<usize>> = owners.view(holds, None).iter()
             .map(|layer| layer.map(|_| { held += 1; held - 1 })).collect();
-        let shape = cuteafd_loader::placement::planner::PrefillShape { rows: u64::try_from(unit_rows)?, waves: u64::try_from(waves)? };
+        let shape = cuteafd_loader_placement::placement::planner::PrefillShape { rows: u64::try_from(unit_rows)?, waves: u64::try_from(waves)? };
         let charges = GlmBmsCharges::new(held, Some(shape)).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let region_rows = unit_rows.max(cuteafd_loader::serving_capacity::glm_graphs::DECODE_ROWS);
+        let region_rows = unit_rows.max(cuteafd_loader_glm5::serving_capacity::glm_graphs::DECODE_ROWS);
         ensure!(held > 0 && charges.staging.layers == held && region_rows <= charges.launch.rows,
             "GLM BMS charges for {held} latent owners and {unit_rows}-row units");
         let [staging_bytes, list_bytes, rows_bytes, slot_bytes] = match charges.owners().map_err(|error| anyhow::anyhow!("{error:?}"))?[..] {

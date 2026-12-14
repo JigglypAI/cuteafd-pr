@@ -1565,13 +1565,13 @@ mod tests {
         // 100 already resident at the sample, plus 400 weights, 100 KV, 20 workspace.
         let items = vec![
             Item::new(Category::Runtime,
-                cuteafd_loader::placement::sampled_baseline::source("Qwen4 MoE context and selected modules"), "", 100,
+                cuteafd_loader_placement::placement::sampled_baseline::source("Qwen4 MoE context and selected modules"), "", 100,
                 Basis::Calibrated),
             Item::new(Category::Weights, "arena", "", 400, Basis::Exact),
             Item::new(Category::Kv, "pool", "", 100, Basis::Exact),
             Item::new(Category::Workspace, "step", "", 20, Basis::Exact),
         ];
-        let owners = MemoryPolicy::default().scoped(|| cuteafd_loader::placement::reserve::breakdown(
+        let owners = MemoryPolicy::default().scoped(|| cuteafd_loader_placement::placement::reserve::breakdown(
             "rtx0", DeviceKind::Gpu, 1000, cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING, &items));
         assert_eq!(owners.reserve.iter().filter(|r| r.name == "sampled baseline").map(|r| r.bytes).sum::<u64>(), 100);
         let inputs = json!({"memory_reconciliation_provenance":{"family":"qwen4_moe",
@@ -1812,12 +1812,13 @@ mod tests {
     fn mimo_admission_publishes_one_canonical_graph_owner_per_device() {
         use cuteafd_core::memory_layout::{Basis, Item};
         use cuteafd_core::memory_policy::{DeviceBreakdown, DeviceKind};
-        use cuteafd_loader::families::mimo_v2::{decode_graph::graph_layout, MimoV2Config};
-        use cuteafd_loader::placement::{families::mimo_v2, reserve};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::decode_graph::graph_layout, families::mimo_v2::MimoV2Config};
+        use cuteafd_loader_mimo_v2::placement::families::mimo_v2;
+        use cuteafd_loader_placement::placement::reserve;
         let admission = crate::shared::source_paths::read_family_source("mimo_v2", "admission.rs");
         assert_eq!(admission.matches("additional.extend(graph_layout.reservations(rank)?)").count(), 1);
-        for config in [cuteafd_loader::plan::testing::mimo_flash_config(),
-            cuteafd_loader::plan::testing::mimo_pro_config()] {
+        for config in [cuteafd_loader_placement::plan::testing::mimo_flash_config(),
+            cuteafd_loader_placement::plan::testing::mimo_pro_config()] {
             let cfg = MimoV2Config::from_hf(&config).unwrap();
             for ranks in [1, 2] {
                 let layout = graph_layout(&cfg, ranks, true, true).unwrap();
@@ -1852,20 +1853,20 @@ mod tests {
         for ranks in [1, 2] {
             for rank in 0..ranks {
                 for lanes in [1u8, 2] {
-                    let owner = cuteafd_loader::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, 64, true,
-                        cuteafd_loader::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap();
+                    let owner = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(ranks, rank, lanes, 64, true,
+                        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap();
                     let items = [Item { category: Category::Runtime, group: owner.source.clone(),
                         format: String::new(), bytes: owner.bytes, basis: Basis::Calibrated,
                         lifetime: ItemLifetime::PostReadyReserve }];
                     let id = format!("rtx{rank}");
-                    let owners = cuteafd_loader::placement::reserve::breakdown(&id,
+                    let owners = cuteafd_loader_placement::placement::reserve::breakdown(&id,
                         DeviceKind::Gpu, 96 << 30, 0, &items);
                     let graphs: Vec<_> = owners.reserve.iter().filter(|owner| owner.name == "graph reserve").collect();
                     assert_eq!(graphs.len(), 1);
                     assert!(graphs[0].bytes > 0);
                     assert_eq!(graphs[0].bytes, owner.bytes);
-                    let measured = cuteafd_loader::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, true).unwrap();
-                    let soft = cuteafd_loader::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured).unwrap().base_bytes;
+                    let measured = cuteafd_loader_placement::placement::graph_reserve::v41_working_set(ranks, rank, lanes, 64, true).unwrap();
+                    let soft = cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(None, None, None, rank, measured).unwrap().base_bytes;
                     let sample = row(&id, Some(i128::from(soft)), &owners, Some(soft), json!({}), None);
                     assert_eq!(sample["graph_reserve_bytes"], owner.bytes);
                     assert_eq!(sample["graph_reserve_slack"], owner.bytes - soft);
@@ -1877,7 +1878,7 @@ mod tests {
 
     #[test]
     fn graph_slack_includes_bounded_extra_charged_before_kv() {
-        let policy = cuteafd_loader::placement::graph_reserve::resolve(None, 0, false, 100, 20).unwrap();
+        let policy = cuteafd_loader_placement::placement::graph_reserve::resolve(None, 0, false, 100, 20).unwrap();
         let owners = cuteafd_core::memory_policy::DeviceBreakdown { device: "rtx0".into(), cap_bytes: 1000,
             weights_bytes: 0, workspace_bytes: 0, kv_bytes: 0, other_bytes: 0, reserve_overridden: false,
             reserve: vec![cuteafd_core::memory_policy::ReserveComponent { name: "graph reserve".into(), bytes: policy.bytes }] };
@@ -1968,13 +1969,13 @@ mod tests {
     #[test]
     fn two_interval_qualification_joins_pre_and_post_media_spark_ranks_and_fails_closed() -> Result<()> {
         use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
-        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
-        use cuteafd_loader::placement::families::qwen4::encoder;
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
 
         let gb10 = 130_594_156_544u64;
         let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
         let scratch = encoder::qwen_vision_scratch_bytes(
-            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
             encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
         );
         let placement = EncoderPlacement {
@@ -2348,13 +2349,13 @@ mod tests {
     #[test]
     fn spark_qualification_bound_isolates_reserve_handles_non_media_jitter_and_keeps_exact_invariants() -> Result<()> {
         use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
-        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
-        use cuteafd_loader::placement::families::qwen4::encoder;
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
 
         let gb10 = 130_594_156_544u64;
         let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
         let scratch = encoder::qwen_vision_scratch_bytes(
-            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
             encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
         );
         let placement = EncoderPlacement {
@@ -2641,13 +2642,13 @@ mod tests {
     #[test]
     fn live_expectation_cross_checks_bound_sessions_live_worker_session_and_media_ranks() -> Result<()> {
         use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
-        use cuteafd_loader::plan::encoder::{EncoderKind, EncoderPlacement};
-        use cuteafd_loader::placement::families::qwen4::encoder;
+        use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
 
         let gb10 = 130_594_156_544u64;
         let weights = encoder::qwen_vision_weight_bytes(encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH);
         let scratch = encoder::qwen_vision_scratch_bytes(
-            cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
             encoder::QWEN4_MOE_VISION_OUTPUT_WIDTH,
         );
         let placement = EncoderPlacement {

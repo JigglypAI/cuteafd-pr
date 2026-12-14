@@ -33,9 +33,7 @@ use cuteafd_ffi::{
     ergo::{AttentionFullBatch, HEAD_DIM, SwaCommitBatch, TpCombineBatch},
     programs::{Program, Programs, Scalar},
 };
-use cuteafd_loader::families::ergo::{
-    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy, tp2::{Channel, channel_slot_base},
-};
+use cuteafd_loader_ergo::{families::ergo::ErgoAttention, families::ergo::ErgoConfig, families::ergo::lane::StepTables, families::ergo::replies::ErgoPartialPolicy, families::ergo::tp2::Channel, families::ergo::tp2::channel_slot_base};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
 
@@ -222,7 +220,7 @@ pub struct Mounted<'r, 'a> {
     /// Whether the banks capture: `--decode-graphs` and a nonzero reserve on some rank.
     graph_state: crate::shared::decode_graph::DecodeGraphState,
     graph_active: bool,
-    selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
+    selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     head: Allocation<'a>,
     /// The dSpark drafter's tap and input owners (`None` with `SPECULATOR=off`).
     draft: Option<MountedDraft<'a>>,
@@ -255,8 +253,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
         local: Vec<super::local::LocalRank<'a>>,
         policy: ErgoPartialPolicy,
         placement_version: u64,
-        graph_policies: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
-        selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
+        graph_policies: Option<Vec<cuteafd_loader_placement::placement::graph_reserve::Resolved>>,
+        selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
         is_exl3: bool,
         draft: Option<MountedDraft<'a>>,
     ) -> Result<Self> {
@@ -268,7 +266,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 && cfg.vocab_size == 262144
                 && step.rows == shape.unit_rows
                 && step.decode_rows == shape.decode_rows
-                && step.stride >= shape.context.div_ceil(cuteafd_loader::families::ergo::cache::PAGE_ROWS as usize)
+                && step.stride >= shape.context.div_ceil(cuteafd_loader_ergo::families::ergo::cache::PAGE_ROWS as usize)
                 && step.waves == shape.waves
                 && ranks.iter().all(|rank| rank.step.layout() == step)
                 && link
@@ -380,7 +378,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             None
         };
         let head_rank = ranks.last().context("Ergo head rank")?;
-        let (stored, trimmed) = cuteafd_loader::families::ergo::lane::head_planes_for_rows(
+        let (stored, trimmed) = cuteafd_loader_ergo::families::ergo::lane::head_planes_for_rows(
             shape.decode_rows,
             cfg.vocab_size,
             cfg.vocab_size,
@@ -521,8 +519,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
         };
         // A scratch sequence starts at position 0, so it holds at most one
         // rollback step and never more than the served context.
-        let per_slot = (cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize).min(self.shape.context);
-        let page_rows = cuteafd_loader::families::ergo::cache::PAGE_ROWS as usize;
+        let per_slot = (cuteafd_loader_ergo::families::ergo::cache::SWA_RING_STEP as usize).min(self.shape.context);
+        let page_rows = cuteafd_loader_ergo::families::ergo::cache::PAGE_ROWS as usize;
         let started = std::time::Instant::now();
         let mut warmed = Vec::with_capacity(buckets.len());
         for &rows in &buckets {
@@ -2012,7 +2010,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
     fn accept(&mut self, verified: &[Verified<'_, Placement, DraftState, ()>]) -> Result<()> {
         // No data copy at acceptance: appended speculative rows occupy the
         // reserved per-sequence 64-row SWA ring tail and remain invisible past logical len.
-        let step = cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize;
+        let step = cuteafd_loader_ergo::families::ergo::cache::SWA_RING_STEP as usize;
         ensure!(
             verified.iter().all(|v| v.rows.len() <= step),
             "Ergo accept exceeds reserved rollback tail"
@@ -2082,7 +2080,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         let r = self.ranks.last().context("Ergo head rank")?;
         ensure!(stream == r.raw(), "Ergo draft head runs on the head rank stream");
         let (width, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
-        let span = self.shape.decode_rows.min(cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS);
+        let span = self.shape.decode_rows.min(cuteafd_loader_ergo::families::ergo::lane::MAX_DECODE_ROWS);
         let device_id = r.device().id;
         for first in (0..rows).step_by(span) {
             let count = (rows - first).min(span);

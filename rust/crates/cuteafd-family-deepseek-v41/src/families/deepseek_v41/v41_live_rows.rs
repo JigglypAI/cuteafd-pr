@@ -155,8 +155,7 @@ mod tests {
 
     #[test]
     fn ladders_are_the_shared_rungs_clamped_at_the_workspace() {
-        use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-            WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS};
+        use cuteafd_loader_placement::{serving_capacity::decode_graph_buckets::WIDE_ZERO_WASTE_ROW_BUCKETS, serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS};
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(128), WIDE_ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
@@ -382,7 +381,7 @@ mod tests {
     }
 
     /// Admission charges the graph working set of the mode the planner
-    /// resolves (`cuteafd_loader::placement::graph_reserve::v41_buckets`,
+    /// resolves (`cuteafd_loader_placement::placement::graph_reserve::v41_buckets`,
     /// before any library loads); the engine charges the mode this resolver
     /// returns. They agree for every requested mode, graph switch (graphs
     /// off is the zero reserve) and admitted row cap, with every V4.1 twin
@@ -391,7 +390,7 @@ mod tests {
     /// Where `on` refuses to start, planning refuses too.
     #[test]
     fn planned_bucket_mode_agrees_with_the_engine_resolver() {
-        use cuteafd_loader::placement::graph_reserve::{v41_buckets, V41_BUCKET_MAX_ROWS};
+        use cuteafd_loader_placement::{placement::graph_reserve::v41_buckets, placement::graph_reserve::V41_BUCKET_MAX_ROWS};
         assert!(cuteafd_core::V41_VOCAB_ROWS > V41_BUCKET_MAX_ROWS as usize, "the sweep crosses the bucket cap");
         let mut outcomes = std::collections::BTreeSet::new();
         for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {

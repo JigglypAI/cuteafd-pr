@@ -5,7 +5,7 @@
 //! dequantized weights, the contract an EXL3 kernel must meet after decode.
 use super::block::{MixSite, Ops, Routes};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::kimi_k3::{config::KimiK3Config, reference as contract};
+use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiK3Config, families::kimi_k3::reference as contract};
 
 /// `[rows][width]` BF16-valued rows.
 pub type Rows = Vec<Vec<f32>>;
@@ -201,7 +201,7 @@ mod tests {
 
     /// A tiny Kimi geometry: 4 layers, residual block 2, MLA at 1-based 2 and 4.
     fn tiny() -> KimiK3Config {
-        let mut config = cuteafd_loader::plan::testing::kimi_k3_config();
+        let mut config = cuteafd_loader_placement::plan::testing::kimi_k3_config();
         let t = &mut config["text_config"];
         for (key, value) in [("hidden_size", 16), ("intermediate_size", 24), ("num_hidden_layers", 4), ("num_experts", 6),
             ("num_experts_per_token", 2), ("moe_intermediate_size", 8), ("routed_expert_hidden_size", 8),
@@ -233,7 +233,7 @@ mod tests {
         (0..cfg.layers).map(|l| Layer {
             input_norm: rng.vector(h), post_norm: rng.vector(h),
             attention_mix: (rng.vector(h), rng.vector(h)), ffn_mix: (rng.vector(h), rng.vector(h)),
-            mla: (cfg.attention[l] == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).then(|| Mla {
+            mla: (cfg.attention[l] == cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiAttention::Mla).then(|| Mla {
                 q_a: rng.matrix(cfg.q_lora_rank, h), q_a_norm: rng.vector(cfg.q_lora_rank),
                 q_b: rng.matrix(cfg.heads * q_head, cfg.q_lora_rank),
                 kv_a: rng.matrix(cfg.kv_lora_rank + cfg.qk_rope_dim, h), kv_a_norm: rng.vector(cfg.kv_lora_rank),

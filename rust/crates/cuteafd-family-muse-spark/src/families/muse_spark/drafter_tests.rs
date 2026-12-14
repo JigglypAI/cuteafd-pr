@@ -47,13 +47,13 @@ fn drafter_borrows_the_serialized_target_projection_not_its_workspace() {
 /// pass the target-head check (softcap 20, the target's output multiplier).
 #[test]
 fn both_drafters_are_charged_against_the_target_head() {
-    let target = cuteafd_loader::families::muse_spark::MuseSparkConfig::from_hf(
-        &cuteafd_loader::plan::testing::muse_spark_config()).unwrap();
+    let target = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
+        &cuteafd_loader_placement::plan::testing::muse_spark_config()).unwrap();
     for (name, head_dim) in [("radixark.json", 128), ("nvidia.json", 64)] {
         let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-muse-spark").join("src/families/muse_spark/fixtures/drafters").join(name);
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for stored in [target.vocab_size, 202_112] {
-            let drafter = cuteafd_loader::placement::families::muse_spark::drafter_inventory(&target, &config, 16, 16, stored,
+            let drafter = cuteafd_loader_muse_spark::placement::families::muse_spark::drafter_inventory(&target, &config, 16, 16, stored,
                 188, cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!((drafter.head_dim, drafter.block, drafter.sequences), (head_dim, 8, 16), "{name}");
             assert!(drafter.owned > 0 && drafter.scratch > 0, "{name}");

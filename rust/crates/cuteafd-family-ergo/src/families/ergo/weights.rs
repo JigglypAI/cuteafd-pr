@@ -17,15 +17,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::{
-    families::ergo::{
-        core::{self, CoreSplit, NativeLayout},
-        weight_layout::{GlobalLayout, LayerLayout},
-        ErgoConfig,
-    },
-    placement::planner::EmbeddingHome,
-    plan::{checkpoint::ProjectionStorage, Checkpoint},
-};
+use cuteafd_loader_ergo::{families::ergo::core, families::ergo::core::CoreSplit, families::ergo::core::NativeLayout, families::ergo::weight_layout::GlobalLayout, families::ergo::weight_layout::LayerLayout, families::ergo::ErgoConfig};
+use cuteafd_loader_placement::{placement::planner::EmbeddingHome, plan::checkpoint::ProjectionStorage, plan::Checkpoint};
 use std::{collections::BTreeMap, ffi::c_void, ops::Range};
 
 pub enum Projection<'a> {
@@ -173,7 +166,7 @@ fn input_major_records(
             );
             let selected = checkpoint.projection(&layout.stem)?;
             let grid =
-                cuteafd_loader::formats::native_attention::fp8_scale(&selected, &layout.stem)?;
+                cuteafd_loader_placement::formats::native_attention::fp8_scale(&selected, &layout.stem)?;
             plane(source, dtype, 1, 1, values)?;
             plane(
                 &grid.meta.name,
@@ -323,7 +316,7 @@ impl<'a> Mount<'a, '_> {
 
     fn trellis(
         &self,
-        layout: &cuteafd_loader::formats::trellis_core::CoreWeightLayout,
+        layout: &cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout,
     ) -> Result<Projection<'a>> {
         let bands = layout
             .stem

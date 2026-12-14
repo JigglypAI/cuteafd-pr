@@ -1,5 +1,5 @@
 use anyhow::Result;
-use cuteafd_loader::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use super::weight_layout::*;
 
 fn check(layout: &WeightArenaLayout, regions: &[(String, usize)]) {
@@ -48,7 +48,7 @@ fn selected_prefix_retains_earlier_maximum_staging_and_padding() -> Result<()> {
 #[test]
 fn exl3_selected_tp1_tp2_regions_preserve_composite_layers() -> Result<()> {
     use crate::shared::experts::{exl3, layer::ExpertLayer};
-    use cuteafd_loader::plan::testing::{qwen4_config, qwen4_exl3, write_snapshot};
+    use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
     let root = tempfile::tempdir()?;
     let (tensors, _) = qwen4_exl3(2, 4);
     write_snapshot(root.path(), &qwen4_config(2), &tensors, None);
@@ -71,7 +71,7 @@ fn exl3_selected_tp1_tp2_regions_preserve_composite_layers() -> Result<()> {
 
 #[test]
 fn native_final_planes_exclude_raw_scales_and_preserve_vector_tail() -> Result<()> {
-    use cuteafd_loader::push_load::native::NativePlanes;
+    use cuteafd_loader_placement::push_load::native::NativePlanes;
     for nvfp4 in [false, true] {
         for world in [1, 2] {
             for rank in 0..world {
@@ -96,7 +96,7 @@ fn native_final_planes_exclude_raw_scales_and_preserve_vector_tail() -> Result<(
 #[test]
 fn native_plane_receipts_charge_each_rank_backing_once() -> Result<()> {
     use crate::shared::{experts::layer::ResidentPlane, memory::receipts::Inventory};
-    use cuteafd_loader::{placement::planner::{CoordinatorDevices, Lifetime}, push_load::native::NativePlanes};
+    use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, push_load::native::NativePlanes};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.strict_device_free(&library, true)?;
@@ -137,7 +137,7 @@ fn native_plane_receipts_charge_each_rank_backing_once() -> Result<()> {
 fn installed_format_inventory() -> Result<()> {
     use crate::shared::experts::{exl3, layer::ExpertLayer};
     use anyhow::Context;
-    use cuteafd_loader::{formats::fp8_experts::Slicing, push_load::native::NativePlanes};
+    use cuteafd_loader_placement::{formats::fp8_experts::Slicing, push_load::native::NativePlanes};
     use std::path::PathBuf;
     fn snapshot(repo: &str) -> Result<PathBuf> {
         let root = PathBuf::from(std::env::var_os("HF_HOME").unwrap_or_else(|| "/mnt/sparknest/hf-home".into()))
@@ -159,9 +159,9 @@ fn installed_format_inventory() -> Result<()> {
         Ok(())
     }
     // The retired standalone Core-FP8 checkpoint is the MC checkpoint's fp8-compact view.
-    let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
         &pinned_snapshot("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC", "175fb98fab962a07f9ec77d51c0f7505eb0091b6"),
-        cuteafd_loader::plan::checkpoint::CoreView::Fp8Compact)?;
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Fp8Compact)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     for world in [1, 2] {
         let selections = (catalog.routed_experts().first_layer..catalog.routed_experts().layers).map(|layer| if world == 1 {
@@ -176,7 +176,7 @@ fn installed_format_inventory() -> Result<()> {
         let tensors = catalog.fp8().context("package inventory catalog missing")?;
         let layers = (0..catalog.routed_experts().layers).filter(|&layer| tensors.has_layer(layer)).collect::<Vec<_>>();
         for world in [1, 2] {
-            report(&format!("{label}-tp{world}"), cuteafd_loader::serving_capacity::fp8_expert_regions(tensors, &layers, world, 0, Slicing::Padded)?)?;
+            report(&format!("{label}-tp{world}"), cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &layers, world, 0, Slicing::Padded)?)?;
         }
     }
     let root = snapshot("deepseek-ai/DeepSeek-V4.1-Flash-1017")?;

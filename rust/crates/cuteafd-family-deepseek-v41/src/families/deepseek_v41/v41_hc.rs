@@ -35,7 +35,7 @@ impl<'library> HcStorage<'library> {
         standalone: Option<std::rc::Rc<crate::shared::memory::StandaloneStream<'library>>>) -> Result<std::rc::Rc<Self>> {
         ensure!((1..=crate::shared::memory::row_window::MAX_RESERVE_ROWS).contains(&rows), "invalid mHC storage rows {rows}");
         let arena = crate::shared::memory::weight_arena::workspace_arena(library,
-            cuteafd_loader::serving_capacity::v41_workspace::hc(rows)?,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::hc(rows)?,
             cuteafd_core::memory_layout::ArenaTag::workspace("v41/hc"))?;
         let plane = |name| -> Result<_> {
             Ok(DeviceAllocation::from_allocation(arena.view(name, arena.layout().view(name).context("mHC plane")?.bytes())?))
@@ -195,7 +195,7 @@ impl<'weights, 'library> HcSublayer<'weights, 'library> {
 impl HcSublayer<'_, '_> {
     pub fn device_bytes(capacity: usize) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid mHC capacity");
-        Ok(cuteafd_loader::serving_capacity::v41_workspace::hc(capacity)?.bytes())
+        Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::hc(capacity)?.bytes())
     }
     /// Stable BF16 residual [capacity,4,5120] and incoming FP32 pre [capacity,4].
     /// The first stage starts with one-hot [1,0,0,0]; subsequent boundaries receive

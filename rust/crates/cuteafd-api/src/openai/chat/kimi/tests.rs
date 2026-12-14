@@ -88,7 +88,7 @@ fn thinking_disabled_bench_matches_official_segment_tokens_when_present() {
         let built = build(&profile, NativeLimits::default(), &Default::default(), body)
             .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(built.prompt(), case["text"].as_str().unwrap());
-        let ids = cuteafd_loader::encode_tokenizer_text(snapshot, built.prompt(), false).unwrap().token_ids;
+        let ids = cuteafd_loader_io::encode_tokenizer_text(snapshot, built.prompt(), false).unwrap().token_ids;
         let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
         assert_eq!(ids, expected);
         assert_eq!(ids.last(), Some(&163589));

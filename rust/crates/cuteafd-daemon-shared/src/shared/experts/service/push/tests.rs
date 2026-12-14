@@ -1,8 +1,7 @@
 use super::*;
 use anyhow::Context;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader::{plan::testing::{qwen4_config, qwen4_exl3, write_snapshot},
-    push_load::{builder::Builder, proto::{Event, Request}, slot, Listener}};
+use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, push_load::builder::Builder, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::Listener};
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
 #[test]
@@ -278,7 +277,7 @@ fn spark_exl3_ring_to_shared_owner_is_mount_exact_and_drops_before_retry() -> Re
         let client = PushClient::at(socket, Duration::from_secs(10))?;
         let before = fixture.events()?;
         let weights = receive(&library, plan, &checked, &budgets, 1, &client, &mut worker,
-            cuteafd_loader::push_load::Credentials { group: 7, token: 11, rank: 1 })?;
+            cuteafd_loader_placement::push_load::Credentials { group: 7, token: 11, rank: 1 })?;
         server.join().map_err(|_| anyhow::anyhow!("fake SparkNest panicked"))??;
         if fail {
             assert!(weights.is_none());
@@ -433,7 +432,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             0,
             &client,
             &mut worker,
-            cuteafd_loader::push_load::Credentials {
+            cuteafd_loader_placement::push_load::Credentials {
                 group: 42,
                 token: 99,
                 rank: 0,
@@ -709,7 +708,7 @@ Committed_AS:    1000 kB\n"
         0,
         &client,
         &mut worker,
-        cuteafd_loader::push_load::Credentials {
+        cuteafd_loader_placement::push_load::Credentials {
             group: 77,
             token: 88,
             rank: 0,

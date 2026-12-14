@@ -1,35 +1,36 @@
 //! Pre-allocation descriptions shared with MiMo's allocation path. CUDA
 //! manifest queries read shape/scratch metadata before loading any weights.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::mimo_v2::admission::{tensor_bytes, draft_prefix_reservations, prefill_shape, workspace_scratch, draft_reservations_with, draft_rank_reservations_with, DraftReservations, DraftScratch};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::draft_prefix_reservations, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
 
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::mimo_v2::{MimoKvFormats, MimoPrefillOutput, MimoV2Config};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoKvFormats, families::mimo_v2::MimoPrefillOutput, families::mimo_v2::MimoV2Config};
 use cuteafd_core::MimoKvLayout;
 
 /// Exact tensor admission against the measured post-module baseline.
 pub(super) struct Preflight {
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub capacity: cuteafd_core::serving_capacity::ResolvedCapacity,
-    pub graph_layout: cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout,
+    pub graph_layout: cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoGraphLayout,
     pub host_config: Option<cuteafd_hostcache::config::Config>,
     pub local_expert_budget: usize,
-    pub placement: cuteafd_loader::placement::Placement,
+    pub placement: cuteafd_loader_placement::placement::Placement,
     pub expert_directory: Option<std::path::PathBuf>,
-    pub working_set: cuteafd_loader::placement::SparkWorkingSet,
+    pub working_set: cuteafd_loader_placement::placement::SparkWorkingSet,
     pub prefill_rows: usize,
-    pub solved: cuteafd_loader::placement::planner::ResolvedPlan,
+    pub solved: cuteafd_loader_placement::placement::planner::ResolvedPlan,
     pub expert_resident_bytes: [usize; 2],
 }
 
 
 fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize, ranks: usize)
-    -> Result<(Vec<Option<cuteafd_loader::placement::ExpertCost>>, u64, [u64; 2], Option<std::path::PathBuf>)> {
+    -> Result<(Vec<Option<cuteafd_loader_placement::placement::ExpertCost>>, u64, [u64; 2], Option<std::path::PathBuf>)> {
     use crate::shared::experts::fp8::bf16_sibling;
     use crate::shared::experts::rtx::fp8moe::Fp8MoeTp2;
-    use cuteafd_loader::placement::{Bytes2, ExpertCost, families::mimo_v2::{expert_layer_bytes, package_directory, package_manifest}};
-    use cuteafd_loader::formats::fp8_experts::Slicing;
+    use cuteafd_loader_mimo_v2::{placement::families::mimo_v2::expert_layer_bytes, placement::families::mimo_v2::package_directory, placement::families::mimo_v2::package_manifest};
+    use cuteafd_loader_placement::{placement::Bytes2, placement::ExpertCost};
+    use cuteafd_loader_placement::formats::fp8_experts::Slicing;
     if args.skip_experts || args.expert_window.is_some() || opened.cfg.dense.iter().take(layers).all(|&dense| dense) {
         ensure!(ranks == 1 || args.expert_window.is_none(), "MiMo streamed TP1 experts require one RTX");
         return Ok((vec![None; layers], 0, [0; 2], None));
@@ -50,7 +51,7 @@ fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize,
     let zero_local = onboard.layers(routed) == Some(0);
     let metadata = if zero_local { None } else { package_manifest(&directory, None)? };
     if zero_local || (metadata.is_none()
-        && onboard == cuteafd_loader::placement::Onboard::Auto && args.fp8_package.is_none()) {
+        && onboard == cuteafd_loader_placement::placement::Onboard::Auto && args.fp8_package.is_none()) {
         ensure!(args.peers.is_some(), "MiMo zero local experts requires Spark peers");
         let costs = opened.cfg.dense.iter().take(layers).enumerate().map(|(layer, &dense)| -> Result<_> {
             if dense { return Ok(None); }
@@ -64,7 +65,7 @@ fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize,
     let metadata = metadata.context("MiMo local experts need a generated BF16-input package manifest")?;
     let scratch = |path: &std::path::Path| -> Result<u64> {
         let layout = path.file_name().and_then(|name| name.to_str()).context("MiMo package layout")?;
-        cuteafd_loader::placement::inventory::fp8moe_scratch_bytes(&metadata, layout, rows as u64)?
+        cuteafd_loader_placement::placement::inventory::fp8moe_scratch_bytes(&metadata, layout, rows as u64)?
             .context("MiMo expert manifest lacks selected capacity")
     };
     let (workspace, tp2_workspace) = if ranks == 2 {
@@ -92,7 +93,7 @@ fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize,
         let whole = Bytes2 { resident: expert_layer_bytes(&view, 1, 0, Slicing::Padded)?, staging: 0 };
         let half = if ranks == 2 {
             let bytes = |rank| -> Result<_> {
-                let (_, slicing) = cuteafd_loader::placement::families::mimo_v2::exact_package(&directory, &view, 2, rank);
+                let (_, slicing) = cuteafd_loader_mimo_v2::placement::families::mimo_v2::exact_package(&directory, &view, 2, rank);
                 Ok(Bytes2 { resident: expert_layer_bytes(&view, 2, rank, slicing)?, staging: 0 })
             };
             [bytes(0)?, bytes(1)?]
@@ -103,7 +104,7 @@ fn routed_costs(opened: &super::Opened, args: &super::EngineArgs, layers: usize,
     Ok((costs, workspace, tp2_workspace, Some(directory)))
 }
 
-fn resolve_pool_context(capacity: &mut cuteafd_core::serving_capacity::ResolvedCapacity, context: cuteafd_loader::placement::planner::Context, unit_rows: u64) -> Result<()> {
+fn resolve_pool_context(capacity: &mut cuteafd_core::serving_capacity::ResolvedCapacity, context: cuteafd_loader_placement::placement::planner::Context, unit_rows: u64) -> Result<()> {
     capacity.effective_max_context_tokens = crate::shared::context::pool_context("mimo_v2",
         context, usize::try_from(capacity.allocated_gpu_kv_tokens)?)? as u64;
     let sequence_units = capacity.effective_max_context_tokens.div_ceil(unit_rows);
@@ -124,7 +125,8 @@ mod draft_prefix_tests {
     #[test]
     fn planner_marks_equal_admission_at_c4_c16_warm_on_and_off() {
         use clap::Parser;
-        use cuteafd_loader::plan::{plan, layout::LayoutOptions, testing::*, PlanOptions};
+        use cuteafd_loader::{plan::plan, plan::testing::*};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::PlanOptions};
         #[derive(Parser)]
         struct Cli {
             #[command(flatten)]
@@ -138,15 +140,15 @@ mod draft_prefix_tests {
         std::fs::write(dir.path().join("dflash/config.json"),
             r#"{"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128}"#).unwrap();
         let cfg = MimoV2Config::from_hf(&config).unwrap();
-        assert_eq!(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() }.mimo_swa_kv, MimoKvFormats::default().sliding);
+        assert_eq!(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() }.mimo_swa_kv, MimoKvFormats::default().sliding);
         for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
-            let cache = cuteafd_loader::serving_capacity::mimo_cache_geometry(
+            let cache = cuteafd_loader_mimo_v2::serving_capacity::mimo_cache_geometry(
                 &cfg, cfg.layers, 1, MimoKvFormats::legacy(MimoKvLayout::I8, sliding), 0).unwrap();
             let target: u64 = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum();
             for mimo_draft_kv in [cuteafd_core::WindowedPlaneKvLayout::Bf16,
                 cuteafd_core::WindowedPlaneKvLayout::Fp8,
                 cuteafd_core::WindowedPlaneKvLayout::I8] {
-                let draft = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, mimo_draft_kv).unwrap();
+                let draft = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, mimo_draft_kv).unwrap();
                 for concurrency in [4, 16] {
                     for enabled in [false, true] {
                         // Include a budget-tight case to catch the concurrency floor and
@@ -157,7 +159,7 @@ mod draft_prefix_tests {
                             let slots = mark_slots(&cli.prefix, concurrency, 64,
                                 aggregate_mark_bytes(target, draft, enabled).unwrap() as usize).unwrap() as u64;
                             let layout = plan(dir.path(), &PlanOptions {
-                                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
+                                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                                     concurrency: concurrency as u64, mimo_prefix_draft: enabled, mimo_draft_kv,
                                     mimo_swa_kv: sliding.into(),
                                     mimo_prefix_mark_bytes: mib << 20, host_cache_bytes: Some(0), ..Default::default()
@@ -201,7 +203,7 @@ mod draft_prefix_tests {
     #[test]
     fn shared_sampler_contract_matches_allocator() {
         for vocab in [64, 152576, 153600] {
-            assert_eq!(cuteafd_loader::families::mimo_v2::admission::sampling_wave_bytes(64, vocab),
+            assert_eq!(cuteafd_loader_mimo_v2::families::mimo_v2::admission::sampling_wave_bytes(64, vocab),
                 crate::shared::sampler::TargetSamplingWave::device_bytes(64, vocab));
         }
     }
@@ -218,7 +220,7 @@ mod draft_prefix_tests {
         assert!(draft_prefix_reservations(false, target, draft + 8, 42, 18).unwrap().is_empty());
         let enabled = draft_prefix_reservations(true, target, draft + 8, 42, 18).unwrap();
         let (expected_target, expected_draft) =
-            cuteafd_loader::families::mimo_v2::admission::mimo_mark_arena_split(target, draft + 8, 42)
+            cuteafd_loader_mimo_v2::families::mimo_v2::admission::mimo_mark_arena_split(target, draft + 8, 42)
                 .unwrap();
         assert_eq!(enabled[0].bytes, expected_draft);
         assert_eq!(
@@ -243,8 +245,8 @@ mod draft_prefix_tests {
 }
 
 pub(super) fn resolved_prefill_shape(spark_ranks: usize, rows: usize, waves: usize)
-    -> Result<cuteafd_loader::serving_capacity::PrefillShape> {
-    use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillLimits, PrefillOverrides};
+    -> Result<cuteafd_loader_placement::serving_capacity::PrefillShape> {
+    use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillLimits, serving_capacity::prefill_waves::PrefillOverrides};
     Ok(prefill_shape(spark_ranks, PrefillLimits::default(), PrefillOverrides {
         unit_rows: (rows > 0).then_some(rows as u64),
         waves: (waves > 0).then_some(waves as u64), ..Default::default()
@@ -263,7 +265,7 @@ pub(super) fn preflight(
     serving: Option<(&crate::shared::prefix::PrefixArgs, usize)>,
     prefill_output: MimoPrefillOutput,
     prefix_draft: bool,
-    serving_context: cuteafd_loader::placement::planner::Context,
+    serving_context: cuteafd_loader_placement::placement::planner::Context,
 ) -> Result<Preflight> {
     preflight_shape(opened, args, programs, split_device, bind_live, serving,
         prefill_output, prefix_draft, serving_context)
@@ -278,15 +280,14 @@ fn preflight_shape(
     serving: Option<(&crate::shared::prefix::PrefixArgs, usize)>,
     prefill_output: MimoPrefillOutput,
     prefix_draft: bool,
-    serving_context: cuteafd_loader::placement::planner::Context,
+    serving_context: cuteafd_loader_placement::placement::planner::Context,
 ) -> Result<Preflight> {
     use cuteafd_core::serving_capacity::DeviceMemory;
     use cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE;
-    use cuteafd_loader::families::mimo_v2::capacity::{
-        mimo_capacity_profiles, MimoCapacityOptions, MimoRankRuntime,
-    };
-    use cuteafd_loader::families::mimo_v2::resident::MimoResidentOptions;
-    use cuteafd_loader::serving_capacity::{checkpoint_context_limit, mimo_cache_geometry_for};
+    use cuteafd_loader_mimo_v2::{families::mimo_v2::capacity::mimo_capacity_profiles, families::mimo_v2::capacity::MimoCapacityOptions, families::mimo_v2::capacity::MimoRankRuntime};
+    use cuteafd_loader_mimo_v2::families::mimo_v2::resident::MimoResidentOptions;
+    use cuteafd_loader_mimo_v2::serving_capacity::mimo_cache_geometry_for;
+    use cuteafd_loader_placement::serving_capacity::checkpoint_context_limit;
 
     let cfg = &opened.cfg;
     let library = &opened.library;
@@ -416,9 +417,9 @@ fn preflight_shape(
             family, "*", &pending_programs)?;
         let code = MemoryReservation { name: "runtime.loaded_code".into(), bytes: pending };
         let mut additional = vec![code.clone()];
-        let mut resident_weights = cuteafd_loader::placement::ResidentWeights::default();
+        let mut resident_weights = cuteafd_loader_placement::placement::ResidentWeights::default();
         let mut weight_arenas = Vec::new();
-        additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
+        additional.extend(cuteafd_loader_mimo_v2::families::mimo_v2::admission::transport_reservations(
             cfg, ranks, rank, args.prefill_rows, transport_lanes, 0, cuteafd_core::spark_reply::requested().prefill(false),
             args.decode_capacity()?)?);
         // Only modules and the already-attached peer are live before drafter
@@ -426,11 +427,11 @@ fn preflight_shape(
         // workspaces are constructed later and do not consume this phase.
         post_kv_loading_additional.push(additional.clone());
         if rank == 0 {
-            additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
+            additional.extend(cuteafd_loader_mimo_v2::families::mimo_v2::admission::transport_reservations(
                 cfg, 1, 0, args.prefill_rows, transport_lanes, spark_ranks, cuteafd_core::spark_reply::requested().prefill(false),
                 args.decode_capacity()?)?);
             if serving.is_some() {
-                additional.extend(cuteafd_loader::families::mimo_v2::admission::sampling_reservations(cfg.vocab_size, args.decode_capacity()?)?);
+                additional.extend(cuteafd_loader_mimo_v2::families::mimo_v2::admission::sampling_reservations(cfg.vocab_size, args.decode_capacity()?)?);
             }
             if backend == ExpertBackend::Local && args.expert_window.is_some() {
                 let (reservations, weights) = local_expert_reservations(opened, args, layers)?;
@@ -460,7 +461,7 @@ fn preflight_shape(
                 additional.extend(reservations.steady);
                 weight_arenas.push(reservations.arena);
                 let local = draft.for_tp(if args.tp2_dflash { 2 } else { 1 })?;
-                let mark = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
+                let mark = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                     local.layers as u64, local.kv_heads as u64, local.head_dim as u64, args.draft_kv_cache)?;
                 additional.extend(draft_prefix_reservations(
                     prefix_draft,
@@ -499,7 +500,7 @@ fn preflight_shape(
         let mut selected_runtime = runtime.clone();
         for (rank, costs) in selected_runtime.iter_mut().enumerate() {
             costs.additional.retain(|cost| !cost.name.starts_with("transport."));
-            costs.additional.extend(cuteafd_loader::families::mimo_v2::admission::transport_reservations(
+            costs.additional.extend(cuteafd_loader_mimo_v2::families::mimo_v2::admission::transport_reservations(
                 cfg, ranks, rank, args.prefill_rows, lanes, selected_spark_ranks, cuteafd_core::spark_reply::requested().prefill(false),
                 args.decode_capacity()?)?);
             costs.workspaces = workspace_options(cfg, args, programs, ranks, rank, lanes,
@@ -512,7 +513,7 @@ fn preflight_shape(
         MimoResidentOptions {
             layers,
             coordinator_ranks: ranks,
-            checkpoint_tp: cuteafd_loader::families::mimo_v2::checkpoint_tp(&args.snapshot)?,
+            checkpoint_tp: cuteafd_loader_mimo_v2::families::mimo_v2::checkpoint_tp(&args.snapshot)?,
             native_mtp_layers: args.mtp,
             gpu_embedding: args.token_io.embed_placement
                 .context("MiMo embedding placement must resolve before admission")?
@@ -535,18 +536,18 @@ fn preflight_shape(
     let spark_profiles = profiles_for(spark_ranks)?;
     let no_spark_profiles = if spark_ranks == 0 { spark_profiles.clone() } else { profiles_for(0)? };
     let mut resident_weights = spark_profiles.resident_weights.clone();
-    cuteafd_loader::placement::families::mimo_v2::add_local_media_weights(&mut resident_weights,
+    cuteafd_loader_mimo_v2::placement::families::mimo_v2::add_local_media_weights(&mut resident_weights,
         &devices, args.planner_media_weights, crate::shared::memory::budget::resident_weight_limit())?;
-    use cuteafd_loader::placement::families::mimo_v2::admission::{self as contract, ProductionInput};
-    use cuteafd_loader::placement::planner::{Baseline, EmbeddingHome, Operation, Phase, PrefillShape};
+    use cuteafd_loader_mimo_v2::{placement::families::mimo_v2::admission as contract, placement::families::mimo_v2::admission::ProductionInput};
+    use cuteafd_loader_placement::{placement::planner::Baseline, placement::planner::EmbeddingHome, placement::planner::Operation, placement::planner::Phase, placement::planner::PrefillShape};
     let cards = memory.iter().map(|sample| sample.total_bytes).collect::<Vec<_>>();
-    let mut facts = cuteafd_loader::placement::PoolFacts::new(serving_context, Some(args.pool_tokens as u64), spark_profiles.steady.pool_unit_rows);
+    let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(serving_context, Some(args.pool_tokens as u64), spark_profiles.steady.pool_unit_rows);
     facts.memory = spark_profiles.steady.devices.iter().zip(&cards).map(|(rank, &available_bytes)|
-        cuteafd_loader::placement::PoolMemory { available_bytes, bytes_per_unit: rank.pool_unit_bytes }).collect();
-    let pool = cuteafd_loader::placement::prepare_pool(facts)?;
+        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.pool_unit_bytes }).collect();
+    let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     let policy = pool.capacity_policy(u32::try_from(concurrency)?);
     let report = reservation_report(&spark_profiles.steady, &memory, policy)?;
-    let intake_probe_bytes = cuteafd_loader::families::mimo_v2::admission::spark_intake_probe_bytes(
+    let intake_probe_bytes = cuteafd_loader_mimo_v2::families::mimo_v2::admission::spark_intake_probe_bytes(
         spark_ranks > 0, std::env::var("CUTEAFD_SPARK_INTAKE").ok().as_deref())?;
     let prefill = PrefillShape {
         rows: args.prefill_rows.max(64) as u64,
@@ -567,11 +568,11 @@ fn preflight_shape(
         memory.iter().map(|sample| Baseline::Sampled {
             free: sample.baseline_free_bytes, phase: Phase::Load,
             source: "measured post-module free memory".into() }).collect(),
-        cuteafd_loader::formats::mapped_preload::host_memory_before_process()?,
-        cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.as_deref().unwrap_or("").split(',').filter(|peer| !peer.is_empty()).map(str::to_owned).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0), spark_ranks)?;
-    let spark_bytes = cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
+        cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?,
+        cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&args.peers.as_deref().unwrap_or("").split(',').filter(|peer| !peer.is_empty()).map(str::to_owned).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0), spark_ranks)?;
+    let spark_bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
         &args.peers.as_deref().unwrap_or("").split(',').filter(|peer| !peer.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
-    cuteafd_loader::plan::layout::LayoutOptions { spark_rank_bytes: spark_bytes, ..Default::default() }
+    cuteafd_loader_plan::plan::layout::LayoutOptions { spark_rank_bytes: spark_bytes, ..Default::default() }
         .apply_spark_capacities(&mut budgets);
     let request = contract::production_request(
         serving_context, (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
@@ -583,7 +584,7 @@ fn preflight_shape(
         startup_probe_bytes: intake_probe_bytes,
         expert_usage: args.expert_usage_enabled()?,
         blas_head: crate::shared::target_head::TargetHead::configured().blas_head(
-            opened.weight_formats.head == cuteafd_loader::families::mimo_v2::projection::MimoProjectionRepresentation::Bf16),
+            opened.weight_formats.head == cuteafd_loader_mimo_v2::families::mimo_v2::projection::MimoProjectionRepresentation::Bf16),
         draft_head: args.draft.is_some(),
         cfg, layers, kv, mtp_stages: args.mtp, context: args.max_context as u64,
         pool, prefill, prefill_span_rows: super::engine::prefill_span_rows(args.prefill_span_rows, args.prefill_rows)?,
@@ -620,7 +621,7 @@ fn preflight_shape(
     let intake_probe_bytes = if working.spark_ranks > 0 { intake_probe_bytes } else { 0 };
     tracing::info!(phases = %serde_json::to_string(&admitted.solved.phases)?,
         "MiMo admitted phase ledger before allocations");
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "mimo_v2");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "mimo_v2");
     {
         use sha2::{Digest, Sha256};
         let hash = |path: &std::path::Path| -> Result<String> {
@@ -700,7 +701,7 @@ fn reservation_report(
             .total_bytes
             .checked_sub(sample.baseline_free_bytes)
             .context("invalid physical GPU memory sample")?;
-        let minimum_free = cuteafd_loader::placement::families::mimo_v2::admission::device_headroom();
+        let minimum_free = cuteafd_loader_mimo_v2::placement::families::mimo_v2::admission::device_headroom();
         let budget = sample.total_bytes.saturating_sub(minimum_free).saturating_sub(non_engine);
         let mut fixed = std::collections::BTreeMap::<&str, u64>::new();
         for cost in &costs.reservations {
@@ -765,11 +766,11 @@ enum ExpertBackend {
 /// preflight charges and startup's bucket binding reads
 /// ([`super::EngineArgs::binds_live_twins`]).
 pub(super) fn graph_layout(cfg: &MimoV2Config, args: &super::EngineArgs, ranks: usize)
-    -> Result<cuteafd_loader::families::mimo_v2::decode_graph::MimoGraphLayout> {
+    -> Result<cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::MimoGraphLayout> {
     let layers = args.layers.unwrap_or(cfg.layers).min(cfg.layers);
     let routed_layers = cfg.dense.iter().take(layers).filter(|&&dense| !dense).count();
     let backend = expert_backend(routed_layers, args.skip_experts, args.local_experts, args.peers.is_some());
-    Ok(cuteafd_loader::families::mimo_v2::decode_graph::graph_layout_for(
+    Ok(cuteafd_loader_mimo_v2::families::mimo_v2::decode_graph::graph_layout_for(
         cfg,
         ranks,
         backend == ExpertBackend::Spark,
@@ -808,18 +809,18 @@ fn workspace_options(
 ) -> Result<
     Vec<(
         String,
-        cuteafd_loader::families::mimo_v2::MimoWorkspaceOptions,
+        cuteafd_loader_mimo_v2::families::mimo_v2::MimoWorkspaceOptions,
     )>,
 > {
     let _ = head_workspace_bytes;
-    cuteafd_loader::families::mimo_v2::admission::workspace_options(cfg, ranks, rank,
+    cuteafd_loader_mimo_v2::families::mimo_v2::admission::workspace_options(cfg, ranks, rank,
         args.prefill_rows, args.max_context, transport_lanes, spark, args.expert_input.into(), args.kv_formats(), args.mtp,
         prefill_output, fp8_output, args.decode_capacity()?,
         |name| Ok(programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0)))
 }
 
 fn local_package_manifest(directory: &std::path::Path) -> Result<serde_json::Value> {
-    cuteafd_loader::placement::families::mimo_v2::package_manifest(directory, None)?
+    cuteafd_loader_mimo_v2::placement::families::mimo_v2::package_manifest(directory, None)?
         .with_context(|| format!("MiMo local package {} needs manifest.json in its package root", directory.display()))
 }
 
@@ -827,9 +828,9 @@ fn local_expert_reservations(
     opened: &super::Opened,
     args: &super::EngineArgs,
     layers: usize,
-) -> Result<(Vec<MemoryReservation>, cuteafd_loader::placement::ResidentWeights)> {
+) -> Result<(Vec<MemoryReservation>, cuteafd_loader_placement::placement::ResidentWeights)> {
     use cuteafd_ffi::fp8_moe::{Fp8MoeMetadata, Fp8MoeWeights};
-    use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+    use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
     let count = opened
         .cfg
         .dense
@@ -884,22 +885,22 @@ fn local_expert_reservations(
             bytes: {
                 let manifest = local_package_manifest(&directory)?;
                 let capacity = super::engine::expert_capacity(args.prefill_rows, args.decode_capacity()?);
-                let bytes = cuteafd_loader::placement::inventory::fp8moe_scratch_bytes(&manifest, "tp1", capacity as u64)?
+                let bytes = cuteafd_loader_placement::placement::inventory::fp8moe_scratch_bytes(&manifest, "tp1", capacity as u64)?
                     .context("MiMo local package lacks tp1 scratch at selected capacity")?;
                 ensure!(bytes == metadata.scratch_for(capacity)?.max(256) as u64,
                     "MiMo local package JSON/native scratch contracts disagree");
                 bytes
             },
         },
-    ], cuteafd_loader::placement::ResidentWeights(weights)))
+    ], cuteafd_loader_placement::placement::ResidentWeights(weights)))
 }
 
 pub(super) fn draft_reservations(
     library: &cuteafd_ffi::NativeLibrary,
     directory: &std::path::Path,
     cfg: &super::dflash::DflashConfig,
-    mode: cuteafd_loader::families::mimo_v2::draft_representation::MimoDraftRepresentation,
-    capacity: cuteafd_loader::families::mimo_v2::draft_representation::MimoDraftCapacity,
+    mode: cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::MimoDraftRepresentation,
+    capacity: cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::MimoDraftCapacity,
 ) -> Result<DraftReservations> {
     draft_rank_reservations(library, directory, cfg, mode, capacity, 0, 1)
 }
@@ -908,12 +909,12 @@ pub(super) fn draft_rank_reservations(
     library: &cuteafd_ffi::NativeLibrary,
     directory: &std::path::Path,
     cfg: &super::dflash::DflashConfig,
-    mode: cuteafd_loader::families::mimo_v2::draft_representation::MimoDraftRepresentation,
-    capacity: cuteafd_loader::families::mimo_v2::draft_representation::MimoDraftCapacity,
+    mode: cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::MimoDraftRepresentation,
+    capacity: cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::MimoDraftCapacity,
     rank: usize,
     ranks: usize,
 ) -> Result<DraftReservations> {
-    let headers = cuteafd_loader::read_safetensors_metadata(
+    let headers = cuteafd_loader_io::read_safetensors_metadata(
         &directory.join("dflash_draft_model.safetensors"),
     )?;
     draft_rank_reservations_with(cfg, &headers, mode, capacity, rank, ranks, |shape| match shape {
@@ -985,7 +986,7 @@ mod tests {
 
     #[test]
     fn explicit_prefill_pins_match_shared_planner_without_fallback() {
-        use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillLimits, PrefillOverrides};
+        use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillLimits, serving_capacity::prefill_waves::PrefillOverrides};
         for ranks in [0, 2, 6] { for (rows, waves) in [(0, 0), (1024, 0), (4096, 2), (2752, 3), (2048, 4), (4096, 3)] {
             let runtime = super::resolved_prefill_shape(ranks, rows, waves);
             let planner = prefill_shape(ranks, PrefillLimits::default(), PrefillOverrides {
@@ -1012,8 +1013,8 @@ mod tests {
     }
 
     use super::*;
-    use cuteafd_loader::families::mimo_v2::admission::workspace_shapes;
-    use cuteafd_loader::families::mimo_v2::decode_graph::MimoDecodeCapacity::{self, M64, M128};
+    use cuteafd_loader_mimo_v2::families::mimo_v2::admission::workspace_shapes;
+    use cuteafd_loader_mimo_v2::{families::mimo_v2::decode_graph::MimoDecodeCapacity, families::mimo_v2::decode_graph::MimoDecodeCapacity::M64, families::mimo_v2::decode_graph::MimoDecodeCapacity::M128};
 
     #[test]
     fn kv_max_widens_extent_without_inflating_reservation_floor_or_displacing_onboarding() -> Result<()> {
@@ -1021,16 +1022,16 @@ mod tests {
         use cuteafd_core::serving_capacity::*;
 
         let dir = tempfile::tempdir()?;
-        cuteafd_loader::plan::testing::write_snapshot(dir.path(),
-            &cuteafd_loader::plan::testing::mimo_flash_config(),
-            &cuteafd_loader::plan::testing::mimo_flash_tensors(), None);
+        cuteafd_loader_placement::plan::testing::write_snapshot(dir.path(),
+            &cuteafd_loader_placement::plan::testing::mimo_flash_config(),
+            &cuteafd_loader_placement::plan::testing::mimo_flash_tensors(), None);
         let input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(dir.path())?;
-        let options = cuteafd_loader::plan::PlanOptions {
-            placement: cuteafd_loader::plan::ExpertPlacement::Sparks { ranks: 4 },
-            layout: Some(cuteafd_loader::plan::layout::LayoutOptions {
+        let options = cuteafd_loader_plan::plan::PlanOptions {
+            placement: cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 },
+            layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions {
                 rtx_bytes: vec![96 << 30], context_tokens: 65_536,
                 host_cache_bytes: Some(0), glm5_drafter_disabled: true,
-                host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                 ..Default::default()
             }), ..Default::default()
         };
@@ -1038,7 +1039,7 @@ mod tests {
             .scoped(|| input.plan(&options))?;
         let grow = MemoryPolicy { kv_max: Some(100_000_000), ..Default::default() };
         grow.scoped(|| -> Result<()> {
-            let pool = cuteafd_loader::placement::prepare_pool(cuteafd_loader::plan::testing::pool_facts(
+            let pool = cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::plan::testing::pool_facts(
                 &[96 << 30], 65_536, Some(0), 64, &[64 * 1024])).unwrap();
             assert_eq!(pool.maximum_tokens(), 100_000_000.min((96 << 30) / 1024));
             let policy = pool.capacity_policy(16);
@@ -1060,7 +1061,7 @@ mod tests {
             assert!(baseline.fits && grown.fits, "{:?}", grown.hints);
             assert_eq!(grown.onboard_layers, baseline.onboard_layers);
             assert!(grown.memory_layout.unwrap().pool_tokens > baseline.memory_layout.unwrap().pool_tokens);
-            let explicit = cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(65_536, Some(1 << 20), 64)).unwrap();
+            let explicit = cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(65_536, Some(1 << 20), 64)).unwrap();
             assert_eq!(explicit.capacity_policy(16).pool_tokens, Some(1 << 20));
             Ok(())
         })
@@ -1079,8 +1080,8 @@ mod tests {
         let memory = [DeviceMemory { device: 0, total_bytes: 2000000, baseline_free_bytes: 2000000 }];
         let mut capacity = resolve_capacity(policy, &profile, &memory).unwrap();
         assert_eq!(capacity.active_max_context_sequences, 0);
-        assert!(resolve_pool_context(&mut capacity.clone(), cuteafd_loader::placement::planner::Context::pinned(1 << 20), 64).is_err());
-        resolve_pool_context(&mut capacity, cuteafd_loader::placement::planner::Context::automatic(1 << 20), 64).unwrap();
+        assert!(resolve_pool_context(&mut capacity.clone(), cuteafd_loader_placement::placement::planner::Context::pinned(1 << 20), 64).is_err());
+        resolve_pool_context(&mut capacity, cuteafd_loader_placement::placement::planner::Context::automatic(1 << 20), 64).unwrap();
         assert_eq!(capacity.effective_max_context_tokens, 962560);
         assert_eq!(capacity.active_max_context_sequences, 1);
     }
@@ -1177,7 +1178,7 @@ mod tests {
 
     fn draft_fixture() -> (
         super::super::dflash::DflashConfig,
-        Vec<cuteafd_loader::SafetensorsTensorMetadata>,
+        Vec<cuteafd_loader_io::SafetensorsTensorMetadata>,
     ) {
         use cuteafd_core::DType;
         let cfg = super::super::dflash::DflashConfig {
@@ -1216,7 +1217,7 @@ mod tests {
             ("layers.0.mlp.down_proj.weight", vec![128, 128]),
         ]
         .into_iter()
-        .map(|(name, shape)| cuteafd_loader::SafetensorsTensorMetadata {
+        .map(|(name, shape)| cuteafd_loader_io::SafetensorsTensorMetadata {
             name: name.into(),
             dtype: DType::Bf16,
             byte_offset: 0,
@@ -1229,9 +1230,7 @@ mod tests {
 
     #[test]
     fn draft_profile_distinguishes_context_slots_from_batch_workspace() {
-        use cuteafd_loader::families::mimo_v2::draft_representation::{
-            MimoDraftCapacity, MimoDraftRepresentation,
-        };
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
         let (cfg, headers) = draft_fixture();
         let capacity = MimoDraftCapacity::new(20, 16, cfg.block).unwrap();
         let mode = MimoDraftRepresentation::Fp8Only;
@@ -1281,7 +1280,7 @@ mod tests {
 
     #[test]
     fn tp2_draft_admission_validates_full_sources_and_charges_local_owners() {
-        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity, MimoDraftRepresentation, mimo_draft_mark_bytes}};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation, families::mimo_v2::draft_representation::mimo_draft_mark_bytes};
         use cuteafd_core::GqaPlaneKvLayout;
         let (mut cfg, mut headers) = draft_fixture();
         cfg.heads = 4;
@@ -1332,9 +1331,9 @@ mod tests {
                 assert_eq!(local.resident_weights.0, local.arena.layout.bytes() as u64);
                 assert_eq!(local.arena.layout.payload_bytes() as u64,
                     cfg.for_tp(2).unwrap().runtime_layout(mode, capacity).unwrap().weights.resident_bytes().unwrap());
-                assert_eq!(local.arena.lifetime, cuteafd_loader::placement::planner::Lifetime {
-                    first: cuteafd_loader::placement::planner::Phase::DraftLoad,
-                    last: cuteafd_loader::placement::planner::Phase::Growth,
+                assert_eq!(local.arena.lifetime, cuteafd_loader_placement::placement::planner::Lifetime {
+                    first: cuteafd_loader_placement::placement::planner::Phase::DraftLoad,
+                    last: cuteafd_loader_placement::placement::planner::Phase::Growth,
                 });
                 assert!(local.packing.iter().all(|owner| !owner.name.contains("ring") && !owner.name.contains("workspace")));
                 let whole_mark = mimo_draft_mark_bytes(1, 2, 128, kv.into()).unwrap();
@@ -1351,7 +1350,7 @@ mod tests {
 
     #[test]
     fn compact_draft_rings_preserve_every_other_reservation() {
-        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity, MimoDraftRepresentation}};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
         use cuteafd_core::GqaPlaneKvLayout;
         let (cfg, headers) = draft_fixture();
         for mode in [MimoDraftRepresentation::Bf16Only, MimoDraftRepresentation::Fp8Only] {
@@ -1369,7 +1368,7 @@ mod tests {
                     // The slack follows the ring widths, so only its shape is shared.
                     for (reservations, bytes) in [(&bf16, a.bytes), (&fp8, b.bytes)] {
                         assert_eq!(bytes,
-                            cuteafd_loader::placement::planner::independent_backing_slack(
+                            cuteafd_loader_placement::placement::planner::independent_backing_slack(
                                 reservations.steady[..index].iter().map(|cost| cost.bytes)).unwrap());
                     }
                 } else {
@@ -1383,9 +1382,7 @@ mod tests {
 
     #[test]
     fn unsupported_draft_source_fails_before_native_workspace_queries() {
-        use cuteafd_loader::families::mimo_v2::draft_representation::{
-            MimoDraftCapacity, MimoDraftRepresentation,
-        };
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
         let (cfg, mut headers) = draft_fixture();
         headers
             .iter_mut()
@@ -1407,9 +1404,7 @@ mod tests {
 
     #[test]
     fn bf16_draft_profile_does_not_query_or_charge_fp8_programs() {
-        use cuteafd_loader::families::mimo_v2::draft_representation::{
-            MimoDraftCapacity, MimoDraftRepresentation,
-        };
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
         let (cfg, headers) = draft_fixture();
         let capacity = MimoDraftCapacity::new(20, 16, cfg.block).unwrap();
         let reservations = draft_reservations_with(
@@ -1445,7 +1440,7 @@ mod tests {
 
     #[test]
     fn lead_reserves_unsplit_mtp_programs_and_peer_only_its_share() {
-        let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
+        let cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_pro_config()).unwrap();
         let mut lead = Vec::new();
         let bytes = workspace_scratch(&cfg, 2, 0, true, M64, MimoKvFormats::default(), false, |name| {
             lead.push(name.to_string());
@@ -1477,7 +1472,7 @@ mod tests {
 
     #[test]
     fn selected_swa_format_queries_target_and_unsplit_mtp_programs() {
-        let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
+        let cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_pro_config()).unwrap();
         for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
             for (rank, decode) in [(0, true), (0, false), (1, true), (1, false)] {
                 let mut queried = Vec::new();
@@ -1501,7 +1496,7 @@ mod tests {
     #[test]
     fn missing_selected_native_program_fails_before_workspace_allocation() {
         let cfg =
-            MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
+            MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_flash_config()).unwrap();
         let error = workspace_scratch(&cfg, 1, 0, true, M64, MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), false, |name| {
             if name == "mimo_full_attention_decode_m64" {
                 anyhow::bail!("missing {name}")
@@ -1514,7 +1509,7 @@ mod tests {
     }
     #[test]
     fn selected_fp8_output_reserves_each_rank_family_scratch_and_requires_export() {
-        let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
+        let cfg = MimoV2Config::from_hf(&cuteafd_loader_placement::plan::testing::mimo_pro_config()).unwrap();
         let mut queried = Vec::new();
         let bytes = workspace_scratch(&cfg, 2, 0, false, M64, MimoKvFormats::default(), true, |name| {
             queried.push(name.to_owned());

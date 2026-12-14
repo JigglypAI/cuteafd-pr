@@ -1,10 +1,7 @@
 //! OpenAI audio extraction and bounded source memo. This does not enable a capability.
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cuteafd_loader::media::{
-    audio::{self, AudioDecodeLimits, AudioFormat, PreparedAudio},
-    EncoderId,
-};
+use cuteafd_loader_io::{media::audio, media::audio::AudioDecodeLimits, media::audio::AudioFormat, media::audio::PreparedAudio, media::EncoderId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -294,14 +291,14 @@ mod tests {
         // Transformers at 62d7ebd7 + SHA-checked MiMoOmniProcessor (audio_reference.py
         // SOURCES["vllm"]): one second of zero PCM -> mel [101,128], seven LM rows.
         assert_eq!(rendered, "<|im_start|>user\nbefore<|mimo_audio_start|><|audio_pad|><|mimo_audio_end|>after<|im_end|><|im_start|>assistant\n<think></think>");
-        let tokenizer = cuteafd_loader::LoadedTokenizer::from_snapshot(snapshot).unwrap();
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot).unwrap();
         let tokens = tokenizer.encode_text(&rendered, false).unwrap();
         assert_eq!(tokens.token_ids, &[151644,872,198,14801,151673,151669,151674,10694,151645,151644,77091,198,151667,151668]);
         let preparer = AudioPreparer::new(EncoderId([1;32]), Arc::new(tokio::sync::Semaphore::new(1)));
         let prepared = preparer.prepare(&[AudioSource {data:&owned[0].0,format:owned[0].1}]).unwrap();
         let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json")).unwrap()).unwrap();
         let clips = prepared.clips.iter().map(|clip| clip.as_ref().clone()).collect::<Vec<_>>();
-        let expanded = cuteafd_loader::media::SpanExpander::expand_media(&config, 152064,
+        let expanded = cuteafd_loader_io::media::SpanExpander::expand_media(&config, 152064,
             &tokens.token_ids, &[], &clips, 100).unwrap();
         assert_eq!(expanded.tokens, [151644,872,198,14801,151673,151669,151669,151669,151669,151669,151669,151669,151674,10694,151645,151644,77091,198,151667,151668]);
         assert_eq!(expanded.media.len(), 1);

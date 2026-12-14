@@ -4,13 +4,14 @@
 //! drives this exact path with fake samples.
 use super::EngineArgs;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::families::deepseek_v4::DeepseekV4Config;
-use cuteafd_loader::placement::{families::deepseek_v4 as v4, planner::Pin, Baseline, Onboard};
+use cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config;
+use cuteafd_loader_deepseek::placement::families::deepseek_v4 as v4;
+use cuteafd_loader_placement::{placement::planner::Pin, placement::Baseline, placement::Onboard};
 
 pub struct Inputs<'a> {
     pub sms: Vec<u32>,
     pub cfg: &'a DeepseekV4Config,
-    pub catalog: &'a cuteafd_loader::OfficialV41Catalog,
+    pub catalog: &'a cuteafd_loader_placement::OfficialV41Catalog,
     pub manifest: &'a serde_json::Value,
     /// `dsv4f` / `dsv4p`.
     pub family: &'a str,
@@ -44,16 +45,16 @@ pub struct Inputs<'a> {
 #[cfg(test)]
 mod spark_tests {
 
-    fn planned(family: &str, backend: cuteafd_loader::plan::spark_executions::SparkBackend, decode: Option<u32>,
+    fn planned(family: &str, backend: cuteafd_loader_plan::plan::spark_executions::SparkBackend, decode: Option<u32>,
         unit: u64, waves: u64) -> cuteafd_core::SparkExecutions {
-        let options = cuteafd_loader::plan::layout::LayoutOptions { prefill_unit_rows: Some(unit),
+        let options = cuteafd_loader_plan::plan::layout::LayoutOptions { prefill_unit_rows: Some(unit),
             prefill_waves: waves, ..Default::default() };
-        cuteafd_loader::plan::layout::planned_spark_executions(family, backend, decode, &options).unwrap()
+        cuteafd_loader_plan::plan::layout::planned_spark_executions(family, backend, decode, &options).unwrap()
     }
 
     #[test]
     fn planner_and_serve_admit_identical_spark_owners() -> anyhow::Result<()> {
-        use cuteafd_loader::plan::spark_executions::SparkBackend;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         for backend in [SparkBackend::Fp8, SparkBackend::Native, SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)] {
             for decode in [64usize, 128] {
                 for (waves, unit) in [(1usize, 4096usize), (2, 4096), (3, 2752), (4, 2048)] {
@@ -67,12 +68,12 @@ mod spark_tests {
 
     #[test]
     fn provenance_names_the_admitted_layout_and_graph_arena() {
-        let sample = cuteafd_loader::placement::RuntimeSample { device: 0, total_bytes: 96 << 30,
+        let sample = cuteafd_loader_placement::placement::RuntimeSample { device: 0, total_bytes: 96 << 30,
             free_bytes: 80 << 30, context_bytes: 0, module_bytes: 0, sms: 188,
             arch: "sm_120".into(), driver: "test".into() };
         let provenance = super::Provenance { layout: "snapshot/x; context/1048576".into(),
             native_sha256: "native".into(), programs_sha256: "programs".into(), gpus: vec![sample],
-            spark_world: 2, onboard_layers: vec![vec![0, 1]], prefill: cuteafd_loader::placement::planner::PrefillShape {
+            spark_world: 2, onboard_layers: vec![vec![0, 1]], prefill: cuteafd_loader_placement::placement::planner::PrefillShape {
                 rows: 2752, waves: 3 }, graph_reserves: vec![1 << 20, 2 << 20], graph_bootstraps: vec![1 << 19, 1 << 19] };
         let value = provenance.value();
         assert_eq!(value["schema_version"], 1);
@@ -106,7 +107,7 @@ mod spark_tests {
 
     #[test]
     fn v4_spark_endpoints_match_the_decode_and_prefill_links() -> anyhow::Result<()> {
-        use cuteafd_loader::plan::spark_executions::SparkBackend;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         for (decode_rows, compiled) in [(16, 16), (64, 80), (80, 80), (128, 128)] {
             let model = super::spark_model(SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), decode_rows, 2752, 3)?;
             model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_FLASH)?;
@@ -129,11 +130,11 @@ mod spark_tests {
     }
 }
 
-pub fn spark_model(backend: cuteafd_loader::plan::spark_executions::SparkBackend,
+pub fn spark_model(backend: cuteafd_loader_plan::plan::spark_executions::SparkBackend,
     decode_rows: usize, unit_rows: usize, waves: usize) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
     let handoff = backend.decode_handoff_rows(u32::try_from(decode_rows)?);
-    let executions = cuteafd_loader::plan::spark_executions::admit_family("deepseek_v4", &backend.exports(),
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("deepseek_v4", &backend.exports(),
         Some(handoff), unit_rows as u64, waves as u64)?;
     let endpoints = vec![
         SparkEndpoint { ring_depth: None, capacity: handoff, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
@@ -147,7 +148,7 @@ pub fn spark_model(backend: cuteafd_loader::plan::spark_executions::SparkBackend
 /// Admission already charged it with every pinned table and host owner.
 pub fn host_config(prefix: Option<&crate::shared::prefix::PrefixArgs>,
     layout: cuteafd_engine::prefix::FamilyLayout, max_context: usize, sequences: usize,
-    admitted: cuteafd_loader::placement::planner::serving::HostPrefixOwners)
+    admitted: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners)
     -> Result<Option<cuteafd_hostcache::config::Config>> {
     let (Some(prefix), true) = (prefix, admitted.quota_bytes > 0) else { return Ok(None) };
     let mut exact = prefix.clone();
@@ -185,12 +186,12 @@ impl GraphCache {
 /// One admission: what was placed, what it charged, and the decisions
 /// `/v1/stats` reconciliation cites.
 pub struct Admission {
-    pub placement: cuteafd_loader::placement::Placement,
-    pub host_prefix: cuteafd_loader::placement::planner::serving::HostPrefixOwners,
+    pub placement: cuteafd_loader_placement::placement::Placement,
+    pub host_prefix: cuteafd_loader_placement::placement::planner::serving::HostPrefixOwners,
     pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
     pub graphs: GraphCache,
-    pub solved: cuteafd_loader::placement::planner::ResolvedPlan,
-    pub decisions: cuteafd_loader::placement::planner::Decisions,
+    pub solved: cuteafd_loader_placement::placement::planner::ResolvedPlan,
+    pub decisions: cuteafd_loader_placement::placement::planner::Decisions,
 }
 
 /// Admit one placement from these inputs: one solve over every device and
@@ -202,7 +203,7 @@ pub fn admit(inputs: &v4::V4Inputs) -> Result<Admission> {
     for note in prepared.prefix().notes(inputs.max_context, inputs.sequences) { tracing::info!("{note}"); }
     let request = v4::production_request(inputs);
     let admitted = prepared.admit(request).map_err(anyhow::Error::msg)?;
-    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "deepseek_v4");
+    cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "deepseek_v4");
     tracing::info!(solve_us = admitted.solve_us, admissions = 1,
         "V4 admission prepare + solve/execution (excludes checkpoint inventory)");
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
@@ -225,10 +226,10 @@ pub struct Provenance {
     pub layout: String,
     pub native_sha256: String,
     pub programs_sha256: String,
-    pub gpus: Vec<cuteafd_loader::placement::RuntimeSample>,
+    pub gpus: Vec<cuteafd_loader_placement::placement::RuntimeSample>,
     pub spark_world: usize,
     pub onboard_layers: Vec<Vec<usize>>,
-    pub prefill: cuteafd_loader::placement::planner::PrefillShape,
+    pub prefill: cuteafd_loader_placement::placement::planner::PrefillShape,
     pub graph_reserves: Vec<u64>,
     pub graph_bootstraps: Vec<u64>,
 }
@@ -257,7 +258,7 @@ impl Provenance {
 /// The family facts serve-dsv4 admits: the same inputs `plan --layout` builds.
 pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
     let gpus = inputs.gpus.len();
-    let weights = cuteafd_loader::families::deepseek_v4::resident::WeightInventory::from_headers(
+    let weights = cuteafd_loader_deepseek::families::deepseek_v4::resident::WeightInventory::from_headers(
         inputs.cfg, gpus, args.dspark, args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
         inputs.catalog.tensors().iter().map(|t| &t.metadata))?;
     let mut baselines = inputs.gpus.clone();
@@ -285,19 +286,19 @@ pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
     ensure!(inputs.prefill_rows as u64 == prefill,
         "V4 runtime unit rows {} disagree with admitted shape {prefill}", inputs.prefill_rows);
     let context = v4::manifest_context(inputs.manifest, inputs.family, inputs.cfg.n_heads, decode);
-    let attention = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
+    let attention = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     let resolved = attention.unwrap_or(if gpus == 2 && context.is_some() {
-        cuteafd_loader::placement::AttentionPlacement::Context
-    } else { cuteafd_loader::placement::AttentionPlacement::Heads });
-    let host_marks = v4::host_marks_enabled(gpus, resolved != cuteafd_loader::placement::AttentionPlacement::Heads,
+        cuteafd_loader_placement::placement::AttentionPlacement::Context
+    } else { cuteafd_loader_placement::placement::AttentionPlacement::Heads });
+    let host_marks = v4::host_marks_enabled(gpus, resolved != cuteafd_loader_placement::placement::AttentionPlacement::Heads,
         inputs.prefix.is_some_and(|p| p.host_cache_bytes.enabled()));
     let mark_slots = v4::mark_slots(&cache_cfg, gpus, prefill, inputs.cache_stages, args.max_sequences as u64,
         inputs.prefix.map_or(0, |p| p.prefix_cache_entries) as u64,
         (inputs.prefix.map_or(0, |p| p.prefix_cache_mark_mib) as u64) << 20, host_marks)?;
-    let scratch = cuteafd_loader::serving_capacity::deepseek_v4_workspace_scratch(
+    let scratch = cuteafd_loader_deepseek::serving_capacity::deepseek_v4_workspace_scratch(
         inputs.manifest, inputs.family, gpus == 2, prefill, decode)?;
-    let workspace = cuteafd_loader::serving_capacity::deepseek_v4_workspace_geometry(&cache_cfg, prefill, decode,
-        cuteafd_loader::serving_capacity::compiled_c128_width(inputs.manifest, inputs.family)? * 128, gpus, shape.waves, scratch)?;
+    let workspace = cuteafd_loader_deepseek::serving_capacity::deepseek_v4_workspace_geometry(&cache_cfg, prefill, decode,
+        cuteafd_loader_deepseek::serving_capacity::compiled_c128_width(inputs.manifest, inputs.family)? * 128, gpus, shape.waves, scratch)?;
     let onboard = args.onboard(inputs.catalog.routed_experts().routed_layers());
     let stages = if args.dspark && !args.skip_routed_experts { inputs.cache_stages } else { 0 };
     let routed = *inputs.catalog.routed_experts();
@@ -326,13 +327,13 @@ pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
         }
     } else { (Vec::new(), [0; 2]) };
     let spark_ranks = if args.skip_routed_experts { 0 } else { args.peers.split(',').filter(|p| !p.is_empty()).count() };
-    let spark_decode_rows = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(inputs.catalog)?
+    let spark_decode_rows = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(inputs.catalog)?
         .decode_handoff_rows(u32::try_from(decode)?) as u64;
     Ok(v4::V4Inputs { target_pool: None,
         decode_graphs: args.decode_graphs, decode_graph_buckets: args.decode_graph_buckets.into(),
         bucket_census_programs: v4::bucket_census_programs(inputs.catalog, args.attention_precision, inputs.sms.iter().copied()),
         expert_usage: args.expert_usage_enabled()?,
-        resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), serving_context: cuteafd_loader::placement::planner::Context::resolve(inputs.max_context as u64, (args.max_context > 0).then_some(args.max_context as u64)), cfg: cache_cfg, weights, cache_stages: inputs.cache_stages,
+        resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_format: cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false), serving_context: cuteafd_loader_placement::placement::planner::Context::resolve(inputs.max_context as u64, (args.max_context > 0).then_some(args.max_context as u64)), cfg: cache_cfg, weights, cache_stages: inputs.cache_stages,
         gpus: baselines, spark_ranks,
         sequences: args.max_sequences as u64, prefill_rows: prefill, prefill_waves: shape.waves, decode_rows: decode,
         spark_decode_rows,
@@ -345,7 +346,7 @@ pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
         pending_code: inputs.pending_code.clone(),
         context, attention, extra: Vec::new(), physical_bytes: inputs.physical.clone(),
         host: Some(v4::V4Host { total: inputs.host_memory.0, available: inputs.host_memory.1,
-            headroom: cuteafd_loader::placement::reserve::host(inputs.host_memory.0, inputs.prefix.map_or(cuteafd_loader::placement::reserve::DEFAULT_HOST_FLOOR, |p| p.host_cache_headroom_bytes)),
+            headroom: cuteafd_loader_placement::placement::reserve::host(inputs.host_memory.0, inputs.prefix.map_or(cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, |p| p.host_cache_headroom_bytes)),
             cache_bytes: match inputs.prefix.map(|p| p.host_cache_bytes) {
                 Some(crate::shared::prefix::budget::HostBudget::Auto) => None,
                 Some(crate::shared::prefix::budget::HostBudget::Bytes(bytes)) => Some(bytes),
@@ -355,5 +356,5 @@ pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
             span_rows: shape.span_rows,
             embedding_bytes: if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host {
                 inputs.catalog.tensor("embed.weight")?.metadata.byte_length } else { 0 },
-            c128_width: cuteafd_loader::serving_capacity::compiled_c128_width(inputs.manifest, inputs.family)? }) })
+            c128_width: cuteafd_loader_deepseek::serving_capacity::compiled_c128_width(inputs.manifest, inputs.family)? }) })
 }

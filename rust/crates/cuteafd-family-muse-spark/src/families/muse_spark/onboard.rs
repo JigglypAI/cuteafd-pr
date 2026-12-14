@@ -21,8 +21,8 @@ use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader::families::muse_spark::MuseSparkConfig;
-use cuteafd_loader::placement::Placement;
+use cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig;
+use cuteafd_loader_placement::placement::Placement;
 
 /// One GPU's onboarded expert state.
 pub struct OnboardedExperts<'a> {
@@ -78,7 +78,7 @@ pub fn push_plan(cfg: &MuseSparkConfig, placement: &Placement, gpus: usize,
 /// pre-weight sample (one entry per device, `None` when nothing was preloaded).
 #[allow(clippy::too_many_arguments)]
 pub fn load<'a>(devices: &[Device<'a>], streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], cfg: &MuseSparkConfig,
-    catalog: &cuteafd_loader::OfficialV41Catalog, package: &std::path::Path, placement: &Placement,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog, package: &std::path::Path, placement: &Placement,
     layers: Vec<usize>, unit_rows: usize,
     modules: Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>,
     pushed: Option<Vec<crate::shared::experts::rtx::push::PushedExperts<'a>>>) -> Result<Vec<OnboardedExperts<'a>>> {
