@@ -755,6 +755,7 @@ mod tests {
             reserve: vec![cuteafd_core::memory_policy::ReserveComponent {
                 name: "graph reserve".into(), bytes: 212 << 20 }] };
         use crate::shared::memory_report::reconcile;
+        let _publications = reconcile::test_remote_arena_lock();
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": provenance, "device.rtx0": owners }));
         reconcile::capture("ready");

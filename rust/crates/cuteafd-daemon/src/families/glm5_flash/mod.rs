@@ -1812,6 +1812,7 @@ mod reconciliation_tests {
         let prefill = cuteafd_loader::placement::planner::PrefillShape { rows: 4096, waves: 1 };
         let value = reconciliation_provenance(&manifest, &native, "layout/test".into(),
             &[sample(0), sample(1)], 2, &[vec![0, 1], vec![2, 3]], &prefill)?;
+        let _publications = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": value }));
         let inputs = cuteafd_ffi::memory_ledger::fault::inputs();

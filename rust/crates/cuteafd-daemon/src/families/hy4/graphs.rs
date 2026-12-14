@@ -826,7 +826,9 @@ mod tests {
             assert!(!policies.iter().any(|p| p.bytes > 0), "configure_graphs disables graphs_enabled and EventCycles");
             for (rank, policy) in policies.iter().enumerate() {
                 let mut bank: GraphBank<Key, ()> = GraphBank::with_family("hy4");
-                let device = -2560 - (gpus as i32) * 10 - rank as i32;
+                // Synthetic ordinals share one process-wide registry with parallel tests: keep
+                // clear of the fixed -2540..=-2589 ordinals the other Hy4 graph tests attach.
+                let device = -2500 - (gpus as i32) * 10 - rank as i32;
                 bank.attach_device_for_test(device, policy.bytes, Site {
                     name: "hy4.section",
                     cycle: Cycle::Decode,

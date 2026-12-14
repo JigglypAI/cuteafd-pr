@@ -755,7 +755,8 @@ mod tests {
         let error = parse(&["--attention-precision", "fp8"])?.validate_cpu().unwrap_err();
         assert!(format!("{error:#}").contains("LFM3 has no FP8 attention tier"), "{error:#}");
         let mut exact = parse(&["--prefill-packing", "exact"])?;
-        exact.validate_cpu()?;
+        // Captured: parallel tests read the process-wide resolved settings.
+        cuteafd_bench::context::capture_resolved(|| exact.validate_cpu()).0?;
         assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
         Ok(())
     }
@@ -934,7 +935,9 @@ mod tests {
             let crate::cli::Commands::ServeLfm3(mut args) = cli.command else {
                 anyhow::bail!("serve-lfm3 command was not parsed");
             };
-            let (devices, formats, prefill, decode_rows, attention) = args.validate_cpu()?;
+            // Captured: parallel tests read the process-wide resolved settings.
+            let (devices, formats, prefill, decode_rows, attention) =
+                cuteafd_bench::context::capture_resolved(|| args.validate_cpu()).0?;
             assert_eq!(devices, if tp2 { vec![0, 1] } else { vec![0] });
             assert_eq!(formats, KvFormats::default());
             assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));

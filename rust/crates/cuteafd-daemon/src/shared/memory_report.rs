@@ -372,6 +372,8 @@ mod budget_tests {
 
     #[test]
     fn readiness_forwarding_keeps_snapshot_and_emits_both_ready_outputs() {
+        // `log("ready")` publishes the inventory and the reconciliation records.
+        let _publications = reconcile::test_remote_arena_lock();
         use std::sync::{Arc, Mutex};
         #[derive(Clone)] struct Output(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Output {
@@ -440,6 +442,7 @@ mod budget_tests {
     /// plain 64-row family's 64.
     #[tokio::test]
     async fn stats_carry_the_published_kv_geometry_of_bms_and_plain_families() {
+        let _publications = reconcile::test_remote_arena_lock();
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let ernie = cuteafd_loader::families::ernie55_flash::kv::UNIT_TOKENS;

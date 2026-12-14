@@ -81,6 +81,7 @@ mod spark_tests {
         assert_eq!(value["onboard_layers"][0], serde_json::json!([0, 1]));
         assert_eq!(value["graph_reserve_bytes"], serde_json::json!([1 << 20, 2 << 20]));
         assert_eq!(value["graph_bootstrap_bytes"], serde_json::json!([1 << 19, 1 << 19]));
+        let _publications = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         provenance.register();
         let registered = cuteafd_ffi::memory_ledger::fault::inputs();
         assert_eq!(registered["memory_reconciliation_provenance"]["layout"], "snapshot/x; context/1048576");
