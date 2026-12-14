@@ -79,7 +79,13 @@ impl LiteralTokens {
     }
 
     pub fn new(tokens: impl IntoIterator<Item = String>) -> Self {
-        let mut tokens: Vec<_> = tokens.into_iter().filter(|token| !token.is_empty()).collect();
+        // Whitespace-only added tokens (such as Ergo's `\n` and `\t` runs)
+        // carry no control structure; shielding them both breaks JSON escaping
+        // and splits tab runs (`\t\t` -> two single tabs) in ordinary text.
+        let mut tokens: Vec<_> = tokens
+            .into_iter()
+            .filter(|token| !token.is_empty() && !token.chars().all(char::is_whitespace))
+            .collect();
         // The recipe's protocol placeholder is not in the checkpoint vocabulary.
         tokens.push("<｜image｜>".into());
         tokens.sort();
