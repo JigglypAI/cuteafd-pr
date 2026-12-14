@@ -511,7 +511,8 @@ mod draft_storage_tests {
         }
         // A budget below the lane's members refuses rather than silently widening.
         let mut narrow = args(&["--decode-rows", "8"]);
-        assert!(serve::resolve_serving_capacity(&mut narrow, 16, false).is_err());
+        assert!(cuteafd_bench::context::capture_resolved(||
+            serve::resolve_serving_capacity(&mut narrow, 16, false)).0.is_err());
         // Startup records the budget on the engine; the serve loop schedules within it.
         assert!(include_str!("mod.rs").contains(concat!("engine.set_decode_budget(", "args.decode_budget()?)?;")));
         let serve = include_str!("serve.rs");

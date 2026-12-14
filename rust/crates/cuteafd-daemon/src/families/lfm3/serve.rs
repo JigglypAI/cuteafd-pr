@@ -755,7 +755,8 @@ mod tests {
         let error = parse(&["--attention-precision", "fp8"])?.validate_cpu().unwrap_err();
         assert!(format!("{error:#}").contains("LFM3 has no FP8 attention tier"), "{error:#}");
         let mut exact = parse(&["--prefill-packing", "exact"])?;
-        exact.validate_cpu()?;
+        // Captured: parallel tests read the process-wide resolved settings.
+        cuteafd_bench::context::capture_resolved(|| exact.validate_cpu()).0?;
         assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
         Ok(())
     }
