@@ -622,7 +622,8 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     /// Probe scoring rows are prefill-shaped teacher-forced rows.
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], _pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
-        self.verify_eager(sequences, false, cuteafd_transport::ExpertV2SourceKind::Prefill)
+        // Scored decode steps take the wire of a plain live step (#838).
+        self.verify_eager(sequences, false, verify_kind(false))
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
@@ -868,6 +869,16 @@ mod tests {
         assert!(step_media([(Some(&cold), 2, 1)]).is_err());
         assert!(step_media([(None, usize::MAX, 1)]).is_err());
         Ok(())
+    }
+
+    /// #838: scored decode steps were sent as prefill waves, in the prefill reply format.
+    #[test]
+    fn decode_scoring_takes_the_plain_decode_wave_and_prefill_scoring_the_prefill_wave() {
+        assert_eq!(verify_kind(false), cuteafd_transport::ExpertV2SourceKind::Decode);
+        let score = include_str!("backend.rs").split_once("    fn score_device(").unwrap().1
+            .split_once("    fn verify_bucket_rows(").unwrap().0;
+        assert!(score.contains("self.verify_eager(sequences, false, verify_kind(false))") && !score.contains("Prefill"));
+        assert!(include_str!("prefill.rs").contains("let wave = WaveStep { segments, kind: cuteafd_transport::ExpertV2SourceKind::Prefill };"));
     }
 
     /// The shared scheduler's decode round, on the host: a step of an anchor
