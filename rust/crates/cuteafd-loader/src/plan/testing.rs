@@ -1184,7 +1184,7 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
             // FITQ t2p5 (#631, width key 25) declares 2.5 over its 40-int16 tile.
             let bits_per_weight = if *bits == crate::formats::exl3_storage::FITQ_T2P5 {
                 json!(crate::formats::exl3_storage::bits_per_weight(*bits))
-            } else { json!(bits) };
+            } else if crate::formats::exl3_storage::fitq_q(*bits) { json!(bits % 10) } else { json!(bits) };
             let mut entry = json!({"quant_format": "exl3", "bits_per_weight": bits_per_weight, "stored_tensors": {
                 format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16,
                     crate::formats::exl3_storage::trellis_width(*bits)]},
@@ -2166,15 +2166,18 @@ pub fn write_mc_snapshot(dir: &Path, config: &Value, tensors: &[Tensor],
 pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>) {
-    write_mc_views(dir, config, tensors, target, mtp, &[], &[]);
+    write_mc_views(dir, config, tensors, target, mtp, &[], &[], None);
 }
 
 // The drafter experts in #718 change both their names and their packing across
 // views. They cannot be represented by the one-to-one dense-core conversion.
+/// `routed_q`: the FITQ Q width key (#796) the routed experts store, whose tiles the headers
+/// read as t2 / t3; their storage entries name it.
+#[allow(clippy::too_many_arguments)]
 fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>,
-    native_draft: &[Tensor], compact_draft: &[Tensor]) {
+    native_draft: &[Tensor], compact_draft: &[Tensor], routed_q: Option<usize>) {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
@@ -2238,10 +2241,13 @@ fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
         // The width key of each trellis: 16 x K, or FITQ t2p5's 40 (key 25, #631).
-        let key = |width: usize| if width == crate::formats::exl3_storage::trellis_width(crate::formats::exl3_storage::FITQ_T2P5)
-            && codebook == "fitq" { crate::formats::exl3_storage::FITQ_T2P5 } else { width / 16 };
+        let key = |stem: &str, width: usize| if width == crate::formats::exl3_storage::trellis_width(crate::formats::exl3_storage::FITQ_T2P5)
+            && codebook == "fitq" { crate::formats::exl3_storage::FITQ_T2P5 }
+            else if let Some(q) = routed_q.filter(|&q| crate::formats::exl3_storage::trellis_width(q) == width
+                && crate::formats::exl3_contract::routed(stem)) { q }
+            else { width / 16 };
         let projections = active().filter_map(|(name, _, shape)| name.strip_suffix(".trellis")
-            .map(|stem| (stem.to_owned(), key(shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
+            .map(|stem| (stem.to_owned(), key(stem, shape[2]), shape[0]*16, shape[1]*16))).collect::<Vec<_>>();
         let mut cfg = config.clone();
         let mut compact = exl3_compact(4);
         if let Some(source) = config.get("quantization_config").and_then(Value::as_object) {
@@ -2681,10 +2687,10 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let excerpt: Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))
         .expect("qwen4_moe FP8 excerpt fixture");
     config["vision_config"] = excerpt["vision_config"].clone();
-    // FITQ t2p5 (width key 25, #631) declares its 2.5 bits per weight.
+    // FITQ t2p5 (width key 25, #631) declares its 2.5 bits per weight, a FITQ Q code (#796) its K.
     let declared = if bits == crate::formats::exl3_storage::FITQ_T2P5 {
         json!(crate::formats::exl3_storage::bits_per_weight(bits))
-    } else { json!(bits) };
+    } else if crate::formats::exl3_storage::fitq_q(bits) { json!(bits % 10) } else { json!(bits) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
         "codebook": codebook});
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
@@ -2840,7 +2846,8 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
+    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft,
+        crate::formats::exl3_storage::fitq_q(bits).then_some(bits));
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(super::checkpoint::mc::MC_MANIFEST);

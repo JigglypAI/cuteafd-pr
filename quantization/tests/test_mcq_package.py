@@ -415,6 +415,29 @@ def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle
     assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
 
 
+@pytest.mark.parametrize("name,bits,code", [("fitq", 2, "fitq_q3k2"), ("fitq", 3, "fitq_q3k3"),
+                                             ("fitq", 2.5, "fitq_t2p5"), ("fitqq2", 2, "fitq_q2k2"),
+                                             ("fitqq2", 3, "fitq_q2k3")])
+def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(name, bits, code):
+    """The FITQ Q codes share the t2 / t3 tile widths (#796): the engine oracle decodes the code
+    the codebook writes at that width (FITQp's Q3, the fitqq2 codebook's Q2), bit for bit with the
+    pinned fork's decode, never the SyAv code a width lookup would pick."""
+    import numpy as np
+    codebook = encode.fork.codebook(name)
+    reference = verify.engine_reference(codebook)
+    assert type(reference).__name__ == "FitqReference" and reference.code(bits).name == code
+    raw = np.random.default_rng(int(10 * bits)).integers(0, 256, int(8 * 32 * bits), dtype=np.uint8).tobytes()
+    expected = reference.decode_tiles(raw, bits)
+    assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
+    actual = verify.plugin_tiles(codebook, raw, bits, "cpu")
+    assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    if isinstance(bits, int):
+        syav = reference.oracle.format_weight(
+            reference.oracle.tile_matrix(reference.oracle.decode_codes(raw, f"fitq_t{bits}")),
+            torch.ones((), dtype=torch.float32), f"fitq_t{bits}").numpy()
+        assert not np.array_equal(syav, expected)
+
+
 def test_golden_decode_compares_in_the_reference_dtype(reference, snapshot):
     """A reference that declares FP32 values refuses a plugin that returns F16, even with equal values."""
     _, _, output, _ = reference

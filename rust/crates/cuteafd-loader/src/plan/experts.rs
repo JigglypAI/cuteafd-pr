@@ -383,9 +383,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    // Qwen4 MoE MC MCG/MUL1 K2 and FITQ t2p5/t3 packages have Spark exports but no Spark layouts
-    // yet (#630, #631); the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take the even worlds below.
-    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq") {
+    // Qwen4 MoE MC MCG/MUL1 K2/K3, FITQ t2p5/t3 and FITQ Q packages have Spark exports but no Spark
+    // layouts yet (#630, #631, #796); the K4 packages (#614) and FITQ SyAv K2/K3 (#726) take the even
+    // worlds below.
+    if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1" | "exl3-k2p53-fitq"
+        | "exl3-k23q3-fitq" | "exl3-k23q2-fitq") {
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
@@ -1047,9 +1049,10 @@ mod tests {
         for wrong in ["qwen4moe:exl3-k34", "qwen4moe:exl3-k4", "qwen4moe:exl3-k45-fitq"] {
             assert!(matches!(spark_recipe(wrong, 512, 2), Err(SparkRecipeRefusal::UnknownPackage(_))), "{wrong}");
         }
-        // MCG/MUL1 K2 and FITQ t2p5 have no Spark layouts yet (#630, #631): refused by name at
-        // every world.
-        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k2p53-fitq"] {
+        // MCG/MUL1 K2/K3, FITQ t2p5 and the FITQ Q pairs have no Spark layouts yet (#630, #631,
+        // #796): refused by name at every world.
+        for k23 in ["qwen4moe:exl3-k23", "qwen4moe:exl3-k23-mul1", "qwen4moe:exl3-k2p53-fitq",
+            "qwen4moe:exl3-k23q3-fitq", "qwen4moe:exl3-k23q2-fitq"] {
             assert!(spark_worlds(k23, 512).is_empty(), "{k23}");
             for world in [1, 2, 4] {
                 assert!(matches!(spark_recipe(k23, 512, world), Err(SparkRecipeRefusal::Qwen4MoeK23Spark { .. })),

@@ -40,6 +40,11 @@ def quantize_config_for_view(quantization_config, **metadata):
     return dict(metadata, **deepcopy(quantization_config))
 
 
+# The codebooks that write the MC-FITQ layout (one ``.fitq`` marker holding the
+# code id, plus ``fitq_srow``): FITQp and the Q2 codebook. One engine feature,
+# ``exl3-codebook-fitq``, reads them all.
+FITQ_CODEBOOKS = ('fitq', 'fitqq2')
+
 # Extra per-module tensors the MC format defines beyond trellis/suh/svh and the
 # marker: suffix -> (dtype, shape) from (inputs, stored outputs, bits). FITQ's
 # fitq_srow is one F16 rotated-basis scale per stored output feature.
@@ -54,12 +59,13 @@ def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include,
     previous = config['quantization_config']
     declaration = dict(quant_method='exl3', format='exl3', checkpoint_format='exl3',
                        bits=bits, per_module_metadata=previous['per_module_metadata'])
-    if codebook not in (*CODEBOOK_MULTIPLIERS, 'fitq'):
+    if codebook not in (*CODEBOOK_MULTIPLIERS, *FITQ_CODEBOOKS):
         raise ValueError('unknown GPTQModel MC codebook')
-    # FITQ markers hold each module's code id, so FITQ declares no multiplier;
-    # each FITQ storage entry names its code (fitq_t2, fitq_t2p5, fitq_t3, fitq_t4,
-    # fitq_t6, fitq_plain8), and ``bits`` may be the non-integer t2p5 rate 2.5.
-    if codebook == 'fitq':
+    # FITQ markers hold each module's code id, so the FITQ codebooks declare no
+    # multiplier; each FITQ storage entry names its code (FITQp: fitq_q3k2,
+    # fitq_t2p5, fitq_q3k3, fitq_t4, fitq_t6, fitq_plain8; fitqq2: fitq_q2k2,
+    # fitq_q2k3), and ``bits`` may be the non-integer t2p5 rate 2.5.
+    if codebook in FITQ_CODEBOOKS:
         declaration.update(codebook=codebook)
     elif codebook != 'mcg':
         declaration.update(codebook=codebook, codebook_multiplier=CODEBOOK_MULTIPLIERS[codebook])

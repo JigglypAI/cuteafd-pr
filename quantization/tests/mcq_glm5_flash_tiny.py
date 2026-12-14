@@ -216,6 +216,7 @@ class Codebook:
 
     def __init__(self, name):
         self.name = name
+        self.marker_suffix = None if name == "3inst" else name
         if name == "fitq" and not type(self).extra_suffixes:
             self.extra_suffixes = ("fitq_srow",)
 

@@ -24,6 +24,9 @@ import _pinned_sparkinfer
 # in the tier order [25, 3]; its tiles are 40 int16, never 16 x 25.
 FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
+# FITQ Q codes (#796): width keys 1000 + 10v + K (their .fitq marker), the Q3 pair (FITQp at K2 / K3)
+# or the Q2 pair, in K order; their tiles are 16 x K int16 (the t2 / t3 widths).
+FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
 
 
 def write_bridge(output: Path, manifest: dict) -> None:
@@ -378,11 +381,17 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # resident per-expert weights (no compact, wire-input or row-address form). SyAv
     # warp-specialized and A8 prefill need #629; t2p5 runs the cooperative kernel only.
     t2p5 = codebook == "fitq" and list(bits) == FITQ_SYAV_T2P5_BITS
+    fitq_q = codebook == "fitq" and list(bits) in FITQ_Q_BITS
     if codebook == "fitq":
         _pinned_sparkinfer.require_routed_fitq()
-        if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5) or compact_weights or wire_input:
-            raise ValueError("FITQ routed experts export K4/K6, K2/K3 or t2p5/K3 (bits 25 3) tiers over "
-                             "resident BF16-input weights (no compact or wire-input form)")
+        if (sorted(bits) not in ([4, 6], [2, 3]) and not t2p5 and not fitq_q) or compact_weights or wire_input:
+            raise ValueError("FITQ routed experts export K4/K6, K2/K3, t2p5/K3 (bits 25 3) or Q (bits 1032 1033, "
+                             "1022 1023) tiers over resident BF16-input weights (no compact or wire-input form)")
+        if fitq_q:
+            _pinned_sparkinfer.require_routed_fitq_q()
+            if warp_specialized or activations != "a16" or row_addresses:
+                raise ValueError("FITQ Q routed experts export the cooperative A16 kernel only "
+                                 "(no warp-specialized, A8 or row-address form)")
         if sorted(bits) == [2, 3]:
             if row_addresses:
                 raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")
@@ -408,7 +417,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                          'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or (not t2p5 and any(b not in range(2, 7) for b in bits)):
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (t2p5 or fitq_q)
+                                                         and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
     # geometry vocabulary: _projection_mixed_tile_config()/the compile path reject a

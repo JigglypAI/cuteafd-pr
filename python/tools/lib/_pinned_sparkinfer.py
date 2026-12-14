@@ -256,6 +256,22 @@ def require_routed_fitq_t2p5(source: Path = SOURCE, revision: str = REVISION) ->
         )
 
 
+def supports_routed_fitq_q(source: Path = SOURCE) -> bool:
+    """True when the verified SparkInfer tree decodes the FITQ Q codes (q2k2 / q2k3 / q3k2 / q3k3, width keys
+    1000 + 10v + K) on the cooperative mixed Trellis kernel."""
+    codebooks = source / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+    return codebooks.is_file() and any(line.startswith("FITQ_Q_WIDTHS = ")
+                                       for line in codebooks.read_text(encoding="utf-8").splitlines())
+
+
+def require_routed_fitq_q(source: Path = SOURCE, revision: str = REVISION) -> None:
+    if not supports_routed_fitq_q(source):
+        raise ValueError(
+            "EXL3 routed-expert FITQ Q codes (tiers 1032/1033 or 1022/1023) require a newer SparkInfer pin "
+            f"(current revision {revision} has no FITQ_Q_WIDTHS)"
+        )
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

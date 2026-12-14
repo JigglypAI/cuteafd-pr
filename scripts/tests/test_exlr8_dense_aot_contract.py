@@ -997,12 +997,19 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def scopes(codebook, sparks, bits=4):
-        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC'
+    def scopes(codebook, sparks, bits=4, codes=None):
+        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC' + (f'-{codes[0]}' if codes else '')
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True, exist_ok=True)
         (snap / 'config.json').write_text(json.dumps(
             {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits}}))
+        if codes is not None:
+            # quantize_config.json names each routed module's storage code (FITQ Q codes, #796).
+            (snap / 'quantize_config.json').write_text(json.dumps({'tensor_storage': {
+                f'model.language_model.layers.1.mlp.experts.{expert}.down_proj': {'codebook': code}
+                for expert, code in enumerate(codes)} | {
+                'mtp.layers.0.mlp.experts.0.down_proj': {'codebook': 'fitq_t4'},
+                'model.language_model.layers.1.self_attn.q_proj': {'codebook': 'fitq_t6'}}}))
         markers = ('trellis', codebook) + (('fitq_srow',) if codebook == 'fitq' else ())
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
             {'weight_map': {f'{routed}.{suffix}': 's1.safetensors' for suffix in markers}}))
@@ -1034,9 +1041,23 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         assert local['CUTEAFD_WIP_EXPERT_FAMILIES'] == '' and local['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == ''
         with pytest.raises(ValueError, match='no Spark layout yet'):
             scopes(codebook, 2, bits)
-    for codebook in ('mcg', 'mul1'):
-        with pytest.raises(ValueError, match='FITQ only'):
-            scopes(codebook, 0, 3)
+    # Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4), RTX only.
+    for codebook, package in (('mcg', 'qwen4moe:exl3-k23'), ('mul1', 'qwen4moe:exl3-k23-mul1')):
+        assert scopes(codebook, 0, 3)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package
+        with pytest.raises(ValueError, match='no Spark layout yet'):
+            scopes(codebook, 2, 3)
+    # FITQ Q storage codes (#796) select their Q pair at K2 and K3; SyAv codes keep k23-fitq.
+    for bits, codes, package in ((2, ('fitq_q3k2',), 'qwen4moe:exl3-k23q3-fitq'),
+                                 (3, ('fitq_q3k3', 'fitq_q3k2'), 'qwen4moe:exl3-k23q3-fitq'),
+                                 (3, ('fitq_q2k3',), 'qwen4moe:exl3-k23q2-fitq'),
+                                 (3, ('fitq_t3', 'fitq_t2'), 'qwen4moe:exl3-k23-fitq')):
+        local = scopes('fitq', 0, bits, codes)
+        assert local['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == package, codes
+        if package != 'qwen4moe:exl3-k23-fitq':
+            with pytest.raises(ValueError, match='no Spark layout yet'):
+                scopes('fitq', 2, bits, codes)
+    with pytest.raises(ValueError, match='mix FITQ Q2 and Q3 codes'):
+        scopes('fitq', 0, 3, ('fitq_q3k3', 'fitq_q2k3'))
 
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):

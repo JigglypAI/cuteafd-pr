@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import os
 from pathlib import Path
 import queue
@@ -631,6 +631,20 @@ def h2d_event(device):
     return event
 
 
+def read_plan(adapter, unit, *, input_scales=False):
+    """The unit's reads in take order. With ``input_scales`` (an output stores a layer's routed experts with one
+    shared input-scale vector per stage) every expert group is read twice: once, before the first group's encode,
+    for the vectors (``scales`` units), then as usual. Both reads go through the prefetcher, so the plan and the
+    pass must agree on this flag."""
+    plan = adapter.read_plan(unit)
+    if not input_scales:
+        return plan
+    groups = [read for read in plan[1:] if not read.native]
+    first = next((index for index, read in enumerate(plan) if index and not read.native), len(plan))
+    copies = [replace(read, id=read.id + "/scales", keep_original=False, scales=True) for read in groups]
+    return [*plan[:first], *copies, *plan[first:]]
+
+
 class CausalPass:
     """One unit at a time: core captures, routes, expert groups, replay, next edge, seal.
 
@@ -661,6 +675,7 @@ class CausalPass:
                 raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
         self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
                              for output in self.outputs if self.encodes[output.key] == output.key)
+        self.input_scales = any(getattr(output.codec, "shares_input_scales", False) for output in self.outputs)
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -689,6 +704,25 @@ class CausalPass:
         finally:
             sys.setswitchinterval(interval)
 
+    def _expert_input_scales(self, reads, spec, math):
+        """The layer's shared input-scale vector per stage, from a first read of every expert group."""
+        groups = [range(start, min(start + spec.group_size, spec.count)) for start in range(0, spec.count, spec.group_size)]
+        if len(groups) != len(reads):
+            raise ValueError("the read plan has a different number of expert groups than the layer")
+
+        def weights():
+            for read, experts in zip(reads, groups):
+                lease = self.prefetcher.take(read.id)
+                try:
+                    for expert in experts:
+                        native = math.weights(lease.tensors, expert)
+                        for stage, parts in enumerate(spec.stages):
+                            for part in parts:
+                                yield stage, native[part].to(self.device)
+                finally:
+                    lease.release(after=h2d_event(self.device))
+        return encoding.expert_input_scales(weights())
+
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
@@ -696,9 +730,10 @@ class CausalPass:
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
         timing = journal.begin_unit_timing()
-        plan = adapter.read_plan(unit)
+        plan = read_plan(adapter, unit, input_scales=self.input_scales)
         natives = [read for read in plan[1:] if read.native]
-        groups = [read for read in plan[1:] if not read.native]
+        scale_reads = [read for read in plan[1:] if read.scales]
+        groups = [read for read in plan[1:] if not read.native and not read.scales]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
@@ -723,6 +758,11 @@ class CausalPass:
                 output.sink.original(unit, lease)
             adapter.gather(module, lease.tensors, context)
             lease.release(after=h2d_event(self.device))
+        input_scales = None
+        if scale_reads:
+            input_scales = self._expert_input_scales(scale_reads, adapter.expert_groups(unit),
+                                                     adapter.expert_math(module, context))
+            evidence["input_scales"] = {str(stage): tensor_digest(vector) for stage, vector in input_scales.items()}
         timing.mark("load_ns")
         captures = []
         for capture in adapter.stages(module, context):
@@ -832,7 +872,7 @@ class CausalPass:
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress, original=original)
+                                progress=progress, original=original, input_scales=input_scales)
             journal.progress(phase="replay")
             combined = reducer.finish()
         edge = journal.next_edge(unit)

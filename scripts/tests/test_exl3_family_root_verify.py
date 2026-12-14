@@ -569,6 +569,36 @@ def test_fitq_syav_prefill_probe_needs_ws_a16_and_fused_ws_a8_support(tmp_path, 
             pinned.require_routed_fitq_syav_prefill(partial, "fixture")
 
 
+def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
+    """#796: the FITQ Q pin probe accepts a SparkInfer tree whose routed-expert codebook table
+    defines `FITQ_Q_WIDTHS` at module level; a tree without it (a commented or indented one
+    included) refuses with the pin message. The pinned tree registers it."""
+    import sys
+
+    monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
+    sys.modules.pop("_pinned_sparkinfer", None)
+    import _pinned_sparkinfer as pinned
+
+    def tree(name, text):
+        root = tmp_path / name
+        codebooks = root / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
+        codebooks.parent.mkdir(parents=True)
+        codebooks.write_text(text, encoding="utf-8")
+        return root
+
+    registered = tree("registered", 'FITQ_CODES = {}\nFITQ_Q_WIDTHS = {1032: "fitq_q3k2"}\n')
+    assert pinned.supports_routed_fitq_q(registered)
+    pinned.require_routed_fitq_q(registered, "fixture")
+    for name, text in (("absent", "FITQ_CODES = {}\n"), ("commented", "# FITQ_Q_WIDTHS = {}\n"),
+                       ("indented", "if True:\n    FITQ_Q_WIDTHS = {}\n")):
+        unregistered = tree(name, text)
+        assert not pinned.supports_routed_fitq_q(unregistered), name
+        with pytest.raises(ValueError, match=r"FITQ Q codes .*require a newer SparkInfer pin \(current revision fixture"):
+            pinned.require_routed_fitq_q(unregistered, "fixture")
+    assert not pinned.supports_routed_fitq_q(tmp_path / "missing")
+    assert pinned.supports_routed_fitq_q()
+
+
 def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
     """#631: the t2p5 pin probe accepts a SparkInfer tree whose FITQ registry defines
     `FITQ_T2P5 = "fitq_t2p5"`; a tree without that line (a commented or differently spelled

@@ -104,12 +104,12 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
         if package_codebook == 'fitq':
             check_codebook(manifest['geometry'], 'fitq', meta['bits'], manifest['role'])
-            if fitq_t2p5('fitq', meta['bits']) and (meta.get('warp_specialized')
-                                                    or meta.get('activations', 'a16') != 'a16'):
-                raise ValueError(f'EXL3 FITQ t2p5 exports are cooperative A16 only: {directory}')
+            if (fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])) and (
+                    meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'):
+                raise ValueError(f'EXL3 FITQ t2p5 and Q exports are cooperative A16 only: {directory}')
             if meta.get('row_addresses') and (fitq_syav('fitq', meta['bits'])
-                                              or fitq_t2p5('fitq', meta['bits'])):
-                raise ValueError(f'EXL3 FITQ SyAv and t2p5 exports have no row-addressed segment form: {directory}')
+                                              or fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])):
+                raise ValueError(f'EXL3 FITQ SyAv, t2p5 and Q exports have no row-addressed segment form: {directory}')
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
@@ -494,6 +494,16 @@ FITQ_T2P5 = 25
 FITQ_SYAV_T2P5_BITS = [FITQ_T2P5, 3]
 
 
+# FITQ Q codes (#796): the Q3 pair (FITQp at K2 / K3) or the Q2 pair, keyed by their marker 1000 + 10v + K
+# (16 x K int16 tiles). Qwen4 MoE only, on the cooperative A16 kernel alone, like t2p5.
+FITQ_Q_BITS = ([1032, 1033], [1022, 1023])
+
+
+def fitq_q(codebook: str, bits) -> bool:
+    """Whether a package decodes a FITQ Q pair (cooperative A16 exports only)."""
+    return codebook == 'fitq' and list(bits) in FITQ_Q_BITS
+
+
 def fitq_syav(codebook: str, bits) -> bool:
     """Whether a package decodes FITQ's SyAv t2/t3 tiers."""
     return codebook == 'fitq' and sorted(bits) == FITQ_SYAV_BITS
@@ -516,12 +526,13 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
     syav = geometry in FITQ_SYAV_GEOMETRIES and bits is not None and (
-        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS)
+        sorted(bits) == FITQ_SYAV_BITS or list(bits) == FITQ_SYAV_T2P5_BITS or list(bits) in FITQ_Q_BITS)
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and sorted(bits) != FITQ_BITS and not syav)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError('EXL3 FITQ routed experts ship GLM Flash (glmf) and Qwen4 MoE (qwen4moe) K4/K6 '
-                         'packages and Qwen4 MoE SyAv K2/K3 and t2p5/K3 (bits 25 3) packages only')
+                         'packages and Qwen4 MoE SyAv K2/K3, t2p5/K3 (bits 25 3) and Q (bits 1032 1033, '
+                         '1022 1023) packages only')
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -1171,8 +1182,10 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     """Package directory for one tier family and codebook; mirrors the daemon's resolver."""
     if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
-    # FITQ t2p5's width key 25 renders as 2p5 (exl3-qwen4moe-k2p53-fitq), as in Rust.
-    tag = ''.join('2p5' if bit == FITQ_T2P5 else str(bit) for bit in bits)
+    # FITQ t2p5's width key 25 renders as 2p5 (exl3-qwen4moe-k2p53-fitq) and the Q pairs as 23q3 / 23q2
+    # (exl3-qwen4moe-k23q3-fitq), as in Rust.
+    q_tags = {(1032, 1033): '23q3', (1022, 1023): '23q2'}
+    tag = q_tags.get(tuple(bits)) or ''.join('2p5' if bit == FITQ_T2P5 else str(bit) for bit in bits)
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
     return f'exl3-{geometry}-k{tag}{suffix}'
 
@@ -1701,7 +1714,7 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
     row-addressed (merged-wave) kernel form.
     """
     if (compact
-            or (bits is not None and (fitq_syav('fitq', bits) or fitq_t2p5('fitq', bits)))
+            or (bits is not None and (fitq_syav('fitq', bits) or fitq_t2p5('fitq', bits) or fitq_q('fitq', bits)))
             or not _pinned_sparkinfer_module().supports_routed_fitq_segments()):
         return None
     options = dict(hidden=GEOMETRIES[geometry][0], warp_specialized=True, row_addresses=True,
@@ -1797,6 +1810,10 @@ def build(args: argparse.Namespace) -> None:
     if t2p5:
         pinned_sparkinfer.require_routed_fitq_syav()
         pinned_sparkinfer.require_routed_fitq_t2p5()
+    if fitq_q(codebook, args.bits):
+        pinned_sparkinfer.require_routed_fitq_q()
+    # t2p5 and the Q codes run the cooperative A16 kernel alone.
+    cooperative_only = t2p5 or fitq_q(codebook, args.bits)
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
@@ -1827,11 +1844,11 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if t2p5
+                block = (fitq_t2p5_route_block(geometry, capacity, args.role) if cooperative_only
                          else route_block(geometry, capacity, args.role))
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe; FITQ
                 # t2p5 runs the cooperative kernel only (#631).
-                ws = compact_ws or (not compact and len(args.bits) == 2 and not t2p5
+                ws = compact_ws or (not compact and len(args.bits) == 2 and not cooperative_only
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
                                          or tuple(args.bits) == (2, 3)))

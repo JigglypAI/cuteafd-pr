@@ -301,8 +301,11 @@ def codebook_fields(codebook, bits):
 
 
 def required_features(codebook):
-    """A codebook the base decode does not cover changes how weights are read: engines must opt in."""
-    return [] if codebook.name in package.CODEBOOK_MULTIPLIERS else [f"exl3-codebook-{codebook.name}"]
+    """A codebook the base decode does not cover changes how weights are read: engines must opt in. Every
+    codebook of the MC-FITQ layout (``.fitq`` marker) is read by the one FITQ feature."""
+    if codebook.name in package.CODEBOOK_MULTIPLIERS:
+        return []
+    return ["exl3-codebook-fitq" if codebook.marker_suffix == "fitq" else f"exl3-codebook-{codebook.name}"]
 
 
 def storage_entry(codebook, module, bits):

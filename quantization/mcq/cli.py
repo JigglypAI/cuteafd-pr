@@ -449,7 +449,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
                                                      **({"scale_refit": row.refit} if recipe.refit_scales else {})),
                                      reply_ref=reply)
              for row in rows}
-    read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
+    input_scales = any(codecs[row.codebook].shares_input_scales for row in rows)
+    read_plan = [group for unit in adapter.units() if unit not in journal.sealed
+                 for group in calibrate.read_plan(adapter, unit, input_scales=input_scales)]
     workers = profile.workers if workers is None else workers
     watchdog = None
 

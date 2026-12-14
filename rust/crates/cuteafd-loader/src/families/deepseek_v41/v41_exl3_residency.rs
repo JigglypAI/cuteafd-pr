@@ -628,8 +628,9 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits) || p.bits == crate::formats::exl3_storage::FITQ_T2P5,
-                    "EXL3 projection tier outside K2..K6 and FITQ t2p5"
+                    (2..=6).contains(&p.bits) || p.bits == crate::formats::exl3_storage::FITQ_T2P5
+                        || crate::formats::exl3_storage::fitq_q(p.bits),
+                    "EXL3 projection tier outside K2..K6, FITQ t2p5 and the FITQ Q codes"
                 );
                 row.push(p);
             }
