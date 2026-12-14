@@ -174,30 +174,46 @@ retain the kit's pinned slot/commit and family-specific correctness gates.
 
 Optional `--build baseline=REV --build candidate=REV` freezes separate commit-scoped
 source worktrees (`source-<arm>-<sha12>`, reusing a clean legacy `source-<arm>`
-only when it already matches `REV` and never creating a mutable `source-<arm>`
-symlink), uses identical family scopes, stages sealed slots to the union of
-selected Spark hosts, and checks every card's local/remote seals and
+only when it already matches `REV`, verifying submodules on both legacy and
+commit-scoped reuse, and never creating a mutable `source-<arm>` symlink), uses
+identical family scopes, stages sealed slots to the union of selected Spark
+hosts, and checks every card's local/remote seals and
 `.cuteafd-source-revision == build_revision` after build completion and in
-preflight on coordinator and every Spark. Sealed slots are immutable per commit:
-rebuilding the exact same commit under the same `--task` reuses the root/slot
-idempotently, whereas building a different commit against an existing root/slot
-(same task or prior task of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`)
-fails closed by default and prints the deterministic `<name>-<sha8>` suggestion.
+preflight on coordinator and every Spark. For non-built WIP arms (`--arm` or
+`--arm-wip`) that also pass `--arm-repo`, preflight likewise checks the
+launcher checkout's revision against the slot's sealed `.cuteafd-source-revision`
+on coordinator and every active Spark host and refuses on mismatch unless
+`--allow-arm-repo-mismatch` is passed. Sealed slots are immutable per clean
+commit and build options: rebuilding the exact same commit under the same
+`--task` reuses the root/slot idempotently (and unsealed roots from failed
+compiles can be reused directly by the same task/owner), whereas building a
+different commit against an existing sealed root/slot (same task or prior task
+of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`) fails closed by default and
+prints the deterministic `<name>-<sha8>` suggestion. Dirty working trees
+(`<sha> dirty`) remain mutable across edit loops (`wip.sh` prints
+`# note: dirty working tree — slot <slot> is mutable across edit loops`).
 Pass `--auto-name` to opt in to deriving immutable `<name>-<sha8>` without
-touching the earlier slot; resolved `{slot, instance, source_dir, revision,
+touching the earlier slot; when `--auto-name` is set and `--state` is omitted,
+the default state directory is `builds/<task>/<sha8>` (or a deterministic
+multi-arm revision hash when `--build` arms differ), so re-running the same
+`--task` on a new commit or continuing with `--resume` works without state
+folder collisions. Resolved `{slot, instance, source_dir, revision,
 requested_slot, requested_instance, auto_named, sealed}` metadata is printed and
 recorded in `<state>/build-<arm>.json` so downstream scripts read the exact
 checkout path and slot instead of assuming `source-<arm>` or a fixed slot name.
-Foreign owners, different items, and pre-change legacy roots/registrations
-without owner metadata (`.wip-card-meta.json`, `slot-owners/<slot>.meta.json`,
-or `owner` in `wip-slots`) always fail closed even with `--auto-name` until
-rebuilt under the new format. Superseded same-lineage registrations are
-annotated with `superseded_by` while preserving their original mtime, 24-hour
-grace window, and active-item protection in `cache-gc` so queued or chained jobs
-never lose their slot. Runs refuse before modifying `--state` when it already
-holds `plan.json`, `build-*.json`, `job.json`, or `matrix.json` for another
-build revision; `--dry-run` never mutates `--state` (remote Spark WIP roots are
-not probed over SSH during `--dry-run`). Each commit adds a separate
+Foreign owners, different items, and pre-change legacy roots without owner
+metadata (`.wip-card-meta.json` or `owner` in `wip-slots`) always fail closed in
+`--build` even with `--auto-name` until rebuilt under the new format. Superseded
+same-lineage registrations are annotated with `superseded_by` while preserving
+their original mtime, 24-hour grace window, and active-item protection in
+`cache-gc` so queued or chained jobs never lose their slot. Live runs hold a
+non-blocking exclusive `flock` on `<state>/.wip-cards.lock` for the lifetime of
+the run (never during `--dry-run`) and refuse concurrent live runs or
+conflicting `plan.json` (with serving jobs; a build-only `plan.json` with no
+jobs may be replaced cleanly), `build-*.json`, `job.json`, or `matrix.json`
+targets for both `--build` and `--arm-wip` runs; `--dry-run` never mutates
+`--state` (remote Spark WIP roots are not probed over SSH during `--dry-run`).
+Each commit adds a separate
 `source-<arm>-<sha12>` checkout (~700 MB), retained for inspection and reclaimed
 by `scripts/dev/cache-gc` once unreferenced and past grace. Builds use
 `build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export

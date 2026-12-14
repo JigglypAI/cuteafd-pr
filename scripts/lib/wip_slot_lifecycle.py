@@ -64,6 +64,11 @@ def normalize_revision(raw: Any) -> str | None:
     return None if (not text or text == 'unknown') else text
 
 
+def is_clean_revision(raw: Any) -> bool:
+    norm = normalize_revision(raw)
+    return bool(norm and not norm.endswith(' dirty'))
+
+
 def commit_tag(revision: str, length: int = COMMIT_SUFFIX_LEN) -> str:
     """Short lowercase hex tag from a clean 40-char SHA, or sha256 fallback for dirty/non-SHA text."""
     text = str(revision or '').strip()
@@ -230,6 +235,7 @@ def read_ownership(
         'root_exists': False, 'root_nonempty': False, 'slot_exists': False, 'has_sealed_role': False,
         'marker_task': None, 'marker_instance': None, 'owner': None, 'item_id': None, 'slot_task': None,
         'sealed_revision': None, 'sealed_revisions_conflict': False, 'meta_revision': None,
+        'sealed_build_key': None, 'sealed_role_build_keys': {}, 'meta_base_build_key': None,
         'cloned_from': None, 'conflict': False,
     }
     try:
@@ -282,8 +288,14 @@ def read_ownership(
     for rec in (slot_owner_meta, meta_marker, wip_slot_rec):
         if isinstance(rec, dict) and not info['meta_revision']:
             info['meta_revision'] = normalize_revision(rec.get('revision'))
+    if isinstance(slot_owner_meta, dict):
+        info['meta_base_build_key'] = (
+            normalize_owner(slot_owner_meta.get('base_build_key'))
+            or normalize_owner(slot_owner_meta.get('build_key'))
+        )
 
     sealed_revs: set[str] = set()
+    role_build_keys: dict[str, str] = {}
     for role in ('coordinator', 'spark-expert'):
         role_dir = slot_path / role
         meta_path = role_dir / 'META.json'
@@ -293,10 +305,18 @@ def read_ownership(
                 role_meta = read_json_no_symlink(meta_path, base=root)
             except WipLifecycleError:
                 role_meta = None
-            if isinstance(role_meta, dict) and role_meta.get('cloned_from') and not info['cloned_from']:
-                info['cloned_from'] = str(role_meta['cloned_from'])
+            if isinstance(role_meta, dict):
+                if role_meta.get('cloned_from') and not info['cloned_from']:
+                    info['cloned_from'] = str(role_meta['cloned_from'])
+                if bk := normalize_owner(role_meta.get('build_key')):
+                    role_build_keys[role] = bk
         if rev := normalize_revision(_read_text_regular(role_dir / 'workspace' / '.cuteafd-source-revision', base=root)):
             sealed_revs.add(rev)
+    info['sealed_role_build_keys'] = role_build_keys
+    if 'coordinator' in role_build_keys:
+        info['sealed_build_key'] = role_build_keys['coordinator']
+    elif len(set(role_build_keys.values())) == 1:
+        info['sealed_build_key'] = next(iter(role_build_keys.values()))
     if len(sealed_revs) > 1:
         info['sealed_revisions_conflict'] = True
     elif len(sealed_revs) == 1:
@@ -312,13 +332,30 @@ def same_owner_and_item(existing: Mapping[str, Any], owner: str | None, item_id:
 
 
 def _same_slot_owner(info: Mapping[str, Any], owner: str | None, item_id: int | None, task: str | None) -> bool:
-    if same_owner_and_item(info, owner, item_id):
+    if info['conflict']:
+        return False
+    rec_owner = info['owner']
+    rec_item = info['item_id']
+    rec_task = info['slot_task']
+    # Refuse whenever a recorded owner or item disagrees with the caller (including
+    # an unattributed caller targeting a peer- or item-owned slot).
+    if rec_owner is not None and rec_owner != owner:
+        return False
+    if rec_item is not None and rec_item != item_id:
+        return False
+    # Exact same (owner, item_id), or same owner when slot has no recorded item.
+    if rec_owner is not None:
         return True
-    return bool(
-        not info['conflict'] and task and info['slot_task'] == task
-        and (not owner or not info['owner'] or info['owner'] == owner)
-        and (item_id is None or info['item_id'] is None or info['item_id'] == item_id)
-    )
+    # Legacy slot with no recorded owner but matching recorded item_id.
+    if rec_item is not None:
+        return True
+    # Same explicit task attribution (wip-cards).
+    if task and rec_task == task:
+        return True
+    if rec_task is not None:
+        return False
+    # No owner/item on either side (e.g. manual ./wip.sh without PeerSwarm env).
+    return owner is None and item_id is None
 
 
 def _owner_summary(info: Mapping[str, Any]) -> str:
@@ -400,11 +437,6 @@ def validate_derived_build_target(
             f"raptor: derived WIP root wip-{new_inst} is already sealed at {(info['sealed_revision'] or '<unknown>')[:12]}, "
             f'not {revision[:12]}; sealed slots are immutable per commit'
         )
-    if info['meta_revision'] is not None and info['meta_revision'] != revision:
-        raise SlotCollisionError(
-            f"raptor: derived WIP root wip-{new_inst} was claimed for {info['meta_revision'][:12]}, "
-            f'not {revision[:12]}; refusing to overwrite'
-        )
     return new_root, 'commit-derived-reuse'
 
 
@@ -470,9 +502,8 @@ def resolve_build_target(
                 )
             reason = f"sealed at {info['sealed_revision'][:12]}, not {revision[:12]}"
         else:
-            if info['meta_revision'] is None or info['meta_revision'] == revision:
-                return _build_res(instance, slot, instance, slot, root, 'reuse-unsealed')
-            reason = f"claimed for {info['meta_revision'][:12]}, not {revision[:12]}"
+            # Unsealed WIP root (e.g. failed compile at an earlier commit): safe to reuse.
+            return _build_res(instance, slot, instance, slot, root, 'reuse-unsealed')
         return _derive_or_fail_build(
             builds_dir, cache_root, task, instance, slot, root, revision, existing_rev, task, reason,
             owner=owner, item_id=item_id, auto_name=auto_name, other_instances=other_instances,
@@ -513,7 +544,8 @@ def resolve_build_target(
 def resolve_slot_target(
     state_dir: Path, cache_root: Path, *, instance: str, slot: str, revision: str | None,
     from_slot: str | None = None, owner: str | None = None, item_id: int | None = None,
-    task: str | None = None, auto_name: bool = False,
+    task: str | None = None, auto_name: bool = False, recreate: bool = False,
+    build_key: str | None = None, base_build_key: str | None = None, role: str | None = None,
 ) -> dict[str, Any]:
     """Resolve immutable slot target for `wip.sh` (identical in `--dry-run` and live mode)."""
     if not SLOT_RE.fullmatch(slot):
@@ -521,6 +553,9 @@ def resolve_slot_target(
     if from_slot and not SLOT_RE.fullmatch(from_slot):
         raise ValueError(f'invalid source WIP slot name: {from_slot!r}')
     norm_rev = normalize_revision(revision)
+    norm_build_key = normalize_owner(build_key)
+    norm_base_build_key = normalize_owner(base_build_key)
+    norm_role = normalize_owner(role)
     slot_path = state_dir / 'slots' / slot
     if not slot_path.exists() and not slot_path.is_symlink():
         return _slot_res(slot, slot, 'fresh-clone' if from_slot else 'fresh', target_revision=norm_rev)
@@ -538,6 +573,22 @@ def resolve_slot_target(
     existing_desc = existing_rev[:12] if existing_rev else '<unknown>'
     target_desc = norm_rev[:12] if norm_rev else '<unknown>'
 
+    if recreate and not from_slot:
+        return _slot_res(slot, slot, 'recreate', existing_revision=existing_rev, target_revision=norm_rev)
+
+    def _clean_build_key_diff(slot_info: Mapping[str, Any]) -> str | None:
+        if not is_clean_revision(norm_rev):
+            return None
+        role_keys = slot_info.get('sealed_role_build_keys') or {}
+        existing_bk = role_keys.get(norm_role) if (norm_role and norm_role in role_keys) else slot_info.get('sealed_build_key')
+        if norm_build_key and existing_bk and existing_bk != norm_build_key:
+            return f'build_key {existing_bk[:12]}, not {norm_build_key[:12]}'
+        existing_base_bk = slot_info.get('meta_base_build_key')
+        if norm_base_build_key and existing_base_bk and existing_base_bk != norm_base_build_key:
+            return f'build options key {existing_base_bk[:12]}, not {norm_base_build_key[:12]}'
+        return None
+
+    derive_key = norm_rev
     if not from_slot:
         if info['sealed_revisions_conflict']:
             raise SlotCollisionError(f'destination slot {slot_path} has conflicting sealed revisions across roles; refusing to reuse')
@@ -547,23 +598,31 @@ def resolve_slot_target(
             if info['sealed_revision'] is None:
                 raise SlotCollisionError(f'destination slot {slot_path} is sealed without a readable .cuteafd-source-revision; refusing to overwrite for {target_desc}')
             if info['sealed_revision'] == norm_rev:
-                return _slot_res(slot, slot, 'reuse-same-commit', existing_revision=info['sealed_revision'], target_revision=norm_rev)
-            reason = f'sealed at {existing_desc}, not {target_desc}'
+                bk_diff = _clean_build_key_diff(info)
+                if bk_diff is None:
+                    return _slot_res(slot, slot, 'reuse-same-commit', existing_revision=info['sealed_revision'], target_revision=norm_rev)
+                reason = f'sealed at {existing_desc} with different {bk_diff}'
+                derive_key = f'{norm_rev}:{norm_build_key or norm_base_build_key}'
+            else:
+                reason = f'sealed at {existing_desc}, not {target_desc}'
         else:
-            if info['meta_revision'] is None or (norm_rev is not None and info['meta_revision'] == norm_rev):
-                return _slot_res(slot, slot, 'reuse-unsealed', existing_revision=info['meta_revision'], target_revision=norm_rev)
-            if norm_rev is None:
-                raise SlotCollisionError(f'destination slot {slot_path} was claimed for {existing_desc}, but target checkout revision is unknown')
-            reason = f'claimed for {existing_desc}, not {target_desc}'
+            # Unsealed slot (e.g. failed compile at an earlier commit): safe to reuse for same owner.
+            return _slot_res(slot, slot, 'reuse-unsealed', existing_revision=info['meta_revision'], target_revision=norm_rev)
     else:
         if norm_rev is None:
             raise SlotCollisionError(
                 f'destination already exists: {slot_path} (at {existing_desc}); '
                 '--from-slot only clones into a fresh slot and target checkout revision is unknown'
             )
+        if existing_rev == norm_rev:
+            raise SlotCollisionError(
+                f'destination slot already holds this commit ({existing_desc}): {slot_path}; '
+                '--from-slot only clones into a fresh slot. Drop --from-slot to reuse this slot, '
+                'or choose a fresh --slot name'
+            )
         reason = f'existing clone destination at {existing_desc}; target is {target_desc}'
 
-    new_slot = commit_scoped_slot(slot, norm_rev)
+    new_slot = commit_scoped_slot(slot, derive_key)
     if not auto_name:
         can_hint = new_slot != slot and new_slot != from_slot and not (from_slot and (state_dir / 'slots' / new_slot).exists())
         hint = f'Pass --auto-name to derive --slot {new_slot}, or pass --slot {new_slot} explicitly' if can_hint else 'Choose a fresh --slot name'
@@ -576,6 +635,14 @@ def resolve_slot_target(
         raise ForeignOwnerError(f'destination already exists (symlink): {new_slot_path}')
     if new_slot_path.exists():
         if from_slot:
+            new_info = read_ownership(state_dir, cache_root, instance, new_slot, slot_only=True)
+            new_rev = new_info['sealed_revision'] or new_info['meta_revision']
+            if new_rev == norm_rev:
+                raise SlotCollisionError(
+                    f'derived clone destination already exists and already holds this commit ({target_desc}): {new_slot_path}; '
+                    f'--from-slot only clones into a fresh slot. Drop --from-slot to reuse this slot (pass --slot {new_slot}), '
+                    'or choose a fresh --slot name'
+                )
             raise SlotCollisionError(
                 f'derived clone destination already exists: {new_slot_path}; '
                 '--from-slot only clones into a fresh slot; choose a fresh --slot or omit --from-slot'
@@ -585,12 +652,15 @@ def resolve_slot_target(
             raise ForeignOwnerError(f'derived slot already exists: {new_slot_path} ({_owner_summary(new_info)})')
         if new_info['sealed_revisions_conflict']:
             raise SlotCollisionError(f'derived slot {new_slot_path} has conflicting sealed revisions')
-        if new_info['has_sealed_role'] and new_info['sealed_revision'] != norm_rev:
-            raise SlotCollisionError(
-                f"derived slot {new_slot_path} is sealed at {(new_info['sealed_revision'] or '<unknown>')[:12]}, not {target_desc}"
-            )
-        if not new_info['has_sealed_role'] and new_info['meta_revision'] is not None and new_info['meta_revision'] != norm_rev:
-            raise SlotCollisionError(f"derived slot {new_slot_path} was claimed for {new_info['meta_revision'][:12]}, not {target_desc}")
+        if new_info['has_sealed_role']:
+            if new_info['sealed_revision'] != norm_rev:
+                raise SlotCollisionError(
+                    f"derived slot {new_slot_path} is sealed at {(new_info['sealed_revision'] or '<unknown>')[:12]}, not {target_desc}"
+                )
+            if bk_diff := _clean_build_key_diff(new_info):
+                raise SlotCollisionError(
+                    f'derived slot {new_slot_path} is sealed at {target_desc} with different {bk_diff}'
+                )
         return _slot_res(
             new_slot, slot, 'commit-derived-reuse', redirected=True, auto_named=True,
             reason=reason, existing_revision=existing_rev, target_revision=norm_rev,
@@ -735,7 +805,7 @@ def mark_superseded_slots(
 def record_slot_owner(
     state_dir: Path, *, instance: str, slot: str, requested_slot: str | None = None,
     from_slot: str | None = None, revision: str | None = None, owner: str | None = None,
-    item_id: Any = None, task: str | None = None,
+    item_id: Any = None, task: str | None = None, base_build_key: str | None = None,
 ) -> Path:
     if not SLOT_RE.fullmatch(slot):
         raise ValueError(f'invalid WIP slot name: {slot!r}')
@@ -744,6 +814,7 @@ def record_slot_owner(
         ('requested_slot', requested_slot or None), ('cloned_from', from_slot or None),
         ('revision', normalize_revision(revision)), ('owner', normalize_owner(owner)),
         ('item_id', parse_positive_item_id(item_id)), ('task', normalize_owner(task)),
+        ('base_build_key', normalize_owner(base_build_key)),
     ):
         if v is not None:
             payload[k] = v
@@ -784,14 +855,15 @@ def _cli(argv: list[str] | None = None) -> int:
     for flag in ('--state-dir', '--cache-root'):
         p_res.add_argument(flag, type=Path, required=True)
     p_res.add_argument('--slot', required=True)
-    for flag in ('--instance', '--from-slot', '--revision', '--owner', '--item-id', '--task'):
+    for flag in ('--instance', '--from-slot', '--revision', '--owner', '--item-id', '--task', '--build-key', '--base-build-key', '--role'):
         p_res.add_argument(flag, default='')
     p_res.add_argument('--auto-name', action='store_true')
+    p_res.add_argument('--recreate', action='store_true')
 
     p_rec = sub.add_parser('record-slot-owner')
     p_rec.add_argument('--state-dir', type=Path, required=True)
     p_rec.add_argument('--slot', required=True)
-    for flag in ('--instance', '--requested-slot', '--from-slot', '--revision', '--owner', '--item-id', '--task'):
+    for flag in ('--instance', '--requested-slot', '--from-slot', '--revision', '--owner', '--item-id', '--task', '--base-build-key'):
         p_rec.add_argument(flag, default='')
 
     p_out = sub.add_parser('write-slot-result')
@@ -820,6 +892,8 @@ def _cli(argv: list[str] | None = None) -> int:
                 from_slot=args.from_slot or None, revision=args.revision or None,
                 owner=normalize_owner(args.owner), item_id=parse_positive_item_id(args.item_id),
                 task=normalize_owner(args.task), auto_name=args.auto_name,
+                recreate=args.recreate, build_key=args.build_key or None,
+                base_build_key=args.base_build_key or None, role=args.role or None,
             ), sort_keys=True))
         elif args.command == 'record-slot-owner':
             record_slot_owner(
@@ -827,6 +901,7 @@ def _cli(argv: list[str] | None = None) -> int:
                 requested_slot=args.requested_slot or None, from_slot=args.from_slot or None,
                 revision=args.revision or None, owner=args.owner or None,
                 item_id=args.item_id or None, task=args.task or None,
+                base_build_key=args.base_build_key or None,
             )
         elif args.command == 'write-slot-result':
             write_slot_result(

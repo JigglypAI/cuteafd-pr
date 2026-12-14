@@ -29,6 +29,7 @@ import base64
 import concurrent.futures
 import contextlib
 import datetime
+import fcntl
 import math
 import functools
 import itertools
@@ -1721,14 +1722,25 @@ def preflight_job(job, arm):
     for host in ('raptor', *active_roles):
         meta = json.loads(slot_check(arm, host))
         release = 'release' in arm
-        if not release and arm.get('build_revision'):
-            expected_rev = arm['build_revision']
+        if not release:
             sealed_rev = meta.get('sealed_source_revision')
-            if meta.get('sealed_source_revision_unsealed') or sealed_rev != expected_rev:
-                problems.append(
-                    f"{host}: slot {arm['instance']}:{arm['slot']} sealed source revision "
-                    f"{sealed_rev!r} does not match build_revision {expected_rev!r}"
-                )
+            unsealed = bool(meta.get('sealed_source_revision_unsealed'))
+            if arm.get('build_revision'):
+                expected_rev = arm['build_revision']
+                if unsealed or sealed_rev != expected_rev:
+                    problems.append(
+                        f"{host}: slot {arm['instance']}:{arm['slot']} sealed source revision "
+                        f"{sealed_rev!r} does not match build_revision {expected_rev!r}"
+                    )
+            elif arm.get('explicit_arm_repo') and not arm.get('allow_arm_repo_mismatch'):
+                expected_rev = arm.get('arm_repo_revision') or arm.get('repo_commit')
+                if expected_rev and (unsealed or sealed_rev != expected_rev):
+                    slot_inst = arm.get('wip_instance', arm['instance'])
+                    problems.append(
+                        f"{host}: slot {slot_inst}:{arm['slot']} sealed source revision "
+                        f"{sealed_rev!r} does not match --arm-repo revision {expected_rev!r} "
+                        '(pass --allow-arm-repo-mismatch to override)'
+                    )
         keys = ('image', 'image_id', 'repo_digests') if release else ('slot', 'seal_sha256', 'artifact_manifest_sha256')
         artifacts[host] = {k: meta[k] for k in keys}
         contents = meta.get('contents')
@@ -1942,7 +1954,7 @@ def slot_launcher(name, arm, global_repo, task, dry):
     return str(repo), commit
 
 
-def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry):
+def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry, *, allow_arm_repo_mismatch=False):
     """Gives every arm the launcher checkout that serves it (recorded in the plan as
     arm['repo'] and arm['repo_commit']): a --build arm its own <builds>/<task>/source-<arm>
     (which must be at the built revision), an --arm-repo ARM=PATH arm that path, a WIP
@@ -1964,6 +1976,7 @@ def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry):
         else:
             arm['repo'], arm['repo_commit'] = slot_launcher(name, arm, global_repo, task, dry)
             continue
+        head = wanted
         if not (dry and name in builds):
             if not (repo / 'run.sh').is_file():
                 raise ValueError(f'{name}: launcher {repo} has no run.sh')
@@ -1972,7 +1985,17 @@ def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry):
                 raise ValueError(f'{name}: launcher {repo} is not a git checkout')
             if wanted and head != wanted:
                 raise ValueError(f'{name}: source checkout {repo} is at {head[:12]}, not its built revision {wanted[:12]}')
-        arm['repo'], arm['repo_commit'] = str(repo), (git_head(repo) if not (dry and name in builds) else wanted)
+        arm['repo'], arm['repo_commit'] = str(repo), head
+        if name in explicit and 'release' not in arm:
+            status = subprocess.run(
+                ['git', '-C', str(repo), 'status', '--porcelain', '--untracked-files=no'],
+                capture_output=True, text=True, timeout=60,
+            )
+            dirty = status.returncode == 0 and bool(status.stdout.strip())
+            arm['explicit_arm_repo'] = True
+            arm['arm_repo_revision'] = f'{head} dirty' if dirty else head
+            if allow_arm_repo_mismatch:
+                arm['allow_arm_repo_mismatch'] = True
     return arms
 
 
@@ -6293,6 +6316,12 @@ def resolve_build_source(task, name, revision, *, dry=False):
         dirty = run(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
         if head != revision or dirty:
             raise ValueError(f'{source} holds {head[:12]}{" (dirty)" if dirty else ""}, not {revision}; remove it or use a new --task')
+        sub_problems = submodule_problems(source)
+        if sub_problems:
+            raise ValueError(
+                f'{source} is an incomplete checkout at {revision[:12]} '
+                f'({"; ".join(sub_problems)}); remove it or use a new --task'
+            )
         return source, 'reuse-commit'
     if source.exists():
         raise ValueError(f'{source} exists but is not a git checkout; remove it or use a new --task')
@@ -6311,6 +6340,126 @@ def _matrix_entry_wip_slot(entry):
     return None
 
 
+STATE_LOCK_NAME = '.wip-cards.lock'
+
+
+def default_state_dir(task, builds, *, auto_name=False, builds_dir=None):
+    """Default `<state>` directory: `builds/<task>/<sha8>` when `--auto-name` is set with `--build`."""
+    root = builds_dir if builds_dir is not None else cuteafd_paths.builds_root(REPO)
+    base = root / task
+    if not auto_name or not builds:
+        return base
+    revs = sorted(set(builds.values()))
+    if len(revs) == 1:
+        tag = wip_slot_lifecycle.commit_tag(revs[0])
+    else:
+        spec = '\n'.join(f'{name}={builds[name]}' for name in sorted(builds))
+        tag = hashlib.sha256(spec.encode('utf-8')).hexdigest()[:wip_slot_lifecycle.COMMIT_SUFFIX_LEN]
+    return base / tag
+
+
+@contextlib.contextmanager
+def state_folder_lock(state, *, task=None, arms=None, argv=None):
+    """Hold a non-blocking exclusive `fcntl.flock` on `<state>/.wip-cards.lock` for a live run."""
+    state = Path(state)
+    state.mkdir(parents=True, exist_ok=True)
+    lock_path = state / STATE_LOCK_NAME
+    if lock_path.is_symlink():
+        raise ValueError(f'refusing symlink state lock: {lock_path}')
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder_info = ''
+            try:
+                raw = lock_path.read_text(encoding='utf-8', errors='replace').strip()
+                if raw:
+                    try:
+                        meta = json.loads(raw)
+                        if isinstance(meta, dict):
+                            parts = []
+                            if meta.get('pid'):
+                                parts.append(f"pid={meta['pid']}")
+                            if meta.get('task'):
+                                parts.append(f"task={meta['task']}")
+                            if isinstance(meta.get('arms'), dict) and meta['arms']:
+                                arm_desc = ', '.join(
+                                    f"{k}={v.get('wip_instance', v.get('instance'))}:{v.get('slot') or v.get('release')}"
+                                    for k, v in sorted(meta['arms'].items())
+                                    if isinstance(v, dict)
+                                )
+                                if arm_desc:
+                                    parts.append(f'arms=[{arm_desc}]')
+                            if meta.get('command'):
+                                parts.append(f"cmd={meta['command']}")
+                            holder_info = '; '.join(parts)
+                    except ValueError:
+                        holder_info = raw[:200]
+            except OSError:
+                pass
+            detail = f' ({holder_info})' if holder_info else ''
+            raise ValueError(
+                f'{state} is already locked by another live wip-cards run{detail}; '
+                'use a fresh --state or --task, or wait for the active run to finish'
+            ) from None
+        holder = {
+            'pid': os.getpid(),
+            'host': socket.gethostname(),
+            'task': task,
+            'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'arms': {
+                k: {
+                    kk: vv for kk, vv in v.items()
+                    if kk in ('instance', 'wip_instance', 'slot', 'release', 'requested_instance', 'requested_slot')
+                }
+                for k, v in (arms or {}).items()
+                if isinstance(v, dict)
+            },
+            'command': shlex.join(argv if argv is not None else sys.argv),
+        }
+        payload = (json.dumps(holder, indent=2, sort_keys=True) + '\n').encode('utf-8')
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, payload)
+        os.fsync(fd)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _arm_target_id(arm):
+    if not isinstance(arm, dict):
+        return None
+    if arm.get('release') is not None:
+        return ('release', arm.get('instance'), arm.get('release'))
+    return ('wip', arm.get('wip_instance', arm.get('instance')), arm.get('slot'))
+
+
+def _arm_display_target(arm):
+    if not isinstance(arm, dict):
+        return '<unknown>'
+    if arm.get('release') is not None:
+        return f"{arm.get('instance')}:{arm.get('release')} (release)"
+    return f"{arm.get('wip_instance', arm.get('instance'))}:{arm.get('slot')}"
+
+
+def _save_build_plan(state, task, arms, *, resume=False):
+    jobs_list = []
+    if resume and (state / 'plan.json').is_file():
+        try:
+            prev = json.loads((state / 'plan.json').read_text(encoding='utf-8'))
+            if isinstance(prev, dict) and isinstance(prev.get('jobs'), list):
+                jobs_list = prev['jobs']
+        except (OSError, ValueError):
+            pass
+    save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': jobs_list})
+
+
 def check_state_folder_conflicts(
     state,
     builds,
@@ -6320,11 +6469,34 @@ def check_state_folder_conflicts(
     build_only=False,
     builds_dir=None,
 ):
-    """Refuse to overwrite a state folder holding another build revision's plan/job/matrix/build files."""
+    """Refuse to overwrite a state folder holding another revision's or slot's plan/job/matrix/build files."""
     if not state.is_dir():
         return
     resolved_builds_dir = builds_dir if builds_dir is not None else cuteafd_paths.builds_root(REPO)
     cache_root = _build_cache_root(resolved_builds_dir)
+
+    allowed_per_arm = {}
+    allowed_wip_pairs = set()
+    for arm_name, arm in arms.items():
+        if not isinstance(arm, dict) or 'release' in arm:
+            continue
+        cur_pair = (arm.get('wip_instance', arm.get('instance')), arm.get('slot'))
+        req_pair = (
+            arm.get('wip_instance', arm.get('requested_instance', arm.get('instance'))),
+            arm.get('requested_slot', arm.get('slot')),
+        )
+        pairs = {cur_pair}
+        if resume and arm_name in builds:
+            pairs.add(req_pair)
+            target_rev = builds[arm_name]
+            try:
+                derived_inst = wip_slot_lifecycle.commit_scoped_instance(req_pair[0], target_rev)
+                derived_slot = wip_slot_lifecycle.commit_scoped_slot(req_pair[1], target_rev)
+                pairs.add((derived_inst, derived_slot))
+            except ValueError:
+                pass
+        allowed_per_arm[arm_name] = pairs
+        allowed_wip_pairs.update(pairs)
 
     plan_path = state / 'plan.json'
     if plan_path.is_file():
@@ -6333,44 +6505,62 @@ def check_state_folder_conflicts(
         except (OSError, ValueError) as error:
             raise ValueError(f'{plan_path} is unreadable or malformed: {error}') from None
         if isinstance(recorded, dict):
-            if build_only and recorded.get('jobs'):
+            has_jobs = bool(recorded.get('jobs'))
+            if build_only and has_jobs:
                 raise ValueError(
                     f'{state} already holds a serving plan.json with {len(recorded["jobs"])} job(s); '
                     'refusing --build-only in the same state folder (pass a fresh --state or --task)'
                 )
-            rec_arms = recorded.get('arms') or {}
-            for arm_name, target_rev in builds.items():
-                rec_arm = rec_arms.get(arm_name)
-                if not isinstance(rec_arm, dict):
-                    continue
-                rec_rev = rec_arm.get('build_revision') or rec_arm.get('repo_commit')
-                if rec_rev and rec_rev != target_rev:
-                    raise ValueError(
-                        f'{state} already holds plan.json for arm {arm_name} at revision {rec_rev[:12]}, '
-                        f'not {target_rev[:12]}; refusing to overwrite an earlier run (pass a fresh --state or --task)'
-                    )
-                if recorded.get('jobs') and arm_name in arms:
-                    cur = arms[arm_name]
-                    cur_pair = (cur.get('instance'), cur.get('slot'))
-                    rec_pair = (rec_arm.get('instance'), rec_arm.get('slot'))
-                    rec_req_pair = (rec_arm.get('requested_instance'), rec_arm.get('requested_slot'))
-                    same_rev_resume = bool(resume and rec_rev == target_rev and cur_pair == rec_req_pair)
-                    if rec_pair != cur_pair and not same_rev_resume:
+            # A build-only plan.json (no serving jobs) can be replaced cleanly.
+            if has_jobs:
+                rec_arms = recorded.get('arms') or {}
+                if isinstance(rec_arms, dict) and rec_arms:
+                    extra_rec = sorted(set(rec_arms) - set(arms))
+                    if extra_rec:
                         raise ValueError(
-                            f'{state} already holds plan.json jobs for arm {arm_name} on '
-                            f"{rec_arm.get('instance')}:{rec_arm.get('slot')}, not {cur.get('instance')}:{cur.get('slot')}; "
-                            'pass a fresh --state or --task'
+                            f'{state} already holds plan.json jobs for arm(s) {", ".join(extra_rec)} '
+                            'not in this run; pass a fresh --state or --task'
                         )
-            for rec_job in recorded.get('jobs') or ():
-                if not isinstance(rec_job, dict):
-                    continue
-                j_arm = rec_job.get('arm')
-                j_commit = (rec_job.get('launcher') or {}).get('commit')
-                if j_arm in builds and j_commit and j_commit != builds[j_arm]:
-                    raise ValueError(
-                        f'{state} already holds plan.json job for arm {j_arm} at revision {j_commit[:12]}, '
-                        f'not {builds[j_arm][:12]}; pass a fresh --state or --task'
-                    )
+                    for arm_name, cur in arms.items():
+                        rec_arm = rec_arms.get(arm_name)
+                        if not isinstance(rec_arm, dict):
+                            continue
+                        rec_rev = rec_arm.get('build_revision') or rec_arm.get('repo_commit')
+                        if arm_name in builds:
+                            target_rev = builds[arm_name]
+                            if rec_rev and rec_rev != target_rev:
+                                raise ValueError(
+                                    f'{state} already holds plan.json for arm {arm_name} at revision {rec_rev[:12]}, '
+                                    f'not {target_rev[:12]}; refusing to overwrite an earlier run (pass a fresh --state or --task)'
+                                )
+                        rec_id = _arm_target_id(rec_arm)
+                        cur_id = _arm_target_id(cur)
+                        cur_pair = (cur.get('instance'), cur.get('slot'))
+                        rec_req_pair = (rec_arm.get('requested_instance'), rec_arm.get('requested_slot'))
+                        same_rev_resume = bool(
+                            resume and arm_name in builds and rec_rev == builds[arm_name]
+                            and cur_pair == rec_req_pair
+                        )
+                        if same_rev_resume and 'release' not in rec_arm:
+                            pair = (rec_arm.get('wip_instance', rec_arm.get('instance')), rec_arm.get('slot'))
+                            allowed_per_arm.setdefault(arm_name, set()).add(pair)
+                            allowed_wip_pairs.add(pair)
+                        if rec_id != cur_id and not same_rev_resume:
+                            raise ValueError(
+                                f'{state} already holds plan.json jobs for arm {arm_name} on '
+                                f'{_arm_display_target(rec_arm)}, not {_arm_display_target(cur)}; '
+                                'pass a fresh --state or --task'
+                            )
+                for rec_job in recorded.get('jobs') or ():
+                    if not isinstance(rec_job, dict):
+                        continue
+                    j_arm = rec_job.get('arm')
+                    j_commit = (rec_job.get('launcher') or {}).get('commit')
+                    if j_arm in builds and j_commit and j_commit != builds[j_arm]:
+                        raise ValueError(
+                            f'{state} already holds plan.json job for arm {j_arm} at revision {j_commit[:12]}, '
+                            f'not {builds[j_arm][:12]}; pass a fresh --state or --task'
+                        )
 
     for bpath in sorted(state.glob('build-*.json')):
         if bpath.is_symlink() or not bpath.is_file():
@@ -6405,25 +6595,43 @@ def check_state_folder_conflicts(
                 f'{state} already holds {jpath.parent.name}/job.json for arm {j_arm} at revision {j_commit[:12]}, '
                 f'not {builds[j_arm][:12]}; refusing to overwrite an earlier run (pass a fresh --state or --task)'
             )
+        if j_arm is not None and j_arm not in arms and not resume:
+            raise ValueError(
+                f'{state} already holds {jpath.parent.name}/job.json for arm {j_arm}, which is not in this run; '
+                'pass a fresh --state or --task'
+            )
+        entry = rec.get('entry')
+        if isinstance(entry, dict) and j_arm in arms:
+            cur = arms[j_arm]
+            entry_set = entry.get('set') or {}
+            entry_inst = entry_set.get('WIP_INSTANCE')
+            entry_slot = _matrix_entry_wip_slot(entry)
+            if (entry_inst or entry_slot) and 'release' not in cur:
+                if (entry_inst, entry_slot) not in allowed_per_arm.get(j_arm, set()):
+                    raise ValueError(
+                        f'{state} already holds {jpath.parent.name}/job.json for arm {j_arm} targeting '
+                        f'{entry_inst}:{entry_slot}, not {_arm_display_target(cur)}; '
+                        'pass a fresh --state or --task'
+                    )
 
-    if builds:
-        for mpath in sorted(state.glob('*/matrix.json')):
-            if mpath.is_symlink() or not mpath.is_file():
+    for mpath in sorted(state.glob('*/matrix.json')):
+        if mpath.is_symlink() or not mpath.is_file():
+            continue
+        try:
+            rec = json.loads(mpath.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f'{mpath} is unreadable or malformed: {error}') from None
+        if not isinstance(rec, dict):
+            continue
+        for entry in rec.get('entries') or ():
+            if not isinstance(entry, dict):
                 continue
-            try:
-                rec = json.loads(mpath.read_text(encoding='utf-8'))
-            except (OSError, ValueError) as error:
-                raise ValueError(f'{mpath} is unreadable or malformed: {error}') from None
-            if not isinstance(rec, dict):
+            entry_set = entry.get('set') or {}
+            entry_inst = entry_set.get('WIP_INSTANCE')
+            entry_slot = _matrix_entry_wip_slot(entry)
+            if not entry_inst and not entry_slot:
                 continue
-            for entry in rec.get('entries') or ():
-                if not isinstance(entry, dict):
-                    continue
-                entry_set = entry.get('set') or {}
-                entry_inst = entry_set.get('WIP_INSTANCE')
-                entry_slot = _matrix_entry_wip_slot(entry)
-                if not entry_inst and not entry_slot:
-                    continue
+            if builds:
                 entry_root = Path(entry_set['WIP_ROOT']) if entry_set.get('WIP_ROOT') else (
                     resolved_builds_dir / f'wip-{entry_inst}' if entry_inst else None
                 )
@@ -6435,7 +6643,7 @@ def check_state_folder_conflicts(
                     req_slot = arm.get('requested_slot', arm.get('slot'))
                     matches_requested = (entry_inst == req_inst and (entry_slot is None or entry_slot == req_slot))
                     matches_resolved = (entry_inst == arm.get('instance') and (entry_slot is None or entry_slot == arm.get('slot')))
-                    if matches_requested and not matches_resolved:
+                    if matches_requested and not matches_resolved and (entry_inst, entry_slot) not in allowed_per_arm.get(arm_name, set()):
                         raise ValueError(
                             f'{state} already holds {mpath.parent.name}/matrix.json targeting '
                             f'{entry_inst}:{entry_slot}, which conflicts with {arm_name} -> '
@@ -6454,6 +6662,12 @@ def check_state_folder_conflicts(
                                 f'{state} already holds {mpath.parent.name}/matrix.json for {entry_inst}:{entry_slot} '
                                 f'at revision {old_rev[:12]}, not {target_rev[:12]}; pass a fresh --state or --task'
                             )
+            elif (entry_inst, entry_slot) not in allowed_wip_pairs:
+                raise ValueError(
+                    f'{state} already holds {mpath.parent.name}/matrix.json targeting '
+                    f'{entry_inst}:{entry_slot}, which conflicts with this run\'s arm slots; '
+                    'pass a fresh --state or --task'
+                )
 
 
 def build_arms(
@@ -6469,6 +6683,8 @@ def build_arms(
     item_id=None,
     auto_name=False,
     display_state=None,
+    resume=False,
+    build_only=False,
 ):
     scopes = build_scopes(cards)
     builds_dir = cuteafd_paths.builds_root(REPO)
@@ -6478,7 +6694,9 @@ def build_arms(
         owner=owner, item_id=item_id,
     )
     if not dry:
-        check_state_folder_conflicts(state, builds, arms, builds_dir=builds_dir)
+        check_state_folder_conflicts(
+            state, builds, arms, resume=resume, build_only=build_only, builds_dir=builds_dir,
+        )
     requested_seed_arg = seed
     for name, revision in builds.items():
         if name not in arms:
@@ -6516,7 +6734,9 @@ def build_arms(
         if target.get('superseded'):
             arm['superseded_from'] = target['superseded']
         if not dry:
-            check_state_folder_conflicts(state, builds, arms, builds_dir=builds_dir)
+            check_state_folder_conflicts(
+                state, builds, arms, resume=resume, build_only=build_only, builds_dir=builds_dir,
+            )
         source, source_mode = resolve_build_source(task, name, revision, dry=dry)
         arm['source'] = str(source)
         arm['source_mode'] = source_mode
@@ -6576,7 +6796,7 @@ def build_arms(
         arm['staged_hosts'] = list(hosts)
         if not dry:
             # Preserve ownership inventory even if compiling/sealing later fails.
-            save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+            _save_build_plan(state, task, arms, resume=resume)
         include_seed_flag = build_role == 'both' and arm['seed_separate'] and arm['seed_explicit']
         build_cmd = _make_build_cmd(arm['slot'], seed, include_seed_flag)
         if build_role == 'both' and len(hosts) > 6:
@@ -6615,7 +6835,7 @@ def build_arms(
         # confirmed release (release_unused_claims) clears one.
         arm['seed_claims'] = [h for h in seed_candidates if h not in hosts] if build_role == 'both' else []
         if not dry:
-            save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+            _save_build_plan(state, task, arms, resume=resume)
         try:
             claim_root(
                 root, task, arm, revision, seed_candidates, hosts, dry,
@@ -6666,7 +6886,9 @@ def build_arms(
                 'task': foreign.foreign_task,
             }
             if not dry:
-                check_state_folder_conflicts(state, builds, arms, builds_dir=builds_dir)
+                check_state_folder_conflicts(
+                    state, builds, arms, resume=resume, build_only=build_only, builds_dir=builds_dir,
+                )
             build_cmd = _make_build_cmd(arm['slot'], seed, include_seed_flag)
             print(
                 f"# build target {name}: revision={revision[:12]} action={derived_action} "
@@ -6675,7 +6897,7 @@ def build_arms(
                 f"{foreign.host}: {foreign.reason})"
             )
             if not dry:
-                save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+                _save_build_plan(state, task, arms, resume=resume)
             claim_root(
                 root, task, arm, revision, seed_candidates, hosts, dry,
                 owner=resolved_owner, item_id=resolved_item_id,
@@ -6752,7 +6974,7 @@ def build_arms(
                         arm['seed_used'] = recorded_seed(arm) if failed == 0 else None
                         if arm['seed_used']:
                             arm['seed_claims'] = release_unused_claims(arm, task)
-                        save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+                        _save_build_plan(state, task, arms, resume=resume)
                     if failed:
                         raise ValueError('build failed: ' + name)
                     verify_built_slot_revision(arm, revision, ('raptor', *hosts))
@@ -6786,7 +7008,7 @@ def build_arms(
                             print(f"# superseded slot {item['instance']}:{item['slot']}: {item['status']}{reason_txt}")
                     build_record['sealed'] = True
                     save(state / ('build-' + name + '.json'), build_record)
-                    save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+                    _save_build_plan(state, task, arms, resume=resume)
                 else:
                     # Recursive submodule checkout of a fresh worktree outlasts run()'s 120 s.
                     status = run_build(cmd, timeout=1800)
@@ -6964,6 +7186,11 @@ def record_outcomes(
 
 
 def main():
+    with contextlib.ExitStack() as run_stack:
+        return _main(run_stack)
+
+
+def _main(run_stack):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kit', default='gate',
                         help='kit directory, or "gate" (default) for the shared in-repo gate kit (scripts/bench/kits/gate)')
@@ -7006,6 +7233,8 @@ def main():
                         'through a checkout of the commit its slot records, --build arms through their own source-ARM checkout')
     parser.add_argument('--arm-repo', action='append', default=[], metavar='ARM=PATH', help='launcher checkout serving this non-built arm, '
                         'overriding the slot\'s recorded source (required when the slot records none or a dirty one)')
+    parser.add_argument('--allow-arm-repo-mismatch', action='store_true',
+                        help='allow an --arm-repo launcher checkout whose revision differs from the WIP slot\'s sealed .cuteafd-source-revision')
     parser.add_argument('--binary', help='the cuteafd that runs smoke; default: cuteafd on PATH, else the arm\'s sealed '
                         'slot binary (<WIP_ROOT>/slots/<slot>/coordinator/workspace/.cuteafd-wip/cuteafd)')
     parser.add_argument('--set', action='append', default=[], metavar='CARD:KEY=VALUE')
@@ -7167,6 +7396,8 @@ def main():
         parser.error('--build-only requires --build and refuses --cleanup')
     if args.auto_name and not args.build:
         parser.error('--auto-name requires --build')
+    if args.allow_arm_repo_mismatch and not args.arm_repo:
+        parser.error('--allow-arm-repo-mismatch requires --arm-repo')
     arms = arms_from(args.arm, args.arm_release)
     # Pin each --build ref once, before any build or launcher check reads it again.
     builds = resolve_builds(args.build)
@@ -7200,22 +7431,27 @@ def main():
         parser.error('several arms need --interleave (an A/B: alternating pairs) or --matrix (every card on every arm, once)')
     if args.resume and args.cleanup:
         parser.error('--resume refuses --cleanup')
-    state = (args.state or cuteafd_paths.builds_root(REPO) / args.task).expanduser().resolve()
-    if not args.cleanup:
-        check_state_folder_conflicts(state, builds, arms, resume=args.resume, build_only=args.build_only)
+    state = (
+        args.state
+        if args.state is not None
+        else default_state_dir(args.task, builds, auto_name=args.auto_name)
+    ).expanduser().resolve()
     if not (args.resume or args.cleanup or args.build_only) and (state / 'plan.json').exists() and \
             any(state.glob('*/exit')):
         if args.state is None and '--task' not in sys.argv:
             # The default task name is time-stamped; a same-second collision gets a suffix.
             for n in itertools.count(2):
-                candidate = state.with_name(f'{state.name}-{n}')
+                cand_task = f'{args.task}-{n}'
+                candidate = default_state_dir(cand_task, builds, auto_name=args.auto_name).expanduser().resolve()
                 if not candidate.exists():
-                    state, args.task = candidate, candidate.name
+                    state, args.task = candidate, cand_task
                     break
         else:
             raise ValueError(f'{state} already holds a run; pass --resume to rerun its failed or missing jobs, '
                              'or choose a fresh --task/--state')
     if args.cleanup:
+        if not args.dry_run and state.is_dir():
+            run_stack.enter_context(state_folder_lock(state, task=args.task, arms=arms))
         plan = state / 'plan.json'
         if plan.exists():
             recorded = json.loads(plan.read_text())
@@ -7484,13 +7720,21 @@ def main():
     if not args.build_only:
         check_launcher_submodules(arms, args.arm_repo, builds, args.repo)
     install_stop_handlers()
-    with contextlib.ExitStack() as dry_stack:
-        work_state = (
-            Path(dry_stack.enter_context(tempfile.TemporaryDirectory(prefix='wip-cards-dry-')))
-            if args.dry_run else state
-        )
-        if not args.dry_run:
+    if args.dry_run:
+        work_state = Path(run_stack.enter_context(tempfile.TemporaryDirectory(prefix='wip-cards-dry-')))
+        check_state_folder_conflicts(state, builds, arms, resume=args.resume, build_only=args.build_only)
+    else:
+        locked = False
+        if (state / STATE_LOCK_NAME).exists() or (state / STATE_LOCK_NAME).is_symlink():
+            run_stack.enter_context(state_folder_lock(state, task=args.task, arms=arms))
+            locked = True
+        check_state_folder_conflicts(state, builds, arms, resume=args.resume, build_only=args.build_only)
+        if not locked:
             state.mkdir(parents=True, exist_ok=True)
+            run_stack.enter_context(state_folder_lock(state, task=args.task, arms=arms))
+            check_state_folder_conflicts(state, builds, arms, resume=args.resume, build_only=args.build_only)
+        work_state = state
+    with contextlib.nullcontext():
         try:
             build_arms(
                 builds, arms, build_cards, work_state, args.task, args.dry_run, args.seed_host,
@@ -7498,6 +7742,8 @@ def main():
                 item_id=notify_item,
                 auto_name=args.auto_name,
                 display_state=state,
+                resume=args.resume,
+                build_only=args.build_only,
             )
         except hwlock.Cancelled:
             return stopped_code() or 1
@@ -7508,7 +7754,10 @@ def main():
             if not args.dry_run:
                 save(state / 'plan.json', {'task': args.task, 'arms': arms, 'jobs': []})
             return 0
-        resolve_launchers(arms, args.arm_repo, builds, args.repo, work_state, args.task, args.dry_run)
+        resolve_launchers(
+            arms, args.arm_repo, builds, args.repo, work_state, args.task, args.dry_run,
+            allow_arm_repo_mismatch=args.allow_arm_repo_mismatch,
+        )
         if args.trace:
             for name, arm in arms.items():
                 if args.dry_run and not Path(arm['repo']).exists():

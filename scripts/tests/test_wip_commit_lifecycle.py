@@ -1226,3 +1226,726 @@ def test_release_record_wip_slot_and_enrich_slot_registration(tmp_path):
     enriched = json.loads((min_dir / 'slot-plain.json').read_text())
     assert enriched['workdir'] == '/tmp/src' and enriched['branch'] == 'work/a/b'
     assert enriched['owner'] == 'claude' and enriched['item_id'] == 819 and enriched['revision'] == SHA_B
+
+
+# ---------------------------------------------------------------------------
+# 9. Review #3032 R3 regressions (I1–I5 + nits)
+# ---------------------------------------------------------------------------
+
+
+def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retry(tmp_path):
+    """Important 1 (part A): when `--from-slot` creates a brand-new clone destination and
+    compilation fails before sealing, `wip.sh`'s EXIT handler removes the newly created local
+    and Spark clone slots (and owner metadata) so the base binary is never left validly sealed
+    under commit B's name, existing slots stay untouched, and retrying commit B succeeds."""
+    cache_root = tmp_path / 'caches'
+    state_dir = cache_root / 'builds' / 'wip-claude804'
+    spark_root = tmp_path / 'spark-rhea' / 'builds' / 'wip-claude804'
+    # Base slot (commit A) and existing good slot (commit A) on coordinator & Spark.
+    _seal_real_slot(
+        state_dir, instance='claude804', slot='claude804', role='coordinator',
+        revision=SHA_A, binary_marker='BIN_BASE_804', generation='g-base',
+    )
+    _seal_real_slot(
+        state_dir, instance='claude804', slot='claude-ingress820', role='coordinator',
+        revision=SHA_A, binary_marker='BIN_GOOD_A', generation='g-good',
+    )
+    lc.record_slot_owner(
+        state_dir, instance='claude804', slot='claude-ingress820',
+        requested_slot='claude-ingress820', from_slot='claude804',
+        revision=SHA_A, owner='claude', item_id=820,
+    )
+    _seal_real_slot(
+        spark_root, instance='claude804', slot='claude804', role='spark-expert',
+        revision=SHA_A, binary_marker='BIN_SPARK_BASE', generation='g-sp-base',
+    )
+
+    # Resolve commit B with --auto-name -> fresh claude-ingress820-166a2f86.
+    res = lc.resolve_slot_target(
+        state_dir, cache_root, instance='claude804', slot='claude-ingress820',
+        from_slot='claude804', revision=SHA_B, owner='claude', item_id=820, auto_name=True,
+    )
+    new_slot = res['slot']
+    assert new_slot == 'claude-ingress820-166a2f86'
+
+    # Execute the real rollback/exit helpers sliced directly from wip.sh with real
+    # wip-slot-reuse.py cloning and a stubbed ssh operating on `spark_root`.
+    wip_text = (ROOT / 'wip.sh').read_text(encoding='utf-8')
+    helpers = wip_text[wip_text.index('wip_clone_created_slot=0'):wip_text.index('# wip-cards bounds a build')]
+    stub_bin = tmp_path / 'stub-bin'
+    stub_bin.mkdir()
+    ssh_stub = stub_bin / 'ssh'
+    ssh_stub.write_text(
+        '#!/usr/bin/env bash\n'
+        'set -euo pipefail\n'
+        'while [[ "$1" == -* ]]; do\n'
+        '  case "$1" in -o) shift 2 ;; *) shift ;; esac\n'
+        'done\n'
+        'host="$1"; shift\n'
+        'exec bash -c "$*"\n',
+        encoding='utf-8',
+    )
+    ssh_stub.chmod(0o755)
+
+    harness = (
+        'set -euo pipefail\n'
+        'release_is_lan_seed() { [[ "$1" == kakapo || "$1" == cassowary ]]; }\n'
+        + helpers
+        + f'\nstate_dir={str(state_dir)!r}\n'
+        + f'spark_root={str(spark_root)!r}\n'
+        + f'slot={new_slot!r}\n'
+        + 'from_slot=claude804\n'
+        + 'wip_generation=gen-fail-b\n'
+        + 'trap wip_build_resource_release EXIT\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"\n'
+        + f'python3 {str(ROOT / "scripts/lib/wip_slot_lifecycle.py")!r} record-slot-owner --state-dir "$state_dir" --instance claude804 --slot "$slot" --requested-slot claude-ingress820 --from-slot "$from_slot" --revision {SHA_B!r} --owner claude --item-id 820\n'
+        + 'wip_clone_created_slot=1\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$state_dir" --slot "$slot" --role coordinator --generation "$wip_generation" --source "$state_dir/slots/$from_slot/coordinator"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$spark_root" --slot "$slot" --generation "$wip_generation"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$spark_root" --slot "$slot" --role spark-expert --generation "$wip_generation" --source "$spark_root/slots/$from_slot/spark-expert"\n'
+        + 'wip_clone_created_remote_hosts+=(rhea)\n'
+        + 'wip_clone_created_remote_roots+=("$spark_root")\n'
+        + 'test -s "$state_dir/slots/$slot/coordinator/FINGERPRINT"\n'
+        + 'test -s "$spark_root/slots/$slot/spark-expert/FINGERPRINT"\n'
+        + '# Calling explicit mid-build release must NOT roll back the clone.\n'
+        + 'wip_build_resource_release explicit\n'
+        + 'test -s "$state_dir/slots/$slot/coordinator/FINGERPRINT"\n'
+        + '# Simulate compile failure BEFORE wip_build_sealed=1!\n'
+        + 'exit 1\n'
+    )
+    proc = subprocess.run(
+        ['bash', '-c', harness],
+        env={**os.environ, 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 1
+    assert 'rolled back failed --from-slot clone destination' in proc.stderr
+
+    # On disk after failed clone compile:
+    assert not (state_dir / 'slots' / new_slot).exists(), 'failed clone slot must not remain on coordinator'
+    assert not (state_dir / 'slot-owners' / f'{new_slot}.meta.json').exists()
+    assert not (state_dir / 'slot-owners' / new_slot).exists()
+    assert not (spark_root / 'slots' / new_slot).exists(), 'failed clone slot must not remain on Spark'
+    # Pre-existing base and commit-A slots are untouched!
+    assert (state_dir / 'slots/claude-ingress820/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_GOOD_A'
+    assert (state_dir / 'slots/claude804/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_BASE_804'
+    assert (spark_root / 'slots/claude804/spark-expert/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_SPARK_BASE'
+
+    # Retrying commit B immediately succeeds cleanly!
+    retry = lc.resolve_slot_target(
+        state_dir, cache_root, instance='claude804', slot='claude-ingress820',
+        from_slot='claude804', revision=SHA_B, owner='claude', item_id=820, auto_name=True,
+    )
+    assert retry['slot'] == new_slot and retry['action'] == 'commit-derived-clone'
+
+    # When wip_build_sealed=1 (or exit 0), rollback must NOT delete the sealed slot.
+    harness_ok = (
+        'set -euo pipefail\n'
+        'release_is_lan_seed() { return 1; }\n'
+        + helpers
+        + f'\nstate_dir={str(state_dir)!r}\n'
+        + f'slot={new_slot!r}\n'
+        + 'trap wip_build_resource_release EXIT\n'
+        + 'mkdir -p "$state_dir/slots/$slot/coordinator"\n'
+        + 'wip_clone_created_slot=1\n'
+        + 'wip_build_sealed=1\n'
+        + 'exit 1\n'
+    )
+    proc_ok = subprocess.run(['bash', '-c', harness_ok], capture_output=True, text=True, timeout=30)
+    assert proc_ok.returncode == 1
+    assert (state_dir / 'slots' / new_slot / 'coordinator').is_dir()
+
+
+def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch, tmp_path):
+    """Important 1 (part B): `--arm-wip` + `--arm-repo` resolves the launcher commit and
+    verifies it against `.cuteafd-source-revision` on coordinator and every active Spark in
+    `preflight_job`, failing closed on mismatch unless `--allow-arm-repo-mismatch` is set."""
+    repo_a = tmp_path / 'repo-a'
+    rev_a = _init_git_repo(repo_a, message='rev-a')
+    repo_b = tmp_path / 'repo-b'
+    rev_b = _init_git_repo(repo_b, message='rev-b')
+
+    monkeypatch.setattr(cards, 'container_targets', lambda job: None)
+    monkeypatch.setattr(cards, 'preflight_deployment', lambda job, arm: {
+        'spark_roles': [{'rank': 0, 'experts': False, 'audio_encoder': False}],
+        'artifact_requirements': {},
+    })
+    monkeypatch.setattr(cards, 'resolve_container_keys', lambda entry: {'sparks': ['ostrich']})
+
+    fake_job = {
+        'card': 'c1', 'arm': 'cand', 'probes': [],
+        'needs': {'coordinator': [], 'spark': [], 'audio': False},
+        'entry': {'set': {}, 'family': 'ergo', 'sparks': ['ostrich'], 'run_args': ['--wip', 'claude-ingress820']},
+    }
+
+    # 1. Resolve --arm-wip arm with --arm-repo pointing at rev_b while slot is sealed at rev_a -> FAILS CLOSED!
+    arms_bad = {'cand': {'instance': 'cand', 'slot': 'claude-ingress820', 'wip_instance': 'claude804'}}
+    cards.resolve_launchers(arms_bad, [f'cand={repo_b}'], {}, repo_a, tmp_path, 't1', dry=False)
+    assert arms_bad['cand']['explicit_arm_repo'] is True
+    assert arms_bad['cand']['repo_commit'] == rev_b
+    assert arms_bad['cand']['arm_repo_revision'] == rev_b
+
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_a,
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    with pytest.raises(ValueError) as exc_bad:
+        cards.preflight_job(fake_job, arms_bad['cand'])
+    msg = str(exc_bad.value)
+    assert 'raptor: slot claude804:claude-ingress820 sealed source revision' in msg
+    assert 'ostrich: slot claude804:claude-ingress820 sealed source revision' in msg
+    assert '--allow-arm-repo-mismatch' in msg
+
+    # 2. Coordinator matches rev_b, Spark ostrich holds rev_a -> STILL FAILS CLOSED on Spark!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_b if host == 'raptor' else rev_a,
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    with pytest.raises(ValueError, match=r'ostrich: slot claude804:claude-ingress820 sealed source revision'):
+        cards.preflight_job(fake_job, arms_bad['cand'])
+
+    # 3. With explicit --allow-arm-repo-mismatch -> SUCCEEDS!
+    arms_override = {'cand': {'instance': 'cand', 'slot': 'claude-ingress820', 'wip_instance': 'claude804'}}
+    cards.resolve_launchers(
+        arms_override, [f'cand={repo_b}'], {}, repo_a, tmp_path, 't1', dry=False,
+        allow_arm_repo_mismatch=True,
+    )
+    assert arms_override['cand']['allow_arm_repo_mismatch'] is True
+    artifacts_override = cards.preflight_job(fake_job, arms_override['cand'])
+    assert set(artifacts_override) == {'raptor', 'ostrich'}
+
+    # 4. Matching revision (both raptor and ostrich sealed at rev_b) -> SUCCEEDS without override!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_b,
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    artifacts_ok = cards.preflight_job(fake_job, arms_bad['cand'])
+    assert set(artifacts_ok) == {'raptor', 'ostrich'}
+
+    # 5. Dirty --arm-repo matches dirty sealed slot and mismatches clean slot.
+    (repo_b / 'f.txt').write_text('dirty-edit\n', encoding='utf-8')
+    arms_dirty = {'cand': {'instance': 'cand', 'slot': 'claude-ingress820', 'wip_instance': 'claude804'}}
+    cards.resolve_launchers(arms_dirty, [f'cand={repo_b}'], {}, repo_a, tmp_path, 't1', dry=False)
+    assert arms_dirty['cand']['arm_repo_revision'] == f'{rev_b} dirty'
+    with pytest.raises(ValueError, match='--allow-arm-repo-mismatch'):
+        cards.preflight_job(fake_job, arms_dirty['cand'])
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': f'{rev_b} dirty',
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    assert set(cards.preflight_job(fake_job, arms_dirty['cand'])) == {'raptor', 'ostrich'}
+
+
+def test_two_arm_wip_runs_in_one_state_folder_refuse_live_lock_and_slot_overwrite(monkeypatch, tmp_path):
+    """Important 2: a live run holds an exclusive flock on `<state>/.wip-cards.lock` (never
+    during `--dry-run`) blocking concurrent `--arm-wip` runs immediately with holder info; and
+    sequential `--arm-wip` runs targeting a state dir with existing `plan.json` / `job.json` /
+    `matrix.json` for a DIFFERENT slot fail closed without touching files (while `--resume`
+    with matching slots and build-only `plan.json` replacement work cleanly)."""
+    kit_dir = tmp_path / 'kit'
+    kit_dir.mkdir()
+    cfg = kit_dir / 'tiny.config'
+    cfg.write_text('FAMILY=ergo\nMODEL_ID=x/y\nSPARK_COUNT=0\nRTX_GPUS=1\nCOORDINATOR_GPUS=1\n', encoding='utf-8')
+    (kit_dir / 'matrix-tiny.json').write_text(json.dumps({
+        'entries': [{'name': 'tiny-card', 'family': 'ergo', 'config': str(cfg), 'sparks': [], 'set': {}}],
+    }), encoding='utf-8')
+    fake_repo = tmp_path / 'fake-repo'
+    _init_git_repo(fake_repo, message='r1')
+
+    monkeypatch.setattr(cards, 'check_launcher_submodules', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'resolve_launchers', lambda arms, *a, **kw: [
+        arm.update({'repo': str(fake_repo), 'repo_commit': SHA_A}) for arm in arms.values()
+    ])
+    monkeypatch.setattr(cards, 'dry_run_deployments', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'requested_panels', lambda *a, **kw: {'baseline'})
+    monkeypatch.setattr(cards, 'slot_needs', lambda *a, **kw: {'coordinator': [], 'spark': [], 'audio': False})
+    monkeypatch.setattr(cards, 'resolve_binary', lambda *a, **kw: '/bin/true')
+    monkeypatch.setattr(cards, 'current_card_reports', lambda *a, **kw: [])
+    monkeypatch.setattr(cards, 'install_stop_handlers', lambda: None)
+
+    # Part A: Real cross-process exclusive flock contention on <state>/.wip-cards.lock.
+    live_state = tmp_path / 'runs-live'
+    live_state.mkdir()
+    ready_file = tmp_path / 'lock-held.ready'
+    holder_code = (
+        'import fcntl, json, os, pathlib, sys, time\n'
+        'lp = pathlib.Path(sys.argv[1])\n'
+        'rf = pathlib.Path(sys.argv[2])\n'
+        'fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o644)\n'
+        'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+        'payload = json.dumps({"pid": os.getpid(), "task": "run-1", "arms": {"cand": {"wip_instance": "claude804", "slot": "slotA"}}, "command": "wip-cards.py --arm-wip cand=claude804"})\n'
+        'os.ftruncate(fd, 0); os.lseek(fd, 0, os.SEEK_SET); os.write(fd, payload.encode()); os.fsync(fd)\n'
+        'rf.write_text(str(os.getpid()))\n'
+        'time.sleep(30)\n'
+    )
+    holder = subprocess.Popen([sys.executable, '-c', holder_code, str(live_state / '.wip-cards.lock'), str(ready_file)])
+    try:
+        for _ in range(100):
+            if ready_file.is_file() and ready_file.read_text().strip():
+                break
+            import time
+            time.sleep(0.05)
+        assert ready_file.is_file()
+        holder_pid = ready_file.read_text().strip()
+
+        # Live --arm-wip run targeting the locked state folder MUST fail closed immediately!
+        monkeypatch.setattr(sys, 'argv', [
+            'wip-cards.py', '--kit', str(kit_dir), '--cards', 'tiny-card', '--matrix',
+            '--task', 'run-2', '--state', str(live_state),
+            '--arm', 'cand=c1:slotB', '--arm-wip', 'cand=claude804',
+        ])
+        with pytest.raises(ValueError) as exc_lock:
+            cards.main()
+        lock_msg = str(exc_lock.value)
+        assert 'already locked by another live wip-cards run' in lock_msg
+        assert f'pid={holder_pid}' in lock_msg
+        assert 'slotA' in lock_msg
+
+        # --dry-run NEVER acquires or touches the lock, so it still succeeds cleanly!
+        monkeypatch.setattr(sys, 'argv', [
+            'wip-cards.py', '--kit', str(kit_dir), '--cards', 'tiny-card', '--matrix',
+            '--task', 'run-2', '--state', str(live_state),
+            '--arm', 'cand=c1:slotB', '--arm-wip', 'cand=claude804', '--dry-run',
+        ])
+        assert cards.main() == 0
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
+
+    # After holder exits, lock is released cleanly!
+    with cards.state_folder_lock(live_state, task='after', arms={'cand': {'instance': 'c1', 'slot': 'slotB'}}):
+        info = json.loads((live_state / '.wip-cards.lock').read_text())
+        assert info['pid'] == os.getpid() and info['task'] == 'after'
+
+    # Part B: Sequential --arm-wip overwrite refusal (no exit file, no --build).
+    arms_a = {'cand': {'instance': 'c1', 'wip_instance': 'claude804', 'slot': 'slotA'}}
+    arms_b = {'cand': {'instance': 'c1', 'wip_instance': 'claude804', 'slot': 'slotB'}}
+
+    # B1: plan.json with serving jobs for slotA refuses slotB, allows --resume slotA!
+    st_plan = tmp_path / 'seq-plan'
+    st_plan.mkdir()
+    (st_plan / 'plan.json').write_text(json.dumps({
+        'task': 'run-1',
+        'arms': arms_a,
+        'jobs': [{'card': 'tiny-card', 'arm': 'cand', 'repeat': 1}],
+    }), encoding='utf-8')
+    snap_p = _snapshot_tree(st_plan)
+    with pytest.raises(ValueError, match=r'already holds plan\.json jobs for arm cand on claude804:slotA, not claude804:slotB'):
+        cards.check_state_folder_conflicts(st_plan, {}, arms_b, resume=False)
+    assert _snapshot_tree(st_plan) == snap_p
+    cards.check_state_folder_conflicts(st_plan, {}, arms_a, resume=True)
+
+    # B2: */matrix.json alone for slotA refuses slotB, allows --resume slotA!
+    st_mat = tmp_path / 'seq-matrix'
+    (st_mat / 'tiny-card-cand-r1').mkdir(parents=True)
+    (st_mat / 'tiny-card-cand-r1/matrix.json').write_text(json.dumps({
+        'build': 'wip-cards',
+        'entries': [{'name': 'tiny-card-cand-r1', 'set': {'WIP_INSTANCE': 'claude804'}, 'run_args': ['--wip', 'slotA']}],
+    }), encoding='utf-8')
+    snap_m = _snapshot_tree(st_mat)
+    with pytest.raises(ValueError, match=r'already holds tiny-card-cand-r1/matrix\.json targeting claude804:slotA'):
+        cards.check_state_folder_conflicts(st_mat, {}, arms_b, resume=False)
+    assert _snapshot_tree(st_mat) == snap_m
+    cards.check_state_folder_conflicts(st_mat, {}, arms_a, resume=True)
+
+    # B3: */job.json alone for slotA refuses slotB, allows --resume slotA!
+    st_job = tmp_path / 'seq-job'
+    (st_job / 'tiny-card-cand-r1').mkdir(parents=True)
+    (st_job / 'tiny-card-cand-r1/job.json').write_text(json.dumps({
+        'arm': 'cand',
+        'entry': {'set': {'WIP_INSTANCE': 'claude804'}, 'run_args': ['--wip', 'slotA']},
+    }), encoding='utf-8')
+    snap_j = _snapshot_tree(st_job)
+    with pytest.raises(ValueError, match=r'already holds tiny-card-cand-r1/job\.json for arm cand targeting claude804:slotA'):
+        cards.check_state_folder_conflicts(st_job, {}, arms_b, resume=False)
+    assert _snapshot_tree(st_job) == snap_j
+    cards.check_state_folder_conflicts(st_job, {}, arms_a, resume=True)
+
+    # B4: build-only plan.json (jobs: []) CAN be replaced cleanly!
+    st_bo = tmp_path / 'seq-build-only'
+    st_bo.mkdir()
+    (st_bo / 'plan.json').write_text(json.dumps({'task': 'b1', 'arms': arms_a, 'jobs': []}), encoding='utf-8')
+    cards.check_state_folder_conflicts(st_bo, {}, arms_b, resume=False)
+
+
+def test_wip_sh_hand_run_without_peer_or_item_legacy_same_item_and_recreate(tmp_path):
+    """Important 3 + dirty-tree notice: manual `./wip.sh` runs without PEERSWARM_PEER or
+    PEERSWARM_ITEM_ID reuse the same commit, derive `<slot>-<sha8>` with `--auto-name`, and
+    succeed with `--recreate` — while foreign-owned slots still fail closed! Legacy slots
+    with matching `item_id` and no `owner` also work; dirty trees print the edit-loop notice."""
+    # Stage a standalone git repo outside peerswarm.state so wip_resolve_peerswarm_item_id
+    # leaves PEERSWARM_ITEM_ID genuinely unset (matching manual `./wip.sh` outside a task worktree).
+    wt = tmp_path / 'manual-repo'
+    rev_head = _init_git_repo(wt, message='manual-head')
+    for name in ('scripts', 'python', 'rust', 'docker', 'third_party'):
+        src = ROOT / name
+        if src.exists():
+            (wt / name).symlink_to(src)
+    wip_copy = wt / 'wip.sh'
+    wip_copy.write_bytes((ROOT / 'wip.sh').read_bytes())
+    wip_copy.chmod(0o755)
+    subprocess.run(['git', '-C', str(wt), 'add', 'wip.sh'], check=True)
+    subprocess.run(['git', '-C', str(wt), 'commit', '-q', '-m', 'add wip.sh'], check=True)
+    rev_head = subprocess.check_output(['git', '-C', str(wt), 'rev-parse', 'HEAD'], text=True).strip()
+    tag_head = lc.commit_tag(rev_head)
+    other_rev = SHA_A if rev_head != SHA_A else SHA_B
+
+    cache_root = tmp_path / 'caches'
+    state_dir = cache_root / 'builds' / 'wip'
+
+    # 1. Manual unowned slot at SAME commit (`current`).
+    _seal_real_slot(state_dir, instance='', slot='current', role='coordinator', revision=rev_head, binary_marker='BIN_CUR')
+    # 2. Manual unowned slot at OTHER commit (`manual-old`).
+    _seal_real_slot(state_dir, instance='', slot='manual-old', role='coordinator', revision=other_rev, binary_marker='BIN_OLD')
+    # 3. Swarm foreign-owned slot (`swarm-claude`, owner=claude, item_id=820).
+    _seal_real_slot(state_dir, instance='', slot='swarm-claude', role='coordinator', revision=other_rev, binary_marker='BIN_SWARM')
+    lc.record_slot_owner(
+        state_dir, instance='', slot='swarm-claude', requested_slot='swarm-claude',
+        revision=other_rev, owner='claude', item_id=820,
+    )
+    # 4. Pre-#829 legacy slot with item_id=820 and NO owner (`legacy-item820`).
+    _seal_real_slot(state_dir, instance='', slot='legacy-item820', role='coordinator', revision=other_rev, binary_marker='BIN_LEG')
+    (cache_root / 'wip-slots').mkdir(parents=True, exist_ok=True)
+    (cache_root / 'wip-slots' / 'legacy-item820.json').write_text(
+        json.dumps({'slot': 'legacy-item820', 'wip_instance': '', 'item_id': 820}), encoding='utf-8',
+    )
+
+    cfg = tmp_path / 'build.config'
+    cfg.write_text(
+        'FAMILY=ergo\nMODEL_ID=wrldsuksgo2mars/Ergo-EXL3-K4-MC\n'
+        'COORDINATOR_GPUS=1\nRTX_GPUS=1\nSPARK_COUNT=0\n',
+        encoding='utf-8',
+    )
+    stub_bin = tmp_path / 'stub-bin'
+    stub_bin.mkdir()
+    for tool in ('docker', 'ssh', 'rsync', 'nvidia-smi', 'peerswarm'):
+        p = stub_bin / tool
+        p.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        p.chmod(0o755)
+
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ('PEERSWARM_PEER', 'PEERSWARM_ITEM_ID', 'PEERSWARM_ITEM', 'CUTEAFD_WIP_TASK', 'WIP_INSTANCE', 'WIP_ROOT')
+    }
+    clean_env.update({
+        'PATH': f'{stub_bin}:{os.environ["PATH"]}',
+        'CUTEAFD_CACHE_ROOT': str(cache_root),
+        'WIP_ROOT': str(state_dir),
+        'CUTEAFD_WIP_ERGO_AOT': 'ON',
+        'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': '',
+        'CUTEAFD_WIP_EXPERT_FAMILIES': '',
+        'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': '',
+        'CUTEAFD_WIP_SPARK_TP_ROLES': '',
+    })
+
+    # A. Hand-run same commit -> SUCCEEDS (reuse-same-commit)!
+    r_same = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'current', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env=clean_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_same.returncode == 0, r_same.stderr
+    assert 'WIP_RESOLVED_SLOT=current ' in r_same.stdout and 'action=reuse-same-commit' in r_same.stdout
+
+    # B. Hand-run different commit WITHOUT --auto-name -> refuses with <slot>-<sha8>; WITH --auto-name -> SUCCEEDS!
+    r_diff_no = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'manual-old', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env=clean_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_diff_no.returncode != 0 and f'manual-old-{tag_head}' in r_diff_no.stderr
+
+    r_diff_auto = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'manual-old', '--auto-name', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env=clean_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_diff_auto.returncode == 0, r_diff_auto.stderr
+    assert f'WIP_RESOLVED_SLOT=manual-old-{tag_head}' in r_diff_auto.stdout
+
+    # C. Hand-run with --recreate on unowned slot -> SUCCEEDS!
+    r_rec = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'manual-old', '--recreate', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env=clean_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_rec.returncode == 0, r_rec.stderr
+    assert 'WIP_RESOLVED_SLOT=manual-old ' in r_rec.stdout and 'action=recreate' in r_rec.stdout
+
+    # D. Hand-run against a FOREIGN swarm-owned slot STILL FAILS CLOSED (even with --auto-name or --recreate)!
+    for flag in ('--auto-name', '--recreate'):
+        r_for = subprocess.run(
+            ['bash', str(wip_copy), '--slot', 'swarm-claude', flag, '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+            env=clean_env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_for.returncode != 0, f'expected foreign refusal with {flag}'
+        assert 'owner=claude' in r_for.stderr
+
+    # E. Legacy slot with matching item_id=820 and no owner: claude/#820 SUCCEEDS with --auto-name; codex/#821 FAILS!
+    r_leg_ok = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'legacy-item820', '--auto-name', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env={**clean_env, 'PEERSWARM_PEER': 'claude', 'PEERSWARM_ITEM_ID': '820'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r_leg_ok.returncode == 0, r_leg_ok.stderr
+    assert f'WIP_RESOLVED_SLOT=legacy-item820-{tag_head}' in r_leg_ok.stdout
+
+    r_leg_bad = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'legacy-item820', '--auto-name', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env={**clean_env, 'PEERSWARM_PEER': 'codex', 'PEERSWARM_ITEM_ID': '821'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r_leg_bad.returncode != 0
+
+    # F. Peer-only (PEERSWARM_PEER=claude, no PEERSWARM_ITEM_ID) against peer-only slot -> SUCCEEDS!
+    _seal_real_slot(state_dir, instance='', slot='peer-only', role='coordinator', revision=rev_head, binary_marker='BIN_P')
+    lc.record_slot_owner(state_dir, instance='', slot='peer-only', revision=rev_head, owner='claude')
+    r_peer_only = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'peer-only', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env={**clean_env, 'PEERSWARM_PEER': 'claude'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r_peer_only.returncode == 0, r_peer_only.stderr
+
+    # G. Dirty working tree prints the edit-loop mutability notice!
+    (wt / 'f.txt').write_text('dirty-change\n', encoding='utf-8')
+    r_dirty = subprocess.run(
+        ['bash', str(wip_copy), '--slot', 'fresh-dirty', '--role', 'coordinator', '--config', str(cfg), '--dry-run'],
+        env=clean_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_dirty.returncode == 0, r_dirty.stderr
+    assert '# note: dirty working tree — slot fresh-dirty is mutable across edit loops' in r_dirty.stdout
+
+
+def test_resume_with_auto_name_and_default_commit_scoped_state_dir(monkeypatch, tmp_path):
+    """Important 4: when `--auto-name` is set and `--state` is omitted, default state dir is
+    `builds/<task>/<sha8>` so commit B never collides with commit A; and `--resume` forwards
+    `resume=True` into `build_arms` so resuming an `--auto-name` run completes cleanly."""
+    builds_dir = _patch_build_arms_env(monkeypatch, tmp_path)
+    repo = tmp_path / 'repo'
+    rev_a = _init_git_repo(repo, message='commit-a')
+    rev_b = _commit_in_repo(repo, 'commit-b')
+    sha8_a = lc.commit_tag(rev_a)
+    sha8_b = lc.commit_tag(rev_b)
+    task = 'auto-resume-task'
+
+    # Verify default_state_dir single-rev exact `builds/<task>/<sha8>` and multi-rev determinism.
+    assert cards.default_state_dir(task, {'c': rev_a}, auto_name=False, builds_dir=builds_dir) == builds_dir / task
+    assert cards.default_state_dir(task, {'c': rev_a}, auto_name=True, builds_dir=builds_dir) == builds_dir / task / sha8_a
+    multi1 = cards.default_state_dir(task, {'a': rev_a, 'b': rev_b}, auto_name=True, builds_dir=builds_dir)
+    multi2 = cards.default_state_dir(task, {'b': rev_b, 'a': rev_a}, auto_name=True, builds_dir=builds_dir)
+    assert multi1 == multi2 and multi1.parent == builds_dir / task and len(multi1.name) == 8
+
+    kit_dir = tmp_path / 'kit'
+    kit_dir.mkdir()
+    cfg = kit_dir / 'tiny.config'
+    cfg.write_text('FAMILY=ergo\nMODEL_ID=x/y\nSPARK_COUNT=0\nRTX_GPUS=1\nCOORDINATOR_GPUS=1\n', encoding='utf-8')
+    (kit_dir / 'matrix-tiny.json').write_text(json.dumps({
+        'entries': [{'name': 'tiny-card', 'family': 'ergo', 'config': str(cfg), 'sparks': [], 'set': {}}],
+    }), encoding='utf-8')
+
+    def _fake_build(cmd, *, env=None, cwd=None, timeout=None):
+        if any('wip-source-checkout.sh' in str(c) for c in cmd):
+            rev_arg = cmd[-2]
+            dest = Path(cmd[-1])
+            subprocess.run(['git', '-C', str(repo), 'clone', '-q', str(repo), str(dest)], check=True)
+            subprocess.run(['git', '-C', str(dest), 'checkout', '-q', '--detach', rev_arg], check=True)
+            return 0
+        if env and any(str(c).endswith('wip.sh') for c in cmd):
+            target_root = Path(env['WIP_ROOT'])
+            target_inst = env['WIP_INSTANCE']
+            target_slot = cmd[cmd.index('--slot') + 1]
+            checked_rev = subprocess.check_output(['git', '-C', str(cwd), 'rev-parse', 'HEAD'], text=True).strip()
+            _seal_real_slot(
+                target_root, instance=target_inst, slot=target_slot, role='coordinator',
+                revision=checked_rev, binary_marker=f'BIN_{checked_rev[:8]}', generation=f'g-{checked_rev[:8]}',
+            )
+            lc.record_slot_owner(
+                target_root, instance=target_inst, slot=target_slot,
+                requested_slot=env.get('CUTEAFD_WIP_REQUESTED_SLOT'), revision=checked_rev,
+                owner=env.get('PEERSWARM_PEER'), item_id=env.get('PEERSWARM_ITEM_ID'),
+                task=env.get('CUTEAFD_WIP_TASK'),
+            )
+        return 0
+
+    monkeypatch.setattr(cards, 'run_build', _fake_build)
+    monkeypatch.setattr(cards, 'resolve_builds', lambda items: {
+        item.split('=', 1)[0]: item.split('=', 1)[1] for item in items
+    })
+    monkeypatch.setattr(cards, 'check_launcher_submodules', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'requested_panels', lambda *a, **kw: {'baseline'})
+    monkeypatch.setattr(cards, 'binary_supports', lambda *a, **kw: None)
+    monkeypatch.setattr(cards, 'slot_needs', lambda *a, **kw: {'coordinator': [], 'spark': [], 'audio': False})
+    monkeypatch.setattr(cards, 'resolve_binary', lambda *a, **kw: '/bin/true')
+    monkeypatch.setattr(cards, 'current_card_reports', lambda *a, **kw: [])
+    monkeypatch.setattr(cards, 'install_stop_handlers', lambda: None)
+    monkeypatch.setattr(cards, 'preflight_job', lambda job, arm: {'raptor': {'slot': arm['slot'], 'seal_sha256': 's-' + arm['slot']}})
+    monkeypatch.setattr(cards, 'assert_absent', lambda job: None)
+
+    @cards.contextlib.contextmanager
+    def _fake_turn(*a, **kw):
+        yield
+
+    monkeypatch.setattr(cards, 'serving_turn', _fake_turn)
+    smoke_mode = {'fail': False}
+
+    def _fake_detached(cmd, log, exit_file, env):
+        Path(log).write_text('ok\n', encoding='utf-8')
+        code = 1 if smoke_mode['fail'] else 0
+        Path(exit_file).write_text(f'{code}\n', encoding='utf-8')
+        return type('P', (), {'code': code})()
+
+    monkeypatch.setattr(cards, 'detached', _fake_detached)
+    monkeypatch.setattr(cards, 'wait_detached', lambda p: p.code)
+    monkeypatch.setattr(cards, 'summarize_job', lambda job, code: {
+        'card': job['card'], 'arm': job['arm'], 'repeat': job['repeat'], 'simulated': False,
+        'status': 'pass' if code == 0 else 'failed', 'exit_code': code,
+        'precheck': {'speculator': 'none'},
+    })
+    monkeypatch.setenv('PEERSWARM_PEER', 'claude')
+    monkeypatch.setenv('PEERSWARM_ITEM_ID', '829')
+
+    # Run 1: Commit A with --auto-name and NO --state -> uses builds/<task>/<sha8A>.
+    monkeypatch.setattr(sys, 'argv', [
+        'wip-cards.py', '--kit', str(kit_dir), '--cards', 'tiny-card', '--matrix',
+        '--task', task, '--arm', 'c=i1:s1', '--build', f'c={rev_a}', '--auto-name',
+    ])
+    assert cards.main() == 0
+    state_a = builds_dir / task / sha8_a
+    assert (state_a / 'plan.json').is_file()
+    assert json.loads((state_a / 'plan.json').read_text())['arms']['c']['instance'] == 'i1'
+
+    # Run 2: Commit B with SAME --task, --auto-name, NO --state, and simulated serving failure!
+    smoke_mode['fail'] = True
+    monkeypatch.setattr(sys, 'argv', [
+        'wip-cards.py', '--kit', str(kit_dir), '--cards', 'tiny-card', '--matrix',
+        '--task', task, '--arm', 'c=i1:s1', '--build', f'c={rev_b}', '--auto-name',
+    ])
+    assert cards.main() == 1
+    state_b = builds_dir / task / sha8_b
+    assert state_b != state_a and (state_b / 'plan.json').is_file()
+    plan_b = json.loads((state_b / 'plan.json').read_text())
+    assert plan_b['arms']['c']['instance'] == f'i1-{sha8_b}'
+    assert plan_b['arms']['c']['slot'] == f's1-{sha8_b}'
+
+    # Run 3: --resume on commit B with SAME CLI args -> MUST pass conflict checks in main AND build_arms!
+    smoke_mode['fail'] = False
+    monkeypatch.setattr(sys, 'argv', [
+        'wip-cards.py', '--kit', str(kit_dir), '--cards', 'tiny-card', '--matrix',
+        '--task', task, '--arm', 'c=i1:s1', '--build', f'c={rev_b}', '--auto-name', '--resume',
+    ])
+    assert cards.main() == 0
+    plan_b_resumed = json.loads((state_b / 'plan.json').read_text())
+    assert plan_b_resumed['arms']['c']['instance'] == f'i1-{sha8_b}'
+    assert plan_b_resumed['arms']['c']['build_resolution']['action'] == 'commit-derived-reuse'
+    assert (state_b / 'tiny-card-c-r1/attempt-1/exit').is_file()
+
+
+def test_clean_commit_build_key_mismatch_unsealed_reuse_from_slot_same_commit_and_submodule_check(monkeypatch, tmp_path):
+    """Important 5 + Nits (same-commit --from-slot message, unsealed failed root reuse,
+    and interrupted submodule checkout detection on `reuse-commit`)."""
+    cache_root = tmp_path / 'caches'
+    builds_dir = cache_root / 'builds'
+    state_dir = builds_dir / 'wip-bk1'
+
+    # 1. Clean commit build_key mismatch refuses without --auto-name and derives distinct slot with --auto-name!
+    key_1 = '1' * 64
+    key_2 = '2' * 64
+    base_k1 = 'a' * 64
+    base_k2 = 'b' * 64
+    _seal_real_slot(
+        state_dir, instance='bk1', slot='s1', role='coordinator',
+        revision=SHA_A, binary_marker='BIN_K1', build_key=key_1,
+    )
+    lc.record_slot_owner(
+        state_dir, instance='bk1', slot='s1', revision=SHA_A,
+        owner='claude', item_id=829, base_build_key=base_k1,
+    )
+
+    # Same clean commit + same build_key -> reuse-same-commit.
+    ok_same = lc.resolve_slot_target(
+        state_dir, cache_root, instance='bk1', slot='s1', revision=SHA_A,
+        owner='claude', item_id=829, build_key=key_1, base_build_key=base_k1,
+    )
+    assert ok_same['action'] == 'reuse-same-commit' and ok_same['slot'] == 's1'
+
+    # Same clean commit + different META build_key -> FAILS CLOSED without --auto-name!
+    with pytest.raises(lc.SlotCollisionError, match='with different build_key'):
+        lc.resolve_slot_target(
+            state_dir, cache_root, instance='bk1', slot='s1', revision=SHA_A,
+            owner='claude', item_id=829, build_key=key_2, auto_name=False,
+        )
+
+    # Same clean commit + different base_build_key (e.g. Cargo features/families) -> FAILS CLOSED without --auto-name,
+    # derives distinct slot WITH --auto-name!
+    with pytest.raises(lc.SlotCollisionError, match='with different build options key'):
+        lc.resolve_slot_target(
+            state_dir, cache_root, instance='bk1', slot='s1', revision=SHA_A,
+            owner='claude', item_id=829, base_build_key=base_k2, auto_name=False,
+        )
+    derived_bk = lc.resolve_slot_target(
+        state_dir, cache_root, instance='bk1', slot='s1', revision=SHA_A,
+        owner='claude', item_id=829, base_build_key=base_k2, auto_name=True,
+    )
+    assert derived_bk['action'] == 'commit-derived-fresh' and derived_bk['slot'] != 's1'
+
+    # Dirty commit remains mutable across edit loops even with different build_key!
+    _seal_real_slot(
+        state_dir, instance='bk1', slot='s-dirty', role='coordinator',
+        revision=f'{SHA_A} dirty', binary_marker='BIN_D', build_key=key_1,
+    )
+    lc.record_slot_owner(
+        state_dir, instance='bk1', slot='s-dirty', revision=f'{SHA_A} dirty',
+        owner='claude', item_id=829, base_build_key=base_k1,
+    )
+    dirty_ok = lc.resolve_slot_target(
+        state_dir, cache_root, instance='bk1', slot='s-dirty', revision=f'{SHA_A} dirty',
+        owner='claude', item_id=829, build_key=key_2, base_build_key=base_k2,
+    )
+    assert dirty_ok['action'] == 'reuse-same-commit'
+
+    # 2. Nit: re-running --from-slot against a slot that ALREADY holds this exact commit
+    # explicitly says it already holds this commit and suggests dropping --from-slot!
+    with pytest.raises(lc.SlotCollisionError) as exc_same_clone:
+        lc.resolve_slot_target(
+            state_dir, cache_root, instance='bk1', slot='s1', from_slot='base',
+            revision=SHA_A, owner='claude', item_id=829, auto_name=True,
+        )
+    assert 'already holds this commit' in str(exc_same_clone.value)
+    assert 'Drop --from-slot' in str(exc_same_clone.value)
+
+    # 3. Nit 7: unsealed WIP root from a failed compile at commit A can be reused directly by commit B!
+    _write_wip_root(
+        builds_dir, cache_root, task='t-unsealed', instance='unsealed1', slot='su1',
+        revision=SHA_A, owner='claude', item_id=829, sealed=False,
+    )
+    res_unsealed = lc.resolve_build_target(
+        builds_dir, cache_root, 't-unsealed', 'unsealed1', 'su1', SHA_B,
+        owner='claude', item_id=829, auto_name=False,
+    )
+    assert res_unsealed['action'] == 'reuse-unsealed' and res_unsealed['instance'] == 'unsealed1'
+
+    # Same for an unsealed wip.sh slot (directory created, claim written for SHA_A, no META.json).
+    (state_dir / 'slots' / 'unsealed-slot').mkdir(parents=True, exist_ok=True)
+    lc.record_slot_owner(
+        state_dir, instance='bk1', slot='unsealed-slot', revision=SHA_A, owner='claude', item_id=829,
+    )
+    slot_unsealed = lc.resolve_slot_target(
+        state_dir, cache_root, instance='bk1', slot='unsealed-slot', revision=SHA_B,
+        owner='claude', item_id=829, auto_name=False,
+    )
+    assert slot_unsealed['action'] == 'reuse-unsealed' and slot_unsealed['slot'] == 'unsealed-slot'
+
+    # 4. Interrupted source checkout: `reuse-commit` runs `submodule_problems` and fails closed!
+    monkeypatch.setattr(cards.cuteafd_paths, 'builds_root', lambda repo=None: builds_dir)
+    src_task = 't-sub'
+    src_dir = builds_dir / src_task / lc.source_checkout_name('cand', SHA_A)
+    actual_rev = _init_git_repo(src_dir, message='sub-test')
+    real_src = builds_dir / src_task / lc.source_checkout_name('cand', actual_rev)
+    src_dir.rename(real_src)
+    monkeypatch.setattr(cards, 'submodule_problems', lambda path: ['third_party/sparkinfer is not initialized'])
+    with pytest.raises(ValueError, match='incomplete checkout.*third_party/sparkinfer is not initialized'):
+        cards.resolve_build_source(src_task, 'cand', actual_rev)
+    monkeypatch.setattr(cards, 'submodule_problems', lambda path: [])
+    resolved_src, mode = cards.resolve_build_source(src_task, 'cand', actual_rev)
+    assert resolved_src == real_src and mode == 'reuse-commit'
