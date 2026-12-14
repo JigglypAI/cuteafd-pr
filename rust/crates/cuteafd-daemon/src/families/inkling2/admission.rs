@@ -152,9 +152,11 @@ pub(crate) fn reconcile_native(plan: &ResolvedPlan, devices: CoordinatorDevices<
 /// physical payloads. Rounded KV curves already charge their allocation tail;
 /// that tail must not be mistaken for bytes requested from cudaMalloc.
 pub(crate) fn reconcile_requests(plan: &ResolvedPlan, inputs: &cuteafd_loader::placement::families::inkling2::InklingInputs,
-    receipts: &[Receipt]) -> Result<()> {
+    receipts: &[Receipt], bms: Option<&cuteafd_loader::families::inkling2::bms_plan::SolvedSmall>) -> Result<()> {
     use std::collections::BTreeMap;
-    let contract = inputs.prepare(&plan.request)?;
+    let contract = if let Some(solved) = bms {
+        solved.request_contract(plan, receipts)?
+    } else { inputs.prepare(&plan.request)? };
     let selected = |id: &str| id.starts_with("inkling2.cache.") || id.starts_with("inkling2.kv.")
         || id.starts_with("inkling2.decode.") || id.starts_with("inkling2.unit.") || id.starts_with("inkling2.attention.")
         || id.starts_with("inkling2.target.") || id.starts_with("inkling2.head.");

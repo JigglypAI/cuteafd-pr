@@ -1137,6 +1137,14 @@ serial decode: live global KV rows, sliding-window KV, contiguous FIR bytes and
 logical bookkeeping, followed by one more cycle's logits. Dead rejected KV
 outside the committed horizon is excluded. The receipt names the first owner
 and differing byte; this remains a diagnostic, not a tolerance.
+
+For Small MC, the eager commit diagnostic also accepts `--gqa-kv-cache i4m`
+or `i8:i4m` with `--core-view original --swa-kv-cache i8 --draft-kv-cache fp8
+--prefill-waves 1 --host-cache-bytes 0`. Use one device or a distinct
+`--split-device`, up to 64 decode rows and page-aligned prefill capacity.
+Keep each width within the current 64-token page. For example,
+`--prefill 120 --width-invariance 1,8 --commit-invariance` includes a page
+seal. Graph replay, wide batches and Small BMS serving remain disabled.
 Run through `scripts/bench/golden-run.py --family inkling2 --spark-hosts ...`.
 Without `--width-invariance`, Inkling cold golden streams one native MXFP8 or MC EXL3 expert layer at a time.
 

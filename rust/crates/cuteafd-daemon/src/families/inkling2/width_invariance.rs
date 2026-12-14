@@ -1,6 +1,7 @@
 //! Teacher-forced width oracle on the admitted serving executor and real Spark experts.
-use super::{cache::{InklingPrefix, Placement}, engine::Execution, golden::GoldenArgs, owners::{UnitBuffers,UnitOwner}};
+use super::{cache::{InklingPrefix, Placement}, engine::Execution, golden::GoldenArgs, owners::UnitOwner};
 use crate::shared::{prefill_pipeline::{Unit,UnitSegment}, speculation::target::{BlockVerifyTarget,VerifyRequest,VerifyRow}};
+use crate::shared::prefix::view as checked_view;
 use anyhow::{ensure,Context,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use sha2::{Digest,Sha256};
@@ -61,7 +62,30 @@ fn verify_kept(execution:&mut Execution<'_>,placement:&mut Placement,tokens:&[u3
     else{target.restore(&mark)?;}
     Ok(result)
 }
+// At most two contiguous reads, even when the live SWA window wraps.
+fn ring_spans(len: usize, window: usize, rows: usize, stride: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    ensure!(rows >= window && window > 0 && stride > 0 && rows.checked_mul(stride).is_some(),
+        "invalid Inkling oracle ring geometry");
+    let start = len.saturating_sub(window) % rows;
+    let live = len.min(window);
+    let first = live.min(rows - start);
+    let mut spans = Vec::new();
+    if first > 0 { spans.push(start * stride..(start + first) * stride); }
+    if first < live { spans.push(0..(live - first) * stride); }
+    Ok(spans)
+}
+
+fn staged_spans(plan: cuteafd_loader::families::inkling2::bms::BmsOwners, slot: usize, len: usize)
+    -> Result<Vec<std::ops::Range<usize>>> {
+    let base = plan.staging_slot(slot)?.start;
+    let layer = plan.staging.layer_bytes()?;
+    // Exactly the complement of the stale suffixes zeroed by capture_at.
+    Ok(plan.mark().stale(len).enumerate().map(|(index, stale)|
+        base + index * layer..base + stale.start).collect())
+}
+
 fn state(execution:&Execution<'_>,placement:&Placement)->Result<BTreeMap<String,Vec<u8>>>{
+    ensure!(placement.len == placement.state_len, "oracle requires a committed placement");
     let mut output=BTreeMap::new();
     output.insert("bookkeeping".into(),serde_json::to_vec(&(placement.len,placement.state_len,&placement.units))?);
     for (rank,requests) in execution.request_ranks().enumerate(){
@@ -72,19 +96,33 @@ fn state(execution:&Execution<'_>,placement:&Placement)->Result<BTreeMap<String,
             let read=|buffer:Buffer|->Result<Vec<u8>>{let mut bytes=vec![0;buffer.bytes];stream.copy_d2h(&mut bytes,buffer)?;Ok(bytes)};
             output.insert(format!("rank.{rank}.conv"),read(bank.conv_for_sequence(placement.slot)?)?);
             for &layer in &bank.layout.global_layers{
-                let stride=bank.layout.page_bytes/64;let mut bytes=Vec::new();
+                let mut bytes=Vec::new();
                 for position in (0..placement.len).step_by(64){
                     let page=bank.page(layer,placement.units[position/64] as usize)?;
-                    bytes.extend(read(Buffer{bytes:(placement.len-position).min(64)*stride,..page})?);
+                    for span in cuteafd_loader::families::inkling2::bms::copy_page_spans(
+                        bank.layout.kv_format, execution.cfg.kv_heads / bank.layout.head_parts,
+                        execution.cfg.head_dim, page.bytes, (placement.len-position).min(64))? {
+                        bytes.extend(read(checked_view(page, span.start, span.len())?)?);
+                    }
                 }
                 output.insert(format!("rank.{rank}.global.layer.{layer}"),bytes);
             }
+            ensure!(bank.bms().is_some() == bank.layout.kv_format.bms_layout().is_some(),
+                "oracle BMS staging inventory differs from the admitted layout");
+            if let Some(bms) = bank.bms() {
+                let [staging, _, _] = bms.device_buffers();
+                for (index, span) in staged_spans(bms.plan, placement.slot, placement.len)?.into_iter().enumerate() {
+                    if span.is_empty() { continue; }
+                    let layer = super::bms::GLOBAL_VISITS[index];
+                    output.insert(format!("rank.{rank}.staging.layer.{layer}"),
+                        read(checked_view(staging, span.start, span.len())?)?);
+                }
+            }
             for (layer,geometry) in bank.layout.layers.iter().enumerate(){if geometry.ring_rows==0{continue;}
-                let ring=bank.field(placement.slot,layer,"ring")?;let stride=geometry.kv_width*4;
+                let ring=bank.field(placement.slot,layer,"ring")?;
                 let mut bytes=Vec::new();
-                for position in placement.len.saturating_sub(execution.cfg.window)..placement.len{
-                    let offset=position%geometry.ring_rows*stride;
-                    bytes.extend(read(Buffer{ptr:ring.ptr.wrapping_byte_add(offset),bytes:stride,..ring})?);
+                for span in ring_spans(placement.len, execution.cfg.window, geometry.ring_rows, bank.layout.ring_record_bytes())? {
+                    bytes.extend(read(checked_view(ring, span.start, span.len())?)?);
                 }
                 output.insert(format!("rank.{rank}.ring.layer.{layer}"),bytes);
             }
@@ -93,44 +131,95 @@ fn state(execution:&Execution<'_>,placement:&Placement)->Result<BTreeMap<String,
     }
     Ok(output)
 }
-fn restore(execution:&Execution<'_>)->Result<()> {
-    for requests in execution.request_ranks(){requests.cache.restore(0,0)?;requests.cache.drain()?;}
+// A serial next-token probe can be the first seal, even when all tested
+// widths stop short of the boundary. Restore all 64 records and headers so
+// both trials start with identical bytes beyond the prompt frontier too.
+fn copy_prompt_page(saved: &Placement, pages: usize, capture: bool,
+    copy: impl FnOnce(usize, usize, usize) -> Result<()>) -> Result<()> {
+    if saved.len % 64 == 0 { return Ok(()); }
+    let page = *saved.units.get(saved.len / 64).context("missing open prompt page")? as usize;
+    let spare = pages.checked_sub(1).context("empty page pool")?;
+    ensure!(page < pages && !saved.units.contains(&u32::try_from(spare)?),
+        "BMS oracle needs one spare pool page");
+    let (src, dst) = if capture { (page, spare) } else { (spare, page) };
+    copy(src, dst, 64)
+}
+
+fn prompt_mark(execution: &Execution<'_>, saved: &Placement, capture: bool) -> Result<()> {
+    ensure!(saved.slot == 0 && saved.len == saved.state_len, "invalid oracle prompt frontier");
+    for requests in execution.request_ranks() {
+        let bank = &requests.cache;
+        if bank.bms().is_some() {
+            copy_prompt_page(saved, bank.layout.pool_pages, capture,
+                |src, dst, rows| bank.copy_page_rows(src, dst, rows))?;
+        }
+        if capture { bank.capture_at(0, 0, saved.len)?; }
+        else { bank.restore_at(0, 0, saved.len)?; }
+        bank.drain()?;
+    }
     Ok(())
 }
 
 fn state_difference(actual:&BTreeMap<String,Vec<u8>>,expected:&BTreeMap<String,Vec<u8>>)->Option<serde_json::Value>{
-    actual.iter().find_map(|(owner,bytes)|{let reference=expected.get(owner)?;
+    if let Some(owner) = actual.keys().find(|key| !expected.contains_key(*key))
+        .or_else(|| expected.keys().find(|key| !actual.contains_key(*key))) {
+        return Some(serde_json::json!({"owner":owner,"actual_present":actual.contains_key(owner),
+            "reference_present":expected.contains_key(owner)}));
+    }
+    actual.iter().find_map(|(owner,bytes)|{let reference=&expected[owner];
         if bytes==reference{return None;}
         let first=bytes.iter().zip(reference).position(|(a,b)|a!=b).unwrap_or(bytes.len().min(reference.len()));
         Some(serde_json::json!({"owner":owner,"byte":first,"actual_bytes":bytes.len(),"reference_bytes":reference.len(),
             "actual":bytes.get(first),"reference":reference.get(first)}))
     })
 }
+
+// Compare the entire FP32 row, including non-winning tokens and signed zero.
+// Retain only the first differing word, without dumping logits or token text.
+fn logit_difference(actual: &[u8], reference: &[u8], rows: usize, vocab: usize) -> Result<Option<serde_json::Value>> {
+    let bytes = rows.checked_mul(vocab).and_then(|n| n.checked_mul(4)).context("oracle logits overflow")?;
+    ensure!(bytes > 0 && actual.len() == bytes && reference.len() == bytes, "oracle logits extent differs");
+    Ok(actual.chunks_exact(4).zip(reference.chunks_exact(4)).enumerate().find_map(|(word, (a, b))| {
+        (a != b).then(|| serde_json::json!({"row":word / vocab, "vocab_index":word % vocab,
+            "actual_bits":u32::from_le_bytes(a.try_into().unwrap()),
+            "reference_bits":u32::from_le_bytes(b.try_into().unwrap())}))
+    }))
+}
 fn digest(bytes:&[u8])->String { format!("{:x}",Sha256::digest(bytes)) }
-fn commit_sweep(execution:&mut Execution<'_>,saved:&Placement,tokens:&[u32],widths:&[usize])->Result<serde_json::Value>{
+fn commit_sweep(execution:&mut Execution<'_>,saved:&Placement,tokens:&[u32],widths:&[usize],base_logits:&[Vec<u8>])->Result<serde_json::Value>{
     let mut passes=Vec::new();let mut clean=true;
     execution.width_trace=None;
-    for &width in widths{for keep in 0..=width{
-        restore(execution)?;let mut reference=saved.clone();
+    let vocab = execution.cfg.unpadded_vocab_size;
+    for &width in widths {
+        let serial = base_logits[..width].concat();
+        for keep in 0..=width{
+        prompt_mark(execution, saved, false)?;let mut reference=saved.clone();
         for token in &tokens[..keep]{decode(execution,&mut reference,std::slice::from_ref(token))?;}
         let expected=state(execution,&reference)?;
         let next_reference=decode(execution,&mut reference,&tokens[keep..keep+1])?;
-        restore(execution)?;let mut candidate=saved.clone();
-        verify_kept(execution,&mut candidate,&tokens[..width],Some(keep))?;
+        prompt_mark(execution, saved, false)?;let mut candidate=saved.clone();
+        let verified = verify_kept(execution,&mut candidate,&tokens[..width],Some(keep))?;
+        let row_diff = logit_difference(&verified, &serial, width, vocab)?;
         let actual=state(execution,&candidate)?;let difference=state_difference(&actual,&expected);
         let next=decode(execution,&mut candidate,&tokens[keep..keep+1])?;
-        let next_equal=next==next_reference;clean&=difference.is_none()&&next_equal;
-        let result=serde_json::json!({"width":width,"accepted":keep,"first_state_difference":difference,"next_logits_equal":next_equal,"next_logits_sha256":digest(&next)});
+        let next_diff = logit_difference(&next, &next_reference, 1, vocab)?;
+        let next_equal=next_diff.is_none();clean&=difference.is_none()&&next_equal&&row_diff.is_none();
+        let result=serde_json::json!({"width":width,"accepted":keep,"first_state_difference":difference,
+            "first_verify_difference":row_diff,"first_next_difference":next_diff,
+            "verify_sha256":digest(&verified),"serial_sha256":digest(&serial),"next_logits_equal":next_equal,"next_logits_sha256":digest(&next)});
         println!("Inkling commit: {}",result);passes.push(result);
     }}Ok(serde_json::json!({"pass":clean,"passes":passes}))
 }
 fn compare(candidate:&Trace,reference:&[Trace],logits:&[u8],base_logits:&[Vec<u8>],vocab:usize)->Result<Vec<serde_json::Value>>{
+    ensure!(!reference.is_empty() && reference.len() == base_logits.len() && vocab > 0 &&
+        vocab.checked_mul(4).and_then(|pitch| pitch.checked_mul(reference.len())) == Some(logits.len()),
+        "width oracle logits extent differs");
     let mut differences=Vec::new();
     for (row,base) in reference.iter().enumerate(){
         let mut first=None;
         ensure!(candidate.samples.len()==base.samples.len(),"width trace stage inventory differs");
         for (sample,other) in candidate.samples.iter().zip(&base.samples){
-            ensure!(sample.layer==other.layer && sample.stage==other.stage && other.rows==1,"width trace order differs");
+            ensure!(sample.rows==reference.len() && sample.layer==other.layer && sample.stage==other.stage && other.rows==1,"width trace order differs");
             let order:Vec<&str>=if sample.stage=="experts"{
                 vec!["projection_input","expert_wire","route_logits","route_ids","route_weights","expert_output"]
             }else if sample.stage=="attention" && sample.buffers.contains_key("q_bf16"){
@@ -155,9 +244,10 @@ fn compare(candidate:&Trace,reference:&[Trace],logits:&[u8],base_logits:&[Vec<u8
             if first.is_some(){break;}
         }
         let baseline=&base_logits[row];let actual=&logits[row*vocab*4..(row+1)*vocab*4];
-        let logit_diff=actual!=baseline;
+        let first_logit=logit_difference(actual,baseline,1,vocab)?;
+        let logit_diff=first_logit.is_some();
         if first.is_some()||logit_diff{
-            differences.push(serde_json::json!({"row":row,"first":first,"logits_differ":logit_diff}));
+            differences.push(serde_json::json!({"row":row,"first":first,"logits_differ":logit_diff,"first_logit":first_logit}));
         }
     }Ok(differences)
 }
@@ -176,6 +266,120 @@ mod tests{
         assert_eq!(result[0]["first"]["different_bytes"],1);
         assert_eq!(result[0]["logits_differ"],false);Ok(())
     }
+    #[test]
+    fn committed_ring_and_staging_spans_follow_admitted_formats() -> Result<()> {
+        use cuteafd_core::{GqaBmsKvLayout::{I4m, I8I4m}, GqaRowServingLayout::{I8, Bf16}};
+        use cuteafd_loader::families::inkling2::{Inkling2Config, bms::BmsOwners, execution::CacheLayout};
+        let cfg = Inkling2Config::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
+        for parts in [1, 2] {
+            for format in [I8, Bf16] {
+                let layout = CacheLayout::with_formats(&cfg, 2, 130, I8, format, parts)?;
+                let ring = layout.layers.iter().find(|l| l.ring_rows > 0).unwrap();
+                let stride = layout.ring_record_bytes();
+                for len in [1, 64, 65, ring.ring_rows + 1, 8192] {
+                    let spans = ring_spans(len, cfg.window, ring.ring_rows, stride)?;
+                    assert!(spans.iter().all(|s| s.end <= ring.fields["ring"].len()));
+                    assert_eq!(spans.iter().map(|s| s.len()).sum::<usize>(), len.min(cfg.window) * stride);
+                    assert_eq!(spans[0].start, len.saturating_sub(cfg.window) % ring.ring_rows * stride);
+                    if len == ring.ring_rows + 1 { assert_eq!(spans[1], 0..stride); }
+                }
+            }
+            for format in [I4m, I8I4m] {
+                let plan = BmsOwners::new(false, parts, format, 8, 2, 4096, 64)?;
+                for len in [63, 64, 65, 128, 8192] {
+                    let spans = staged_spans(plan, 1, len)?;
+                    assert_eq!(spans.len(), 8);
+                    for (layer, span) in spans.iter().enumerate() {
+                        assert_eq!(span.start, plan.staging.offset(1, layer).unwrap());
+                        assert_eq!(span.len(), (len % 64) * plan.staging.channels * 2);
+                    }
+                }
+                assert!(staged_spans(plan, 2, 65).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn next_token_first_seal_restores_every_record_and_header() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8I4m};
+        use cuteafd_loader::families::inkling2::bms::copy_page_spans;
+        for (len, width) in [(120, 7), (126, 1)] {
+            assert_eq!(len + width + 1, 128);
+            let saved = Placement { len, state_len: len, units: vec![1, 0], slot: 0, media: None };
+            for heads in [4, 8] {
+                for format in [I4m, I8I4m] {
+                    let bytes = format.page_bytes(heads, 128, 64);
+                    let mut transfers = Vec::new();
+                    for capture in [true, false] {
+                        copy_prompt_page(&saved, 3, capture, |src, dst, rows| {
+                            let spans = copy_page_spans(format, heads, 128, bytes, rows)?;
+                            let record_end = 64 * format.record_bytes(heads, 128);
+                            assert_eq!(spans, [0..record_end, record_end..bytes]);
+                            transfers.push((src, dst));
+                            Ok(())
+                        })?;
+                    }
+                    assert_eq!(transfers, [(0, 2), (2, 0)]);
+                }
+            }
+            assert!(copy_prompt_page(&saved, 2, true, |_, _, _| Ok(())).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_bit_in_a_nonwinning_word_fails_equality() -> Result<()> {
+        // Signed zero has equal numeric value but differs in one FP32 bit.
+        let words = |last: f32| [1.0f32.to_le_bytes(), last.to_le_bytes()].concat();
+        let diff = logit_difference(&words(-0.0), &words(0.0), 1, 2)?.unwrap();
+        assert_eq!(diff["row"], 0);
+        assert_eq!(diff["vocab_index"], 1);
+        assert_eq!(diff["actual_bits"], 1u32 << 31);
+        assert_eq!(diff["reference_bits"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_inventory_differences_fail_in_both_directions() {
+        let missing = BTreeMap::new();
+        let owner = BTreeMap::from([("rank.0.conv".to_owned(), Vec::new())]);
+        assert!(state_difference(&owner, &owner).is_none());
+        assert_eq!(state_difference(&missing, &owner).unwrap()["actual_present"], false);
+        assert_eq!(state_difference(&owner, &missing).unwrap()["reference_present"], false);
+        assert!(logit_difference(&[], &[], 1, 1).is_err());
+        assert!(logit_difference(&[], &[], usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    #[ignore = "CPU only, requires the pinned Small fidelity cache"]
+    fn generated_panel_detects_one_bit_in_a_nonwinning_word() -> Result<()> {
+        use cuteafd_bench::fidelity_dataset as dataset;
+        let cache = std::path::PathBuf::from(std::env::var_os("INKLING_TEST_FIDELITY_CACHE").context("cache root")?);
+        let (reference, sha, _) = dataset::load_cached(&cache, dataset::REPOSITORY,
+            dataset::INKLING2_REVISION, dataset::INKLING2_CONFIG)?.context("Small reference missing")?;
+        // Exercise byte comparison using generated top-log-probability words.
+        // This tests the comparator, never full-vocabulary engine equality.
+        let mut rows = 0;
+        for window in reference.windows {
+            let bytes = window.positions.iter().filter(|p| window.roles[p.pos] == "gen")
+                .flat_map(|p| p.top.iter().flat_map(|t| (t.lp as f32).to_le_bytes())).collect::<Vec<_>>();
+            if bytes.is_empty() { continue; }
+            let n = bytes.len() / (4 * window.top_k);
+            assert!(logit_difference(&bytes, &bytes, n, window.top_k)?.is_none());
+            let mut mutated = bytes.clone();
+            mutated[bytes.len() - 4] ^= 1;
+            let diff = logit_difference(&mutated, &bytes, n, window.top_k)?.unwrap();
+            assert_eq!(diff["row"], n - 1);
+            assert_eq!(diff["vocab_index"], window.top_k - 1);
+            rows += n;
+        }
+        println!("Small manifest {sha}, generated rows compared {rows}");
+        assert!(rows > 0);
+        Ok(())
+    }
+
     #[test]
     fn golden_cli_exposes_actual_served_width_configuration()->Result<()>{
         use clap::Parser;
@@ -199,7 +403,7 @@ fn graph_parity(execution: &mut Execution<'_>, saved: &Placement, tokens: &[u32]
         let mut expected = None;
         let mut before_replay = 0;
         for pass in 0..3 {
-            restore(execution)?;
+            prompt_mark(execution, saved, false)?;
             let mut placement = saved.clone();
             let window = &tokens[..width];
             let logits = match mode {
@@ -458,33 +662,70 @@ fn wide_batch_oracle(
     Ok(())
 }
 
-pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
+pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)->Result<()>{
     use cuteafd_loader::{plan::Checkpoint,placement::planner::PrefillShape};
     ensure!(args.width_invariance.iter().all(|width|(1..=8).contains(width)),"Inkling width invariance supports1..=8 total verify rows, anchor included");
     ensure!(!args.save_logits.exists(),"width oracle output must be new");
     let maximum=*args.width_invariance.iter().max().context("width list empty")?;
+    let extent = args.prefill.checked_add(maximum).and_then(|n| n.checked_add(usize::from(args.commit_invariance)))
+        .context("Inkling oracle token extent overflow")?;
     let tokens:Vec<u32>=serde_json::from_slice(&std::fs::read(&args.tokens)?)?;
-    ensure!(args.prefill>0 && tokens.len()>=args.prefill+maximum+usize::from(args.commit_invariance),"width oracle needs prefix plus maximum-width teacher-forced tokens");
+    ensure!(args.prefill>0 && tokens.len()>=extent,"width oracle needs prefix plus maximum-width teacher-forced tokens");
     let view=args.attention.selected_view.clone().map(Ok).unwrap_or_else(||args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
+    if oracle.is_some() {
+        ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+            "Small BMS commit verification requires the original MC view");
+    }
     let checkpoint=Checkpoint::open_view(&view)?;
     let cfg=cuteafd_loader::families::inkling2::Inkling2Config::from_hf(&checkpoint.config)?;
+    ensure!(extent <= cfg.max_position,"Inkling oracle exceeds model context");
     ensure!(tokens.iter().all(|&token|(token as usize)<cfg.unpadded_vocab_size),"width oracle invalid token id");
     args.prefix.resolve_entries(args.max_sequences);
     ensure!(args.prefix.prefix_cache_entries>0,"width oracle requires exact prefix staging marks");
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::INKLING2)
         .map_err(|previous|anyhow::anyhow!("Inkling width oracle requires isolated process geometry, found {previous:?}"))?;
+    // The sealed golden runner always preflights the exact width argv with
+    // --check-headers in a CPU-only, network-isolated container. Stop before
+    // loading CUDA, probing peers or opening a Spark transaction.
+    if args.check_headers {
+        use cuteafd_loader::{families::inkling2::{self, admission::SelectedWeights,
+            bms_admission::CandidateAdmission, bms_plan}, placement::AttentionPlacement};
+        cfg.release_geometry()?;
+        let ranks = 1 + usize::from(args.split_device.is_some());
+        let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
+        let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+        ensure!(catalog.routed_experts().geometry()? == cuteafd_core::ExpertGeometry::INKLING2,
+            "Inkling width expert geometry differs");
+        let selected = SelectedWeights::new(&checkpoint, &cfg, ranks, AttentionPlacement::Heads, true)?;
+        for rank in 0..ranks {
+            selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize))?;
+        }
+        if oracle.is_some() {
+            let layout = args.kv_format.bms_layout().context("missing BMS format")?;
+            let prefill = PrefillShape { rows: args.prefill_rows as u64, waves: args.prefill_waves };
+            let shape = bms_plan::shape(args.max_sequences as u64, cfg.max_position as u64,
+                args.decode_rows, prefill, 0, 1)?;
+            let candidate = CandidateAdmission::small(&cfg, ranks, layout, args.swa_format, shape)?;
+            bms_plan::validate_manifest(&candidate, Some(&manifest), &bms_plan::pinned_revision()?)?;
+        } else {
+            inkling2::validate_integer_target_records(Some(&manifest), false, ranks,
+                args.decode_rows as usize, args.kv_format, args.swa_format)?;
+        }
+        println!("Inkling width headers verified ranks={ranks} format={:?} extent={extent}", args.kv_format);
+        return Ok(());
+    }
     // SAFETY: all runtime/native owners are destroyed before this library and its programs.
     let library=Arc::new(unsafe{cuteafd_ffi::NativeLibrary::load(&args.native_lib)?});
     library.cuda_set_device(args.device)?;
     let programs=library.programs()?.with_manifest(&args.manifest)?;
     let vision=crate::shared::vision::still::Options { vision:cuteafd_loader::plan::MediaMode::Off,..Default::default() };
     let (mut execution,inputs,admitted,_,_media)=super::startup::whole(&library,&programs,&view,&checkpoint,&cfg,super::startup::Options{
-        device:args.device,split_device:args.split_device,peers:&args.peers,manifest:&args.manifest,native_lib:&args.native_lib,
+        bms_oracle:oracle,device:args.device,split_device:args.split_device,peers:&args.peers,manifest:&args.manifest,native_lib:&args.native_lib,
         prefill:PrefillShape{rows:args.prefill_rows as u64,waves:args.prefill_waves},decode_rows:args.decode_rows,sequences:args.max_sequences as u64,
         context_tokens:0,pool_tokens:args.pool_tokens,kv_format:args.kv_format,swa_format:args.swa_format,drafter:Some(args.draft_kv_cache),
         onboard:args.rtx_expert_layers.resolve(cfg.layers),prefix:&args.prefix,
-        resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true,
+        resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:oracle.is_none(),
         decode_graph_buckets:args.decode_graph_buckets})?;
     let kv_records = golden_kv_records(&execution);
     crate::shared::golden_kv::emit(&kv_records, cfg.unpadded_vocab_size)?;
@@ -494,13 +735,14 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
     }
     let bank=execution.requests.cache.clone();
     let prefix=super::cache::InklingPrefix::for_execution(&execution);
-    let mut placement=Placement{media:None,units:(0..(args.prefill+maximum+usize::from(args.commit_invariance)).div_ceil(64)).map(|page|page as u32).collect(),slot:0,len:0,state_len:0};
-    ensure!(placement.units.len()<=bank.layout.pool_pages,"width oracle prefix exceeds admitted target pages");
-    prefix.bind_slot(&mut placement,Some(args.prefill+maximum))?;
+    ensure!(extent.div_ceil(64) + usize::from(oracle.is_some() && args.prefill % 64 != 0) <= bank.layout.pool_pages,
+        "width oracle needs capacity for the continuation and any open-page backup");
+    let mut placement=Placement{media:None,units:(0..extent.div_ceil(64)).map(|page|page as u32).collect(),slot:0,len:0,state_len:0};
+    prefix.bind_slot(&mut placement,Some(extent))?;
     let mut units=crate::shared::prefill_pipeline::sequence_units(args.prefill,args.prefill_rows,args.prefill_waves as usize,cfg.layers)?;
     for unit in &mut units{unit.segments=vec![UnitSegment{sequence:0,rows:0..unit.rows.len(),tokens:unit.rows.clone(),prompt_end:false,snapshot:false,head:false}];}
     execution.prefill(std::slice::from_mut(&mut placement),&[&tokens[..args.prefill]],&units,1,super::prefill::HeadRows::All,&mut|_,_,_|Ok(()))?;
-    for requests in execution.request_ranks(){requests.cache.capture(0,0)?;requests.cache.drain()?;}
+    prompt_mark(&execution, &placement, true)?;
     let saved=placement.clone();
     if args.graph_parity {
         return graph_parity(&mut execution, &saved, &tokens[args.prefill..], args);
@@ -515,7 +757,7 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
     let mut passes=Vec::new();let mut clean=true;
     let widths=std::iter::once(1).chain(args.width_invariance.iter().copied().filter(|&width|width>1)).chain(std::iter::once(1));
     for width in widths{
-        restore(&execution)?;placement=saved.clone();
+        prompt_mark(&execution, &saved, false)?;placement=saved.clone();
         execution.width_trace=Some(RefCell::new(Trace::default()));
         let logits=verify(&mut execution,&mut placement,&tokens[args.prefill..args.prefill+width])?;
         let trace=execution.width_trace.take().unwrap().into_inner();
@@ -523,10 +765,10 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
         println!("Inkling width {width}: {}",serde_json::to_string(&differences)?);
         clean&=differences.is_empty();passes.push(serde_json::json!({"width":width,"differences":differences,"logits_sha256":digest(&logits)}));
     }
-    let commits=if args.commit_invariance{Some(commit_sweep(&mut execution,&saved,&tokens[args.prefill..],&args.width_invariance)?)}else{None};
+    let commits=if args.commit_invariance{Some(commit_sweep(&mut execution,&saved,&tokens[args.prefill..],&args.width_invariance,&base_logits)?)}else{None};
     clean&=commits.as_ref().is_none_or(|result|result["pass"]==true);
     let report=serde_json::json!({"kv_records":kv_records,"commits":commits,"prefill":args.prefill,"pool_tokens":admitted.solved.pool_tokens,"onboard":admitted.onboard,
-        "target":"served startup/push/Spark path","reference":"serial width1 decode from exact prompt state","passes":passes,"pass":clean});
+        "target":if oracle.is_some() {"eager Small BMS commit oracle"} else {"served startup/push/Spark path"},"reference":"serial width1 decode from exact prompt state","passes":passes,"pass":clean});
     let digests=serde_json::json!({
         "widths": report["passes"].as_array().unwrap().iter().map(|p| serde_json::json!([p["width"],p["logits_sha256"]])).collect::<Vec<_>>(),
         "accepted_prefix": report["commits"]["passes"].as_array().into_iter().flatten()

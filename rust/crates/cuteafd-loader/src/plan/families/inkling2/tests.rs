@@ -1133,6 +1133,48 @@ fn eager_expert_headers_classify_inventory_and_roles_without_payload_ownership()
     }
 }
 
+fn check_small_bms_request_owners(solved: &crate::families::inkling2::bms_plan::SolvedSmall) -> anyhow::Result<()> {
+    use crate::families::inkling2::bms_plan;
+    use crate::placement::planner::{ComponentKind, Receipt};
+    let gpus = solved.inputs().gpus;
+    let devices = &[1, 0][..gpus];
+    assert_eq!(solved.request_ranks(devices, devices)?, (0, (gpus == 2).then_some(1)));
+    assert!(solved.request_ranks(devices, &[0]).is_err());
+    if gpus == 2 {
+        assert!(solved.request_ranks(devices, &[0, 1]).is_err());
+        assert!(solved.request_ranks(&[1, 1], &[1, 1]).is_err());
+        let mut bad = solved.solved().clone();
+        let peer = solved.candidate().ranks[1].seal_upload_id();
+        bad.facts.allocations.retain(|a| a.id != peer);
+        assert!(bms_plan::request_ranks(solved.inputs(), &bad, solved.candidate(), devices, devices).is_err());
+    }
+
+    // Generate the exact raw requests from the solved owner inventory.
+    // Physical page curves add their driver tail separately.
+    let mut address = 0x1000;
+    let mut receipts = solved.candidate().ranks.iter().flat_map(|rank| &rank.owners).map(|owner| {
+        let mut allocation = owner.after.clone();
+        allocation.id = format!("retained.{}", allocation.id);
+        let receipt = Receipt { allocation, address };
+        address += owner.after.bytes + 16;
+        receipt
+    }).collect::<Vec<_>>();
+    let plan = solved.solved();
+    let contract = solved.request_contract(plan, &receipts)?;
+    for rank in &solved.candidate().ranks {
+        let id = rank.seal_upload_id();
+        assert!(contract.components.iter().any(|c| matches!(&c.kind,
+            ComponentKind::Allocation { template, .. } if template.id == id)));
+    }
+    let mirror = solved.candidate().ranks[gpus - 1].seal_upload_id();
+    let index = receipts.iter().position(|r| r.allocation.id == format!("retained.{mirror}")).unwrap();
+    let upload = receipts.remove(index);
+    assert!(solved.request_contract(plan, &receipts).is_err());
+    receipts.extend([upload.clone(), upload]);
+    assert!(solved.request_contract(plan, &receipts).is_err());
+    Ok(())
+}
+
 #[test]
 fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
     use crate::families::inkling2::{admission::{self, Coordinator, FactsRequest, SelectedWeights},bms_plan};
@@ -1141,8 +1183,15 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
     use crate::placement::planner::{Operation, PrefillShape, Recipe, ComponentKind, Location};
     use cuteafd_core::GqaRowServingLayout as L;
     let (dir,config,_)=fixture_with_geometry(Fixture::Mxfp8,384,8,true);
+    use crate::formats::block_dspark::recurrent::{source_shapes, RecurrentBlockConfig};
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_core::GqaPlaneKvLayout as Draft;
     let cfg=Inkling2Config::from_hf(&config)?;
-    let checkpoint=Checkpoint::open(dir.path())?;
+    let draft = source_shapes(&RecurrentBlockConfig::from_hf(&config)?)?.into_iter()
+        .map(|(name, shape)| testing::t(name, "BF16", &shape)).collect::<Vec<_>>();
+    testing::write_safetensors(&dir.path().join("mtp.safetensors"), &draft);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let checkpoint=Checkpoint::open_view(&view)?;
     let catalog=crate::read_expert_catalog(dir.path())?;
     let manifest=bms_plan::test_manifest()?;
     let revision=bms_plan::pinned_revision()?;
@@ -1164,6 +1213,23 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
             let weights=||SelectedWeights::new(&checkpoint,&cfg,gpus,AttentionPlacement::Heads,false);
             assert!(admission::gather_with_weights(&request,weights()?).is_err());
             let prepared=admission::gather_bms_with_weights(&request,weights()?,&revision)?;
+            let layout = bms_plan::guard(global, false, Some(Draft::Fp8), request.vision)?;
+            assert!(bms_plan::guard(global, true, Some(Draft::Fp8), request.vision).is_err());
+            assert!(bms_plan::guard(global, false, Some(Draft::I8), request.vision).is_err());
+            let eager_request = FactsRequest {
+                drafter: Some(crate::families::inkling2::draft::Selection { kv_cache: Draft::Fp8, sms: 188 }),
+                host_cache_bytes: Some(0), ..request
+            };
+            let eager_weights = SelectedWeights::new(&checkpoint, &cfg, gpus, AttentionPlacement::Heads, true)?;
+            let eager = admission::gather_bms_with_weights(&eager_request, eager_weights, &revision)?;
+            let mut inputs = eager.inputs().clone();
+            let req = shared::request(inputs.context, Some(8192), Onboard::Layers(0), shape, Operation::Serving,
+                inputs.resident_weight_limit, eager_request.replies);
+            check_small_bms_request_owners(&eager.admit(req)?)?;
+            inputs.drafter.as_mut().unwrap().layout.runtime[gpus - 1].kv_cache = Draft::I8;
+            assert!(bms_plan::PreparedSmall::new(inputs.clone(), layout).is_err());
+            inputs.drafter.as_mut().unwrap().layout.runtime.pop();
+            assert!(bms_plan::PreparedSmall::new(inputs, layout).is_err());
             let c=prepared.prototype();
             let geom=cuteafd_core::prefix::HostCacheGeometry {unit_rows:64,page_bytes:c.host_page_bytes,
                 mark_bytes:c.host_mark_bytes,draft_bytes:0,draft_page_bytes:0};
@@ -1186,7 +1252,7 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
                     if backing==&mirror)).count(),gpus);
             }
             let solved=prepared.admit(req)?;
-            solved.candidate().validate_solved(solved.solved())?;
+            check_small_bms_request_owners(&solved)?;
             let mut bad=solved.solved().clone();
             bad.facts.allocations.iter_mut().find(|a|a.id=="inkling2.kv.5.0.records").unwrap().bytes -= 1;
             assert!(solved.candidate().validate_solved(&bad).is_err());
@@ -1196,6 +1262,60 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
                 assert_eq!(solved.solved().facts.allowances.iter().filter(|a|a.location==location
                     && crate::placement::sampled_baseline::is_source(&a.source)).map(|a|a.bytes).sum::<u64>(),1<<30);
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUTEAFD_DEPLOYMENT_TEST_HF_HOME and CUTEAFD_DEPLOYMENT_TEST_PROGRAMS"]
+fn installed_small_bms_commit_oracle_admits_eager_rank_owners() -> anyhow::Result<()> {
+    use crate::families::inkling2::{admission::{self, Coordinator, FactsRequest, SelectedWeights}, bms_plan, draft};
+    use crate::placement::{AttentionPlacement, CoordinatorCard, Onboard, ResidentWeights,
+        families::inkling2 as shared, inventory::PRO_TOTAL_BYTES, planner::{Operation, PrefillShape}};
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_core::{GqaPlaneKvLayout as Draft, GqaRowServingLayout as Layout};
+    let home = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?);
+    let snapshot = crate::model_cache_dir(&home, "wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC")
+        .join("snapshots/6caa0ba08eb564ddc88b98df06ac73e853cc559e");
+    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+    let checkpoint = Checkpoint::open_view(&view)?;
+    let cfg = Inkling2Config::from_hf(&checkpoint.config)?;
+    let catalog = crate::read_expert_catalog_view(&view)?;
+    let path = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
+    let manifest = std::sync::Arc::new(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?);
+    let pin = bms_plan::pinned_revision()?;
+    let prefill = PrefillShape { rows: 64, waves: 1 };
+    for gpus in [1, 2] {
+        for kv_format in [Layout::I4m, Layout::I8I4m] {
+            let facts = FactsRequest {
+                vision: plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+                checkpoint: &checkpoint, catalog: &catalog, cfg: &cfg, kv_format, swa_format: Layout::I8,
+                drafter: Some(draft::Selection { kv_cache: Draft::Fp8, sms: 188 }),
+                manifest_path: Some(&path), manifest: Some(manifest.clone()),
+                coordinator: Coordinator::Planned { cards: vec![CoordinatorCard::planned(PRO_TOTAL_BYTES, Some(188)); gpus] },
+                attention: AttentionPlacement::Heads, spark_ranks: 4, spark_bytes: 121 << 30,
+                prefill, decode_graphs: false, decode_rows: 64, context_tokens: 0, pool_tokens: Some(65536),
+                target_pool_tokens: None, sequences: 4, host: (512 << 30, 480 << 30),
+                host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2 << 30,
+                replies: Default::default(), head: plan::layout::LayoutOptions::default().bf16_target_head,
+                expert_usage: false, resident_weight_limit: ResidentWeights(u64::MAX),
+            };
+            let weights = || SelectedWeights::new(&checkpoint, &cfg, gpus, AttentionPlacement::Heads, true);
+            assert!(admission::gather_with_weights(&facts, weights()?).is_err());
+            assert!(bms_plan::guard(kv_format, true, Some(Draft::Fp8), facts.vision).is_err());
+            assert!(bms_plan::guard(kv_format, false, Some(Draft::I8), facts.vision).is_err());
+            let prepared = admission::gather_bms_with_weights(&facts, weights()?, &pin)?;
+            let inputs = prepared.inputs();
+            assert!(inputs.graph_reserve.iter().all(|bytes| *bytes == 0));
+            assert_eq!(inputs.drafter.as_ref().unwrap().layout.runtime.len(), gpus);
+            assert!(inputs.prefix_mark_slots > 0);
+            let request = shared::request(inputs.context, facts.pool_tokens, Onboard::Layers(12), prefill,
+                Operation::Serving, inputs.resident_weight_limit, facts.replies);
+            let solved = prepared.admit(request)?;
+            check_small_bms_request_owners(&solved)?;
+            println!("Small {kv_format:?} TP{gpus} eager verified ranks, marks={}, pool={}",
+                solved.inputs().prefix_mark_slots, solved.solved().pool_tokens);
         }
     }
     Ok(())
