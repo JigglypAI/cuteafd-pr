@@ -39,9 +39,13 @@ pub struct PrefixArgs {
     #[arg(long, default_value_t = HostBudget::DEFAULT)]
     pub host_cache_bytes: HostBudget,
     /// Retained-prefix host tier placement (`auto`, `local`, or `spark`).
-    /// `auto` and `local` are accepted on every family (`auto` stays local until hardware G2-G6
-    /// qualification completes); `spark` attaches 2 MiB-striped Spark `remote-arena/kv` arenas via
-    /// GPUDirect RDMA and is supported for DeepSeek V4.1 only (rejected fail-closed elsewhere).
+    /// `auto` and `local` are accepted on every family. On DeepSeek V4.1, `auto` selects by memory
+    /// and speed policy: keeping coordinator-local pinned RAM when host RAM comfortably fits the
+    /// quota and promoting to Spark `remote-arena/kv` on host RAM overflow when Spark attic fits
+    /// without starving `ENGRAM_PLACEMENT=auto` and RDMA + `GpuLandingProbe` checks pass (emitting
+    /// `[UNQUALIFIED_WORK]` on unverified cells). `spark` attaches 2 MiB-striped Spark
+    /// `remote-arena/kv` arenas via GPUDirect RDMA and is supported for DeepSeek V4.1 only
+    /// (rejected fail-closed elsewhere).
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = HostCachePlacementArg::Auto)]
     pub host_cache_placement: HostCachePlacementArg,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).

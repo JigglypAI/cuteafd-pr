@@ -164,6 +164,19 @@ pub fn verify_gpu_landing_probes(
     Ok(probes)
 }
 
+/// Verifies single-endpoint coordinator RDMA routing AND [`GpuLandingProbe::usable()`] on every
+/// participating coordinator GPU (`gpu_ids`). Shared by `HOST_CACHE_PLACEMENT=auto` / `spark`
+/// startup admission precheck and [`crate::shared::prefix::HostTier::build`].
+pub fn preflight_spark_kv_rdma_and_gpu_landing(
+    library: &NativeLibrary,
+    peers: &[SocketAddr],
+    gpu_ids: &[i32],
+) -> Result<(RdmaSelection, Vec<GpuLandingProbe>)> {
+    let rdma = resolve_coordinator_rdma_selection(peers)?;
+    let probes = verify_gpu_landing_probes(library, &rdma, gpu_ids)?;
+    Ok((rdma, probes))
+}
+
 /// Live coordinator-side Remote Engram serving session holding connected `engram-decode` and
 /// `engram-prefill` QP sets + `REMOTE_READ`-only `serving_rkey`s for every Spark rank.
 pub struct SparkEngramServingSession<B: RemoteArenaBackend + 'static = NativeRemoteArenaBackend>

@@ -3558,7 +3558,12 @@ def compute_hostcache_metrics(
     """Computes HostCache spill/restore deltas, latency, effective GB/s, and idle page conservation."""
     b_hc = before_stats.get("host_cache") if isinstance(before_stats.get("host_cache"), Mapping) else {}
     a_hc = after_stats.get("host_cache") if isinstance(after_stats.get("host_cache"), Mapping) else {}
-    a_pc = after_stats.get("prefix_cache") if isinstance(after_stats.get("prefix_cache"), Mapping) else {}
+    # Generic families export `prefix_cache`; DeepSeek V4.1 native serve exports `prefix`.
+    a_pc = (
+        after_stats.get("prefix_cache")
+        if isinstance(after_stats.get("prefix_cache"), Mapping)
+        else (after_stats.get("prefix") if isinstance(after_stats.get("prefix"), Mapping) else {})
+    )
 
     def delta(key: str) -> int:
         bv = int(b_hc.get(key) or 0)

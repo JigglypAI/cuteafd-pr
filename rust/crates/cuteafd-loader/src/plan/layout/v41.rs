@@ -227,10 +227,9 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         }
         .into());
     }
-    let spark_host_cache_requested =
-        admission::resolve_v41_host_cache_target(host_cache_mode)
-            == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark;
-    if spark_host_cache_requested {
+    let spark_host_cache_explicit =
+        host_cache_mode == cuteafd_core::remote_arena::HostCachePlacementMode::Spark;
+    if spark_host_cache_explicit {
         ensure!(
             spark_ranks > 0,
             "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
@@ -240,11 +239,14 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             "HOST_CACHE_PLACEMENT=spark requires an enabled prefix host cache quota and nonzero prefix_cache_entries"
         );
     }
-    if notes.iter().any(|note| note.starts_with("embedding placement: host")) {
+    let host_embedding_bytes: u64 = if notes.iter().any(|note| note.starts_with("embedding placement: host")) {
         let bytes = checkpoint.tensors.iter().filter(|tensor| tensor.meta.name == "embed.weight")
             .map(|tensor| tensor.meta.byte_length).sum();
         physical.push(Owner::host(Category::Embedding, "embedding", bytes).at(Location::PINNED));
-    }
+        bytes
+    } else {
+        0
+    };
     let budgets = admission::production_budgets(&cards, crate::placement::reserve::gpu("deepseek_v41"), Some(host), 0,
         &options.spark_capacities(spark_ranks))?;
     let request = admission::production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard,
@@ -318,7 +320,28 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         );
     let spark_engram_commit = policy_commit.as_ref();
     let min_rtx_bytes = options.rtx_bytes.iter().copied().min().unwrap_or(0);
-    let probe_host = admission::HostFacts::prepare_with_spark_plan(
+    let probe_local_prefix_enabled = admission::v41_should_probe_local_host_cache(
+        &checkpoint.config,
+        &header_refs,
+        prefill_shape,
+        lanes,
+        ranks,
+        spark_ranks,
+        context,
+        shape.concurrency,
+        dspark,
+        options.host_cache_bytes,
+        prefix_enabled,
+        256 << 20,
+        host,
+        preload_cap,
+        preload_budget,
+        host_embedding_bytes,
+        crate::placement::reserve::DEFAULT_HOST_FLOOR,
+        admission::AUTO_HOST_CACHE_SPEED_POLICY,
+        host_cache_mode,
+    )?;
+    let probe_host = admission::HostFacts::prepare_with_spark_plan_and_policy(
         &checkpoint.config,
         &header_refs,
         prefill_shape,
@@ -330,17 +353,21 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         shape.concurrency,
         dspark,
         options.host_cache_bytes,
-        prefix_enabled && !spark_host_cache_requested,
+        probe_local_prefix_enabled,
         256 << 20,
         host,
         preload_cap,
         preload_budget,
+        host_embedding_bytes,
+        crate::placement::reserve::DEFAULT_HOST_FLOOR,
+        admission::AUTO_HOST_CACHE_SPEED_POLICY,
         cuteafd_core::remote_arena::HostCachePlacementMode::Local,
         cuteafd_core::remote_arena::EngramPlacementMode::Local,
         false,
         None,
         None,
         None,
+        || Ok(()),
     )?;
     let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
     let mut encoder = encoders[probe_admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
@@ -352,11 +379,11 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             .filter(|bytes| *bytes > 0).min().unwrap_or(0);
         tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
     }
-    let solved_onboard = probe_admitted.placement.onboard_layers;
-    let spark_layers: Vec<usize> = (solved_onboard..40).collect();
-    let spark_leftovers = if spark_ranks == 0 {
-        Vec::new()
-    } else {
+    let compute_spark_leftovers = |onboard_layers: usize| -> Result<Vec<u64>> {
+        if spark_ranks == 0 {
+            return Ok(Vec::new());
+        }
+        let spark_layers: Vec<usize> = (onboard_layers..40).collect();
         let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
         let spark_io_bytes = if spark_layers.is_empty() {
             0
@@ -395,55 +422,54 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             slots as u64,
             spark_io_bytes,
             &spark_vision_per_rank,
-        )?
+        )
     };
-    let host_facts = admission::HostFacts::prepare_with_spark_plan(
-        &checkpoint.config,
-        &header_refs,
-        prefill_shape,
-        lanes,
-        ranks,
-        min_rtx_bytes,
-        spark_ranks,
-        context,
-        shape.concurrency,
-        dspark,
-        options.host_cache_bytes,
-        prefix_enabled,
-        256 << 20,
-        host,
-        preload_cap,
-        preload_budget,
-        host_cache_mode,
-        engram_placement,
-        engram_warm,
-        (!spark_leftovers.is_empty()).then_some(spark_leftovers.as_slice()),
-        spark_engram_commit,
-        spark_engram_unavailable_reason.as_deref(),
-    )?;
-    if spark_host_cache_requested {
-        let spark_plan = host_facts.spark_remote_arena_plan.as_ref().context(
-            "HOST_CACHE_PLACEMENT=spark requires a Spark RemoteArena plan across live Spark peers",
-        )?;
-        let grant = spark_plan.kv.per_rank_grant.with_context(|| {
-            format!(
-                "HOST_CACHE_PLACEMENT=spark refused: Spark cluster has insufficient leftover RAM for remote-arena/kv (requested={} B, granted={} B)",
-                spark_plan.kv.requested_cluster_bytes,
-                spark_plan.kv.granted_cluster_bytes,
-            )
-        })?;
-        ensure!(
-            grant.bytes > 0,
-            "HOST_CACHE_PLACEMENT=spark refused: zero per-rank remote-arena/kv grant"
-        );
-    }
+    let prepare_final_host = |leftovers: &[u64]| -> Result<admission::HostFacts> {
+        admission::HostFacts::prepare_with_spark_plan_and_policy(
+            &checkpoint.config,
+            &header_refs,
+            prefill_shape,
+            lanes,
+            ranks,
+            min_rtx_bytes,
+            spark_ranks,
+            context,
+            shape.concurrency,
+            dspark,
+            options.host_cache_bytes,
+            prefix_enabled,
+            256 << 20,
+            host,
+            preload_cap,
+            preload_budget,
+            host_embedding_bytes,
+            crate::placement::reserve::DEFAULT_HOST_FLOOR,
+            admission::AUTO_HOST_CACHE_SPEED_POLICY,
+            host_cache_mode,
+            engram_placement,
+            engram_warm,
+            (!leftovers.is_empty()).then_some(leftovers),
+            spark_engram_commit,
+            spark_engram_unavailable_reason.as_deref(),
+            || Ok(()),
+        )
+    };
+    let mut solved_onboard = probe_admitted.placement.onboard_layers;
+    let mut spark_leftovers = compute_spark_leftovers(solved_onboard)?;
+    let mut host_facts = prepare_final_host(&spark_leftovers)?;
     let admitted = if spark_ranks > 0 {
-        let refined = solve_v41(&host_facts, vec![encoder.clone()])?;
-        ensure!(
-            refined.placement.onboard_layers == solved_onboard,
-            "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
-            refined.placement.onboard_layers
-        );
+        let mut refined = solve_v41(&host_facts, vec![encoder.clone()])?;
+        if refined.placement.onboard_layers != solved_onboard {
+            solved_onboard = refined.placement.onboard_layers;
+            spark_leftovers = compute_spark_leftovers(solved_onboard)?;
+            host_facts = prepare_final_host(&spark_leftovers)?;
+            refined = solve_v41(&host_facts, vec![encoder.clone()])?;
+            ensure!(
+                refined.placement.onboard_layers == solved_onboard,
+                "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
+                refined.placement.onboard_layers
+            );
+        }
         refined
     } else {
         probe_admitted
@@ -454,6 +480,17 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         report.bytes_by_owner.insert("host-preloaded".into(), host_facts.mapped.preloaded_bytes);
     }
     mapped_table_note(report, &mut notes);
+    let planned_host_cache =
+        crate::plan::PlannedHostCachePlacement::from_decision(&host_facts.host_cache_decision);
+    notes.push(format!(
+        "host cache placement: {} (requested {}; {})",
+        planned_host_cache.status, planned_host_cache.requested, planned_host_cache.reason
+    ));
+    if let Some(warning) = &host_facts.host_cache_unqualified_warning {
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning.clone());
+    }
+    report.host_cache_placement = Some(planned_host_cache);
     let planned_engram = crate::plan::PlannedEngramPlacement::from_decision(&host_facts.engram_decision);
     notes.push(format!(
         "engram placement: {} (requested {}; {})",

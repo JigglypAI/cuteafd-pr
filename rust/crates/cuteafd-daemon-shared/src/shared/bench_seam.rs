@@ -248,6 +248,7 @@ pub const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
             "max-context-tokens",
             "embedding-placement",
             "kv-pool-size",
+            "host-cache-placement",
             "engram-placement",
         ],
     },

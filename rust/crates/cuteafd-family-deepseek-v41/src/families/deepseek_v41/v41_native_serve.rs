@@ -633,6 +633,7 @@ fn worker(
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_host_cache_placement(&pool.host_cache_decision);
     admission::publish_engram_placement(&pool.host.engram_decision);
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     let usage = expert_usage(&lib, &args, pool.expert_usage.as_ref())?;
@@ -919,6 +920,7 @@ fn worker(
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_host_cache_placement(&pool.host_cache_decision);
     admission::publish_engram_placement(&pool.host.engram_decision);
     let mut spark_engram_session = if pool.host.spark_engram_active {
         if let Some(pending) = spark_admission.take() {

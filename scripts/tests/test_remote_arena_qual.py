@@ -613,6 +613,27 @@ def test_hostcache_metrics_computation_and_page_conservation():
     assert any("restore_failures=1" in v for v in bad["violations"])
     assert any("pages leaked" in v for v in bad["violations"])
 
+    # Item #821: V4.1 native serve exports `prefix` instead of `prefix_cache`; verify both
+    # clean page conservation and leak detection under the V4.1 `prefix` key.
+    v41_before = {
+        "host_cache": before["host_cache"],
+        "prefix": {"pages": 100, "pages_free": 100, "pages_retained": 0},
+    }
+    v41_after = {
+        "host_cache": after["host_cache"],
+        "prefix": {"pages": 100, "pages_free": 80, "pages_retained": 20},
+    }
+    v41_ok = mod.compute_hostcache_metrics(v41_before, v41_after)
+    assert v41_ok["ok"] is True
+    assert v41_ok["pages_conserved"] is True
+
+    v41_leaked = json.loads(json.dumps(v41_after))
+    v41_leaked["prefix"]["pages_free"] = 78
+    v41_bad = mod.compute_hostcache_metrics(v41_before, v41_leaked)
+    assert v41_bad["ok"] is False
+    assert v41_bad["pages_conserved"] is False
+    assert any("pages leaked" in v for v in v41_bad["violations"])
+
 
 # ---------------------------------------------------------------------------
 # 5. End-to-end --dry-run, mocked HTTP/subprocess full run, & mid-stage teardown

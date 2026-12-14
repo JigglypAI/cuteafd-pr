@@ -291,6 +291,11 @@ pub(super) fn prepare_prefix_cache<'a>(
                 spark_spec,
             )
         }?;
+        if spark_kv {
+            if let Some(warning) = &admitted.host.host_cache_unqualified_warning {
+                warning.emit();
+            }
+        }
         tracing::info!(
             target: "cuteafd::host_cache",
             config = ?config,

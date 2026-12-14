@@ -20,8 +20,7 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   (E2M1 + UE8M0 per 32). `1214` keeps the identical checkpoint geometry and
   adds span-isolated chat control-token encoding (`encoding/encoding.py`
   `tokenize_prompt`), running directly from the official checkpoint with
-  `ENGRAM_PLACEMENT=auto` (resolves to `local` on both 3-Spark and 6-Spark
-  starting layouts until `#810` enables fit-driven Spark auto promotion) and
+  fit-driven `ENGRAM_PLACEMENT=auto` and memory/speed-driven
   `HOST_CACHE_PLACEMENT=auto` (no StridedPLE repack).
 - EXL3 K2–K4 routed-expert quants of the same checkpoint.
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
@@ -37,8 +36,7 @@ Release-only limited-bandwidth showcases keep the same max topology and checkpoi
 [NVFP4/NVFP4 replies](../../examples/configs/deepseek-v41-mxfp4-max-nvfp4-reply.config)
 (prefill/decode). The standard configs keep BF16 replies; development artifacts
 omit these optional combined compressed producers and reject explicit selection.
-Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`, resolving to `local` on both
-min/max until `#810` fit-driven Spark promotion; `HOST_CACHE_PLACEMENT=auto`):
+Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`, memory/speed-driven `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).
@@ -162,7 +160,8 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | Setting | Default | Scope |
 | --- | --- | --- |
 | `DECODE_LANES` | `1` on 1× RTX; `2` on 2× RTX (`1` at `CONCURRENCY=1`) | Independent decode lanes at `DECODE_ROWS=64`. Explicit `1` or `2` overrides the layout default; plan, admission and lane-scaled graph reserve follow the resolved count ([#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474)). |
-| `ENGRAM_PLACEMENT` | `auto` (fit-driven `spark` across all `SPARK_COUNT > 0` topologies with `264 B/row` FP8 / StridedPLE Engram tables when un-preloaded, Spark leftovers fit, and all Spark peers share one coordinator RDMA endpoint; silent on verified `1× RTX PRO 6000 96 GB + 4× Spark` FP8 / StridedPLE, emits `[UNQUALIFIED_WORK]` on other feasible cells; `local` when Spark RAM is insufficient, peers split across coordinator RDMA endpoints, or on unsupported ABI) | Engram table placement (`auto`, `local`, `spark`). `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark`) is reserved before `remote-arena/engram`. `auto` suppresses `MAPPED_SCALE_PRELOAD_GIB` to `0` on Spark offload and falls back cleanly to mapped-only `local` (`preloaded_bytes=0`) after confirmed all-rank cleanup on startup decline; explicit `spark` refuses `ENGRAM_WARM=on`, `SPARK_COUNT=0`, nonzero `MAPPED_SCALE_PRELOAD_GIB`, and multi-endpoint coordinator RDMA fabrics. |
+| `ENGRAM_PLACEMENT` | `auto` (fit-driven `spark` across all `SPARK_COUNT > 0` topologies with `264 B/row` FP8 / StridedPLE Engram tables when un-preloaded, Spark leftovers fit, and all Spark peers share one coordinator RDMA endpoint; silent on verified `1× RTX PRO 6000 96 GB + 4× Spark` FP8 / StridedPLE, emits `[UNQUALIFIED_WORK]` on other feasible cells; `local` when Spark RAM is insufficient, peers split across coordinator RDMA endpoints, or on unsupported ABI) | Engram table placement (`auto`, `local`, `spark`). `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark`) is reserved before `remote-arena/engram`, while `HOST_CACHE_PLACEMENT=auto` protects an otherwise-fitting `ENGRAM_PLACEMENT=auto` from starvation. `auto` suppresses `MAPPED_SCALE_PRELOAD_GIB` to `0` on Spark offload and falls back cleanly to mapped-only `local` (`preloaded_bytes=0`) after confirmed all-rank cleanup on startup decline; explicit `spark` refuses `ENGRAM_WARM=on`, `SPARK_COUNT=0`, nonzero `MAPPED_SCALE_PRELOAD_GIB`, and multi-endpoint coordinator RDMA fabrics. |
+| `HOST_CACHE_PLACEMENT` | `auto` (keeps coordinator-local pinned RAM when host RAM comfortably fits `HOST_CACHE_BYTES`; promotes to Spark `remote-arena/kv` on host RAM overflow when Spark attic fits without starving `ENGRAM_PLACEMENT=auto`, all Spark peers share one coordinator RDMA endpoint, and every GPU passes `GpuLandingProbe::usable()`, emitting `[UNQUALIFIED_WORK]` `area="host_cache_placement"` on unverified cells) | Prefix-cache host tier placement (`auto`, `local`, `spark`). Explicit `spark` preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`) and fails closed without Sparks, RDMA, usable GPUDirect dma-buf, or sufficient Spark RAM. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
 
 ## Known limits

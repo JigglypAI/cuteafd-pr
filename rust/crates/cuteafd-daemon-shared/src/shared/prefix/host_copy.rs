@@ -11,7 +11,7 @@ use crate::shared::prefix::remote_copy::{
     validate_dmabuf_export_buffer, RemoteArenaCopyEngine, RemoteRankEndpoint,
 };
 use crate::shared::remote_arena_session::{
-    collect_peer_control_peers, resolve_coordinator_rdma_selection, verify_gpu_landing_probes,
+    collect_peer_control_peers, preflight_spark_kv_rdma_and_gpu_landing,
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::remote_arena::{
@@ -284,7 +284,9 @@ pub struct HostTier;
 
 impl HostTier {
     /// Builds the retained-prefix [`HostCopyEngine`] for `placement`:
-    /// - `Auto` / `Local`: builds `HostCopyEngine::Cuda` (`auto` stays local until G2-G6 pass).
+    /// - `Auto` / `Local`: builds `HostCopyEngine::Cuda` (coordinator-local pinned RAM; families
+    ///   that support Spark `remote-arena/kv` resolve `Auto` during admission and pass the
+    ///   resolved `Local` or `Spark` target here).
     /// - `Spark`: fails closed unless Sparks are present, EVERY participating coordinator GPU
     ///   passes [`cuteafd_transport::GpuLandingProbe::usable()`] (`writes_ordering >= 100`), all
     ///   snapshot allocations satisfy `Regions` disjointness and 4 KiB dma-buf alignment, local
@@ -359,13 +361,13 @@ impl HostTier {
                 }
 
                 // Resolve RDMA route & fail closed unless EVERY participating GPU passes GpuLandingProbe::usable().
-                let rdma = resolve_coordinator_rdma_selection(&spec.peers)?;
                 let gpu_ids = if spec.gpu_ids.is_empty() {
                     all_buffers.iter().map(|b| b.device_id).collect()
                 } else {
                     spec.gpu_ids
                 };
-                verify_gpu_landing_probes(library, &rdma, &gpu_ids)?;
+                let (rdma, _) =
+                    preflight_spark_kv_rdma_and_gpu_landing(library, &spec.peers, &gpu_ids)?;
                 let control_peers = collect_peer_control_peers(&spec.peers)?;
 
                 let ctx = match spec.shared_ctx {

@@ -4084,6 +4084,11 @@ def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: P
         "family=deepseek_v41 cell=2xRTX+6xSpark/fp8: ENGRAM_PLACEMENT=auto promoted to Spark "
         "on an unverified topology/cell; hardware verification pending"
     )
+    hc_warn_line = (
+        "WARN cuteafd::unqualified_work: [UNQUALIFIED_WORK] area=host_cache_placement "
+        "family=deepseek_v41 cell=2xRTX+6xSpark/spark-kv: HOST_CACHE_PLACEMENT=auto promoted to Spark "
+        "remote-arena/kv on an unverified topology/cell; hardware verification pending"
+    )
     normal_line = "INFO cuteafd_daemon: coordinator listening on 0.0.0.0:8000"
 
     # 1. V4.1: prints [UNQUALIFIED_WORK] lines to stderr after readiness, excluding ordinary INFO lines.
@@ -4093,11 +4098,12 @@ def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: P
         "deepseek-ai/DeepSeek-V4.1-Flash",
         "SPARK_COUNT=4\nVISION=off\n",
         extra_args=("--wip", "v41-unqual-warn"),
-        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}"},
+        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}\n{hc_warn_line}"},
     )
     assert surfaced.returncode == 0, surfaced.stderr
     assert "CUTEAFD native API is ready at" in surfaced.stdout
     assert warn_line in surfaced.stderr.splitlines(), surfaced.stderr
+    assert hc_warn_line in surfaced.stderr.splitlines(), surfaced.stderr
     assert normal_line not in surfaced.stderr
     assert "[UNQUALIFIED_WORK]" not in surfaced.stdout
 
