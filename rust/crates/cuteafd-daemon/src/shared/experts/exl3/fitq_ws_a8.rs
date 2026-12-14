@@ -100,7 +100,9 @@ pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> 
     let shared = &gate[..hidden];
     for (name, table) in [("gate", gate), ("up", up)] {
         if let Some(row) = table.chunks_exact(hidden).position(|row| row != shared) {
-            anyhow::bail!("FITQ WS A8 shared rotation needs one SUH for every expert, but {name} SUH row {row} differs from gate row 0");
+            anyhow::bail!("FITQ WS A8 shared rotation needs one SUH for every expert, but {name} SUH row {row} differs \
+                from gate row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
+                package); prefill it A16 with FITQ_PREFILL=exact");
         }
     }
     Ok(())
@@ -323,7 +325,9 @@ mod tests {
         shared_suh(&table, &table, hidden).unwrap();
         let mut other = table.clone();
         other[2 * hidden + 1] = 0x3c00;
-        assert!(shared_suh(&other, &table, hidden).unwrap_err().to_string().contains("gate SUH row 2"));
+        let refusal = shared_suh(&other, &table, hidden).unwrap_err().to_string();
+        assert!(refusal.contains("gate SUH row 2") && refusal.contains("per-expert gate / up input scales")
+            && refusal.contains("FITQ_PREFILL=exact"), "{refusal}");
         assert!(shared_suh(&table, &other, hidden).unwrap_err().to_string().contains("up SUH row 2"));
         assert!(shared_suh(&table, &table[..hidden], hidden).is_err());
         assert!(shared_suh(&[], &[], hidden).is_err());

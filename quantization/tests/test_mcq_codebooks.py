@@ -469,6 +469,39 @@ def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
             cli.Recipe.load(path)
 
 
+def test_a_fitq_entry_may_give_routed_gate_and_up_per_expert_input_scales(snapshot, tmp_path, monkeypatch):
+    """Research only (#797): a FITQ table may set expert_fc1_scales = "per-expert". The package is a separate one
+    (its own name and evidence key, so it sits beside the standard package of the same width), and its codec takes
+    no shared gate / up vector, so each expert's gate and up store their own scales. Any other codebook or value
+    is refused; the standard entry stays shared."""
+    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=entries)
+    recipe = cli.Recipe.load(path)
+    assert recipe.variants() == [("fitq", 4), ("fitq", 4)]
+    rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
+    assert [row.fc1_scales for row in rows] == ["shared", "per-expert"]
+    assert rows[1].name == NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC") != rows[0].name
+    assert [cli._output_key(recipe, row) for row in rows] == ["fitq", "fitq-per-expert-gu"]
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-expert") == \
+        "Qwen4-35B-A3B-FITQp-K2-PerExpertGU-MC"
+    with pytest.raises(ValueError):
+        naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-layer")
+    shared, research = (row.codec() for row in rows)
+    assert shared.shares_input_scales and not research.shares_input_scales
+    assert research.name == shared.name == "fitq"          # one core encode serves both packages
+    with pytest.raises(ValueError, match="takes expert_fc1_scales 'shared', not"):
+        encode.ForkCodec("mul1", expert_fc1_scales="per-expert")
+    text = path.read_text()
+    line = 'expert_fc1_scales = "per-expert"'
+    for replacement in ('expert_fc1_scales = "shared"', 'expert_fc1_scales = "per-layer"', 'expert_fc1_scales = true'):
+        path.write_text(text.replace(line, replacement))
+        with pytest.raises(ValueError, match="invalid recipe field types"):
+            cli.Recipe.load(path)
+    path.write_text(text.replace('codebook = "fitq", expert_bits = 4', 'codebook = "mul1", expert_bits = 4'))
+    with pytest.raises(ValueError, match="invalid recipe field types"):
+        cli.Recipe.load(path)
+
+
 @pytest.fixture(scope="module")
 def widths(snapshot, tmp_path_factory):
     return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2)

@@ -662,13 +662,17 @@ class CausalPass:
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
-        # The core is encoded once per codebook; the routed experts once per codebook and width, so the packages
-        # with and without the scale refit read the same encode.
+        # The core is encoded once per codebook (its projections take their own input scales in every package); the
+        # routed experts once per codebook, width and routed gate / up input scales (the research per-expert
+        # package encodes its own experts), so the packages with and without the scale refit read the same encode.
         self.codecs = tuple({output.codec.name: output.codec for output in self.outputs}.values())
         first = {}
+
+        def experts(output):
+            return output.codec.name, output.expert_bits, getattr(output.codec, "expert_fc1_scales", "shared")
         for output in self.outputs:
-            first.setdefault((output.codec.name, output.expert_bits), output)
-        self.encodes = {output.key: first[output.codec.name, output.expert_bits].key for output in self.outputs}
+            first.setdefault(experts(output), output)
+        self.encodes = {output.key: first[experts(output)].key for output in self.outputs}
         for key in set(self.encodes.values()):
             group = sorted(str(output.scales) for output in self.outputs if self.encodes[output.key] == key)
             if group not in (["None"], ["refit"], ["plain"], ["plain", "refit"]):

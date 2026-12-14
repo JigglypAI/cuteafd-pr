@@ -1170,6 +1170,37 @@ pub(super) mod tests {
         }
     }
 
+    /// Every expert's gate, up and down `suh` is its own load into its own row: gate / up at
+    /// `(copy * experts + expert) * hidden` of `gate_suh` / `up_suh`, down in its own rows of
+    /// `intermediate_rotations`. The A16 kernels read these rows per expert, so per-expert input
+    /// scales (FITQp routed down, and the research per-expert gate / up option, #797) load as
+    /// stored; only shared-rotation A8 prefill needs equal gate / up rows (checked at bind).
+    #[test]
+    fn every_expert_loads_its_own_suh_rows() {
+        let (hidden, experts) = (5120, 384);
+        for tiers in [&[4][..], &[3, 4]] {
+            let plan = fixture(tiers).residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
+            let name = |index: usize| plan.buffers[index].name.as_str();
+            let mut down_rows = std::collections::BTreeSet::new();
+            for expert in 0..experts {
+                for (projection, buffer) in [("w1", "gate_suh"), ("w3", "up_suh"), ("w2", "intermediate_rotations")] {
+                    let tensor = format!("layers.0.ffn.experts.{expert}.{projection}.suh");
+                    let load = plan.loads.iter().find(|load| load.tensor == tensor).unwrap_or_else(|| panic!("{tensor}"));
+                    assert_eq!(load.destinations.len(), tiers.len(), "{tensor}");
+                    for (copy, &(index, offset)) in load.destinations.iter().enumerate() {
+                        assert_eq!(name(index), buffer, "{tensor}");
+                        if projection == "w2" {
+                            assert!(down_rows.insert(offset), "{tensor} shares a down suh row");
+                        } else {
+                            assert_eq!((load.bytes, offset), (hidden * 2, (copy * experts + expert) * hidden * 2), "{tensor}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(down_rows.len(), experts * tiers.len());
+        }
+    }
+
     #[test]
     fn missing_layer_and_bad_partitions_are_rejected() {
         let manifest = fixture(&[3, 4]);

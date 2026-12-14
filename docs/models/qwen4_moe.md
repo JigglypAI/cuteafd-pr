@@ -262,7 +262,11 @@ matrix its own scales; a layer's routed experts share one gate / up vector (the 
 expert's gate and up weights, which A8 prefill's shared FC1 rotation requires and checks at
 bind), and each routed down projection takes its own scales from its own weights (Ask #264).
 The loader places each expert's down `suh` in its own row of the `intermediate_rotations`
-table, and the routed kernels apply it per expert.
+table, and the routed kernels apply it per expert. A research MCQ option
+(`expert_fc1_scales = "per-expert"`, packages named `-PerExpertGU`) gives each expert's gate and
+up their own scales too; the loader keeps each expert's gate / up `suh` row and the A16 kernels
+apply it, while shared-rotation A8 prefill refuses such a checkpoint at bind and names
+`FITQ_PREFILL=exact`.
 
 Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]

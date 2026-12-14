@@ -253,8 +253,9 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
 
 def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0):
     # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
+    # A table may add the research expert_fc1_scales key (#797).
     codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
-                                f'{{codebook = "{entry["codebook"]}", expert_bits = {entry["expert_bits"]}}}'
+                                "{" + ", ".join(f"{key} = {json.dumps(value)}" for key, value in entry.items()) + "}"
                                 for entry in (codebooks or [codebook])) + "]"
     path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "") + f"""adapter = "glm5_flash"
 source = "{snapshot}"

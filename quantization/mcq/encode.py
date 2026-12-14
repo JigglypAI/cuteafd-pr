@@ -84,11 +84,18 @@ class ForkCodec:
     and each expert's down projection takes its own. The refit changes only ``fitq_srow``, never ``suh``.
     """
 
-    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
+    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0, expert_fc1_scales="shared"):
         self.name, self.seed, self.sigma = name, seed, sigma
         self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
         self.codebook = fork.codebook(name)
-        self.shares_input_scales = self.codebook.marker_suffix == "fitq"
+        fitq = self.codebook.marker_suffix == "fitq"
+        # Research only (#797): "per-expert" gives each routed expert's gate / up its own input scales,
+        # which shared-rotation A8 prefill cannot run (the engine refuses it at bind).
+        if expert_fc1_scales not in ("shared", "per-expert") or (expert_fc1_scales != "shared" and not fitq):
+            raise ValueError(f"codebook {name} takes expert_fc1_scales 'shared'"
+                             + (" or 'per-expert'" if fitq else "") + f", not {expert_fc1_scales!r}")
+        self.expert_fc1_scales = expert_fc1_scales
+        self.shares_input_scales = fitq and expert_fc1_scales == "shared"
 
     def supports(self, bits):
         return bool(self.codebook.supports(bits))
