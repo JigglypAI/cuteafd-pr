@@ -12,6 +12,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options<'a> {
+    pub bms_oracle: Option<super::golden::BmsOracle>,
     pub device: i32,
     pub split_device: Option<i32>,
     pub peers: &'a [SocketAddr],
@@ -89,23 +90,23 @@ pub(crate) struct PreparedBms<'a> {
 }
 impl<'a> PreparedBms<'a> {
     pub(crate) fn request_owners(&mut self,streams:&[std::rc::Rc<crate::shared::memory::device::Stream<'a>>])
-        ->Result<Vec<super::owners::RequestOwners<'a>>> {
+        ->Result<(super::owners::RequestOwners<'a>, Option<super::owners::RequestOwners<'a>>)> {
         ensure!(!self.owners_started,"Inkling BMS request owners already started");
         let programs=self.programs;
-        ensure!(streams.len()==self.solved.candidate().ranks.len()
-            && streams.len()==self.prepared.runtime.gpus.len()
-            && streams.iter().zip(&self.prepared.runtime.gpus).all(|(s,g)|s.device.id==g.device
-                && std::ptr::eq(s.device.library,programs.library())),
-            "Inkling BMS rank streams differ from pre-weight witnesses");
+        ensure!(streams.iter().all(|s| std::ptr::eq(s.device.library, programs.library())),
+            "Inkling BMS stream belongs to a different native library");
+        let sampled = self.prepared.runtime.gpus.iter().map(|g| g.device).collect::<Vec<_>>();
+        let physical = streams.iter().map(|s| s.device.id).collect::<Vec<_>>();
+        let (lead, peer) = self.solved.request_ranks(&sampled, &physical)?;
         // Preflight every linked rank and solved owner before allocating any.
-        self.solved.candidate().validate_solved(self.solved.solved())?;
         for rank in 0..streams.len() {super::owners::RequestOwners::validate_bms(programs,&self.solved,rank)?;}
         self.owners_started=true;
-        streams.iter().enumerate().map(|(rank,stream)|
-            super::owners::RequestOwners::rank_bms(programs,stream.clone(),&self.solved,rank)).collect()
+        let bind = |rank: usize| super::owners::RequestOwners::rank_bms(
+            programs, streams[rank].clone(), &self.solved, rank);
+        Ok((bind(lead)?, peer.map(bind).transpose()?))
     }
 }
-pub(crate) fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
+fn prepare_bms_candidate<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkpoint:&Checkpoint,
     cfg:&Inkling2Config,options:Options<'_>)->Result<PreparedBms<'a>> {
     let revision=cuteafd_loader::families::inkling2::bms_plan::pinned_revision()?;
     let (prepared,solved)=prepare_target(library,programs,checkpoint,cfg,options,Some(&revision))?;
@@ -116,7 +117,7 @@ fn prepare_target<'a>(library:&'a NativeLibrary,programs:&'a Programs<'a>,checkp
     ->Result<(Prepared<'a>,Option<cuteafd_loader::families::inkling2::bms_plan::SolvedSmall>)> {
     use cuteafd_loader::families::inkling2::{bms_admission::CandidateAdmission,bms_plan};
     let bms_layout=bms_revision.map(|_|bms_plan::guard(options.kv_format,options.decode_graphs,
-        options.drafter.is_some(),options.vision.vision)).transpose()?;
+        options.drafter,options.vision.vision)).transpose()?;
     if let Some(layout)=bms_layout {
         ensure!(std::ptr::eq(library,programs.library()),"Inkling BMS library/program role mismatch");
         validate(&Options{kv_format:bms_plan::base_format(layout)?,..options},cfg)?;
@@ -319,7 +320,17 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
         ExpertV2Dtype, SparkSessionShape, TcpTransportConfig};
     let phase = crate::shared::memory::load_timing::Split::start();
     let decode_graphs = options.decode_graphs;
-    let prepared = prepare(library, programs, checkpoint, cfg, Options { ..options })?;
+    let candidate = if options.bms_oracle.is_some() {
+        ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+            "Small BMS commit verification requires the original MC view");
+        Some(prepare_bms_candidate(library, programs, checkpoint, cfg, options)?)
+    } else { None };
+    let mut ordinary = None;
+    let prepared = if let Some(candidate) = &candidate {
+        &candidate.prepared
+    } else {
+        ordinary.insert(prepare(library, programs, checkpoint, cfg, options)?)
+    };
     phase.log("inkling2 code and admission");
     cuteafd_bench::context::phase("Inkling code and admission");
     let phase = crate::shared::memory::load_timing::Split::start();
@@ -328,14 +339,24 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
         options.native_lib, library, &physical, prepared.inputs.vision.as_ref()
             .and_then(|vision| vision.admitted(&prepared.admitted.solved)),
         cuteafd_loader::media::ImageFamily::Inkling2, prepared.inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
-    let (targets, pushed, draft_weights) = deliver(library, view, checkpoint, &prepared, &options, std::mem::take(&mut media.push))?;
+    let (targets, pushed, draft_weights) = deliver(library, view, checkpoint, prepared, &options, std::mem::take(&mut media.push))?;
     phase.log("inkling2 grouped weight delivery");
     cuteafd_bench::context::phase("Inkling grouped weight delivery");
     let phase = crate::shared::memory::load_timing::Split::start();
-    let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, bucketed, .. } = prepared;
     let device = Device { library, id: options.device };
     let stream = std::rc::Rc::new(Stream::new(device)?);
-    let requests = super::owners::RequestOwners::rank(stream.clone(), &inputs, &admitted, 0)?;
+    let create_peer = || options.split_device.map(|id| Stream::new(Device { library, id }).map(std::rc::Rc::new)).transpose();
+    let (prepared, requests, bms, bms_peer) = if let Some(mut candidate) = candidate {
+        let streams = std::iter::once(stream.clone()).chain(create_peer()?).collect::<Vec<_>>();
+        let (lead, peer) = candidate.request_owners(&streams)?;
+        ensure!(peer.is_some() == options.split_device.is_some(), "Small BMS split owner count differs");
+        (candidate.prepared, lead, Some(candidate.solved), peer)
+    } else {
+        let prepared = ordinary.context("Small admission missing")?;
+        let requests = super::owners::RequestOwners::rank(stream.clone(), &prepared.inputs, &prepared.admitted, 0)?;
+        (prepared, requests, None, None)
+    };
+    let Prepared { kernels, encoding, inputs, admitted, module_pins, exl3_modules, bucketed, .. } = prepared;
     let layout = &inputs.targets[0];
 
     let catalog = cuteafd_loader::read_expert_catalog_view(view)?;
@@ -346,7 +367,10 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     };
     let decode_rows = inputs.decode_rows as usize;
     let body_rows = usize::try_from(inputs.prefill.rows.max(u64::from(inputs.decode_rows)))?;
-    let peer_stream = options.split_device.map(|id| Stream::new(Device { library, id }).map(std::rc::Rc::new)).transpose()?;
+    // BMS preflight already bound both streams. Keep ordinary startup ordering.
+    let peer_stream = if bms.is_some() {
+        bms_peer.as_ref().map(|owner| owner.decode.stream.clone())
+    } else { create_peer()? };
     let head = if let Some(peer) = &peer_stream {
         super::head::Head::pair(stream.clone(),peer.clone(),cfg,decode_rows,[layout.stored_head(), inputs.targets[1].stored_head()], !draft_weights.is_empty())?
     } else { super::head::Head::new(stream.clone(),cfg,decode_rows,layout.stored_head())? };
@@ -378,7 +402,11 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     if let Some(peer_stream) = &peer_stream {
         use crate::shared::peer_split::{PeerExchange, RankDevice};
         let ranks = [&stream, peer_stream].map(|stream| RankDevice { device: stream.device.id, stream: stream.raw });
-        let requests = super::owners::RequestOwners::rank(peer_stream.clone(), &inputs, &admitted, 1)?;
+        let requests = if bms.is_some() {
+            bms_peer.context("Small BMS peer owner missing")?
+        } else {
+            super::owners::RequestOwners::rank(peer_stream.clone(), &inputs, &admitted, 1)?
+        };
         let exchange = PeerExchange::new_abortable(library, ranks, 1,
             body_rows * cfg.hidden * 4, decode_rows * cfg.hidden * 4)?;
         let mut peer_kernels = kernels.next().context("Inkling peer kernels absent")?;
@@ -438,7 +466,7 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
             inventory.device(&format!("inkling2.attention.{rank}.{name}"), buffer)?;
         }
     }
-    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts)?;
+    super::admission::reconcile_requests(&admitted.solved, &inputs, &inventory.receipts, bms.as_ref())?;
     // Attach after every persistent target/draft owner is resident, so the
     // graph controller starts from the same non-graph allocation baseline.
     use super::graphs::DecodeGraphs;

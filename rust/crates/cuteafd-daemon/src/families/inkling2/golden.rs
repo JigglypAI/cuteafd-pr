@@ -15,7 +15,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long)] pub snapshot: PathBuf,
     #[arg(long, env="CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,
     #[arg(long, default_value="/opt/cuteafd/share/PROGRAMS.json")] pub manifest: PathBuf,
-    #[arg(long="gqa-kv-cache", default_value="i8", value_parser=|value: &str| crate::families::inkling2::parse_global_kv("inkling2", value))] pub kv_format: cuteafd_core::GqaRowServingLayout,
+    #[arg(long="gqa-kv-cache", default_value="i8", value_parser=|value: &str| cuteafd_core::GqaRowServingLayout::parse_unrotated_bms(value).map_err(|e| e.to_string()))] pub kv_format: cuteafd_core::GqaRowServingLayout,
     /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
     #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
@@ -56,9 +56,42 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)] pub prefix: crate::shared::prefix::PrefixArgs,
 }
 
+/// Only the eager commit oracle can construct this startup permission.
+#[derive(Clone, Copy)]
+pub(super) struct BmsOracle(());
+
+impl GoldenArgs {
+    fn bms_oracle(&self) -> Result<Option<BmsOracle>> {
+        use crate::shared::{decode_graph::DecodeGraphBuckets, prefix::budget::HostBudget};
+        if self.kv_format.bms_layout().is_none() {
+            cuteafd_core::require_p3d_row_serving("inkling2", self.kv_format, Some(self.swa_format))?;
+            return Ok(None);
+        }
+        ensure!(self.commit_invariance && !self.width_invariance.is_empty()
+            && !self.wide_batch && !self.graph_parity && !self.nll && self.golden.is_none()
+            && !self.check_headers && self.last_layer == 0 && self.tap_layers.is_empty()
+            && self.decode_graph_buckets == DecodeGraphBuckets::Off,
+            "Small BMS requires eager --width-invariance with --commit-invariance");
+        ensure!(self.swa_format == cuteafd_core::GqaRowServingLayout::I8
+            && self.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Fp8
+            && self.attention.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original
+            && self.prefix.host_cache_bytes == HostBudget::Bytes(0),
+            "Small BMS commit verification requires original MC, i8 SWA, fp8 draft and --host-cache-bytes 0");
+        ensure!(self.prefill_waves == 1 && (64..=4096).contains(&self.prefill_rows)
+            && self.prefill_rows % 64 == 0 && (1..=64).contains(&self.decode_rows)
+            && self.prefill > 0 && self.width_invariance.iter().all(|&width|
+                (1..=8).contains(&width) && width <= self.decode_rows as usize
+                    && width <= 1 + cuteafd_core::max_verify_drafts(self.prefill)),
+            "Small BMS requires one page-aligned prefill wave and widths fitting one page and <=64 decode rows");
+        ensure!(self.device >= 0 && self.split_device.is_none_or(|d| d >= 0 && d != self.device),
+            "Small BMS requires distinct physical devices");
+        Ok(Some(BmsOracle(())))
+    }
+}
+
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
-    cuteafd_core::require_p3d_row_serving("inkling2", args.kv_format, Some(args.swa_format))?;
-    tokio::task::spawn_blocking(move || run(args)).await?
+    let oracle = args.bms_oracle()?;
+    tokio::task::spawn_blocking(move || run(args, oracle)).await?
 }
 
 fn raw(buffer: cuteafd_ffi::CuteafdDeviceBuffer, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
@@ -138,8 +171,8 @@ fn unit_records(layout: &UnitLayout, cfg: &Inkling2Config)
      vec![owner(0, "ring", 0, "whole", record(layout.swa_format))])
 }
 
-fn run(mut args: GoldenArgs) -> Result<()> {
-    if !args.width_invariance.is_empty(){return super::width_invariance::run(&mut args);}
+fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
+    if !args.width_invariance.is_empty(){return super::width_invariance::run(&mut args, oracle);}
     ensure!(args.nll, "Inkling cold golden requires --nll");
     let view = args.attention.selected_view.clone().map(Ok).unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
@@ -360,5 +393,41 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         "reference_comparison":comparison, "core_view":view.mode().name()});
     std::fs::write(args.save_logits.join("result.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("Inkling native golden mean NLL={nll:.8} partial={} rows={rows}", args.last_layer+1 != cfg.layers);
+    Ok(())
+}
+
+#[test]
+fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
+    use clap::Parser;
+    for format in ["i4m", "i8:i4m"] {
+        assert!(super::parse_global_kv("inkling2", format).is_err());
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "inkling2-golden",
+            "--snapshot", "/model", "--native-lib", "/lib/native.so", "--tokens", "/tokens.json",
+            "--save-logits", "/out", "--width-invariance", "1,8", "--commit-invariance",
+            "--prefill-waves", "1", "--host-cache-bytes", "0", "--gqa-kv-cache", format,
+            "--prefill", "120", "--core-view", "original"])?;
+        let crate::cli::Commands::Inkling2Golden(mut args) = cli.command else { anyhow::bail!("wrong command") };
+        assert!(args.bms_oracle()?.is_some());
+        args.split_device = Some(1);
+        assert!(args.bms_oracle()?.is_some());
+        macro_rules! refuse {
+            ($field:ident, $value:expr) => {{
+                let saved = args.$field;
+                args.$field = $value;
+                assert!(args.bms_oracle().is_err(), stringify!($field));
+                args.$field = saved;
+            }};
+        }
+        refuse!(split_device, Some(0));
+        refuse!(commit_invariance, false);
+        refuse!(prefill, 121);
+        refuse!(prefill_waves, 2);
+        refuse!(decode_rows, 128);
+        refuse!(graph_parity, true);
+        refuse!(wide_batch, true);
+        refuse!(draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::I8);
+        refuse!(swa_format, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert!(args.bms_oracle()?.is_some());
+    }
     Ok(())
 }

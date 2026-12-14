@@ -113,7 +113,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
             let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
             let (execution, inputs, admitted, _, media) = super::startup::whole(&library, &programs, &view, &checkpoint, &cfg,
-                super::startup::Options { device: worker_args.device, split_device: worker_args.split_device, peers: &worker_args.peers,
+                super::startup::Options { bms_oracle: None, device: worker_args.device, split_device: worker_args.split_device, peers: &worker_args.peers,
                     native_lib: &worker_args.native_lib, manifest: &worker_args.manifest,
                     prefill: PrefillShape { rows: prefill.unit_rows, waves: prefill.waves },
                     decode_rows,
