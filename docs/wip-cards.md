@@ -133,7 +133,9 @@ plain `--interleave` defaults to `--repeats 1`). The first arm is the baseline u
 `--adaptive-baseline ARM` names it. A single pair passes only if every card
 and requested level has complete clean evidence, no retries, captures or
 evictions, identical input/output hashes, clean thermal/power limits and
-CPU PSI, and candidate/baseline ≥ bar + margin. Otherwise all cards and
+CPU PSI, and candidate/baseline ≥ bar + margin. Each window counted toward
+either decision needs a positive wall duration and increasing thermal timestamps.
+Otherwise all cards and
 levels run two more alternating pairs; each level must have three counted
 ratios and a paired median ≥ bar. Dirty/asymmetrically retried or differently
 power-capped windows are excluded symmetrically; missing, failed, mismatched
