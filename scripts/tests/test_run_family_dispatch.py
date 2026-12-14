@@ -1838,19 +1838,24 @@ resolved_replay = (
 )
 if family == "glm5_flash":
     report["replay_records"] = resolved_replay
+qwen_mtp_layout = (gpus == 1 and expert_world == 0 and "i4m" not in value("--gqa-kv-cache", "")) or (
+    value("--checkpoint-model-id") == "Qwen/Qwen4-35B-A3B-FP8"
+    and value("--gqa-kv-cache") == "fp8" and value("--decode-graphs") == "off"
+    and value("--vision") == value("--audio") == "off"
+    and ((gpus == 2 and expert_world == 0) or
+         (gpus == 1 and 1 <= expert_world <= 6 and value("--rtx-expert-layers") == "0"
+          and value("--spark-ranks") == str(expert_world))))
 deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio_encoder"),
     encoder_plan_hash=report.get("encoder_plan_hash", "ab" * 32), spark_expert_world=expert_world,
     replay_records=report.get("replay_records"), spark_roles=roles, version=1, family=family, executable=family != "qwen3_5" and placement_ready, wip_launchable=placement_ready, rtx_gpus=gpus, spark_ranks=ranks,
     topology=dict(tp=expert_world), peers=peers,
     speculator=("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) > 0
         else "off") if family == "qwen4" and value("--speculator") == "auto" else
-        # Qwen4 MoE auto: one MTP layer on the qualified 1 RTX / no-Spark-expert non-BMS layout (#551);
-        # BMS KV caches (i4m, i8:i4m, i4mr) refuse native MTP and resolve to dflash2 on qualified
-        # 1..=2 RTX / 0-Spark layouts while Spark-expert BMS layouts keep auto -> off (#788).
         (("dflash2" if (1 <= gpus <= 2 and expert_world == 0) else "off")
          if "i4m" in value("--gqa-kv-cache", "fp8") else
-         ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1 and gpus == 1
-          and expert_world == 0 else "off"))
+         ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1
+          and config.get("quantization_config", {}).get("quant_method") == "fp8"
+          and qwen_mtp_layout else "off"))
         if family == "qwen4_moe" and value("--speculator") == "auto"
         else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
     admission=dict(kv_pool_size=value("--kv-pool-size"), memory_policy={}),
@@ -4136,7 +4141,7 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=mtp\n", 1, "mtp"),
     # BMS KV pages (i4m, i8:i4m, i4mr) on qualified 0-Spark layouts (1x RTX, 2x RTX) resolve
     # SPECULATOR=auto/unset to DFlash2 (#788); explicit SPECULATOR=off stays off, and Spark-expert
-    # layouts (1..=8 Sparks, both non-BMS and BMS) keep the planner's auto (off).
+    # layouts (1..=8 Sparks, BMS) keep the planner's auto (off).
     (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "dflash2"),
     (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 1, "dflash2"),
     (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
@@ -4147,7 +4152,12 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
-    (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=on\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "mtp"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 2, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\nSPECULATOR=off\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "DECODE_GRAPHS=off\nAUDIO=off\nGQA_KV_CACHE=fp8\n", 1, "dflash2"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4m\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4mr\n", 1, "off"),
@@ -4155,11 +4165,13 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_1RTX_SPARKS, (0,), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
 ])
 def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
-    """Qwen4 MoE defaults SPECULATOR=auto/unset to the pinned external DFlash2 drafter on qualified
-    0-Spark 1/2 RTX local layouts for both non-BMS (#551) and BMS KV caches (i4m, i8:i4m, i4mr; #788);
-    SPECULATOR=mtp (non-BMS) or off overrides it, and Spark-expert layouts (non-BMS and BMS) keep
-    the planner's auto (off) until qualified on hardware."""
+    """Qwen4 MoE on its qualified 1 or 2 RTX / no-Spark layouts defaults to the pinned external
+    DFlash2 drafter (#551); SPECULATOR=mtp or off overrides it, and other layouts keep the
+    planner's automatic selection, including native MTP on the FP8 Spark layout (#557)."""
     config = _qwen4_moe_config()
+    excerpt = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json").read_text())
+    for section in ("vision_config", "quantization_config"):
+        config[section] = excerpt[section]
     config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
     keys = layout + "VISION=off\n" + configured
     result = _family_launch_result(tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys,

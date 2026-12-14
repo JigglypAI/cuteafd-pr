@@ -2198,14 +2198,6 @@ fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
         || cfg.get("SPECULATOR_MODEL_ID").is_some_and(|value| !value.is_empty())
 }
 
-/// Layouts where Qwen4 MoE native MTP passed strict lossless qualification (#333 Gate A):
-/// one RTX with no Spark experts. 2x RTX and Spark-expert layouts default to off until
-/// they pass strict lossless 10/10 plus memory reconciliation; explicit SPECULATOR=mtp
-/// still plans wherever the planner admits it.
-fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs) -> bool {
-    args.rtx == 1 && !args.spark_range && args.spark_ranks.unwrap_or(args.available_sparks) == 0
-}
-
 /// Layouts where Qwen4 MoE BMS KV caches (`i4m`, `i8:i4m`, `i4mr`) default
 /// `SPECULATOR=auto` to the external DFlash2 drafter (#788): `1..=2` RTX
 /// coordinators and `0` Sparks (non-range, matching the hardware-qualified
@@ -2235,12 +2227,27 @@ fn qwen4_moe_bms_dflash2_layout_qualified(
     !args.spark_range && matches!(rtx, 1 | 2) && effective_sparks == 0
 }
 
-fn qwen4_moe_auto_mtp(snapshot: &std::path::Path, core_view: cuteafd_loader::plan::checkpoint::CoreView) -> Result<bool> {
-    use cuteafd_loader::families::qwen4::{Qwen4Config, moe_fp8::{Publication, Qwen4MoeFp8}};
-    let config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(snapshot, core_view)?;
-    // Only official FP8 has passed Gate A. Leave unsupported publications to PlanInput's config report.
+/// Keep Gate A (#333) and add only the graph-off FP8 text layouts measured in #557.
+/// Spark capacity alone cannot tell us which width or onboard split will be admitted.
+fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::path::Path) -> Result<bool> {
+    use cuteafd_loader::families::qwen4::moe_fp8::{Publication, Qwen4MoeFp8};
+    use cuteafd_loader::{placement::OnboardSetting, plan::MediaMode};
+    if args.spark_range || args.kv.qwen.bms_layout().is_some() { return Ok(false); }
+    let local = args.spark_ranks.unwrap_or(args.available_sparks) == 0;
+    let all_spark = matches!((args.spark_ranks, args.rtx_expert_layers),
+        (Some(1..=6), Some(OnboardSetting::Layers(0))));
+    let gate_a = args.rtx == 1 && local;
+    let expanded = ((args.rtx == 2 && local) || (args.rtx == 1 && all_spark))
+        && model == "Qwen/Qwen4-35B-A3B-FP8"
+        && args.kv.qwen == cuteafd_core::GqaRowServingLayout::Fp8
+        && args.decode_graphs == "off"
+        && matches!((args.vision, args.audio), (MediaMode::Off, MediaMode::Off));
+    if !gate_a && !expanded { return Ok(false); }
+    // A launcher-supplied model ID cannot attest the mounted publication. Geometry
+    // includes the one-MTP-layer requirement. Other publications retain their defaults.
+    let config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(snapshot, args.attention.core_view)?;
     Ok(matches!(Qwen4MoeFp8::publication(&config), Ok(Publication::Fp8))
-        && Qwen4Config::from_config(&config)?.mtp_layers == 1)
+        && Qwen4MoeFp8::geometry(&config).is_ok())
 }
 
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
@@ -2287,9 +2294,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         // and only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")
-            && args.kv.qwen.bms_layout().is_none()
-            && args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
-            && qwen4_moe_auto_mtp(snapshot, args.attention.core_view)? => "mtp",
+            && args.native_mtp_layers > 0
+            && qwen4_moe_mtp_layout_qualified(args, checkpoint_model_id(args, cfg), snapshot)? => "mtp",
         // Qwen4 MoE BMS KV caches (i4m, i8:i4m, i4mr) refuse native MTP (RFC #402 C2) and
         // default SPECULATOR=auto to the external DFlash2 drafter on qualified 0-Spark layouts
         // (1..=2 RTX, 0 Sparks); Spark-expert BMS layouts keep auto -> off until qualified on
@@ -6083,6 +6089,7 @@ mod tests {
             "../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap();
         let fp8: serde_json::Value = serde_json::from_str(include_str!(
             "../../../cuteafd-loader/tests/fixtures/qwen4_moe_fp8_first_expert.json")).unwrap();
+        cfg["vision_config"] = fp8["vision_config"].clone();
         cfg["quantization_config"] = fp8["quantization_config"].clone();
         cfg
     }
@@ -6167,12 +6174,44 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_moe_compact_multi_wave_prefill_keeps_mc_auto_off() -> Result<()> {
+        use cuteafd_loader::{placement::OnboardSetting, plan::{MediaMode, checkpoint::CoreView, testing}};
+        let target = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_snapshot(target.path(), "mul1", 4);
+        // The launch ID deliberately claims native FP8. Even the converted FP8
+        // core keeps EXL3 experts. #736 binds each prefill unit, never the span.
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+            for (rtx, sparks) in [(1, 0), (2, 0), (1, 1)] {
+                let mut request = args(target.path(), sparks, false);
+                request.attention.core_view = view;
+                request.rtx = rtx;
+                request.rtx_expert_layers = Some(OnboardSetting::Layers(0));
+                request.checkpoint_model_id = Some("Qwen/Qwen4-35B-A3B-FP8".into());
+                request.decode_graphs = "off".into();
+                request.vision = MediaMode::Off;
+                request.audio = MediaMode::Off;
+                request.kv.qwen = cuteafd_core::GqaRowServingLayout::Fp8;
+                request.prefill_rows = 2752;
+                request.prefill_waves = 3;
+                request.prefill_span_rows = 8256;
+                resolve_speculator(&mut request, target.path(), "qwen4_moe", &Default::default())?;
+                assert_eq!(request.speculator, "off", "{view} {rtx} RTX {sparks} Sparks");
+                assert_eq!(request.native_mtp_layers, 0);
+                let layout = options(&request)?.layout.unwrap();
+                assert_eq!((layout.prefill_rows, layout.prefill_waves, layout.prefill_span_rows), (2752, 3, Some(8256)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn qwen4_moe_auto_mtp_default_is_scoped_to_qualified_layouts() {
         let target = tempfile::tempdir().unwrap();
-        std::fs::write(target.path().join("config.json"),
-            qwen4_moe_fp8_config().to_string()).unwrap();
+        let path = target.path().join("config.json");
+        let mut config = qwen4_moe_fp8_config();
+        std::fs::write(&path, config.to_string()).unwrap();
         // (rtx, exact Spark ranks, available Sparks, header-only range) -> auto result.
-        // Only 1 RTX with no Spark experts is qualified (#333 Gate A); explicit mtp still plans.
+        // Preserve Gate A and explicit MTP outside the #557 FP8 configurations.
         for (rtx, ranks, available, range, expected) in [
             (1, Some(0), 6, false, "mtp"),
             (1, None, 0, false, "mtp"),
@@ -6195,6 +6234,79 @@ mod tests {
             resolve_speculator(&mut explicit, target.path(), "qwen4_moe", &Default::default()).unwrap();
             assert_eq!(explicit.speculator, "mtp", "explicit SPECULATOR=mtp is not layout-scoped");
         }
+
+        use cuteafd_loader::{placement::OnboardSetting, plan::MediaMode};
+        let mut fp8 = args(target.path(), 0, false);
+        fp8.speculator = "auto".into();
+        fp8.checkpoint_model_id = Some("Qwen/Qwen4-35B-A3B-FP8".into());
+        fp8.decode_graphs = "off".into();
+        fp8.vision = MediaMode::Off;
+        fp8.audio = MediaMode::Off;
+        fp8.kv.qwen = cuteafd_core::GqaRowServingLayout::Fp8;
+        fp8.rtx = 2;
+        let check = |mut request: PlanArgs, expected: &str| {
+            resolve_speculator(&mut request, target.path(), "qwen4_moe", &Default::default()).unwrap();
+            assert_eq!(request.speculator, expected);
+        };
+        // Local Gate A permits row KV formats. Neither ordinary nor rotated
+        // BMS pages can accompany native speculation, even on the FP8 publication.
+        use cuteafd_core::GqaRowServingLayout as Kv;
+        for kv in [Kv::Bf16, Kv::Fp8, Kv::I8, Kv::I8I4, Kv::I4] {
+            let mut local = fp8.clone();
+            local.rtx = 1;
+            local.kv.qwen = kv;
+            check(local, "mtp");
+        }
+        check(fp8.clone(), "mtp");
+        check(PlanArgs { spark_ranks: None, available_sparks: 0, ..fp8.clone() }, "mtp");
+        check(PlanArgs { spark_ranks: None, available_sparks: 6, ..fp8.clone() }, "off");
+        let mut bf16 = fp8.clone();
+        bf16.kv.qwen = cuteafd_core::GqaRowServingLayout::Bf16;
+        check(bf16, "off");
+        fp8.rtx = 1;
+        fp8.rtx_expert_layers = Some(OnboardSetting::Layers(0));
+        for ranks in 1..=6 {
+            fp8.spark_ranks = Some(ranks);
+            check(fp8.clone(), "mtp");
+            for kv in [Kv::I4m, Kv::I8I4m, Kv::I4mr, Kv::I8I4mr] {
+                let mut bms = fp8.clone();
+                bms.kv.qwen = kv;
+                check(bms, "off");
+            }
+        }
+        check(PlanArgs { rtx: 2, ..fp8.clone() }, "off");
+        check(PlanArgs { spark_ranks: Some(7), ..fp8.clone() }, "off");
+        check(PlanArgs { spark_ranks: None, available_sparks: 6, ..fp8.clone() }, "off");
+        check(PlanArgs { spark_range: true, ..fp8.clone() }, "off");
+        check(PlanArgs { rtx_expert_layers: None, ..fp8.clone() }, "off");
+        check(PlanArgs { rtx_expert_layers: Some(OnboardSetting::Layers(1)), ..fp8.clone() }, "off");
+        check(PlanArgs { checkpoint_model_id: None, ..fp8.clone() }, "off");
+        check(PlanArgs { decode_graphs: "on".into(), ..fp8.clone() }, "off");
+        check(PlanArgs { audio: MediaMode::Auto, ..fp8.clone() }, "off");
+        check(PlanArgs { vision: MediaMode::Auto, ..fp8.clone() }, "off");
+        check(PlanArgs { speculator: "off".into(), ..fp8.clone() }, "off");
+
+        // A valid FP8 quantization declaration alone does not attest geometry.
+        let mut wrong = config.clone();
+        wrong["text_config"]["hidden_size"] = 4096.into();
+        std::fs::write(&path, wrong.to_string()).unwrap();
+        check(fp8.clone(), "off");
+        check(PlanArgs { rtx: 2, spark_ranks: Some(0), ..fp8.clone() }, "off");
+
+        // The FP8 ID cannot override MC EXL3 or unquantized BF16 checkpoint metadata.
+        for quant in [serde_json::json!({"quant_method": "exl3"}), serde_json::Value::Null] {
+            config["quantization_config"] = quant;
+            std::fs::write(&path, config.to_string()).unwrap();
+            check(fp8.clone(), "off");
+            check(PlanArgs { spark_ranks: Some(0), ..fp8.clone() }, "off");
+            check(PlanArgs { rtx: 2, spark_ranks: Some(0), ..fp8.clone() }, "off");
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_bms_auto_dflash2_is_scoped_to_local_layouts() {
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("config.json"), qwen4_moe_fp8_config().to_string()).unwrap();
         // #788: On BMS KV caches (i4m, i8:i4m, i4mr), SPECULATOR=auto resolves to dflash2 on the
         // qualified 0-Spark layouts (1..=2 RTX, 0 Sparks) and refuses cleanly when the pinned
         // drafter is missing (never silently degrading to off or selecting native MTP); Spark-expert
@@ -6218,6 +6330,7 @@ mod tests {
             cuteafd_core::GqaRowServingLayout::I4m,
             cuteafd_core::GqaRowServingLayout::I8I4m,
             cuteafd_core::GqaRowServingLayout::I4mr,
+            cuteafd_core::GqaRowServingLayout::I8I4mr,
         ] {
             for (rtx, ranks, auto_qualified) in [
                 (1, Some(0), true),

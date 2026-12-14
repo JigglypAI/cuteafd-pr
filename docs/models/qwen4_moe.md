@@ -129,7 +129,10 @@ missing drafter checkpoint fails launch with its download command rather than
 silently serving `off`) and resolves to `off` on Spark-expert launches
 (`1..=8` Sparks, never selecting native MTP); `SPECULATOR=mtp` (non-BMS) or
 `off` overrides the default, and non-BMS Spark-expert launches keep the
-planner's automatic choice (`off`).
+planner's automatic choice. For `Qwen/Qwen4-35B-A3B-FP8` with one MTP layer,
+FP8 GQA KV and graphs, vision and audio off, this selects native MTP on one
+RTX with 1–6 explicit Spark ranks and `RTX_EXPERT_LAYERS=0` (#557). Other
+Spark layouts default to `off`.
 Measured on 1× RTX PRO 6000 (three interleaved rounds, 2026-12-10, not a
 quiet-window qualification): a median 390.8 tok/s at C1 and 1392 at C8,
 against 241.4 and 1054 for native MTP and 149.4 and 758.9 with speculation
