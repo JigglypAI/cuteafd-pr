@@ -947,7 +947,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
     }
-    images::guard_content(&body, profile.capabilities).map_err(Rejection::bad)?;
+    images::guard_content(&mut body, profile.capabilities).map_err(Rejection::bad)?;
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());

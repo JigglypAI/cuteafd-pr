@@ -17,47 +17,117 @@ const IMAGE_BYTES: usize = 32 << 20;
 const TOTAL_BYTES: usize = 64 << 20;
 pub(super) const BODY_BYTES: usize = 96 << 20;
 
-fn guard_part(part: &serde_json::Value, loaded: super::MediaCapabilities) -> Result<(), &'static str> {
-    let kind = part.get("type").and_then(serde_json::Value::as_str);
-    match kind {
-        Some("image_url" | "image" | "input_image") if !loaded.vision =>
-            return Err("this deployment has no image input; launch with VISION=auto"),
-        Some("input_audio" | "audio" | "audio_url") if !loaded.audio =>
-            return Err("this deployment has no audio input; launch with AUDIO=auto"),
-        Some("video" | "video_url" | "input_video") => return Err("video input is not supported"),
-        _ => {}
+const NESTED_OUTPUT_MEDIA_ERR: &str = "media inside nested tool-result output is not supported";
+
+fn is_empty_unset_media_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => true,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(m) => m.is_empty(),
+        _ => false,
     }
-    if let Some(obj) = part.as_object() {
-        if !matches!(kind, Some("image_url" | "image" | "input_image"))
-            && (obj.contains_key("image") || obj.contains_key("image_url"))
-        {
-            return Err("unexpected image field in non-image content part");
-        }
-        if obj.contains_key("video") || obj.contains_key("video_url") {
-            return Err("video input is not supported");
-        }
-        if !matches!(kind, Some("input_audio" | "audio" | "audio_url"))
-            && (obj.contains_key("audio")
-                || obj.contains_key("audio_url")
-                || obj.contains_key("input_audio"))
-        {
-            return Err("unexpected audio field in non-audio content part");
-        }
-        // Nested tool-output arrays (e.g. GLM/Hy4 `output`) are never extracted
-        // by top-level media loaders, so they must not carry media parts/keys.
-        if let Some(nested) = obj.get("output").and_then(serde_json::Value::as_array) {
-            for item in nested {
-                guard_part(item, super::MediaCapabilities::default())?;
+}
+
+fn sanitize_or_reject_keys(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+    err: &'static str,
+) -> Result<(), &'static str> {
+    for &key in keys {
+        if let Some(value) = obj.get(key) {
+            if is_empty_unset_media_value(value) {
+                obj.remove(key);
+            } else {
+                return Err(err);
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn guard_content(body: &serde_json::Value, loaded: super::MediaCapabilities) -> Result<(), &'static str> {
-    for message in body.get("messages").and_then(serde_json::Value::as_array).into_iter().flatten() {
-        for part in message.get("content").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            guard_part(part, loaded)?;
+fn guard_part(
+    part: &mut serde_json::Value,
+    loaded: super::MediaCapabilities,
+    nested_output: bool,
+) -> Result<(), &'static str> {
+    let Some(obj) = part.as_object_mut() else {
+        return Ok(());
+    };
+    let kind = obj.get("type").and_then(serde_json::Value::as_str);
+    let is_image = matches!(kind, Some("image_url" | "image" | "input_image"));
+    let is_audio = matches!(kind, Some("input_audio" | "audio" | "audio_url"));
+    let is_video = matches!(kind, Some("video" | "video_url" | "input_video"));
+    if nested_output {
+        if is_image || is_audio || is_video {
+            return Err(NESTED_OUTPUT_MEDIA_ERR);
+        }
+        sanitize_or_reject_keys(
+            obj,
+            &[
+                "image",
+                "image_url",
+                "video",
+                "video_url",
+                "audio",
+                "audio_url",
+                "input_audio",
+            ],
+            NESTED_OUTPUT_MEDIA_ERR,
+        )?;
+    } else {
+        if is_image && !loaded.vision {
+            return Err("this deployment has no image input; launch with VISION=auto");
+        }
+        if is_audio && !loaded.audio {
+            return Err("this deployment has no audio input; launch with AUDIO=auto");
+        }
+        if is_video {
+            return Err("video input is not supported");
+        }
+        if !is_image {
+            sanitize_or_reject_keys(
+                obj,
+                &["image", "image_url"],
+                "unexpected image field in non-image content part",
+            )?;
+        }
+        sanitize_or_reject_keys(obj, &["video", "video_url"], "video input is not supported")?;
+        if !is_audio {
+            sanitize_or_reject_keys(
+                obj,
+                &["audio", "audio_url", "input_audio"],
+                "unexpected audio field in non-audio content part",
+            )?;
+        }
+    }
+    // Nested tool-output arrays (e.g. GLM/Hy4 `output`) are never extracted
+    // by top-level media loaders, so they must not carry media parts/keys.
+    if let Some(nested) = obj.get_mut("output").and_then(serde_json::Value::as_array_mut) {
+        for item in nested {
+            guard_part(item, loaded, true)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn guard_content(
+    body: &mut serde_json::Value,
+    loaded: super::MediaCapabilities,
+) -> Result<(), &'static str> {
+    for message in body
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for part in message
+            .get_mut("content")
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            guard_part(part, loaded, false)?;
         }
     }
     Ok(())
@@ -449,18 +519,133 @@ mod guard_tests {
         let v41 = ModelProfile::default();
         assert!(v41.capabilities.vision);
         assert!(!v41.capabilities.audio);
-        assert!(guard_content(&json!({"messages":[{"content":[{"type":"image_url"}]}]}), v41.capabilities).is_ok());
-        assert!(guard_content(&json!({"messages":[{"content":[{"type":"input_audio"}]}]}), v41.capabilities).is_err());
-        // Extra media-trigger keys on non-media content parts must be rejected even when encoders are loaded.
+        assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"image_url"}]}]}), v41.capabilities).is_ok());
+        assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"input_audio"}]}]}), v41.capabilities).is_err());
+        // Extra media-trigger keys with real values on non-owning parts must be rejected even when encoders are loaded.
         let both = MediaCapabilities { vision: true, audio: true };
         for key in ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"] {
-            let text_part = json!({"messages":[{"content":[{"type":"text","text":"hi", key:"x"}]}]});
-            assert!(guard_content(&text_part, both).is_err(), "text part with {key}");
-            let file_part = json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=", key:"x"}]}]});
-            assert!(guard_content(&file_part, both).is_err(), "file part with {key}");
+            for real in [json!("https://example.com/m"), json!({"url":"https://example.com/m"}), json!(true), json!([1]), json!(0)] {
+                let mut text_part = json!({"messages":[{"content":[{"type":"text","text":"hi", key: real.clone()}]}]});
+                assert!(guard_content(&mut text_part, both).is_err(), "text part with {key}={real}");
+                let mut file_part = json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=", key: real.clone()}]}]});
+                assert!(guard_content(&mut file_part, both).is_err(), "file part with {key}={real}");
+            }
+        }
+        // Real non-owning media keys on media parts are still rejected.
+        for (mut body, label) in [
+            (json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"},"video_url":"https://example.com/v.mp4"}]}]}), "image_url+video_url"),
+            (json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"},"audio_url":"https://example.com/a.wav"}]}]}), "image_url+audio_url"),
+            (json!({"messages":[{"content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"},"input_audio":{"data":"AA==","format":"wav"}}]}]}), "image_url+input_audio"),
+            (json!({"messages":[{"content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"},"image_url":{"url":"https://example.com/a.png"}}]}]}), "input_audio+image_url"),
+            (json!({"messages":[{"content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"},"video_url":"https://example.com/v.mp4"}]}]}), "input_audio+video_url"),
+        ] {
+            assert!(guard_content(&mut body, both).is_err(), "{label}");
         }
         // Valid media parts and benign file parts with url/data remain allowed.
-        assert!(guard_content(&json!({"messages":[{"content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}), both).is_ok());
-        assert!(guard_content(&json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=","url":"https://example.com","data":"ok"}]}]}), both).is_ok());
+        assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}), both).is_ok());
+        assert!(guard_content(&mut json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=","url":"https://example.com","data":"ok"}]}]}), both).is_ok());
+    }
+
+    #[test]
+    fn unset_non_owning_media_keys_are_stripped_and_nested_output_media_reports_clear_error() {
+        let none = MediaCapabilities::default();
+        let both = MediaCapabilities { vision: true, audio: true };
+        let empty_values = [json!(null), json!(""), json!({}), json!([]), json!(false)];
+        let media_keys = ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"];
+
+        // 1. Unset values under non-owning media keys are stripped from text and file parts.
+        for key in media_keys {
+            for empty in &empty_values {
+                for caps in [none, both] {
+                    let mut text_body = json!({"messages":[{"role":"user","content":[{"type":"text","text":"ok", key: empty.clone()}]}]});
+                    assert!(guard_content(&mut text_body, caps).is_ok(), "text {key}={empty}");
+                    assert_eq!(text_body["messages"][0]["content"][0], json!({"type":"text","text":"ok"}));
+
+                    let mut file_body = json!({"messages":[{"role":"user","content":[{"type":"file","filename":"a.png","file_data":"data:image/png;base64,AA==", key: empty.clone()}]}]});
+                    assert!(guard_content(&mut file_body, caps).is_ok(), "file {key}={empty}");
+                    assert_eq!(
+                        file_body["messages"][0]["content"][0],
+                        json!({"type":"file","filename":"a.png","file_data":"data:image/png;base64,AA=="})
+                    );
+                }
+            }
+        }
+
+        // 2. Real image_url / input_audio parts keep owned payloads and strip unset non-owning media keys.
+        let mut image_body = json!({"messages":[{"role":"user","content":[{
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AA=="},
+            "image": null,
+            "text": null,
+            "video_url": null,
+            "video": {},
+            "input_audio": null,
+            "audio_url": "",
+            "audio": false
+        }]}]});
+        assert!(guard_content(&mut image_body, both).is_ok());
+        let image_part = image_body["messages"][0]["content"][0].as_object().unwrap();
+        assert_eq!(image_part.get("image_url"), Some(&json!({"url": "data:image/png;base64,AA=="})));
+        for stripped in ["video_url", "video", "input_audio", "audio_url", "audio"] {
+            assert!(!image_part.contains_key(stripped), "image_url part retained {stripped}");
+        }
+
+        let mut audio_body = json!({"messages":[{"role":"user","content":[{
+            "type": "input_audio",
+            "input_audio": {"data": "AAAA", "format": "wav"},
+            "image_url": null,
+            "image": "",
+            "video_url": [],
+            "video": false
+        }]}]});
+        assert!(guard_content(&mut audio_body, both).is_ok());
+        let audio_part = audio_body["messages"][0]["content"][0].as_object().unwrap();
+        assert_eq!(audio_part.get("input_audio"), Some(&json!({"data": "AAAA", "format": "wav"})));
+        for stripped in ["image_url", "image", "video_url", "video"] {
+            assert!(!audio_part.contains_key(stripped), "input_audio part retained {stripped}");
+        }
+
+        // 3. Nested tool-result `output`: media parts and real media keys fail with the nested-output
+        //    message (never VISION=auto/AUDIO=auto) even when vision & audio encoders are loaded,
+        //    while unset media keys on nested items are stripped cleanly.
+        for caps in [none, both] {
+            for nested_item in [
+                json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}),
+                json!({"type": "image"}),
+                json!({"type": "input_image"}),
+                json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}),
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}),
+                json!({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}),
+                json!({"title": "photo", "image": "https://example.com/a.png"}),
+                json!({"type": "text", "text": "ok", "image_url": {"url": "https://example.com/a.png"}}),
+                json!({"type": "text", "text": "ok", "video_url": "https://example.com/v.mp4"}),
+                json!({"type": "text", "text": "ok", "input_audio": {"data": "AA=="}}),
+            ] {
+                let mut body = json!({"messages":[{"role":"tool","content":[{"type":"tool_result","output":[nested_item.clone()]}]}]});
+                let err = guard_content(&mut body, caps).unwrap_err();
+                assert_eq!(err, NESTED_OUTPUT_MEDIA_ERR, "nested {nested_item}");
+                assert!(!err.contains("VISION=auto") && !err.contains("AUDIO=auto"));
+            }
+
+            let mut ok_nested = json!({"messages":[{"role":"tool","content":[{
+                "type": "tool_result",
+                "output": [{
+                    "type": "text",
+                    "text": "ok",
+                    "image_url": null,
+                    "image": "",
+                    "video_url": {},
+                    "video": [],
+                    "audio": false,
+                    "audio_url": null,
+                    "input_audio": null
+                }]
+            }]}]});
+            assert!(guard_content(&mut ok_nested, caps).is_ok());
+            assert_eq!(
+                ok_nested["messages"][0]["content"][0]["output"][0],
+                json!({"type": "text", "text": "ok"})
+            );
+        }
     }
 }

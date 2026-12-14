@@ -1967,6 +1967,397 @@ mod tests {
     }
 
     #[test]
+    fn unset_non_owning_media_keys_preserve_prompt_parity_and_nested_output_rejects_media() {
+        use axum::http::StatusCode;
+        use crate::openai::chat::{
+            deepseek::v41_turns::{V41Turns, V41_1214_MODEL_ID},
+            hy4_flash,
+        };
+        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+
+        let dir = snapshot();
+        let vision = Arc::new(
+            crate::openai::media::MediaPreparer::new(
+                ProcessorConfig::for_family(ImageFamily::Mimo),
+                EncoderId([0; 32]),
+                crate::openai::media::ImageUrlFetch::Off,
+                1,
+            )
+            .unwrap(),
+        );
+        let audio = Arc::new(crate::openai::media::audio::AudioPreparer::new(
+            EncoderId([1; 32]),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let audio_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let qwen_base = ModelProfile::new("qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())))
+            .with_tokenizer(dir.path())
+            .unwrap();
+        let mimo_base = ModelProfile::new(
+            "mimo",
+            ModelEncoding::Qwen(Arc::new(
+                qwen4::QwenEncoding::new(
+                    include_str!("fixtures/mimo_v26.jinja"),
+                    qwen4::QwenTokenIds::qwen38(),
+                )
+                .unwrap(),
+            )),
+        )
+        .with_tokenizer(dir.path())
+        .unwrap();
+
+        let empty_values = [json!(null), json!(""), json!({}), json!([]), json!(false)];
+        let media_keys = [
+            "image",
+            "image_url",
+            "video",
+            "video_url",
+            "audio",
+            "audio_url",
+            "input_audio",
+        ];
+
+        // 1. Qwen 3.8 & MiMo: null/empty non-owning media keys on `text` parts across
+        //    all four roles (system, user, assistant, tool) are stripped before rendering,
+        //    matching the plain text prompt verbatim with zero image/audio/video
+        //    placeholders, while real values stay 400.
+        for base_profile in [&qwen_base, &mimo_base] {
+            for loaded in [false, true] {
+                let mut profile = base_profile.clone();
+                if loaded {
+                    profile = profile
+                        .with_loaded_vision(vision.clone())
+                        .with_loaded_audio(audio.clone(), audio_ready.clone());
+                }
+                let make_messages = |extra: Option<(&str, &Value)>| {
+                    let part = |text: &str| {
+                        let mut p = json!({"type": "text", "text": text});
+                        if let Some((k, v)) = extra {
+                            p[k] = v.clone();
+                        }
+                        p
+                    };
+                    json!({
+                        "enable_thinking": false,
+                        "messages": [
+                            {"role": "system", "content": [part("sys")]},
+                            {"role": "user", "content": [part("usr")]},
+                            {"role": "assistant", "content": [part("asst")], "tool_calls": [{
+                                "id": "c1", "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"}
+                            }]},
+                            {"role": "tool", "tool_call_id": "c1", "content": [part("res")]}
+                        ]
+                    })
+                };
+                let plain = render(&profile, make_messages(None));
+                assert!(!plain.prompt.contains("<|image_pad|>"));
+                assert!(!plain.prompt.contains("<|audio_pad|>"));
+                assert!(!plain.prompt.contains("<|video_pad|>"));
+
+                for key in media_keys {
+                    for empty in &empty_values {
+                        let built = render(&profile, make_messages(Some((key, empty))));
+                        assert_eq!(
+                            built.prompt, plain.prompt,
+                            "{} (loaded={loaded}): text part with {key}={empty} diverged from plain prompt",
+                            profile.id
+                        );
+                        assert_eq!(built.literal_spans, plain.literal_spans);
+                        assert!(!built.prompt.contains("<|image_pad|>"));
+                        assert!(!built.prompt.contains("<|audio_pad|>"));
+                        assert!(!built.prompt.contains("<|video_pad|>"));
+                    }
+                }
+
+                for real_val in [json!("https://example.com/a.png"), json!({"url": "https://example.com/a.png"})] {
+                    let err = build(
+                        &profile,
+                        NativeLimits::default(),
+                        &Default::default(),
+                        json!({
+                            "model": profile.id,
+                            "enable_thinking": false,
+                            "messages": [{"role": "user", "content": [
+                                {"type": "text", "text": "ok", "image_url": real_val}
+                            ]}]
+                        }),
+                    )
+                    .err()
+                    .expect("real image_url on text part must be rejected");
+                    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+                }
+            }
+        }
+
+        // 2. Real `image_url` parts carrying unset non-owning keys (`video_url: null`,
+        //    `input_audio: null`, `image: null`, `text: null`, `audio_url: ""`, `video: {}`)
+        //    stay accepted with exact prompt parity and intact image payload across
+        //    Qwen 3.8, MiMo, DeepSeek V4.1, and DeepSeek V4.1 1214 isolated, while
+        //    real `video_url` on `image_url` still returns 400.
+        let qwen_loaded = qwen_base
+            .clone()
+            .with_loaded_vision(vision.clone())
+            .with_loaded_audio(audio.clone(), audio_ready.clone());
+        let mimo_loaded = mimo_base
+            .clone()
+            .with_loaded_vision(vision.clone())
+            .with_loaded_audio(audio.clone(), audio_ready.clone());
+        let v41_orig = ModelProfile::default().with_tokenizer(dir.path()).unwrap();
+        let v41_1214 = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
+            .with_v41_turns(V41Turns::DropCompletedIsolated)
+            .with_tokenizer(dir.path())
+            .unwrap();
+
+        for (profile, is_v41) in [
+            (&qwen_loaded, false),
+            (&mimo_loaded, false),
+            (&v41_orig, true),
+            (&v41_1214, true),
+        ] {
+            let plain = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]}]
+                }),
+            );
+            let with_unset = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "describe", "image_url": null, "video_url": "", "audio": false},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AA=="},
+                            "video_url": null,
+                            "input_audio": null,
+                            "image": null,
+                            "text": null,
+                            "audio_url": "",
+                            "video": {}
+                        }
+                    ]}]
+                }),
+            );
+            assert_eq!(with_unset.prompt, plain.prompt, "{}: image_url unset keys diverged", profile.id);
+            if is_v41 {
+                assert_eq!(with_unset.work.images.len(), 1, "{}", profile.id);
+            } else {
+                assert_eq!(with_unset.work.media.len(), 1, "{}", profile.id);
+            }
+
+            let bad_video = build(
+                profile,
+                NativeLimits::default(),
+                &Default::default(),
+                json!({
+                    "model": profile.id,
+                    "enable_thinking": false,
+                    "messages": [{"role": "user", "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AA=="},
+                            "video_url": "https://example.com/v.mp4"
+                        }
+                    ]}]
+                }),
+            )
+            .err()
+            .expect("real video_url on image_url part must be rejected");
+            assert_eq!(bad_video.status, StatusCode::BAD_REQUEST);
+        }
+
+        // Real `input_audio` part with `image_url: null` on MiMo keeps audio intact
+        // and does not misfire MiMo's `'image_url' in part` branch.
+        let plain_audio = render(
+            &mimo_loaded,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]}]
+            }),
+        );
+        let unset_audio = render(
+            &mimo_loaded,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "AAAA", "format": "wav"},
+                        "image_url": null,
+                        "image": "",
+                        "video_url": {},
+                        "video": []
+                    }
+                ]}]
+            }),
+        );
+        assert_eq!(unset_audio.prompt, plain_audio.prompt);
+        assert_eq!(unset_audio.work.audio.len(), 1);
+        assert_eq!(unset_audio.work.media.len(), 0);
+        assert!(unset_audio.prompt.contains("<|audio_pad|>"));
+        assert!(!unset_audio.prompt.contains("<|image_pad|>"));
+
+        // 3. `file` parts with `image_url: null` pass on V4.1 (both original & 1214)
+        //    with intact image extraction, and on Hy4-flash with zero fake image tokens.
+        for profile in [&v41_orig, &v41_1214] {
+            let plain_file = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "file", "filename": "a.png", "file_data": "data:image/png;base64,AA=="}
+                    ]}]
+                }),
+            );
+            let unset_file = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "file", "filename": "a.png", "file_data": "data:image/png;base64,AA==", "image_url": null, "video_url": ""}
+                    ]}]
+                }),
+            );
+            assert_eq!(unset_file.prompt, plain_file.prompt, "{}", profile.id);
+            assert_eq!(unset_file.work.images.len(), 1, "{}", profile.id);
+        }
+
+        let hy4_loaded = ModelProfile::new("hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::fixtures::encoding())))
+            .with_loaded_vision(vision.clone())
+            .with_loaded_audio(audio.clone(), audio_ready.clone())
+            .with_tokenizer(dir.path())
+            .unwrap();
+        let plain_hy4_file = render(
+            &hy4_loaded,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {"type": "file", "filename": "a.txt", "file_data": "data:text/plain;base64,aGk="}
+                ]}]
+            }),
+        );
+        let unset_hy4_file = render(
+            &hy4_loaded,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {"type": "file", "filename": "a.txt", "file_data": "data:text/plain;base64,aGk=", "image_url": null, "video_url": {}}
+                ]}]
+            }),
+        );
+        assert_eq!(unset_hy4_file.prompt, plain_hy4_file.prompt);
+        assert!(!unset_hy4_file.prompt.contains("hy_image"));
+
+        // 4. Nested tool-result `output` arrays on GLM 5.3 & Hy4 (with vision+audio loaded):
+        //    media parts/keys fail 400 with the nested-output error (not VISION=auto),
+        //    while unset `image_url: null` on nested text items is cleanly stripped.
+        let glm_loaded = ModelProfile::new(
+            "glm5",
+            ModelEncoding::Glm(Arc::new(
+                glm5::GlmEncoding::new(
+                    include_str!("fixtures/glm53_flash.jinja"),
+                    glm5::GlmTokenIds::glm5(),
+                )
+                .unwrap(),
+            )),
+        )
+        .with_loaded_vision(vision)
+        .with_loaded_audio(audio, audio_ready)
+        .with_tokenizer(dir.path())
+        .unwrap();
+        for profile in [&glm_loaded, &hy4_loaded] {
+            for bad_nested in [
+                json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}),
+                json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}),
+                json!({"title": "photo", "image": "https://example.com/a.png"}),
+            ] {
+                let err = build(
+                    profile,
+                    NativeLimits::default(),
+                    &Default::default(),
+                    json!({
+                        "model": profile.id,
+                        "enable_thinking": false,
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "", "tool_calls": [{
+                                "id": "c1", "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"}
+                            }]},
+                            {"role": "tool", "tool_call_id": "c1", "content": [
+                                {"type": "text", "text": "wrapper", "output": [bad_nested.clone()]}
+                            ]}
+                        ]
+                    }),
+                )
+                .err()
+                .expect("nested media inside tool-result output must be rejected");
+                assert_eq!(err.status, StatusCode::BAD_REQUEST, "{} {bad_nested}", profile.id);
+                assert!(
+                    err.message.contains("media inside nested tool-result output is not supported"),
+                    "{} {bad_nested}: unexpected error {:?}",
+                    profile.id,
+                    err.message
+                );
+                assert!(!err.message.contains("VISION=auto") && !err.message.contains("AUDIO=auto"));
+            }
+
+            let plain_nested = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": [
+                            {"type": "text", "text": "wrapper", "output": [{"type": "text", "text": "nested_ok"}]}
+                        ]}
+                    ]
+                }),
+            );
+            let unset_nested = render(
+                profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": [
+                            {"type": "text", "text": "wrapper", "output": [{
+                                "type": "text",
+                                "text": "nested_ok",
+                                "image_url": null,
+                                "video_url": "",
+                                "audio": false,
+                                "input_audio": {},
+                                "image": []
+                            }]}
+                        ]}
+                    ]
+                }),
+            );
+            assert_eq!(unset_nested.prompt, plain_nested.prompt, "{}: nested output unset keys diverged", profile.id);
+            assert!(unset_nested.prompt.contains("nested_ok"), "{}", profile.id);
+            assert!(!unset_nested.prompt.contains("<|image|>") && !unset_nested.prompt.contains("hy_image"));
+        }
+    }
+
+    #[test]
     fn array_tool_arguments_preserve_raw_formatting_and_shield_control_tokens() {
         use crate::openai::chat::deepseek::v41_turns::{
             V41Turns, V41_1017_MODEL_ID, V41_ORIGINAL_MODEL_ID,
