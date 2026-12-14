@@ -402,10 +402,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                 # The shared-row producer bypasses the SM120 Q decoder and uses SyAv fragments.
                 if shared_fc1_rotation or not broadcast_suh:
                     raise ValueError("FITQ Q WS A8 requires broadcast SUH with separate FC1 rows (no PerExpertGU)")
-                if (capacity <= 128 or output_dtype != "fp32" or (hidden, experts, topk) != (2048, 256, 8)
-                        or intermediate not in (256, 512) or route_block != 64 or activation != "silu"
-                        or swiglu_limit is not None):
-                    raise ValueError("FITQ Q WS A8 requires Qwen4 MoE coordinator prefill")
+                if (capacity <= 128 or output_dtype != "fp32" or route_block != 64
+                        or activation != "silu" or swiglu_limit is not None):
+                    raise ValueError("FITQ Q WS A8 requires FP32 SiLU coordinator prefill with route block 64")
         if sorted(bits) == [2, 3]:
             if row_addresses:
                 raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")

@@ -108,15 +108,13 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             q = fitq_q('fitq', meta['bits'])
             if q and meta.get('activations') == 'a8':
                 contract = meta.get('fitq_ws_a8') or {}
-                if (manifest['role'] != 'coordinator' or meta['compute'] != [12, 0]
+                if (meta['compute'] != [12, 0]
                         or meta.get('direct') is not False or not meta.get('requires_route_preparation')
-                        or not meta.get('warp_specialized') or meta.get('route_block') != 64
+                        or meta.get('route_block') != 64
                         or contract.get('schedule') != 'fused' or not contract.get('prefill_only')
-                        or meta['capacity'] <= 128 or meta['output_dtype'] != 'fp32'
                         or contract.get('prerotate') is not True or contract.get('accum_bits') != 32
                         or contract.get('in_kernel_finalize') is not False
                         or contract.get('broadcast_suh') is not True or contract.get('shared_fc1_rotation')
-                        or (meta['intermediate'], meta['experts'], meta['top_k']) not in ((512, 256, 8), (256, 256, 8))
                         or meta.get('swiglu_limit') is not None or meta.get('activation', 'silu') != 'silu'):
                     raise ValueError(f'EXL3 FITQ Q WS A8 requires SM120 packed broadcast SUH (no PerExpertGU): {directory}')
             elif (fitq_t2p5('fitq', meta['bits']) or q) and (
@@ -315,8 +313,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                 or 'fc2_split_rows' not in (meta.get('fitq_ws_a8') or {})
                                 or not (meta.get('segment_geometry') or {}).get('fitq_a8')):
             raise ValueError(f'EXL3 invalid FITQ merged-wave A8 contract: {directory}')
+        a8_roles = ('coordinator',) if fitq_q(package_codebook, meta['bits']) else FITQ_WS_A8_ROLES
         if (not segments and a8 != (schedule == 'a8')) or (a8 and (
-                manifest['role'] not in FITQ_WS_A8_ROLES or meta.get('codebook') != 'fitq'
+                manifest['role'] not in a8_roles or meta.get('codebook') != 'fitq'
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized') or meta['capacity'] <= 128
                 or meta.get('input_format', 'bf16') != 'bf16' or meta.get('decode_schedule') is not None
