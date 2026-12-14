@@ -448,16 +448,16 @@ pub fn spark_endpoint(
     policy: crate::families::ergo::replies::ErgoPartialPolicy,
     decode_rows: usize,
 ) -> Result<(cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings)> {
-    spark_endpoint_for(cfg, prefill, policy, decode_rows, cuteafd_core::ergo_expert_input().ingress())
+    spark_endpoint_for(cfg, prefill, policy, decode_rows, cuteafd_core::ergo_expert_input())
 }
 
-/// [`spark_endpoint`] for explicit request rows.
-pub fn spark_endpoint_for(
+/// [`spark_endpoint`] for explicit request rows; callers check them against the checkpoint.
+fn spark_endpoint_for(
     cfg: &ErgoConfig,
     prefill: PrefillPlan,
     policy: crate::families::ergo::replies::ErgoPartialPolicy,
     decode_rows: usize,
-    ingress: cuteafd_core::SparkIngress,
+    input: cuteafd_core::ErgoExpertInput,
 ) -> Result<(cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings)> {
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let unit = usize::try_from(prefill.unit_rows)?;
@@ -469,7 +469,7 @@ pub fn spark_endpoint_for(
     let endpoint = cuteafd_core::SparkEndpoint {
         ring_depth: Some(depth),
         capacity: u32::try_from(unit)?,
-        ingress,
+        ingress: input.ingress(),
         partial_reply_bytes: Some(u64::try_from(reply)?),
     };
     let mut rings = cuteafd_core::SparkRings {
@@ -1047,7 +1047,7 @@ mod runtime_geometry_tests {
     /// worker no longer holds a decoded plane.
     #[test]
     fn bf16_requests_charge_wider_rows_and_no_decode_plane() -> Result<()> {
-        use cuteafd_core::{ErgoExpertInput, SparkIngress};
+        use cuteafd_core::ErgoExpertInput;
         assert_eq!(cuteafd_core::ergo_expert_input(), ErgoExpertInput::Fp8);
         assert!(ErgoExpertInput::Bf16.validate(true).is_ok());
         assert!(ErgoExpertInput::Bf16.validate(false).is_err());
@@ -1056,13 +1056,13 @@ mod runtime_geometry_tests {
         let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats::default(),
             crate::families::ergo::NativeSparkFormat::Exl3);
         let geometry = cuteafd_core::ExpertGeometry::ERGO;
-        let wire = |ingress| -> Result<(usize, usize, usize)> {
-            let (endpoint, rings) = spark_endpoint_for(&cfg, prefill, policy, 64, ingress)?;
+        let wire = |input| -> Result<(usize, usize, usize)> {
+            let (endpoint, rings) = spark_endpoint_for(&cfg, prefill, policy, 64, input)?;
             let (request, _) = endpoint.wire_bytes(geometry).context("wire")?;
             Ok((request, endpoint.ring_bytes(geometry, rings).context("rings")?, rings.max_frame_bytes))
         };
-        let (fp8, fp8_ring, _) = wire(SparkIngress::Fp8K32)?;
-        let (bf16, bf16_ring, frame) = wire(SparkIngress::Bf16)?;
+        let (fp8, fp8_ring, _) = wire(ErgoExpertInput::Fp8)?;
+        let (bf16, bf16_ring, frame) = wire(ErgoExpertInput::Bf16)?;
         assert_eq!(bf16 - fp8, 2752 * (16_384 - 8_448));
         assert!(bf16_ring >= fp8_ring && bf16 <= frame);
 
