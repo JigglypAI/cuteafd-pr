@@ -1237,6 +1237,35 @@ builds record `slots/NAME/seed-host`; older slots are located with bounded
 instance-container probes. An explicit `--seed HOST` that conflicts with the
 source seed fails with the host and source path before cloning.
 
+Sealed `./wip.sh` slots and `--from-slot` clone destinations are immutable per
+clean commit and build options. Rebuilding the exact same clean commit and build
+key/options without `--from-slot` reuses the slot idempotently when the caller
+owns it (matching `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)` or `CUTEAFD_WIP_TASK`,
+a legacy slot with matching `item_id` and no recorded `owner`, or a manual
+hand-run with no owner/item on either side). Clean commits also compare
+`META.json`'s `build_key` and recorded build-options key so two clean builds of
+the same HEAD with different families or Cargo features do not silently swap the
+slot. Dirty working trees (`<sha> dirty`) remain mutable across edit loops
+(`./wip.sh` prints `# note: dirty working tree — slot <slot> is mutable across
+edit loops`). Building a different commit or clean build options into an
+existing slot, or cloning into an existing slot, fails closed by default and
+prints the deterministic `<slot>-<sha8>` suggestion (re-running `--from-slot`
+against a destination that already holds the same commit explicitly notes that
+and suggests dropping `--from-slot` to reuse it). Pass `--auto-name` to opt in
+to deriving a fresh immutable `<slot>-<sha8>` (clones still require a
+destination slot that does not exist yet; if a `--from-slot` compile fails
+before sealing, `./wip.sh` rolls back the freshly created local and Spark clone
+destination so the base binary is never left sealed under the new slot's name).
+`--recreate` checks the named slot's owner/peer (refusing foreign peers and
+refusing unowned slots when `PEERSWARM_PEER` or `PEERSWARM_ITEM_ID` is set)
+without tripping the pre-recreate commit collision check, then clears this
+instance's `slots/` directory and build caches; any recorded disagreeing owner
+or item on the named slot always fails closed even with `--auto-name` or
+`--recreate`. `--result-json FILE` atomically writes the resolved slot JSON (and
+live builds also write `<WIP_ROOT>/slot-resolve-<requested>.json` after sealing
+and print `WIP_RESOLVED_SLOT=...`); `./wip.sh --dry-run` runs the identical pure
+slot resolver without modifying `<WIP_ROOT>`.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults

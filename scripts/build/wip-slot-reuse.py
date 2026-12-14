@@ -108,7 +108,7 @@ def claim(root, slot, generation):
         pending.replace(owner)
 
 
-def publish(root, slot, role, generation, incoming):
+def publish(root, slot, role, generation, incoming, *, forbid_existing=False):
     target = root / 'slots' / slot / role
     with slot_lock(root, slot):
         owner = root / 'slot-owners' / slot
@@ -116,7 +116,9 @@ def publish(root, slot, role, generation, incoming):
         if generation != current:
             raise ValueError(f'slot {slot} was claimed by build {current}; this build\'s seal is discarded ({generation})')
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
+        if target.exists() or target.is_symlink():
+            if forbid_existing:
+                raise ValueError(f'destination slot already exists: {target}')
             # rename cannot replace a nonempty directory. Exchange entire trees
             # without making the prior seal disappear, even on a cancelled build.
             libc = ctypes.CDLL(None, use_errno=True)
@@ -138,6 +140,8 @@ def copy_slot(args, clone=False):
         meta = verify(source, args.key)
     root = Path(args.root)
     target = root / 'slots' / args.slot / args.role
+    if clone and (target.exists() or target.is_symlink()):
+        raise ValueError(f'destination slot already exists: {target}')
     if target.resolve() == source:
         print(f'wip slot reuse: {target} already holds the build')
         return 0
@@ -160,7 +164,7 @@ def copy_slot(args, clone=False):
         meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + '\n').encode()
         (incoming / 'META.json').write_bytes(meta_bytes)
         (incoming / 'FINGERPRINT').write_text(hashlib.sha256(meta_bytes).hexdigest() + '\n')
-        publish(root, args.slot, args.role, args.generation, incoming)
+        publish(root, args.slot, args.role, args.generation, incoming, forbid_existing=clone)
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
     print(f'WIP slot {"cloned" if clone else "reused"}: slot={args.slot} role={args.role}')

@@ -1118,9 +1118,14 @@ def test_turn_cap_warning_and_timeout_guidance(tmp_path, monkeypatch, capsys, dr
         argv.extend(['--max-run', str(override)])
     monkeypatch.setattr(sys, 'argv', argv)
     assert cards.cli() == (0 if dry_run else 124)
-    err = capsys.readouterr().err
-    budget = json.loads((state / 'plan.json').read_text())['serving_budget']
-    assert budget['uncapped_s'] == 18750
+    captured = capsys.readouterr()
+    out, err = captured.out, captured.err
+    if dry_run:
+        assert not state.exists(), '--dry-run must not create or mutate --state'
+        assert 'uncapped_s=18750' in out
+    else:
+        budget = json.loads((state / 'plan.json').read_text())['serving_budget']
+        assert budget['uncapped_s'] == 18750
     assert err.count('WARNING default cap truncates') == (0 if override else 1 if dry_run else 2)
     if not override:
         assert '--expected-job' in err and '--max-run 18750' in err
@@ -1181,11 +1186,15 @@ def test_c64_receipt_preflight(tmp_path, monkeypatch, capsys, flag, extra):
     assert 'C64 receipts require' in capsys.readouterr().err
 
 
-def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_path, monkeypatch):
+def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_path, monkeypatch, capsys):
+    import re as _re
     import sys as _sys
     kit, _, _, _ = _patch_main_for_cli(monkeypatch, tmp_path)
 
-    # Default --interleave (no --repeats) -> 1 repeat (2 launches).
+    def _dry_schedule(stdout):
+        return [(int(r), arm) for arm, r in _re.findall(r'tiny-card-([a-z]+)-r(\d+)/exit', stdout)]
+
+    # Default --interleave (no --repeats) -> 1 repeat (2 launches), zero --state mutation.
     state1 = tmp_path / 'run-default'
     monkeypatch.setattr(_sys, 'argv', [
         'wip-cards', '--kit', str(kit), '--cards', 'tiny-card',
@@ -1193,10 +1202,10 @@ def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_
         '--state', str(state1), '--dry-run',
     ])
     assert cards.main() == 0
-    plan1 = json.loads((state1 / 'plan.json').read_text())
-    assert plan1['repeats'] == 1
-    assert len(plan1['jobs']) == 2
-    assert [(j['repeat'], j['arm']) for j in plan1['jobs']] == [(1, 'off'), (1, 'on')]
+    assert not state1.exists()
+    out1 = capsys.readouterr().out
+    assert '# dry-run plan: repeats=1 jobs=2 ' in out1
+    assert _dry_schedule(out1) == [(1, 'off'), (1, 'on')]
 
     # Explicit --repeats 3 -> 3 repeats (6 alternating launches).
     state3 = tmp_path / 'run-r3'
@@ -1207,10 +1216,10 @@ def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_
         '--state', str(state3), '--dry-run',
     ])
     assert cards.main() == 0
-    plan3 = json.loads((state3 / 'plan.json').read_text())
-    assert plan3['repeats'] == 3
-    assert len(plan3['jobs']) == 6
-    assert [(j['repeat'], j['arm']) for j in plan3['jobs']] == [
+    assert not state3.exists()
+    out3 = capsys.readouterr().out
+    assert '# dry-run plan: repeats=3 jobs=6 ' in out3
+    assert _dry_schedule(out3) == [
         (1, 'off'), (1, 'on'), (2, 'on'), (2, 'off'), (3, 'off'), (3, 'on'),
     ]
 
@@ -1223,9 +1232,10 @@ def test_interleave_defaults_to_one_repeat_and_explicit_repeats_still_works(tmp_
         '--state', str(state_ad), '--dry-run',
     ])
     assert cards.main() == 0
-    plan_ad = json.loads((state_ad / 'plan.json').read_text())
-    assert plan_ad['repeats'] == 3 and plan_ad['max_pairs'] == 3
-    assert len(plan_ad['jobs']) == 6
+    assert not state_ad.exists()
+    out_ad = capsys.readouterr().out
+    assert '# dry-run plan: repeats=3 jobs=6 ' in out_ad and 'max_pairs=3' in out_ad
+    assert len(_dry_schedule(out_ad)) == 6
 
 
 @pytest.mark.parametrize('bad_args', [
@@ -2047,6 +2057,7 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
         claims_before_contact.extend(json.loads((state / 'plan.json').read_text())['arms']['base']['seed_claims'])
 
     monkeypatch.setattr(cards, 'claim_root', fake_claim)
+    monkeypatch.setattr(cards, 'verify_built_slot_revision', lambda *args, **kwargs: None)
     monkeypatch.setattr(cards, 'cleanup_script', lambda *args, **kwargs: 'pass')
     released = []
 
