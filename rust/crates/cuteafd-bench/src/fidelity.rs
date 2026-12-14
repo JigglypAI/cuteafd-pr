@@ -87,6 +87,9 @@ pub struct Comparison {
     pub checkpoints: Option<CrossCheckpoints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_ab: Option<LayoutComparison>,
+    /// Two declared kernel backends on one build, with every setting that differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ab: Option<Vec<LayoutDifference>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +130,7 @@ impl PairedPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PairingKind { SameCheckpoint, CrossCheckpoint, CodeChange, LayoutChange }
+pub enum PairingKind { SameCheckpoint, CrossCheckpoint, CodeChange, LayoutChange, KernelChange }
 
 pub const PAIRED_MARGIN: f64 = 0.005;
 pub const PAIRED_BOOTSTRAP: usize = 5000;
@@ -174,6 +177,8 @@ pub enum Pairing<'a> {
     CodeChange,
     /// Identical checkpoint, precision and scoring evidence on two explicit layouts/builds.
     LayoutChange,
+    /// One checkpoint and build whose arms name different kernel backends (`KERNEL_SETTINGS`).
+    KernelChange,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +273,7 @@ fn dual_statistics(
         decision: None, tier: Some(a_decode.tier.clone()), pairing: Some(match pairing {
             Pairing::SameCheckpoint => PairingKind::SameCheckpoint, Pairing::CrossCheckpoint { .. } => PairingKind::CrossCheckpoint,
             Pairing::CodeChange => PairingKind::CodeChange, Pairing::LayoutChange => PairingKind::LayoutChange,
+            Pairing::KernelChange => PairingKind::KernelChange,
         }), candidate_identity: None, baseline_identity: None, reference_root: None, cross_checkpoint: decode.cross_checkpoint,
         checkpoints: decode.checkpoints.clone(), decode, prefill })
 }
@@ -625,6 +631,10 @@ const QUANT_SELECTION_SETTINGS: &[&str] = &[
 /// definition: the served model id and the snapshot path.
 const QUANT_SELECTION_SERVER_FIELDS: &[&str] = &["model", "snapshot"];
 
+/// Kernel backends that compute the same thing with different arithmetic. Only a declared kernel
+/// A/B (`Pairing::KernelChange`) may change them. Exact names only.
+const KERNEL_SETTINGS: &[&str] = &["CUTEAFD_ERGO_SPARK_EXL3"];
+
 /// Deployment-only settings any pair may change: the listen address and the console
 /// unlock-link command, which embeds that port. Neither reaches a scored row.
 const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
@@ -683,6 +693,22 @@ fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
     ensure!(a.settings.get("snapshot").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()),
         "layout A/B requires the pinned checkpoint snapshot");
     Ok(LayoutComparison { candidate: serde_json::to_value(a)?, baseline: serde_json::to_value(b)?, differences })
+}
+
+/// Every declared kernel and precision setting a kernel A/B changes. A pair that names no kernel
+/// change is mislabelled and refused.
+fn kernel_differences(a: &Run, b: &Run) -> Result<Vec<LayoutDifference>> {
+    let changed = |names: &[&str]| -> Vec<LayoutDifference> {
+        names.iter().filter_map(|&key| {
+            let (candidate, baseline) = (setting_values(&a.settings, key), setting_values(&b.settings, key));
+            (candidate != baseline).then(|| LayoutDifference { key: key.into(),
+                candidate: candidate.first().map(|v| (*v).clone()), baseline: baseline.first().map(|v| (*v).clone()) })
+        }).collect()
+    };
+    let mut differences = changed(KERNEL_SETTINGS);
+    ensure!(!differences.is_empty(), "kernel A/B runs record the same kernel settings");
+    differences.extend(changed(PRECISION_SETTINGS));
+    Ok(differences)
 }
 
 fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Result<serde_json::Value> {
@@ -800,11 +826,12 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         "runs use different tiers, scoring shapes, KL estimators or verify widths");
     ensure!(cross || a.precision == b.precision, "same-checkpoint runs use different routed-expert precision/tier");
     let layout = matches!(pairing, Pairing::LayoutChange);
+    let kernel = matches!(pairing, Pairing::KernelChange);
     let code = code_change || layout;
     ensure!(a.engine == b.engine && (code || a.settings.get("build") == b.settings.get("build"))
         && (cross || a.settings.get("snapshot") == b.settings.get("snapshot")), "runs use different engines, builds or snapshots");
     let checkpoints = match pairing {
-        Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange => None,
+        Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange | Pairing::KernelChange => None,
         Pairing::CrossCheckpoint { hub } => Some(cross_checkpoints(a, b, hub)?),
     };
     let core_view_changed = CORE_VIEW_SETTINGS.iter()
@@ -817,9 +844,13 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| core_view_changed) {
             for name in CORE_VIEW_CAPACITY_SETTINGS { fixed.remove(*name); }
         }
+        if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| kernel) {
+            for name in KERNEL_SETTINGS { fixed.remove(*name); }
+        }
         Ok(value)
     };
     let layout_ab = if layout { Some(layout_comparison(a, b)?) } else { None };
+    let kernel_ab = if kernel { Some(kernel_differences(a, b)?) } else { None };
     ensure!(layout || settings(a)? == settings(b)?, "{}",
         if cross { "runs use different server settings outside the precision and quant-selection lists" }
         else { "runs use different nonprecision server settings" });
@@ -948,7 +979,7 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         kl_se_clustered: clustered_se(&stats.iter().map(|s| s[1]).collect::<Vec<_>>(), &counts),
         mcnemar_p: if discordant == 0 { 1.0 } else { erfc((chi2 / 2.0).sqrt()) },
         top1_margin, kl_margin, bootstrap, seed, absolute_pass, tripwires, calibrated_tripwires,
-        cross_checkpoint: cross, checkpoints, layout_ab })
+        cross_checkpoint: cross, checkpoints, layout_ab, kernel_ab })
 }
 
 #[cfg(test)]
@@ -1473,6 +1504,60 @@ mod tests {
         assert!(compare(&bad).is_err());
         let mut bad = candidate.clone(); bad.set_sha256 = "other".into(); assert!(compare(&bad).is_err());
         let mut bad = candidate.clone(); bad.score.records[0].window = "other".into(); assert!(compare(&bad).is_err());
+    }
+
+    #[test]
+    fn kernel_pairing_declares_the_backend_and_keeps_the_gate() {
+        let mut rank = run(12, 64);
+        rank.settings = serde_json::json!({"snapshot": "/hub/checkpoint/snapshots/revision",
+            "build": {"commit": "one"}, "settings": [
+                {"name": "CUTEAFD_ERGO_SPARK_EXL3", "value": "rank"},
+                {"name": "spark-prefill-reply-format", "value": "i8"},
+                {"name": "pool-tokens", "value": "1"}]});
+        let mut grouped = rank.clone();
+        grouped.settings["settings"][0]["value"] = serde_json::json!("grouped");
+        let kernel = |a: &Run, b: &Run| compare_paired(a, b, 0.005, 0.005, 5000, 1, Pairing::KernelChange);
+        let keys = |c: &Comparison| c.kernel_ab.as_ref().unwrap().iter().map(|d| d.key.clone()).collect::<Vec<_>>();
+
+        // Undeclared, or declared as anything else, the pair is still refused.
+        assert!(compare(&grouped, &rank, 0.005, 0.005, 100, 1).is_err());
+        for other in [Pairing::CodeChange, Pairing::LayoutChange] {
+            assert!(compare_paired(&grouped, &rank, 0.005, 0.005, 100, 1, other).is_err());
+        }
+        let same = kernel(&grouped, &rank).unwrap();
+        assert!(same.pass);
+        assert_eq!(keys(&same), ["CUTEAFD_ERGO_SPARK_EXL3"]);
+        let shown = serde_json::to_value(&same).unwrap();
+        assert_eq!((&shown["kernel_ab"][0]["candidate"], &shown["kernel_ab"][0]["baseline"]),
+            (&serde_json::json!("grouped"), &serde_json::json!("rank")));
+        assert!(serde_json::to_value(compare(&rank, &rank, 0.005, 0.005, 100, 1).unwrap()).unwrap().get("kernel_ab").is_none());
+
+        // An omitted setting is shown as absent, and a reply format that also changed is listed.
+        let mut default_i6 = grouped.clone();
+        default_i6.settings["settings"].as_array_mut().unwrap().remove(0);
+        default_i6.settings["settings"][0]["value"] = serde_json::json!("i6");
+        let both = kernel(&default_i6, &rank).unwrap();
+        assert_eq!(keys(&both), ["CUTEAFD_ERGO_SPARK_EXL3", "spark-prefill-reply-format"]);
+        assert!(both.kernel_ab.unwrap()[0].candidate.is_none());
+
+        // The statistics and margins are those of every other pairing.
+        let mut worse = grouped.clone();
+        for p in &mut worse.score.records { if p.position == 0 { p.agree = false; } }
+        let mut baseline = rank.clone();
+        baseline.settings = worse.settings.clone();
+        let (declared, plain) = (kernel(&worse, &rank).unwrap(), compare(&worse, &baseline, 0.005, 0.005, 5000, 1).unwrap());
+        assert!(!declared.pass);
+        assert_eq!((declared.decision, declared.top1_loss, declared.top1_upper95, declared.kl_upper95),
+            (plain.decision, plain.top1_loss, plain.top1_upper95, plain.kl_upper95));
+
+        // No kernel change, another build, and any other setting are refused.
+        assert!(kernel(&rank, &rank).unwrap_err().to_string().contains("same kernel settings"));
+        let mut bad = grouped.clone(); bad.settings["build"]["commit"] = serde_json::json!("two");
+        assert!(kernel(&bad, &rank).is_err());
+        let mut bad = grouped.clone(); bad.settings["settings"][2]["value"] = serde_json::json!("2");
+        assert!(kernel(&bad, &rank).is_err());
+        let mut bad = grouped.clone(); bad.settings["snapshot"] = serde_json::json!("other");
+        assert!(kernel(&bad, &rank).is_err());
     }
 
     #[test]

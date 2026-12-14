@@ -1,5 +1,5 @@
 //! Remote fidelity probes and local paired comparison, without a teacher service.
-use crate::fidelity::{compare_dual_paired, compare_paired, CrossCheckpoints, FullComparison, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_SEED};
+use crate::fidelity::{compare_dual_paired, compare_paired, CrossCheckpoints, FullComparison, LayoutDifference, Pairing, Run, PAIRED_BOOTSTRAP, PAIRED_SEED};
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::BuildIdentity;
@@ -44,14 +44,18 @@ pub enum Action {
         dataset_cache: Option<PathBuf>,
         /// Pair two quants of one reference root (same pinned set, reference and build);
         /// the checkpoints and a closed list of quant-selection settings may differ.
-        #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
+        #[arg(long, conflicts_with_all = ["code_ab", "layout_ab", "kernel_ab"])]
         cross_checkpoint: bool,
         /// Pair two builds of the same checkpoint and server settings (a code A/B).
-        #[arg(long, conflicts_with = "layout_ab")]
+        #[arg(long, conflicts_with_all = ["layout_ab", "kernel_ab"])]
         code_ab: bool,
         /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
+        /// Pair two kernel backends (`ERGO_SPARK_EXL3`) of one checkpoint and build; the verdict lists
+        /// every setting that differs.
+        #[arg(long)]
+        kernel_ab: bool,
     },
     /// Compare candidate A to baseline B by position. Standard-v2 gates KL upper95, not top-1 upper95.
     Compare {
@@ -75,14 +79,18 @@ pub enum Action {
         dataset_cache: Option<PathBuf>,
         /// Pair two quants of one reference root (same pinned set, reference and build);
         /// the checkpoints and a closed list of quant-selection settings may differ.
-        #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
+        #[arg(long, conflicts_with_all = ["code_ab", "layout_ab", "kernel_ab"])]
         cross_checkpoint: bool,
         /// Pair two builds of the same checkpoint and server settings (a code A/B).
-        #[arg(long, conflicts_with = "layout_ab")]
+        #[arg(long, conflicts_with_all = ["layout_ab", "kernel_ab"])]
         code_ab: bool,
         /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "kernel_ab")]
         layout_ab: bool,
+        /// Pair two kernel backends (`ERGO_SPARK_EXL3`) of one checkpoint and build; the verdict lists
+        /// every setting that differs.
+        #[arg(long)]
+        kernel_ab: bool,
     },
     /// Derive a Standard-v2 report from matching Full decode and Full prefill runs, CPU only.
     DeriveStandard {
@@ -591,9 +599,10 @@ fn run_pass(run: &Run) -> bool {
     crate::fidelity::verdict(run).pass
 }
 
-fn pairing(cross_checkpoint: bool, code_ab: bool, layout_ab: bool, hub: &std::path::Path) -> Pairing<'_> {
+fn pairing(cross_checkpoint: bool, code_ab: bool, layout_ab: bool, kernel_ab: bool, hub: &std::path::Path) -> Pairing<'_> {
     if cross_checkpoint { Pairing::CrossCheckpoint { hub } }
     else if layout_ab { Pairing::LayoutChange }
+    else if kernel_ab { Pairing::KernelChange }
     else if code_ab { Pairing::CodeChange } else { Pairing::SameCheckpoint }
 }
 
@@ -602,6 +611,14 @@ fn cross_checkpoint_line(c: &CrossCheckpoints) -> String {
     format!("Cross-checkpoint comparison (cross_checkpoint: true): candidate {}@{} vs baseline {}@{}, \
         both resolved to reference root {}; not a same-checkpoint precision verdict.",
         c.candidate.checkpoint, c.candidate.revision, c.baseline.checkpoint, c.baseline.revision, c.reference_root)
+}
+
+/// The text report's statement of what a declared kernel A/B changes.
+fn kernel_line(differences: &[LayoutDifference]) -> String {
+    let value = |v: &Option<Value>| v.as_ref().map_or_else(|| "unset".into(),
+        |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+    let changed: Vec<_> = differences.iter().map(|d| format!("{} {} vs {}", d.key, value(&d.candidate), value(&d.baseline))).collect();
+    format!("Kernel A/B (kernel_ab), candidate vs baseline: {}.", changed.join("; "))
 }
 
 pub(crate) fn dataset_cache_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -626,6 +643,7 @@ fn emit_dual(comparison: &FullComparison, out: Option<PathBuf>) -> Result<bool> 
     if let Some(path) = out { std::fs::write(path, &text)?; }
     println!("{text}");
     if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
+    if let Some(differences) = &comparison.decode.kernel_ab { eprintln!("{}", kernel_line(differences)); }
     if let Some(policy) = comparison.decode.paired_policy { eprintln!("Paired policy: {}", policy.description()); }
     eprintln!("Both {} statistical paths checked; separate agentic replay remains required.", comparison.tier.as_deref().unwrap_or("unknown tier"));
     Ok(comparison.pass)
@@ -655,16 +673,16 @@ pub fn execute(args: Args) -> Result<bool> {
             }
             Ok(runs.iter().all(run_pass))
         }
-        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab } => {
+        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab, kernel_ab } => {
             ensure_fixed_bootstrap(bootstrap, seed)?;
             let load = |path: PathBuf| -> Result<Run> { Ok(cuteafd_loader::read_json_file(&path)?) };
             let (ad, bd, ap, bp) = (load(a_decode)?, load(b_decode)?, load(a_prefill)?, load(b_prefill)?);
             ensure!(ad.tier == "full", "CompareFull requires the full tier");
             let hub = crate::fidelity_match::hub();
-            let comparison = checked_dual(&ad, &bd, &ap, &bp, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+            let comparison = checked_dual(&ad, &bd, &ap, &bp, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, kernel_ab, &hub))?;
             emit_dual(&comparison, out)
         }
-        Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab } => {
+        Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, dataset_cache, cross_checkpoint, code_ab, layout_ab, kernel_ab } => {
             let a: Value = cuteafd_loader::read_json_file(&a)?;
             let b: Value = cuteafd_loader::read_json_file(&b)?;
             let hub = crate::fidelity_match::hub();
@@ -675,7 +693,7 @@ pub fn execute(args: Args) -> Result<bool> {
                     serde_json::from_value(value[name].clone()).with_context(|| format!("missing complete {name} scoring path"))
                 };
                 let comparison = checked_dual(&path(&a,"decode")?, &path(&b,"decode")?,
-                    &path(&a,"prefill")?, &path(&b,"prefill")?, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+                    &path(&a,"prefill")?, &path(&b,"prefill")?, dataset_cache, pairing(cross_checkpoint, code_ab, layout_ab, kernel_ab, &hub))?;
                 return emit_dual(&comparison, out);
             }
             let load = |value: Value| -> Result<Run> {
@@ -686,11 +704,12 @@ pub fn execute(args: Args) -> Result<bool> {
             let b = load(b)?;
             let margin = if a.tier == "quick" { 0.01 } else { 0.005 };
             let comparison = compare_paired(&a, &b, top1_margin.unwrap_or(margin), kl_margin.unwrap_or(margin),
-                bootstrap, seed, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+                bootstrap, seed, pairing(cross_checkpoint, code_ab, layout_ab, kernel_ab, &hub))?;
             let text = serde_json::to_string_pretty(&comparison)?;
             if let Some(path) = out { std::fs::write(path, &text)?; }
             println!("{text}");
             if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
+            if let Some(differences) = &comparison.kernel_ab { eprintln!("{}", kernel_line(differences)); }
             if let Some(policy) = comparison.paired_policy { eprintln!("Paired policy: {}", policy.description()); }
             eprintln!("This is a {}-only diagnostic. Precision defaults require both authenticated decode and prefill paths.", a.path_shape);
             Ok(comparison.pass)
@@ -1170,6 +1189,18 @@ mod tests {
         argv.extend_from_slice(extra);
         let Action::Run(args) = Cli::try_parse_from(argv).unwrap().args.action else { panic!("run action") };
         args
+    }
+
+    #[test]
+    fn kernel_ab_is_explicit_exclusive_and_named_in_the_text_verdict() {
+        let parse = |flags: &[&str]| Cli::try_parse_from([&["fidelity", "compare", "a", "b"], flags].concat());
+        let Action::Compare { kernel_ab, .. } = parse(&[]).unwrap().args.action else { panic!() };
+        assert!(!kernel_ab);
+        let Action::Compare { kernel_ab, .. } = parse(&["--kernel-ab"]).unwrap().args.action else { panic!() };
+        assert!(kernel_ab);
+        for other in ["--cross-checkpoint", "--code-ab", "--layout-ab"] { assert!(parse(&["--kernel-ab", other]).is_err(), "{other}"); }
+        let line = kernel_line(&[LayoutDifference { key: "CUTEAFD_ERGO_SPARK_EXL3".into(), candidate: None, baseline: Some(json!("rank")) }]);
+        assert_eq!(line, "Kernel A/B (kernel_ab), candidate vs baseline: CUTEAFD_ERGO_SPARK_EXL3 unset vs rank.");
     }
 
     #[test]
