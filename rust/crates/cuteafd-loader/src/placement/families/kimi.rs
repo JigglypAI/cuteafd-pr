@@ -606,7 +606,8 @@ impl KimiRecipe {
             return Err(invalid("invalid BLAS physical rank or lane geometry"));
         }
         if self.owners.iter().any(|component| matches!(&component.kind,
-            ComponentKind::Allowance(owner) if owner.source.starts_with("BLAS device initialization") || owner.source.contains("kimi/blas/"))) {
+            ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
+                if owner.source.starts_with("BLAS device initialization") || owner.source.contains("kimi/blas/"))) {
             return Err(invalid("BLAS owners already prepared"));
         }
         let location = Location::coordinator((self.gpus - 1) as u8);
@@ -809,7 +810,7 @@ impl Recipe for KimiRecipe {
                 if fixed.bytes == 0 { continue; }
                 contract.components.push(Component { activation: Activation::always(),
                     bytes: ByteCurve::fixed(fixed.bytes, self.maximum_pages),
-                    kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(fixed.rank),
+                    kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(fixed.rank),
                         bytes: fixed.bytes, lifetime: fixed.lifetime, assumed: true,
                         source: fixed.group.clone() }) });
                 continue;
@@ -1103,7 +1104,7 @@ pub fn stream_slab_owners_with_block(ranks:usize,maximum:u64,block_tp2:bool)->Re
     let bytes=cuda_stream_slab_bytes(peak)?;
     Ok(Component {
         activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(rank as u8),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(rank as u8),
             bytes, lifetime: Lifetime::RESIDENT, assumed: false,
             source: format!("kimi/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 driver/runtime 13020 LAZY, #1511 2026-11-08)") }),
     }) }).collect()
@@ -1452,7 +1453,7 @@ mod tests {
                         recipe.owners.clear();
                         recipe.blas_owners(head).unwrap();
                         let owners = recipe.owners.iter().map(|component| {
-                            let ComponentKind::Allowance(owner) = &component.kind else { panic!("BLAS is opaque") };
+                            let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("BLAS is opaque") };
                             assert!(!owner.assumed);
                             assert_eq!(owner.location, Location::coordinator((gpus - 1) as u8));
                             owner
@@ -1490,7 +1491,7 @@ mod tests {
         recipe.fixed.push(owner.clone());
         let contract = recipe.prepare(&single()).unwrap();
         let code = contract.components.iter().filter_map(|component| match &component.kind {
-            ComponentKind::Allowance(value) if value.source == allocation::CODE_OWNER => Some(value),
+            ComponentKind::PhysicalAllowance(value) if value.source == allocation::CODE_OWNER => Some(value),
             _ => None,
         }).collect::<Vec<_>>();
         assert_eq!(code.len(), 1);
@@ -1521,7 +1522,7 @@ mod tests {
         recipe.links = links;
         let contract = recipe.prepare(&single()).unwrap();
         let device_allowances = |contract: &Contract| contract.components.iter().filter(|component|
-            matches!(&component.kind, ComponentKind::Allowance(owner)
+            matches!(&component.kind, ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)
                 if owner.location == Location::coordinator(0))).count();
         assert_eq!(device_allowances(&contract), device_allowances(&before));
         let mut budgets = budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[]).unwrap();
@@ -1602,7 +1603,7 @@ mod tests {
         let owners = stream_slab_owners(2, 4).unwrap();
         assert_eq!(owners.len(), 2);
         for (rank, component) in owners.iter().enumerate() {
-            let ComponentKind::Allowance(owner) = &component.kind else { panic!("stream slabs are one allowance") };
+            let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("stream slabs are one allowance") };
             assert!(!owner.assumed);
             assert_eq!(owner.location, Location::coordinator(rank as u8));
             assert_eq!(owner.bytes, bytes);

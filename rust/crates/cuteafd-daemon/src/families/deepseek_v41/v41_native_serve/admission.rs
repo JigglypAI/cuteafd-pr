@@ -1905,6 +1905,60 @@ mod admission_tests {
         Ok(())
     }
 
+    /// Regression for #801 Review #2864 I1: SM120 cuBLAS handle pools and BLAS
+    /// initialization converted through `serving::blas_occupancy` must survive
+    /// `GPU_RESERVE=0` and remain visible to `untracked_ready_owners` on every
+    /// coordinator GPU.
+    #[test]
+    fn sm120_blas_occupancy_persists_under_gpu_reserve_override() -> Result<()> {
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        use cuteafd_loader::placement::planner::{
+            Location, Phase, serving::{self, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER},
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("config.json"), include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
+        )))?;
+        let mut args = args(dir.path());
+        args.rtx_gpus = 2;
+        args.rtx_expert_layers = LocalLayers::Count(0);
+        let occupied = [682_885_120, 691_273_728];
+        let memory = occupied.map(|bytes| (((96u64 << 30) - bytes) as usize, 96usize << 30));
+        let draft = families::deepseek_v41::DraftInventory::default();
+
+        let baseline = resolve_with_owners(&args, &memory, no_experts(), 0, &[0; 2], 0,
+            &[], &[], &[], Some(&draft), &occupied)?;
+        let blas_for = |facts: &cuteafd_loader::placement::planner::Facts, gpu: u8| -> (u64, u64) {
+            let loc = Location::coordinator(gpu);
+            let live = facts.allocations.iter().filter(|a| a.location == loc
+                && a.lifetime.contains(Phase::Ready, facts.phase_order)
+                && serving::is_blas_occupancy(a));
+            let handles = live.clone().filter(|a| a.group.starts_with(CUBLAS_HANDLE_OWNER)).map(|a| a.bytes).sum();
+            let init = live.filter(|a| a.group.starts_with(BLAS_INITIALIZATION_OWNER)).map(|a| a.bytes).sum();
+            (handles, init)
+        };
+        let (h0, i0) = blas_for(&baseline.solved.facts, 0);
+        let (h1, i1) = blas_for(&baseline.solved.facts, 1);
+        assert_eq!(i0, 2 << 20, "gpu0: expected 2 MiB BLAS initialization, got ({h0}, {i0})");
+        assert!(h1 >= 64 << 20 && i1 == 2 << 20, "gpu1: expected >= 66 MiB dSpark cuBLAS handle + BLAS init, got ({h1}, {i1})");
+        for reserve in [0u64, 200 << 20] {
+            let overridden = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+                .scoped(|| resolve_with_owners(&args, &memory, no_experts(), 0, &[0; 2], 0,
+                    &[], &[], &[], Some(&draft), &occupied))?;
+            for gpu in 0..2u8 {
+                let expected = blas_for(&baseline.solved.facts, gpu);
+                let actual = blas_for(&overridden.solved.facts, gpu);
+                assert_eq!(actual, expected,
+                    "gpu{gpu} GPU_RESERVE={reserve}: SM120 blas_occupancy must persist");
+                let untracked = families::deepseek_v41::admission::untracked_ready_owners(&overridden.solved.facts, gpu)?;
+                assert!(untracked >= occupied[gpu as usize] + expected.0 + expected.1,
+                    "gpu{gpu} GPU_RESERVE={reserve}: untracked_ready_owners ({untracked}) must include sampled base + BLAS occupancy");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn explicit_byte_pool_must_cover_fixed_context_after_snapshot_tails() -> Result<()> {
         let dir = tempfile::tempdir()?;

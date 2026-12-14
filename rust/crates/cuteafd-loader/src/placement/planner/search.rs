@@ -856,7 +856,8 @@ pub(crate) fn apply_reserve_override(contract: &mut Contract, budgets: &mut [Bud
                 || crate::placement::sampled_baseline::is_source(&allowance.source) => None,
             ComponentKind::Allowance(allowance) => Some(allowance.location),
             // Explicit reserve replaces anonymous reserve owners, not physical driver costs.
-            ComponentKind::DriverPageTables { .. } => None,
+            ComponentKind::PhysicalAllowance(_) | ComponentKind::DriverPageTables { .. } => None,
+            ComponentKind::Allocation { template, .. } if super::serving::is_blas_occupancy(template) => None,
             ComponentKind::Allocation { template, .. } if matches!(template.category,
                 Category::Runtime | Category::Reserved) => Some(template.location),
             _ => None,

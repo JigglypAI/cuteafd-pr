@@ -39,7 +39,7 @@ fn bundled_draft_head_shares_one_blas_pool_with_target() {
         let contract=inputs.prepare(&request).unwrap();
         for phase in [Phase::Warmup,Phase::Ready,Phase::Growth] {
             let bytes=contract.components.iter().filter_map(|component| match &component.kind {
-                ComponentKind::Allowance(owner) if owner.source.starts_with(serving::CUBLAS_HANDLE_OWNER)
+                ComponentKind::PhysicalAllowance(owner) if owner.source.starts_with(serving::CUBLAS_HANDLE_OWNER)
                     && owner.lifetime.contains(phase,PhaseOrder::TARGET_THEN_DRAFT) => Some(owner.bytes),
                 _ => None,
             }).sum::<u64>();
@@ -116,7 +116,7 @@ fn execution_inventory_is_exact_recipe_partition_before_shared_finalization() {
                     ComponentKind::AllocationGranularity(owner) => inputs.expert_backings.iter().flatten()
                         .any(|backing| owner.backings.iter().any(|entry| entry.backing == backing.arena.id())),
                     ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena, .. } => true,
-                    ComponentKind::Allowance(_) => component.activation != Activation::always(),
+                    ComponentKind::Allowance(_) | ComponentKind::PhysicalAllowance(_) => component.activation != Activation::always(),
                     ComponentKind::Sequential(_) | ComponentKind::Reservation(_) => true,
                     _ => false,
                 };

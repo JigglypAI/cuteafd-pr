@@ -1472,6 +1472,9 @@ struct MeasuredDeviceStage {
     first: Phase,
     last: Phase,
     bytes: u64,
+    /// True for lazy CUDA module residency rows that persist under `GPU_RESERVE`;
+    /// false for transient Load/transport device staging deltas.
+    physical: bool,
     stage: &'static str,
     census: &'static str,
     evidence: &'static str,
@@ -1483,63 +1486,63 @@ struct MeasuredDeviceStage {
 /// context and the graph owner; no row overlaps another.
 const MEASURED_DEVICE_STAGES: [MeasuredDeviceStage; 12] = [
     MeasuredDeviceStage { ranks: 1, rank: 0, label: "target weight load device staging", first: Phase::Load,
-        last: Phase::DraftLoad, bytes: 143_391_104,
+        last: Phase::DraftLoad, bytes: 143_391_104, physical: false,
         stage: "programs-before-weights -> weights-before-draft-pool", census: MIN_CENSUS,
         evidence: "target weight load device staging: programs-before-weights -> weights-before-draft-pool; builds/shared-planner-glm-census-min-4a56925e7/glm53-exl3-min-census-r1",
         commit: "4a56925e7986a57e3194c0cca6df256838386519" },
     MeasuredDeviceStage { ranks: 1, rank: 0, label: "drafter load device staging", first: Phase::Load,
-        last: Phase::Warmup, bytes: 123_296_064,
+        last: Phase::Warmup, bytes: 123_296_064, physical: false,
         stage: "weights-before-draft-pool -> draft-before-kv", census: MIN_CENSUS,
         evidence: "drafter load device staging: weights-before-draft-pool -> draft-before-kv; builds/shared-planner-glm-census-min-4a56925e7/glm53-exl3-min-census-r1",
         commit: "4a56925e7986a57e3194c0cca6df256838386519" },
     MeasuredDeviceStage { ranks: 1, rank: 0, label: "transport device staging", first: Phase::Load,
-        last: Phase::Warmup, bytes: 90_144_768,
+        last: Phase::Warmup, bytes: 90_144_768, physical: false,
         stage: "pool-before-transport -> transport-before-graphs", census: MIN_CENSUS,
         evidence: "transport device staging: pool-before-transport -> transport-before-graphs; builds/shared-planner-glm-census-min-4a56925e7/glm53-exl3-min-census-r1",
         commit: "4a56925e7986a57e3194c0cca6df256838386519" },
     MeasuredDeviceStage { ranks: 1, rank: 0, label: "startup prewarm module first touch", first: Phase::Warmup,
-        last: Phase::Growth, bytes: 72_615_168,
+        last: Phase::Growth, bytes: 72_615_168, physical: true,
         stage: "transport-before-graphs -> graphs-before-serving, minus that transition's measured instantiate sum",
         census: MIN_CENSUS,
         evidence: "startup prewarm module first touch: transport-before-graphs -> graphs-before-serving, minus that transition's measured instantiate sum; builds/shared-planner-glm-census-min-4a56925e7/glm53-exl3-min-census-r1",
         commit: "4a56925e7986a57e3194c0cca6df256838386519" },
     MeasuredDeviceStage { ranks: 1, rank: 0, label: "first ready-step CUDA module touch", first: Phase::Ready,
-        last: Phase::Growth, bytes: 69_045_248,
+        last: Phase::Growth, bytes: 69_045_248, physical: true,
         stage: "graphs-before-serving -> ready", census: MIN_CENSUS,
         evidence: "first ready-step CUDA module touch: graphs-before-serving -> ready; builds/shared-planner-glm-census-min-4a56925e7/glm53-exl3-min-census-r1",
         commit: "4a56925e7986a57e3194c0cca6df256838386519" },
     MeasuredDeviceStage { ranks: 2, rank: 0, label: "target weight load device staging", first: Phase::Load,
-        last: Phase::DraftLoad, bytes: 269_002_112,
+        last: Phase::DraftLoad, bytes: 269_002_112, physical: false,
         stage: "programs-before-weights -> weights-before-draft-pool", census: MAX_CENSUS,
         evidence: "target weight load device staging: programs-before-weights -> weights-before-draft-pool; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 0, label: "drafter load device staging", first: Phase::Load,
-        last: Phase::Warmup, bytes: 77_117_248,
+        last: Phase::Warmup, bytes: 77_117_248, physical: false,
         stage: "weights-before-draft-pool -> draft-before-kv", census: MAX_CENSUS,
         evidence: "drafter load device staging: weights-before-draft-pool -> draft-before-kv; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 0, label: "transport device staging", first: Phase::Load,
-        last: Phase::Warmup, bytes: 169_868_800,
+        last: Phase::Warmup, bytes: 169_868_800, physical: false,
         stage: "pool-before-transport -> transport-before-graphs", census: MAX_CENSUS,
         evidence: "transport device staging: pool-before-transport -> transport-before-graphs; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 0, label: "first ready-step CUDA module touch", first: Phase::Ready,
-        last: Phase::Growth, bytes: 69_045_248,
+        last: Phase::Growth, bytes: 69_045_248, physical: true,
         stage: "graphs-before-serving -> ready", census: MAX_CENSUS,
         evidence: "first ready-step CUDA module touch: graphs-before-serving -> ready; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 1, label: "target weight load device staging", first: Phase::Load,
-        last: Phase::DraftLoad, bytes: 140_074_880,
+        last: Phase::DraftLoad, bytes: 140_074_880, physical: false,
         stage: "programs-before-weights -> weights-before-draft-pool", census: MAX_CENSUS,
         evidence: "target weight load device staging: programs-before-weights -> weights-before-draft-pool; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 1, label: "transport device staging", first: Phase::Load,
-        last: Phase::Warmup, bytes: 27_965_952,
+        last: Phase::Warmup, bytes: 27_965_952, physical: false,
         stage: "pool-before-transport -> transport-before-graphs", census: MAX_CENSUS,
         evidence: "transport device staging: pool-before-transport -> transport-before-graphs; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
     MeasuredDeviceStage { ranks: 2, rank: 1, label: "first ready-step CUDA module touch", first: Phase::Ready,
-        last: Phase::Growth, bytes: 71_303_168,
+        last: Phase::Growth, bytes: 71_303_168, physical: true,
         stage: "graphs-before-serving -> ready", census: MAX_CENSUS,
         evidence: "first ready-step CUDA module touch: graphs-before-serving -> ready; builds/shared-planner-glm-census-max-5d180b5c8/glm53-exl3-max-census-r1",
         commit: "5d180b5c8d76636d5937336638dfd71c15a8d226" },
@@ -1631,43 +1634,56 @@ impl DeviceFigures {
         // its sample replaces the census context while later slab growth stays
         // separately charged. Module bytes are already inside that sample.
         let mut components = self.context.iter().zip(&self.slabs).enumerate().map(|(rank, (figure, &(_, slab)))| {
-            let (bytes, source, assumed) = if let Some((bytes, source)) = &self.sampled[rank] {
+            let (bytes, source, assumed, physical) = if let Some((bytes, source)) = &self.sampled[rank] {
                 (*bytes, crate::placement::sampled_baseline::source(&format!(
-                    "GLM context and selected modules: {source}")), false)
+                    "GLM context and selected modules: {source}")), false, false)
             } else {
                 (figure.bytes.checked_sub(slab)
                     .ok_or_else(|| invalid("GLM stream slabs exceed the measured context figure"))?,
                     format!("GLM context and selected modules: {:?}; {}; producer {}; less the \
                         {slab} B stream-slot slabs charged by glm/driver-stream-slabs/gpu{rank}",
                         figure.attribution, figure.evidence, figure.producing_commit),
-                    matches!(figure.attribution, FigureAttribution::Estimated { .. }))
+                    matches!(figure.attribution, FigureAttribution::Estimated { .. }),
+                    true)
+            };
+            let allowance = Allowance { location: Location::coordinator(rank as u8),
+                bytes, lifetime: Lifetime::RESIDENT,
+                source, assumed,
             };
             Ok(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(bytes, maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(rank as u8),
-                    bytes, lifetime: Lifetime::RESIDENT,
-                    source, assumed,
-                }),
+                kind: if physical {
+                    ComponentKind::PhysicalAllowance(allowance)
+                } else {
+                    ComponentKind::Allowance(allowance)
+                },
             })
         }).collect::<Result<Vec<_>, Refusal>>()?;
         for (rank, &(peak, slab)) in self.slabs.iter().enumerate() {
             components.push(Component { activation: Activation::always(),
                 bytes: ByteCurve::fixed(slab, maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(rank as u8),
+                kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(rank as u8),
                     bytes: slab, lifetime: Lifetime::RESIDENT, assumed: false,
                     source: format!("glm/driver-stream-slabs/gpu{rank} ({peak} peak live streams, \
                         SM120 driver/runtime13020 LAZY, #1561 2026-11-08)") }) });
         }
-        components.extend(self.stages.iter().map(|row| Component {
-            activation: Activation::always(),
-            bytes: ByteCurve::fixed(row.bytes, maximum_pages),
-            kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(row.rank as u8),
+        components.extend(self.stages.iter().map(|row| {
+            let allowance = Allowance { location: Location::coordinator(row.rank as u8),
                 bytes: row.bytes, lifetime: Lifetime { first: row.first, last: row.last },
                 source: format!("GLM {}: measured census stage delta {}; {}; producer {}",
                     row.label, row.stage, row.census, row.commit),
                 assumed: false,
-            }),
+            };
+            Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(row.bytes, maximum_pages),
+                kind: if row.physical {
+                    ComponentKind::PhysicalAllowance(allowance)
+                } else {
+                    ComponentKind::Allowance(allowance)
+                },
+            }
         }));
         Ok(components)
     }

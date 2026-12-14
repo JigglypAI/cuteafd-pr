@@ -123,6 +123,9 @@ pub struct Opaque {
     pub basis: Basis,
     pub lifetime: Lifetime,
     pub source: String,
+    /// True for named physical driver occupancy (context, loaded modules) that
+    /// persists under a policy reserve override.
+    pub physical: bool,
 }
 
 /// The bounded graph arena, one owner per coordinator GPU. Admission charges
@@ -147,6 +150,7 @@ pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, d
         basis: Basis::Calibrated,
         lifetime: Lifetime { first: Phase::Ready, last: Phase::Growth },
         source: crate::placement::graph_reserve::source(&format!("v41.graphs.{rank}")),
+        physical: false,
     })
 }
 
@@ -337,16 +341,23 @@ fn opaque_components(opaques: &[Opaque], maximum: u64) -> Vec<Component> {
     opaques
         .iter()
         .filter(|opaque| opaque.bytes > 0)
-        .map(|opaque| Component {
-            activation: Activation::always(),
-            bytes: ByteCurve::fixed(opaque.bytes, maximum),
-            kind: ComponentKind::Allowance(Allowance {
+        .map(|opaque| {
+            let allowance = Allowance {
                 location: opaque.location,
                 bytes: opaque.bytes,
                 lifetime: opaque.lifetime,
                 source: opaque.source.clone(),
                 assumed: matches!(opaque.basis, Basis::Estimated),
-            }),
+            };
+            Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(opaque.bytes, maximum),
+                kind: if opaque.physical {
+                    ComponentKind::PhysicalAllowance(allowance)
+                } else {
+                    ComponentKind::Allowance(allowance)
+                },
+            }
         })
         .collect()
 }
@@ -1564,7 +1575,7 @@ impl HostFacts {
         let mut estimates = Vec::new();
         let mut estimate = |name: &str, bytes: u64, pinned: bool| {
             estimates.push(Opaque { location: if pinned { Location::PINNED } else { Location::HOST }, bytes,
-                basis: Basis::Estimated, lifetime: Lifetime::RESIDENT, source: format!("{name} (estimated allocator upper bound)") });
+                basis: Basis::Estimated, lifetime: Lifetime::RESIDENT, source: format!("{name} (estimated allocator upper bound)"), physical: false });
         };
         let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
         if sparks > 0 {
@@ -2182,7 +2193,8 @@ impl<'a> ProductionInput<'a> {
                 self.allowances.push(Opaque { location: budget.locations[0], bytes,
                     basis: Basis::Exact, lifetime: Lifetime::RESIDENT,
                     source: crate::placement::sampled_baseline::source(&format!(
-                        "V4.1 context and selected modules: {source}")) });
+                        "V4.1 context and selected modules: {source}")),
+                    physical: false });
             }
             budget.baseline = Baseline::Forecast { occupied: 0, assumed: false,
                 source: "physical capacity; sampled V4.1 context and selected modules charged once in recipe".into() };

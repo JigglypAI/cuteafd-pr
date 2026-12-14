@@ -502,7 +502,7 @@ impl<'a> ProductionInput<'a> {
             let slab = cuda_stream_slab_bytes(peak)?;
             components.push(Component { activation: Activation::always(),
                 bytes: ByteCurve::fixed(slab, maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location, bytes: slab,
+                kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes: slab,
                     lifetime: Lifetime::RESIDENT, assumed: false,
                     source: format!("muse/driver-stream-slabs/gpu{gpu} ({peak} peak live streams: \
                         model + {} push copies + transient rotary, SM120 driver/runtime13020 LAZY, \

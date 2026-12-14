@@ -887,7 +887,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             if row.demand.bytes > 0 {
                 contract.components.push(p::Component { activation: p::Activation::always(),
                     bytes: p::ByteCurve::fixed(row.demand.bytes, maximum),
-                    kind: p::ComponentKind::Allowance(p::Allowance {
+                    kind: p::ComponentKind::PhysicalAllowance(p::Allowance {
                         location: p::Location::coordinator(row.demand.gpu), bytes: row.demand.bytes,
                         lifetime: p::Lifetime::RESIDENT, assumed: true,
                         source: "selected-program loaded code estimate (unqualified module residency; #1463)".into(),
@@ -1077,7 +1077,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
     for rank in 0..gpus {
         contract.components.push(p::Component { activation: p::Activation::always(),
             bytes: p::ByteCurve::fixed(slabs, maximum),
-            kind: p::ComponentKind::Allowance(p::Allowance {
+            kind: p::ComponentKind::PhysicalAllowance(p::Allowance {
                 location: p::Location::coordinator(rank as u8), bytes: slabs,
                 lifetime: p::Lifetime::RESIDENT, assumed: false,
                 source: format!("glmf/driver-stream-slabs/gpu{rank} ({peak} peak live streams, \

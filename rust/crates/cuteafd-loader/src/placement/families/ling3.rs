@@ -204,9 +204,11 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         // Compute, KDA zeroing and PrefixCopies live even without retention. One
         // Spark intake on GPU 0 and the host store/restore pair are conditional.
         let streams = 3 + u64::from(gpu == 0 && inv.sparks > 0) + 2 * u64::from(s.host_prefix.is_some());
-        allowances.push(p::Allowance { location, bytes: p::cuda_stream_slab_bytes(streams)?,
-            lifetime: Lifetime::RESIDENT, assumed: false,
-            source: format!("ling3/driver-stream-slabs/gpu{gpu} ({streams} live streams)") });
+        let slabs = p::cuda_stream_slab_bytes(streams)?;
+        components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(slabs, maximum),
+            kind: ComponentKind::PhysicalAllowance(p::Allowance { location, bytes: slabs,
+                lifetime: Lifetime::RESIDENT, assumed: false,
+                source: format!("ling3/driver-stream-slabs/gpu{gpu} ({streams} live streams)") }) });
         if s.graphs {
             let graph = placement::graph_reserve::current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[gpus - 1])
                 .map_err(|error| invalid(format!("ling3 graph reserve: {error}")))?;
@@ -388,7 +390,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     }
     // Allowance curves carry their own bytes.
     for component in &mut components {
-        if let ComponentKind::Allowance(allowance) = &component.kind {
+        if let ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance) = &component.kind {
             component.bytes = ByteCurve::fixed(allowance.bytes, maximum);
         }
     }

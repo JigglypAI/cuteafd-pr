@@ -1007,7 +1007,7 @@ fn coordinator_blas_items(rank: u8, drafter: bool) -> Result<Vec<Item>> {
     }
     let components = blas_components("sm_120", &owners, 1, PhaseOrder::TARGET_THEN_DRAFT)?;
     Ok(components.into_iter().filter_map(|component| match component.kind {
-        ComponentKind::Allowance(a) if a.lifetime.first == Phase::Ready =>
+        ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) if a.lifetime.first == Phase::Ready =>
             Some(Item::new(Category::Runtime, a.source, "", a.bytes, Basis::Calibrated)),
         _ => None,
     }).collect())

@@ -3793,6 +3793,133 @@ fn zero_padding_is_identical_to_a_plan_with_no_padding_component() {
 }
 
 #[test]
+fn physical_driver_allowances_persist_while_anonymous_reserves_are_replaced_under_reserve_override() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let max_pages = 1 << 15;
+    let gpu = Location::coordinator(0);
+    let spark = Location { device: Device::Spark(0), domain: Domain::Managed };
+    let mut contract = Linear { maximum: 64 * max_pages, ..Linear::new() }.prepare(&request()).unwrap();
+    // Add one sub-MiB device allocation so pooled_small_request_tails emits a real SM120 tail.
+    let small_bytes = 512 << 10;
+    let small_alloc = Allocation::buffer("small.plane", gpu, small_bytes, Lifetime::RESIDENT,
+        Category::Workspace, "small plane");
+    contract.components.push(Component::allocation(small_alloc, ByteCurve::fixed(small_bytes, max_pages), false, max_pages));
+    let pooled = pooled_small_request_tails(&contract.components.iter().collect::<Vec<_>>(),
+        contract.phase_order, max_pages).unwrap();
+    assert!(!pooled.is_empty());
+    let expected_pool_tail = (2 << 20) - small_bytes;
+    contract.components.extend(pooled);
+    // Add anonymous GPU reserve components that GPU_RESERVE must still replace.
+    contract.components.push(Component { activation: Activation::always(),
+        bytes: ByteCurve::fixed(1000, max_pages), kind: ComponentKind::Allowance(Allowance {
+            location: gpu, bytes: 1000, lifetime: Lifetime::RESIDENT,
+            source: "estimated runtime growth".into(), assumed: true }) });
+    let graphs = Allocation::buffer("graphs", gpu, 500, Lifetime::RESIDENT, Category::Runtime, "graphs");
+    contract.components.push(Component::allocation(graphs, ByteCurve::fixed(500, max_pages), false, max_pages));
+    // Add SM120 cuBLAS handle + initialization (64 MiB + 2 MiB) and SM121 Spark BLAS.
+    contract.components.extend(serving::blas_components("sm_120", &[serving::BlasOwners {
+        name: "target".into(), process: "coordinator".into(), thread: "test/blas".into(),
+        location: gpu, gemm: true, lt: false, lifetime: Lifetime::RESIDENT, activation: Activation::always(),
+    }], max_pages, contract.phase_order).unwrap());
+    contract.components.extend(serving::blas_components("sm_121", &[serving::BlasOwners {
+        name: "spark".into(), process: "worker".into(), thread: "test/spark-blas".into(),
+        location: spark, gemm: true, lt: false, lifetime: Lifetime::RESIDENT, activation: Activation::always(),
+    }], max_pages, contract.phase_order).unwrap());
+    // Add named physical stream slabs (4 MiB), loaded code (32 MiB), and a pinned physical allowance.
+    let slabs = cuda_stream_slab_bytes(6).unwrap();
+    let code = 32 << 20;
+    let pinned_physical = 1 << 20;
+    contract.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(slabs, max_pages),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: gpu, bytes: slabs,
+            lifetime: Lifetime::RESIDENT, source: "test/driver-stream-slabs/gpu0".into(), assumed: false }) });
+    contract.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(code, max_pages),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: gpu, bytes: code,
+            lifetime: Lifetime::RESIDENT, source: "test selected-program loaded code".into(), assumed: true }) });
+    contract.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(pinned_physical, max_pages),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::PINNED, bytes: pinned_physical,
+            lifetime: Lifetime::RESIDENT, source: "test pinned physical envelope".into(), assumed: false }) });
+    // Add an anonymous Spark reserve allowance that SPARK_RESERVE must replace.
+    contract.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(9 << 20, max_pages),
+        kind: ComponentKind::Allowance(Allowance { location: spark, bytes: 9 << 20,
+            lifetime: Lifetime::RESIDENT, source: "anonymous spark reserve".into(), assumed: true }) });
+
+    let gpu_physical = small_bytes + expected_pool_tail + (66 << 20) + slabs + code;
+    let gpu_cap = gpu_physical + 64 * 1000;
+    let budgets = || vec![
+        budget(gpu_cap),
+        Budget { id: "spark0".into(), locations: vec![spark], physical_bytes: 2 << 30, logical_bytes: 2 << 30,
+            baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false }, headroom: 0 },
+        Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
+            physical_bytes: 2 << 30, logical_bytes: 2 << 30,
+            baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false }, headroom: 0 },
+    ];
+    for reserve in [0u64, 64 * 25] {
+        let solved = MemoryPolicy { gpu_reserve: Some(reserve), spark_reserve: Some(reserve), ..Default::default() }
+            .scoped(|| solve(request(), budgets(), &Prepared(contract.clone()))).unwrap();
+        // Anonymous GPU + Spark reserves and Runtime allocations are dropped.
+        assert!(!solved.facts.allocations.iter().any(|owner| owner.id == "graphs"));
+        assert!(!solved.facts.allowances.iter().any(|owner| owner.source == "estimated runtime growth"));
+        assert!(!solved.facts.allowances.iter().any(|owner| owner.source == "anonymous spark reserve"));
+        // Every physical driver allowance survives on GPU and Spark.
+        let ready_gpu_allowances: Vec<_> = solved.facts.allowances.iter()
+            .filter(|a| a.location == gpu && a.lifetime.contains(Phase::Ready, solved.facts.phase_order))
+            .collect();
+        assert!(ready_gpu_allowances.iter().any(|a| a.source.starts_with(SUB_MIB_POOL_GROUP) && a.bytes == expected_pool_tail));
+        assert!(ready_gpu_allowances.iter().any(|a| a.source.starts_with(serving::CUBLAS_HANDLE_OWNER) && a.bytes == 64 << 20));
+        assert!(ready_gpu_allowances.iter().any(|a| a.source.starts_with(serving::BLAS_INITIALIZATION_OWNER) && a.bytes == 2 << 20));
+        assert!(ready_gpu_allowances.iter().any(|a| a.source == "test/driver-stream-slabs/gpu0" && a.bytes == slabs));
+        assert!(ready_gpu_allowances.iter().any(|a| a.source == "test selected-program loaded code" && a.bytes == code));
+        assert!(solved.facts.allowances.iter().any(|a| a.location == spark
+            && a.source.starts_with(serving::CUBLAS_HANDLE_OWNER) && a.bytes == 67_508_224));
+        assert!(solved.facts.allowances.iter().any(|a| a.location == spark
+            && a.source.starts_with("cuBLAS first use") && a.bytes == 158_674_944));
+        // Pinned PhysicalAllowance (e.g., ERNIE retained prefix host slabs) must NOT receive an
+        // automatic Sm120Portable page-table mapping, avoiding double-charging measured mappings.
+        assert!(solved.facts.allowances.iter().any(|a| a.location == Location::PINNED
+            && a.source == "test pinned physical envelope" && a.bytes == pinned_physical));
+        assert!(!solved.facts.driver_page_tables.iter().any(|m| m.backing == "test pinned physical envelope"));
+        // Capacity binds to the persisted physical allowances + override headroom (never the dropped 1500 B).
+        assert_eq!(solved.budgets[0].headroom, reserve);
+        assert_eq!(solved.budgets[1].headroom, reserve);
+        assert_eq!(solved.pool_tokens, 64 * ((gpu_cap - gpu_physical - reserve) / 64));
+    }
+}
+
+#[test]
+fn blas_occupancy_allocations_persist_under_gpu_reserve_override() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let max_pages = 1 << 15;
+    let gpu = Location::coordinator(0);
+    let mut contract = Linear { maximum: 64 * max_pages, ..Linear::new() }.prepare(&request()).unwrap();
+    let graphs = Allocation::buffer("graphs", gpu, 500, Lifetime::RESIDENT, Category::Runtime, "graphs");
+    contract.components.push(Component::allocation(graphs, ByteCurve::fixed(500, max_pages), false, max_pages));
+    let blas = serving::blas_components("sm_120", &[serving::BlasOwners {
+        name: "target".into(), process: "coordinator".into(), thread: "test/v41-blas".into(),
+        location: gpu, gemm: true, lt: false, lifetime: Lifetime::RESIDENT, activation: Activation::always(),
+    }], max_pages, contract.phase_order).unwrap();
+    contract.components.extend(serving::blas_occupancy(blas));
+
+    let gpu_physical = 66 << 20;
+    let gpu_cap = gpu_physical + 64 * 1000;
+    for reserve in [0u64, 64 * 25] {
+        let solved = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+            .scoped(|| solve(request(), vec![budget(gpu_cap)], &Prepared(contract.clone()))).unwrap();
+        assert!(!solved.facts.allocations.iter().any(|owner| owner.id == "graphs"));
+        let ready_blas: Vec<_> = solved.facts.allocations.iter()
+            .filter(|owner| owner.location == gpu
+                && owner.lifetime.contains(Phase::Ready, solved.facts.phase_order)
+                && serving::is_blas_occupancy(owner))
+            .collect();
+        assert!(ready_blas.iter().any(|owner| owner.group.starts_with(serving::CUBLAS_HANDLE_OWNER)
+            && owner.bytes == 64 << 20));
+        assert!(ready_blas.iter().any(|owner| owner.group.starts_with(serving::BLAS_INITIALIZATION_OWNER)
+            && owner.bytes == 2 << 20));
+        assert_eq!(solved.budgets[0].headroom, reserve);
+        assert_eq!(solved.pool_tokens, 64 * ((gpu_cap - gpu_physical - reserve) / 64));
+    }
+}
+
+#[test]
 fn graph_cache_reserve_survives_gpu_reserve_override() {
     use cuteafd_core::memory_policy::MemoryPolicy;
     let mut contract = with_reserve_components(1 << 15);

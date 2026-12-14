@@ -165,7 +165,7 @@ pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result
                     _ => {}
                 }
             }
-            ComponentKind::Allowance(allowance)
+            ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance)
                 if allowance.location == target
                     && allowance.lifetime.contains(Phase::Load, PhaseOrder::TARGET_THEN_DRAFT) =>
             {
@@ -379,7 +379,7 @@ mod tests {
                     assert_eq!(owner.bytes, 1024);
                 }
                 let handles = |location| components.iter().filter_map(|component| match &component.kind {
-                    ComponentKind::Allowance(owner) if owner.location == location
+                    ComponentKind::PhysicalAllowance(owner) if owner.location == location
                         && owner.source.starts_with("cuBLAS handles:")
                         && owner.lifetime.contains(Phase::Ready, PhaseOrder::TARGET_THEN_DRAFT) => Some(owner.bytes),
                     _ => None,
@@ -410,7 +410,7 @@ mod tests {
                 encoders.extend(&mut vec![], &mut components, 1, head, draft, 16)?;
                 for &phase in order.phases() {
                     let matching = |location, prefix: &str| components.iter().filter_map(|component| match &component.kind {
-                        ComponentKind::Allowance(owner) if owner.location == location
+                        ComponentKind::PhysicalAllowance(owner) if owner.location == location
                             && owner.source.starts_with(prefix) && owner.lifetime.contains(phase, order) => Some(owner.bytes),
                         _ => None,
                     }).collect::<Vec<_>>();

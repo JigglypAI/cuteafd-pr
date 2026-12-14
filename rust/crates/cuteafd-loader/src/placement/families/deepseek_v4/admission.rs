@@ -1069,7 +1069,7 @@ impl Recipe for PreparedV4<'_> {
             owners.components.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(slab, self.maximum_pages),
-                kind: ComponentKind::Allowance(Allowance {
+                kind: ComponentKind::PhysicalAllowance(Allowance {
                     location: Location::coordinator(gpu as u8),
                     bytes: slab,
                     lifetime: Lifetime::RESIDENT,

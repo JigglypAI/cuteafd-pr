@@ -108,6 +108,21 @@ fn allowance(
     })
 }
 
+fn physical_allowance(
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime, source, assumed }),
+    })
+}
+
 fn with(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
     for component in &mut components {
         component.activation = activation.clone();
@@ -824,7 +839,7 @@ impl Hy4Inputs {
             true,
             maximum,
         ));
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             self.code[gpu],
             Lifetime::RESIDENT,
@@ -833,7 +848,7 @@ impl Hy4Inputs {
             maximum,
         ));
         let peak_streams = 1 + crate::push_load::COPY_STREAMS as u64 + 1;
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             cuda_stream_slab_bytes(peak_streams)?,
             Lifetime::RESIDENT,

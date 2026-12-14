@@ -936,7 +936,7 @@ impl<'a> ProductionInput<'a> {
             components.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(slab, maximum_pages),
-                kind: ComponentKind::Allowance(Allowance {
+                kind: ComponentKind::PhysicalAllowance(Allowance {
                     location,
                     bytes: slab,
                     lifetime: Lifetime::RESIDENT,
@@ -2305,7 +2305,7 @@ mod tests {
         assert!(head_small > 0);
         for case in &pooled {
             let pool = |gpu: u8, phase: Phase| case.value.iter().find_map(|c| match &c.kind {
-                ComponentKind::Allowance(a) if a.location == Location::coordinator(gpu) && a.lifetime.first == phase => {
+                ComponentKind::PhysicalAllowance(a) if a.location == Location::coordinator(gpu) && a.lifetime.first == phase => {
                     let requested: u64 = a.source.split("requests, ").nth(1)?.split(" B;").next()?.parse().ok()?;
                     assert_eq!(a.bytes, requested.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) - requested);
                     Some(requested)
@@ -2329,6 +2329,25 @@ mod tests {
         assert_eq!(admitted.placement.onboard_layers, 12);
         assert!(admitted.solved.items(Location::coordinator(1)).unwrap().iter()
             .any(|item| item.group.starts_with(SUB_MIB_POOL_GROUP)), "Ready charges the head GPU's pooled rounding");
+        // Pooled sub-MiB rounding and driver stream slabs are physical driver
+        // costs: both persist verbatim under GPU_RESERVE=0 and GPU_RESERVE=N.
+        let physical_rows = |plan: &ResolvedPlan| -> Vec<(Location, Lifetime, String, u64)> {
+            plan.facts.allowances.iter()
+                .filter(|a| a.source.starts_with(SUB_MIB_POOL_GROUP) || a.source.starts_with("ergo/driver-stream-slabs/"))
+                .map(|a| (a.location, a.lifetime, a.source.clone(), a.bytes))
+                .collect()
+        };
+        let expected_physical = physical_rows(&admitted.solved);
+        assert!(expected_physical.iter().any(|(_, _, s, _)| s.starts_with(SUB_MIB_POOL_GROUP)));
+        assert_eq!(expected_physical.iter().filter(|(_, _, s, _)| s.starts_with("ergo/driver-stream-slabs/")).count(), 2);
+        for reserve in [0u64, 256 << 20] {
+            let overridden = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+                .scoped(|| admit(prepare_with(2, 1024).1, 1024));
+            for gpu in 0..2 {
+                assert_eq!(overridden.solved.budgets[gpu].headroom, reserve);
+            }
+            assert_eq!(physical_rows(&overridden.solved), expected_physical, "reserve={reserve}");
+        }
         for gpu in 0..2u8 {
             assert!(!admitted.solved.items(Location::coordinator(gpu)).unwrap().iter()
                 .any(|item| item.group.contains("Ergo target head") || item.group.contains("ergo/blas")),

@@ -1697,3 +1697,71 @@ fn ernie55_flash_wide_decode_128_refuses_narrow_manifest_in_planner_and_active_p
     }
     Ok(())
 }
+
+/// Regression for #801 Review #2864 B1: when ERNIE serve caps retained host
+/// slabs via `host_mapping.limit_host_payload`, the pinned `PhysicalAllowance`
+/// `"retained prefix host slabs"` must NOT trigger an automatic `Sm120Portable`
+/// `DriverPageTables` row on top of `"retained host mapping page tables"`, and
+/// non-override plans must stay byte-for-byte identical to the uncapped plan.
+#[test]
+fn ernie55_retained_prefix_host_slabs_are_not_double_charged_for_page_tables() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use crate::placement::{planner::Location, AttentionPlacement};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let input = PlanInput::open(dir.path())?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+
+    for (rtx, sparks) in [(1usize, 2usize), (2, 0)] {
+        let mut opts = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = opts.layout.as_mut().unwrap();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.host_cache_bytes = Some(4 << 30);
+        layout.decode_graphs = false;
+        layout.native_mtp_layers = 0;
+        layout.decode_rows = 64;
+        layout.concurrency = 16;
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(false, sparks), PrefillOverrides::default())?;
+        let unconstrained = fit::eager_request_from_layout(
+            &cfg, CoreView::Original, layout, sparks, 64, prefill, KvFormats::DEFAULT, AttentionPlacement::Layers,
+        )?;
+        let mut constrained = unconstrained.clone();
+        constrained.host_mapping = fit::HostMapping::for_staging();
+        // Above the 4 GiB host quota so the pinned PhysicalAllowance branch fires
+        // without reducing the host payload, proving zero extra GPU page-table charge.
+        constrained.host_mapping.limit_host_payload(16 << 30)?;
+
+        let prepared = fit::prepare_fit(&cfg, &input, &inventory, &constrained, Some(&manifest))?;
+        let admitted = crate::placement::families::ernie55_flash::admit(&cfg, &input, &constrained, &prepared)?;
+        assert!(admitted.solved.facts.allowances.iter().any(|a|
+            a.location == Location::PINNED && a.source == "retained prefix host slabs" && a.bytes > 0),
+            "{rtx}x{sparks}: expected pinned PhysicalAllowance for retained prefix host slabs");
+        assert!(!admitted.solved.facts.driver_page_tables.iter().any(|m|
+            m.backing == "retained prefix host slabs"),
+            "{rtx}x{sparks}: retained prefix host slabs must not generate a duplicate DriverPageTables row");
+        for gpu in 0..rtx {
+            let mappings: Vec<_> = admitted.solved.facts.allowances.iter()
+                .filter(|a| a.location == Location::coordinator(gpu as u8)
+                    && a.source == "retained host mapping page tables")
+                .collect();
+            assert_eq!(mappings.len(), 1, "{rtx}x{sparks} gpu{gpu}: expected single retained host mapping charge");
+            assert!(mappings[0].bytes > 0);
+        }
+
+        // Non-override fit::solve reconciles planner vs executor exact byte totals and matches uncapped byte-for-byte.
+        let fit_unconstrained = fit::solve(&cfg, &input, &inventory, &unconstrained, Some(&manifest))
+            .map_err(anyhow::Error::msg)?;
+        let fit_constrained = fit::solve(&cfg, &input, &inventory, &constrained, Some(&manifest))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(fit_constrained.pool_tokens, fit_unconstrained.pool_tokens, "{rtx}x{sparks}");
+        assert_eq!(fit_constrained.onboarded, fit_unconstrained.onboarded, "{rtx}x{sparks}");
+        assert_eq!(
+            fit_constrained.devices.iter().map(|d| d.used_bytes()).collect::<Vec<_>>(),
+            fit_unconstrained.devices.iter().map(|d| d.used_bytes()).collect::<Vec<_>>(),
+            "{rtx}x{sparks}: non-override GPU totals must remain unchanged"
+        );
+    }
+    Ok(())
+}

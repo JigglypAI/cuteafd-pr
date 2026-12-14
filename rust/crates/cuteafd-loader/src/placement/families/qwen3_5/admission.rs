@@ -305,7 +305,7 @@ impl Recipe for DenseFacts<'_> {
         if slabs > 0 {
             contract.components.push(Component { activation: Activation::always(),
                 bytes: ByteCurve::fixed(slabs, maximum),
-                kind: ComponentKind::Allowance(Allowance { location: gpu, bytes: slabs,
+                kind: ComponentKind::PhysicalAllowance(Allowance { location: gpu, bytes: slabs,
                     lifetime: Lifetime::RESIDENT, assumed: false,
                     source: format!("dense Qwen driver stream slabs ({peak} peak live streams, \
                         SM120 driver/runtime13020 LAZY, #1511 2026-11-08)") }) });

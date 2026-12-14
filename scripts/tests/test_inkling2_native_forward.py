@@ -104,7 +104,7 @@ def test_owner_reconciliation_is_per_id_and_stream_slabs_are_allowances():
     admission = (FAMILY/'admission.rs').read_text()
     assert 'devices.remap_plan_weight_arenas(plan)' in admission
     assert 'placement::planner::reconcile(&projected' in admission
-    assert 'ComponentKind::Allowance(Allowance' in admission
+    assert 'ComponentKind::PhysicalAllowance(Allowance' in admission
     assert 'driver.stream-slabs: one ordered cold golden stream' in admission
     golden = (FAMILY/'golden.rs').read_text()
     assert 'admission::reconcile_native(' in golden
