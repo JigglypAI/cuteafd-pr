@@ -9018,6 +9018,44 @@ def test_g5a_coupled_moe_spark_vs_dedicated_engram_modes_and_strict_gates(
     ), sub_missing["evaluation"]
 
 
+def test_verified_auto_engram_cells_match_rust_constant(tmp_path: Path):
+    """Python VERIFIED_AUTO_ENGRAM_CELLS must stay in exact lockstep with Rust admission.rs."""
+    mod = load_module()
+    rust_path = ROOT / "rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs"
+    rust_src = rust_path.read_text(encoding="utf-8")
+    block = mod.re.search(
+        r"pub\s+const\s+VERIFIED_AUTO_ENGRAM_CELLS\s*:[^=]+=\s*&\[(?P<body>[^\]]+)\];",
+        rust_src,
+        flags=mod.re.DOTALL,
+    )
+    assert block is not None, f"VERIFIED_AUTO_ENGRAM_CELLS constant not found in {rust_path}"
+    rust_cells = tuple(
+        (int(m.group(1)), int(m.group(2)), m.group(3), m.group(4))
+        for m in mod.re.finditer(
+            r'\(\s*(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)',
+            block.group("body"),
+        )
+    )
+    assert rust_cells, "parsed empty VERIFIED_AUTO_ENGRAM_CELLS from Rust source"
+    assert mod.VERIFIED_AUTO_ENGRAM_CELLS == rust_cells
+
+    # Verify card-class discrimination on (1, 4): 96gb is verified, 32gb warns [UNQUALIFIED_WORK].
+    cfg = write_sample_config(tmp_path, spark_count=4)
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8")
+        .replace("RTX_GPUS=2", "RTX_GPUS=1")
+        .replace("COORDINATOR_GPUS=0,1", "COORDINATOR_GPUS=0"),
+        encoding="utf-8",
+    )
+    topo = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    s96 = mod.build_topology_summary(topo, encoding="fp8", rtx_card_class="96gb")
+    assert s96["verified_engram_cell"] is True
+    assert s96["emits_unqualified_work_warning"] is False
+    s32 = mod.build_topology_summary(topo, encoding="fp8", rtx_card_class="32gb")
+    assert s32["verified_engram_cell"] is False
+    assert s32["emits_unqualified_work_warning"] is True
+
+
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
     """Committed harness and tests must avoid internal hostnames, private IPs, and legacy cache paths outside the persistent allowlist."""
     mod = load_module()

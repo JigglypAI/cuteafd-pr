@@ -52,8 +52,9 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   checkpoints, which keep paired FP8 Engram tables), `ENGRAM_PLACEMENT=auto`
   is fit-driven: it promotes to Spark offload (`47.209 GiB/Spark` on 4
   Sparks, `31.48 GiB/Spark` on 6 Sparks) whenever tables are not fully
-  preloaded locally, `ENGRAM_WARM=off`, and Spark leftovers fit after
-  `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark` always reserves KV first);
+  preloaded locally, `ENGRAM_WARM=off`, Spark leftovers fit after
+  `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark` always reserves KV first),
+  and all Spark peers share one coordinator RDMA endpoint;
   if a Spark declines during startup, every sibling unmaps cleanly and
   serving falls back to mapped-only local (`preloaded_bytes=0`). Spark
   arenas populate via single-pass contiguous SparkNest bulk push on

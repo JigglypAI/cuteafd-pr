@@ -732,11 +732,13 @@ pub struct HostFacts {
     /// so admission and runtime placement can never disagree.
     pub engram_decision: cuteafd_core::remote_arena::EngramPlacementDecision,
     pub spark_engram_active: bool,
-    /// Structured `[UNQUALIFIED_WORK]` warning string when `ENGRAM_PLACEMENT=auto` promoted to
+    /// Structured `[UNQUALIFIED_WORK]` warning payload when `ENGRAM_PLACEMENT=auto` promoted to
     /// Spark RemoteArena on a feasible but not-yet-hardware-verified cell (`None` on verified
     /// cells, local resolution, or explicit `spark`/`local` placement — zero allocation on
-    /// verified paths).
-    pub engram_unqualified_warning: Option<String>,
+    /// verified paths). Emitted only by the final caller (`resolve_live_spark_engram_outcome` on
+    /// live `Attached`, or CLI `cuteafd plan` on the final admitted `PlanReport`), never inside
+    /// speculative admission/planning loops.
+    pub engram_unqualified_warning: Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     /// Spark RemoteArena admission plan when Spark ranks and per-rank leftover capacities were
     /// supplied to startup admission. Reserves `remote-arena/kv` FIRST (Decision #163 A2) ONLY
     /// when `HOST_CACHE_PLACEMENT` resolves to `spark`; when `HOST_CACHE_PLACEMENT` resolves to
@@ -1053,17 +1055,54 @@ pub fn resolve_engram_placement(
     Ok(decision)
 }
 
-/// Hardware-verified `(rtx_ranks, spark_ranks, encoding)` cells for default
+/// Minimum per-GPU VRAM (90 GiB, matching CUDA-reported 94.97 GiB on 96 GB RTX PRO 6000 while
+/// excluding 32 GB / 48 GB / 64 GB / 80 GB card classes) required for a hardware-verified `"96gb"`
+/// cell in [`VERIFIED_AUTO_ENGRAM_CELLS`].
+pub const VERIFIED_AUTO_ENGRAM_96GB_MIN_BYTES: u64 = 90 << 30;
+
+/// Classifies coordinator GPU VRAM into the card-class key used by [`VERIFIED_AUTO_ENGRAM_CELLS`].
+pub fn v41_rtx_card_class(min_rtx_bytes: u64) -> &'static str {
+    if min_rtx_bytes >= VERIFIED_AUTO_ENGRAM_96GB_MIN_BYTES {
+        "96gb"
+    } else if min_rtx_bytes <= 34 << 30 {
+        "32gb"
+    } else {
+        "other"
+    }
+}
+
+/// Formats the canonical `[UNQUALIFIED_WORK]` cell label for V4.1 Spark Remote Engram promotion.
+///
+/// 96 GB RTX PRO 6000 cells use `{rtx}xRTX+{sparks}xSpark/{encoding}`; smaller/other card classes
+/// include the VRAM class suffix (`{rtx}xRTX-32gb+{sparks}xSpark/{encoding}`) so bots can
+/// distinguish unverified 32 GB cards on `(1, 4)` from hardware-verified 96 GB Cell 1.
+pub fn v41_engram_cell_label(
+    rtx_ranks: usize,
+    min_rtx_bytes: u64,
+    spark_ranks: usize,
+    encoding: &str,
+) -> String {
+    match v41_rtx_card_class(min_rtx_bytes) {
+        "96gb" => format!("{rtx_ranks}xRTX+{spark_ranks}xSpark/{encoding}"),
+        "32gb" => format!("{rtx_ranks}xRTX-32gb+{spark_ranks}xSpark/{encoding}"),
+        _ => {
+            let card_gib = min_rtx_bytes.div_ceil(1 << 30);
+            format!("{rtx_ranks}xRTX-{card_gib}gb+{spark_ranks}xSpark/{encoding}")
+        }
+    }
+}
+
+/// Hardware-verified `(rtx_ranks, spark_ranks, encoding, card_class)` cells for default
 /// `ENGRAM_PLACEMENT=auto` Spark RemoteArena offload (Item #570 PR 2, RFC `#425` G1–G6).
 ///
 /// Cells listed here have sealed G1–G6 hardware qualification receipts and promote silently under
-/// `ENGRAM_PLACEMENT=auto`. All other feasible topologies and ABI-supported encodings ALSO
-/// promote under `ENGRAM_PLACEMENT=auto` whenever Spark RAM fits after `remote-arena/kv` and
-/// every Spark commits, emitting a structured `[UNQUALIFIED_WORK]` warning via
-/// [`cuteafd_core::unqualified_work::warn_unqualified_work`] instead of blocking (Item `#810`).
-pub const VERIFIED_AUTO_ENGRAM_CELLS: &[(usize, usize, &str)] = &[
-    (1, 4, "fp8"),
-    (1, 4, "strided-ple"),
+/// `ENGRAM_PLACEMENT=auto`. All other feasible topologies, card classes, and ABI-supported
+/// encodings ALSO promote under `ENGRAM_PLACEMENT=auto` whenever Spark RAM fits after
+/// `remote-arena/kv` and every Spark commits, recording a structured `[UNQUALIFIED_WORK]` warning
+/// emitted once by the final caller instead of blocking (Item `#810`).
+pub const VERIFIED_AUTO_ENGRAM_CELLS: &[(usize, usize, &str, &str)] = &[
+    (1, 4, "fp8", "96gb"),
+    (1, 4, "strided-ple", "96gb"),
 ];
 
 /// Standard detail message attached to `[UNQUALIFIED_WORK]` warnings when `ENGRAM_PLACEMENT=auto`
@@ -1071,16 +1110,18 @@ pub const VERIFIED_AUTO_ENGRAM_CELLS: &[(usize, usize, &str)] = &[
 pub const UNVERIFIED_AUTO_ENGRAM_DETAIL: &str =
     "ENGRAM_PLACEMENT=auto promoted to Spark on an unverified topology/cell; hardware verification pending";
 
-/// Returns `true` iff `(rtx_ranks, spark_ranks, encoding)` is a hardware-verified
+/// Returns `true` iff `(rtx_ranks, spark_ranks, encoding, card_class)` is a hardware-verified
 /// `ENGRAM_PLACEMENT=auto` Spark RemoteArena cell (zero-allocation check).
 pub fn is_verified_auto_engram_cell(
     rtx_ranks: usize,
     spark_ranks: usize,
     encoding: &str,
+    min_rtx_bytes: u64,
 ) -> bool {
-    VERIFIED_AUTO_ENGRAM_CELLS
-        .iter()
-        .any(|&(rtx, sparks, enc)| rtx == rtx_ranks && sparks == spark_ranks && enc == encoding)
+    let card_class = v41_rtx_card_class(min_rtx_bytes);
+    VERIFIED_AUTO_ENGRAM_CELLS.iter().any(|&(rtx, sparks, enc, class)| {
+        rtx == rtx_ranks && sparks == spark_ranks && enc == encoding && class == card_class
+    })
 }
 
 /// Classifies the V4.1 checkpoint + Engram table encoding label used in `[UNQUALIFIED_WORK]`
@@ -1439,6 +1480,7 @@ impl HostFacts {
             prefill,
             decode_lanes,
             gpus,
+            crate::placement::inventory::PRO_TOTAL_BYTES,
             sparks,
             context,
             concurrency,
@@ -1475,6 +1517,7 @@ impl HostFacts {
         prefill: PrefillShape,
         decode_lanes: u8,
         gpus: usize,
+        min_rtx_bytes: u64,
         sparks: usize,
         context: u64,
         concurrency: u64,
@@ -1572,20 +1615,14 @@ impl HostFacts {
         let engram_unqualified_warning =
             if engram_placement == EngramPlacementMode::Auto && spark_engram_active {
                 let encoding = v41_engram_cell_encoding(config, headers, row_bytes);
-                if is_verified_auto_engram_cell(gpus, sparks, encoding) {
+                if is_verified_auto_engram_cell(gpus, sparks, encoding, min_rtx_bytes) {
                     None
                 } else {
-                    let cell = format!("{gpus}xRTX+{sparks}xSpark/{encoding}");
-                    cuteafd_core::unqualified_work::warn_unqualified_work(
+                    let cell = v41_engram_cell_label(gpus, min_rtx_bytes, sparks, encoding);
+                    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
                         "engram_placement",
                         "deepseek_v41",
-                        &cell,
-                        UNVERIFIED_AUTO_ENGRAM_DETAIL,
-                    );
-                    Some(cuteafd_core::unqualified_work::format_unqualified_work(
-                        "engram_placement",
-                        "deepseek_v41",
-                        &cell,
+                        cell,
                         UNVERIFIED_AUTO_ENGRAM_DETAIL,
                     ))
                 }
@@ -3803,6 +3840,7 @@ mod measured_adoption_tests {
                     prefill,
                     1,
                     1,
+                    crate::placement::inventory::PRO_TOTAL_BYTES,
                     4,
                     1_048_576,
                     64,
@@ -3857,6 +3895,7 @@ mod measured_adoption_tests {
             prefill,
             1,
             1,
+            crate::placement::inventory::PRO_TOTAL_BYTES,
             4,
             1_048_576,
             64,
@@ -3897,6 +3936,7 @@ mod measured_adoption_tests {
             prefill,
             1,
             1,
+            crate::placement::inventory::PRO_TOTAL_BYTES,
             4,
             1_048_576,
             64,
@@ -3929,6 +3969,7 @@ mod measured_adoption_tests {
             prefill,
             1,
             1,
+            crate::placement::inventory::PRO_TOTAL_BYTES,
             4,
             1_048_576,
             64,
@@ -3963,6 +4004,7 @@ mod measured_adoption_tests {
                 prefill,
                 1,
                 1,
+                crate::placement::inventory::PRO_TOTAL_BYTES,
                 0,
                 1_048_576,
                 64,
@@ -4408,7 +4450,7 @@ mod measured_adoption_tests {
         // 1. Explicit ENGRAM_PLACEMENT=spark with any nonzero MAPPED_SCALE_PRELOAD_GIB refuses with typed error.
         for cap in [1u64, 6u64 << 30, 189u64 << 30] {
             let err = HostFacts::prepare_with_spark_plan(
-                &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+                &config, &non_strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
                 256 << 20, host_512g, cap, None, HostCachePlacementMode::Auto,
                 EngramPlacementMode::Spark, false, Some(&leftovers), Some(&commit), None,
             )
@@ -4422,14 +4464,14 @@ mod measured_adoption_tests {
 
         // 2. Local non-strided checkpoint honors scale-only (6 GiB) and full-table (200 GiB) preload.
         let local_scales = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert!(local_scales.mapped.preloaded_bytes > 0);
         assert!(!local_scales.mapped.tables_preloaded());
         let local_full = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -4437,14 +4479,14 @@ mod measured_adoption_tests {
 
         // 3. Local strided checkpoint (#16840 contract): scale-only cap stays 0; >= 189 GiB preloads full tables.
         let strided_scales = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert_eq!(strided_scales.mapped.preloaded_bytes, 0);
         assert!(!strided_scales.mapped.tables_preloaded());
         let strided_full = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -4454,7 +4496,7 @@ mod measured_adoption_tests {
         // 4. ENGRAM_PLACEMENT=auto selecting Spark offload (when tables are un-preloaded) logs suppression
         //    to preloaded_bytes = 0 instead of refusing, while full-table preload stays Local.
         let auto_spark = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -4467,7 +4509,7 @@ mod measured_adoption_tests {
         );
 
         let auto_preloaded = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, 1, 1, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, prefill, 1, 1, crate::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -4482,16 +4524,21 @@ mod measured_adoption_tests {
             EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
         };
 
+        let pro_bytes = crate::placement::inventory::PRO_TOTAL_BYTES;
         assert_eq!(
             VERIFIED_AUTO_ENGRAM_CELLS,
-            &[(1, 4, "fp8"), (1, 4, "strided-ple")]
+            &[(1, 4, "fp8", "96gb"), (1, 4, "strided-ple", "96gb")]
         );
-        assert!(is_verified_auto_engram_cell(1, 4, "fp8"));
-        assert!(is_verified_auto_engram_cell(1, 4, "strided-ple"));
-        assert!(!is_verified_auto_engram_cell(2, 4, "fp8"));
-        assert!(!is_verified_auto_engram_cell(1, 6, "fp8"));
-        assert!(!is_verified_auto_engram_cell(2, 6, "fp8"));
-        assert!(!is_verified_auto_engram_cell(1, 4, "nvfp4"));
+        assert!(is_verified_auto_engram_cell(1, 4, "fp8", pro_bytes));
+        assert!(is_verified_auto_engram_cell(1, 4, "strided-ple", pro_bytes));
+        assert!(is_verified_auto_engram_cell(1, 4, "fp8", 96u64 << 30));
+        // 32 GB cards (e.g. RTX 5090 / simulated 32 GiB cap) are unverified even on (1, 4).
+        assert!(!is_verified_auto_engram_cell(1, 4, "fp8", 32u64 << 30));
+        assert!(!is_verified_auto_engram_cell(1, 4, "strided-ple", 32u64 << 30));
+        assert!(!is_verified_auto_engram_cell(2, 4, "fp8", pro_bytes));
+        assert!(!is_verified_auto_engram_cell(1, 6, "fp8", pro_bytes));
+        assert!(!is_verified_auto_engram_cell(2, 6, "fp8", pro_bytes));
+        assert!(!is_verified_auto_engram_cell(1, 4, "nvfp4", pro_bytes));
 
         // Every Spark world > 0 with supported 264 B/row FP8/StridedPLE Engram tables (including
         // ModelOpt NVFP4 routed-expert checkpoints, which keep 264 B/row paired FP8 Engram) is
@@ -4701,6 +4748,7 @@ mod measured_adoption_tests {
         let run_case = |cfg: &serde_json::Value,
                         hdrs: &[&crate::SafetensorsTensorMetadata],
                         gpus: usize,
+                        min_rtx_bytes: u64,
                         sparks: usize,
                         leftovers: Vec<u64>,
                         mode: EngramPlacementMode|
@@ -4714,6 +4762,7 @@ mod measured_adoption_tests {
                     prefill,
                     1,
                     gpus,
+                    min_rtx_bytes,
                     sparks,
                     262_144,
                     16,
@@ -4736,39 +4785,70 @@ mod measured_adoption_tests {
             Ok((facts, captured))
         };
 
-        // 1. Verified Cell 1 (1xRTX+4xSpark FP8 & StridedPLE): promotes to Spark silently (0 warnings).
+        let pro_bytes = crate::placement::inventory::PRO_TOTAL_BYTES;
+        let card_32g = 32u64 << 30;
+
+        // 1. Verified Cell 1 (1xRTX 96 GB + 4xSpark FP8 & StridedPLE): promotes to Spark silently (0 warnings).
         for hdrs in [paired_refs.as_slice(), strided_refs.as_slice()] {
-            let (facts, evs) =
-                run_case(&config, hdrs, 1, 4, vec![70u64 << 30; 4], EngramPlacementMode::Auto)?;
+            let (facts, evs) = run_case(
+                &config,
+                hdrs,
+                1,
+                pro_bytes,
+                4,
+                vec![70u64 << 30; 4],
+                EngramPlacementMode::Auto,
+            )?;
             assert_eq!(facts.engram_decision.resolved, ResolvedEngramPlacement::Spark);
             assert!(facts.engram_unqualified_warning.is_none());
             assert!(evs.is_empty(), "verified cell 1 must emit 0 warnings: {evs:?}");
         }
 
-        // 2. Unverified feasible cells promoted under Auto emit exactly 1 structured [UNQUALIFIED_WORK].
-        for (cfg, hdrs, gpus, sparks, leftover_gib, expected_cell) in [
-            (&config, paired_refs.as_slice(), 2, 6, 70u64, "2xRTX+6xSpark/fp8"),
-            (&config, strided_refs.as_slice(), 2, 4, 70u64, "2xRTX+4xSpark/strided-ple"),
-            (&config, paired_refs.as_slice(), 1, 6, 70u64, "1xRTX+6xSpark/fp8"),
-            (&nvfp4_config, paired_refs.as_slice(), 1, 4, 70u64, "1xRTX+4xSpark/nvfp4"),
+        // 2. Unverified feasible cells (including 32 GB card on 1x4!) populate structured
+        //    `engram_unqualified_warning` WITHOUT emitting tracing events during speculative
+        //    `prepare_with_spark_plan`; emitting the returned warning produces the exact event.
+        for (cfg, hdrs, gpus, min_rtx_bytes, sparks, leftover_gib, expected_cell) in [
+            (&config, paired_refs.as_slice(), 2, pro_bytes, 6, 70u64, "2xRTX+6xSpark/fp8"),
+            (&config, strided_refs.as_slice(), 2, pro_bytes, 4, 70u64, "2xRTX+4xSpark/strided-ple"),
+            (&config, paired_refs.as_slice(), 1, pro_bytes, 6, 70u64, "1xRTX+6xSpark/fp8"),
+            (&nvfp4_config, paired_refs.as_slice(), 1, pro_bytes, 4, 70u64, "1xRTX+4xSpark/nvfp4"),
+            (&config, paired_refs.as_slice(), 1, card_32g, 4, 70u64, "1xRTX-32gb+4xSpark/fp8"),
+            (&config, strided_refs.as_slice(), 1, card_32g, 4, 70u64, "1xRTX-32gb+4xSpark/strided-ple"),
         ] {
-            let (facts, evs) = run_case(
+            let (facts, speculative_evs) = run_case(
                 cfg,
                 hdrs,
                 gpus,
+                min_rtx_bytes,
                 sparks,
                 vec![leftover_gib << 30; sparks],
                 EngramPlacementMode::Auto,
             )?;
             assert_eq!(facts.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+            assert!(
+                speculative_evs.is_empty(),
+                "prepare_with_spark_plan must not emit tracing warnings directly for {expected_cell}: {speculative_evs:?}"
+            );
+            let warning = facts
+                .engram_unqualified_warning
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected structured warning for {expected_cell}"));
             let expected_msg = format_unqualified_work(
                 "engram_placement",
                 "deepseek_v41",
                 expected_cell,
                 UNVERIFIED_AUTO_ENGRAM_DETAIL,
             );
-            assert_eq!(facts.engram_unqualified_warning.as_deref(), Some(expected_msg.as_str()));
-            assert_eq!(evs.len(), 1, "expected 1 warning for {expected_cell}: {evs:?}");
+            assert_eq!(warning.cell, expected_cell);
+            assert_eq!(warning.format(), expected_msg);
+
+            let emitted = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Capture(Arc::clone(&emitted)), || {
+                tracing::callsite::rebuild_interest_cache();
+                warning.emit();
+            });
+            let evs = Arc::try_unwrap(emitted).unwrap().into_inner().unwrap();
+            assert_eq!(evs.len(), 1, "expected 1 warning on emit for {expected_cell}: {evs:?}");
             assert_eq!(evs[0].target, UNQUALIFIED_WORK_TARGET);
             assert_eq!(evs[0].level, Level::WARN);
             assert_eq!(evs[0].fields.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
@@ -4785,6 +4865,7 @@ mod measured_adoption_tests {
             &config,
             &paired_refs,
             1,
+            pro_bytes,
             3,
             vec![40u64 << 30; 3],
             EngramPlacementMode::Auto,
@@ -4798,6 +4879,7 @@ mod measured_adoption_tests {
             &config,
             &paired_refs,
             2,
+            pro_bytes,
             6,
             vec![70u64 << 30; 6],
             EngramPlacementMode::Spark,

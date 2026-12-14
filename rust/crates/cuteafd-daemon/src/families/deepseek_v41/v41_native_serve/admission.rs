@@ -672,7 +672,13 @@ pub(super) fn resolve_with_owners(
     // Sparks so 100% of Spark leftover RAM remains available for `remote-arena/engram` (#568).
     // `SparkEngramCommitSelection::Policy` routes `ENGRAM_PLACEMENT=auto` through the ONE shared
     // loader policy (`admission::evaluate_spark_engram_candidate`, shared with `plan/layout/v41.rs`).
-    resolve_with_owners_for_host_with_catalog_policy(
+    #[cfg(not(test))]
+    let check_rdma_route = |peers: &[std::net::SocketAddr]| {
+        crate::shared::remote_arena_session::resolve_coordinator_rdma_selection(peers).map(|_| ())
+    };
+    #[cfg(test)]
+    let check_rdma_route = |_peers: &[std::net::SocketAddr]| Ok(());
+    resolve_with_owners_for_host_with_catalog_policy_and_rdma(
         args,
         memory,
         experts,
@@ -687,6 +693,7 @@ pub(super) fn resolve_with_owners(
         host_memory,
         SparkEngramCommitSelection::Policy,
         None,
+        check_rdma_route,
     )
 }
 
@@ -762,6 +769,7 @@ pub(super) fn resolve_with_owners_for_host_with_catalog(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn resolve_with_owners_for_host_with_catalog_policy(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
@@ -777,6 +785,43 @@ fn resolve_with_owners_for_host_with_catalog_policy(
     host_memory: (u64, u64),
     spark_engram_commit_selection: SparkEngramCommitSelection,
     preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+) -> Result<Admitted> {
+    resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+        args,
+        memory,
+        experts,
+        workspace,
+        deferred,
+        minimum,
+        owners,
+        weight_arenas,
+        startup,
+        draft,
+        preweight_context,
+        host_memory,
+        spark_engram_commit_selection,
+        preloaded_catalog,
+        |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+    args: &crate::cli::NativeServeArgs,
+    memory: &[(usize, usize)],
+    experts: Vec<ExpertCost>,
+    workspace: u64,
+    deferred: &[u64],
+    minimum: usize,
+    owners: &[Demand],
+    weight_arenas: &[cuteafd_loader::serving_capacity::WeightArenaLayout],
+    startup: &[Demand],
+    draft: Option<&families::deepseek_v41::DraftInventory>,
+    preweight_context: &[u64],
+    host_memory: (u64, u64),
+    spark_engram_commit_selection: SparkEngramCommitSelection,
+    preloaded_catalog: Option<&cuteafd_loader::OfficialV41Catalog>,
+    check_rdma_route: impl FnOnce(&[std::net::SocketAddr]) -> Result<()>,
 ) -> Result<Admitted> {
     use families::deepseek_v41::admission::{
         self, live_budgets, production_request, Owner, ProductionInput,
@@ -917,17 +962,17 @@ fn resolve_with_owners_for_host_with_catalog_policy(
     };
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
     let engram_row_bytes = admission::engram_row_bytes_from_headers(&headers)?;
-    let (policy_commit, spark_engram_unavailable_reason) = match spark_engram_commit_selection {
-        SparkEngramCommitSelection::Policy => admission::evaluate_spark_engram_candidate(
-            engram_placement,
-            engram_row_bytes,
-            catalog.exl3().is_some(),
-            args.peers.len(),
-        ),
-        #[cfg(test)]
-        SparkEngramCommitSelection::Explicit(explicit) => (explicit, None),
-    };
-    let spark_engram_commit = policy_commit.as_ref();
+    let (mut policy_commit, mut spark_engram_unavailable_reason) =
+        match spark_engram_commit_selection {
+            SparkEngramCommitSelection::Policy => admission::evaluate_spark_engram_candidate(
+                engram_placement,
+                engram_row_bytes,
+                catalog.exl3().is_some(),
+                args.peers.len(),
+            ),
+            #[cfg(test)]
+            SparkEngramCommitSelection::Explicit(explicit) => (explicit, None),
+        };
     let explicit_prefix = match args.prefix.host_cache_bytes {
         crate::shared::prefix::HostBudget::Auto => None,
         crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
@@ -941,6 +986,25 @@ fn resolve_with_owners_for_host_with_catalog_policy(
         }
         .into());
     }
+    // Verify single-endpoint coordinator RDMA routing BEFORE selecting Spark Remote Engram
+    // (Review #2940 I1): RemoteArena requires every Spark peer to share one coordinator RDMA
+    // `(device, port, gid_index)`, whereas expert links route independently per stream. Under
+    // `ENGRAM_PLACEMENT=auto`, a split-NIC or unroutable RDMA fabric stays cleanly `Local` before
+    // any 31-63 GiB arena fill or late `Fatal`; explicit `spark` refuses fail-closed here while
+    // keeping `attach_with_rdma_setup`'s late `Fatal` intact as defense-in-depth.
+    if policy_commit.is_some() && !args.peers.is_empty() && !args.engram_warm {
+        if let Err(err) = check_rdma_route(&args.peers) {
+            policy_commit = None;
+            spark_engram_unavailable_reason = Some(match engram_placement {
+                cuteafd_core::remote_arena::EngramPlacementMode::Auto => {
+                    format!("ENGRAM_PLACEMENT=auto stays local: {err:#}")
+                }
+                cuteafd_core::remote_arena::EngramPlacementMode::Spark
+                | cuteafd_core::remote_arena::EngramPlacementMode::Local => format!("{err:#}"),
+            });
+        }
+    }
+    let spark_engram_commit = policy_commit.as_ref();
 
     let spark_vision_ranks = if args.vision_peers.is_some() {
         ensure!(
@@ -990,6 +1054,7 @@ fn resolve_with_owners_for_host_with_catalog_policy(
         )
     };
 
+    let min_rtx_bytes = totals.iter().copied().min().unwrap_or(0);
     let prepare_host = |leftovers: &[u64],
                         hc_mode: cuteafd_core::remote_arena::HostCachePlacementMode,
                         mode: cuteafd_core::remote_arena::EngramPlacementMode,
@@ -1003,6 +1068,7 @@ fn resolve_with_owners_for_host_with_catalog_policy(
             prefill,
             args.resolved_decode_lanes(),
             ranks,
+            min_rtx_bytes,
             args.peers.len(),
             context,
             args.concurrency as u64,
@@ -4498,6 +4564,7 @@ mod admission_tests {
                                snapshot: &std::path::Path,
                                catalog: &cuteafd_loader::OfficialV41Catalog,
                                rtx_gpus: usize,
+                               rtx_card_bytes: usize,
                                spark_ranks: usize,
                                host_memory: (u64, u64),
                                preload_gib: f64,
@@ -4510,6 +4577,8 @@ mod admission_tests {
                 .collect();
             a.rtx_expert_layers = if spark_ranks == 0 {
                 LocalLayers::All
+            } else if rtx_card_bytes <= (32usize << 30) {
+                LocalLayers::Count(0)
             } else {
                 LocalLayers::Count(4)
             };
@@ -4519,7 +4588,8 @@ mod admission_tests {
             a.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(64);
             a.engram_placement = crate::cli::EngramPlacementArg::Auto;
             a.mapped_scale_preload_gib = preload_gib;
-            let memory = vec![(80usize << 30, 96usize << 30); rtx_gpus];
+            let free = rtx_card_bytes.saturating_sub(4usize << 30);
+            let memory = vec![(free, rtx_card_bytes); rtx_gpus];
             let deferred = vec![0u64; rtx_gpus];
             let policy = cuteafd_core::memory_policy::MemoryPolicy {
                 spark_cap,
@@ -4558,6 +4628,7 @@ mod admission_tests {
         let run_plan_auto = |snapshot: &std::path::Path,
                              manifest: &std::path::Path,
                              rtx_gpus: usize,
+                             rtx_card_bytes: u64,
                              spark_ranks: usize,
                              preload_bytes: u64,
                              engram_mode: EngramPlacementMode,
@@ -4568,12 +4639,12 @@ mod admission_tests {
                 audio: MediaMode::Off,
                 placement: ExpertPlacement::from_spark_ranks(spark_ranks),
                 spark_budget_bytes: spark_cap,
-                coordinator_gpu_budget_bytes: 96u64 << 30,
+                coordinator_gpu_budget_bytes: rtx_card_bytes,
                 inventory_host_memory: Some(host_128g),
                 mapped_scale_preload_bytes: preload_bytes,
                 layout: Some(LayoutOptions {
                     host_memory: Some(host_128g),
-                    rtx_bytes: vec![96u64 << 30; rtx_gpus],
+                    rtx_bytes: vec![rtx_card_bytes; rtx_gpus],
                     spark_allocation_budget_bytes: spark_cap,
                     spark_rank_parts: if spark_cap.is_some() {
                         Vec::new()
@@ -4588,6 +4659,8 @@ mod admission_tests {
                     engram_placement: engram_mode,
                     onboard: Some(if spark_ranks == 0 {
                         OnboardSetting::All
+                    } else if rtx_card_bytes <= (32u64 << 30) {
+                        OnboardSetting::Layers(0)
                     } else {
                         OnboardSetting::Layers(4)
                     }),
@@ -4601,7 +4674,7 @@ mod admission_tests {
                     mimo_prefix_entries: 20,
                     expert_usage: true,
                     native_mtp_layers: 0,
-                    physical_sms: Some(188),
+                    physical_sms: Some(if rtx_card_bytes <= (32u64 << 30) { 170 } else { 188 }),
                     workspace_manifest: Some(manifest.to_path_buf()),
                     ..Default::default()
                 }),
@@ -4618,15 +4691,18 @@ mod admission_tests {
             Ok((out.unwrap()?, events))
         };
 
-        // 1. Hardware-verified Cell 1 (1xRTX + 4xSpark, FP8 and StridedPLE): default build promotes
-        //    ENGRAM_PLACEMENT=auto -> Spark silently (0 [UNQUALIFIED_WORK] warnings) in BOTH daemon
-        //    and offline `cuteafd plan`!
+        let card_96g = 96usize << 30;
+        let card_32g = 32usize << 30;
+
+        // 1. Hardware-verified Cell 1 (1xRTX 96 GB + 4xSpark, FP8 and StridedPLE): default build
+        //    promotes ENGRAM_PLACEMENT=auto -> Spark silently (0 [UNQUALIFIED_WORK] warnings) in
+        //    BOTH daemon and offline `cuteafd plan`!
         for (label, dir, manifest, catalog) in [
             ("cell1-fp8-1x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog),
             ("cell1-strided-1x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog),
         ] {
             let (daemon, daemon_evs) =
-                run_daemon_auto(label, dir, catalog, 1, 4, host_128g, 0.0, None)?;
+                run_daemon_auto(label, dir, catalog, 1, card_96g, 4, host_128g, 0.0, None)?;
             assert_eq!(
                 daemon.host.engram_decision.resolved,
                 ResolvedEngramPlacement::Spark,
@@ -4641,7 +4717,7 @@ mod admission_tests {
             assert!(daemon.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
 
             let (plan_report, plan_evs) =
-                run_plan_auto(dir, manifest, 1, 4, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(dir, manifest, 1, card_96g as u64, 4, 0, EngramPlacementMode::Auto, None)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -4649,7 +4725,10 @@ mod admission_tests {
             assert_eq!(planned.resolved, ResolvedEngramPlacement::Spark, "{label} plan");
             assert_eq!(planned.status, "spark (pending live commit)", "{label} plan");
             assert!(planned.pending_live_commit, "{label} plan");
-            assert!(plan_evs.is_empty(), "{label} plan must emit 0 warnings: {plan_evs:?}");
+            assert!(plan_evs.is_empty(), "{label} plan must emit 0 speculative warnings: {plan_evs:?}");
+            assert!(plan_report.unqualified_work_warnings.is_empty(), "{label} plan warnings");
+            let emitted = capture(&mut || plan_report.emit_unqualified_work_warnings());
+            assert!(emitted.is_empty(), "{label} verified plan emit must produce 0 warnings: {emitted:?}");
             assert!(
                 !plan_report
                     .memory_layout
@@ -4662,19 +4741,22 @@ mod admission_tests {
             );
         }
 
-        // 2. All other feasible topologies (2x4, 1x6, 2x6 max on real 121 GiB Sparks; 1x3 with
-        //    spacious 170 GiB synthetic Sparks; and ModelOpt NVFP4 on 1x4@140G and 2x6 real 121G)
-        //    ALSO promote ENGRAM_PLACEMENT=auto -> Spark in BOTH daemon and `cuteafd plan`, emitting
-        //    exactly one structured [UNQUALIFIED_WORK] warning!
-        for (label, dir, manifest, catalog, rtx, sparks, spark_cap, expected_cell) in [
-            ("fp8-2x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, 4, None, "2xRTX+4xSpark/fp8"),
-            ("strided-2x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, 4, None, "2xRTX+4xSpark/strided-ple"),
-            ("fp8-1x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, 6, None, "1xRTX+6xSpark/fp8"),
-            ("fp8-2x6-max", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, 6, None, "2xRTX+6xSpark/fp8"),
-            ("strided-2x6-max", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, 6, None, "2xRTX+6xSpark/strided-ple"),
-            ("fp8-1x3-spacious", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, 3, Some(170u64 << 30), "1xRTX+3xSpark/fp8"),
-            ("nvfp4-1x4-spacious", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 1, 4, Some(140u64 << 30), "1xRTX+4xSpark/nvfp4"),
-            ("nvfp4-2x6-real", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 2, 6, None, "2xRTX+6xSpark/nvfp4"),
+        // 2. All other feasible topologies/card classes (2x4, 1x6, 2x6 max on real 121 GiB Sparks;
+        //    1x3 with spacious 170 GiB synthetic Sparks; ModelOpt NVFP4 on 1x4@140G and 2x6 real
+        //    121G; and 32 GB card class on 1x4 with --vision off) ALSO promote
+        //    ENGRAM_PLACEMENT=auto -> Spark in BOTH daemon and `cuteafd plan`, carrying a
+        //    structured [UNQUALIFIED_WORK] warning emitted ONLY by the final caller (0 speculative
+        //    events during admission/planning, 1 event when emitted)!
+        for (label, dir, manifest, catalog, rtx, card_bytes, sparks, spark_cap, expected_cell) in [
+            ("fp8-2x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, card_96g, 4, None, "2xRTX+4xSpark/fp8"),
+            ("strided-2x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, card_96g, 4, None, "2xRTX+4xSpark/strided-ple"),
+            ("fp8-1x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_96g, 6, None, "1xRTX+6xSpark/fp8"),
+            ("fp8-2x6-max", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/fp8"),
+            ("strided-2x6-max", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/strided-ple"),
+            ("fp8-1x3-spacious", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_96g, 3, Some(170u64 << 30), "1xRTX+3xSpark/fp8"),
+            ("nvfp4-1x4-spacious", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 1, card_96g, 4, Some(140u64 << 30), "1xRTX+4xSpark/nvfp4"),
+            ("nvfp4-2x6-real", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/nvfp4"),
+            ("fp8-1x4-32gb", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_32g, 4, None, "1xRTX-32gb+4xSpark/fp8"),
         ] {
             let expected_msg = format_unqualified_work(
                 "engram_placement",
@@ -4683,8 +4765,8 @@ mod admission_tests {
                 UNVERIFIED_AUTO_ENGRAM_DETAIL,
             );
 
-            let (daemon, daemon_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, sparks, host_128g, 0.0, spark_cap)?;
+            let (daemon, daemon_speculative_evs) =
+                run_daemon_auto(label, dir, catalog, rtx, card_bytes, sparks, host_128g, 0.0, spark_cap)?;
             assert_eq!(
                 daemon.host.engram_decision.resolved,
                 ResolvedEngramPlacement::Spark,
@@ -4693,21 +4775,20 @@ mod admission_tests {
             );
             assert!(daemon.host.spark_engram_active, "{label}");
             assert_eq!(daemon.host.mapped.preloaded_bytes, 0, "{label}");
-            assert_eq!(
-                daemon.host.engram_unqualified_warning.as_deref(),
-                Some(expected_msg.as_str()),
-                "{label}"
+            assert!(
+                daemon_speculative_evs.is_empty(),
+                "{label} daemon admission must defer tracing warn until live attach: {daemon_speculative_evs:?}"
             );
-            assert_eq!(daemon_evs.len(), 1, "{label} daemon warnings: {daemon_evs:?}");
-            assert_eq!(daemon_evs[0].level, Level::WARN);
-            assert_eq!(daemon_evs[0].fields.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
-            assert_eq!(daemon_evs[0].fields.get("area").map(String::as_str), Some("engram_placement"));
-            assert_eq!(daemon_evs[0].fields.get("family").map(String::as_str), Some("deepseek_v41"));
-            assert_eq!(daemon_evs[0].fields.get("cell").map(String::as_str), Some(expected_cell));
-            assert_eq!(daemon_evs[0].fields.get("message").map(String::as_str), Some(expected_msg.as_str()));
+            let daemon_warn = daemon
+                .host
+                .engram_unqualified_warning
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: missing daemon unqualified warning"));
+            assert_eq!(daemon_warn.cell, expected_cell, "{label}");
+            assert_eq!(daemon_warn.format(), expected_msg, "{label}");
 
-            let (plan_report, plan_evs) =
-                run_plan_auto(dir, manifest, rtx, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
+            let (plan_report, plan_speculative_evs) =
+                run_plan_auto(dir, manifest, rtx, card_bytes as u64, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -4716,8 +4797,19 @@ mod admission_tests {
             assert_eq!(planned.status, "spark (pending live commit)", "{label} plan");
             assert!(planned.pending_live_commit, "{label} plan");
             assert_eq!(planned.reason, daemon.host.engram_decision.reason, "{label} reason parity");
-            assert_eq!(plan_evs.len(), 1, "{label} plan warnings: {plan_evs:?}");
+            assert!(
+                plan_speculative_evs.is_empty(),
+                "{label} plan layout must not emit tracing warn inside speculative solve: {plan_speculative_evs:?}"
+            );
+            assert_eq!(plan_report.unqualified_work_warnings, vec![daemon_warn.clone()], "{label}");
+            let plan_evs = capture(&mut || plan_report.emit_unqualified_work_warnings());
+            assert_eq!(plan_evs.len(), 1, "{label} plan emit warnings: {plan_evs:?}");
+            assert_eq!(plan_evs[0].level, Level::WARN);
+            assert_eq!(plan_evs[0].fields.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+            assert_eq!(plan_evs[0].fields.get("area").map(String::as_str), Some("engram_placement"));
+            assert_eq!(plan_evs[0].fields.get("family").map(String::as_str), Some("deepseek_v41"));
             assert_eq!(plan_evs[0].fields.get("cell").map(String::as_str), Some(expected_cell));
+            assert_eq!(plan_evs[0].fields.get("message").map(String::as_str), Some(expected_msg.as_str()));
             assert!(
                 plan_report
                     .memory_layout
@@ -4741,7 +4833,7 @@ mod admission_tests {
             ("nvfp4-1x4-tight", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 1, 4),
         ] {
             let (daemon, daemon_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, sparks, host_128g, 0.0, None)?;
+                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_128g, 0.0, None)?;
             assert_eq!(daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
             assert!(!daemon.host.spark_engram_active, "{label}");
             assert!(
@@ -4756,7 +4848,7 @@ mod admission_tests {
             assert!(daemon_evs.is_empty(), "{label} Local shortfall must emit 0 warnings: {daemon_evs:?}");
 
             let (plan_report, plan_evs) =
-                run_plan_auto(dir, manifest, rtx, sparks, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(dir, manifest, rtx, card_96g as u64, sparks, 0, EngramPlacementMode::Auto, None)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -4766,34 +4858,38 @@ mod admission_tests {
             assert!(!planned.pending_live_commit, "{label} plan");
             assert_eq!(planned.reason, daemon.host.engram_decision.reason, "{label} reason parity");
             assert!(plan_evs.is_empty(), "{label} plan shortfall must emit 0 warnings: {plan_evs:?}");
+            assert!(plan_report.unqualified_work_warnings.is_empty(), "{label} plan warnings");
         }
 
         // 4. 0 Sparks stays Local with "no Spark ranks available" and 0 warnings.
         let (fp8_0, fp8_0_evs) =
-            run_daemon_auto("fp8-1x0", fp8_dir.path(), &fp8_catalog, 1, 0, host_128g, 0.0, None)?;
+            run_daemon_auto("fp8-1x0", fp8_dir.path(), &fp8_catalog, 1, card_96g, 0, host_128g, 0.0, None)?;
         assert_eq!(fp8_0.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(!fp8_0.host.spark_engram_active);
+        assert!(fp8_0.host.engram_unqualified_warning.is_none());
         assert!(fp8_0_evs.is_empty());
 
         // 5. Locked operator #16840 MAPPED_SCALE_PRELOAD_GIB rules:
         //    (a) Feasible Spark promotion (`1x4` verified & `2x4` unverified) + scale cap (8 GiB):
         //        Spark offload wins and forces preloaded_bytes == 0.
         let (cell1_scale_cap, cell1_scale_evs) =
-            run_daemon_auto("cell1-fp8-scale-cap", fp8_dir.path(), &fp8_catalog, 1, 4, host_128g, 8.0, None)?;
+            run_daemon_auto("cell1-fp8-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 4, host_128g, 8.0, None)?;
         assert_eq!(cell1_scale_cap.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert_eq!(cell1_scale_cap.host.mapped.preloaded_bytes, 0);
+        assert!(cell1_scale_cap.host.engram_unqualified_warning.is_none());
         assert!(cell1_scale_evs.is_empty());
 
         let (fp8_2x4_scale_cap, fp8_2x4_scale_evs) =
-            run_daemon_auto("fp8-2x4-scale-cap", fp8_dir.path(), &fp8_catalog, 2, 4, host_128g, 8.0, None)?;
+            run_daemon_auto("fp8-2x4-scale-cap", fp8_dir.path(), &fp8_catalog, 2, card_96g, 4, host_128g, 8.0, None)?;
         assert_eq!(fp8_2x4_scale_cap.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
         assert_eq!(fp8_2x4_scale_cap.host.mapped.preloaded_bytes, 0);
-        assert_eq!(fp8_2x4_scale_evs.len(), 1);
+        assert!(fp8_2x4_scale_cap.host.engram_unqualified_warning.is_some());
+        assert!(fp8_2x4_scale_evs.is_empty());
 
         //    (b) Non-strided naturally staying Local (`1x3` min on real 121 GiB Sparks) + scale cap
         //        (8 GiB): honors local scale preload with 0 [UNQUALIFIED_WORK] warnings!
         let (local_non_strided_scale, local_non_strided_evs) =
-            run_daemon_auto("fp8-1x3-scale-cap", fp8_dir.path(), &fp8_catalog, 1, 3, host_128g, 8.0, None)?;
+            run_daemon_auto("fp8-1x3-scale-cap", fp8_dir.path(), &fp8_catalog, 1, card_96g, 3, host_128g, 8.0, None)?;
         assert_eq!(local_non_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert!(local_non_strided_scale.host.mapped.preloaded_bytes > 0);
         assert!(!local_non_strided_scale.host.mapped.tables_preloaded());
@@ -4802,7 +4898,7 @@ mod admission_tests {
         //    (c) Strided naturally staying Local (`1x3` min on real 121 GiB Sparks) + scale cap
         //        (8 GiB): scale-only preload stays 0 with 0 [UNQUALIFIED_WORK] warnings!
         let (local_strided_scale, local_strided_evs) =
-            run_daemon_auto("strided-1x3-scale-cap", strided_dir.path(), &strided_catalog, 1, 3, host_128g, 8.0, None)?;
+            run_daemon_auto("strided-1x3-scale-cap", strided_dir.path(), &strided_catalog, 1, card_96g, 3, host_128g, 8.0, None)?;
         assert_eq!(local_strided_scale.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
         assert_eq!(local_strided_scale.host.mapped.preloaded_bytes, 0);
         assert!(local_strided_evs.is_empty());
@@ -4817,10 +4913,11 @@ mod admission_tests {
             let sparks = if label.contains("2x6") { 6 } else { 4 };
             let rtx = if label.contains("2x6") { 2 } else { 1 };
             let (full, full_evs) =
-                run_daemon_auto(label, dir, catalog, rtx, sparks, host_512g, 200.0, None)?;
+                run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_512g, 200.0, None)?;
             assert_eq!(full.host.engram_decision.resolved, ResolvedEngramPlacement::Local, "{label}");
             assert!(!full.host.spark_engram_active, "{label}");
             assert!(full.host.mapped.tables_preloaded(), "{label}");
+            assert!(full.host.engram_unqualified_warning.is_none(), "{label}");
             assert!(full_evs.is_empty(), "{label} full preload must emit 0 warnings");
         }
         //    (e) Explicit ENGRAM_PLACEMENT=spark + nonzero MAPPED_SCALE_PRELOAD_GIB refuses in `cuteafd plan`!
@@ -4828,6 +4925,7 @@ mod admission_tests {
             fp8_dir.path(),
             fp8_manifest.as_path(),
             1,
+            card_96g as u64,
             4,
             6u64 << 30,
             EngramPlacementMode::Spark,
@@ -4846,6 +4944,740 @@ mod admission_tests {
             "expected SparkEngramPreloadConflict in plan hints, got: {:?}",
             plan_conflict.hints
         );
+        Ok(())
+    }
+
+    /// Review #2940 I1: single-endpoint coordinator RDMA routing precheck before selecting Spark.
+    ///
+    /// - When all 6 Spark peers share one coordinator RDMA `(device, port, gid_index)`, both
+    ///   `ENGRAM_PLACEMENT=auto` and explicit `ENGRAM_PLACEMENT=spark` promote/admit Spark.
+    /// - When peers split across two ports of a dual-port NIC, `ENGRAM_PLACEMENT=auto` stays
+    ///   cleanly `Local` with the exact routing reason, preserves local scale preload, and records
+    ///   0 `[UNQUALIFIED_WORK]` warnings (avoiding a 31–63 GiB arena fill and late `Fatal`), while
+    ///   explicit `ENGRAM_PLACEMENT=spark` refuses fail-closed with the exact routing error.
+    #[test]
+    fn engram_auto_stays_local_and_spark_refuses_on_split_nic_rdma_routing() -> Result<()> {
+        use crate::shared::remote_arena_session::resolve_coordinator_rdma_selection_with;
+        use cuteafd_core::remote_arena::ResolvedEngramPlacement;
+        use cuteafd_transport::fabric::RdmaSelection;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let peers: Vec<std::net::SocketAddr> = (1..=6)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+        let memory = vec![(80usize << 30, 96usize << 30); 2];
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let sel_port1 = RdmaSelection {
+            device: "mlx5_0".into(),
+            port: 1,
+            gid_index: 3,
+        };
+        let sel_port2 = RdmaSelection {
+            device: "mlx5_0".into(),
+            port: 2,
+            gid_index: 3,
+        };
+
+        let make_args = |mode: crate::cli::EngramPlacementArg, preload_gib: f64| {
+            let mut a = args(dir.path());
+            a.rtx_gpus = 2;
+            a.peers = peers.clone();
+            a.rtx_expert_layers = LocalLayers::Count(4);
+            a.prefill_batch_tokens = 2048;
+            a.prefill_waves = 2;
+            a.decode_lanes = Some(2);
+            a.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(64);
+            a.engram_placement = mode;
+            a.mapped_scale_preload_gib = preload_gib;
+            a
+        };
+
+        // 1. Single-endpoint fabric: both `auto` and explicit `spark` resolve to Spark.
+        let single_endpoint = |ps: &[std::net::SocketAddr]| {
+            resolve_coordinator_rdma_selection_with(ps, |_| Ok(sel_port1.clone())).map(|_| ())
+        };
+        let auto_ok = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+            &make_args(crate::cli::EngramPlacementArg::Auto, 0.0),
+            &memory,
+            no_experts(),
+            0,
+            &[0, 0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            host_128g,
+            SparkEngramCommitSelection::Policy,
+            Some(&catalog),
+            single_endpoint,
+        )?;
+        assert_eq!(auto_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert!(auto_ok.host.spark_engram_active);
+        assert!(auto_ok.host.engram_unqualified_warning.is_some());
+
+        let spark_ok = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+            &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
+            &memory,
+            no_experts(),
+            0,
+            &[0, 0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            host_128g,
+            SparkEngramCommitSelection::Policy,
+            Some(&catalog),
+            single_endpoint,
+        )?;
+        assert_eq!(spark_ok.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert!(spark_ok.host.spark_engram_active);
+        assert!(spark_ok.host.engram_unqualified_warning.is_none());
+
+        // 2. Split dual-port NIC (ranks 0..3 on port 1, ranks 3..6 on port 2):
+        let split_nic = |ps: &[std::net::SocketAddr]| {
+            resolve_coordinator_rdma_selection_with(ps, |peer| {
+                if matches!(peer.ip().to_string().as_str(), "10.55.0.1" | "10.55.0.2" | "10.55.0.3") {
+                    Ok(sel_port1.clone())
+                } else {
+                    Ok(sel_port2.clone())
+                }
+            })
+            .map(|_| ())
+        };
+        // Under `auto`: stays cleanly `Local`, preserves local scale preload, zero unqualified warnings!
+        let auto_local = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+            &make_args(crate::cli::EngramPlacementArg::Auto, 8.0),
+            &memory,
+            no_experts(),
+            0,
+            &[0, 0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            host_128g,
+            SparkEngramCommitSelection::Policy,
+            Some(&catalog),
+            split_nic,
+        )?;
+        assert_eq!(auto_local.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(!auto_local.host.spark_engram_active);
+        assert!(auto_local.host.engram_unqualified_warning.is_none());
+        assert!(
+            auto_local.host.mapped.preloaded_bytes > 0,
+            "local fallback on split-NIC RDMA must preserve non-strided scale preload"
+        );
+        assert!(
+            auto_local
+                .host
+                .engram_decision
+                .reason
+                .contains("RemoteArena requires every Spark peer to share one coordinator RDMA endpoint"),
+            "unexpected reason: {}",
+            auto_local.host.engram_decision.reason
+        );
+
+        // Under explicit `spark`: refuses fail-closed at admission with the exact routing error!
+        let spark_err = resolve_with_owners_for_host_with_catalog_policy_and_rdma(
+            &make_args(crate::cli::EngramPlacementArg::Spark, 0.0),
+            &memory,
+            no_experts(),
+            0,
+            &[0, 0],
+            0,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            host_128g,
+            SparkEngramCommitSelection::Policy,
+            Some(&catalog),
+            split_nic,
+        )
+        .err()
+        .expect("explicit ENGRAM_PLACEMENT=spark must refuse split-NIC RDMA routing");
+        let err_msg = format!("{spark_err:#}");
+        assert!(
+            err_msg.contains("ENGRAM_PLACEMENT=spark refused:")
+                && err_msg.contains("RemoteArena requires every Spark peer to share one coordinator RDMA endpoint"),
+            "unexpected explicit spark refusal: {err_msg}"
+        );
+        Ok(())
+    }
+
+    /// Review #2940 N3: daemon `[UNQUALIFIED_WORK]` warning emits ONLY on live `Attached` (never
+    /// during admission or on a declined Spark launch that falls back to `Local`).
+    #[test]
+    fn engram_unqualified_warning_emits_only_on_attached_not_on_declined_fallback() -> Result<()> {
+        use crate::shared::placement::CompletedEngramAdmission;
+        use crate::shared::remote_arena_session::{SparkEngramAttachOutcome, SparkEngramServingSession};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, RemoteArenaOwner, ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES,
+        };
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use cuteafd_ffi::thp_arena::ThpHostArena;
+        use cuteafd_transport::remote_arena::control::test_fabric::{
+            LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
+        };
+        use cuteafd_transport::remote_arena::{
+            MockRemoteArenaBackend, SparkControlPeer, SparkRemoteArenaHost,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Debug)]
+        struct RecordedEvent {
+            level: Level,
+            fields: BTreeMap<String, String>,
+        }
+        struct Visitor<'a>(&'a mut BTreeMap<String, String>);
+        impl Visit for Visitor<'_> {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<RecordedEvent>>>);
+        impl Subscriber for Capture {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                meta.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                let mut fields = BTreeMap::new();
+                event.record(&mut Visitor(&mut fields));
+                self.0.lock().unwrap().push(RecordedEvent {
+                    level: *event.metadata().level(),
+                    fields,
+                });
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let capture = |f: &mut dyn FnMut()| -> Vec<RecordedEvent> {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+                tracing::callsite::rebuild_interest_cache();
+                f();
+            });
+            Arc::try_unwrap(events).unwrap().into_inner().unwrap()
+        };
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let admit_pool = |rtx: usize, sparks: usize| -> Result<(Admitted, Vec<RecordedEvent>)> {
+            let mut a = args(dir.path());
+            a.rtx_gpus = rtx as u32;
+            a.peers = (1..=sparks)
+                .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                .collect();
+            a.rtx_expert_layers = LocalLayers::Count(4);
+            a.engram_placement = crate::cli::EngramPlacementArg::Auto;
+            let memory = vec![(80usize << 30, 96usize << 30); rtx];
+            let deferred = vec![0u64; rtx];
+            let mut out = None;
+            let evs = capture(&mut || {
+                out = Some(resolve_with_owners_for_host_with_catalog_policy(
+                    &a,
+                    &memory,
+                    no_experts(),
+                    0,
+                    &deferred,
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    (128u64 << 30, 120u64 << 30),
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                ));
+            });
+            Ok((out.unwrap()?, evs))
+        };
+
+        // 1. Unverified 2x6 cell + DeclinedAndReleased -> 0 warnings during BOTH admission and fallback!
+        let (mut declined_pool, admit_evs) = admit_pool(2, 6)?;
+        assert!(admit_evs.is_empty(), "admission must emit 0 warnings: {admit_evs:?}");
+        assert!(declined_pool.host.spark_engram_active);
+        assert_eq!(
+            declined_pool.host.engram_unqualified_warning.as_ref().map(|w| w.cell.as_str()),
+            Some("2xRTX+6xSpark/fp8")
+        );
+        let mut decline_res = None;
+        let decline_evs = capture(&mut || {
+            decline_res = Some(super::super::resolve_live_spark_engram_outcome::<
+                MockRemoteArenaBackend,
+            >(
+                &mut declined_pool,
+                SparkEngramAttachOutcome::DeclinedAndReleased {
+                    reason: "rank 5 refused RemoteArenaStart".into(),
+                },
+            ));
+        });
+        assert!(decline_res.unwrap()?.is_none());
+        assert_eq!(declined_pool.host.engram_decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(declined_pool.host.engram_unqualified_warning.is_none());
+        assert!(
+            decline_evs.is_empty(),
+            "declined launch falling back to Local must emit 0 [UNQUALIFIED_WORK] warnings: {decline_evs:?}"
+        );
+
+        // Helper to attach a real loopback MockControlFabric session across `world` ranks.
+        let attach_session = |world: usize| {
+            let layer_cols = [1200u64; 6];
+            let column_map = EngramColumnMap::from_layer_columns(
+                &[&layer_cols[..], &layer_cols[..]],
+                ENGRAM_FP8_ROW_BYTES,
+                world,
+            )?;
+            let rank_bytes = column_map.per_rank_arena_bytes();
+            let fabric = MockControlFabric::new();
+            let mut servers = Vec::with_capacity(world);
+            let mut control_peers = Vec::with_capacity(world);
+            for rank in 0..world {
+                let session_id = 0x8100 + rank as u64;
+                let prepop = ThpHostArena::allocate_with_system(
+                    RemoteArenaOwner::Engram.tag(),
+                    rank_bytes,
+                    &SyntheticThpSystem,
+                )?;
+                let host = Arc::new(SparkRemoteArenaHost::new(
+                    rank,
+                    session_id,
+                    fabric.responder_driver(rank, false),
+                    Some(prepop),
+                ));
+                let server = LoopbackSparkControlServer::spawn(host);
+                control_peers.push(SparkControlPeer {
+                    rank,
+                    addr: server.addr,
+                    worker_session_id: session_id,
+                });
+                servers.push(server);
+            }
+            let initiator = fabric.initiator_driver();
+            let outcome = SparkEngramServingSession::attach_with_driver_outcome(
+                Arc::clone(&initiator),
+                Arc::clone(&initiator),
+                None,
+                &control_peers,
+                CompletedEngramAdmission::SparkPrepopulated { column_map },
+                std::time::Duration::from_secs(5),
+            );
+            Ok::<_, anyhow::Error>((outcome, servers))
+        };
+
+        // 2. Unverified 2x6 cell + live Attached -> emits EXACTLY 1 structured [UNQUALIFIED_WORK] warning!
+        let (mut attached_pool, admit_evs2) = admit_pool(2, 6)?;
+        assert!(admit_evs2.is_empty());
+        let (attached_outcome, _servers_6) = attach_session(6)?;
+        assert!(matches!(attached_outcome, SparkEngramAttachOutcome::Attached(_)));
+        let mut attached_outcome = Some(attached_outcome);
+        let mut attach_res = None;
+        let attach_evs = capture(&mut || {
+            attach_res = Some(super::super::resolve_live_spark_engram_outcome(
+                &mut attached_pool,
+                attached_outcome.take().unwrap(),
+            ));
+        });
+        assert!(attach_res.unwrap()?.is_some());
+        assert_eq!(
+            attach_evs.len(),
+            1,
+            "live Attached on unverified 2x6 must emit exactly 1 warning: {attach_evs:?}"
+        );
+        assert_eq!(attach_evs[0].level, Level::WARN);
+        assert_eq!(
+            attach_evs[0].fields.get("marker").map(String::as_str),
+            Some(UNQUALIFIED_WORK_MARKER)
+        );
+        assert_eq!(
+            attach_evs[0].fields.get("cell").map(String::as_str),
+            Some("2xRTX+6xSpark/fp8")
+        );
+
+        // 3. Verified Cell 1 (1x4 96 GB) + live Attached -> emits 0 [UNQUALIFIED_WORK] warnings!
+        let (mut verified_pool, admit_evs3) = admit_pool(1, 4)?;
+        assert!(admit_evs3.is_empty());
+        assert!(verified_pool.host.engram_unqualified_warning.is_none());
+        let (verified_outcome, _servers_4) = attach_session(4)?;
+        let mut verified_outcome = Some(verified_outcome);
+        let mut verified_res = None;
+        let verified_evs = capture(&mut || {
+            verified_res = Some(super::super::resolve_live_spark_engram_outcome(
+                &mut verified_pool,
+                verified_outcome.take().unwrap(),
+            ));
+        });
+        assert!(verified_res.unwrap()?.is_some());
+        assert!(
+            verified_evs.is_empty(),
+            "verified Cell 1 Attached must emit 0 warnings: {verified_evs:?}"
+        );
+        Ok(())
+    }
+
+    /// Review #2940 N4: speculative multi-world planner sweeps (`spark_ranges`, refused
+    /// `plan --rtx 2 --spark-ranks 2`) emit ZERO `[UNQUALIFIED_WORK]` warnings; only an admitted
+    /// final `PlanReport` emits its warning once via `emit_unqualified_work_warnings()`.
+    #[test]
+    fn plan_spark_ranges_and_refused_plan_emit_zero_unqualified_work_warnings() -> Result<()> {
+        use cuteafd_core::remote_arena::EngramPlacementMode;
+        use cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET;
+        use cuteafd_loader::plan::layout::LayoutOptions;
+        use cuteafd_loader::plan::{ExpertPlacement, MediaMode, PlanInput, PlanOptions};
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct CountVisitor(Option<String>);
+        impl Visit for CountVisitor {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "cell" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "cell" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for Capture {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                meta.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                let mut v = CountVisitor(None);
+                event.record(&mut v);
+                self.0.lock().unwrap().push(v.0.unwrap_or_default());
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let capture = |f: &mut dyn FnMut()| -> Vec<String> {
+            let cells = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Capture(Arc::clone(&cells)), || {
+                tracing::callsite::rebuild_interest_cache();
+                f();
+            });
+            Arc::try_unwrap(cells).unwrap().into_inner().unwrap()
+        };
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let input = PlanInput::open(dir.path())?;
+        let pro_bytes = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
+        let base_opts = PlanOptions {
+            vision: MediaMode::Spark(None),
+            audio: MediaMode::Off,
+            placement: ExpertPlacement::from_spark_ranks(2),
+            coordinator_gpu_budget_bytes: pro_bytes,
+            inventory_host_memory: Some(host_128g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_128g),
+                rtx_bytes: vec![pro_bytes; 2],
+                spark_rank_parts: cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(6),
+                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(6),
+                engram_placement: EngramPlacementMode::Auto,
+                prefill_rows: 2048,
+                prefill_waves: 2,
+                prefill_lanes: 2,
+                decode_lanes: 2,
+                decode_rows: 64,
+                context_tokens: 262_144,
+                concurrency: 16,
+                mimo_prefix_entries: 20,
+                expert_usage: true,
+                native_mtp_layers: 3,
+                physical_sms: Some(188),
+                workspace_manifest: Some(manifest),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 1. `spark_ranges` evaluates multiple Spark worlds -> ZERO [UNQUALIFIED_WORK] warnings!
+        let mut ranges_res = None;
+        let range_cells = capture(&mut || {
+            ranges_res = Some(input.spark_ranges(&base_opts));
+        });
+        let columns = ranges_res.unwrap()?;
+        assert!(!columns.is_empty());
+        assert!(
+            range_cells.is_empty(),
+            "spark_ranges must emit 0 [UNQUALIFIED_WORK] warnings, got: {range_cells:?}"
+        );
+
+        // 2. Refused `plan --rtx 2 --spark-ranks 2` probes working worlds (3/4/5/6) to report
+        //    `counts that work:` -> ZERO [UNQUALIFIED_WORK] warnings (both during planning and on emit)!
+        let mut refused_res = None;
+        let refused_cells = capture(&mut || {
+            refused_res = Some(input.plan_spark_count(&base_opts, 6, Some(2)));
+            if let Some(Ok(report)) = &refused_res {
+                report.emit_unqualified_work_warnings();
+            }
+        });
+        let refused = refused_res.unwrap()?;
+        assert!(!refused.wip_launchable(), "2x2 V4.1 with dSpark + Spark vision must be refused");
+        assert!(
+            refused.hints.iter().any(|h| h.what.contains("counts that work:")),
+            "refused 2x2 plan must have scanned alternative Spark worlds, hints={:?}",
+            refused.hints
+        );
+        assert!(
+            refused_cells.is_empty(),
+            "refused plan --rtx 2 --spark-ranks 2 must emit 0 warnings, got: {refused_cells:?}"
+        );
+
+        // 3. Admitted `plan --rtx 2 --spark-ranks 6` emits 0 during plan_spark_count and EXACTLY 1
+        //    when the CLI calls `emit_unqualified_work_warnings()`.
+        let mut ok_res = None;
+        let plan_only_cells = capture(&mut || {
+            ok_res = Some(input.plan_spark_count(&base_opts, 6, Some(6)));
+        });
+        let ok_report = ok_res.unwrap()?;
+        assert!(ok_report.placement_supported);
+        assert!(plan_only_cells.is_empty());
+        let emitted_cells = capture(&mut || ok_report.emit_unqualified_work_warnings());
+        assert_eq!(emitted_cells, vec!["2xRTX+6xSpark/fp8"]);
+        Ok(())
+    }
+
+    /// Review #2940 N7: max-card defaults parity (`2x RTX + 6x Spark`, `decode_lanes = 2`,
+    /// `VISION = spark` on rank 0, `RTX_EXPERT_LAYERS = auto`) between offline `cuteafd plan` and
+    /// live daemon startup admission.
+    #[test]
+    fn v41_max_card_defaults_2x6_engram_auto_parity() -> Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, HostCachePlacementMode, ResolvedEngramPlacement,
+        };
+        use cuteafd_loader::plan::decode_rows::DecodeRowsSetting;
+        use cuteafd_loader::plan::layout::LayoutOptions;
+        use cuteafd_loader::plan::{plan as run_plan, ExpertPlacement, MediaMode, PlanOptions};
+        use cuteafd_loader::placement::OnboardSetting;
+
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(dir.path());
+        let manifest = cuteafd_loader::plan::testing::write_v41_workspaces(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let headers: Vec<&cuteafd_loader::SafetensorsTensorMetadata> =
+            catalog.tensors().iter().map(|t| &t.metadata).collect();
+        let fp8_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            manifest.parent().unwrap().join("V41_FP8_AOT.json"),
+        )?)?;
+        let programs = families::deepseek_v41::owners::NativePrograms::new(&fp8_manifest, 188)?;
+
+        let host_128g = (128u64 << 30, 120u64 << 30);
+        let prefill_rows = 2048u32;
+        let prefill_waves = 2u8;
+        let decode_lanes = 2u8;
+        let decode_rows = 64u32;
+        let concurrency = 16u32;
+        let prefix_entries = 20usize;
+        let rtx_total = usize::try_from(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)?;
+        let spark_peers: Vec<std::net::SocketAddr> = (1..=6)
+            .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+            .collect();
+
+        let mode = families::deepseek_v41::resident::Fp8Head::configured();
+        let target_layout = families::deepseek_v41::weight_layout::TargetLayout::from_headers(
+            headers.iter().copied(),
+            Some(std::array::from_fn(|layer| usize::from(layer >= 20))),
+            true,
+            mode,
+            false,
+            false,
+        )?;
+        let target = programs.target(
+            u64::from(decode_rows),
+            decode_lanes,
+            u64::from(prefill_waves) * u64::from(prefill_rows),
+            u64::from(prefill_rows),
+            2,
+            usize::from(prefill_waves),
+            u64::from(concurrency),
+            mode,
+            false,
+        )?;
+        let transport = families::deepseek_v41::owners::transports_bytes(
+            u64::from(decode_rows),
+            u64::from(decode_lanes),
+            u64::from(prefill_rows),
+            6,
+            usize::from(prefill_waves),
+            cuteafd_core::SparkReplyFormat::Bf16,
+        )?;
+        let marks = cuteafd_core::prefix::mark_slots_with_host(
+            u64::from(concurrency),
+            prefix_entries as u64,
+            families::deepseek_v41::resident::prefix_mark_bytes(false),
+            LayoutOptions::default().mimo_prefix_mark_bytes,
+            true,
+        );
+        let fixed_weights = families::deepseek_v41::owners::target_arena_demands(&target_layout);
+        let target_owners =
+            families::deepseek_v41::owners::TargetOwners::new(fixed_weights, target, 2, transport, marks)?;
+        let (experts, workspace) = families::deepseek_v41::expert_inventory(
+            &catalog,
+            &manifest,
+            u64::from(prefill_rows),
+            2,
+            188,
+            usize::from(prefill_waves),
+            u64::from(prefill_waves) * u64::from(prefill_rows),
+            u64::from(decode_rows),
+            decode_lanes,
+        )?;
+        let arch_ctx =
+            cuteafd_loader::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
+        let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None)?;
+        let gpu_reserve = cuteafd_loader::placement::reserve::gpu("deepseek_v41");
+        let preweight_used: Vec<u64> = modules
+            .iter()
+            .map(|m| arch_ctx + m.module_bytes() + gpu_reserve)
+            .collect();
+        let memory: Vec<(usize, usize)> = preweight_used
+            .iter()
+            .map(|&used| (rtx_total - usize::try_from(used).unwrap(), rtx_total))
+            .collect();
+
+        let plan_opts = PlanOptions {
+            vision: MediaMode::Spark(Some(0)),
+            audio: MediaMode::Off,
+            placement: ExpertPlacement::from_spark_ranks(6),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_128g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_128g),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                spark_rank_parts: cuteafd_loader::serving_capacity::spark_memory::serving_parts_for(6),
+                spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes_for(6),
+                host_cache_placement: HostCachePlacementMode::Auto,
+                engram_placement: EngramPlacementMode::Auto,
+                onboard: Some(OnboardSetting::Auto),
+                prefill_rows: u64::from(prefill_rows),
+                prefill_waves: u64::from(prefill_waves),
+                prefill_lanes: u64::from(prefill_waves),
+                decode_lanes,
+                decode_rows,
+                context_tokens: 262_144,
+                concurrency: u64::from(concurrency),
+                mimo_prefix_entries: prefix_entries as u64,
+                expert_usage: true,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(manifest),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut daemon_args = args(dir.path());
+        daemon_args.peers = spark_peers;
+        daemon_args.rtx_gpus = 2;
+        daemon_args.dspark = false;
+        daemon_args.prefill_batch_tokens = prefill_rows;
+        daemon_args.prefill_waves = prefill_waves;
+        daemon_args.prefill_reserve_rows = u32::from(prefill_waves) * prefill_rows;
+        daemon_args.decode_lanes = Some(decode_lanes);
+        daemon_args.decode_rows = DecodeRowsSetting::explicit(decode_rows);
+        daemon_args.concurrency = concurrency;
+        daemon_args.max_context_tokens = 262_144;
+        daemon_args.prefix.prefix_cache_entries = prefix_entries;
+        daemon_args.prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Auto;
+        daemon_args.prefix.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Auto;
+        daemon_args.engram_placement = crate::cli::EngramPlacementArg::Auto;
+        daemon_args.rtx_expert_layers = LocalLayers::Auto;
+        daemon_args.vision_peers = Some("10.55.0.1:19541".into());
+        daemon_args.mapped_scale_preload_gib = 0.0;
+
+        let plan_report = run_plan(dir.path(), &plan_opts)?;
+        let daemon = resolve_with_owners_for_host_with_catalog_policy(
+            &daemon_args,
+            &memory,
+            experts,
+            workspace,
+            &[0, 0],
+            1,
+            &target_owners.fixed,
+            &target_layout.ranks,
+            &[],
+            None,
+            &preweight_used,
+            host_128g,
+            SparkEngramCommitSelection::Policy,
+            Some(&catalog),
+        )?;
+
+        assert_eq!(plan_report.onboard_layers, Some(daemon.placement.onboard_layers));
+        assert!(daemon.placement.onboard_layers > 0);
+        assert_eq!(
+            plan_report.spark_leftover_bytes.as_deref(),
+            Some(daemon.spark_leftover_bytes.as_slice()),
+            "2x6 max-card defaults: spark_leftover_bytes must match byte-for-byte"
+        );
+        assert_eq!(
+            plan_report.spark_remote_arena_plan,
+            daemon.host.spark_remote_arena_plan,
+            "2x6 max-card defaults: spark_remote_arena_plan must match"
+        );
+        let planned = plan_report
+            .engram_placement
+            .as_ref()
+            .expect("2x6 plan must populate engram_placement");
+        assert_eq!(planned.resolved, ResolvedEngramPlacement::Spark);
+        assert_eq!(daemon.host.engram_decision.resolved, ResolvedEngramPlacement::Spark);
+        assert_eq!(planned.reason, daemon.host.engram_decision.reason);
+        assert_eq!(plan_report.host_ledger.as_ref(), Some(&daemon.host_ledger));
+        let warning = daemon
+            .host
+            .engram_unqualified_warning
+            .as_ref()
+            .expect("2x6 max-card auto must carry [UNQUALIFIED_WORK] warning");
+        assert_eq!(warning.cell, "2xRTX+6xSpark/fp8");
+        assert_eq!(plan_report.unqualified_work_warnings, vec![warning.clone()]);
         Ok(())
     }
 
@@ -4873,7 +5705,9 @@ mod admission_tests {
         use cuteafd_transport::remote_arena::control::test_fabric::{
             LoopbackSparkControlServer, MockControlFabric, SyntheticThpSystem,
         };
-        use cuteafd_transport::remote_arena::{SparkControlPeer, SparkRemoteArenaHost};
+        use cuteafd_transport::remote_arena::{
+            MockRemoteArenaBackend, SparkControlPeer, SparkRemoteArenaHost,
+        };
 
         let _telemetry_lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let dir = tempfile::tempdir()?;

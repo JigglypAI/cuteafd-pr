@@ -317,12 +317,14 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             spark_ranks,
         );
     let spark_engram_commit = policy_commit.as_ref();
+    let min_rtx_bytes = options.rtx_bytes.iter().copied().min().unwrap_or(0);
     let probe_host = admission::HostFacts::prepare_with_spark_plan(
         &checkpoint.config,
         &header_refs,
         prefill_shape,
         lanes,
         ranks,
+        min_rtx_bytes,
         spark_ranks,
         context,
         shape.concurrency,
@@ -401,6 +403,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         prefill_shape,
         lanes,
         ranks,
+        min_rtx_bytes,
         spark_ranks,
         context,
         shape.concurrency,
@@ -457,7 +460,8 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         planned_engram.status, planned_engram.requested, planned_engram.reason
     ));
     if let Some(warning) = &host_facts.engram_unqualified_warning {
-        notes.push(warning.clone());
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning.clone());
     }
     report.engram_placement = Some(planned_engram);
     report.spark_remote_arena_plan = host_facts.spark_remote_arena_plan.clone();

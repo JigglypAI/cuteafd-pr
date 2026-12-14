@@ -756,10 +756,14 @@ pub(crate) struct PlanArgs {
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
     pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
     /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
-    /// `auto` selects Spark RemoteArena Engram (`spark (pending live commit)`) on the qualified
-    /// `1xRTX + 4xSpark` FP8/StridedPLE cell when local preload leaves Engram bytes un-preloaded
-    /// and Spark leftovers fit (keeping unqualified topologies/encodings `local` with an explicit
-    /// reason); `spark` plans Spark RemoteArena Engram and refuses nonzero `--mapped-scale-preload-gib`.
+    /// `auto` is fit-driven across all Spark topologies (`SPARK_COUNT > 0`) with ABI-supported
+    /// 264 B/row FP8/StridedPLE Engram tables: it selects Spark RemoteArena Engram
+    /// (`spark (pending live commit)`) whenever local preload leaves Engram bytes un-preloaded,
+    /// `--engram-warm` is off, and Spark leftovers fit after `remote-arena/kv` (staying `local`
+    /// naturally when Spark RAM is insufficient or the encoding is ABI-unsupported). Verified
+    /// `1xRTX (96 GB) + 4xSpark` FP8/StridedPLE cells promote silently; unverified cells emit a
+    /// structured `[UNQUALIFIED_WORK]` warning. `spark` plans Spark RemoteArena Engram and refuses
+    /// `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub(crate) engram_placement: EngramPlacementArg,
     /// V4.1 opt-in background Engram page-cache warming (`ENGRAM_WARM=on`) for --layout parity.
@@ -2147,10 +2151,14 @@ pub(crate) struct NativeServeArgs {
     #[arg(long)]
     pub engram_warm: bool,
     /// V4.1 Engram table placement (`ENGRAM_PLACEMENT`): `auto`, `local`, or `spark` (default `auto`).
-    /// `auto` uses `spark` on the qualified `1xRTX + 4xSpark` FP8/StridedPLE cell when local preload
-    /// leaves Engram bytes un-preloaded, `--engram-warm` is off, and every Spark commits (keeping
-    /// unqualified topologies/encodings `local` with an explicit reason); `spark` refuses
-    /// `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
+    /// `auto` is fit-driven across all Spark topologies (`SPARK_COUNT > 0`) with ABI-supported
+    /// 264 B/row FP8/StridedPLE Engram tables: it uses `spark` whenever local preload leaves Engram
+    /// bytes un-preloaded, `--engram-warm` is off, Spark leftovers fit after `remote-arena/kv`, all
+    /// Spark peers share one coordinator RDMA endpoint, and every Spark commits (staying `local`
+    /// naturally when Spark RAM or RDMA routing is unavailable, or falling back to mapped-only
+    /// `local` if a Spark declines). Verified `1xRTX (96 GB) + 4xSpark` FP8/StridedPLE cells promote
+    /// silently; unverified cells emit a structured `[UNQUALIFIED_WORK]` warning on live attach.
+    /// `spark` refuses `--engram-warm` and nonzero `--mapped-scale-preload-gib`.
     #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
     pub engram_placement: EngramPlacementArg,
     /// Checked Spark vision replicas; omitted for local RTX fallback.

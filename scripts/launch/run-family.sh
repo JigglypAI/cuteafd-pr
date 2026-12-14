@@ -761,10 +761,14 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
-# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas on the
-# qualified 1x RTX + 4x Spark FP8/StridedPLE cell when local preload leaves Engram bytes
-# un-preloaded and every Spark commits (keeping unqualified cells local); spark refuses
-# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5, #570 PR 2).
+# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto is fit-driven across all Spark
+# topologies (SPARK_COUNT > 0) with ABI-supported 264 B/row FP8/StridedPLE Engram tables,
+# using Spark RemoteArenas whenever local preload leaves Engram bytes un-preloaded,
+# ENGRAM_WARM=off, Spark leftovers fit after remote-arena/kv, all Spark peers share one
+# coordinator RDMA endpoint, and every Spark commits (staying local on shortfall/ABI/routing
+# limits, or falling back to mapped-only local on Spark decline; verified 1x RTX 96 GB + 4x Spark
+# FP8/StridedPLE cells promote silently, unverified cells emit [UNQUALIFIED_WORK]). Explicit spark
+# refuses ENGRAM_WARM=on, SPARK_COUNT=0, and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #810).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||

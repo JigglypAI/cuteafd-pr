@@ -110,14 +110,15 @@ FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
     "inject_engram_refusal",
 )
 
-# Hardware-verified (rtx_count, spark_count, encoding) cells for default ENGRAM_PLACEMENT=auto.
-# Must stay in lockstep with `VERIFIED_AUTO_ENGRAM_CELLS` in
-# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs`.
-# Other feasible Spark topologies/cells still promote under ENGRAM_PLACEMENT=auto when Spark RAM
-# fits after remote-arena/kv and emit a structured `[UNQUALIFIED_WORK]` warning (Item #810).
-VERIFIED_AUTO_ENGRAM_CELLS: tuple[tuple[int, int, str], ...] = (
-    (1, 4, "fp8"),
-    (1, 4, "strided-ple"),
+# Hardware-verified (rtx_count, spark_count, encoding, card_class) cells for default
+# ENGRAM_PLACEMENT=auto. Must stay in lockstep with `VERIFIED_AUTO_ENGRAM_CELLS` in
+# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs` (enforced by
+# `test_verified_auto_engram_cells_match_rust_constant` in `test_remote_arena_qual.py`).
+# Other feasible Spark topologies/card classes/cells still promote under ENGRAM_PLACEMENT=auto
+# when Spark RAM fits after remote-arena/kv and emit a structured `[UNQUALIFIED_WORK]` warning.
+VERIFIED_AUTO_ENGRAM_CELLS: tuple[tuple[int, int, str, str], ...] = (
+    (1, 4, "fp8", "96gb"),
+    (1, 4, "strided-ple", "96gb"),
 )
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
@@ -1102,17 +1103,23 @@ def expected_v41_engram_bytes_per_rank(spark_count: int, encoding: str = "fp8") 
     return ((max_load + REMOTE_ARENA_THP_BYTES - 1) // REMOTE_ARENA_THP_BYTES) * REMOTE_ARENA_THP_BYTES
 
 
-def build_topology_summary(topology: ClusterTopology, *, encoding: str = "fp8") -> dict[str, Any]:
+def build_topology_summary(
+    topology: ClusterTopology,
+    *,
+    encoding: str = "fp8",
+    rtx_card_class: str = "96gb",
+) -> dict[str, Any]:
     """Summarizes topology label, fit-driven auto eligibility, verification state, and Engram sizing."""
     rtx_count = len(topology.coordinator_gpus)
     spark_count = topology.spark_count
     label = f"{rtx_count}xRTX+{spark_count}xSpark"
     eligible = spark_count > 0 and encoding in VALID_ENGRAM_ENCODINGS
-    verified = (rtx_count, spark_count, encoding) in VERIFIED_AUTO_ENGRAM_CELLS
+    verified = (rtx_count, spark_count, encoding, rtx_card_class) in VERIFIED_AUTO_ENGRAM_CELLS
     per_rank = expected_v41_engram_bytes_per_rank(spark_count, encoding) if spark_count > 0 else None
     return {
         "label": label,
         "rtx_count": rtx_count,
+        "rtx_card_class": rtx_card_class,
         "spark_count": spark_count,
         "encoding": encoding,
         "eligible_for_engram_auto": eligible,

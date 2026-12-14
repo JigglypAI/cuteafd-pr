@@ -383,6 +383,9 @@ fn resolve_live_spark_engram_outcome<
                 pool.host.spark_engram_active,
                 "Spark worker admission attached Remote Engram session while admission kept Engram local"
             );
+            if let Some(warning) = &pool.host.engram_unqualified_warning {
+                warning.emit();
+            }
             admission::publish_engram_placement(&pool.host.engram_decision);
             Ok(Some(session))
         }

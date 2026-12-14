@@ -12,6 +12,41 @@ pub const UNQUALIFIED_WORK_TARGET: &str = "cuteafd::unqualified_work";
 /// Structured marker field and log prefix for bot grepping (`[UNQUALIFIED_WORK]`).
 pub const UNQUALIFIED_WORK_MARKER: &str = "UNQUALIFIED_WORK";
 
+/// Structured `[UNQUALIFIED_WORK]` warning payload carried on admission and plan results so
+/// callers emit the tracing event only after the selected placement is finalized (never during
+/// speculative candidate evaluation loops or before live Spark commit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnqualifiedWorkWarning {
+    pub area: &'static str,
+    pub family: &'static str,
+    pub cell: String,
+    pub detail: &'static str,
+}
+
+impl UnqualifiedWorkWarning {
+    pub fn new(
+        area: &'static str,
+        family: &'static str,
+        cell: impl Into<String>,
+        detail: &'static str,
+    ) -> Self {
+        Self {
+            area,
+            family,
+            cell: cell.into(),
+            detail,
+        }
+    }
+
+    pub fn format(&self) -> String {
+        format_unqualified_work(self.area, self.family, &self.cell, self.detail)
+    }
+
+    pub fn emit(&self) {
+        warn_unqualified_work(self.area, self.family, &self.cell, self.detail);
+    }
+}
+
 /// Formats a canonical bot-detectable `[UNQUALIFIED_WORK]` string so `PlanReport` notes/hints,
 /// JSON fields, and tests share the exact log prefix without duplication.
 pub fn format_unqualified_work(area: &str, family: &str, cell: &str, detail: &str) -> String {
@@ -134,5 +169,23 @@ mod tests {
             Some(expected_msg.as_str())
         );
         assert!(expected_msg.starts_with("[UNQUALIFIED_WORK] "));
+        drop(captured);
+
+        let warning = UnqualifiedWorkWarning::new(
+            "engram_placement",
+            "deepseek_v41",
+            "2xRTX+6xSpark/fp8",
+            "ENGRAM_PLACEMENT=auto promoted to Spark on an unverified topology/cell; hardware verification pending",
+        );
+        assert_eq!(warning.format(), expected_msg);
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&events)), || {
+            tracing::callsite::rebuild_interest_cache();
+            warning.emit();
+        });
+        let captured = events.lock().expect("capture lock");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].fields, captured[0].fields);
+        assert_eq!(captured[1].target, UNQUALIFIED_WORK_TARGET);
+        assert_eq!(captured[1].level, Some(Level::WARN));
     }
 }
