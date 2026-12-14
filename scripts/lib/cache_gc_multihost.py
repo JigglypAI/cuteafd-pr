@@ -987,9 +987,9 @@ def load_peerswarm_liveness(
             if not path_or_cmd:
                 return
             if is_path:
-                m = _BUILDS_TASK_PATH_RE.search(path_or_cmd)
-                if m and m.group(1) not in host_agent.PROTECTED_BUILD_STORES and not m.group(1).startswith('wip-'):
-                    task_name = m.group(1)
+                matches = _BUILDS_TASK_PATH_RE.findall(path_or_cmd)
+                task_name = matches[-1] if matches else ''
+                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
                     tb = liveness.job_task_attribution.setdefault(task_name, {'item_ids': set(), 'owners': set()})
                     tb['item_ids'].add(item_id_val)
                     if peer_val:
@@ -2097,8 +2097,10 @@ def _build_superseded_and_source_payload(
             if tname := str(data.get('task') or '').strip():
                 _add_attr(task_attr, tname, item_id, owners)
             for pkey in (pk for ws in wd_sets for pk in ws):
-                if (m := _BUILDS_TASK_PATH_RE.search(pkey)) and m.group(1) not in host_agent.PROTECTED_BUILD_STORES and not m.group(1).startswith('wip-'):
-                    _add_attr(task_attr, m.group(1), item_id, owners)
+                matches = _BUILDS_TASK_PATH_RE.findall(pkey)
+                task_name = matches[-1] if matches else ''
+                if task_name and task_name not in host_agent.PROTECTED_BUILD_STORES and not task_name.startswith('wip-'):
+                    _add_attr(task_attr, task_name, item_id, owners)
                     _add_attr(path_attr, pkey, item_id, owners)
         parsed_sb = _parse_superseded_by(data.get('superseded_by'), inst)
         if parsed_sb is None:
