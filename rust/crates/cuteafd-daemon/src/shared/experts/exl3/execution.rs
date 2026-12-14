@@ -1614,8 +1614,8 @@ impl<'a> Exl3Execution<'a> {
             }
             let mut accum_shift = None;
             if let Some(contract) = &fitq_ws_a8 {
-                if contract.one_suh() {
-                    weight.fitq_ws_a8_shared_suh(library, meta.hidden)?;
+                if let Some(shared) = contract.suh_check() {
+                    weight.fitq_ws_a8_one_suh(library, meta.hidden, shared)?;
                 }
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 accum_shift = Some(super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,

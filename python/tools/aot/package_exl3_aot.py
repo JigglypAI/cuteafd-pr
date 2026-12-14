@@ -1087,7 +1087,7 @@ def fitq_ws_a8_options(role: str, options: dict, *, geometry: str | None = None,
     """
     a8 = {**options, 'activations': 'a8'}
     if (role == 'coordinator' and (geometry, width) in FITQ_WS_A8_RTX_BROADCAST
-            and tuple(bits) == (4, 6) and capacity >= 1024):
+            and tuple(sorted(bits)) == (4, 6) and capacity >= 1024):
         a8.update(broadcast_suh=True, ws_dynamic_tiles=True)
     if role == 'spark' and _pinned_sparkinfer_module().supports_routed_fitq_ws_a8_shared_rotation():
         a8.update(shared_fc1_rotation=True, ws_dynamic_tiles=True)
