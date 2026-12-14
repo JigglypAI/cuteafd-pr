@@ -45,7 +45,56 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   `[2, 8, 14, 20]`.
 - Engram memory-mapped embedding tables gate layers 1 and 14, read through
   the shared `MappedTable` path (page cache, bounded prefetch, pinned
-  upload ring).
+  upload ring) or via one-sided RDMA `REMOTE_READ` from Spark
+  `remote-arena/engram` 2 MiB THP arenas (`ENGRAM_PLACEMENT`). On the
+  qualified `1× RTX + 4× Spark` FP8 / StridedPLE cell (`47.209 GiB/Spark`),
+  `ENGRAM_PLACEMENT=auto` promotes to Spark offload when tables are not
+  fully preloaded locally, `ENGRAM_WARM=off`, and Spark leftovers fit after
+  `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark` always reserves KV first);
+  if a Spark declines during startup, every sibling unmaps cleanly and
+  serving falls back to mapped-only local (`preloaded_bytes=0`). Spark
+  arenas populate via single-pass contiguous SparkNest bulk push on
+  SparkNest checkpoints (`PairedBlocks` with 16-core in-place interleave in
+  `~0.72–0.77 s`/Spark on paired FP8, cutting cold start from `173.0 s` to
+  `99.5–116.4 s` vs `58.0–63.2 s` local; zero-interleave `Interleaved` on
+  `StridedPLE` at `75.9 s` total / `12.5 s` push at `16.2 GB/s` aggregate)
+  and via Spark-local parallel mount reads (`158.8 s` total cold start on
+  local copies, including `32.2–51.9 s` THP fault-in under page-cache
+  pressure and `9.8–10.7 s` read+interleave at `19.0 GB/s` aggregate with
+  warmed local copies, fail-closed by missing shard path) on local/NFS
+  checkpoints. Unqualified topologies
+  (`2× RTX + 4× Spark`, `6× Spark`, `3× Spark`, `0× Spark`) and encodings
+  (`NVFP4`, `EXL3`) remain `local` under `auto` with an explicit reason;
+  Cell 1 qualification receipts are on 96 GB RTX PRO 6000 cards (on 32 GB
+  cards such as RTX 5090, `auto` only promotes when Spark leftovers fit
+  after vision/experts/KV). Sealed Cell 1 (`1× RTX PRO 6000 96 GB +
+  4× Spark`, `DeepSeek-V4.1-Flash-1017`, FP8, `SparkNestPush` and
+  `SparkLocalMount`) RFC `#425` qualification results: G2 exactness/fidelity
+  `KL delta = 0.0` (`14/14` greedy byte-exact across varied 8K/parity prompts
+  and `10/10` across `local`, `SparkNestPush`, and `SparkLocalMount`, `10/10`
+  `spec_lossless_set`, `cache_exact` PASS, `other_bytes = 0`); G3 decode C1
+  `1.015×` geomean (95% CI `[1.006×, 1.025×]`), C8 `1.046×` geomean (`1.030×`
+  paired median), C16 `1.009×` geomean (`1.020×` paired median) with zero
+  steady-state graph captures and zero thermal confounds; G3 varied-text 8K
+  prefill matched pairs (`~240–249K` uncached Engram rows/prompt, `66–69%`
+  cache miss rate served 100% via Spark RDMA with `0` local file misses)
+  measured `0.996×` paired median / `1.012×` geomean at C1 (`8` exact-8192
+  prompts, `0/0` captures, `14/14` byte-exact, look-ahead `172.5` vs
+  `381.4 ms`) and `1.131×` sustained (`1.068×` paired median / `1.089×`
+  geomean) at C3 (`12` exact-8192 prompts, `0/0` captures, Engram prefill
+  stall `-40.8%` from `3,134.3` to `1,856.0 ms`, `gather_ns` `-34.9%`; both
+  8K pairs and prior `w75` 3-pair `0.973×` geomean / `0.968×` paired median
+  incurred floating-budget `sw_power_cap` with `0.0 s` thermal slowdown / hw
+  brake), and 32K `0.987×` geomean / `0.977×` paired median (`w56` `0.992×`
+  geomean / `0.978×` paired median); G4 interference
+  `1.338 µs/rank` decode RDMA READ (`≤ 50 µs` budget), `-0.30%` Spark CPU
+  delta (`< 2%` budget), `-8.11%` MoE TPOT p99 (`38.19` vs `41.56 ms`,
+  `≤ +5%` budget); G5(a) mid-burst Spark kill `drain_ms = 5.25–5.36 ms`
+  (`≤ 500 ms`), `0` hung requests, `0` HTTP 500s, `/health` HTTP 503;
+  G5(b) real Spark memory refusal `4/4` transitions PASS (selected Spark ->
+  genuine headroom decline -> siblings released `0 B` -> mapped-only local
+  fallback `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
+  `other_bytes = 0` active and post-fallback.
 - Routed experts run on 2, 3, 4 or 6 Spark ranks over `expertd-native`
   (MXFP4, EXL3 K2–K4, or ModelOpt NVFP4); mHC hyper-connections mix the
   coordinator residual stream.
@@ -96,6 +145,7 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | Setting | Default | Scope |
 | --- | --- | --- |
 | `DECODE_LANES` | `1` on 1× RTX; `2` on 2× RTX (`1` at `CONCURRENCY=1`) | Independent decode lanes at `DECODE_ROWS=64`. Explicit `1` or `2` overrides the layout default; plan, admission and lane-scaled graph reserve follow the resolved count ([#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474)). |
+| `ENGRAM_PLACEMENT` | `auto` (`spark` on qualified `1× RTX + 4× Spark` FP8 / StridedPLE when un-preloaded and Spark leftovers fit; `local` elsewhere) | Engram table placement (`auto`, `local`, `spark`). `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark`) is reserved before `remote-arena/engram`. `auto` suppresses `MAPPED_SCALE_PRELOAD_GIB` to `0` on Spark offload and falls back cleanly to mapped-only `local` (`preloaded_bytes=0`) after confirmed all-rank cleanup on startup decline; explicit `spark` refuses `ENGRAM_WARM=on`, `SPARK_COUNT=0`, and nonzero `MAPPED_SCALE_PRELOAD_GIB`. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
 
 ## Known limits

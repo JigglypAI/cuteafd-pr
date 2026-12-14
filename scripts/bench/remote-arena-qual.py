@@ -2,7 +2,7 @@
 """Real-model hardware qualification harness for RemoteArena (G2-G6, #407 / #570 / RFC #425 R2).
 
 Qualifies live serving of Remote Engram (`ENGRAM_PLACEMENT=spark|auto`, SparkNest host-push and
-coordinator RDMA_WRITE fallback across FP8 and StridedPLE on qualified 1x/2x RTX + 4x Spark
+Spark-local parallel mount read across FP8 and StridedPLE on qualified 1x/2x RTX + 4x Spark
 topologies) and Spark HostCache (`HOST_CACHE_PLACEMENT=spark`, GPUDirect dma-buf spill & exact
 prefix restore), plus:
   - G2 (`g2-fidelity`): Standard-tier fidelity `verdict()` (KL == 0 vs local), `spec_lossless_set`,
@@ -14,7 +14,7 @@ prefix restore), plus:
     latency, `< 2%` Spark CPU delta, `<= 5%` MoE TPOT p99 regression, `/v1/thermal` snapshots).
   - G5 (`g5-fault`): (a) mid-burst Spark kill (`#408` drain `<= 500 ms` + local `MappedTable`
     failover + zero hung requests); (b) real Spark memory-occupancy refusal under
-    `ENGRAM_PLACEMENT=auto` (`CUTEAFD_WIP_CARGO_FEATURES=dev-engram-auto-candidate`, ZERO test-only
+    `ENGRAM_PLACEMENT=auto` (default build on qualified Cell 1, ZERO test-only
     refusal hooks) with strict 4-transition `#1715` receipt verification.
   - G6 (`g6-accounting`): Exact coordinator GPU/host + Spark `other_bytes == 0`, zero retained
     Engram bytes after shutdown/fallback, and `RemoteArenaTelemetryGuard` owner reconciliation.
@@ -89,7 +89,7 @@ STAGE_ALIASES: dict[str, tuple[str, ...]] = {
     "engram-qual": ENGRAM_QUAL_STAGES,
     "full": VALID_STAGES,
 }
-VALID_ENGRAM_FILLS: tuple[str, ...] = ("sparknest", "rdma", "both")
+VALID_ENGRAM_FILLS: tuple[str, ...] = ("sparknest", "mount", "both")
 VALID_ENGRAM_ENCODINGS: tuple[str, ...] = ("fp8", "strided-ple")
 VALID_PLACEMENT_MODES: tuple[str, ...] = ("auto", "local", "spark")
 G3_PERF_ATOMIC_MODES: tuple[str, ...] = ("ab-8k", "aa-32k", "ab-32k", "decode")
@@ -97,7 +97,6 @@ VALID_G3_PERF_MODES: tuple[str, ...] = (*G3_PERF_ATOMIC_MODES, "all")
 VALID_G3_PAIR_ORDERS: tuple[str, ...] = ("abba", "alternating")
 VALID_G5_SUBTESTS: tuple[str, ...] = ("kill", "memory-refusal", "both")
 
-DEV_ENGRAM_AUTO_CANDIDATE_FEATURE = "dev-engram-auto-candidate"
 WIP_CARGO_FEATURE_RE = re.compile(r"^(?:jemalloc|dev-[a-z0-9-]+)$")
 
 # Forbidden test-only refusal hooks / fault-injection switches that MUST NEVER be used for G5(b).
@@ -111,10 +110,11 @@ FORBIDDEN_SYNTHETIC_REFUSAL_HOOKS: tuple[str, ...] = (
     "inject_engram_refusal",
 )
 
-# Qualified (rtx_count, spark_count) cells for Item #570 RFC #425 G2-G6 qualification.
+# Promoted (rtx_count, spark_count) cells for default ENGRAM_PLACEMENT=auto (Item #570 PR 2).
+# Must stay in lockstep with `QUALIFIED_AUTO_ENGRAM_TOPOLOGIES` in
+# `rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/admission.rs`.
 QUALIFIED_ENGRAM_TOPOLOGIES: tuple[tuple[int, int], ...] = (
     (1, 4),
-    (2, 4),
 )
 
 OWNER_REMOTE_ARENA_ENGRAM = "remote-arena/engram"
@@ -478,7 +478,7 @@ class ArmSpec:
     launch_env: dict[str, str]
     expected_spark_owners: list[str]
     fallback_cleanup_commands: list[list[str]] = field(default_factory=list)
-    rdma_hf_home_note: str | None = None
+    mount_hf_home_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1788,8 +1788,6 @@ def build_qual_plan(
         getattr(args, "wip_cargo_features", None),
         forbid_fault_hooks=forbid_fault_hooks,
     )
-    if candidate_auto and wip_cargo_features is None:
-        wip_cargo_features = DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
 
     g2_max_kl_delta = float(getattr(args, "g2_max_kl_delta", 0.0))
     if not math.isfinite(g2_max_kl_delta) or g2_max_kl_delta < 0.0:
@@ -1882,7 +1880,7 @@ def build_qual_plan(
         {"CUTEAFD_WIP_CARGO_FEATURES": wip_cargo_features} if wip_cargo_features else {}
     )
     candidate_engram_mode = "auto" if candidate_auto else "spark"
-    engram_fill_modes = ["sparknest", "rdma"] if args.engram_fill == "both" else [args.engram_fill]
+    engram_fill_modes = ["sparknest", "mount"] if args.engram_fill == "both" else [args.engram_fill]
     interleave = not args.no_interleave
     explicit_override = (args.instance is not None) or (args.hosts is not None)
 
@@ -1926,15 +1924,15 @@ def build_qual_plan(
             candidates: list[ArmSpec] = []
             for fill_mode in engram_fill_modes:
                 cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
-                rdma_note: str | None = None
-                if fill_mode == "rdma":
-                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-                    if args.rdma_hf_home:
-                        cand_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+                mount_note: str | None = None
+                if fill_mode == "mount":
+                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+                    if args.mount_hf_home:
+                        cand_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
                     else:
-                        rdma_note = (
-                            "CUTEAFD_SPARKNEST_RUN_DIR disabled; supply --rdma-hf-home pointing at a "
-                            "non-SparkNest checkpoint mirror on real hardware to guarantee CoordinatorRdmaWrite"
+                        mount_note = (
+                            "CUTEAFD_SPARKNEST_RUN_DIR disabled; supply --mount-hf-home pointing at a "
+                            "non-SparkNest checkpoint mirror on real hardware to guarantee SparkLocalMount"
                         )
                 cand_cmd, cand_stop, cand_env, cand_fb = _make_launch_and_stop(
                     repo_root=repo_root,
@@ -1967,7 +1965,7 @@ def build_qual_plan(
                         launch_env=cand_env,
                         expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
                         fallback_cleanup_commands=cand_fb,
-                        rdma_hf_home_note=rdma_note,
+                        mount_hf_home_note=mount_note,
                     )
                 )
             if interleave and pair_idx % 2 == 1:
@@ -2184,15 +2182,15 @@ def build_qual_plan(
             fid_cands: list[ArmSpec] = []
             for fill_mode in engram_fill_modes:
                 cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
-                rdma_note = None
-                if fill_mode == "rdma":
-                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-                    if args.rdma_hf_home:
-                        cand_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+                mount_note = None
+                if fill_mode == "mount":
+                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+                    if args.mount_hf_home:
+                        cand_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
                     else:
-                        rdma_note = (
-                            "CUTEAFD_SPARKNEST_RUN_DIR disabled; supply --rdma-hf-home pointing at a "
-                            "non-SparkNest checkpoint mirror on real hardware to guarantee CoordinatorRdmaWrite"
+                        mount_note = (
+                            "CUTEAFD_SPARKNEST_RUN_DIR disabled; supply --mount-hf-home pointing at a "
+                            "non-SparkNest checkpoint mirror on real hardware to guarantee SparkLocalMount"
                         )
                 cand_cmd, cand_stop, cand_env, cand_fb = _make_launch_and_stop(
                     repo_root=repo_root,
@@ -2226,7 +2224,7 @@ def build_qual_plan(
                         launch_env=cand_env,
                         expected_spark_owners=[OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION],
                         fallback_cleanup_commands=cand_fb,
-                        rdma_hf_home_note=rdma_note,
+                        mount_hf_home_note=mount_note,
                     )
                 )
             if interleave and pair_idx % 2 == 1:
@@ -2266,10 +2264,10 @@ def build_qual_plan(
                     explicit_instance_or_hosts=explicit_override,
                 )
                 cand_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": pseed}
-                if primary_fill == "rdma":
-                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-                    if args.rdma_hf_home:
-                        cand_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+                if primary_fill == "mount":
+                    cand_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+                    if args.mount_hf_home:
+                        cand_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
                 cand_cmd, cand_stop, cand_env, cand_fb = _make_launch_and_stop(
                     repo_root=repo_root,
                     config_path=str(config_path),
@@ -2397,10 +2395,10 @@ def build_qual_plan(
         g4_seed = f"{nonce_seed}-g4-interference"
         pair_seeds["g4-interference"] = [g4_seed]
         g4_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g4_seed}
-        if primary_fill == "rdma":
-            g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-            if args.rdma_hf_home:
-                g4_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+        if primary_fill == "mount":
+            g4_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+            if args.mount_hf_home:
+                g4_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
         g4_base_cmd, g4_base_stop, g4_base_env, g4_base_fb = _make_launch_and_stop(
             repo_root=repo_root,
             config_path=str(config_path),
@@ -2493,10 +2491,10 @@ def build_qual_plan(
         g5a_plan: dict[str, Any] | None = None
         if g5_subtests in ("kill", "both"):
             g5a_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": f"{g5_seed}-g5a"}
-            if primary_fill == "rdma":
-                g5a_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-                if args.rdma_hf_home:
-                    g5a_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+            if primary_fill == "mount":
+                g5a_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+                if args.mount_hf_home:
+                    g5a_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
             g5a_cmd, g5a_stop, g5a_env, g5a_fb = _make_launch_and_stop(
                 repo_root=repo_root,
                 config_path=str(config_path),
@@ -2541,13 +2539,9 @@ def build_qual_plan(
 
         g5b_plan: dict[str, Any] | None = None
         if g5_subtests in ("memory-refusal", "both"):
-            # G5(b) ALWAYS wires the executable default-off dev candidate Cargo feature and NEVER uses synthetic hooks.
-            g5b_features = wip_cargo_features or DEV_ENGRAM_AUTO_CANDIDATE_FEATURE
-            feat_tokens = [t.strip() for t in g5b_features.split(",") if t.strip()]
-            if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
-                feat_tokens.append(DEV_ENGRAM_AUTO_CANDIDATE_FEATURE)
-            g5b_features_csv = validate_wip_cargo_features(",".join(feat_tokens), forbid_fault_hooks=True)
-            assert g5b_features_csv is not None
+            # G5(b) runs ENGRAM_PLACEMENT=auto on the default build (plus any optional non-fault
+            # --wip-cargo-features) and NEVER uses synthetic refusal hooks.
+            g5b_features_csv = validate_wip_cargo_features(wip_cargo_features, forbid_fault_hooks=True)
             occ_launch, occ_cleanup, occ_pid_file = build_spark_memory_occupier_commands(
                 host=target_spark,
                 session_id=session_id,
@@ -2556,15 +2550,16 @@ def build_qual_plan(
                 ttl_s=g5_occupy_ttl_s,
                 worker_container=target_worker_container,
             )
-            g5b_extra = {
+            g5b_extra: dict[str, str] = {
                 **rdma_env,
                 "CUTEAFD_BENCH_NONCE_SEED": f"{g5_seed}-g5b",
-                "CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv,
             }
-            if primary_fill == "rdma":
-                g5b_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-                if args.rdma_hf_home:
-                    g5b_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+            if g5b_features_csv:
+                g5b_extra["CUTEAFD_WIP_CARGO_FEATURES"] = g5b_features_csv
+            if primary_fill == "mount":
+                g5b_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+                if args.mount_hf_home:
+                    g5b_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
             g5b_cmd, g5b_stop, g5b_env, g5b_fb = _make_launch_and_stop(
                 repo_root=repo_root,
                 config_path=str(config_path),
@@ -2601,7 +2596,7 @@ def build_qual_plan(
                 "arm": asdict(g5b_arm),
                 "wip_cargo_features": g5b_features_csv,
                 "wip_build_command": [str(repo_root / "wip.sh"), "--slot", args.wip, "--role", "both"],
-                "wip_build_env": {"CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv},
+                "wip_build_env": ({"CUTEAFD_WIP_CARGO_FEATURES": g5b_features_csv} if g5b_features_csv else {}),
                 "synthetic_refusal_hooks_allowed": False,
                 "target_spark_host": target_spark,
                 "target_spark_rank": target_rank,
@@ -2652,10 +2647,10 @@ def build_qual_plan(
         g6_seed = f"{nonce_seed}-g6-accounting"
         pair_seeds["g6-accounting"] = [g6_seed]
         g6_spark_extra = {**rdma_env, **candidate_feature_env, "CUTEAFD_BENCH_NONCE_SEED": g6_seed}
-        if primary_fill == "rdma":
-            g6_spark_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-rdma-fill"
-            if args.rdma_hf_home:
-                g6_spark_extra["HF_HOME"] = str(Path(args.rdma_hf_home).expanduser())
+        if primary_fill == "mount":
+            g6_spark_extra["CUTEAFD_SPARKNEST_RUN_DIR"] = "/nonexistent/remote-arena-local-mount"
+            if args.mount_hf_home:
+                g6_spark_extra["HF_HOME"] = str(Path(args.mount_hf_home).expanduser())
         s_cmd, s_stop, s_env, s_fb = _make_launch_and_stop(
             repo_root=repo_root,
             config_path=str(config_path),
@@ -5446,17 +5441,11 @@ def verify_g5b_real_memory_refusal_receipt(
     if hooks_found:
         violations.append(f"forbidden synthetic refusal hook detected: {hooks_found}")
 
-    # Pre-check B: ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate feature + real occupier ran & cleaned up.
+    # Pre-check B: ENGRAM_PLACEMENT=auto + real occupier ran & cleaned up (works on default builds
+    # after PR 2 promotion as well as historical sealed `dev-engram-auto-candidate` receipts).
     req_mode = str(receipt.get("engram_placement_requested") or "").lower()
     if req_mode != "auto":
         violations.append(f"G5(b) must run ENGRAM_PLACEMENT=auto, got {req_mode!r}")
-
-    feat_str = str(receipt.get("wip_cargo_features") or "")
-    feat_tokens = {tok.strip() for tok in feat_str.split(",") if tok.strip()}
-    if DEV_ENGRAM_AUTO_CANDIDATE_FEATURE not in feat_tokens:
-        violations.append(
-            f"G5(b) requires `{DEV_ENGRAM_AUTO_CANDIDATE_FEATURE}` in wip_cargo_features, got {feat_str!r}"
-        )
 
     occ = receipt.get("occupier")
     if not isinstance(occ, Mapping):
@@ -7215,7 +7204,7 @@ def _arm_from_dict(raw: Mapping[str, Any]) -> ArmSpec:
         launch_env={str(k): str(v) for k, v in (raw.get("launch_env") or {}).items()},
         expected_spark_owners=[str(x) for x in (raw.get("expected_spark_owners") or [])],
         fallback_cleanup_commands=[[str(y) for y in cmd] for cmd in (raw.get("fallback_cleanup_commands") or [])],
-        rdma_hf_home_note=raw.get("rdma_hf_home_note"),
+        mount_hf_home_note=raw.get("mount_hf_home_note"),
     )
 
 
@@ -10323,7 +10312,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--engram-fill",
         default="sparknest",
         choices=VALID_ENGRAM_FILLS,
-        help="Remote Engram fill mode(s): sparknest (SparkNestPush), rdma (CoordinatorRdmaWrite), or both (default: sparknest)",
+        help="Remote Engram load mode(s): sparknest (SparkNestPush), mount (SparkLocalMount), or both (default: sparknest)",
     )
     parser.add_argument(
         "--engram-encoding",
@@ -10334,12 +10323,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wip-cargo-features",
         default=None,
-        help="Optional CUTEAFD_WIP_CARGO_FEATURES forwarded to candidate runs (e.g. dev-engram-auto-candidate)",
+        help="Optional CUTEAFD_WIP_CARGO_FEATURES forwarded to candidate runs (e.g. jemalloc)",
     )
     parser.add_argument(
         "--candidate-auto",
         action="store_true",
-        help="Launch G2/G3/G4/G6 candidate arms with ENGRAM_PLACEMENT=auto + dev-engram-auto-candidate instead of explicit spark",
+        help="Launch G2/G3/G4/G6 candidate arms with ENGRAM_PLACEMENT=auto instead of explicit spark",
     )
     parser.add_argument(
         "--g2-max-kl-delta",
@@ -10463,9 +10452,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Spark RemoteArena per-rank census tolerance in MiB for g6-accounting (default: 16.0)",
     )
     parser.add_argument(
-        "--rdma-hf-home",
+        "--mount-hf-home",
         default=None,
-        help="Optional non-SparkNest HF_HOME directory for --engram-fill rdma|both (CoordinatorRdmaWrite path)",
+        help="Optional non-SparkNest HF_HOME directory for --engram-fill mount|both (SparkLocalMount path)",
     )
     parser.add_argument(
         "--nonce-seed",
