@@ -414,9 +414,17 @@ def test_ergo_static_trellis_actual_aot_declarations(monkeypatch):
         kernels = [line.split()[-1] for line in subprocess.check_output(
             ["nm", "-a", str(obj)], text=True).splitlines()
             if " kernels_kernel_cutlass_" in line]
-        assert len(kernels) == 1, (name, kernels)
-        if name.endswith("_static"):
-            assert kernels[0].startswith("kernels_kernel_cutlass_multiply_prefill_")
+        # Static products use one prefill kernel. Each exported H128 transform
+        # contains both the ordinary and wide schedules for the same shape.
+        expected = {
+            "trellis_linear_static": ["multiply_prefill"],
+            "trellis_input": ["kernel", "kernel_wide"],
+            "trellis_output": ["kernel", "kernel_wide"],
+        }[entry["op"]]
+        assert name.endswith("_static") == (entry["op"] == "trellis_linear_static")
+        assert len(kernels) == len(expected), (name, kernels)
+        for symbol, variant in zip(sorted(kernels), expected, strict=True):
+            assert symbol.startswith(f"kernels_kernel_cutlass_{variant}_b12x"), (name, symbol)
 
 
 
