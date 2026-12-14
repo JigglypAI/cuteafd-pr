@@ -415,15 +415,13 @@ def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle
     assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
 
 
-@pytest.mark.parametrize("name,bits,code", [("fitq", 2, "fitq_q3k2"), ("fitq", 3, "fitq_q3k3"),
-                                             ("fitq", 2.5, "fitq_t2p5"), ("fitqq2", 2, "fitq_q2k2"),
-                                             ("fitqq2", 3, "fitq_q2k3")])
-def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(name, bits, code):
+@pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3"), (2.5, "fitq_t2p5")])
+def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(bits, code):
     """The FITQ Q codes share the t2 / t3 tile widths (#796): the engine oracle decodes the code
-    the codebook writes at that width (FITQp's Q3, the fitqq2 codebook's Q2), bit for bit with the
-    pinned fork's decode, never the SyAv code a width lookup would pick."""
+    FITQp writes at that width (Q3), bit for bit with the pinned fork's decode, never the SyAv
+    code a width lookup would pick."""
     import numpy as np
-    codebook = encode.fork.codebook(name)
+    codebook = encode.fork.codebook("fitq")
     reference = verify.engine_reference(codebook)
     assert type(reference).__name__ == "FitqReference" and reference.code(bits).name == code
     raw = np.random.default_rng(int(10 * bits)).integers(0, 256, int(8 * 32 * bits), dtype=np.uint8).tobytes()

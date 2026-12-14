@@ -485,22 +485,55 @@ def test_fork_codec_passes_a_shared_input_scale_vector_only_to_fitq(monkeypatch)
         mul1.encode_many(items, 4, "cpu", input_scales=vector)
 
 
-def test_expert_input_scales_are_the_forks_scales_over_every_expert_of_a_stage():
-    """Streamed per expert and part, the stage vectors equal the fork's input scales over all of the stage's
-    projections at once (gate and up together, down on its own)."""
+def test_expert_input_scales_share_gate_and_up_only():
+    """Streamed per expert and part, the gate / up vector equals the fork's input scales over every expert's gate
+    and up projections at once. Down is not a shared stage (Ask #264): each expert takes its own."""
     fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
     g = torch.Generator().manual_seed(5)
     experts = [dict(gate=torch.randn(24, 64, generator=g), up=torch.randn(24, 64, generator=g) * 2,
                     down=torch.randn(64, 24, generator=g)) for _ in range(3)]
-    stages = (("gate", "up"), ("down",))
-    vectors = encode.expert_input_scales((stage, weights[part]) for weights in experts
-                                         for stage, parts in enumerate(stages) for part in parts)
-    assert sorted(vectors) == [0, 1]
-    first = fitq.input_scales([weights[part].T for weights in experts for part in stages[0]])
-    second = fitq.input_scales([weights["down"].T for weights in experts])
+    assert encode.SHARED_SCALE_STAGES == (0,)
+    vectors = encode.expert_input_scales((0, weights[part]) for weights in experts for part in ("gate", "up"))
+    assert sorted(vectors) == [0]
+    first = fitq.input_scales([weights[part].T for weights in experts for part in ("gate", "up")])
     torch.testing.assert_close(vectors[0], first, rtol=1e-6, atol=0)
-    torch.testing.assert_close(vectors[1], second, rtol=1e-6, atol=0)
-    assert vectors[0].shape == (64,) and vectors[1].shape == (24,) and vectors[0].dtype == torch.float32
+    assert vectors[0].shape == (64,) and vectors[0].dtype == torch.float32
+    with pytest.raises(ValueError, match="each expert's own input scales"):
+        encode.expert_input_scales([(1, experts[0]["down"])])
+
+
+def test_each_routed_down_projection_stores_its_own_input_scales():
+    """Ask #264: the down stage reaches the fork with no shared vector (as ``encode_many`` sends it), so each
+    expert's down ``suh`` holds the scales of its own weights, and each is encoded against its own Hessian: the
+    error the fork reports is the one measured with that expert's Hessian, not another expert's."""
+    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+    glm5_core = fork.fork_module("utils.glm5_core")
+    g = torch.Generator().manual_seed(11)
+    downs = [torch.randn(128, 128, generator=g) * torch.logspace(-1, 0.5, 128)[torch.randperm(128, generator=g)]
+             for _ in range(2)]
+    raws = []
+    for seed in range(2):
+        acts = torch.randn(1024, 128, generator=torch.Generator().manual_seed(100 + seed)) * \
+            torch.logspace(-1, 0.5, 128)[torch.randperm(128, generator=torch.Generator().manual_seed(200 + seed))]
+        raws.append({"H": (acts.T @ acts).contiguous(), "count": 1024, "finalized": False})
+    results = glm5_core.quantize_projections([(w, {**r, "H": r["H"].clone()}) for w, r in zip(downs, raws)], bits=4,
+                                             seed=encode.SEED, sigma=encode.SIGMA, device="cpu", codebook="fitq",
+                                             fitq_keep=32)
+    suh = [packed["suh"].float() for packed, _, _ in results]
+    for weight, magnitudes in zip(downs, suh):
+        assert torch.equal(magnitudes.abs(), fitq._normalized_input_scales(fitq.input_scales([weight.T])))
+    assert not torch.equal(suh[0].abs(), suh[1].abs())
+    reconstruct = fork.fork_module("utils.kimi_k3_core_format").reconstruct_core_projection
+    for index, (packed, metrics, _) in enumerate(results):
+        assert metrics["fitq_input_scales"] == "matrix"
+        dW = reconstruct(packed, [128, 128], device="cpu", dtype=torch.float32, codebook="fitq").double() \
+            - downs[index].double()
+
+        def error(raw):
+            H = (raw["H"] / raw["count"]).double()
+            return float(((dW @ H) * dW).sum() / ((downs[index].double() @ H) * downs[index].double()).sum())
+        assert error(raws[index]) == pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
+        assert error(raws[1 - index]) != pytest.approx(metrics["hessian_weighted_relative_error"], rel=2e-2)
 
 
 def test_read_plan_reads_expert_groups_first_for_input_scales():
@@ -534,11 +567,12 @@ def test_stage_vectors_reach_only_codecs_that_share_input_scales():
     experts = list(range(synthetic.GROUP))
     weights = {expert: math.weights(tensors, expert) for expert in experts}
     buffers, workspace = encode.GatherBuffers.allocate(spec, "cpu"), math.workspace("cpu")
-    vectors = {0: torch.ones(synthetic.HIDDEN), 1: torch.ones(synthetic.INNER) * 2}
+    # Only gate / up has a shared vector; down reaches every codec without one (each expert's own scales).
+    vectors = {0: torch.ones(synthetic.HIDDEN)}
     sharing, other = Recording("alpha", 0.25, True), Recording("beta", -0.2, False)
     encode.fit_group(bank, experts, weights, spec=spec, math=math, codecs=(sharing, other), contract=contract,
                      buffers=buffers, workspace=workspace, input_scales=vectors)
-    assert len(sharing.given) == 2 and sharing.given[0] is vectors[0] and sharing.given[1] is vectors[1]
+    assert len(sharing.given) == 2 and sharing.given[0] is vectors[0] and sharing.given[1] is None
     assert other.given == [None, None]
 
 

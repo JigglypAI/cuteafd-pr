@@ -245,7 +245,8 @@ registers the t2p5 code; the packager refuses older pins. Layouts as above
 
 FITQp (#796, #797) is the FITQ quantizer default at 2 and 3 bits: its routed experts store
 the Q3 codes `fitq_q3k2` / `fitq_q3k3` (repositories named `Qwen4-35B-A3B-FITQp-K<bits>-MC`),
-and the GPTQModel `fitqq2` codebook writes the Q2 codes `fitq_q2k2` / `fitq_q2k3`. A Q tile is
+and the Q2 codes `fitq_q2k2` / `fitq_q2k3` are written only for experiments (the GPTQModel quantizer's
+`codes` argument); the one `fitq` codebook reads every code by its marker. A Q tile is
 16 x K int16, the t2 / t3 width, so the headers cannot tell a Q module from a SyAv one: the
 storage map names the code, the loader takes the module's width key from it (its `.fitq`
 marker value, 1000 + 10v + K: 1032 / 1033, 1022 / 1023), and a Q name on another width,
@@ -256,7 +257,12 @@ packages run the cooperative kernel only (like t2p5: no warp-specialized prefill
 or row-addressed segments, so `FITQ_PREFILL` does not apply) and need a SparkInfer pin that
 registers `FITQ_Q_WIDTHS`; the packager refuses older pins. They are RTX-only until their
 Spark layouts are qualified. Every FITQ code's `suh` may carry real input-channel scales
-(signs times per-channel magnitudes), which the kernels read as stored.
+(signs times per-channel magnitudes), which the kernels read as stored. FITQp gives each core
+matrix its own scales; a layer's routed experts share one gate / up vector (the RMS over every
+expert's gate and up weights, which A8 prefill's shared FC1 rotation requires and checks at
+bind), and each routed down projection takes its own scales from its own weights (Ask #264).
+The loader places each expert's down `suh` in its own row of the `intermediate_rotations`
+table, and the routed kernels apply it per expert.
 
 Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]

@@ -705,7 +705,8 @@ class CausalPass:
             sys.setswitchinterval(interval)
 
     def _expert_input_scales(self, reads, spec, math):
-        """The layer's shared input-scale vector per stage, from a first read of every expert group."""
+        """The layer's shared gate / up input-scale vector (``encode.SHARED_SCALE_STAGES``), from a first read of
+        every expert group. Down projections take each expert's own scales when they are encoded."""
         groups = [range(start, min(start + spec.group_size, spec.count)) for start in range(0, spec.count, spec.group_size)]
         if len(groups) != len(reads):
             raise ValueError("the read plan has a different number of expert groups than the layer")
@@ -717,8 +718,9 @@ class CausalPass:
                     for expert in experts:
                         native = math.weights(lease.tensors, expert)
                         for stage, parts in enumerate(spec.stages):
-                            for part in parts:
-                                yield stage, native[part].to(self.device)
+                            if stage in encoding.SHARED_SCALE_STAGES:
+                                for part in parts:
+                                    yield stage, native[part].to(self.device)
                 finally:
                     lease.release(after=h2d_event(self.device))
         return encoding.expert_input_scales(weights())

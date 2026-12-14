@@ -78,10 +78,10 @@ class ForkCodec:
     Nothing here names a particular codebook: the marker, the code name for a
     width and any extra tensors come from the registry entry. With ``refit_scales`` (rounds of the fork's scale
     refit once the codes are fixed) every encode also returns the plain scales, so that one encode writes the package
-    with the refit and the one without it (``package_tensors``). A FITQ-family codebook
-    (FITQp, ``fitqq2``) stores input-channel scales: each core projection its own, and a
-    layer's routed experts one vector per stage (``shares_input_scales``,
-    ``expert_input_scales``), so every expert of the layer stores the same ``suh``.
+    with the refit and the one without it (``package_tensors``). FITQ (FITQp) stores input-channel
+    scales: each core projection its own; a layer's routed experts share one gate / up vector
+    (``shares_input_scales``, ``expert_input_scales``: the shared FC1 rotation of A8 prefill),
+    and each expert's down projection takes its own. The refit changes only ``fitq_srow``, never ``suh``.
     """
 
     def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
@@ -131,14 +131,22 @@ class ForkCodec:
         return restored
 
 
+# The expert stages whose input-scale vector a layer's routed experts share: the first (gate and up, fed the
+# layer's hidden rows, under A8 prefill's one shared FC1 rotation). Later stages (down) take each expert's own
+# scales, from its own weights (Ask #264).
+SHARED_SCALE_STAGES = (0,)
+
+
 def expert_input_scales(weights_by_stage):
-    """One input-scale vector per stage for a layer's routed experts: the RMS of each input channel over every
-    expert's projections of the stage (gate and up together; down on its own), through the fork's definition.
+    """One input-scale vector per shared stage (``SHARED_SCALE_STAGES``) for a layer's routed experts: the RMS of
+    each input channel over every expert's projections of the stage, through the fork's definition.
     ``weights_by_stage`` yields ``(stage, native [out, in] weight)`` pairs in a fixed order (expert, then part);
     the weights may be streamed, one group of experts at a time. Returns ``{stage: fp32 [in]}``."""
     fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
     energy, columns = {}, {}
     for stage, weight in weights_by_stage:
+        if stage not in SHARED_SCALE_STAGES:
+            raise ValueError(f"expert stage {stage} takes each expert's own input scales, not a shared vector")
         part = fitq.input_channel_energy(weight.T)
         energy[stage] = part if stage not in energy else energy[stage] + part
         columns[stage] = columns.get(stage, 0) + int(weight.shape[0])
@@ -469,7 +477,8 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
     for the widest stage input. Returns, in expert order,
     ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``,
     or None once ``stop`` is set (checked on entry, between experts, stages and targets, and before
-    returning). ``input_scales`` maps a stage to the layer's shared vector (``expert_input_scales``).
+    returning). ``input_scales`` maps a shared stage to the layer's vector (``expert_input_scales``); other
+    stages (down) take each expert's own scales.
     """
     if _stopped(stop):
         return None
@@ -484,7 +493,7 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
             _witness(math, raws, parts, fitted)
         if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
                             device=bank.inputs.device, stop=stop,
-                            input_scales=None if input_scales is None else input_scales[stage]):
+                            input_scales=None if input_scales is None else input_scales.get(stage)):
             return None
     return None if _stopped(stop) else [(expert, fitted[expert]) for expert in experts]
 
@@ -511,7 +520,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     the committer then replays the group's source experts into ``reducer``. With no codecs
     nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
     cancels the pass: once it is set no group is dispatched, published or committed. ``input_scales``
-    maps a stage to the layer's shared input-scale vector (``expert_input_scales``).
+    maps a shared stage to the layer's input-scale vector (``expert_input_scales``); down takes each expert's own.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -539,7 +548,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
         try:
             run = functools.partial(encode_stage, groups[index], native, raws, parts, fitted, spec=spec, math=math,
                                     targets=targets, device=device, stop=stop,
-                                    input_scales=None if input_scales is None else input_scales[stage])
+                                    input_scales=None if input_scales is None else input_scales.get(stage))
             # On the device the encode runs on this thread's quant stream, after the capture's event.
             finished = _on_stream(device, ready, run) if device.type == "cuda" else run()
             if finished and final and not stop.is_set():
