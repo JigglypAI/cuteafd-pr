@@ -2737,10 +2737,11 @@ def test_g2_g6_cli_parsing_and_dry_run_plan_matrix(tmp_path: Path, capsys):
 
                 assert plan["required_locks"] == expected_locks
                 assert plan["topology_summary"]["label"] == f"{rtx_gpus}xRTX+4xSpark"
+                assert plan["topology_summary"]["rtx_card_class"] == "unknown"
                 assert plan["topology_summary"]["encoding"] == encoding
                 assert plan["topology_summary"]["eligible_for_engram_auto"] is True
-                assert plan["topology_summary"]["verified_engram_cell"] is (rtx_gpus == 1)
-                assert plan["topology_summary"]["emits_unqualified_work_warning"] is (rtx_gpus != 1)
+                assert plan["topology_summary"]["verified_engram_cell"] is False
+                assert plan["topology_summary"]["emits_unqualified_work_warning"] is True
                 assert plan["topology_summary"]["expected_engram_bytes_per_rank"] == 50_690_260_992
                 assert plan["wip_cargo_features"] is None
 
@@ -9029,17 +9030,25 @@ def test_verified_auto_engram_cells_match_rust_constant(tmp_path: Path):
         flags=mod.re.DOTALL,
     )
     assert block is not None, f"VERIFIED_AUTO_ENGRAM_CELLS constant not found in {rust_path}"
+    body_no_comments = mod.re.sub(r"//[^\n]*|/\*.*?\*/", "", block.group("body"), flags=mod.re.DOTALL)
+    entry_re = mod.re.compile(r'\(\s*(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
     rust_cells = tuple(
         (int(m.group(1)), int(m.group(2)), m.group(3), m.group(4))
-        for m in mod.re.finditer(
-            r'\(\s*(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)',
-            block.group("body"),
-        )
+        for m in entry_re.finditer(body_no_comments)
     )
     assert rust_cells, "parsed empty VERIFIED_AUTO_ENGRAM_CELLS from Rust source"
+    assert len(rust_cells) == body_no_comments.count("("), (
+        f"unparsed tuple entry in VERIFIED_AUTO_ENGRAM_CELLS: parsed {len(rust_cells)}, "
+        f"found {body_no_comments.count('(')} '(' openings"
+    )
+    leftover = entry_re.sub("", body_no_comments)
+    assert mod.re.fullmatch(r"[\s,]*", leftover), (
+        f"unparsed non-tuple tokens in VERIFIED_AUTO_ENGRAM_CELLS: {leftover!r}"
+    )
     assert mod.VERIFIED_AUTO_ENGRAM_CELLS == rust_cells
 
-    # Verify card-class discrimination on (1, 4): 96gb is verified, 32gb warns [UNQUALIFIED_WORK].
+    # Verify card-class discrimination on (1, 4): default is "unknown" (never silently "96gb"),
+    # 96gb is verified, and 32gb warns [UNQUALIFIED_WORK].
     cfg = write_sample_config(tmp_path, spark_count=4)
     cfg.write_text(
         cfg.read_text(encoding="utf-8")
@@ -9048,12 +9057,126 @@ def test_verified_auto_engram_cells_match_rust_constant(tmp_path: Path):
         encoding="utf-8",
     )
     topo = mod.extract_topology(cfg, mod.parse_config_file(cfg))
+    s_default = mod.build_topology_summary(topo, encoding="fp8")
+    assert s_default["rtx_card_class"] == "unknown"
+    assert s_default["verified_engram_cell"] is False
+    assert s_default["emits_unqualified_work_warning"] is True
     s96 = mod.build_topology_summary(topo, encoding="fp8", rtx_card_class="96gb")
     assert s96["verified_engram_cell"] is True
     assert s96["emits_unqualified_work_warning"] is False
     s32 = mod.build_topology_summary(topo, encoding="fp8", rtx_card_class="32gb")
     assert s32["verified_engram_cell"] is False
     assert s32["emits_unqualified_work_warning"] is True
+
+
+def test_rtx_card_class_detection_never_assumes_96gb(tmp_path: Path):
+    """Review #2957 N3: harness detects rtx_card_class from VRAM/GPU_MEMORY_CAP or records 'unknown'."""
+    mod = load_module()
+    fake_repo = write_fake_repo_root(tmp_path, with_host_cache_placement=True)
+
+    # 1. query_gpu_inventory parses memory.total (8-column) while staying compatible with 7-column mocks.
+    inv_32 = mod.query_gpu_inventory(
+        run_subprocess=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, "0, GPU-32, RTX 5090, 0000:11:00.0, Enabled, 575.0, P0, 32607\n", ""
+        )
+    )
+    assert len(inv_32) == 1 and inv_32[0]["memory_total_mib"] == 32607.0
+    inv_96 = mod.query_gpu_inventory(
+        run_subprocess=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, "0, GPU-96, RTX PRO 6000, 0000:11:00.0, Enabled, 450.0, P0, 97887\n", ""
+        )
+    )
+    assert len(inv_96) == 1 and inv_96[0]["memory_total_mib"] == 97887.0
+    inv_7col = mod.query_gpu_inventory(
+        run_subprocess=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, "0, GPU-0, RTX, 0000:11:00.0, Enabled, 450.0, P0\n", ""
+        )
+    )
+    assert len(inv_7col) == 1 and "memory_total_mib" not in inv_7col[0]
+
+    # 2. detect_rtx_card_class combines hardware VRAM and GPU_MEMORY_CAP (or returns "unknown").
+    assert mod.detect_rtx_card_class([0], gpu_inventory=inv_96) == "96gb"
+    assert mod.detect_rtx_card_class([0], gpu_inventory=inv_32) == "32gb"
+    assert mod.detect_rtx_card_class([0], gpu_inventory=inv_96, gpu_memory_cap="31.8GiB") == "32gb"
+    assert mod.detect_rtx_card_class([0], gpu_inventory=inv_7col) == "unknown"
+    assert mod.detect_rtx_card_class([0], gpu_inventory=[]) == "unknown"
+    assert mod.detect_rtx_card_class([0], gpu_memory_cap="96GiB") == "96gb"
+    assert mod.detect_rtx_card_class([0], gpu_memory_cap="48GiB") == "other"
+
+    # 3. build_qual_plan reflects GPU_MEMORY_CAP when present and "unknown" when absent.
+    for suffix, extra_line, want_class, want_verified in (
+        ("unset", "", "unknown", False),
+        ("32g", "GPU_MEMORY_CAP=31.8GiB\n", "32gb", False),
+        ("96g", "GPU_MEMORY_CAP=96GiB\n", "96gb", True),
+    ):
+        cfg = _write_topology_config(tmp_path, name=f"v41-1x4-{suffix}.config", rtx_gpus=1, spark_count=4)
+        if extra_line:
+            cfg.write_text(cfg.read_text(encoding="utf-8") + extra_line, encoding="utf-8")
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-n3",
+                "--stages",
+                "g2-engram",
+                "--nonce-seed",
+                "seed-n3",
+                "--output-dir",
+                str(tmp_path / f"out-{suffix}"),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"s-{suffix}", repo_root=fake_repo)
+        assert plan.topology_summary["rtx_card_class"] == want_class
+        assert plan.topology_summary["verified_engram_cell"] is want_verified
+        assert plan.topology_summary["emits_unqualified_work_warning"] is (not want_verified)
+
+    # 4. run_qualification updates manifest.json topology_summary from live nvidia-smi VRAM.
+    for label, smi_line, want_class, want_verified in (
+        ("live-32gb", "0, GPU-32, RTX 5090, 0000:11:00.0, Enabled, 575.0, P0, 32607\n", "32gb", False),
+        ("live-96gb", "0, GPU-96, RTX PRO 6000, 0000:11:00.0, Enabled, 450.0, P0, 97887\n", "96gb", True),
+    ):
+        cfg = _write_topology_config(tmp_path, name=f"{label}.config", rtx_gpus=1, spark_count=4)
+        out_dir = tmp_path / f"qual-{label}"
+        args = mod.build_parser().parse_args(
+            [
+                "--config",
+                str(cfg),
+                "--wip",
+                "agy-n3-live",
+                "--stages",
+                "g2-engram",
+                "--nonce-seed",
+                "seed-n3-live",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        plan = mod.build_qual_plan(args, session_id=f"s-{label}", repo_root=fake_repo)
+        orig_g2 = mod.run_g2_engram_stage
+        seen_summary: dict[str, Any] = {}
+
+        def _fake_g2(p, client, trk, **kw):
+            seen_summary.update(p.topology_summary)
+            return {"stage": "g2-engram", "verdict": "PASS", "topology": p.topology_summary}
+
+        def _fake_subproc(cmd, **kw):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list[0] == "nvidia-smi" and any("--query-gpu=" in x for x in cmd_list):
+                return subprocess.CompletedProcess(cmd_list, 0, smi_line, "")
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        mod.run_g2_engram_stage = _fake_g2
+        try:
+            mod.run_qualification(plan, repo_root=fake_repo, run_subprocess=_fake_subproc)
+        finally:
+            mod.run_g2_engram_stage = orig_g2
+
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        for summary in (manifest["topology_summary"], seen_summary):
+            assert summary["rtx_card_class"] == want_class
+            assert summary["verified_engram_cell"] is want_verified
+            assert summary["emits_unqualified_work_warning"] is (not want_verified)
 
 
 def test_harness_has_no_private_hostnames_or_legacy_cache_paths():
