@@ -693,6 +693,10 @@ pub fn io_extents_with_logits(vocab: usize, rank: usize, rows: usize, logit_rows
         if rank == ranks - 1 && !core_head { 4 << 20 } else { 0 }])
 }
 
+pub(crate) fn spark_intake_group(lane: usize) -> String {
+    format!("Kimi Spark lane {lane} latent intake")
+}
+
 /// Return slots for the prefill units, from every admitted rank: `shape.waves`
 /// slots of `shape.unit_rows` each.
 pub fn spark_demand(shape: crate::serving_capacity::PrefillShape, lane: usize, ranks: usize,
@@ -702,7 +706,7 @@ pub fn spark_demand(shape: crate::serving_capacity::PrefillShape, lane: usize, r
 
 pub fn spark_demand_on(shape: crate::serving_capacity::PrefillShape, lane: usize, ranks: usize,
     owner: u8, format: cuteafd_core::SparkReplyFormat) -> Result<Demand> {
-    Ok(Demand::new(owner, Category::Workspace, format!("Kimi Spark lane {lane} latent intake"),
+    Ok(Demand::new(owner, Category::Workspace, spark_intake_group(lane),
         crate::serving_capacity::prefill_return_bytes_with_format(shape.waves, shape.unit_rows, ranks as u64, 3584, format)?, Basis::Exact))
 }
 
