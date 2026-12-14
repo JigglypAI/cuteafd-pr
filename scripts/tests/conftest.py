@@ -310,6 +310,18 @@ def _assert_private_cache_root(home: Path) -> None:
 
 
 @pytest.fixture
+def export_source_root():
+    """Record both mounts of this checkout, as the placement worker does."""
+    source = os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR")
+    if source:
+        root = Path(source).resolve().parent.parent
+        if root.samefile(SCRIPTS.parent):
+            # Roots recognizes /workspace/cuteafd as an alias of the real path.
+            return root
+    return SCRIPTS.parent
+
+
+@pytest.fixture
 def tmp_build_root(tmp_path, monkeypatch):
     root = tmp_path / "builds"
     root.mkdir()

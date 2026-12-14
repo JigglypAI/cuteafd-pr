@@ -98,7 +98,9 @@ docker_args+=(
   -e "TORCH_EXTENSIONS_DIR=$container_home/torch-extensions"
   -e "XDG_CACHE_HOME=$container_home/.cache"
   -e "B12X_ROCE_CACHE_DIR=$container_home/roce"
-  -e "PYTHONPATH=/workspace/cuteafd/third_party/sparkinfer:/workspace/cuteafd/python/reference/cuteafd_reference:/workspace/cuteafd/python/reference"
+  # Only SparkInfer imports must use the verifier's canonical bind mount.
+  # Keep the image's /workspace/cuteafd cwd and reference paths stable for builds.
+  -e "PYTHONPATH=$repo_root/third_party/sparkinfer:/workspace/cuteafd/python/reference/cuteafd_reference:/workspace/cuteafd/python/reference"
   -e "CARGO_HOME=$container_home/cargo"
 )
 

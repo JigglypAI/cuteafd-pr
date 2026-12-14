@@ -34,6 +34,8 @@ def _run_cached(source: Path, build: Path, store: Path, stats: Path, script: str
         for key, value in os.environ.items()
         if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_", "CUTLASS_", "NVCC_", "PTXAS_"))
     }
+    # Inherited import roots outside the fixture make its exports uncacheable.
+    environment.pop("PYTHONPATH", None)
     environment.update({
         "CUTEAFD_EXPORT_CACHE": str(store),
         "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
@@ -246,7 +248,8 @@ if __name__ == "__main__":
     return source, build, store, stats
 
 
-def test_pycache_env_and_metadata_isolation_with_miss_reasons(tmp_path):
+def test_pycache_env_and_metadata_isolation_with_miss_reasons(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "python/reference"))
     source, build, store, stats = _make_multi_program_tree(tmp_path)
     out = build / "out"
 
@@ -1206,7 +1209,7 @@ if __name__ == "__main__":
     assert d_mut is not None and d_mut != d_base
 
 
-def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path, monkeypatch):
+def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path, monkeypatch, export_source_root):
     """Review #2724 Finding 4: EXL3 .so cache identity keys cuda_include/cuda_libdir/cuda_driver/cxx/runtime."""
     ec = _load_export_cache_module()
     aot_dir = str(ROOT / "python/tools/aot")
@@ -1256,7 +1259,7 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
 
     monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(store_dir))
     monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
-    recorder = ec.Recorder(ec.Roots(ROOT, build))
+    recorder = ec.Recorder(ec.Roots(export_source_root, build))
     recorder.active = True
     monkeypatch.setattr(ec, "ACTIVE", recorder)
 
@@ -1343,7 +1346,7 @@ def test_r2_finding4_exl3_linker_inputs_invalidate_cache_and_scan_temp(tmp_path,
         assert nodes is not None and len(nodes) == 2
 
         # _scan_compiler also fails closed on unowned temp -I/-L search paths.
-        rec = ec.Recorder(ec.Roots(ROOT, build))
+        rec = ec.Recorder(ec.Roots(export_source_root, build))
         rec._scan_compiler("c++", ["-shared", f"-I{inc_a}", f"-L{lib_a}"])
         assert any("c++-search-path:" in u for u in rec.unknown), rec.unknown
     finally:
@@ -1606,7 +1609,7 @@ if __name__ == "__main__":
     }
 
 
-def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypatch):
+def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypatch, export_source_root):
     """Scanning sys.modules in standalone_program_cache() must never invoke PEP 562 __getattr__."""
     import types
 
@@ -1616,7 +1619,7 @@ def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypa
     out.mkdir(parents=True)
     monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(tmp_path / "store"))
     monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
-    recorder = ec.Recorder(ec.Roots(ROOT, build))
+    recorder = ec.Recorder(ec.Roots(export_source_root, build))
     recorder.active = True
     monkeypatch.setattr(ec, "ACTIVE", recorder)
 
