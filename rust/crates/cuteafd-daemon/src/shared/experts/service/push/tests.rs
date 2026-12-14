@@ -317,6 +317,15 @@ fn write_control(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()
 }
 
 #[test]
+fn candidate_diagnostic_keeps_local_causes_and_stops_at_the_socket() {
+    let local = anyhow::anyhow!("push closed before Done").context("receiving").context("after join");
+    assert_eq!(candidate_diagnostic(&local), "after join: receiving: push closed before Done");
+    let socket = std::io::Error::new(std::io::ErrorKind::InvalidData, "private frame");
+    let error = anyhow::Error::new(socket).context("receiving");
+    assert_eq!(candidate_diagnostic(&error), "receiving: push I/O InvalidData");
+}
+
+#[test]
 fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> Result<()> {
     use crate::shared::memory::push_host_arena::HostArenaBacking;
 
@@ -325,11 +334,13 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
     let slot_bytes = 4096usize;
     let slots = 4usize;
 
-    // Three scenarios: normal commit, empty-selection rank commit, and group abort + drain barrier.
+    // Exercise the drain barrier on both coordinator abort and worker rejection.
     for (name, payload_len, commit) in [
         ("commit", 528usize, true),
         ("empty", 0usize, true),
         ("abort", 528usize, false),
+        ("failed", 528usize, false),
+        ("refused", 528usize, false),
     ] {
         // Abstract names are independent of the CPU gate's deep NVMe TMPDIR.
         let socket = format!("@cuteafd-host-push-{}-{name}", std::process::id());
@@ -349,6 +360,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             packed.push(packer.finish().0);
         }
 
+        let packed_len: usize = packed.iter().map(|slot| slot.len()).sum();
         let (mut coordinator, mut worker) = control_pair()?;
         let server_socket = socket.clone();
         let server = std::thread::spawn(move || -> Result<()> {
@@ -383,9 +395,19 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
                 let (release, _) = conn.next_request()?.context("missing slot release")?;
                 assert!(matches!(release, Request::Release { slot } if slot == index as u32));
             }
-            conn.send_event(&Event::Done)?;
+            let failure = "private peer payload";
+            let end = match name {
+                "failed" => Event::Failed { reason: failure.into(), missing: vec![] },
+                "refused" => Event::Refused(failure.into()),
+                _ => Event::Done,
+            };
+            conn.send_event(&end)?;
             let completed: serde_json::Value = read_control(&coordinator)?;
-            assert_eq!(completed["success"], true);
+            let success = matches!(end, Event::Done);
+            assert_eq!(completed["success"], success);
+            if !success {
+                assert!(completed.to_string().contains(failure));
+            }
             write_control(
                 &mut coordinator,
                 &serde_json::json!({"message": "commit", "success": commit}),
@@ -399,7 +421,12 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
         });
 
         let client = PushClient::at(socket, Duration::from_secs(5))?;
-        let delivered = receive_host_arena_with_ring(
+        let log = tempfile::tempfile()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.try_clone()?)
+            .finish();
+        let delivered = tracing::subscriber::with_default(subscriber, || receive_host_arena_with_ring(
             &library,
             HostArenaBacking::from_owned(vec![0u8; 1024]),
             expected,
@@ -413,8 +440,19 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             },
             slots,
             slot_bytes,
-        )?;
+        ))?;
         server.join().map_err(|_| anyhow::anyhow!("fake host-push server panicked"))??;
+        if matches!(name, "failed" | "refused") {
+            let mut bytes = vec![0; log.metadata()?.len() as usize];
+            log.read_exact_at(&mut bytes, 0)?;
+            let output = String::from_utf8(bytes)?;
+            let warning = output.lines().find(|line| line.contains("Spark host-arena push candidate rejected"))
+                .context("missing worker rejection")?;
+            assert!(warning.contains("group=42") && warning.contains("rank=0"), "{warning}");
+            assert!(warning.contains(&format!("after 1 slots ({} B) delivered", packed_len)), "{warning}");
+            assert!(warning.contains(&format!("SparkNest push {name}")), "{warning}");
+            assert!(!output.contains("private peer payload"));
+        }
 
         if commit {
             let arena = delivered.context("committed host push returned None")?;
