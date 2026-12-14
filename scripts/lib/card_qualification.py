@@ -94,6 +94,16 @@ def healthy_window(window, psi_max):
             and positive(window.get('aggregate_tok_s')))
 
 
+def timed_window(window):
+    # The PSI wall clock and thermal sampler have independent boundaries.
+    # A fallback PSI reading or a clean throttle verdict cannot supply a clock.
+    health = window.get('window_health') or {}
+    thermal = window.get('thermal') or {}
+    start, end = thermal.get('from_s'), thermal.get('to_s')
+    return (positive(health.get('window_wall_s')) and finite(start) and finite(end)
+            and 0 <= start < end)
+
+
 def matched_power(a, b):
     x, y = power_limits(a), power_limits(b)
     return bool(x) and x.keys() == y.keys() and all(
@@ -169,6 +179,8 @@ def pair_level(base, cand, level, psi_max):
                 or type(x.get('selected_attempt')) is not int or x['selected_attempt'] < 0):
             excluded.append(f'window {i}: asymmetric or missing attempt index')
             continue
+        if not timed_window(x) or not timed_window(y):
+            return refuse(f'window {i}: missing or invalid wall duration or thermal interval')
         # Require zero retries/captures for the one-pair shortcut. At three
         # pairs, matched retries use the same clean-intersection rule as before.
         for w in (x, y):
