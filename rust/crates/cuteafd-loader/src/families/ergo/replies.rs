@@ -183,6 +183,11 @@ impl ReplyInputs {
             spark_exl3: spark_backend(cuteafd_core::ergo_spark_exl3_mode(), experts, world),
         }
     }
+
+    /// The same checkpoint and backend with every reply key unset: resolves to the defaults.
+    pub fn omitted(self) -> Self {
+        Self { formats: Default::default(), transform: None, ..self }
+    }
 }
 
 /// The backend that writes the replies of `world` Spark ranks when `ERGO_SPARK_EXL3` is

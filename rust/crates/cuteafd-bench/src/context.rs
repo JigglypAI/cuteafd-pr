@@ -71,6 +71,15 @@ impl ServerContext {
         apply_resolved(&mut self.settings, name, value);
     }
 
+    /// `resolve` for a setting whose omitted value depends on the checkpoint: `default` is what
+    /// omission selects there and replaces the launch-time default.
+    pub fn resolve_with_default(&mut self, name: &str, value: &str, default: &str) {
+        self.resolve(name, value);
+        for setting in self.settings.iter_mut().filter(|setting| setting.name == name) {
+            setting.default = Some(default.into());
+        }
+    }
+
     /// The setting does not apply to what served: drop every record of it, launch-time ones
     /// included, so no report shows a value the server never had.
     pub fn withdraw(&mut self, name: &str) {
@@ -178,18 +187,31 @@ pub fn capture_resolved<T>(seam: impl FnOnce() -> T) -> (T, ResolvedSettings) {
 }
 
 pub fn set_resolved(name: &str, value: &str) {
-    #[cfg(feature = "test-support")]
-    if SEAM_SETTINGS.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if let Some(settings) = slot.as_mut() {
-            settings.0.push((name.into(), value.into()));
-            true
-        } else { false }
-    }) { return; }
-    publish_resolved(state(), name, value);
+    if captured(name, value) { return; }
+    publish_resolved(state(), name, |context| context.resolve(name, value));
 }
 
-fn publish_resolved(state: &State, name: &str, value: &str) {
+/// `set_resolved` with the checkpoint's own default (see `ServerContext::resolve_with_default`).
+pub fn set_resolved_with_default(name: &str, value: &str, default: &str) {
+    if captured(name, value) { return; }
+    publish_resolved(state(), name, |context| context.resolve_with_default(name, value, default));
+}
+
+/// Whether a CPU fixture on this thread took the record (`capture_resolved`).
+fn captured(_name: &str, _value: &str) -> bool {
+    #[cfg(feature = "test-support")]
+    return SEAM_SETTINGS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(settings) = slot.as_mut() {
+            settings.0.push((_name.into(), _value.into()));
+            true
+        } else { false }
+    });
+    #[cfg(not(feature = "test-support"))]
+    false
+}
+
+fn publish_resolved(state: &State, name: &str, record: impl FnOnce(&mut ServerContext)) {
     if let Ok(mut slot) = state.context.lock() {
         if state.ready.get().is_some() {
             tracing::error!(setting = name, "resolved settings are sealed at readiness; publication rejected");
@@ -197,7 +219,7 @@ fn publish_resolved(state: &State, name: &str, value: &str) {
             debug_assert!(false, "resolved setting {name} published after readiness");
             return;
         }
-        apply_resolved(&mut slot.settings, name, value);
+        record(&mut slot);
     }
 }
 
@@ -456,7 +478,7 @@ mod tests {
             name: "attention-placement".into(), value: Some("layers".into()),
             default: Some("layers".into()), source: "resolved".into(),
         });
-        publish_resolved(&state, "attention-placement", "context");
+        publish_resolved(&state, "attention-placement", |context| context.resolve("attention-placement", "context"));
         seal(&state, "127.0.0.1:8123".parse().unwrap());
         let context = state.context.lock().unwrap().clone();
         let settings = context.settings.iter().filter(|s| s.name == "attention-placement").collect::<Vec<_>>();
@@ -469,10 +491,10 @@ mod tests {
     fn every_post_ready_publication_is_rejected_without_mutating_identity() {
         for name in ["pool-tokens", "route-source", "runtime-counter", "new-field"] {
             let state = State::new();
-            publish_resolved(&state, name, "before");
+            publish_resolved(&state, name, |context| context.resolve(name, "before"));
             seal(&state, "127.0.0.1:8123".parse().unwrap());
             let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                publish_resolved(&state, name, "after");
+                publish_resolved(&state, name, |context| context.resolve(name, "after"));
             }));
             assert_eq!(rejected.is_err(), cfg!(debug_assertions));
             let context = state.context.lock().unwrap();
@@ -498,6 +520,20 @@ mod tests {
         assert!(settings.iter().any(|s| s.name == "concurrency"));
         apply_resolved(&mut settings, "pool-tokens", "1024");
         assert_eq!(settings.iter().filter(|s| s.name == "pool-tokens").count(), 1);
+    }
+
+    #[test]
+    fn a_checkpoint_default_replaces_the_launch_default() {
+        let mut context = ServerContext { settings: vec![Setting { name: "format".into(), value: Some("bf16".into()),
+            default: Some("bf16".into()), source: "resolved".into() }], ..Default::default() };
+        context.resolve_with_default("format", "i6", "i6");
+        assert_eq!(context.settings, [Setting { name: "format".into(), value: Some("i6".into()),
+            default: Some("i6".into()), source: "resolved".into() }]);
+        assert!(!context.settings[0].differs());
+        context.resolve_with_default("format", "i8", "i6");
+        assert!(context.settings[0].differs(), "an explicit other value shows on the card");
+        context.resolve_with_default("transform", "off", "mean");
+        assert_eq!((context.settings.len(), context.settings[1].default.as_deref()), (2, Some("mean")));
     }
 
     #[test]

@@ -770,7 +770,8 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    publish_replies(policy, reply_formats);
+    let replies = ReplyInputs::requested(native, replies::has_sidecar(checkpoint), req.peers.len());
+    publish_replies(policy, ErgoPartialPolicy::resolve(replies.omitted())?, reply_formats);
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -1264,13 +1265,23 @@ pub(super) fn with_runtime<T>(
 }
 
 /// The omitted prefill format and transform depend on the experts and the package, which the
-/// bench capture cannot see: publish and log the served replies here.
-fn publish_replies(phases: ErgoPhases, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+/// bench capture cannot see: publish the served replies and this package's defaults, and log
+/// the replies.
+fn publish_replies(phases: ErgoPhases, omitted: ErgoPhases, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+    for [name, value, default] in reply_records(phases, omitted) {
+        cuteafd_bench::context::set_resolved_with_default(&name, &value, &default);
+    }
     let [prefill, decode] = [phases.prefill, phases.decode]
         .map(|phase| cuteafd_core::SparkReplyFormat::from(phase.format).to_string());
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &prefill);
-    cuteafd_bench::context::set_resolved("spark-reply-transform", if phases.reference() { "mean" } else { "off" });
     crate::shared::bench_seam::log_reply_formats(&prefill, &decode, formats);
+}
+
+/// The reports' `[name, served value, default]` of the prefill format and the transform.
+fn reply_records(phases: ErgoPhases, omitted: ErgoPhases) -> [[String; 3]; 2] {
+    let format = |phases: ErgoPhases| cuteafd_core::SparkReplyFormat::from(phases.prefill.format).to_string();
+    let transform = |phases: ErgoPhases| if phases.reference() { "mean" } else { "off" }.to_owned();
+    [["spark-prefill-reply-format".into(), format(phases), format(omitted)],
+        ["spark-reply-transform".into(), transform(phases), transform(omitted)]]
 }
 
 /// Ergo's target logits always run its native head program (`core_ops.rs`
@@ -1450,20 +1461,24 @@ mod tests {
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
         let explicit = SparkReplyFormats { prefill: Some(Bf16), decode: None };
-        for (formats, experts, sidecar, prefill, transform) in [
-            (SparkReplyFormats::default(), Exl3, true, "i6", "mean"),
-            (SparkReplyFormats::default(), Exl3, false, "i8", "off"),
-            (SparkReplyFormats::default(), Mxfp4, false, "i8", "off"),
-            (explicit, Exl3, true, "bf16", "off"),
+        for (formats, experts, sidecar, prefill, transform, defaults) in [
+            (SparkReplyFormats::default(), Exl3, true, "i6", "mean", ["i6", "mean"]),
+            (SparkReplyFormats::default(), Exl3, false, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Mxfp4, false, "i8", "off", ["i8", "off"]),
+            (explicit, Exl3, true, "bf16", "off", ["i6", "mean"]),
         ] {
-            let phases = ErgoPartialPolicy::resolve(ReplyInputs { formats, experts,
-                transform: None, sidecar,
-                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
+            let inputs = ReplyInputs { formats, experts, transform: None, sidecar,
+                spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank };
+            let phases = ErgoPartialPolicy::resolve(inputs).unwrap();
+            let omitted = ErgoPartialPolicy::resolve(inputs.omitted()).unwrap();
+            // The card marks a value that differs from what this package serves by default.
+            assert_eq!(reply_records(phases, omitted).map(|[_, value, default]| [value, default]),
+                [[prefill, defaults[0]], [transform, defaults[1]]]);
             let log = Log::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
             let (_, published) = tracing::subscriber::with_default(subscriber, || {
-                cuteafd_bench::context::capture_resolved(|| publish_replies(phases, formats))
+                cuteafd_bench::context::capture_resolved(|| publish_replies(phases, omitted, formats))
             });
             assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned()),
                 ("spark-reply-transform".to_owned(), transform.to_owned())]);
