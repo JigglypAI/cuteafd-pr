@@ -123,7 +123,12 @@ runs sampled C1 code decode. `scripts/bench/wip-cards.py` accepts the same
 repeatable `--panel-config PANEL=JSON` option; smoke matrix entries/defaults use
 `"panel_config":{"decode_content":{"contents":["code"],"temperature":1.0,
 "top_p":0.95,"seed":42}}`. Entry settings replace defaults for the same panel.
-The in-server run API accepts this same `panel_config` map. The `decode_content`, `concurrency` and
+For one Ergo Standard-v2 pass with streamed prefill, `--panel-config 'fidelity={"retain_ergo_rows":"fp8"}'`
+keeps completed F32 row dumps under a fresh `PROBE_DUMP_ROOT/fp8` even on failure.
+The launcher requires an existing absolute root to mount. The server creates missing
+parent directories and refuses to reuse the arm directory.
+Use `i8` for an i8 arm. Both KV settings must match. Allow over 32 GiB per arm.
+The in-server run API accepts this same `panel_config` map. The `fidelity`, `decode_content`, `concurrency` and
 `spec_lossless_set` panels accept configuration; unknown panels and fields fail before
 running. This does not change the baseline or goldens.
 

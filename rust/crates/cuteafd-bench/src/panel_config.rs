@@ -22,6 +22,7 @@ pub fn validate(configs: &PanelConfigs) -> Result<()> {
         match panel.as_str() {
             "spec_lossless_set" => { crate::panels::lossless::Options::parse(value)?; }
             "decode_content" => { crate::panels::speed::DecodeOptions::parse(value)?; }
+            "fidelity" => { crate::panels::fidelity::retained_arm(value)?; }
             "concurrency" if c64_receipts(value) => {},
             "concurrency" => { crate::sustained::Options::parse(value)?; }
             _ => bail!("panel {panel} does not accept panel-config"),

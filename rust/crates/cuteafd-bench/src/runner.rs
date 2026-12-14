@@ -610,6 +610,10 @@ impl Bench {
             && self.profiles().iter().any(|p| p.name == name && p.fabric));
         let passes: Vec<(String, u32)> = request.passes.iter().map(|(k, v)| (k.clone(), *v)).collect();
         let (plan, dropped) = profiles::resolve(&planned, &passes);
+        // A retained capture owns one fresh arm directory for both paths.
+        if panel_config.contains_key("fidelity") && !plan.iter().any(|p| p.id == "fidelity" && p.passes == 1) {
+            return Err(StartError::InvalidPanelConfig("retained rows require one fidelity pass".into()));
+        }
         let skip_baseline = request.panels.is_some() && request.baseline == Some(false);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let active = ActiveRun { id: id.clone(), token: uuid::Uuid::new_v4().simple().to_string(),

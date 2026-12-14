@@ -133,9 +133,46 @@ fn check_context_suffix(report: &mut Report, requested: u64) {
     }
 }
 
+/// Retained passes carry two full scored runs. Match their provenance to this
+/// server without treating a failed quality verdict as a missing recording.
+fn recorded_fidelity(report: &Report, config: &Value) -> bool {
+    use crate::fidelity::{ensure_dual_arm_identity, Run};
+    use serde::Deserialize;
+
+    let server = &report.server;
+    let Ok(arm) = crate::panels::fidelity::capture_arm(config, server) else { return false };
+    let mut planned = report.plan.iter().filter(|p| p.id == "fidelity");
+    let mut panels = report.panels.iter().filter(|p| p.id == "fidelity");
+    let (Some(plan), Some(panel)) = (planned.next(), panels.next()) else { return false };
+    if planned.next().is_some() || panels.next().is_some() || plan.passes != 1
+        || panel.error.is_some() || !matches!(panel.status, crate::report::PanelStatus::Done) {
+        return false;
+    }
+    let [pass] = panel.passes.as_slice() else { return false };
+    let (Ok(decode), Ok(prefill)) = (Run::deserialize(&pass["decode"]), Run::deserialize(&pass["prefill"]))
+        else { return false };
+    let checkpoint = server.checkpoint();
+    let settings = json!({"model": checkpoint, "family": server.family, "build": server.build,
+        "snapshot": server.configuration.snapshot, "settings": server.configuration.settings});
+    decode.arm == arm && decode.family == server.family && decode.checkpoint == checkpoint
+        && decode.settings == settings && decode.tier == crate::fidelity_dataset::STANDARD_TIER
+        && ensure_dual_arm_identity(&decode, &prefill).is_ok()
+        && [(&decode, "verdict"), (&prefill, "prefill_verdict")].iter().all(|(run, key)| {
+            run.schema == "cuteafd.fidelity.run/2" && !run.score.records.is_empty()
+                && run.score.positions == run.score.records.len() && pass[*key]["pass"].is_boolean()
+        })
+}
+
 /// An older server may ignore unknown fields: require evidence of the configured run.
 fn check_panel_config(report: &mut Report, configs: &crate::panel_config::PanelConfigs) {
     for (panel, config) in configs {
+        if panel == "fidelity" {
+            if !recorded_fidelity(report, config) && !matches!(report.status, RunStatus::Failed | RunStatus::Cancelled) {
+                report.status = RunStatus::Failed;
+                report.error.get_or_insert_with(|| "server did not record requested fidelity panel-config settings".into());
+            }
+            continue;
+        }
         if panel == "spec_lossless_set" {
             let warm = crate::panels::lossless::Options::parse(config).map(|o| o.warm).unwrap_or(false);
             let supported = !warm || report.panels.iter().find(|p| p.id == *panel).is_some_and(|p|
@@ -276,6 +313,7 @@ pub(crate) fn run_conditioned(options: &RunOptions, conditioning: Option<(&Value
                 .with_context(|| format!("run {id} on {base}")),
         },
     };
+    anyhow::ensure!(report.id == id, "downloaded report belongs to a different run");
     let dir = options.out.clone().unwrap_or_else(|| labeled_dir(&options.root, &report, options.label.as_deref()));
     // The report this returns is read the way every surface reads it, so the
     // run's own gate check and a run recovered from the local store after the
@@ -424,6 +462,74 @@ pub fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_fidelity_preserves_an_earlier_diagnostic_on_a_completed_report() {
+        use crate::report::RunStatus;
+        let configs = std::collections::BTreeMap::from([("fidelity".into(),
+            serde_json::json!({"retain_ergo_rows":"fp8"}))]);
+        let mut report = crate::sample::report(false);
+        assert_eq!(report.status, RunStatus::Done);
+        let diagnostic = "panels not in this build: fidelity";
+        report.error = Some(diagnostic.into());
+        super::check_panel_config(&mut report, &configs);
+        assert_eq!(report.status, RunStatus::Failed);
+        assert_eq!(report.error.as_deref(), Some(diagnostic));
+    }
+
+    #[test]
+    fn retained_fidelity_rejects_missing_evidence_and_preserves_terminal_errors() {
+        use crate::report::RunStatus;
+        for arm in ["fp8", "i8"] {
+            let configs = std::collections::BTreeMap::from([("fidelity".into(),
+                serde_json::json!({"retain_ergo_rows":arm}))]);
+            let mut report = crate::sample::report(false);
+            super::check_panel_config(&mut report, &configs);
+            assert_eq!(report.status, RunStatus::Failed);
+            for status in [RunStatus::Cancelled, RunStatus::Failed] {
+                report.status = status.clone();
+                report.error = Some("original".into());
+                super::check_panel_config(&mut report, &configs);
+                assert_eq!(report.status, status);
+                assert_eq!(report.error.as_deref(), Some("original"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a retained Ergo server report and its archived smoke job"]
+    fn replay_retained_fidelity() {
+        use super::{Report, RunStatus, Value};
+        let read = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
+        let job: Value = serde_json::from_slice(&read("ERGO_JOB")).unwrap();
+        let configs = serde_json::from_value(job["entry"]["panel_config"].clone()).unwrap();
+        crate::panel_config::validate(&configs).unwrap();
+        assert!(configs.contains_key("fidelity"));
+        let mut report: Report = serde_json::from_slice(&read("ERGO_REPORT")).unwrap();
+        let index = report.panels.iter().position(|p| p.id == "fidelity").unwrap();
+        let original = report.panels[index].passes.clone();
+        super::check_panel_config(&mut report, &configs);
+        assert_eq!(report.status, RunStatus::Done);
+        assert_eq!(report.panels[index].passes, original);
+        let reject = |mut bad: Report| {
+            super::check_panel_config(&mut bad, &configs);
+            assert_eq!(bad.status, RunStatus::Failed);
+        };
+        for pointer in ["/decode/score", "/prefill/score/records", "/decode/settings/build",
+            "/prefill/family", "/prefill/path_shape", "/decode/tier", "/prefill_verdict/pass"] {
+            let mut bad = report.clone();
+            *bad.panels[index].passes[0].pointer_mut(pointer).unwrap() = Value::Null;
+            reject(bad);
+        }
+        let mut bad = report.clone();
+        bad.panels[index].passes[0]["prefill"]["arm"] = "dashboard".into();
+        reject(bad);
+        let mut bad = report.clone();
+        bad.panels.push(bad.panels[index].clone());
+        reject(bad);
+        report.panels[index].id = "fidelity_full".into();
+        reject(report);
+    }
+
     #[test]
     fn warm_lossless_requires_server_evidence_not_ignored_configuration() {
         let configs = std::collections::BTreeMap::from([("spec_lossless_set".into(), serde_json::json!({"warm":true}))]);
