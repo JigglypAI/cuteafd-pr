@@ -56,7 +56,7 @@ pub fn coordinate_outcome(streams: &mut [TcpStream],
     match &result {
         Ok(outcome) => cuteafd_core::push_outcome::record(outcome.clone()),
         Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "weight push driver failed; every rank loads through the mount");
+            tracing::warn!(error = %format!("{error:#}"), "weight push driver failed; shutting down rank control streams");
             cuteafd_core::push_outcome::record(Outcome::Fallback { group: None,
                 failures: vec![(None, format!("driver: {error:#}"))] });
             for stream in streams { let _ = stream.shutdown(std::net::Shutdown::Both); }
@@ -183,7 +183,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
     // hub until every rank has consumed its own Done and initialized its arena.
     let group = if failures.is_empty() && rejected.is_none() { Some(group) } else { drop(group); None };
     for (rank, stream) in streams.iter().enumerate() {
-        match read(stream)? {
+        match read(stream).with_context(|| format!("push group {} rank {rank} completion", id.unwrap_or_default()))? {
             Frame::Completed { success: initialized, reason } => if !initialized {
                 failures.push((Some(rank), format!("initialize: {}", reason.as_deref().unwrap_or("failed"))));
             },
@@ -192,9 +192,12 @@ fn coordinate_inner(streams: &mut [TcpStream],
     }
     drop(group);
     let success = failures.is_empty() && rejected.is_none();
-    for stream in streams.iter_mut() { write(stream, &Frame::Commit { success })?; }
+    for (rank, stream) in streams.iter_mut().enumerate() {
+        write(stream, &Frame::Commit { success })
+            .with_context(|| format!("push group {} rank {rank} commit decision", id.unwrap_or_default()))?;
+    }
     let outcome = if success {
-        tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push committed on every rank");
+        tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push commit sent to every initialized rank");
         Outcome::Committed { group: id.unwrap_or_default(), ranks: streams.len() }
     } else {
         fell_back(id, failures)

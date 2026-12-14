@@ -545,3 +545,42 @@ fn failed_candidate_refuses_contradictory_commit() -> Result<()> {
     assert!(matches!(read::<Frame>(&client)?, Frame::Completed { success: false, .. }));
     Ok(())
 }
+
+#[test]
+fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
+    let socket = format!("@cuteafd-push-no-done-{}", std::process::id());
+    let listener = Listener::bind(&socket)?;
+    let (sent, initialized) = std::sync::mpsc::channel();
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 18, token: 19 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        initialized.recv_timeout(Duration::from_secs(5))?;
+        conn.send_event(&Event::Progress { done: 1, total: 1 })?;
+        conn.send_event(&Event::Failed { reason: "hub rejected delivery".into(), missing: vec![] })?;
+        assert!(conn.event()?.is_none());
+        Ok(())
+    });
+    let (stream, mut worker) = pair()?;
+    let job = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut worker, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut worker, true)?;
+        write(&mut worker, &Frame::Completed { success: true, reason: None })?;
+        sent.send(())?;
+        assert!(matches!(read::<Frame>(&worker)?, Frame::Commit { success: false }));
+        drained(&mut worker)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = coordinate_outcome(&mut [stream], |offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    job.join().unwrap()?;
+    hub.join().unwrap()?;
+    let Outcome::Fallback { group: Some(18), failures } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, None);
+    assert!(failures[0].1.contains("hub rejected delivery"));
+    Ok(())
+}
