@@ -3676,6 +3676,24 @@ mod tests {
 
     #[test]
     fn engram_prepopulated_serving_full_lifecycle() {
+        // The deliberately refused write trips the real process-wide transport
+        // health latch. Keep the fault in a child, as in the quiesced-cap test.
+        const CHILD: &str = "CUTEAFD_TEST_ENGRAM_LIFECYCLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let before = crate::health::failure_reason();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "remote_arena::control::tests::engram_prepopulated_serving_full_lifecycle",
+                    "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated Engram lifecycle");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated Engram lifecycle failed: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(crate::health::failure_reason(), before);
+            return;
+        }
+        assert!(crate::health::failure_reason().is_none());
         let _guard = thp_lifecycle_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         // 2 layers * 2,500 FP8 rows (264 B/row) across 2 ranks -> fits comfortably inside 2 MiB/rank.
@@ -3857,6 +3875,8 @@ mod tests {
                     .wait(write_tid, Duration::from_secs(1))
                     .expect_err("RDMA_WRITE against REMOTE_READ-only ENGRAM_SERVING must fail");
                 assert!(matches!(err, RemoteArenaError::CompletionError { .. }));
+                assert!(crate::health::failure_reason().is_some_and(|reason|
+                    reason.contains("RemoteArena terminal failure")));
             }
             drop(readback);
             drop(r0_decode);
