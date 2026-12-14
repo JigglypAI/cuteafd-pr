@@ -66,7 +66,7 @@ pub(crate) fn admit(checkpoint: &Checkpoint, cfg: &Inkling2Config, target: &Coor
     }
     contract.components.push(Component { activation: Activation::always(),
         bytes: ByteCurve::fixed(cuda_stream_slab_bytes(1)?, 1),
-        kind: ComponentKind::Allowance(Allowance { location: Location::coordinator(0),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location: Location::coordinator(0),
             bytes: cuda_stream_slab_bytes(1)?, lifetime: Lifetime::RESIDENT,
             source: "driver.stream-slabs: one ordered cold golden stream".into(), assumed: false }) });
     let head = crate::shared::target_head::TargetHead::configured().blas_head(target.stored_head().is_none());

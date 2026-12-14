@@ -183,7 +183,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
             (modules[gpu].module_bytes(), Basis::Estimated, "V4.1 selected native modules"),
         ] {
             reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis,
-                lifetime: Lifetime::RESIDENT, source: source.into() });
+                lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
         }
         reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
             options.decode_graph_buckets)?);

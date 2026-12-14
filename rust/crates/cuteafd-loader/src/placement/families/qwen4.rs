@@ -2687,6 +2687,33 @@ mod tests {
     }
 
     #[test]
+    fn pooled_sub_mib_rounding_persists_under_gpu_reserve_override() {
+        use crate::placement::planner::SUB_MIB_POOL_GROUP;
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(4)).unwrap();
+        let baseline_inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: 96 << 30 }, 0, Some(131072),
+            ResidentWeights(0), None);
+        let baseline = admitted(&baseline_inputs).unwrap().1;
+        let pooled_rows = |plan: &ResolvedPlan| -> Vec<(Location, PlanLifetime, String, u64)> {
+            plan.facts.allowances.iter()
+                .filter(|owner| owner.source.starts_with(SUB_MIB_POOL_GROUP))
+                .map(|owner| (owner.location, owner.lifetime, owner.source.clone(), owner.bytes))
+                .collect()
+        };
+        let expected = pooled_rows(&baseline);
+        assert!(!expected.is_empty());
+        for reserve in [0u64, 256 << 20] {
+            let solved = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }.scoped(|| {
+                let inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: 96 << 30 }, 0, Some(131072),
+                    ResidentWeights(0), None);
+                admitted(&inputs).unwrap().1
+            });
+            assert_eq!(solved.budgets[0].headroom, reserve);
+            assert_eq!(pooled_rows(&solved), expected, "reserve={reserve}");
+        }
+    }
+
+    #[test]
     fn dual_rank_ple_workspace_gates_scratch_and_staging_on_ple_owner() {
         let mut config = crate::plan::testing::qwen4_config(4);
         config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);

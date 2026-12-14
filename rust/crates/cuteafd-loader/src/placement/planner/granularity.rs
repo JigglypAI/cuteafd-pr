@@ -263,8 +263,8 @@ pub fn fixed_request_tails(components: &mut Vec<Component>, maximum: u64, skip: 
 /// rounds its own. An owner no tail backs counts when it is one fixed request
 /// at or below one MiB. `components` must be one complete placement selection
 /// (every component that selection activates), because the rounding is not
-/// additive across owner groups. Returns one allowance per device and phase,
-/// each live in exactly that phase.
+/// additive across owner groups. Returns one physical allowance per device and
+/// phase, each live in exactly that phase.
 pub fn pooled_small_request_tails(components: &[&Component], order: PhaseOrder, maximum: u64)
     -> Result<Vec<Component>, Refusal> {
     let mut backed = BTreeSet::new();
@@ -302,7 +302,7 @@ pub fn pooled_small_request_tails(components: &[&Component], order: PhaseOrder, 
             tails.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(bytes, maximum),
-                kind: ComponentKind::Allowance(Allowance {
+                kind: ComponentKind::PhysicalAllowance(Allowance {
                     location,
                     bytes,
                     lifetime: Lifetime { first: phase, last: phase },
@@ -499,7 +499,7 @@ mod tests {
         let tails = pooled_small_request_tails(&components.iter().collect::<Vec<_>>(),
             PhaseOrder::TARGET_THEN_DRAFT, 8)?;
         let charged = tails.iter().map(|tail| match &tail.kind {
-            ComponentKind::Allowance(a) => {
+            ComponentKind::PhysicalAllowance(a) => {
                 assert_eq!((a.location, a.lifetime.first), (gpu, a.lifetime.last));
                 assert!(a.source.starts_with(SUB_MIB_POOL_GROUP) && a.source.contains("/gpu1 ("), "{}", a.source);
                 assert_eq!(tail.bytes, ByteCurve::fixed(a.bytes, 8));

@@ -179,6 +179,27 @@ fn allowance(
     })
 }
 
+fn physical_allowance(
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance {
+            location,
+            bytes,
+            lifetime,
+            source,
+            assumed,
+        }),
+    })
+}
+
 /// Push copies and the model do not coexist. The device cache copy stream
 /// is always retained; the draft mark copy stream follows admitted marks.
 fn stream_counts(push: bool, draft_marks: bool, vision: bool, host: bool, waves: u64) -> (u64, u64) {
@@ -527,7 +548,7 @@ impl MiniInputs {
             true,
             maximum,
         ));
-        out.extend(allowance(
+        out.extend(physical_allowance(
             location,
             self.code,
             Lifetime::RESIDENT,
@@ -862,7 +883,7 @@ mod stream_tests {
                 let mut init = Vec::new();
                 let mut handles = Vec::new();
                 for component in &components {
-                    let ComponentKind::Allowance(owner) = &component.kind else { panic!("BLAS allowance") };
+                    let ComponentKind::PhysicalAllowance(owner) = &component.kind else { panic!("BLAS allowance") };
                     if !owner.lifetime.contains(phase, order) { continue; }
                     assert_eq!(owner.location, Location::coordinator(0));
                     assert!(!owner.assumed);

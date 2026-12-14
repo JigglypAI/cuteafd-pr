@@ -566,3 +566,54 @@ fn mini_dflash_real_headers_fixed_budget() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mini_physical_driver_allowances_persist_under_gpu_reserve_override() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather, Coordinator, FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{serving::{BlasHead, BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER}, Operation, PrefillShape};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let (cfg, dir, checkpoint) = mini_test_checkpoint()?;
+    let input = PlanInput::open(dir.path())?;
+    let shape = PrefillShape { rows: 256, waves: 1 };
+    let admit = |reserve: Option<u64>| -> anyhow::Result<_> {
+        MemoryPolicy { gpu_reserve: reserve, ..Default::default() }.scoped(|| {
+            let facts = gather(&FactsRequest {
+                vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+                checkpoint: &checkpoint, catalog: input.expert_catalog()?, cfg: &cfg,
+                kv_format: cuteafd_core::GqaRowServingLayout::I8, swa_format: cuteafd_core::GqaRowServingLayout::I8,
+                drafter: None, dflash: None, manifest_path: None, manifest: None,
+                coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(96 << 30, None) },
+                prefill: shape, decode_graphs: false, decode_graph_buckets: false, decode_rows: 64, context_tokens: 4096, pool_tokens: Some(8192),
+                target_pool_tokens: None, sequences: 4, host: (512 << 30, 480 << 30),
+                host_cache_bytes: Some(0), prefix_entries: 8, prefix_mark_budget: 2 << 30,
+                head: BlasHead::Gemm, expert_usage: false,
+                resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+            })?;
+            let req = shared::request(facts.context, Some(8192), facts.routed.len(), shape,
+                Operation::Serving, facts.resident_weight_limit);
+            Ok(facts.admit(req)?.solved)
+        })
+    };
+    let baseline = admit(None)?;
+    let pick = |plan: &crate::placement::planner::ResolvedPlan, prefix: &str| -> Vec<_> {
+        plan.facts.allowances.iter().filter(|a| a.source.starts_with(prefix)).cloned().collect()
+    };
+    let expected_slabs = pick(&baseline, "inkling2_mini/driver-stream-slabs/gpu0");
+    let expected_code = pick(&baseline, "Inkling 2 Mini selected-program loaded code");
+    let expected_handles = pick(&baseline, CUBLAS_HANDLE_OWNER);
+    let expected_init = pick(&baseline, BLAS_INITIALIZATION_OWNER);
+    assert_eq!(expected_slabs.len(), 1);
+    assert_eq!(expected_code.len(), 1);
+    assert!(!expected_handles.is_empty());
+    assert!(!expected_init.is_empty());
+    for reserve in [0u64, 256 << 20] {
+        let solved = admit(Some(reserve))?;
+        assert_eq!(solved.budgets[0].headroom, reserve);
+        assert_eq!(pick(&solved, "inkling2_mini/driver-stream-slabs/gpu0"), expected_slabs, "reserve={reserve}");
+        assert_eq!(pick(&solved, "Inkling 2 Mini selected-program loaded code"), expected_code, "reserve={reserve}");
+        assert_eq!(pick(&solved, CUBLAS_HANDLE_OWNER), expected_handles, "reserve={reserve}");
+        assert_eq!(pick(&solved, BLAS_INITIALIZATION_OWNER), expected_init, "reserve={reserve}");
+    }
+    Ok(())
+}

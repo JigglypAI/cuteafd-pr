@@ -7874,3 +7874,58 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "V4.1 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
+
+/// Regression for #801 Review #2864 I1: V4.1 converts SM120 cuBLAS handles and
+/// BLAS initialization through `serving::blas_occupancy`, so both coordinator
+/// GPUs must retain them (plus offline CUDA context & selected native modules)
+/// under `GPU_RESERVE=0` and non-zero `GPU_RESERVE`.
+#[test]
+fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_override() {
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+    let dir = strict_v41_snapshot(false);
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let options = PlanOptions {
+        vision: MediaMode::Rtx(Some(0)),
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2],
+            prefill_rows: 256,
+            onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+            context_tokens: 262_144,
+            pool_tokens: Some(262_144),
+            workspace_manifest: v41_workspace(dir.path()),
+            ..Default::default()
+        }),
+        ..sparks(4)
+    };
+    let baseline = input.plan(&options).unwrap();
+    assert!(baseline.executable(), "{}", render(&baseline));
+    let base_devices = &baseline.memory_layout.as_ref().unwrap().devices;
+    let blas_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> (u64, u64) {
+        let handles = items.iter().filter(|i| i.group.starts_with(CUBLAS_HANDLE_OWNER)).map(|i| i.bytes).sum();
+        let init = items.iter().filter(|i| i.group.starts_with(BLAS_INITIALIZATION_OWNER)).map(|i| i.bytes).sum();
+        (handles, init)
+    };
+    let context_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> u64 {
+        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 selected native modules")
+            .map(|i| i.bytes).sum()
+    };
+    for gpu in 0..2 {
+        let (handles, init) = blas_bytes(&base_devices[gpu].items);
+        assert!(handles >= 64 << 20 && init == 2 << 20, "gpu{gpu}: baseline BLAS ({handles}, {init})");
+        assert!(context_bytes(&base_devices[gpu].items) > 0, "gpu{gpu}: baseline offline context+modules");
+    }
+    for reserve in [0u64, 256 << 20] {
+        let overridden = MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }
+            .scoped(|| input.plan(&options).unwrap());
+        assert!(overridden.executable(), "GPU_RESERVE={reserve}: {}", render(&overridden));
+        let devices = &overridden.memory_layout.as_ref().unwrap().devices;
+        for gpu in 0..2 {
+            assert_eq!(blas_bytes(&devices[gpu].items), blas_bytes(&base_devices[gpu].items),
+                "gpu{gpu} GPU_RESERVE={reserve}: SM120 cuBLAS handles & BLAS init must persist");
+            assert_eq!(context_bytes(&devices[gpu].items), context_bytes(&base_devices[gpu].items),
+                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & selected native modules must persist");
+        }
+    }
+}
