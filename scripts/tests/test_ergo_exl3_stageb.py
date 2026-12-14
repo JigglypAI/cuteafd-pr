@@ -473,11 +473,19 @@ def test_wip_coordinator_keeps_an_empty_expert_list():
     # An empty coordinator list is a decision (Spark-only exl3-ergo-k45-mul1), not an unset one.
     import re
     import subprocess
-    value, = re.findall(r'"CUTEAFD_WIP_EXPERT_FAMILIES=(\$\{CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES.*\})" \\\n',
-                        (ROOT / "wip.sh").read_text())
+    script = (ROOT / "wip.sh").read_text()
+    assign, = re.findall(r"^wip_coordinator_expert_families=.*$", script, re.M)
+    key, = re.findall(r"^ +printf 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=.*$", script, re.M)
+    docker, = re.findall(r' -e "(CUTEAFD_WIP_EXPERT_FAMILIES=[^"]+)"', script)
+
     def resolve(**env):
-        return subprocess.run(["bash", "-c", f'printf %s "{value}"'], env=env, check=True,
-                              capture_output=True, text=True).stdout
+        # Evaluate both consumers so an empty list cannot reuse an inherited slot.
+        result = subprocess.run(["bash", "-uc", f'{assign}\n{key}\necho "{docker}"'],
+                                env=env, check=True, capture_output=True, text=True)
+        return [line.split("=", 1)[1] for line in result.stdout.splitlines()]
+
     spark = "ergo:exl3-k45-mul1"
-    assert resolve(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES="", CUTEAFD_WIP_EXPERT_FAMILIES=spark) == ""
-    assert resolve(CUTEAFD_WIP_EXPERT_FAMILIES=spark) == spark
+    assert resolve(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES="", CUTEAFD_WIP_EXPERT_FAMILIES=spark) == ["", ""]
+    assert resolve(CUTEAFD_WIP_EXPERT_FAMILIES=spark) == [spark, spark]
+    assert resolve(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES="glm:exl3-k45",
+                   CUTEAFD_WIP_EXPERT_FAMILIES=spark) == ["glm:exl3-k45"] * 2
