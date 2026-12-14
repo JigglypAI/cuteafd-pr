@@ -182,8 +182,11 @@ hosts, and checks every card's local/remote seals and
 preflight on coordinator and every Spark. For non-built WIP arms (`--arm` or
 `--arm-wip`) that also pass `--arm-repo`, preflight likewise checks the
 launcher checkout's revision against the slot's sealed `.cuteafd-source-revision`
-on coordinator and every active Spark host and refuses on mismatch unless
-`--allow-arm-repo-mismatch` is passed. Sealed slots are immutable per clean
+strictly on coordinator (`raptor`) and on every non-cloned Spark host (accepting
+a different Spark commit with a note when the Spark role's `META.json` carries
+`cloned_from`, as in `--role coordinator --from-slot`), refuses on mismatch
+unless `--allow-arm-repo-mismatch` is passed, and records each host's
+`sealed_source_revision` in the job artifacts. Sealed slots are immutable per clean
 commit and build options: rebuilding the exact same commit under the same
 `--task` reuses the root/slot idempotently (and unsealed roots from failed
 compiles can be reused directly by the same task/owner), whereas building a
@@ -419,7 +422,8 @@ and arms for cleanup. Source worktrees are retained for inspection.
   resolved per arm, so a PATH without cuteafd needs no manual flag; a missing
   slot binary names the path to build.
 - A state directory holds one run. `--resume` keeps passed jobs and reruns the
-  failed or missing ones, moving the earlier attempt to `attempt-N/`. Without
+  failed or missing ones, moving the earlier attempt to `attempt-N/`; passing
+  `--resume` with fewer arms than the existing `plan.json` is refused. Without
   `--state`/`--task`, each run gets a fresh time-stamped state.
 - `summary.md`: before -> after per card and metric with ratios and paired
   medians, then each job's spec/cache/trace/profile status and its first real

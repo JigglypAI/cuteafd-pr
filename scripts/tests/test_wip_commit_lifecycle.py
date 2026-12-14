@@ -203,6 +203,7 @@ def _patch_build_arms_env(monkeypatch, tmp_path: Path) -> Path:
         ('build_lock_mode', 'cpu-export'),
         ('build_slot_capable', True),
         ('seed_option_capable', True),
+        ('auto_name_capable', True),
         ('lan_seeds_known', ('kakapo', 'cassowary')),
         ('toolchain_hash', 'abc12345'),
     ):
@@ -1234,14 +1235,18 @@ def test_release_record_wip_slot_and_enrich_slot_registration(tmp_path):
 
 
 def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retry(tmp_path):
-    """Important 1 (part A): when `--from-slot` creates a brand-new clone destination and
-    compilation fails before sealing, `wip.sh`'s EXIT handler removes the newly created local
-    and Spark clone slots (and owner metadata) so the base binary is never left validly sealed
-    under commit B's name, existing slots stay untouched, and retrying commit B succeeds."""
+    """Important 1 (R3+R4) + Nit 2: when `--from-slot` creates a brand-new clone destination
+    and compilation fails before sealing — including on a real LAN seed (`kakapo`) AFTER
+    `wip_build_resource_release explicit` has released the seed lease — `wip.sh`'s EXIT
+    handler removes the newly created local and Spark clone slots (and owner metadata) so the
+    base binary is never left validly sealed under commit B's name, existing slots stay
+    untouched, and retrying commit B succeeds. Also verifies: (a) slot-owners generation
+    mismatch skips deletion safely on both local and Spark hosts, and (b) ssh failure prints
+    a visible stderr warning naming the host and leftover Spark folder."""
     cache_root = tmp_path / 'caches'
     state_dir = cache_root / 'builds' / 'wip-claude804'
-    spark_root = tmp_path / 'spark-rhea' / 'builds' / 'wip-claude804'
-    # Base slot (commit A) and existing good slot (commit A) on coordinator & Spark.
+    spark_root = tmp_path / 'spark-kakapo' / 'builds' / 'wip-claude804'
+    # Base slot (commit A) and existing good slot (commit A) on coordinator & LAN seed kakapo.
     _seal_real_slot(
         state_dir, instance='claude804', slot='claude804', role='coordinator',
         revision=SHA_A, binary_marker='BIN_BASE_804', generation='g-base',
@@ -1287,6 +1292,8 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     )
     ssh_stub.chmod(0o755)
 
+    # Case 1: Real LAN seed `kakapo` where `wip_build_resource_release explicit` runs and
+    # releases the seed lease BEFORE coordinator compile fails -> BOTH local AND kakapo rolled back!
     harness = (
         'set -euo pipefail\n'
         'release_is_lan_seed() { [[ "$1" == kakapo || "$1" == cassowary ]]; }\n'
@@ -1296,6 +1303,9 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
         + f'slot={new_slot!r}\n'
         + 'from_slot=claude804\n'
         + 'wip_generation=gen-fail-b\n'
+        + 'wip_granted_seed=kakapo\n'
+        + 'sleep 60 &\n'
+        + 'wip_build_resource_pid=$!\n'
         + 'trap wip_build_resource_release EXIT\n'
         + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"\n'
         + f'python3 {str(ROOT / "scripts/lib/wip_slot_lifecycle.py")!r} record-slot-owner --state-dir "$state_dir" --instance claude804 --slot "$slot" --requested-slot claude-ingress820 --from-slot "$from_slot" --revision {SHA_B!r} --owner claude --item-id 820\n'
@@ -1303,14 +1313,16 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
         + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$state_dir" --slot "$slot" --role coordinator --generation "$wip_generation" --source "$state_dir/slots/$from_slot/coordinator"\n'
         + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$spark_root" --slot "$slot" --generation "$wip_generation"\n'
         + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$spark_root" --slot "$slot" --role spark-expert --generation "$wip_generation" --source "$spark_root/slots/$from_slot/spark-expert"\n'
-        + 'wip_clone_created_remote_hosts+=(rhea)\n'
+        + 'wip_clone_created_remote_hosts+=(kakapo)\n'
         + 'wip_clone_created_remote_roots+=("$spark_root")\n'
         + 'test -s "$state_dir/slots/$slot/coordinator/FINGERPRINT"\n'
         + 'test -s "$spark_root/slots/$slot/spark-expert/FINGERPRINT"\n'
-        + '# Calling explicit mid-build release must NOT roll back the clone.\n'
+        + '# Release the kakapo LAN seed lease mid-build (as wip.sh:2606 does before coordinator compile).\n'
         + 'wip_build_resource_release explicit\n'
+        + 'test -z "${wip_granted_seed:-}" && test -z "${wip_build_resource_pid:-}"\n'
         + 'test -s "$state_dir/slots/$slot/coordinator/FINGERPRINT"\n'
-        + '# Simulate compile failure BEFORE wip_build_sealed=1!\n'
+        + 'test -s "$spark_root/slots/$slot/spark-expert/FINGERPRINT"\n'
+        + '# Simulate coordinator compile failure BEFORE wip_build_sealed=1!\n'
         + 'exit 1\n'
     )
     proc = subprocess.run(
@@ -1319,13 +1331,15 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
         capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 1
-    assert 'rolled back failed --from-slot clone destination' in proc.stderr
+    assert f'rolled back failed --from-slot clone destination {state_dir}/slots/{new_slot}' in proc.stderr
+    assert f'rolled back failed --from-slot clone destination kakapo:{spark_root}/slots/{new_slot}' in proc.stderr
 
     # On disk after failed clone compile:
     assert not (state_dir / 'slots' / new_slot).exists(), 'failed clone slot must not remain on coordinator'
     assert not (state_dir / 'slot-owners' / f'{new_slot}.meta.json').exists()
     assert not (state_dir / 'slot-owners' / new_slot).exists()
-    assert not (spark_root / 'slots' / new_slot).exists(), 'failed clone slot must not remain on Spark'
+    assert not (spark_root / 'slots' / new_slot).exists(), 'failed clone slot must not remain on LAN seed kakapo'
+    assert not (spark_root / 'slot-owners' / new_slot).exists()
     # Pre-existing base and commit-A slots are untouched!
     assert (state_dir / 'slots/claude-ingress820/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_GOOD_A'
     assert (state_dir / 'slots/claude804/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_BASE_804'
@@ -1338,14 +1352,99 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     )
     assert retry['slot'] == new_slot and retry['action'] == 'commit-derived-clone'
 
-    # When wip_build_sealed=1 (or exit 0), rollback must NOT delete the sealed slot.
+    # Case 2 (Nit 2): Generation mismatch in slot-owners/<slot> MUST refuse deletion on BOTH
+    # local and Spark hosts and log clear skip lines!
+    harness_gen_mismatch = (
+        'set -euo pipefail\n'
+        'release_is_lan_seed() { [[ "$1" == kakapo || "$1" == cassowary ]]; }\n'
+        + helpers
+        + f'\nstate_dir={str(state_dir)!r}\n'
+        + f'spark_root={str(spark_root)!r}\n'
+        + f'slot={new_slot!r}\n'
+        + 'from_slot=claude804\n'
+        + 'wip_generation=gen-old-build\n'
+        + 'trap wip_build_resource_release EXIT\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"\n'
+        + 'wip_clone_created_slot=1\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$state_dir" --slot "$slot" --role coordinator --generation "$wip_generation" --source "$state_dir/slots/$from_slot/coordinator"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$spark_root" --slot "$slot" --generation "$wip_generation"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$spark_root" --slot "$slot" --role spark-expert --generation "$wip_generation" --source "$spark_root/slots/$from_slot/spark-expert"\n'
+        + 'wip_clone_created_remote_hosts+=(kakapo)\n'
+        + 'wip_clone_created_remote_roots+=("$spark_root")\n'
+        + '# Another build took ownership of slot-owners/<slot> on both hosts.\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation gen-newer-owner\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$spark_root" --slot "$slot" --generation gen-newer-owner\n'
+        + 'exit 1\n'
+    )
+    proc_gen = subprocess.run(
+        ['bash', '-c', harness_gen_mismatch],
+        env={**os.environ, 'PATH': f'{stub_bin}:{os.environ["PATH"]}'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc_gen.returncode == 1
+    assert 'skipped local rollback' in proc_gen.stderr and 'gen-newer-owner' in proc_gen.stderr
+    assert 'skipped remote rollback' in proc_gen.stderr and f'kakapo:{spark_root}/slots/{new_slot}' in proc_gen.stderr
+    assert (state_dir / 'slots' / new_slot / 'coordinator/FINGERPRINT').is_file()
+    assert (spark_root / 'slots' / new_slot / 'spark-expert/FINGERPRINT').is_file()
+
+    # Clean up the gen-newer-owner test artifacts before Case 3.
+    import shutil
+    shutil.rmtree(state_dir / 'slots' / new_slot)
+    shutil.rmtree(spark_root / 'slots' / new_slot)
+
+    # Case 3: When ssh fails during Spark rollback, print a visible stderr warning naming the
+    # host and leftover Spark folder instead of silently swallowing the failure!
+    fail_bin = tmp_path / 'fail-ssh-bin'
+    fail_bin.mkdir()
+    fail_ssh = fail_bin / 'ssh'
+    fail_ssh.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "ssh: connect to host kakapo port 22: Connection timed out" >&2\n'
+        'exit 255\n',
+        encoding='utf-8',
+    )
+    fail_ssh.chmod(0o755)
+    harness_ssh_fail = (
+        'set -euo pipefail\n'
+        'release_is_lan_seed() { [[ "$1" == kakapo || "$1" == cassowary ]]; }\n'
+        + helpers
+        + f'\nstate_dir={str(state_dir)!r}\n'
+        + f'spark_root={str(spark_root)!r}\n'
+        + f'slot={new_slot!r}\n'
+        + 'from_slot=claude804\n'
+        + 'wip_generation=gen-ssh-fail\n'
+        + 'trap wip_build_resource_release EXIT\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"\n'
+        + 'wip_clone_created_slot=1\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$state_dir" --slot "$slot" --role coordinator --generation "$wip_generation" --source "$state_dir/slots/$from_slot/coordinator"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$spark_root" --slot "$slot" --generation "$wip_generation"\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} clone --root "$spark_root" --slot "$slot" --role spark-expert --generation "$wip_generation" --source "$spark_root/slots/$from_slot/spark-expert"\n'
+        + 'wip_clone_created_remote_hosts+=(kakapo)\n'
+        + 'wip_clone_created_remote_roots+=("$spark_root")\n'
+        + 'exit 1\n'
+    )
+    proc_ssh = subprocess.run(
+        ['bash', '-c', harness_ssh_fail],
+        env={**os.environ, 'PATH': f'{fail_bin}:{os.environ["PATH"]}'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc_ssh.returncode == 1
+    assert not (state_dir / 'slots' / new_slot).exists(), 'local rollback still runs when ssh fails'
+    assert (spark_root / 'slots' / new_slot / 'spark-expert/FINGERPRINT').is_file()
+    assert 'WARNING: remote rollback' in proc_ssh.stderr
+    assert f'kakapo:{spark_root}/slots/{new_slot}' in proc_ssh.stderr
+    assert 'ssh exit 255' in proc_ssh.stderr
+
+    # Case 4: When wip_build_sealed=1 (or exit 0), rollback must NOT delete the sealed slot.
     harness_ok = (
         'set -euo pipefail\n'
         'release_is_lan_seed() { return 1; }\n'
         + helpers
         + f'\nstate_dir={str(state_dir)!r}\n'
         + f'slot={new_slot!r}\n'
+        + 'wip_generation=gen-sealed\n'
         + 'trap wip_build_resource_release EXIT\n'
+        + f'python3 {str(ROOT / "scripts/build/wip-slot-reuse.py")!r} claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"\n'
         + 'mkdir -p "$state_dir/slots/$slot/coordinator"\n'
         + 'wip_clone_created_slot=1\n'
         + 'wip_build_sealed=1\n'
@@ -1356,14 +1455,35 @@ def test_failed_from_slot_clone_rolls_back_local_and_spark_slots_and_allows_retr
     assert (state_dir / 'slots' / new_slot / 'coordinator').is_dir()
 
 
-def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch, tmp_path):
-    """Important 1 (part B): `--arm-wip` + `--arm-repo` resolves the launcher commit and
-    verifies it against `.cuteafd-source-revision` on coordinator and every active Spark in
-    `preflight_job`, failing closed on mismatch unless `--allow-arm-repo-mismatch` is set."""
+def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch, tmp_path, capsys):
+    """Important 2 (R4): `--arm-wip` + `--arm-repo` verifies `.cuteafd-source-revision` strictly
+    on coordinator (`raptor`) and on non-cloned Spark roles, accepts a cloned Spark role whose
+    `META.json` carries `cloned_from` (as in `--role coordinator --from-slot`) with an
+    informative log note, refuses coordinator mismatch (even with `cloned_from`), and records
+    `sealed_source_revision` on every host in `artifacts` with or without
+    `--allow-arm-repo-mismatch`."""
     repo_a = tmp_path / 'repo-a'
     rev_a = _init_git_repo(repo_a, message='rev-a')
     repo_b = tmp_path / 'repo-b'
     rev_b = _init_git_repo(repo_b, message='rev-b')
+
+    # 0. Real wip-slot-reuse.py clone + real slot_check exposes both cloned_from and sealed_source_revision!
+    clone_root = tmp_path / 'clone-root'
+    _seal_real_slot(
+        clone_root, instance='claude804', slot='claude804', role='coordinator',
+        revision=rev_a, binary_marker='BIN_BASE', generation='g-base',
+    )
+    slot_reuse.claim(clone_root, 'claude-clone', 'g-clone')
+    clone_args = type('Args', (), {
+        'root': str(clone_root), 'slot': 'claude-clone', 'role': 'coordinator',
+        'generation': 'g-clone', 'source': str(clone_root / 'slots/claude804/coordinator'),
+    })()
+    assert slot_reuse.copy_slot(clone_args, clone=True) == 0
+    real_clone_meta = json.loads(cards.slot_check(
+        {'instance': 'claude804', 'slot': 'claude-clone', 'root': str(clone_root)}, 'raptor',
+    ))
+    assert real_clone_meta['cloned_from'] == 'claude804'
+    assert real_clone_meta['sealed_source_revision'] == rev_a
 
     monkeypatch.setattr(cards, 'container_targets', lambda job: None)
     monkeypatch.setattr(cards, 'preflight_deployment', lambda job, arm: {
@@ -1378,7 +1498,7 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
         'entry': {'set': {}, 'family': 'ergo', 'sparks': ['ostrich'], 'run_args': ['--wip', 'claude-ingress820']},
     }
 
-    # 1. Resolve --arm-wip arm with --arm-repo pointing at rev_b while slot is sealed at rev_a -> FAILS CLOSED!
+    # 1. Resolve --arm-wip arm with --arm-repo pointing at rev_b while both roles are sealed at rev_a -> FAILS CLOSED!
     arms_bad = {'cand': {'instance': 'cand', 'slot': 'claude-ingress820', 'wip_instance': 'claude804'}}
     cards.resolve_launchers(arms_bad, [f'cand={repo_b}'], {}, repo_a, tmp_path, 't1', dry=False)
     assert arms_bad['cand']['explicit_arm_repo'] is True
@@ -1397,7 +1517,7 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
     assert 'ostrich: slot claude804:claude-ingress820 sealed source revision' in msg
     assert '--allow-arm-repo-mismatch' in msg
 
-    # 2. Coordinator matches rev_b, Spark ostrich holds rev_a -> STILL FAILS CLOSED on Spark!
+    # 2a. Coordinator matches rev_b, Spark ostrich holds rev_a WITHOUT cloned_from -> STILL REFUSED!
     monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
         'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
         'sealed_source_revision': rev_b if host == 'raptor' else rev_a,
@@ -1406,7 +1526,49 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
     with pytest.raises(ValueError, match=r'ostrich: slot claude804:claude-ingress820 sealed source revision'):
         cards.preflight_job(fake_job, arms_bad['cand'])
 
-    # 3. With explicit --allow-arm-repo-mismatch -> SUCCEEDS!
+    # 2b. Coordinator matches rev_b, Spark ostrich holds rev_a WITH cloned_from -> ACCEPTED with note
+    # AND BOTH rev_b (raptor) and rev_a (ostrich) recorded in sealed_source_revision!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_b if host == 'raptor' else rev_a,
+        **({'cloned_from': 'claude804'} if host != 'raptor' else {}),
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    capsys.readouterr()
+    artifacts_cloned = cards.preflight_job(fake_job, arms_bad['cand'])
+    out_cloned = capsys.readouterr().out
+    assert 'ostrich: slot claude804:claude-ingress820' in out_cloned
+    assert 'cloned_from=claude804' in out_cloned
+    assert rev_a in out_cloned and rev_b in out_cloned
+    assert artifacts_cloned['raptor']['sealed_source_revision'] == rev_b
+    assert artifacts_cloned['ostrich']['sealed_source_revision'] == rev_a
+
+    # 2c. Coordinator mismatches rev_a != rev_b EVEN IF coordinator carries cloned_from -> STILL REFUSED!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_a,
+        'cloned_from': 'claude804',
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    with pytest.raises(ValueError, match=r'raptor: slot claude804:claude-ingress820 sealed source revision'):
+        cards.preflight_job(fake_job, arms_bad['cand'])
+
+    # 2d. Spark with cloned_from but TAMPERED (unsealed) .cuteafd-source-revision -> STILL REFUSED!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_b if host == 'raptor' else None,
+        **({'cloned_from': 'claude804', 'sealed_source_revision_unsealed': True} if host != 'raptor' else {}),
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
+    with pytest.raises(ValueError, match=r'ostrich: slot claude804:claude-ingress820 sealed source revision'):
+        cards.preflight_job(fake_job, arms_bad['cand'])
+
+    # 3. With explicit --allow-arm-repo-mismatch -> SUCCEEDS AND records both sealed commits!
+    monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
+        'slot': arm['slot'], 'seal_sha256': 'a' * 64, 'artifact_manifest_sha256': 'b' * 64,
+        'sealed_source_revision': rev_a,
+        'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
+    }))
     arms_override = {'cand': {'instance': 'cand', 'slot': 'claude-ingress820', 'wip_instance': 'claude804'}}
     cards.resolve_launchers(
         arms_override, [f'cand={repo_b}'], {}, repo_a, tmp_path, 't1', dry=False,
@@ -1415,6 +1577,8 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
     assert arms_override['cand']['allow_arm_repo_mismatch'] is True
     artifacts_override = cards.preflight_job(fake_job, arms_override['cand'])
     assert set(artifacts_override) == {'raptor', 'ostrich'}
+    assert artifacts_override['raptor']['sealed_source_revision'] == rev_a
+    assert artifacts_override['ostrich']['sealed_source_revision'] == rev_a
 
     # 4. Matching revision (both raptor and ostrich sealed at rev_b) -> SUCCEEDS without override!
     monkeypatch.setattr(cards, 'slot_check', lambda arm, host: json.dumps({
@@ -1424,6 +1588,8 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
     }))
     artifacts_ok = cards.preflight_job(fake_job, arms_bad['cand'])
     assert set(artifacts_ok) == {'raptor', 'ostrich'}
+    assert artifacts_ok['raptor']['sealed_source_revision'] == rev_b
+    assert artifacts_ok['ostrich']['sealed_source_revision'] == rev_b
 
     # 5. Dirty --arm-repo matches dirty sealed slot and mismatches clean slot.
     (repo_b / 'f.txt').write_text('dirty-edit\n', encoding='utf-8')
@@ -1437,7 +1603,9 @@ def test_arm_wip_with_arm_repo_verifies_sealed_revision_in_preflight(monkeypatch
         'sealed_source_revision': f'{rev_b} dirty',
         'contents': {'packages': [], 'spark_variants': [], 'audio': None, 'pcm_audio': None, 'tp_roles': None},
     }))
-    assert set(cards.preflight_job(fake_job, arms_dirty['cand'])) == {'raptor', 'ostrich'}
+    artifacts_dirty = cards.preflight_job(fake_job, arms_dirty['cand'])
+    assert artifacts_dirty['raptor']['sealed_source_revision'] == f'{rev_b} dirty'
+    assert artifacts_dirty['ostrich']['sealed_source_revision'] == f'{rev_b} dirty'
 
 
 def test_two_arm_wip_runs_in_one_state_folder_refuse_live_lock_and_slot_overwrite(monkeypatch, tmp_path):
@@ -1949,3 +2117,122 @@ def test_clean_commit_build_key_mismatch_unsealed_reuse_from_slot_same_commit_an
     monkeypatch.setattr(cards, 'submodule_problems', lambda path: [])
     resolved_src, mode = cards.resolve_build_source(src_task, 'cand', actual_rev)
     assert resolved_src == real_src and mode == 'reuse-commit'
+
+
+def test_wip_cards_auto_name_forwards_flag_and_reads_back_build_key_derived_slot(monkeypatch, tmp_path):
+    """Review #3038 Nit 1: when `wip-cards --auto-name` builds the SAME clean commit with
+    different build options/build_key, `build_arms` forwards `--auto-name` + `--result-json`
+    to `wip.sh` and reads back the derived slot so `arm['slot']`, `build-<arm>.json`,
+    `plan.json`, and `verify_built_slot_revision` all track the new slot without a broken
+    'Pass --auto-name' refusal or mutating the earlier slot."""
+    builds_dir = _patch_build_arms_env(monkeypatch, tmp_path)
+    repo = tmp_path / 'repo'
+    rev_a = _init_git_repo(repo, message='clean-a')
+    task = 'same-commit-diff-opts'
+
+    # Pre-existing sealed slot i1:s1 at rev_a with options key K1 / build_key BK1.
+    root = _write_wip_root(
+        builds_dir, tmp_path, task=task, instance='i1', slot='s1',
+        revision=rev_a, owner='claude', item_id=829, binary_marker='BIN_OPT1',
+    )
+    _seal_real_slot(
+        root, instance='i1', slot='s1', role='coordinator',
+        revision=rev_a, binary_marker='BIN_OPT1', generation='g-opt1', build_key='1' * 64,
+    )
+    lc.record_slot_owner(
+        root, instance='i1', slot='s1', requested_slot='s1', revision=rev_a,
+        owner='claude', item_id=829, task=task, base_build_key='a' * 64,
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run_build(cmd, *, env=None, cwd=None, timeout=None):
+        if any('wip-source-checkout.sh' in str(c) for c in cmd):
+            dest = Path(cmd[-1])
+            subprocess.run(['git', '-C', str(repo), 'clone', '-q', str(repo), str(dest)], check=True)
+            subprocess.run(['git', '-C', str(dest), 'checkout', '-q', '--detach', cmd[-2]], check=True)
+            return 0
+        if env and any(str(c).endswith('wip.sh') for c in cmd):
+            seen_cmds.append(list(cmd))
+            target_root = Path(env['WIP_ROOT'])
+            target_inst = env['WIP_INSTANCE']
+            req_slot = cmd[cmd.index('--slot') + 1]
+            has_auto = '--auto-name' in cmd
+            res_json = Path(cmd[cmd.index('--result-json') + 1]) if '--result-json' in cmd else None
+            # Run the exact real resolve_slot_target with different build options key K2!
+            resolved = lc.resolve_slot_target(
+                target_root, tmp_path, instance=target_inst, slot=req_slot, revision=rev_a,
+                owner=env.get('PEERSWARM_PEER'),
+                item_id=int(env['PEERSWARM_ITEM_ID']) if env.get('PEERSWARM_ITEM_ID') else None,
+                task=env.get('CUTEAFD_WIP_TASK'),
+                auto_name=has_auto, build_key='2' * 64, base_build_key='b' * 64, role='coordinator',
+            )
+            final_slot = resolved['slot']
+            _seal_real_slot(
+                target_root, instance=target_inst, slot=final_slot, role='coordinator',
+                revision=rev_a, binary_marker='BIN_OPT2', generation='g-opt2', build_key='2' * 64,
+            )
+            lc.record_slot_owner(
+                target_root, instance=target_inst, slot=final_slot,
+                requested_slot=env.get('CUTEAFD_WIP_REQUESTED_SLOT'), revision=rev_a,
+                owner=env.get('PEERSWARM_PEER'), item_id=env.get('PEERSWARM_ITEM_ID'),
+                task=env.get('CUTEAFD_WIP_TASK'), base_build_key='b' * 64,
+            )
+            if res_json is not None:
+                lc.write_slot_result(
+                    res_json, slot=final_slot, requested_slot=req_slot, instance=target_inst,
+                    state_dir=target_root, revision=rev_a, action=resolved['action'],
+                    auto_named=bool(resolved['auto_named']), redirected=bool(resolved['redirected']),
+                    role='coordinator', owner=env.get('PEERSWARM_PEER'),
+                    item_id=env.get('PEERSWARM_ITEM_ID'), task=env.get('CUTEAFD_WIP_TASK'),
+                    dry_run=False, sealed=True,
+                )
+        return 0
+
+    monkeypatch.setattr(cards, 'run_build', _fake_run_build)
+
+    # 1. With --auto-name: wip-cards forwards --auto-name & --result-json and reads back derived slot!
+    state_auto = tmp_path / 'st-auto'
+    state_auto.mkdir()
+    arms_auto = {'c': {'instance': 'i1', 'slot': 's1'}}
+    cards.build_arms(
+        {'c': rev_a}, arms_auto, [_coord_card()], state_auto, task, False, 'auto',
+        owner='claude', item_id=829, auto_name=True,
+    )
+    assert len(seen_cmds) == 1
+    assert '--auto-name' in seen_cmds[0]
+    assert '--result-json' in seen_cmds[0]
+
+    derived_slot = arms_auto['c']['slot']
+    assert derived_slot != 's1' and derived_slot.startswith('s1-')
+    assert arms_auto['c']['build_resolution']['auto_named'] is True
+    assert arms_auto['c']['build_resolution']['redirected'] is True
+    build_rec = json.loads((state_auto / 'build-c.json').read_text(encoding='utf-8'))
+    assert build_rec['slot'] == derived_slot and build_rec['sealed'] is True and build_rec['auto_named'] is True
+    plan_rec = json.loads((state_auto / 'plan.json').read_text(encoding='utf-8'))
+    assert plan_rec['arms']['c']['slot'] == derived_slot
+    # Original s1 untouched with BIN_OPT1; derived slot holds BIN_OPT2!
+    assert (root / 'slots/s1/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_OPT1'
+    assert (root / f'slots/{derived_slot}/coordinator/workspace/.cuteafd-wip/cuteafd').read_text().strip() == 'BIN_OPT2'
+
+    # 2. Without --auto-name: wip-cards does NOT forward --auto-name, and clean build_key mismatch refuses!
+    state_no = tmp_path / 'st-no-auto'
+    state_no.mkdir()
+    with pytest.raises(lc.SlotCollisionError, match='with different build_key'):
+        cards.build_arms(
+            {'c': rev_a}, {'c': {'instance': 'i1', 'slot': 's1'}}, [_coord_card()],
+            state_no, task, False, 'auto', owner='claude', item_id=829, auto_name=False,
+        )
+    assert len(seen_cmds) == 2
+    assert '--auto-name' not in seen_cmds[1] and '--result-json' not in seen_cmds[1]
+
+    # 3. auto_name_capable inspects source/wip.sh cleanly (True for current, False for legacy).
+    monkeypatch.undo()
+    modern_src = tmp_path / 'modern-src'
+    modern_src.mkdir()
+    (modern_src / 'wip.sh').write_text('#!/bin/sh\n# --auto-name --result-json\n', encoding='utf-8')
+    legacy_src = tmp_path / 'legacy-src'
+    legacy_src.mkdir()
+    (legacy_src / 'wip.sh').write_text('#!/bin/sh\n# old wip.sh\n', encoding='utf-8')
+    assert cards.auto_name_capable('deadbeef', source=modern_src) is True
+    assert cards.auto_name_capable('deadbeef', source=legacy_src) is False

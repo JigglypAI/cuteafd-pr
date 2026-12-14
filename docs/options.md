@@ -1251,9 +1251,11 @@ to deriving a fresh immutable `<slot>-<sha8>` (clones still require a
 destination slot that does not exist yet; if a `--from-slot` compile fails
 before sealing, `./wip.sh` rolls back the freshly created local and Spark clone
 destination so the base binary is never left sealed under the new slot's name).
-`--recreate` clears same-owner or unowned slots without tripping the pre-recreate
-commit collision check, while still refusing foreign peers' slots; any recorded
-disagreeing owner or item always fails closed even with `--auto-name` or
+`--recreate` checks the named slot's owner/peer (refusing foreign peers and
+refusing unowned slots when `PEERSWARM_PEER` or `PEERSWARM_ITEM_ID` is set)
+without tripping the pre-recreate commit collision check, then clears this
+instance's `slots/` directory and build caches; any recorded disagreeing owner
+or item on the named slot always fails closed even with `--auto-name` or
 `--recreate`. `--result-json FILE` atomically writes the resolved slot JSON (and
 live builds also write `<WIP_ROOT>/slot-resolve-<requested>.json` after sealing
 and print `WIP_RESOLVED_SLOT=...`); `./wip.sh --dry-run` runs the identical pure

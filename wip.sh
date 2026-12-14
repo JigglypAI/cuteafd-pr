@@ -96,8 +96,9 @@ Sealed slots and --from-slot clone targets are immutable per commit:
   Clean commits also compare build_key / build options so different families or
   Cargo features on the same HEAD do not silently swap the slot.
 - Dirty working trees (<sha> dirty) remain mutable across edit loops (wip.sh prints
-  a notice). --recreate clears same-owner/unowned slots while still refusing foreign
-  peers' slots.
+  a notice). --recreate checks the named slot's owner/peer (refusing foreign peers
+  and refusing unowned slots when PEERSWARM_PEER or PEERSWARM_ITEM_ID is set) before
+  clearing this instance's slots/ directory and build caches.
 - Building a different commit or clean build options into an existing slot, or
   cloning into an existing destination, fails closed by default and prints the
   deterministic <slot>-<sha8> name. Pass --auto-name to opt in to deriving a fresh
@@ -588,32 +589,62 @@ wip_rollback_failed_clone() {
   (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )) || return 0
   wip_clone_created_slot=0
   if [[ -n "${state_dir:-}" && "${state_dir:-}" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
-    if [[ -d "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]]; then
-      rm -rf -- "$state_dir/slots/$slot" 2>/dev/null || true
+    local owner_file="$state_dir/slot-owners/$slot" recorded_gen=""
+    if [[ -f "$owner_file" && ! -L "$owner_file" ]]; then
+      IFS= read -r recorded_gen <"$owner_file" || true
+      recorded_gen="${recorded_gen%$'\r'}"
     fi
-    rm -f -- "$state_dir/slot-owners/$slot" "$state_dir/slot-owners/$slot.meta.json" 2>/dev/null || true
-    echo "WIP: rolled back failed --from-slot clone destination $state_dir/slots/$slot" >&2
+    if [[ -z "${wip_generation:-}" || "$recorded_gen" != "$wip_generation" ]]; then
+      echo "WIP: skipped local rollback of $state_dir/slots/$slot (slot-owners generation '${recorded_gen:-<missing>}' != '${wip_generation:-<unset>}')" >&2
+    else
+      if [[ -d "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]]; then
+        rm -rf -- "$state_dir/slots/$slot" 2>/dev/null || true
+      fi
+      rm -f -- "$owner_file" "$state_dir/slot-owners/$slot.meta.json" 2>/dev/null || true
+      echo "WIP: rolled back failed --from-slot clone destination $state_dir/slots/$slot" >&2
+    fi
   fi
-  local idx host rroot
+  local idx host rroot rb_out rb_rc remote_gen
   for idx in "${!wip_clone_created_remote_hosts[@]}"; do
     host="${wip_clone_created_remote_hosts[$idx]}"
     rroot="${wip_clone_created_remote_roots[$idx]}"
     [[ -n "$host" && -n "$rroot" && "$rroot" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
-    if release_is_lan_seed "$host"; then
-      [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
-        kill -0 "$wip_build_resource_pid" 2>/dev/null || {
-        echo "WIP: LAN seed $host lease already released; skipped remote rollback of $rroot/slots/$slot" >&2
-        continue
-      }
+    if [[ -z "${wip_generation:-}" ]]; then
+      echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (wip_generation is unset)" >&2
+      continue
     fi
-    timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" bash -s -- "$rroot" "$slot" <<'ROLLBACK' >/dev/null 2>&1 || true
-rroot="$1"; slot="$2"
-[[ -n "$rroot" && "$rroot" != / && "$slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || exit 0
+    rb_rc=0
+    rb_out="$(
+      timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" bash -s -- "$rroot" "$slot" "$wip_generation" <<'ROLLBACK' 2>&1
+set -euo pipefail
+rroot="$1"; slot="$2"; expected_gen="$3"
+[[ -n "$rroot" && "$rroot" != / && "$slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && -n "$expected_gen" ]] || exit 0
+owner_file="$rroot/slot-owners/$slot"
+recorded_gen=""
+if [[ -f "$owner_file" && ! -L "$owner_file" ]]; then
+  IFS= read -r recorded_gen <"$owner_file" || true
+  recorded_gen="${recorded_gen%$'\r'}"
+fi
+if [[ "$recorded_gen" != "$expected_gen" ]]; then
+  echo "SKIP_GEN:${recorded_gen:-<missing>}"
+  exit 0
+fi
 if [[ -d "$rroot/slots/$slot" && ! -L "$rroot/slots/$slot" ]]; then
   rm -rf -- "$rroot/slots/$slot"
 fi
-rm -f -- "$rroot/slot-owners/$slot" "$rroot/slot-owners/$slot.meta.json"
+rm -f -- "$owner_file" "$rroot/slot-owners/$slot.meta.json"
+echo "ROLLED_BACK"
 ROLLBACK
+    )" || rb_rc=$?
+    if (( rb_rc != 0 )); then
+      echo "WIP: WARNING: remote rollback of failed --from-slot clone destination $host:$rroot/slots/$slot failed (ssh exit $rb_rc${rb_out:+: ${rb_out//$'\n'/ | }}); leftover Spark folder may block retries until removed" >&2
+    elif [[ "$rb_out" == *SKIP_GEN:* ]]; then
+      remote_gen="${rb_out##*SKIP_GEN:}"
+      remote_gen="${remote_gen%%$'\n'*}"
+      echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (slot-owners generation '${remote_gen:-<missing>}' != '$wip_generation')" >&2
+    elif [[ "$rb_out" == *ROLLED_BACK* ]]; then
+      echo "WIP: rolled back failed --from-slot clone destination $host:$rroot/slots/$slot" >&2
+    fi
   done
   wip_clone_created_remote_hosts=()
   wip_clone_created_remote_roots=()
@@ -1656,13 +1687,34 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
   fi
   echo "WIP build key: $wip_build_key (coordinator $wip_coordinator_key${wip_expert_key:+, expert $wip_expert_key})"
   if ((!recreate)) && [[ "$role" != expert && -f "$state_dir/slots/$slot/coordinator/META.json" ]]; then
-    python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" resolve-slot \
-      --state-dir "$state_dir" --cache-root "$(cuteafd_cache_root)" \
-      --instance "${WIP_INSTANCE:-}" --slot "$slot" \
-      --revision "$source_revision" --role coordinator \
-      --build-key "$wip_coordinator_key" --base-build-key "$wip_build_key" \
-      --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" \
-      --task "${CUTEAFD_WIP_TASK:-}" >/dev/null
+    wip_bk_resolve_args=(
+      "$repo_root/scripts/lib/wip_slot_lifecycle.py" resolve-slot
+      --state-dir "$state_dir" --cache-root "$(cuteafd_cache_root)"
+      --instance "${WIP_INSTANCE:-}" --slot "$slot"
+      --revision "$source_revision" --role coordinator
+      --build-key "$wip_coordinator_key" --base-build-key "$wip_build_key"
+      --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+      --task "${CUTEAFD_WIP_TASK:-}"
+    )
+    ((auto_name)) && wip_bk_resolve_args+=(--auto-name)
+    wip_bk_res="$(python3 "${wip_bk_resolve_args[@]}")"
+    wip_bk_parsed="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("\t".join([d["slot"], d["action"], str(int(bool(d["auto_named"]))), str(int(bool(d["redirected"])))]))' "$wip_bk_res")"
+    IFS=$'\t' read -r wip_bk_slot wip_bk_action wip_bk_auto wip_bk_redir <<<"$wip_bk_parsed"
+    if [[ "$wip_bk_slot" != "$slot" ]]; then
+      slot="$wip_bk_slot"
+      wip_slot_action="$wip_bk_action"
+      wip_slot_auto_named="$wip_bk_auto"
+      wip_slot_redirected=1
+      echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=$source_revision"
+      wip_slot_writer '' claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"
+      python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" record-slot-owner \
+        --state-dir "$state_dir" --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+        --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+        --from-slot "${from_slot:-}" --revision "$source_revision" \
+        --base-build-key "${wip_build_key:-}" \
+        --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" \
+        --task "${CUTEAFD_WIP_TASK:-}"
+    fi
   fi
 fi
 

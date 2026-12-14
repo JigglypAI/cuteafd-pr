@@ -1725,6 +1725,7 @@ def preflight_job(job, arm):
         if not release:
             sealed_rev = meta.get('sealed_source_revision')
             unsealed = bool(meta.get('sealed_source_revision_unsealed'))
+            cloned_from = meta.get('cloned_from')
             if arm.get('build_revision'):
                 expected_rev = arm['build_revision']
                 if unsealed or sealed_rev != expected_rev:
@@ -1736,13 +1737,23 @@ def preflight_job(job, arm):
                 expected_rev = arm.get('arm_repo_revision') or arm.get('repo_commit')
                 if expected_rev and (unsealed or sealed_rev != expected_rev):
                     slot_inst = arm.get('wip_instance', arm['instance'])
-                    problems.append(
-                        f"{host}: slot {slot_inst}:{arm['slot']} sealed source revision "
-                        f"{sealed_rev!r} does not match --arm-repo revision {expected_rev!r} "
-                        '(pass --allow-arm-repo-mismatch to override)'
-                    )
-        keys = ('image', 'image_id', 'repo_digests') if release else ('slot', 'seal_sha256', 'artifact_manifest_sha256')
-        artifacts[host] = {k: meta[k] for k in keys}
+                    if host != 'raptor' and not unsealed and isinstance(cloned_from, str) and cloned_from.strip():
+                        print(
+                            f"# note: {host}: slot {slot_inst}:{arm['slot']} spark-expert kept from "
+                            f"cloned_from={cloned_from.strip()} at sealed source revision {sealed_rev!r} "
+                            f"(--arm-repo is {expected_rev!r})"
+                        )
+                    else:
+                        problems.append(
+                            f"{host}: slot {slot_inst}:{arm['slot']} sealed source revision "
+                            f"{sealed_rev!r} does not match --arm-repo revision {expected_rev!r} "
+                            '(pass --allow-arm-repo-mismatch to override)'
+                        )
+        keys = (
+            ('image', 'image_id', 'repo_digests')
+            if release else ('slot', 'seal_sha256', 'artifact_manifest_sha256', 'sealed_source_revision')
+        )
+        artifacts[host] = {k: (meta.get(k) if k == 'sealed_source_revision' else meta[k]) for k in keys}
         contents = meta.get('contents')
         if host != 'raptor' and active_roles[host]['experts'] and required_packages and release:
             command = ['docker', 'run', '--rm', '--network', 'none', '-i', '--entrypoint', 'python3',
@@ -5970,6 +5981,17 @@ def seed_option_capable(revision):
     return shown.returncode == 0 and 'WIP_SEED_HOST' in shown.stdout
 
 
+def auto_name_capable(revision, source=None):
+    """Whether `revision`'s wip.sh accepts --auto-name and --result-json."""
+    if source is not None:
+        wip_path = Path(source) / 'wip.sh'
+        if wip_path.is_file():
+            text = wip_path.read_text(encoding='utf-8', errors='replace')
+            return '--auto-name' in text and '--result-json' in text
+    shown = subprocess.run(['git', '-C', str(REPO), 'show', revision + ':wip.sh'], capture_output=True, text=True, timeout=120)
+    return shown.returncode == 0 and '--auto-name' in shown.stdout and '--result-json' in shown.stdout
+
+
 def staging_hosts(union, seed, separate):
     """The Spark hosts a staging config lists. With a separate seed (WIP_SEED_HOST)
     they are only the serving union, filled to six when its size is not a rank count
@@ -6766,9 +6788,14 @@ def build_arms(
         if dry and build_role == 'both':
             print('# dry-run note: remote Spark WIP roots are not probed over SSH during --dry-run')
 
+        result_json_path = (shown_state if dry else state) / ('build-' + name + '-slot-result.json')
+        arm['auto_name_capable'] = bool(auto_name and auto_name_capable(revision, source=source))
+
         def _make_build_cmd(slot_name, seed_host_val, include_seed):
             cfg_path = (shown_state if dry else state) / ('build-' + name + '.config')
             build_cmd = [str(CLOCK_RESUME), 'nice', '-n', '19', str(source / 'wip.sh'), '--slot', slot_name, '--role', build_role, '--config', str(cfg_path)]
+            if auto_name and arm['auto_name_capable']:
+                build_cmd += ['--auto-name', '--result-json', str(result_json_path)]
             if include_seed:
                 build_cmd += ['--seed', seed_host_val]
             if arm['build_lock_mode'] == 'legacy-full-build' and 'gpu1' not in held_by_ancestor():
@@ -6965,7 +6992,40 @@ def build_arms(
                     # clock-resume ends the pause at the grant, wip.sh pauses its own waits.
                     failed = None
                     try:
+                        if auto_name and arm.get('auto_name_capable'):
+                            result_json_path.unlink(missing_ok=True)
                         failed = run_build(cmd, env=env, cwd=source, timeout=BUILD_RUN_TIMEOUT_S)
+                        if failed == 0 and auto_name and arm.get('auto_name_capable') and result_json_path.is_file():
+                            try:
+                                slot_res = json.loads(result_json_path.read_text(encoding='utf-8'))
+                            except (OSError, ValueError) as error:
+                                raise ValueError(f'{name}: unreadable wip.sh --result-json {result_json_path}: {error}') from None
+                            resolved_slot = slot_res.get('slot') if isinstance(slot_res, dict) else None
+                            if isinstance(resolved_slot, str) and resolved_slot != arm['slot']:
+                                if not wip_slot_lifecycle.SLOT_RE.fullmatch(resolved_slot):
+                                    raise ValueError(f'{name}: invalid resolved slot from wip.sh: {resolved_slot!r}')
+                                prev_slot = arm['slot']
+                                arm['slot'] = resolved_slot
+                                arm['build_resolution'] = {
+                                    **arm.get('build_resolution', {}),
+                                    'action': slot_res.get('action') or arm.get('build_resolution', {}).get('action'),
+                                    'redirected': True,
+                                    'auto_named': bool(slot_res.get('auto_named', True)),
+                                    'reason': f'wip.sh derived {resolved_slot} from {prev_slot}',
+                                }
+                                arm.setdefault('superseded_from', {
+                                    'instance': arm['instance'],
+                                    'slot': prev_slot,
+                                    'root': str(root),
+                                    'task': task,
+                                })
+                                build_record['slot'] = resolved_slot
+                                build_record['auto_named'] = bool(arm['build_resolution']['auto_named'])
+                                build_record['action'] = arm['build_resolution']['action']
+                                print(
+                                    f"# build target {name} resolved by wip.sh: instance={arm['instance']} "
+                                    f"slot={resolved_slot} (from {prev_slot}; action={arm['build_resolution']['action']})"
+                                )
                     finally:
                         # The seed wip.sh built on, for cleanup (#692). Only a sealed
                         # build's record names it: then the other claimed candidates'
