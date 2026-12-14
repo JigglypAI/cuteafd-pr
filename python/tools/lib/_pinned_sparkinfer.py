@@ -272,6 +272,19 @@ def require_routed_fitq_q(source: Path = SOURCE, revision: str = REVISION) -> No
         )
 
 
+def require_routed_fitq_q_a8(source: Path = SOURCE, revision: str = REVISION) -> None:
+    """A cooperative Q decoder and an unrelated SyAv A8 kernel do not imply Q A8 support."""
+    kernels = source / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    markers = (
+        (kernels / "mixed_trellis.py", "FitqMixedTrellisSM120SyAvWSA8Kernel"),
+        (kernels / "fitq_ws_a8_syav_sm120.py", "fitq_q_to_s8x4x2("),
+        (kernels / "fitq_sm120_a8_coop.py", "fitq_q_to_s8x4x2("),
+    )
+    if not (supports_routed_fitq_q(source) and supports_routed_fitq_ws_a8(source)
+            and all(path.is_file() and marker in path.read_text(encoding="utf-8") for path, marker in markers)):
+        raise ValueError(f"FITQ Q WS A8 requires a SparkInfer pin with SM120 Q kernels (current revision {revision})")
+
+
 def require_routed_fitq(source: Path = SOURCE, revision: str = REVISION) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(

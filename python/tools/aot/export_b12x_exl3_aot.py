@@ -395,9 +395,17 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                              "1022 1023) tiers over resident BF16-input weights (no compact or wire-input form)")
         if fitq_q:
             _pinned_sparkinfer.require_routed_fitq_q()
-            if warp_specialized or activations != "a16" or row_addresses:
-                raise ValueError("FITQ Q routed experts export the cooperative A16 kernel only "
-                                 "(no warp-specialized, A8 or row-address form)")
+            if row_addresses or (activations == "a16" and warp_specialized):
+                raise ValueError("FITQ Q requires cooperative A16 or packed WS A8 without row addresses")
+            if activations == "a8":
+                _pinned_sparkinfer.require_routed_fitq_q_a8()
+                # The shared-row producer bypasses the SM120 Q decoder and uses SyAv fragments.
+                if shared_fc1_rotation or not broadcast_suh:
+                    raise ValueError("FITQ Q WS A8 requires broadcast SUH with separate FC1 rows (no PerExpertGU)")
+                if (capacity <= 128 or output_dtype != "fp32" or (hidden, experts, topk) != (2048, 256, 8)
+                        or intermediate not in (256, 512) or route_block != 64 or activation != "silu"
+                        or swiglu_limit is not None):
+                    raise ValueError("FITQ Q WS A8 requires Qwen4 MoE coordinator prefill")
         if sorted(bits) == [2, 3]:
             if row_addresses:
                 raise ValueError("FITQ SyAv (K2/K3) tiers have no row-address (merged-wave) form")
@@ -521,6 +529,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
     if (props.major, props.minor) not in ((12, 0), (12, 1)):
         raise ValueError("V4.1 export requires native SM120 or SM121")
+    if fitq_q and activations == "a8" and (props.major, props.minor) != (12, 0):
+        raise ValueError("FITQ Q WS A8 requires SM120")
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
         raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
@@ -577,6 +587,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
+    if fitq_q and activations == "a8":
+        expected = tuple(f"fitq_q{(key - 1000) // 10}k{key % 10}" for key in bits)
+        if (getattr(launch, "fitq_q_codes", None) != expected or not launch.broadcast_suh
+                or launch.fitq_ws_a8_shared_rotation):
+            raise ValueError(f"FITQ Q WS A8 compiler did not bind {expected} with broadcast SUH")
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output

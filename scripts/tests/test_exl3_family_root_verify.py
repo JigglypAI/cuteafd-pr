@@ -589,6 +589,10 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
     registered = tree("registered", 'FITQ_CODES = {}\nFITQ_Q_WIDTHS = {1032: "fitq_q3k2"}\n')
     assert pinned.supports_routed_fitq_q(registered)
     pinned.require_routed_fitq_q(registered, "fixture")
+    # A cooperative decoder alone cannot export the Q INT8 siblings.
+    with pytest.raises(ValueError, match="SM120 Q kernels"):
+        pinned.require_routed_fitq_q_a8(registered, "fixture")
+    pinned.require_routed_fitq_q_a8()
     for name, text in (("absent", "FITQ_CODES = {}\n"), ("commented", "# FITQ_Q_WIDTHS = {}\n"),
                        ("indented", "if True:\n    FITQ_Q_WIDTHS = {}\n")):
         unregistered = tree(name, text)
