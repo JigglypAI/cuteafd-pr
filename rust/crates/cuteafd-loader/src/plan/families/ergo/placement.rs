@@ -179,7 +179,7 @@ pub(super) fn layout(
         formats: opts.spark_reply_formats,
         transform: opts.spark_reply_transform,
         experts: native,
-        sidecar: replies::has_sidecar(input.checkpoint()),
+        sidecar: replies::sidecar(input.checkpoint()),
         spark_exl3: replies::spark_backend(cuteafd_core::ergo_spark_exl3_mode(), native, effective_ranks),
     };
     let partial_policy = match ErgoPartialPolicy::resolve(replies) {
@@ -439,7 +439,7 @@ pub(super) fn layout(
         },
         Operation::Serving,
         Some(ResidentWeights(opts.weight_budget_bytes)),
-        opts.spark_reply_formats,
+        partial_policy.formats(),
     );
     let admitted = match prepared.admit(request) {
         Ok(admitted) => admitted,

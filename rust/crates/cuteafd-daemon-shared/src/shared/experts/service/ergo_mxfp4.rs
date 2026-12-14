@@ -975,7 +975,7 @@ mod tests {
                 formats: cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: None },
                 transform: None,
                 experts: cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
-                sidecar: false,
+                sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Absent,
                 spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
             },
         )?;

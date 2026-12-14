@@ -164,7 +164,7 @@ pub enum ReplyTransformRefusal {
     GroupedReplies,
     /// An unknown sidecar schema.
     UnknownSchema,
-    /// The snapshot has no verified, immutable, content-addressed weight identity.
+    /// The sidecar file is missing here, or an expert shard has no published sha256.
     IdentityUnverified,
     /// The sidecar payload, metadata or shape differs from the manifest's `reply_ref`.
     SidecarDigest,
@@ -175,7 +175,7 @@ pub enum ReplyTransformRefusal {
 impl fmt::Display for ReplyTransformRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoSidecar => "SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar (made by the reply_ref tool). Ergo's i6 prefill replies use mean unless SPARK_REPLY_TRANSFORM=off",
+            Self::NoSidecar => "SPARK_REPLY_TRANSFORM=mean needs the package's reply_ref sidecar (made by the reply_ref tool); SPARK_REPLY_TRANSFORM=off serves without it",
             Self::SourceMismatch => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar was computed from a different source checkpoint than this package's",
             Self::NoPartialReplies => "SPARK_REPLY_TRANSFORM applies to per-expert partial replies; this family's Sparks combine their replies",
             Self::NoSparkWire => "SPARK_REPLY_TRANSFORM needs Spark expert ranks; this layout has none",
@@ -185,7 +185,7 @@ impl fmt::Display for ReplyTransformRefusal {
             Self::I6ExpertsUnsupported => "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i6 needs EXL3 experts: the MXFP4 tiled epilogue has no row maximum",
             Self::GroupedReplies => "ERGO_SPARK_EXL3=grouped with mean requires SPARK_PREFILL_REPLY_FORMAT=i6",
             Self::UnknownSchema => "SPARK_REPLY_TRANSFORM refused: unknown reply_ref sidecar schema",
-            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs a verified, immutable, content-addressed weight identity for this snapshot (a Hub cache snapshot); SPARK_REPLY_TRANSFORM=off serves without it",
+            Self::IdentityUnverified => "SPARK_REPLY_TRANSFORM needs the reply_ref sidecar file and the published sha256 of every expert shard: use the Hub cache snapshot, or a complete copy of the package with its layout-repack.json; SPARK_REPLY_TRANSFORM=off serves without it",
             Self::SidecarDigest => "SPARK_REPLY_TRANSFORM refused: the reply_ref sidecar payload, metadata or shape differs from the manifest's reply_ref",
             Self::KernelsNotBound => "SPARK_REPLY_TRANSFORM=mean or svd is refused: the reply-transform kernels are not bound in this build; leave it off",
         })

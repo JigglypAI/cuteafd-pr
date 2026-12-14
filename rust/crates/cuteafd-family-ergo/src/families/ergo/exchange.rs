@@ -428,7 +428,7 @@ mod tests {
             formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
             transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: true,
+            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
             spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })
         .unwrap()

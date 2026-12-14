@@ -2532,7 +2532,8 @@ fn write_ergo_mc_snapshot_uncached(dir: &Path) {
 }
 
 /// Declare a `reply_ref` sidecar entry (#573) in an Ergo MC snapshot's manifest, bound to
-/// its own source and covering every routed layer. Only the entry: no sidecar payload.
+/// its own source and covering every routed layer. An empty sidecar file, and the layout
+/// file that makes the snapshot a complete copy ([`declare_ergo_layout`]).
 pub fn add_ergo_reply_ref(dir: &Path) {
     use crate::plan::checkpoint::mc::{REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA};
     let path = dir.join("cuteafd-mc.json");
@@ -2547,6 +2548,27 @@ pub fn add_ergo_reply_ref(dir: &Path) {
         },
     });
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::write(dir.join(REPLY_REF_FILE), b"").unwrap();
+    declare_ergo_layout(dir);
+}
+
+/// Write the package's `layout-repack.json` for the expert shards in `dir`, each declared with
+/// the digest [`publish_ergo_reply_ref`] names its blob by.
+pub fn declare_ergo_layout(dir: &Path) {
+    let files: serde_json::Map<_, _> = fs::read_dir(dir).unwrap().filter_map(|entry| {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        name.starts_with("experts-").then(|| {
+            let bytes = fs::metadata(dir.join(&name)).unwrap().len();
+            (name.clone(), json!({"bytes": bytes, "sha256": shard_digest(&name), "stack": "experts"}))
+        })
+    }).collect();
+    fs::write(dir.join("layout-repack.json"), serde_json::to_vec(&json!({
+        "schema": "cuteafd-quant-layout-repack-v1", "complete": true, "files": files})).unwrap()).unwrap();
+}
+
+fn shard_digest(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(name.as_bytes()))
 }
 
 /// [`add_ergo_reply_ref`] with a real sidecar for `layers` (one constant mean, every expert well
@@ -2588,7 +2610,7 @@ pub fn publish_ergo_reply_ref(dir: &Path, layers: &[usize]) {
     fs::create_dir_all(&blobs).unwrap();
     for &layer in layers {
         let name = format!("experts-{layer:05}.safetensors");
-        let id = format!("{:x}", Sha256::digest(name.as_bytes()));
+        let id = shard_digest(&name);
         fs::rename(dir.join(&name), blobs.join(&id)).unwrap();
         std::os::unix::fs::symlink(Path::new("../../blobs").join(&id), dir.join(&name)).unwrap();
     }

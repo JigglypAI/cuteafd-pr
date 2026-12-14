@@ -435,18 +435,19 @@ pub(super) fn admit_spark(
 
 /// serve-ergo's one resolution of (format, transform) per phase (RFC #573 §1a), from the
 /// forwarded keys every Spark worker resolves too and this checkpoint's `reply_ref` entry.
-/// A refusal is fatal before any allocation.
+/// A refusal is fatal before any allocation. Also returns what this package serves with every
+/// reply key unset, for the reports.
 pub(super) fn reply_phases(
     checkpoint: &cuteafd_loader::plan::Checkpoint,
     native: cuteafd_loader::families::ergo::NativeSparkFormat,
     world: usize,
-) -> Result<ErgoPhases> {
-    let inputs = ReplyInputs::requested(native, replies::has_sidecar(checkpoint), world);
+) -> Result<(ErgoPhases, ErgoPhases)> {
+    let inputs = ReplyInputs::requested(native, replies::sidecar(checkpoint), world);
     let phases = ErgoPartialPolicy::resolve(inputs)?;
     tracing::info!(target: "cuteafd::spark_reply", prefill = %phases.prefill, decode = %phases.decode,
         reason = ErgoPartialPolicy::prefill_reason(inputs),
         "Ergo Spark replies: the reference applies to prefill and Score replies only");
-    Ok(phases)
+    Ok((phases, ErgoPartialPolicy::resolve(inputs.omitted())?))
 }
 
 fn open_spark<'a>(
@@ -704,7 +705,7 @@ pub(super) fn with_runtime<T>(
         anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
     let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = reply_phases(checkpoint, native, req.peers.len())?;
+    let (policy, omitted) = reply_phases(checkpoint, native, req.peers.len())?;
     ensure!(
         !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
@@ -770,8 +771,7 @@ pub(super) fn with_runtime<T>(
         );
         local
     };
-    let replies = ReplyInputs::requested(native, replies::has_sidecar(checkpoint), req.peers.len());
-    publish_replies(policy, ErgoPartialPolicy::resolve(replies.omitted())?, reply_formats);
+    publish_replies(policy, omitted, reply_formats);
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -981,7 +981,7 @@ pub(super) fn with_runtime<T>(
         },
         Operation::Serving,
         None,
-        reply_formats,
+        policy.formats(),
     ))?;
     let onboarded = admitted.placement.onboard_layers;
     let active_sparks = admitted.spark.spark_ranks;
@@ -1450,7 +1450,7 @@ mod tests {
     #[test]
     fn startup_log_names_the_served_reply_formats() {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
-        use cuteafd_loader::families::ergo::NativeSparkFormat::{Exl3, Mxfp4};
+        use cuteafd_loader::families::ergo::{replies::SidecarState::{Absent, Ready, Unverified}, NativeSparkFormat::{Exl3, Mxfp4}};
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -1462,10 +1462,11 @@ mod tests {
         }
         let explicit = SparkReplyFormats { prefill: Some(Bf16), decode: None };
         for (formats, experts, sidecar, prefill, transform, defaults) in [
-            (SparkReplyFormats::default(), Exl3, true, "i6", "mean", ["i6", "mean"]),
-            (SparkReplyFormats::default(), Exl3, false, "i8", "off", ["i8", "off"]),
-            (SparkReplyFormats::default(), Mxfp4, false, "i8", "off", ["i8", "off"]),
-            (explicit, Exl3, true, "bf16", "off", ["i6", "mean"]),
+            (SparkReplyFormats::default(), Exl3, Ready, "i6", "mean", ["i6", "mean"]),
+            (SparkReplyFormats::default(), Exl3, Absent, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Exl3, Unverified, "i8", "off", ["i8", "off"]),
+            (SparkReplyFormats::default(), Mxfp4, Absent, "i8", "off", ["i8", "off"]),
+            (explicit, Exl3, Ready, "bf16", "off", ["i6", "mean"]),
         ] {
             let inputs = ReplyInputs { formats, experts, transform: None, sidecar,
                 spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank };

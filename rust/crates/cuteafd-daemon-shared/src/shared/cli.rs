@@ -150,8 +150,10 @@ pub struct GlobalCliArgs {
     #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_INPUT")]
     pub ergo_expert_input: Option<cuteafd_core::ErgoExpertInput>,
     /// Reference transform on compressed Spark partial replies: off, or mean for Ergo EXL3
-    /// i6 and i8 prefill replies (svd is refused). Omission keeps off, except that Ergo EXL3
-    /// i6 prefill replies, explicit or by default, take mean.
+    /// i6 and i8 prefill replies (svd is refused). Mean needs the package's reply_ref sidecar,
+    /// and ERGO_SPARK_EXL3=grouped takes it with i6 only. Omission keeps off, except that Ergo
+    /// EXL3 i6 prefill replies, explicit or by default, take mean; without a usable sidecar
+    /// they are i8. With off, an omitted prefill format is i8.
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
     pub spark_reply_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     #[arg(long, global = true, env = "VISION")]

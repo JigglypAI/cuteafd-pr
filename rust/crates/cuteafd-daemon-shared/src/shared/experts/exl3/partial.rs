@@ -856,7 +856,7 @@ mod tests {
             },
             transform: Some(transform),
             experts: NativeSparkFormat::Exl3,
-            sidecar: true,
+            sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready,
             spark_exl3,
         });
         use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};

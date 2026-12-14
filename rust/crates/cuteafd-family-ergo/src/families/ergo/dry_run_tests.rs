@@ -464,7 +464,7 @@ fn dry_run(case: Case) -> Result<()> {
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
         // Set in the coordinator only: workers learn the rows from their admission.
         cuteafd_core::set_ergo_expert_input(case.input).map_err(anyhow::Error::msg)?;
-        let policy = super::reply_phases(input.checkpoint(), package.experts(), world)?;
+        let (policy, _) = super::reply_phases(input.checkpoint(), package.experts(), world)?;
         let prepared = super::admit_spark(&input, &spark, &cfg, prefill, decode as usize, &peers, policy, 0)?;
         // serve-ergo's post-admission half, on the coordinator's own stub instance.
         // The kernel routes to any other 127/8 address from 127.0.0.1.
@@ -633,7 +633,7 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
         ReplyRow { package: Package::Exl3K4Mc, prefill: None, decode: None, transform: None, sidecar: true, grouped: true, refusal: None },
         ReplyRow { package: Package::Exl3K4Mc, prefill: None, decode: None, transform: None, sidecar: false, grouped: true, refusal: None },
         ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: None, transform: None, sidecar: true, grouped: false, refusal: None },
-        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: None, sidecar: false, grouped: false, refusal: Some(R::NoSidecar) },
+        ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I6), decode: None, transform: None, sidecar: false, grouped: false, refusal: None },
     ];
     let Ok(index) = std::env::var(ROW) else {
         let test = std::thread::current().name().context("test name")?.to_owned();
@@ -681,7 +681,7 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
         cuteafd_loader::plan::checkpoint::CoreView::Original)?;
     ensure!(view.reply_ref().is_some() == row.sidecar, "sidecar entry not exposed on the view");
     let input = cuteafd_loader::plan::PlanInput::open_view(&view)?;
-    let phases = super::reply_phases(input.checkpoint(), row.package.experts(), world);
+    let phases = super::reply_phases(input.checkpoint(), row.package.experts(), world).map(|(served, _)| served);
     if let Ok(phases) = &phases {
         let mean = row.transform.map_or(row.prefill != Some(I8) && row.sidecar, |transform| transform == T::Mean);
         ensure!(phases.reference() == mean && !phases.decode.reference,
@@ -779,7 +779,7 @@ fn every_ergo_reply_wire_round_trips_through_the_real_worker_on_cpu() -> Result<
     for (format, transform) in cases {
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
             formats: SparkReplyFormats { prefill: Some(format), decode: Some(format) }, transform: Some(transform),
-            experts: Package::Exl3K4Mc.experts(), sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+            experts: Package::Exl3K4Mc.experts(), sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Ready, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         })?;
         for (input_rows, kind) in [Fp8Rows, Bf16Rows].into_iter()
             .flat_map(|input| [Prefill, Decode, MtpVerify].map(|kind| (input, kind))) {

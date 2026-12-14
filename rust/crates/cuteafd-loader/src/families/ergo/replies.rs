@@ -2,8 +2,8 @@
 //!
 //! Every prefill step selects the prefill phase wire format and every
 //! decode/verify step selects the decode phase wire format. Omitted, EXL3 prefill is
-//! `I6` with the `mean` reference when the package carries its `reply_ref` sidecar
-//! (operator decision 2026-12-15) and `I8` without it; MXFP4 prefill is `I8`; decode is
+//! `I6` with the `mean` reference when the package carries its `reply_ref` sidecar and its
+//! weights can be identified ([`SidecarState`], operator decision 2026-12-15) and `I8` otherwise; MXFP4 prefill is `I8`; decode is
 //! `Bf16`. EXL3 `i8` passes the extra-optimization gate against BF16 replies. MXFP4 `i8` fails it (prefill
 //! ΔKL +0.0041, KL upper95 0.0084) and is the default anyway by operator
 //! decision #214 for its 1.50x 8K prefill; `bf16` opts out. Ergo normalizes
@@ -130,6 +130,13 @@ impl ErgoPhases {
         Self { prefill: PhaseWire::plain(prefill), decode: PhaseWire::plain(decode) }
     }
 
+    /// The served formats, as the admission request pins them: an omitted or replaced key is
+    /// not what a candidate serves.
+    pub fn formats(self) -> cuteafd_core::spark_reply::SparkReplyFormats {
+        cuteafd_core::spark_reply::SparkReplyFormats {
+            prefill: Some(self.prefill.format.into()), decode: Some(self.decode.format.into()) }
+    }
+
     pub const fn phase(self, prefill: bool) -> PhaseWire {
         if prefill { self.prefill } else { self.decode }
     }
@@ -156,6 +163,16 @@ impl ErgoPhases {
     }
 }
 
+/// What `mean` finds at a checkpoint's location ([`super::reply_ref::sidecar`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarState {
+    /// The manifest has no `reply_ref` entry.
+    Absent,
+    /// The entry exists, but its file is missing or the weights have no published identity.
+    Unverified,
+    Ready,
+}
+
 /// The inputs of [`ErgoPartialPolicy::resolve`], forwarded identically to main, plan, the
 /// launcher dry-run and every Spark worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +181,7 @@ pub struct ReplyInputs {
     /// `None` when `SPARK_REPLY_TRANSFORM` is unset.
     pub transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
     pub experts: super::NativeSparkFormat,
-    /// The package's manifest has a `reply_ref` sidecar entry.
-    pub sidecar: bool,
+    pub sidecar: SidecarState,
     /// The EXL3 Spark backend that serves this world ([`spark_backend`]): it owns the reply writers.
     pub spark_exl3: cuteafd_core::ErgoSparkExl3Mode,
 }
@@ -173,8 +189,8 @@ pub struct ReplyInputs {
 impl ReplyInputs {
     /// The process's forwarded selection (`SPARK_PREFILL_REPLY_FORMAT`,
     /// `SPARK_DECODE_REPLY_FORMAT`, `SPARK_REPLY_TRANSFORM`) for a checkpoint whose
-    /// experts are `experts`; `sidecar` is whether its opened view has a `reply_ref` entry.
-    pub fn requested(experts: super::NativeSparkFormat, sidecar: bool, world: usize) -> Self {
+    /// experts are `experts`; `sidecar` is what its opened view offers `mean`.
+    pub fn requested(experts: super::NativeSparkFormat, sidecar: SidecarState, world: usize) -> Self {
         Self {
             formats: cuteafd_core::spark_reply::requested(),
             transform: cuteafd_core::spark_reply::requested_transform(),
@@ -201,9 +217,9 @@ pub fn spark_backend(selected: cuteafd_core::ErgoSparkExl3Mode, experts: super::
     }
 }
 
-/// Whether an opened checkpoint's view carries the `reply_ref` sidecar entry (#573).
-pub fn has_sidecar(checkpoint: &crate::plan::Checkpoint) -> bool {
-    checkpoint.view.as_ref().is_some_and(|view| view.reply_ref().is_some())
+/// What an opened checkpoint offers `mean` (#573).
+pub fn sidecar(checkpoint: &crate::plan::Checkpoint) -> SidecarState {
+    checkpoint.view.as_ref().map_or(SidecarState::Absent, super::reply_ref::sidecar)
 }
 
 /// The namespace of the one Ergo partial-reply resolver ([`Self::resolve`]).
@@ -211,12 +227,17 @@ pub enum ErgoPartialPolicy {}
 
 impl ErgoPartialPolicy {
     /// The prefill format and transform with omitted keys filled in. `mean` is EXL3's default
-    /// with the sidecar, and what `i6` prefill means unless the transform is set to `off`.
+    /// with a usable sidecar, and what `i6` prefill means unless the transform is set to `off`.
+    /// An omitted transform never refuses EXL3: where `mean` cannot run, `i8` serves.
     fn prefill(inputs: ReplyInputs) -> (PartialFormat, cuteafd_core::spark_reply::SparkReplyTransform) {
         use cuteafd_core::{spark_reply::SparkReplyTransform as Transform, SparkReplyFormat};
         let exl3 = inputs.experts == super::NativeSparkFormat::Exl3;
+        let ready = inputs.sidecar == SidecarState::Ready;
+        if exl3 && !ready && inputs.transform.is_none() && inputs.formats.prefill == Some(SparkReplyFormat::I6) {
+            return (PartialFormat::I8, Transform::Off);
+        }
         let transform = inputs.transform.unwrap_or(match inputs.formats.prefill {
-            None if exl3 && inputs.sidecar => Transform::Mean,
+            None if exl3 && ready => Transform::Mean,
             Some(SparkReplyFormat::I6) => Transform::Mean,
             _ => Transform::Off,
         });
@@ -227,12 +248,20 @@ impl ErgoPartialPolicy {
     /// Why [`Self::resolve`] serves the prefill wire it does, for the startup log and the plan.
     pub fn prefill_reason(inputs: ReplyInputs) -> &'static str {
         use super::NativeSparkFormat::{Exl3, Mxfp4};
+        use cuteafd_core::SparkReplyFormat::I6;
+        use SidecarState::{Absent, Ready, Unverified};
         match (inputs.formats.prefill, inputs.transform, inputs.experts) {
-            (None, None, Exl3) if inputs.sidecar => "default: the package carries the reply_ref sidecar",
-            (None, None, Exl3) => "default: the package has no reply_ref sidecar",
             (None, None, Mxfp4) => "default for MXFP4 experts",
-            (Some(cuteafd_core::SparkReplyFormat::I6), None, _) =>
-                "SPARK_PREFILL_REPLY_FORMAT=i6 uses mean unless SPARK_REPLY_TRANSFORM=off",
+            (None | Some(I6), None, Exl3) => match (inputs.sidecar, inputs.formats.prefill) {
+                (Ready, None) => "default: the package carries the reply_ref sidecar",
+                (Ready, Some(_)) => "SPARK_PREFILL_REPLY_FORMAT=i6 uses mean unless SPARK_REPLY_TRANSFORM=off",
+                (Absent, None) => "default: the package has no reply_ref sidecar",
+                (Absent, Some(_)) =>
+                    "instead of i6 with mean: the package has no reply_ref sidecar. SPARK_REPLY_TRANSFORM=off serves plain i6",
+                (Unverified, _) =>
+                    "instead of i6 with mean: this copy of the package lacks the reply_ref sidecar file or the published \
+                     sha256 of its expert shards. Use the Hub cache snapshot, or a complete copy with layout-repack.json",
+            },
             (Some(_), None, _) => "SPARK_PREFILL_REPLY_FORMAT",
             (None, Some(_), _) => "SPARK_REPLY_TRANSFORM",
             (Some(_), Some(_), _) => "SPARK_PREFILL_REPLY_FORMAT and SPARK_REPLY_TRANSFORM",
@@ -266,8 +295,10 @@ impl ErgoPartialPolicy {
         if grouped && prefill != PartialFormat::I6 {
             return Err(Refusal::GroupedReplies);
         }
-        if !inputs.sidecar {
-            return Err(Refusal::NoSidecar);
+        match inputs.sidecar {
+            SidecarState::Absent => return Err(Refusal::NoSidecar),
+            SidecarState::Unverified => return Err(Refusal::IdentityUnverified),
+            SidecarState::Ready => {}
         }
         if !matches!(prefill, PartialFormat::I8 | PartialFormat::I6) {
             return Err(Refusal::PhaseFormat);
@@ -285,7 +316,7 @@ mod tests {
     /// The plain (transform `off`) resolution of `formats` on `experts`.
     fn plain(formats: SparkReplyFormats, experts: NativeSparkFormat) -> (PartialFormat, PartialFormat) {
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
-            formats, transform: Some(cuteafd_core::spark_reply::SparkReplyTransform::Off), experts, sidecar: false, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+            formats, transform: Some(cuteafd_core::spark_reply::SparkReplyTransform::Off), experts, sidecar: SidecarState::Absent, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
         }).unwrap();
         assert!(!phases.reference());
         (phases.prefill.format, phases.decode.format)
@@ -321,7 +352,8 @@ mod tests {
             (Exl3, true, None, None, Ok("i6 with mean")),
             (Exl3, false, None, None, Ok("i8")),
             (Exl3, true, Some(I6), None, Ok("i6 with mean")),
-            (Exl3, false, Some(I6), None, Err(R::NoSidecar)),
+            // An unset transform never refuses EXL3: no plain i6 in place of i6 with mean.
+            (Exl3, false, Some(I6), None, Ok("i8")),
             (Exl3, true, Some(I8), None, Ok("i8")),
             (Exl3, true, Some(Bf16), None, Ok("bf16")),
             (Exl3, true, Some(Fp8), None, Ok("fp8")),
@@ -338,9 +370,17 @@ mod tests {
                 // An i6 decode selection never turns the reference on.
                 for decode in [None, Some(I8), Some(I6)] {
                     if experts == Mxfp4 && decode == Some(I6) { continue; }
-                    let inputs = ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar, spark_exl3 };
+                    let at = |sidecar| ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform, experts, sidecar, spark_exl3 };
+                    let inputs = at(if sidecar { SidecarState::Ready } else { SidecarState::Absent });
                     let phases = ErgoPartialPolicy::resolve(inputs);
                     assert_eq!(phases.map(|p| p.prefill.to_string()), served.map(str::to_owned), "{inputs:?}");
+                    if !sidecar {
+                        // A sidecar that cannot be used here serves the same, and only an explicit mean fails.
+                        assert_eq!(ErgoPartialPolicy::resolve(at(SidecarState::Unverified)), phases.map_err(|e| match e {
+                            R::NoSidecar => R::IdentityUnverified,
+                            other => other,
+                        }), "{inputs:?}");
+                    }
                     if let Ok(phases) = phases {
                         assert_eq!(phases.decode, PhaseWire::plain(decode.unwrap_or_default().into()));
                     }
@@ -349,10 +389,18 @@ mod tests {
         }
         let reason = |experts, sidecar, prefill| ErgoPartialPolicy::prefill_reason(ReplyInputs {
             formats: SparkReplyFormats { prefill, decode: None }, transform: None, experts, sidecar, spark_exl3: Grouped });
-        assert_eq!(reason(Exl3, true, None), "default: the package carries the reply_ref sidecar");
-        assert_eq!(reason(Exl3, false, None), "default: the package has no reply_ref sidecar");
-        assert_eq!(reason(Mxfp4, false, None), "default for MXFP4 experts");
-        assert_eq!(reason(Exl3, true, Some(I8)), "SPARK_PREFILL_REPLY_FORMAT");
+        use SidecarState::{Absent, Ready, Unverified};
+        assert_eq!(reason(Exl3, Ready, None), "default: the package carries the reply_ref sidecar");
+        assert_eq!(reason(Exl3, Absent, None), "default: the package has no reply_ref sidecar");
+        assert_eq!(reason(Mxfp4, Absent, None), "default for MXFP4 experts");
+        for sidecar in [Ready, Absent, Unverified] {
+            assert_eq!(reason(Exl3, sidecar, Some(I8)), "SPARK_PREFILL_REPLY_FORMAT");
+        }
+        for (sidecar, prefill, fix) in [(Unverified, None, "Hub cache snapshot"), (Unverified, Some(I6), "Hub cache snapshot"),
+            (Absent, Some(I6), "SPARK_REPLY_TRANSFORM=off")] {
+            let why = reason(Exl3, sidecar, prefill);
+            assert!(why.starts_with("instead of i6 with mean: ") && why.contains(fix), "{why}");
+        }
     }
 
     #[test]
@@ -385,7 +433,8 @@ mod tests {
     fn resolve_covers_every_row_of_the_combinations_table() {
         use cuteafd_core::spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T};
         use SparkReplyFormat::*;
-        let at = |prefill: Option<SparkReplyFormat>, decode: Option<SparkReplyFormat>, transform, experts, sidecar| {
+        let at = |prefill: Option<SparkReplyFormat>, decode: Option<SparkReplyFormat>, transform, experts, sidecar: bool| {
+            let sidecar = if sidecar { SidecarState::Ready } else { SidecarState::Absent };
             ErgoPartialPolicy::resolve(ReplyInputs { formats: SparkReplyFormats { prefill, decode }, transform: Some(transform), experts, sidecar, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank })
         };
         let (exl3, mxfp4) = (NativeSparkFormat::Exl3, NativeSparkFormat::Mxfp4);
@@ -447,7 +496,7 @@ mod tests {
         use cuteafd_core::{spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}, ErgoSparkExl3Mode::{Grouped, Rank}};
         use SparkReplyFormat::*;
         let at = |prefill, decode, transform, spark_exl3, experts| ErgoPartialPolicy::resolve(ReplyInputs {
-            formats: SparkReplyFormats { prefill, decode }, transform: Some(transform), experts, sidecar: true, spark_exl3 });
+            formats: SparkReplyFormats { prefill, decode }, transform: Some(transform), experts, sidecar: SidecarState::Ready, spark_exl3 });
         let exl3 = NativeSparkFormat::Exl3;
         for prefill in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
             for decode in [None, Some(Bf16), Some(Fp8), Some(Nvfp4), Some(I8), Some(I6)] {
@@ -475,7 +524,7 @@ mod tests {
         use cuteafd_core::spark_reply::SparkReplyTransform as T;
         let i8 = SparkReplyFormats { prefill: Some(SparkReplyFormat::I8), decode: Some(SparkReplyFormat::I8) };
         let phases = ErgoPartialPolicy::resolve(ReplyInputs {
-            formats: i8, transform: Some(T::Mean), experts: NativeSparkFormat::Exl3, sidecar: true,
+            formats: i8, transform: Some(T::Mean), experts: NativeSparkFormat::Exl3, sidecar: SidecarState::Ready,
             spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank }).unwrap();
         assert_eq!((phases.phase(true).record_bytes(8192), phases.phase(false).record_bytes(8192)), (8592, 8576));
         assert_eq!(PhaseWire { format: PartialFormat::I6, reference: true }.record_bytes(8192), 6416);

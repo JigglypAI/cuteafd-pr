@@ -1026,7 +1026,7 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
         },
         transform: Some(cuteafd_core::spark_reply::SparkReplyTransform::Off),
         experts: NativeSparkFormat::Exl3,
-        sidecar: false,
+        sidecar: cuteafd_loader::families::ergo::replies::SidecarState::Absent,
         spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
     })?;
     let decode_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, false);
