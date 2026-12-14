@@ -2045,8 +2045,11 @@ impl InstalledModelAdmission {
         // The push driver keeps its write side open through Ready. A late
         // Commit failure can deliver our positive decision followed by FIN.
         // TCP may still accept Ready writes after FIN, so check before the
-        // service transfers the local weight owners to its serving loop.
-        if self.selection().push_weights() {
+        // service transfers weights or a prepopulated Engram arena to its
+        // serving loop. Host-arena push is independent of expert push.
+        if self.selection().push_weights()
+            || self.selection().remote_engram().is_some_and(|engram| engram.push_host_arena)
+        {
             use rustix::net::{recv, RecvFlags};
             let mut byte = [0u8];
             loop {

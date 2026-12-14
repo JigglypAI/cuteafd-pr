@@ -756,6 +756,8 @@ fn engram_only_push_ready_rejects_fin_after_host_commit() -> Result<()> {
     driver.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(worker.peek(&mut [0u8])?, 0);
     let err = installed.acknowledge(&mut worker).expect_err("Engram Ready accepted a closed driver");
+    assert_eq!(err.downcast_ref::<std::io::Error>().map(|error| error.kind()),
+        Some(std::io::ErrorKind::BrokenPipe));
     assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
     drop(worker);
     assert_eq!(driver.peek(&mut [0u8])?, 0);
@@ -786,6 +788,15 @@ fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
             message: "worker_selection_start".into(), rank: 0, digest: selection.digest()?,
             selection, admission_timeout_ms: 5000,
         })?;
+        if push_host_arena {
+            // A cancelled repeat stays benign and cannot retire the installed session.
+            let (lost, mut stale) = pair()?;
+            lost.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(stale.peek(&mut [0u8])?, 0);
+            installed.acknowledge_repeat(&mut stale, start.clone())?;
+            drop(stale);
+            assert_eq!(lost.peek(&mut [0u8])?, 0);
+        }
         let (retry, mut stream) = pair()?;
         installed.acknowledge_repeat(&mut stream, start)?;
         assert_eq!(read::<super::super::Ready>(&retry)?.worker_session_id, Some(73));
