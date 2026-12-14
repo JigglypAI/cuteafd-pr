@@ -705,7 +705,7 @@ v41_nvfp4_aot=OFF
 exl3_aot=OFF
 bf16_families=""
 qwen4_moe_aot=OFF
-native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
+native_items=(libcuteafd_native.so libcuteafd_kernels.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 
 publish() {{
   local key="$1"
@@ -730,6 +730,7 @@ restore() {{
 expert_families="glmf:fp8"
 mkdir -p "$out/lib-variants" "$out/V41_EXPERT_WORKSPACES" "$out/fp8/fp8-glmf"
 printf 'small-lib' >"$out/libcuteafd_native.so"
+printf 'small-kernels' >"$out/libcuteafd_kernels.so"
 printf '{{"programs":["glmf"]}}' >"$out/PROGRAMS.json"
 printf '{{}}' >"$out/V41_EXPERT_AOT.json"
 printf '{{}}' >"$out/V41_EXPERT_TP_AOT.json"
