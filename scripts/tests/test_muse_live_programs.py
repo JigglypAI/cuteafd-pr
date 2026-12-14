@@ -181,22 +181,30 @@ def test_shared_twins_are_selected_by_muse_core_shapes(muse, exporter, monkeypat
     assert unchanged == work
 
 
-def test_fused_k8_live_twins_match_the_muse_fused_row_policies(muse, monkeypatch):
+@pytest.mark.parametrize("fitq", [False, True])
+@pytest.mark.parametrize("families", [("muse",), ("glmf", "muse"), ("ergo", "glmf", "muse")])
+def test_fused_k8_live_twins_match_the_muse_fused_row_policies(muse, monkeypatch, families, fitq):
     live, _ = muse
     for name in ("trellis_linear", "trellis_transform"):
         monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
+    pinned = types.SimpleNamespace(
+        REVISION="test",
+        supports_dense_fitq=lambda: fitq,
+        supports_fused_fitq=lambda: fitq,
+    )
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
     import export_b12x_dense_trellis_k6_aot as dense_aot
     expected = {}
-    for policy in dense_aot.row_policies(("muse",)):
+    for policy in dense_aot.row_policies(families):
         geometry = (policy["input_features"], policy["output_features"], policy["sharded_side"])
         if policy.get("bits") == 8 and policy.get("fused_program") and geometry in live.TRELLIS_GEOMETRIES:
             expected[f"{policy['fused_program']}_live"] = (*geometry, policy["codebook"])
-    twins = live.muse_fused_k8_live_programs(("muse",))
+    twins = live.muse_fused_k8_live_programs(families)
     actual = {stem: (p["input_features"], p["output_features"], p["sharded_side"], p["codebook"])
               for stem, _, p, _ in twins}
     assert len(actual) == len(twins) and actual == expected
-    exact = {stem: params for stem, op, params, _ in dense_aot.programs(families=("muse",), input_dtype="bf16")
+    exact = {stem: params for stem, op, params, _ in dense_aot.programs(families=families, input_dtype="bf16")
              if op == "trellis_linear_fused"}
     for stem, op, params, build in twins:
         assert op == "trellis_linear_fused" and build.keywords == params
