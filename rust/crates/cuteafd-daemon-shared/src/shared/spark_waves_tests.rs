@@ -556,7 +556,7 @@ fn worker_census_marks_busy_and_missing_backend_unclassified() -> Result<()> {
 fn job(sequence: u32, slot: usize, consumed: u32) -> Job {
     Job { sequence, slot, rows: 1, payload_bytes: 64, consumed: vec![(slot, consumed)], slice: (slot * 64, 64),
         release: consumed + 1, sent: Instant::now(),
-        source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false,
+        source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false, in_place: None,
             build: Box::new(|_, _| anyhow::bail!("the fake posts without building")) } }
 }
 

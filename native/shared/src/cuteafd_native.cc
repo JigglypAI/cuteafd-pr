@@ -433,6 +433,8 @@ struct CuteafdRdmaRcEndpointHandle {
   cuteafd::RdmaLandingSlots landing_slots;
   // Host or dma-buf device ranges gathered by two-SGE SENDs.
   std::vector<ibv_mr*> regions;
+  // Each region's first address: a dma-buf MR reports its export offset in `addr`, not this.
+  std::vector<uintptr_t> region_bases;
   // Send-buffer prefix a peer RDMA-reads (`cuteafd_rdma_rc_endpoint_expose_send_read`).
   ibv_mr* read_mr = nullptr;
   uint32_t pending_send_completions = 0;
@@ -496,6 +498,7 @@ bool destroy_rdma_rc_endpoint(CuteafdRdmaRcEndpointHandle* endpoint) {
     deregister(region);
   }
   endpoint->regions.clear();
+  endpoint->region_bases.clear();
   if (endpoint->send_mr != nullptr) {
     deregister(endpoint->send_mr);
   }
@@ -5629,6 +5632,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_region(void* handl
     return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE, "ibv_reg_mr failed for RC endpoint region");
   }
   endpoint->regions.push_back(mr);
+  endpoint->region_bases.push_back(reinterpret_cast<uintptr_t>(ptr));
   *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
   return ok();
 #else
@@ -5652,6 +5656,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
       endpoint->pd, ptr, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING, &mr);
   if (status != CUTEAFD_STATUS_OK) return status;
   endpoint->regions.push_back(mr);
+  endpoint->region_bases.push_back(reinterpret_cast<uintptr_t>(ptr));
   *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
   return ok();
 #else
@@ -5692,7 +5697,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_post_send_slot_region(
   sge[0].addr = reinterpret_cast<uintptr_t>(endpoint->send_buffer + slot_offset);
   sge[0].length = static_cast<uint32_t>(slot_bytes);
   sge[0].lkey = endpoint->send_mr->lkey;
-  sge[1].addr = reinterpret_cast<uintptr_t>(mr->addr) + region_offset;
+  sge[1].addr = endpoint->region_bases[region] + region_offset;
   sge[1].length = static_cast<uint32_t>(region_bytes);
   sge[1].lkey = mr->lkey;
   ibv_send_wr wr = {};

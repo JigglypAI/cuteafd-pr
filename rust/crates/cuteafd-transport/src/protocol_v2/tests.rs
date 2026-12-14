@@ -1074,6 +1074,38 @@ fn reusable_frame_buffer_preserves_response_allocation() -> Result<()> {
     Ok(())
 }
 
+/// A request whose payload stays in device memory puts the same bytes on the
+/// wire ahead of the payload as its host twin, and every path that would
+/// read or append host payload bytes refuses it.
+#[test]
+fn device_payload_request_keeps_the_wire_prefix_and_has_no_host_frame() -> Result<()> {
+    let host = request(4, ExpertV2SourceKind::Prefill)?;
+    let bytes = host.hidden_payload.len();
+    let plane = crate::DevicePayload { plane: 0x7f00_0000_0100, plane_bytes: bytes + 512, bytes };
+    let device = host.clone().with_device_payload(plane)?;
+    assert!(device.hidden_payload.is_empty());
+    assert_eq!((device.payload_len(), device.wire_stats()), (bytes, host.wire_stats()));
+    assert_eq!(device.header, host.header);
+
+    let mut frame = ExpertProtocolV2FrameBuffer::new();
+    let host_prefix = frame.encode_request_prefix(&host)?.to_vec();
+    assert_eq!(frame.encode_gathered_request_prefix(&host)?, host_prefix.as_slice());
+    assert_eq!(frame.encode_gathered_request_prefix(&device)?, host_prefix.as_slice());
+    for error in [frame.encode_request_prefix(&device).map(|_| ()).unwrap_err(),
+        frame.encode_request(&device).map(|_| ()).unwrap_err(), device.encode().map(|_| ()).unwrap_err(),
+        device.host_payload().map(|_| ()).unwrap_err()] {
+        assert!(error.to_string().contains("keeps its payload in device memory"), "{error:#}");
+    }
+
+    // The checksum is computed from host bytes; a second or mis-sized plane is refused.
+    assert!(host.clone().with_debug_checksum().with_device_payload(plane).is_err());
+    assert!(device.clone().with_device_payload(plane).is_err());
+    assert!(host.clone().with_device_payload(crate::DevicePayload { bytes: bytes - 1, ..plane }).is_err());
+    assert!(host.clone().with_device_payload(crate::DevicePayload { plane_bytes: bytes - 1, ..plane }).is_err());
+    assert!(host.with_device_payload(crate::DevicePayload { plane: 0, ..plane }).is_err());
+    Ok(())
+}
+
 #[test]
 fn frame_prefix_encoders_match_full_wire_frames() -> Result<()> {
     let request = request(4, ExpertV2SourceKind::Prefill)?.with_debug_checksum();

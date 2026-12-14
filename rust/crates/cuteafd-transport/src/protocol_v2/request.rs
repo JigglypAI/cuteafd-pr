@@ -17,7 +17,7 @@ use super::{
     ExpertProtocolV2WireStats, ExpertV2Dtype, MAGIC, REQUEST_CHECKSUM_OFFSET, REQUEST_KIND,
     VERSION, checked_u32, checked_usize, debug_checksum_enabled, decode_route_entry,
     decode_row_descriptor, decode_row_region, encode_route_entry, encode_row_descriptor, request_checksum,
-    PartialReplyPlan, PartialWire, EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
+    DevicePayload, PartialReplyPlan, PartialWire, EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
     precompile_warmup_enabled, push_u16, push_u32, push_u64, read_u16, read_u32, read_u64,
     request_header_len_from_flags, response_fp8_e4m3_row_scaled_enabled,
     response_nvfp4_e2m1_fp8_e4m3_enabled, spark_collective_part_count, spark_reduction_enabled,
@@ -155,6 +155,7 @@ impl ExpertProtocolV2Request {
             rows,
             routes,
             hidden_payload,
+            device_payload: None,
             partial: None,
         };
         request.validate()?;
@@ -198,6 +199,7 @@ impl ExpertProtocolV2Request {
             rows,
             routes,
             hidden_payload: plan_payload.into(),
+            device_payload: None,
             partial: None,
         };
         request.validate()?;
@@ -242,6 +244,7 @@ impl ExpertProtocolV2Request {
             rows: Vec::new(),
             routes: Vec::new(),
             hidden_payload: hidden_payload.into(),
+            device_payload: None,
             partial: None,
         };
         request.validate()?;
@@ -380,9 +383,36 @@ impl ExpertProtocolV2Request {
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let payload = self.host_payload()?;
         self.encode_prefix_into(out)?;
-        out.extend_from_slice(&self.hidden_payload);
+        out.extend_from_slice(payload);
         Ok(())
+    }
+
+    /// The payload's byte count, wherever it is kept.
+    pub fn payload_len(&self) -> usize {
+        self.device_payload.map_or(self.hidden_payload.len(), |payload| payload.bytes)
+    }
+
+    /// The payload's host bytes. A request whose payload is in device memory
+    /// has none: every path that needs them refuses it here.
+    pub fn host_payload(&self) -> Result<&Bytes> {
+        anyhow::ensure!(self.device_payload.is_none(),
+            "ExpertProtocolV2 request {} keeps its payload in device memory; this path needs host bytes",
+            self.header.request_id);
+        Ok(&self.hidden_payload)
+    }
+
+    /// Replaces the host payload with the same bytes in device memory
+    /// (`payload`), which the caller keeps unchanged until every reply to
+    /// this request has arrived. The host bytes are dropped unread.
+    pub fn with_device_payload(mut self, payload: DevicePayload) -> Result<Self> {
+        anyhow::ensure!(self.device_payload.is_none() && payload.bytes == self.hidden_payload.len(),
+            "device payload of {} bytes replaces a {}-byte request payload", payload.bytes, self.hidden_payload.len());
+        self.hidden_payload = Bytes::new();
+        self.device_payload = Some(payload);
+        self.validate()?;
+        Ok(self)
     }
 
     pub(crate) fn encode_prefix_into(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -390,7 +420,7 @@ impl ExpertProtocolV2Request {
         let header_len = self.header_len();
         let wire_bytes = self.wire_stats().wire_bytes;
         let prefix_bytes = wire_bytes
-            .checked_sub(self.hidden_payload.len())
+            .checked_sub(self.payload_len())
             .context("ExpertProtocolV2 request prefix byte count underflows")?;
         out.clear();
         if out.capacity() < prefix_bytes {
@@ -578,6 +608,7 @@ impl ExpertProtocolV2Request {
             rows,
             routes,
             hidden_payload,
+            device_payload: None,
             partial,
         };
         request.validate()?;
@@ -586,11 +617,11 @@ impl ExpertProtocolV2Request {
 
     pub fn wire_stats(&self) -> ExpertProtocolV2WireStats {
         ExpertProtocolV2WireStats {
-            logical_payload_bytes: self.hidden_payload.len(),
+            logical_payload_bytes: self.payload_len(),
             wire_bytes: expert_request_payload_offset(self.header_len(),
                 self.rows.len() * EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN,
                 self.routes.len() * EXPERT_PROTOCOL_V2_ROUTE_ENTRY_LEN)
-                .expect("validated request metadata") + self.hidden_payload.len(),
+                .expect("validated request metadata") + self.payload_len(),
         }
     }
 
@@ -658,11 +689,11 @@ impl ExpertProtocolV2Request {
             let expected_payload = payload_rows
                 .checked_mul(hidden_row_stride_bytes)
                 .context("ExpertProtocolV2 request hidden payload byte count overflow")?;
-            if expected_payload != self.hidden_payload.len() {
+            if expected_payload != self.payload_len() {
                 bail!(
                     "ExpertProtocolV2 request hidden payload bytes mismatch: expected={} actual={}",
                     expected_payload,
-                    self.hidden_payload.len()
+                    self.payload_len()
                 );
             }
         }
@@ -676,8 +707,16 @@ impl ExpertProtocolV2Request {
         {
             bail!("ExpertProtocolV2 request route_bytes mismatch");
         }
-        if self.header.hidden_payload_bytes as usize != self.hidden_payload.len() {
+        if self.header.hidden_payload_bytes as usize != self.payload_len() {
             bail!("ExpertProtocolV2 request hidden_payload_bytes mismatch");
+        }
+        if let Some(payload) = self.device_payload {
+            // The checksum and a stream plan are computed from host bytes.
+            if !self.hidden_payload.is_empty() || payload.plane == 0 || payload.bytes == 0
+                || payload.bytes > payload.plane_bytes || stream_plan || self.debug_checksum_enabled()
+            {
+                bail!("ExpertProtocolV2 request device payload is invalid for this request");
+            }
         }
         for (row_index, row) in self.rows.iter().enumerate() {
             let end =

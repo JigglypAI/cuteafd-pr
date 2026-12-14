@@ -264,7 +264,9 @@ impl<'a> Exchange<'a> {
 
     /// # Safety
     /// All sources are admitted slot planes, are produced on `stream`, and
-    /// remain alive until the shared wave link is drained.
+    /// remain alive until the shared wave link is dropped. With FP8 input,
+    /// `sources[2]` is the wave's own whole plane and is not rewritten
+    /// before the wave lands: a prefill wave is sent from it in place.
     pub unsafe fn send(
         &mut self,
         waves: &mut Waves<'a>,
@@ -292,30 +294,31 @@ impl<'a> Exchange<'a> {
             .context("Ergo request sequence overflow")?;
         let placement_version = self.placement_version;
         let ticket = self.tables.device.run(|| {
-            // SAFETY: caller retains sources and stream, the shared path
-            // stages all three planes and owns their slot lifetime.
-            unsafe {
-                waves.send(
-                    rows,
-                    payload,
-                    layout,
-                    sources,
-                    stream,
-                    false,
-                    Box::new(move |routes, wire| {
-                        request(
-                            sequence,
-                            placement_version,
-                            layer,
-                            kind,
-                            input,
-                            &origins,
-                            reply,
-                            routes,
-                            wire,
-                        )
-                    }),
+            // SAFETY: caller retains sources and stream; the shared path
+            // stages the routes and owns their slot lifetime, and the
+            // caller keeps the wave's input plane until it lands.
+            let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
+                request(
+                    sequence,
+                    placement_version,
+                    layer,
+                    kind,
+                    input,
+                    &origins,
+                    reply,
+                    routes,
+                    wire,
                 )
+            });
+            // Decode requests are small and stay staged. BF16 rows come from
+            // the lane's `normed` plane, which every wave shares and later
+            // stream work rewrites, so they are staged too.
+            unsafe {
+                if prefill && input == cuteafd_core::ErgoExpertInput::Fp8 {
+                    waves.send_in_place(rows, payload, layout, sources, stream, false, build)
+                } else {
+                    waves.send(rows, payload, layout, sources, stream, false, build)
+                }
             }
         })?;
         self.sequence = sequence;

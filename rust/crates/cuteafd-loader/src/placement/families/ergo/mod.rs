@@ -517,6 +517,11 @@ pub fn prepared_spark_link(
     let (row_bytes, _) = intake(cfg, prefill, policy, decode_rows, spark_ranks)?;
     let rows = prefill.unit_rows;
     let waves = usize::try_from(prefill.waves)?;
+    // A link whose replies land in GPU memory sends FP8 prefill requests
+    // from the lane's `expert_wire` planes (already admitted device memory,
+    // registered once more per rank) and leaves the rows of these slots
+    // unused. The slots keep their full size: a link that probes to a pinned
+    // intake stages every request here.
     let staging = geometry.compact_wire_bytes_for(endpoint.capacity,
         endpoint.ingress.request_row_bytes(cfg.hidden))
         .context("Ergo registered egress geometry")?.0 as u64;

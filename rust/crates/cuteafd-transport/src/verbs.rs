@@ -2058,6 +2058,9 @@ struct VerbsHostProtocolV2PersistentClientSession {
     /// Zero-copy egress: the shared request buffer and its region on this
     /// endpoint. Declared after `endpoint`, so the registration goes first.
     egress: Option<(Arc<egress::EgressBuffer>, u32)>,
+    /// Device planes this session registered to send request payloads from:
+    /// (first registered address, registered bytes, region).
+    device_planes: Vec<(u64, usize, u32)>,
 }
 
 struct ProtocolV2ResponseChunkAssembler {
@@ -2516,6 +2519,7 @@ impl VerbsHostProtocolV2PersistentClientSession {
             placed_landing,
             response_post_sequence: 0,
             egress: None,
+            device_planes: Vec::new(),
         })
     }
 
