@@ -216,7 +216,7 @@ impl ModelProfile {
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
-                "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>",
+                "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜",
                 "<|image_pad|>", "<|image|>", "<|audio_pad|>", "<|im_start|>", "<|im_end|>",
                 kimi::OPEN, kimi::CLOSE, kimi::SEP, kimi::END,
             ].into_iter().map(str::to_owned))) }
@@ -1208,6 +1208,35 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         .with_include_usage(!streaming || include_usage), tap: tap.clone() };
     let expanded_media_probe = probe.as_ref().is_some_and(|p| !p.spec.media.is_empty() || !p.spec.audio.is_empty());
     let mut direct_literals = None;
+    let mut glm_request = glm_request;
+    let mut response_format = response_format;
+    // Shield tool schemas and response_format on prompt-rendering copies only,
+    // after validation, ToolConstraints, and output parsers captured originals.
+    // Ergo, Kimi, and Ling3 shield them in render_literals; ERNIE and Qwen4Moe
+    // emit direct literal spans.
+    let prompt_tools_shielded = glm_request.as_mut().is_some_and(|(encoding, raw, _)| {
+        if matches!(
+            encoding,
+            Templated::Ergo(_)
+                | Templated::Ernie55Flash(_)
+                | Templated::Qwen4Moe(_)
+                | Templated::Kimi(_)
+                | Templated::Ling3(_)
+        ) {
+            return false;
+        }
+        shield.tools(raw, &profile.literal_tokens);
+        shield.response_format(&mut response_format, &profile.literal_tokens);
+        true
+    });
+    let prompt_tool_names: Vec<String> = if prompt_tools_shielded {
+        converted.conversation.tools.iter().map(|tool| shield.literal(&tool.name, &profile.literal_tokens)).collect()
+    } else {
+        converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect()
+    };
+    let prompt_selected_name = selection.name().map(|name| {
+        if prompt_tools_shielded { shield.literal(name, &profile.literal_tokens) } else { name.to_owned() }
+    });
     let (prompt, image_sources, processor) = match glm_request {
         Some((Templated::Ergo(encoding), raw, thinking)) => {
             let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
@@ -1297,13 +1326,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
                 (None, true) => glm5::GlmToolChoice::Required,
                 (None, false) => glm5::GlmToolChoice::Auto,
             };
             let options = glm5::GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1315,13 +1344,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Glm(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => step5::Step5ToolChoice::Named(name.to_owned()),
                 (None, true) => step5::Step5ToolChoice::Required,
                 (None, false) => step5::Step5ToolChoice::Auto,
             };
             let options = step5::Step5PromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1332,13 +1361,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => muse::MuseToolChoice::Named(name.to_owned()),
                 (None, true) => muse::MuseToolChoice::Required,
                 (None, false) => muse::MuseToolChoice::Auto,
             };
             let options = muse::MusePromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1352,7 +1381,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Mistral(encoding), raw, _thinking)) => {
             let options = mistral::MistralPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1364,7 +1393,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Inkling(encoding), raw, _thinking)) => {
             let options = inkling2::InklingPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = encoding.render(&raw, &options).map_err(Rejection::bad)?;
             let parser = inkling2::InklingOutputParser::with_stream_args(inkling2::InklingParserOptions {
                 tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
@@ -1374,7 +1403,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::Hy4Flash(encoding), raw, thinking)) => {
             let options = hy4_flash::Hy4PromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };
@@ -1388,7 +1417,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
         Some((Templated::MiniMax(encoding), raw, _thinking)) => {
             let options = minimax::MiniMaxPromptOptions {
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() };
+                tool_names: prompt_tool_names };
             let prompt = encoding.render(&raw, &options).map_err(Rejection::bad)?;
             let parser = minimax::MiniMaxOutputParser::new(minimax::MiniMaxParserOptions {
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
@@ -1396,13 +1425,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::MiniMax(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => qwen4::prompt::QwenToolChoice::Named(name.to_owned()),
                 (None, true) => qwen4::prompt::QwenToolChoice::Required,
                 (None, false) => qwen4::prompt::QwenToolChoice::Auto,
             };
             let options = qwen4::QwenPromptOptions { thinking: thinking.enabled,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1414,13 +1443,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
+            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
                 (Some(name), _) => lfm3::Lfm3ToolChoice::Named(name.to_owned()),
                 (None, true) => lfm3::Lfm3ToolChoice::Required,
                 (None, false) => lfm3::Lfm3ToolChoice::Auto,
             };
             let options = lfm3::Lfm3PromptOptions { thinking: thinking.enabled,
-                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_names: prompt_tool_names,
                 tool_choice, response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1435,6 +1464,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 // Supplied native ids already contain image rows; do not render another prompt.
                 (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args))))
             } else {
+            shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
             let rendered = if matches!(profile.encoding, ModelEncoding::DeepseekV4) {
                 DeepseekV4Encoding::new().render_conversation(&converted.conversation)
             } else {

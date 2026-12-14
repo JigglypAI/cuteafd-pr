@@ -17,6 +17,11 @@ impl Shield {
                 if let Some(text) = call["function"]["arguments"].as_str() {
                     if let Ok(value) = serde_json::from_str::<Value>(text) {
                         input.push_str(&value.to_string());
+                        if let Some(inner) = value.as_str() {
+                            if let Ok(inner_value) = serde_json::from_str::<Value>(inner) {
+                                input.push_str(&inner_value.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -31,39 +36,79 @@ impl Shield {
         }
     }
 
-    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) {
+    fn marker(&mut self, literal: &str) -> String {
+        if let Some((marker, _)) = self.values.iter().find(|(_, existing)| existing == literal) {
+            return marker.clone();
+        }
+        let marker = format!("{}{index}_END", self.prefix, index = self.values.len());
+        self.values.push((marker.clone(), literal.to_owned()));
+        marker
+    }
+
+    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
         let mut start = 0;
         let mut out = String::new();
         for span in tokens.spans(text, media_only) {
             out.push_str(&text[start..span.start]);
-            let marker = format!("{}{index}_END", self.prefix, index = self.values.len());
+            let marker = self.marker(&text[span.clone()]);
             out.push_str(&marker);
-            self.values.push((marker, text[span.clone()].to_owned()));
             start = span.end;
         }
         if start != 0 {
             out.push_str(&text[start..]);
             *text = out;
+            true
+        } else {
+            false
         }
     }
 
-    fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, media_only: bool) {
+    fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, media_only: bool) -> bool {
         match value {
             Value::String(text) => self.text(text, tokens, media_only),
             Value::Array(items) => {
+                let mut changed = false;
                 for item in items {
-                    self.value(item, tokens, media_only);
+                    changed |= self.value(item, tokens, media_only);
                 }
+                changed
             }
             Value::Object(fields) => {
+                let mut changed = false;
                 let old = std::mem::take(fields);
                 for (mut key, mut value) in old {
-                    self.text(&mut key, tokens, media_only);
-                    self.value(&mut value, tokens, media_only);
+                    changed |= self.text(&mut key, tokens, media_only);
+                    changed |= self.value(&mut value, tokens, media_only);
                     fields.insert(key, value);
                 }
+                changed
             }
-            _ => {}
+            _ => false,
+        }
+    }
+
+    /// Decode JSON tool-call arguments (including 1017's double-encoded JSON
+    /// object strings) before shielding, so escaped control or media spellings
+    /// cannot materialize when a template decodes them.
+    fn shield_json_argument(&mut self, text: &mut String, tokens: &LiteralTokens) {
+        let Ok(mut args) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let changed = match &mut args {
+            Value::String(inner) => match serde_json::from_str::<Value>(inner) {
+                Ok(mut object @ Value::Object(_)) => {
+                    let changed = self.value(&mut object, tokens, false);
+                    if changed {
+                        *inner = object.to_string();
+                    }
+                    changed
+                }
+                _ => self.text(inner, tokens, false),
+            },
+            _ => self.value(&mut args, tokens, false),
+        };
+        if changed {
+            *text = args.to_string();
         }
     }
 
@@ -72,6 +117,38 @@ impl Shield {
         let mut text = text.to_owned();
         self.text(&mut text, tokens, false);
         text
+    }
+
+    /// Shield tool schemas on a prompt-rendering copy only, after validation,
+    /// `ToolConstraints`, and output parsers have captured the original schemas.
+    pub(super) fn tools(&mut self, body: &mut Value, tokens: &LiteralTokens) {
+        if let Some(tools) = body.get_mut("tools") {
+            self.value(tools, tokens, false);
+        }
+    }
+
+    /// Shield converted DeepSeek tool definitions right before prompt rendering,
+    /// after `ToolConstraints` has been built from the original definitions.
+    pub(super) fn tool_definitions(
+        &mut self,
+        tools: &mut [deepseek_recipe_core::tools::ToolDefinition],
+        tokens: &LiteralTokens,
+    ) {
+        for tool in tools {
+            self.text(&mut tool.name, tokens, false);
+            if let Some(description) = tool.description.as_mut() {
+                self.text(description, tokens, false);
+            }
+            self.value(&mut tool.parameters, tokens, false);
+        }
+    }
+
+    /// Shield `response_format` on a prompt-rendering copy only, after grammar
+    /// constraints and response validators have captured the original schema.
+    pub(super) fn response_format(&mut self, format: &mut Option<Value>, tokens: &LiteralTokens) {
+        if let Some(format) = format {
+            self.value(format, tokens, false);
+        }
     }
 
     pub(super) fn messages(&mut self, body: &mut Value, tokens: &LiteralTokens) {
@@ -87,7 +164,9 @@ impl Shield {
             let assistant = message["role"] == "assistant";
             if let Some(content) = message.get_mut("content") {
                 match content {
-                    Value::String(text) => self.text(text, tokens, assistant),
+                    Value::String(text) => {
+                        self.text(text, tokens, assistant);
+                    }
                     Value::Array(parts) => {
                         for part in parts {
                             if part["type"] == "text" {
@@ -100,28 +179,24 @@ impl Shield {
                     _ => {}
                 }
             }
-            if let Some(reasoning) = message.get_mut("reasoning_content") {
-                self.value(reasoning, tokens, true);
+            for field in ["reasoning_content", "reasoning", "thinking"] {
+                if let Some(reasoning) = message.get_mut(field) {
+                    self.value(reasoning, tokens, assistant);
+                }
             }
             if let Some(calls) = message.get_mut("tool_calls") {
-                // Templates decode JSON arguments before rendering. Decode here
-                // too, so escaped media spellings cannot materialize afterward.
+                // Tool-call arguments and names are structured call data, not
+                // free-form assistant prose; shield all control and media tokens.
                 for call in calls.as_array_mut().into_iter().flatten() {
                     if let Some(Value::String(text)) = call.pointer_mut("/function/arguments") {
-                        if let Ok(mut args) = serde_json::from_str::<Value>(text) {
-                            let before = self.values.len();
-                            self.value(&mut args, tokens, true);
-                            if self.values.len() != before {
-                                *text = args.to_string();
-                            }
-                        }
+                        self.shield_json_argument(text, tokens);
                     }
                 }
-                self.value(calls, tokens, true);
+                self.value(calls, tokens, false);
             }
             for field in ["name", "tool_call_id"] {
                 if let Some(value) = message.get_mut(field) {
-                    self.value(value, tokens, true);
+                    self.value(value, tokens, false);
                 }
             }
         }
@@ -620,6 +695,812 @@ mod tests {
         let (prompt, spans) = shield.finish(format!("{text}{text}"), false);
         assert_eq!(prompt, "CUTEAFD_LITERAL_0_END <|image|>".repeat(2));
         assert_eq!(spans.len(), 2);
+    }
+
+    fn count_token(ids: &[u32], id: u32) -> usize {
+        ids.iter().filter(|&&token| token == id).count()
+    }
+
+    #[test]
+    fn tool_schemas_arguments_and_response_format_shield_control_tokens_without_leaking_constraints() {
+        use crate::openai::chat::{
+            deepseek::v41_turns::{V41Turns, V41_1017_MODEL_ID},
+            ergo, hy4_flash, inkling2, minimax, mistral, muse, step5,
+        };
+        let extra = [
+            "｜DSML｜",
+            "<｜System｜>",
+            "<|eot|>",
+            "<|eom|>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[AVAILABLE_TOOLS]",
+            "[e~[",
+            "]~b]",
+            "<|end_message|>",
+            "<|message_user|>",
+            "<｜hy_end:opensource｜>",
+            "<｜hy_start:opensource｜>",
+            "<ctrl100>",
+            "<ctrl0>",
+        ];
+        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
+        let dir = {
+            let mut vocab = serde_json::Map::new();
+            let mut next = 256;
+            for byte in 0..=255u32 {
+                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
+                    char::from_u32(byte).unwrap()
+                } else {
+                    next += 1;
+                    char::from_u32(next - 1).unwrap()
+                };
+                vocab.insert(c.to_string(), json!(byte));
+            }
+            let added: Vec<_> = all_markers
+                .iter()
+                .enumerate()
+                .map(|(i, spelling)| {
+                    json!({"id": 256 + i, "content": spelling, "single_word": false,
+                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+                })
+                .collect();
+            let value = json!({"version":"1.0","added_tokens":added,
+                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
+            dir
+        };
+        let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let id_of = |spelling: &str| {
+            256 + all_markers
+                .iter()
+                .position(|&s| s == spelling)
+                .unwrap_or_else(|| panic!("missing marker {spelling}")) as u32
+        };
+
+        let cases: Vec<(ModelProfile, &[&str], bool, bool)> = vec![
+            (
+                ModelProfile::new("deepseek-v4", ModelEncoding::DeepseekV4),
+                &["<｜end▁of▁sentence｜>", "<｜User｜>", "｜DSML｜"],
+                true,
+                false,
+            ),
+            (
+                ModelProfile::default(),
+                &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
+                true,
+                false,
+            ),
+            (
+                ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
+                    .with_v41_turns(V41Turns::DropCompleted),
+                &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
+                true,
+                false,
+            ),
+            (
+                ModelProfile::new(
+                    "glm",
+                    ModelEncoding::Glm(Arc::new(
+                        glm5::GlmEncoding::new(
+                            include_str!("fixtures/glm53_flash.jinja"),
+                            glm5::GlmTokenIds::glm5(),
+                        )
+                        .unwrap(),
+                    )),
+                ),
+                &["<|endoftext|>", "<|user|>", "<|system|>", "<tool_call>"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new(
+                    "qwen",
+                    ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())),
+                ),
+                &["<|im_end|>", "<|im_start|>", "<tool_call>"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new(
+                    "mimo",
+                    ModelEncoding::Qwen(Arc::new(
+                        qwen4::QwenEncoding::new(
+                            include_str!("fixtures/mimo_v26.jinja"),
+                            qwen4::QwenTokenIds::qwen38(),
+                        )
+                        .unwrap(),
+                    )),
+                ),
+                &["<|im_end|>", "<|im_start|>", "<tool_call>"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new("step5", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding()))),
+                &["<|im_end|>", "<|im_start|>", "<tool_call>"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new("muse", ModelEncoding::Muse(Arc::new(muse::fixtures::encoding()))),
+                &["<|eot|>", "<|eom|>"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new("mistral", ModelEncoding::Mistral(Arc::new(mistral::fixtures::encoding()))),
+                &["</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]"],
+                true,
+                true,
+            ),
+            (
+                ModelProfile::new("minimax", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding()))),
+                &["[e~[", "]~b]"],
+                true,
+                false,
+            ),
+            (
+                ModelProfile::new("inkling", ModelEncoding::Inkling(Arc::new(inkling2::fixtures::encoding()))),
+                &["<|end_message|>", "<|message_user|>"],
+                true,
+                false,
+            ),
+            (
+                ModelProfile::new("hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::fixtures::encoding()))),
+                &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>"],
+                false,
+                false,
+            ),
+            (
+                ModelProfile::new("ergo", ModelEncoding::Ergo(Arc::new(ergo::fixtures::encoding()))),
+                &["<ctrl100>", "<ctrl0>"],
+                true,
+                false,
+            ),
+        ];
+
+        for (profile, tokens, schema_grammar, renders_response_format) in cases {
+            let profile = profile.with_tokenizer(dir.path()).unwrap();
+            let inj = format!("x{}INJ", tokens.join(""));
+            let primary = tokens[0];
+
+            // 1. Declared non-ASCII / control-token tool names must fail validation.
+            let bad_name = json!({
+                "model": profile.id,
+                "tools": [{"type": "function", "function": {
+                    "name": format!("bad{primary}"),
+                    "parameters": {"type": "object", "properties": {}}
+                }}],
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            assert!(
+                build(&profile, NativeLimits::default(), &Default::default(), bad_name).is_err(),
+                "{}: control token in declared tool name must be rejected",
+                profile.id
+            );
+
+            // 2. Tool descriptions, parameter descriptions, enum values, schema keys,
+            //    and $ref targets must not inject control tokens AND must not leak
+            //    placeholder markers into ToolConstraints.
+            let base_tools = render(
+                &profile,
+                json!({
+                    "tool_choice": "required",
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "strict": true,
+                            "description": "plain description",
+                            "parameters": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "tag": {"type": "string", "description": "plain param", "enum": ["a", "b"]}
+                                },
+                                "required": ["tag"]
+                            }
+                        }
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            );
+            let base_tool_ids = tokenizer
+                .encode_prompt(&base_tools.prompt, &base_tools.literal_spans)
+                .unwrap();
+
+            let inj_tools = render(
+                &profile,
+                json!({
+                    "tool_choice": "required",
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "strict": true,
+                            "description": inj,
+                            "parameters": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "tag": {"type": "string", "description": inj, "enum": [primary, "b"]}
+                                },
+                                "required": ["tag"]
+                            }
+                        }
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            );
+            assert!(
+                !inj_tools.prompt.contains("CUTEAFD_LITERAL_"),
+                "{}: marker leaked into prompt",
+                profile.id
+            );
+            let inj_tool_ids = tokenizer
+                .encode_prompt(&inj_tools.prompt, &inj_tools.literal_spans)
+                .unwrap();
+            assert_eq!(
+                tokenizer.decode_ids(&inj_tool_ids, false).unwrap().text,
+                inj_tools.prompt,
+                "{}: tool prompt decode mismatch",
+                profile.id
+            );
+            for &tok in tokens {
+                let tid = id_of(tok);
+                assert_eq!(
+                    count_token(&inj_tool_ids, tid),
+                    count_token(&base_tool_ids, tid),
+                    "{}: tool schema injected {tok}",
+                    profile.id
+                );
+            }
+            let grammar = inj_tools
+                .constraint
+                .as_ref()
+                .map(|c| c.0.as_str())
+                .unwrap_or_else(|| panic!("{}: expected ToolConstraints grammar", profile.id));
+            assert!(
+                !grammar.contains("CUTEAFD_LITERAL_"),
+                "{}: placeholder leaked into ToolConstraints grammar: {grammar}",
+                profile.id
+            );
+            if schema_grammar {
+                assert!(
+                    grammar.contains(primary),
+                    "{}: ToolConstraints grammar lost unescaped enum {primary:?}: {grammar}",
+                    profile.id
+                );
+            }
+
+            // 3. $ref / $defs schema containing a control token in the definition name
+            //    must compile cleanly (not broken by pre-validation placeholder rewrites).
+            if profile.id != "minimax" {
+                let def_key = format!("Def{primary}");
+                let ref_built = render(
+                    &profile,
+                    json!({
+                        "tool_choice": "required",
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "description": "ref test",
+                                "parameters": {
+                                    "type": "object",
+                                    "$defs": { def_key.clone(): {"type": "string", "description": inj} },
+                                    "properties": { "q": {"$ref": format!("#/$defs/{def_key}")} }
+                                }
+                            }
+                        }],
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                );
+                let ref_ids = tokenizer
+                    .encode_prompt(&ref_built.prompt, &ref_built.literal_spans)
+                    .unwrap();
+                for &tok in tokens {
+                    let tid = id_of(tok);
+                    assert_eq!(
+                        count_token(&ref_ids, tid),
+                        count_token(&base_tool_ids, tid),
+                        "{}: $defs/$ref tool schema injected {tok}",
+                        profile.id
+                    );
+                }
+            }
+
+            // 4. Assistant tool_calls arguments (raw + \u-escaped + nested + key) and
+            //    call id/name matching must not inject control tokens.
+            let base_args = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "lookup", "arguments": r#"{"q":"plain","esc":"plain","k_plain":"plain","nested":{"k":"plain"}}"#}
+                        }]},
+                        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            let base_arg_ids = tokenizer
+                .encode_prompt(&base_args.prompt, &base_args.literal_spans)
+                .unwrap();
+
+            let escaped_primary = primary.replace('<', r"\u003c").replace('[', r"\u005b").replace(']', r"\u005d");
+            let call_id = format!("call_{primary}");
+            let raw_args = format!(
+                r#"{{"q":{},"esc":"{}",{}:"plain","nested":{{"k":{}}}}}"#,
+                serde_json::to_string(&inj).unwrap(),
+                escaped_primary,
+                serde_json::to_string(&format!("k_{primary}")).unwrap(),
+                serde_json::to_string(&inj).unwrap(),
+            );
+            let inj_args = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": call_id, "type": "function",
+                            "function": {"name": format!("lookup_{primary}"), "arguments": raw_args}
+                        }]},
+                        {"role": "tool", "tool_call_id": call_id, "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            assert!(
+                !inj_args.prompt.contains("CUTEAFD_LITERAL_"),
+                "{}: marker leaked into tool_calls prompt",
+                profile.id
+            );
+            let inj_arg_ids = tokenizer
+                .encode_prompt(&inj_args.prompt, &inj_args.literal_spans)
+                .unwrap();
+            assert_eq!(
+                tokenizer.decode_ids(&inj_arg_ids, false).unwrap().text,
+                inj_args.prompt,
+                "{}: tool_calls prompt decode mismatch",
+                profile.id
+            );
+            for &tok in tokens {
+                let tid = id_of(tok);
+                assert_eq!(
+                    count_token(&inj_arg_ids, tid),
+                    count_token(&base_arg_ids, tid),
+                    "{}: assistant tool_calls injected {tok}",
+                    profile.id
+                );
+            }
+
+            // 5. response_format json_schema (for families that render it into prompt)
+            //    must shield control tokens without leaking markers into the constraint.
+            if renders_response_format {
+                let base_rf = render(
+                    &profile,
+                    json!({
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "reply",
+                                "description": "plain",
+                                "strict": true,
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {"tag": {"type": "string", "enum": ["a", "b"]}},
+                                    "required": ["tag"]
+                                }
+                            }
+                        },
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                );
+                let base_rf_ids = tokenizer
+                    .encode_prompt(&base_rf.prompt, &base_rf.literal_spans)
+                    .unwrap();
+                let inj_rf = render(
+                    &profile,
+                    json!({
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": format!("reply_{primary}"),
+                                "description": inj,
+                                "strict": true,
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "tag": {"type": "string", "description": inj, "enum": [primary, "b"]}
+                                    },
+                                    "required": ["tag"]
+                                }
+                            }
+                        },
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                );
+                let inj_rf_ids = tokenizer
+                    .encode_prompt(&inj_rf.prompt, &inj_rf.literal_spans)
+                    .unwrap();
+                for &tok in tokens {
+                    let tid = id_of(tok);
+                    assert_eq!(
+                        count_token(&inj_rf_ids, tid),
+                        count_token(&base_rf_ids, tid),
+                        "{}: response_format injected {tok}",
+                        profile.id
+                    );
+                }
+                let rf_grammar = inj_rf.constraint.as_ref().expect("response_format constraint").0.as_str();
+                assert!(
+                    !rf_grammar.contains("CUTEAFD_LITERAL_") && rf_grammar.contains(primary),
+                    "{}: response_format constraint corrupted: {rf_grammar}",
+                    profile.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_tokenizers_shield_tool_schemas_and_arguments_across_shield_families() {
+        use crate::openai::chat::{
+            deepseek::v41_turns::{V41Turns, V41_1017_MODEL_ID, V41_ORIGINAL_MODEL_ID},
+            ergo, hy4_flash, inkling2, kimi, lfm3, ling3, minimax, mistral, muse, step5,
+        };
+        let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
+            return;
+        };
+        let hub = std::path::PathBuf::from(hf_home).join("hub");
+
+        struct FamilyCase {
+            name: &'static str,
+            snapshot: &'static str,
+            profile: fn(&std::path::Path) -> ModelProfile,
+            tokens: &'static [&'static str],
+            schema_grammar: bool,
+            assistant_content_preserves_control: bool,
+        }
+
+        let families = [
+            FamilyCase {
+                name: "deepseek_v41_1017",
+                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
+                profile: |_| {
+                    ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
+                        .with_v41_turns(V41Turns::DropCompleted)
+                },
+                tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜Assistant｜>", "｜DSML｜", "<｜deepseek_image｜>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "deepseek_v41_original",
+                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
+                profile: |_| ModelProfile::new(V41_ORIGINAL_MODEL_ID, ModelEncoding::DeepseekV41),
+                tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "deepseek_v4",
+                snapshot: "models--deepseek-ai--DeepSeek-V4-Pro-0813/snapshots/72e1d3230f6c080a530b0a1d46f8eb4602340597",
+                profile: |_| ModelProfile::new("deepseek-ai/DeepSeek-V4-Pro-0813", ModelEncoding::DeepseekV4),
+                tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "｜DSML｜"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "glm53_flash",
+                snapshot: "models--zai-org--GLM-5.3-Flash/snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
+                profile: |s| ModelProfile::new("zai-org/GLM-5.3-Flash", ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|endoftext|>", "<|user|>", "<|system|>", "<|assistant|>", "<|observation|>", "<|image|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "qwen38_flash_next",
+                snapshot: "models--Qwen--Qwen3.8-Flash-Next/snapshots/de4b8e4d43b917e7706784d8bb445c9af86a3540",
+                profile: |s| ModelProfile::new("Qwen/Qwen3.8-Flash-Next", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "mimo_v26",
+                snapshot: "models--XiaomiMiMo--MiMo-V2.6-Flash-MOPD/snapshots/2479e2d0029eca9a34cc7e7f55a121925f81908e",
+                profile: |s| ModelProfile::new("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "lfm3",
+                snapshot: "models--LiquidAI--LFM3-1.7B/snapshots/1da06bec6a819da10b54c67e5c90972b46d81871",
+                profile: |s| ModelProfile::new("LiquidAI/LFM3-1.7B", ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "step5",
+                snapshot: "models--stepfun-ai--Step-5-Preview/snapshots/364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
+                profile: |s| ModelProfile::new("stepfun-ai/Step-5-Preview", ModelEncoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|im_end|>", "<|im_start|>", "<tool_call>", "<im_patch>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "muse",
+                snapshot: "models--meta-models--Muse-Spark-Open-816B-A42B/snapshots/0fb02478b02565b2ce7fc57e6051c91172774ac9",
+                profile: |s| ModelProfile::new("meta-models/Muse-Spark-Open-816B-A42B", ModelEncoding::Muse(Arc::new(muse::MuseEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|eot|>", "<|eom|>", "<|start|>", "<|message|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: false, // Muse template esc() neutralizes <| in prose too
+            },
+            FamilyCase {
+                name: "mistral",
+                snapshot: "models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d",
+                profile: |s| ModelProfile::new("mistralai/Mistral-Large-4-1T-A52B", ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[IMG]"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "minimax",
+                snapshot: "models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e",
+                profile: |s| ModelProfile::new("MiniMaxAI/MiniMax-M3.1-Flash", ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["[e~[", "]~b]", "]<]minimax[>[", "]<]image[>["],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "inkling",
+                snapshot: "models--thinkingmachines--Inkling-2-Small/snapshots/aac974122acd33ddb0d3e1f54433a9c5dd2249ce",
+                profile: |s| ModelProfile::new("thinkingmachines/Inkling-2-Small", ModelEncoding::Inkling(Arc::new(inkling2::InklingEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|end_message|>", "<|message_user|>", "<|message_model|>", "<|content_text|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "hy4_flash",
+                snapshot: "models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
+                profile: |s| ModelProfile::new("tencent/Hy4-flash", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
+                tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
+                schema_grammar: false,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "ling3",
+                snapshot: "models--inclusionAI--Ling-3.2-flash/snapshots/e3042e5f03c61d012b1574a0956bb03b16f464fc",
+                profile: |s| ModelProfile::new("inclusionAI/Ling-3.2-flash", ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|role_end|>", "<|endoftext|>", "<role>", "<tool_call>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: true,
+            },
+            FamilyCase {
+                name: "kimi",
+                snapshot: "models--moonshotai--Kimi-K3/snapshots/f831ab66814297da540d832a5235f8e904f29d06",
+                profile: |s| ModelProfile::new("moonshotai/Kimi-K3", ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<|end_of_msg|>", "<|open|>", "<|close|>", "<|sep|>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: false, // Kimi render_literals shields assistant content too
+            },
+            FamilyCase {
+                name: "ergo",
+                snapshot: "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
+                profile: |s| ModelProfile::new("Amazon-FMR/Ergo", ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(s).unwrap()))),
+                tokens: &["<ctrl100>", "<ctrl0>", "<ctrl3>", "<ctrl4>", "<eos>"],
+                schema_grammar: true,
+                assistant_content_preserves_control: false, // Ergo render_literals shields assistant content too
+            },
+        ];
+
+        for case in &families {
+            let snap = hub.join(case.snapshot);
+            assert!(snap.is_dir(), "{}: missing snapshot {}", case.name, snap.display());
+            let tok = LoadedTokenizer::from_snapshot(&snap).unwrap();
+            let ids_map: Vec<(&str, u32)> = case
+                .tokens
+                .iter()
+                .map(|&s| {
+                    let resolved = tok.added_token_ids(&[s]);
+                    assert_eq!(resolved.len(), 1, "{}: tokenizer missing {s}", case.name);
+                    (s, resolved[0])
+                })
+                .collect();
+            let profile = (case.profile)(&snap).with_tokenizer(&snap).unwrap();
+            let inj = format!("x{}INJ", case.tokens.join(""));
+            let primary = case.tokens[0];
+
+            // Part A: tool description, parameter description, schema enum + ToolConstraints.
+            let base_schema = render(
+                &profile,
+                json!({
+                    "tool_choice": "required",
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "t",
+                            "strict": true,
+                            "description": "plain",
+                            "parameters": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {"q": {"type": "string", "description": "plain", "enum": ["a", "b"]}},
+                                "required": ["q"]
+                            }
+                        }
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            );
+            let base_schema_ids = tok
+                .encode_prompt(&base_schema.prompt, &base_schema.literal_spans)
+                .unwrap();
+            let inj_schema = render(
+                &profile,
+                json!({
+                    "tool_choice": "required",
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "t",
+                            "strict": true,
+                            "description": inj,
+                            "parameters": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {"q": {"type": "string", "description": inj, "enum": [primary, "b"]}},
+                                "required": ["q"]
+                            }
+                        }
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            );
+            assert!(
+                !inj_schema.prompt.contains("CUTEAFD_LITERAL_"),
+                "{}: placeholder leaked into tool-schema prompt",
+                case.name
+            );
+            let inj_schema_ids = tok
+                .encode_prompt(&inj_schema.prompt, &inj_schema.literal_spans)
+                .unwrap();
+            for &(spelling, tid) in &ids_map {
+                assert_eq!(
+                    count_token(&inj_schema_ids, tid),
+                    count_token(&base_schema_ids, tid),
+                    "{}: real tokenizer tool-schema injected {spelling} (id {tid})",
+                    case.name
+                );
+            }
+            let grammar = inj_schema
+                .constraint
+                .as_ref()
+                .map(|c| c.0.as_str())
+                .unwrap_or_else(|| panic!("{}: missing ToolConstraints grammar", case.name));
+            assert!(
+                !grammar.contains("CUTEAFD_LITERAL_"),
+                "{}: placeholder leaked into ToolConstraints: {grammar}",
+                case.name
+            );
+            if case.schema_grammar {
+                assert!(
+                    grammar.contains(primary),
+                    "{}: ToolConstraints missing unescaped {primary:?}: {grammar}",
+                    case.name
+                );
+            }
+
+            // Part B: assistant tool_calls arguments (raw + \u-escaped) + call name + id.
+            let base_args = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "t", "arguments": r#"{"q":"plain","e":"plain"}"#}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            let base_args_ids = tok
+                .encode_prompt(&base_args.prompt, &base_args.literal_spans)
+                .unwrap();
+            let escaped = primary
+                .replace('<', r"\u003c")
+                .replace('[', r"\u005b")
+                .replace(']', r"\u005d");
+            let cid = format!("c_{primary}");
+            let args_json = format!(
+                r#"{{"q":{},"e":"{}"}}"#,
+                serde_json::to_string(&inj).unwrap(),
+                escaped
+            );
+            let inj_args = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": cid, "type": "function",
+                            "function": {"name": format!("t_{primary}"), "arguments": args_json}
+                        }]},
+                        {"role": "tool", "tool_call_id": cid, "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            assert!(
+                !inj_args.prompt.contains("CUTEAFD_LITERAL_"),
+                "{}: placeholder leaked into tool-args prompt",
+                case.name
+            );
+            let inj_args_ids = tok
+                .encode_prompt(&inj_args.prompt, &inj_args.literal_spans)
+                .unwrap();
+            for &(spelling, tid) in &ids_map {
+                assert_eq!(
+                    count_token(&inj_args_ids, tid),
+                    count_token(&base_args_ids, tid),
+                    "{}: real tokenizer assistant tool_calls injected {spelling} (id {tid})",
+                    case.name
+                );
+            }
+
+            // Explicit assistant content behavior contract: families using Shield::messages
+            // preserve non-media control-token identity in assistant prose.
+            if case.assistant_content_preserves_control {
+                let base_content = render(
+                    &profile,
+                    json!({
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "plain"},
+                            {"role": "user", "content": "next"}
+                        ]
+                    }),
+                );
+                let base_c_ids = tok
+                    .encode_prompt(&base_content.prompt, &base_content.literal_spans)
+                    .unwrap();
+                let ctrl_content = render(
+                    &profile,
+                    json!({
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": format!("x{primary}y")},
+                            {"role": "user", "content": "next"}
+                        ]
+                    }),
+                );
+                let ctrl_c_ids = tok
+                    .encode_prompt(&ctrl_content.prompt, &ctrl_content.literal_spans)
+                    .unwrap();
+                let primary_id = ids_map[0].1;
+                assert_eq!(
+                    count_token(&ctrl_c_ids, primary_id),
+                    count_token(&base_c_ids, primary_id) + 1,
+                    "{}: assistant content must preserve deliberate control-token identity for {primary}",
+                    case.name
+                );
+            }
+        }
     }
 }
 
