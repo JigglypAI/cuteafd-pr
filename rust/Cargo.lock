@@ -875,6 +875,7 @@ dependencies = [
  "cuteafd-loader",
  "futures",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

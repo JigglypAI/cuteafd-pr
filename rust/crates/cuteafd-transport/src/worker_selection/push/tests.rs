@@ -471,3 +471,77 @@ fn zero_admission_timeout_is_rejected_before_push() -> Result<()> {
         .unwrap_err().to_string().contains("invalid coordinator admission timeout"));
     Ok(())
 }
+
+#[test]
+fn rejected_rank_cancels_a_still_progressing_hub_before_waiting_for_siblings() -> Result<()> {
+    // #16672: rank 1 rejected its candidate, but progress from the remaining
+    // ranks kept the hub alive at 25%. A sibling only finishes on cancellation.
+    let socket = format!("@cuteafd-push-reject-{}", std::process::id());
+    let listener = Listener::bind(&socket)?;
+    let (sent, rejection) = std::sync::mpsc::channel();
+    let (closed, cancelled) = std::sync::mpsc::channel();
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 17, token: 19 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        rejection.recv_timeout(Duration::from_secs(5))?;
+        conn.send_event(&Event::Progress { done: 204634362744, total: 819007135744 })?;
+        // Never send Done. No rank can be retried against this connection.
+        assert!(conn.event()?.is_none());
+        closed.send(())?;
+        Ok(())
+    });
+    let (first, mut waiting) = pair()?;
+    let (second, mut failed) = pair()?;
+    let sibling = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut waiting, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut waiting, true)?;
+        cancelled.recv_timeout(Duration::from_secs(5))?;
+        assert!(!completed_with(&mut waiting, Err("hub cancelled".into()))?);
+        drained(&mut waiting)
+    });
+    let worker = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut failed, Some(rank_offer(1)))?.credentials().is_some());
+        joined(&mut failed, true)?;
+        write(&mut failed, &Frame::Completed { success: false, reason: Some("candidate rejected".into()) })?;
+        sent.send(())?;
+        assert!(matches!(read::<Frame>(&failed)?, Frame::Commit { success: false }));
+        drained(&mut failed)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = coordinate_outcome(&mut [first, second], |offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    for job in [hub, sibling, worker] { job.join().unwrap()?; }
+    let Outcome::Fallback { group: Some(17), failures } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(failures, [(Some(0), "initialize: hub cancelled".into()),
+        (Some(1), "initialize: candidate rejected".into())]);
+    Ok(())
+}
+
+#[test]
+fn incomplete_and_positive_completions_do_not_cancel_or_consume_control_frames() -> Result<()> {
+    use std::io::Write;
+    let (client, mut worker) = pair()?;
+    let streams = [client];
+    let mut buf = vec![0; super::super::CONTROL_LIMIT];
+    let line = serde_json::to_vec(&Frame::Completed { success: true, reason: None })?;
+    worker.write_all(&line)?;
+    assert_eq!(pending_rejection(&streams, &mut buf)?, None);
+    worker.write_all(b"\n")?;
+    assert_eq!(pending_rejection(&streams, &mut buf)?, None);
+    assert!(matches!(read::<Frame>(&streams[0])?, Frame::Completed { success: true, .. }));
+    Ok(())
+}
+
+#[test]
+fn failed_candidate_refuses_contradictory_commit() -> Result<()> {
+    let (mut client, mut worker) = pair()?;
+    write(&mut client, &Frame::Commit { success: true })?;
+    let error = completed_with(&mut worker, Err("cannot initialize".into())).unwrap_err();
+    assert!(error.to_string().contains("committed a rejected push candidate"));
+    assert!(matches!(read::<Frame>(&client)?, Frame::Completed { success: false, .. }));
+    Ok(())
+}
