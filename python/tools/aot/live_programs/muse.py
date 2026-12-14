@@ -161,16 +161,18 @@ def muse_fused_k8_live_programs(families) -> list:
     _aot_path()
     import export_b12x_dense_trellis_k6_aot as dense_aot
 
+    built = tuple(f for f in families if f != "ergo")
     keys = {(*geometry, 8) for geometry in TRELLIS_GEOMETRIES}
+    shared = dense_aot.shared_codebooks(built)
     fused_rows = min(4096, dense_aot.FUSED_K8_MAX_ROWS)
     out, seen = [], set()
-    for item in dense_aot.shapes_for(families):
+    for item in dense_aot.shapes_for(built):
         name, k, n, side = item[:4]
         if (dense_aot._bits(item) != 8 or dense_aot._key(item) not in keys
                 or (k, n, side) in dense_aot.FUSED_K8_EXCLUDED):
             continue
         output = dense_aot.output_dtype(k, n, side, dense_aot.F32_OUTPUTS)
-        for codebook in dense_aot._codebooks(name):
+        for codebook in dense_aot._fused_codebooks(name, shared):
             stem = f"trellis_{name}_{codebook}_k8_fused_live"
             if stem in seen:
                 continue

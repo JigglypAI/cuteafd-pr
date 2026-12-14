@@ -602,15 +602,17 @@ def kimik3_fused_k8_live_programs(*, families=("kimik3",), max_rows: int = 4096)
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
     import export_b12x_dense_trellis_k6_aot as dense_aot
 
+    built = tuple(f for f in families if f != "ergo")
     kimi_keys = {
         dense_aot._key(item)
         for item in dense_aot.shapes_for(("kimik3",))
         if dense_aot._bits(item) == 8 and item[2] != _KIMI_LM_HEAD_OUTPUTS
     }
+    shared = dense_aot.shared_codebooks(built)
     result = []
     seen: set[str] = set()
     fused_rows = min(max_rows, dense_aot.FUSED_K8_MAX_ROWS)
-    for item in dense_aot.shapes_for(families):
+    for item in dense_aot.shapes_for(built):
         if dense_aot._key(item) not in kimi_keys:
             continue
         name, k, n, side = item[:4]
@@ -621,7 +623,7 @@ def kimik3_fused_k8_live_programs(*, families=("kimik3",), max_rows: int = 4096)
             if side == 2
             else dense_aot.output_dtype(k, n, side, dense_aot.F32_OUTPUTS)
         )
-        for codebook in dense_aot._codebooks(name):
+        for codebook in dense_aot._fused_codebooks(name, shared):
             stem = f"trellis_{name}_{codebook}_k8_fused_live"
             if stem in seen:
                 continue
