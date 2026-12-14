@@ -695,3 +695,26 @@ fn partial_commit_failure(phase: &'static str) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn push_ready_requires_an_open_driver_even_if_writes_still_succeed() -> Result<()> {
+    let selection = super::super::tests::admission_selection().with_push_weights();
+    let report = super::super::tests::admission_report(&selection);
+    let installed = super::super::InstalledModelAdmission::new(0, selection, Some(report))?
+        .with_session_id(71)?;
+    let (driver, mut worker) = pair()?;
+    // FIN is already visible but TCP still accepts every worker write.
+    driver.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(worker.peek(&mut [0u8])?, 0);
+    let err = installed.acknowledge(&mut worker).expect_err("Ready accepted a closed push session");
+    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    drop(worker);
+    assert_eq!(driver.peek(&mut [0u8])?, 0, "Ready bytes escaped after FIN");
+
+    // A live driver has no inbound request queued while waiting for Ready.
+    let (driver, mut worker) = pair()?;
+    installed.acknowledge(&mut worker)?;
+    let ready: super::super::Ready = read(&driver)?;
+    assert_eq!(ready.worker_session_id, Some(71));
+    Ok(())
+}
