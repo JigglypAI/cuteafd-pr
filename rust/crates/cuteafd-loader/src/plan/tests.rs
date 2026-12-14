@@ -6068,8 +6068,19 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
         assert_eq!((pinned.prefill_unit_rows, pinned.prefill_waves), (Some(rows), Some(waves)), "{}", render(&pinned));
         crate::EngramStagingShape::new(rows as usize, waves as usize, pinned.decode_lanes).unwrap();
     }
-    let shape = crate::EngramStagingShape::new(2752, 3, auto.decode_lanes).unwrap();
-    let host = auto.host_ledger.as_ref().expect("V4.1 host owners");
+    // Verify local-mmap host-resident owners and scale-preload budget under explicit Local placement
+    // (unblocked `ENGRAM_PLACEMENT=auto` promotes 2x96GB+4xSpark to Spark RemoteArena offload).
+    let two_local = || PlanOptions {
+        layout: Some(layout::LayoutOptions {
+            engram_placement: cuteafd_core::remote_arena::EngramPlacementMode::Local,
+            ..two(96, 0, 0).layout.unwrap()
+        }),
+        ..sparks(4)
+    };
+    let local = input.plan_spark_count(&two_local(), 6, Some(4)).unwrap();
+    assert!(local.executable(), "{}", render(&local));
+    let shape = crate::EngramStagingShape::new(2752, 3, local.decode_lanes).unwrap();
+    let host = local.host_ledger.as_ref().expect("V4.1 host owners");
     for (group, bytes) in [
         ("v41/engram-prefill", shape.host_resident_bytes()),
         ("v41/engram-decode", shape.decode_host_resident_bytes()),
@@ -6082,10 +6093,10 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
     }
     let future = (shape.host_bytes() + shape.decode_host_bytes() + shape.cache_bytes(264)
         + crate::formats::mapped_table::TABLE_REACTOR_WORKSPACE_BYTES) as u64;
-    let tables = auto.mapped_placement.table_bytes;
+    let tables = local.mapped_placement.table_bytes;
     for (budget, all) in [(future + tables - 1, false), (future + tables, true)] {
         let options = PlanOptions { mapped_scale_preload_bytes: tables,
-            mapped_scale_host_budget_bytes: Some(budget), ..two(96, 0, 0) };
+            mapped_scale_host_budget_bytes: Some(budget), ..two_local() };
         let report = input.plan_spark_count(&options, 6, Some(4)).unwrap();
         assert_eq!(report.mapped_placement.host_budget_bytes, shape.preload_budget(budget, 264));
         assert_eq!(report.mapped_placement.tables_preloaded(), all);
