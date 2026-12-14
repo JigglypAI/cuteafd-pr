@@ -407,6 +407,36 @@ pub fn weight_arena_extent_components(
 pub(crate) mod testing {
     use super::*;
 
+    /// The admitted plan charges `location`'s Ready sub-MiB pool: one rounding
+    /// over every live small request (unbacked fixed owners plus the small
+    /// pieces of exact request lists). Returns the pooled request bytes.
+    pub(crate) fn assert_pooled_small_rounding(plan: &ResolvedPlan, location: Location) -> u64 {
+        let order = plan.facts.phase_order;
+        let live = |lifetime: Lifetime| lifetime.contains(Phase::Ready, order);
+        let owners = &plan.facts.allocation_granularity;
+        let backed = owners.iter().flat_map(|owner| owner.backings.iter().map(|b| b.backing.as_str()))
+            .collect::<BTreeSet<_>>();
+        let listed: u64 = owners.iter().filter(|owner| owner.location == location && live(owner.lifetime)
+            && owner.evidence == GranularityEvidence::IndependentLarge)
+            .flat_map(|owner| owner.requests()).filter(|&bytes| bytes <= SMALL).sum();
+        let fixed: u64 = plan.facts.allocations.iter().filter(|owner| owner.location == location
+            && owner.view.is_none() && live(owner.lifetime) && owner.bytes <= SMALL
+            && !backed.contains(owner.id.as_str())).map(|owner| owner.bytes).sum();
+        let small = listed + fixed;
+        let ready = plan.facts.allowances.iter().filter(|owner| owner.location == location
+            && owner.source.starts_with(SUB_MIB_POOL_GROUP)
+            && owner.lifetime == Lifetime { first: Phase::Ready, last: Phase::Ready }).collect::<Vec<_>>();
+        let rounding = round(small).unwrap() - small;
+        if rounding == 0 {
+            assert!(ready.is_empty(), "{location:?}: {ready:?}");
+        } else {
+            assert_eq!(ready.len(), 1, "{location:?}: {small} B of sub-MiB requests need one pooled rounding");
+            assert_eq!(ready[0].bytes, rounding, "{location:?}: {}", ready[0].source);
+            assert!(ready[0].source.contains(&format!(" requests, {small} B;")), "{}", ready[0].source);
+        }
+        small
+    }
+
     /// Ledger proof for the named tails on one coordinator. Against the same
     /// facts without them, every phase of that coordinator's budget inside a
     /// tail's lifetime grows by exactly the active tails' bytes and every other

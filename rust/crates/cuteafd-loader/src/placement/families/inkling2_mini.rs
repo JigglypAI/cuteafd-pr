@@ -796,6 +796,11 @@ impl MiniInputs {
             candidate.apply_to_components(&mut components, maximum).map_err(refusal)?;
         }
         fixed_request_tails(&mut components, maximum, &[])?;
+        // Sub-MiB requests (device sampler planes, selector, head tokens) share
+        // SM120 driver blocks: one rounding per phase over every live one.
+        let pooled = pooled_small_request_selections(&components, &contract_variables,
+            PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+        components.extend(pooled);
         let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: None,

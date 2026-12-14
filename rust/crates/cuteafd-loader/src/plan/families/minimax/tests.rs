@@ -966,6 +966,8 @@ fn shared_recipe_supports_layouts_and_measured_baselines_without_replanning() {
         assert_eq!(planned.solved.decisions, runtime.solved.decisions);
         assert_eq!(planned.solved.facts, without_sampled_owners(&runtime.solved.facts));
         for gpu in 0..gpus {
+            let location = crate::placement::planner::Location::coordinator(gpu as u8);
+            assert!(crate::placement::planner::assert_pooled_small_rounding(&planned.solved, location) > 0);
             if gpus == 2 {
                 let hops = planned.solved.facts.allocations.iter()
                     .filter(|owner| owner.id == shared::Owner::Hops { gpu }.id()).collect::<Vec<_>>();
