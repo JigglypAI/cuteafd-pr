@@ -1175,7 +1175,7 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
         .map(|(name, shape)| testing::t(name, "BF16", &shape)).collect::<Vec<_>>();
     testing::write_safetensors(&dir.path().join("mtp.safetensors"), &draft);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let checkpoint=Checkpoint::open(dir.path())?;
+    let checkpoint=Checkpoint::open_view(&view)?;
     let catalog=crate::read_expert_catalog(dir.path())?;
     let manifest=bms_plan::test_manifest()?;
     let revision=bms_plan::pinned_revision()?;
@@ -1200,11 +1200,16 @@ fn inkling_bms_private_full_solver_small_tp1_tp2() -> anyhow::Result<()> {
             let layout = bms_plan::guard(global, false, Some(Draft::Fp8), request.vision)?;
             assert!(bms_plan::guard(global, true, Some(Draft::Fp8), request.vision).is_err());
             assert!(bms_plan::guard(global, false, Some(Draft::I8), request.vision).is_err());
-            let mut inputs = prepared.inputs().clone();
-            let draft = crate::families::inkling2::draft::DraftLayout::new(&view, gpus,
-                inputs.prefix_mark_slots, 4, 4096, 8192, 256, 1, 188, Draft::Fp8, None)?;
-            inputs.drafter = Some(shared::Drafter { layout: draft });
-            bms_plan::PreparedSmall::new(inputs.clone(), layout)?;
+            let eager_request = FactsRequest {
+                drafter: Some(crate::families::inkling2::draft::Selection { kv_cache: Draft::Fp8, sms: 188 }),
+                host_cache_bytes: Some(0), ..request
+            };
+            let eager_weights = SelectedWeights::new(&checkpoint, &cfg, gpus, AttentionPlacement::Heads, true)?;
+            let eager = admission::gather_bms_with_weights(&eager_request, eager_weights, &revision)?;
+            let mut inputs = eager.inputs().clone();
+            let req = shared::request(inputs.context, Some(8192), Onboard::Layers(0), shape, Operation::Serving,
+                inputs.resident_weight_limit, eager_request.replies);
+            check_small_bms_request_owners(&eager.admit(req)?)?;
             inputs.drafter.as_mut().unwrap().layout.runtime[gpus - 1].kv_cache = Draft::I8;
             assert!(bms_plan::PreparedSmall::new(inputs.clone(), layout).is_err());
             inputs.drafter.as_mut().unwrap().layout.runtime.pop();
