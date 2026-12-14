@@ -87,6 +87,9 @@ pub struct Comparison {
     pub checkpoints: Option<CrossCheckpoints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_ab: Option<LayoutComparison>,
+    /// Two declared kernel backends on one build, with every setting that differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ab: Option<Vec<LayoutDifference>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +130,7 @@ impl PairedPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum PairingKind { SameCheckpoint, CrossCheckpoint, CodeChange, LayoutChange }
+pub enum PairingKind { SameCheckpoint, CrossCheckpoint, CodeChange, LayoutChange, KernelChange }
 
 pub const PAIRED_MARGIN: f64 = 0.005;
 pub const PAIRED_BOOTSTRAP: usize = 5000;
@@ -174,6 +177,8 @@ pub enum Pairing<'a> {
     CodeChange,
     /// Identical checkpoint, precision and scoring evidence on two explicit layouts/builds.
     LayoutChange,
+    /// One checkpoint and build whose arms name different kernel backends (`KERNEL_SETTING`).
+    KernelChange,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +273,7 @@ fn dual_statistics(
         decision: None, tier: Some(a_decode.tier.clone()), pairing: Some(match pairing {
             Pairing::SameCheckpoint => PairingKind::SameCheckpoint, Pairing::CrossCheckpoint { .. } => PairingKind::CrossCheckpoint,
             Pairing::CodeChange => PairingKind::CodeChange, Pairing::LayoutChange => PairingKind::LayoutChange,
+            Pairing::KernelChange => PairingKind::KernelChange,
         }), candidate_identity: None, baseline_identity: None, reference_root: None, cross_checkpoint: decode.cross_checkpoint,
         checkpoints: decode.checkpoints.clone(), decode, prefill })
 }
@@ -626,6 +632,11 @@ const QUANT_SELECTION_SETTINGS: &[&str] = &[
 /// definition: the served model id and the snapshot path.
 const QUANT_SELECTION_SERVER_FIELDS: &[&str] = &["model", "snapshot"];
 
+/// Kernel backends that compute the same thing with different arithmetic. Only a declared kernel
+/// A/B (`Pairing::KernelChange`) may change them. Exact name and values only.
+const KERNEL_SETTING: &str = "CUTEAFD_ERGO_SPARK_EXL3";
+const KERNEL_BACKENDS: &[&str] = &["grouped", "rank"];
+
 /// Deployment-only settings any pair may change: the listen address and the console
 /// unlock-link command, which embeds that port. Neither reaches a scored row.
 const DEPLOYMENT_SETTINGS: &[&str] = &["listen", "CUTEAFD_CONSOLE_LINK_COMMAND"];
@@ -684,6 +695,36 @@ fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
     ensure!(a.settings.get("snapshot").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()),
         "layout A/B requires the pinned checkpoint snapshot");
     Ok(LayoutComparison { candidate: serde_json::to_value(a)?, baseline: serde_json::to_value(b)?, differences })
+}
+
+/// The one value a run's server recorded for `name`: identical duplicates are one value,
+/// differing ones are refused.
+fn single_setting<'a>(server: &'a serde_json::Value, name: &str) -> Result<Option<&'a serde_json::Value>> {
+    let values = setting_values(server, name);
+    ensure!(values.windows(2).all(|pair| pair[0] == pair[1]), "server setting {name} has conflicting values");
+    Ok(values.first().copied())
+}
+
+/// The kernel change a kernel A/B declares, then every precision setting that also changed.
+/// Reports record the requested backend, not the one that ran, so each arm must state it.
+fn kernel_differences(a: &Run, b: &Run) -> Result<Vec<LayoutDifference>> {
+    let difference = |key: &str, candidate: Option<&serde_json::Value>, baseline: Option<&serde_json::Value>|
+        LayoutDifference { key: key.into(), candidate: candidate.cloned(), baseline: baseline.cloned() };
+    let backend = |run: &Run| -> Result<serde_json::Value> {
+        let value = single_setting(&run.settings, KERNEL_SETTING)?
+            .with_context(|| format!("kernel A/B needs {KERNEL_SETTING} set explicitly on both arms"))?;
+        ensure!(value.as_str().is_some_and(|v| KERNEL_BACKENDS.contains(&v)),
+            "kernel A/B: unknown {KERNEL_SETTING} value {value}");
+        Ok(value.clone())
+    };
+    let (candidate, baseline) = (backend(a)?, backend(b)?);
+    ensure!(candidate != baseline, "kernel A/B runs both set {KERNEL_SETTING} to {candidate}");
+    let mut differences = vec![difference(KERNEL_SETTING, Some(&candidate), Some(&baseline))];
+    for key in PRECISION_SETTINGS {
+        let (candidate, baseline) = (single_setting(&a.settings, key)?, single_setting(&b.settings, key)?);
+        if candidate != baseline { differences.push(difference(key, candidate, baseline)); }
+    }
+    Ok(differences)
 }
 
 fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Result<serde_json::Value> {
@@ -801,14 +842,16 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         "runs use different tiers, scoring shapes, KL estimators or verify widths");
     ensure!(cross || a.precision == b.precision, "same-checkpoint runs use different routed-expert precision/tier");
     let layout = matches!(pairing, Pairing::LayoutChange);
+    let kernel = matches!(pairing, Pairing::KernelChange);
     let code = code_change || layout;
     ensure!(a.engine == b.engine && (code || a.settings.get("build") == b.settings.get("build"))
         && (cross || a.settings.get("snapshot") == b.settings.get("snapshot")), "runs use different engines, builds or snapshots");
     let checkpoints = match pairing {
-        Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange => None,
+        Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange | Pairing::KernelChange => None,
         Pairing::CrossCheckpoint { hub } => Some(cross_checkpoints(a, b, hub)?),
     };
-    let core_view_changed = CORE_VIEW_SETTINGS.iter()
+    // A kernel A/B lists every difference it allows, so its capacity stays fixed.
+    let core_view_changed = !kernel && CORE_VIEW_SETTINGS.iter()
         .any(|name| setting_values(&a.settings, name) != setting_values(&b.settings, name));
     let settings = |run: &Run| -> Result<serde_json::Value> {
         let mut value = comparison_settings(&run.settings, cross)?;
@@ -818,9 +861,13 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| core_view_changed) {
             for name in CORE_VIEW_CAPACITY_SETTINGS { fixed.remove(*name); }
         }
+        if let Some(fixed) = value.get_mut("settings").and_then(|s| s.as_object_mut()).filter(|_| kernel) {
+            fixed.remove(KERNEL_SETTING);
+        }
         Ok(value)
     };
     let layout_ab = if layout { Some(layout_comparison(a, b)?) } else { None };
+    let kernel_ab = if kernel { Some(kernel_differences(a, b)?) } else { None };
     ensure!(layout || settings(a)? == settings(b)?, "{}",
         if cross { "runs use different server settings outside the precision and quant-selection lists" }
         else { "runs use different nonprecision server settings" });
@@ -949,7 +996,7 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         kl_se_clustered: clustered_se(&stats.iter().map(|s| s[1]).collect::<Vec<_>>(), &counts),
         mcnemar_p: if discordant == 0 { 1.0 } else { erfc((chi2 / 2.0).sqrt()) },
         top1_margin, kl_margin, bootstrap, seed, absolute_pass, tripwires, calibrated_tripwires,
-        cross_checkpoint: cross, checkpoints, layout_ab })
+        cross_checkpoint: cross, checkpoints, layout_ab, kernel_ab })
 }
 
 #[cfg(test)]
@@ -1474,6 +1521,113 @@ mod tests {
         assert!(compare(&bad).is_err());
         let mut bad = candidate.clone(); bad.set_sha256 = "other".into(); assert!(compare(&bad).is_err());
         let mut bad = candidate.clone(); bad.score.records[0].window = "other".into(); assert!(compare(&bad).is_err());
+    }
+
+    #[test]
+    fn kernel_pairing_declares_the_backend_and_keeps_the_gate() {
+        let mut rank = run(12, 64);
+        rank.settings = serde_json::json!({"snapshot": "/hub/checkpoint/snapshots/revision",
+            "build": {"commit": "one"}, "settings": [
+                {"name": "CUTEAFD_ERGO_SPARK_EXL3", "value": "rank"},
+                {"name": "spark-prefill-reply-format", "value": "i8"},
+                {"name": "pool-tokens", "value": "1"}]});
+        let mut grouped = rank.clone();
+        grouped.settings["settings"][0]["value"] = serde_json::json!("grouped");
+        let kernel = |a: &Run, b: &Run| compare_paired(a, b, 0.005, 0.005, 5000, 1, Pairing::KernelChange);
+        let keys = |c: &Comparison| c.kernel_ab.as_ref().unwrap().iter().map(|d| d.key.clone()).collect::<Vec<_>>();
+
+        // Undeclared, or declared as anything else, the pair is still refused.
+        assert!(compare(&grouped, &rank, 0.005, 0.005, 100, 1).is_err());
+        for other in [Pairing::CodeChange, Pairing::LayoutChange] {
+            assert!(compare_paired(&grouped, &rank, 0.005, 0.005, 100, 1, other).is_err());
+        }
+        let same = kernel(&grouped, &rank).unwrap();
+        assert!(same.pass);
+        assert_eq!(keys(&same), ["CUTEAFD_ERGO_SPARK_EXL3"]);
+        let shown = serde_json::to_value(&same).unwrap();
+        assert_eq!((&shown["kernel_ab"][0]["candidate"], &shown["kernel_ab"][0]["baseline"]),
+            (&serde_json::json!("grouped"), &serde_json::json!("rank")));
+        assert!(serde_json::to_value(compare(&rank, &rank, 0.005, 0.005, 100, 1).unwrap()).unwrap().get("kernel_ab").is_none());
+
+        // The order of the arms is free, and a reply format that also changed is listed.
+        let reverse = kernel(&rank, &grouped).unwrap().kernel_ab.unwrap();
+        assert_eq!((&reverse[0].candidate, &reverse[0].baseline), (&Some(serde_json::json!("rank")), &Some(serde_json::json!("grouped"))));
+        let mut grouped_i6 = grouped.clone();
+        grouped_i6.settings["settings"][1]["value"] = serde_json::json!("i6");
+        assert_eq!(keys(&kernel(&grouped_i6, &rank).unwrap()), ["CUTEAFD_ERGO_SPARK_EXL3", "spark-prefill-reply-format"]);
+
+        // A setting stored twice with one value is that value, for the kernel and for precision.
+        let repeat = |run: &Run, index: usize| {
+            let mut run = run.clone();
+            let copy = run.settings["settings"][index].clone();
+            run.settings["settings"].as_array_mut().unwrap().push(copy);
+            run
+        };
+        assert_eq!(keys(&kernel(&repeat(&repeat(&grouped, 0), 1), &rank).unwrap()), ["CUTEAFD_ERGO_SPARK_EXL3"]);
+        for (a, b) in [(&repeat(&rank, 0), &rank), (&rank, &repeat(&rank, 0))] {
+            assert!(kernel(a, b).unwrap_err().to_string().contains("both set"));
+        }
+        for index in [0, 1] {
+            let mut conflict = repeat(&grouped, index);
+            conflict.settings["settings"][3]["value"] = serde_json::json!("other");
+            for (a, b) in [(&conflict, &rank), (&rank, &conflict)] {
+                assert!(kernel(a, b).unwrap_err().to_string().contains("conflicting values"));
+            }
+        }
+
+        // Each arm must name a known backend: an omitted one may have served either.
+        let mut omitted = grouped.clone();
+        omitted.settings["settings"].as_array_mut().unwrap().remove(0);
+        for known in [&rank, &grouped] {
+            for (a, b) in [(&omitted, known), (known, &omitted)] {
+                assert!(kernel(a, b).unwrap_err().to_string().contains("set explicitly"));
+            }
+        }
+        for value in [serde_json::json!("other"), serde_json::json!("Grouped"), serde_json::json!(null)] {
+            let mut unknown = grouped.clone();
+            unknown.settings["settings"][0]["value"] = value;
+            for (a, b) in [(&unknown, &rank), (&rank, &unknown)] {
+                assert!(kernel(a, b).unwrap_err().to_string().contains("unknown"));
+            }
+        }
+
+        // The statistics and margins are those of every other pairing.
+        let mut worse = grouped.clone();
+        for p in &mut worse.score.records { if p.position == 0 { p.agree = false; } }
+        let mut baseline = rank.clone();
+        baseline.settings = worse.settings.clone();
+        let (declared, plain) = (kernel(&worse, &rank).unwrap(), compare(&worse, &baseline, 0.005, 0.005, 5000, 1).unwrap());
+        assert!(!declared.pass);
+        assert_eq!((declared.decision, declared.top1_loss, declared.top1_upper95, declared.kl_upper95),
+            (plain.decision, plain.top1_loss, plain.top1_upper95, plain.kl_upper95));
+
+        // Pool tokens stay fixed, also when a core view is stored twice or differs; with equal pools both pair.
+        let with_view = |run: &Run, view: &str| {
+            let mut run = run.clone();
+            run.settings["settings"].as_array_mut().unwrap().push(serde_json::json!({"name": "core-view", "value": view}));
+            run
+        };
+        let baseline = with_view(&rank, "original");
+        for (candidate, expected) in [
+            (repeat(&with_view(&grouped, "original"), 3), &["CUTEAFD_ERGO_SPARK_EXL3"][..]),
+            (with_view(&grouped, "fp8-compact"), &["CUTEAFD_ERGO_SPARK_EXL3", "core-view"][..]),
+        ] {
+            assert_eq!(keys(&kernel(&candidate, &baseline).unwrap()), expected);
+            let mut other_pool = candidate.clone();
+            other_pool.settings["settings"][2]["value"] = serde_json::json!("2");
+            for (a, b) in [(&other_pool, &baseline), (&baseline, &other_pool)] {
+                assert!(kernel(a, b).unwrap_err().to_string().contains("nonprecision server settings"));
+            }
+        }
+
+        // No kernel change, another build, and any other setting are refused.
+        assert!(kernel(&rank, &rank).unwrap_err().to_string().contains("both set"));
+        let mut bad = grouped.clone(); bad.settings["build"]["commit"] = serde_json::json!("two");
+        assert!(kernel(&bad, &rank).is_err());
+        let mut bad = grouped.clone(); bad.settings["settings"][2]["value"] = serde_json::json!("2");
+        assert!(kernel(&bad, &rank).is_err());
+        let mut bad = grouped.clone(); bad.settings["snapshot"] = serde_json::json!("other");
+        assert!(kernel(&bad, &rank).is_err());
     }
 
     #[test]
