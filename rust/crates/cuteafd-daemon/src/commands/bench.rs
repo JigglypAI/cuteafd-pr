@@ -222,11 +222,19 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
         let formats = cuteafd_core::spark_reply::requested();
         let (prefill, decode) = reply_settings(&mut context, formats);
         transform_setting(&mut context, cuteafd_core::spark_reply::requested_transform());
-        tracing::info!(%prefill, %decode, prefill_explicit = formats.prefill.is_some(),
-            decode_explicit = formats.decode.is_some(), "resolved Spark reply phase formats");
+        if replies_resolve_at_capture(&context.command) { log_reply_formats(&prefill, &decode, formats); }
         cuteafd_bench::context::set(context);
     }
     Ok(())
+}
+
+/// Ergo's omitted prefill format follows its expert format, known only after planning:
+/// `serve-ergo` logs the pair itself once it has the policy.
+fn replies_resolve_at_capture(command: &str) -> bool { command != "serve-ergo" }
+
+pub(crate) fn log_reply_formats(prefill: &str, decode: &str, formats: cuteafd_core::spark_reply::SparkReplyFormats) {
+    tracing::info!(%prefill, %decode, prefill_explicit = formats.prefill.is_some(),
+        decode_explicit = formats.decode.is_some(), "resolved Spark reply phase formats");
 }
 
 /// The reply transform rides every record beside the reply formats (`off` by default).
@@ -615,6 +623,13 @@ mod tests {
             assert!(value.value.is_none());
         }
         assert!(context.validate_resolved().is_err());
+    }
+
+    #[test]
+    fn only_ergo_defers_its_reply_log_to_the_served_policy() {
+        for &(family, serve, _) in crate::commands::family::FAMILIES {
+            assert_eq!(replies_resolve_at_capture(serve), family != "ergo", "{serve}");
+        }
     }
 
     #[test]
