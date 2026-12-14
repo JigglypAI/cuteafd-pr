@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import functools
 import hashlib
 import importlib.util
@@ -1077,6 +1077,10 @@ def worker(payload, *, placement_mode=False):
     import importlib.metadata
     toolchain = {name: importlib.metadata.version(name) for name in ("torch", "triton", "nvidia-cutlass-dsl")}
     from b12x.integration.cuteafd import AotProgram
+    export_cache = sys.modules.get("_export_cache")
+    disable_standalone = (export_cache.standalone_program_cache_disabled()
+                          if export_cache is not None and hasattr(export_cache, "standalone_program_cache_disabled")
+                          else nullcontext())
     plans = PROGRAM_PLANS = {}
     original_export = AotProgram.export_to_c
 
@@ -1086,105 +1090,116 @@ def worker(payload, *, placement_mode=False):
 
     AotProgram.export_to_c = export_with_plan
     recorder = None
-    if payload.get("program_records"):
-        # The ordinary cache fingerprints the package, not frontend semantics.
-        # Warm that bookkeeping before observing actual recipe dependencies.
-        from b12x._lib.compiler import b12x_package_fingerprint
-        b12x_package_fingerprint()
-        records_module = load_file("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
-        backend_cache = records_module.install_backend_cache(payload.get("backend_cache"))
-        recorder = records_module.Recorder(ROOT, output).install()
-        recorder.scoped = payload["exporter"] == "export_b12x_dsv4_aot.py"
-        PROGRAM_RECORDER = recorder
-        # runpy exporters receive a worker-local hook, not a serving dependency.
-    start = time.monotonic()
-    path = ROOT / "python/tools/aot" / payload["exporter"]
-    if ling_decode:
-        # Import from the verified worker path so the exporter and its class
-        # identity are the same Python type, not the planning-only module.
-        import ling3_decode_package as ling
-        identity, revision, tree = ling.validate_worker_payload(payload)
-        if (_pinned_sparkinfer.REVISION != revision
-                or _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"] != tree):
-            raise ValueError("verified Ling worker pin/tree differs from capture")
-        export_ling_decode(ling, identity, output / "raw")
-    elif payload["exporter"] == "package_fp8_moe_aot.py":
-        export_routed(payload["args"], output, payload.get("selected_objects"))
-    elif payload["exporter"] == "package_exl3_aot.py":
-        export_exl3(payload["args"], output)
-    elif payload["exporter"] == "export_b12x_exl3_routes_aot.py":
-        export_exl3_routes(payload["args"], output)
-    else:
-        sys.argv = [str(path), "--output-dir", str(output), *payload["args"]]
-        if payload["exporter"] in ("export_b12x_audio_aot.py", "export_b12x_vision_aot.py"):
-            # Older baselines initialize a one-SM offline target via compile_pool.
-            # Retain this worker's synthetic target so the comparison is meaningful.
-            from b12x._lib import compile_pool
-            previous_init = compile_pool._initialize_worker
-            def retain_target(ordinal, capability, *_):
-                if ordinal != 0 or capability != (12, 0):
-                    raise ValueError("standalone exporter changed the comparison target")
-            compile_pool._initialize_worker = retain_target
-            try:
-                runpy.run_path(str(path), run_name="__main__")
-            finally:
-                compile_pool._initialize_worker = previous_init
-        else:
-            runpy.run_path(str(path), run_name="__main__", init_globals={
-                "_record_construction": recorded_construction,
-                "_program_records": ProgramRecords(),
-                "_disable_program_cache": recorder is not None and recorder.scoped,
-                "_placement_mode": placement_mode,
-                "_catalog_only": payload.get("catalog_only", False),
-                "_selected_object_labels": payload.get("selected_objects")})
-    if torch.cuda.get_device_properties(0).multi_processor_count != payload["sms"]:
-        raise RuntimeError("exporter changed the synthetic SM count")
-    if torch.cuda.is_initialized():
-        raise RuntimeError("SM comparison initialized CUDA")
-    (Path(payload["output"]) / "comparison-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
-    # Fingerprint every exporter as provenance without recording them as this
-    # job's source reads: a read here would make every job depend on every
-    # exporter and defeat Stage-0 skipping (#2885).
-    active = recorder.active if recorder is not None else False
-    if recorder is not None:
-        recorder.active = False
     try:
-        export_sources = {str(source.relative_to(ROOT)): sha(source.read_bytes())
-                          for source in sorted((ROOT / "python/tools/aot").glob("*.py"))}
+        with disable_standalone:
+            if payload.get("program_records"):
+                # The ordinary cache fingerprints the package, not frontend semantics.
+                # Warm that bookkeeping before observing actual recipe dependencies.
+                from b12x._lib.compiler import b12x_package_fingerprint
+                b12x_package_fingerprint()
+                records_module = load_file("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
+                backend_cache = records_module.install_backend_cache(payload.get("backend_cache"))
+                recorder = records_module.Recorder(ROOT, output).install()
+                recorder.scoped = payload["exporter"] == "export_b12x_dsv4_aot.py"
+                PROGRAM_RECORDER = recorder
+                # runpy exporters receive a worker-local hook, not a serving dependency.
+            start = time.monotonic()
+            path = ROOT / "python/tools/aot" / payload["exporter"]
+            if ling_decode:
+                # Import from the verified worker path so the exporter and its class
+                # identity are the same Python type, not the planning-only module.
+                import ling3_decode_package as ling
+                identity, revision, tree = ling.validate_worker_payload(payload)
+                if (_pinned_sparkinfer.REVISION != revision
+                        or _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"] != tree):
+                    raise ValueError("verified Ling worker pin/tree differs from capture")
+                export_ling_decode(ling, identity, output / "raw")
+            elif payload["exporter"] == "package_fp8_moe_aot.py":
+                export_routed(payload["args"], output, payload.get("selected_objects"))
+            elif payload["exporter"] == "package_exl3_aot.py":
+                export_exl3(payload["args"], output)
+            elif payload["exporter"] == "export_b12x_exl3_routes_aot.py":
+                export_exl3_routes(payload["args"], output)
+            else:
+                sys.argv = [str(path), "--output-dir", str(output), *payload["args"]]
+                if payload["exporter"] in ("export_b12x_audio_aot.py", "export_b12x_vision_aot.py"):
+                    # Older baselines initialize a one-SM offline target via compile_pool.
+                    # Retain this worker's synthetic target so the comparison is meaningful.
+                    from b12x._lib import compile_pool
+                    previous_init = compile_pool._initialize_worker
+                    def retain_target(ordinal, capability, *_):
+                        if ordinal != 0 or capability != (12, 0):
+                            raise ValueError("standalone exporter changed the comparison target")
+                    compile_pool._initialize_worker = retain_target
+                    try:
+                        runpy.run_path(str(path), run_name="__main__", init_globals={"_disable_program_cache": True})
+                    finally:
+                        compile_pool._initialize_worker = previous_init
+                else:
+                    runpy.run_path(str(path), run_name="__main__", init_globals={
+                        "_record_construction": recorded_construction,
+                        "_program_records": ProgramRecords(),
+                        "_disable_program_cache": recorder is not None,
+                        "_placement_mode": placement_mode,
+                        "_catalog_only": payload.get("catalog_only", False),
+                        "_selected_object_labels": payload.get("selected_objects")})
+            if torch.cuda.get_device_properties(0).multi_processor_count != payload["sms"]:
+                raise RuntimeError("exporter changed the synthetic SM count")
+            if torch.cuda.is_initialized():
+                raise RuntimeError("SM comparison initialized CUDA")
+            (Path(payload["output"]) / "comparison-plans.json").write_text(json.dumps(plans, indent=2) + "\n")
+            # Fingerprint every exporter as provenance without recording them as this
+            # job's source reads: a read here would make every job depend on every
+            # exporter and defeat Stage-0 skipping (#2885).
+            active = recorder.active if recorder is not None else False
+            if recorder is not None:
+                recorder.active = False
+            try:
+                export_sources = {str(source.relative_to(ROOT)): sha(source.read_bytes())
+                                  for source in sorted((ROOT / "python/tools/aot").glob("*.py"))}
+            finally:
+                if recorder is not None:
+                    recorder.active = active
+            summary = {"sms": payload["sms"], "capability": list(capability), "cuda_initialized": False,
+                       "sparkinfer_revision": _pinned_sparkinfer.REVISION,
+                       "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
+                       "exporter": payload["exporter"], "args": payload["args"], "toolchain": toolchain,
+                       "build_kind": os.environ.get("CUTEAFD_BUILD_KIND", "development"),
+                       "environment": {key: os.environ[key] for key in ("CUTEAFD_EXPORT_NARROW_AOT", "CUTEAFD_EXPORT_HC_LAGGED")},
+                       "exporter_sha256": sha(path.read_bytes()), "comparison_script_sha256": sha(Path(__file__).read_bytes()),
+                       "export_sources_sha256": export_sources,
+                       "max_shared_memory_per_block": 101376, "max_shared_memory_per_multiprocessor": 102400,
+                       "seconds": time.monotonic() - start}
+            if recorder is not None:
+                inspector = load_file("placement_cuda_images", ROOT / "scripts/qualify/deepseek_v41/inspect-cute-object.py")
+                program_records = recorder.finish(inspector, summary, plans)
+                scoped = recorder.scoped
+                recorder.scoped = False
+                summary["source_reads_sha256"] = recorder.reads()
+                if scoped:
+                    # Worker import order and cache bookkeeping are not semantic inputs.
+                    # A conservative job inventory makes its skip independent of shards.
+                    inventory = [source for directory in ("python/tools", "third_party/sparkinfer/b12x")
+                                 for source in (ROOT / directory).rglob("*.py")]
+                    inventory += [ROOT / "rust/crates/cuteafd-core/src/dspark_verify.rs",
+                                  ROOT / "scripts/build/verify-sparkinfer-source.py"]
+                    summary["source_reads_sha256"].update({str(source.relative_to(ROOT)): sha(source.read_bytes())
+                                                         for source in inventory if source.is_file()})
+                    summary["source_reads_sha256"] = dict(sorted(summary["source_reads_sha256"].items()))
+                recorder.scoped = scoped
+                summary["stage0_inputs"] = records_module.stage0_inputs(ROOT, payload, capability)
+                if backend_cache is not None:
+                    summary["backend_reuse"] = {"hits": backend_cache.hits, "misses": backend_cache.misses}
+            (Path(payload["output"]) / "comparison-context.json").write_text(json.dumps(summary, indent=2) + "\n")
     finally:
-        if recorder is not None:
-            recorder.active = active
-    summary = {"sms": payload["sms"], "capability": list(capability), "cuda_initialized": False,
-               "sparkinfer_revision": _pinned_sparkinfer.REVISION,
-               "source_tree_sha256": _pinned_sparkinfer.LOCK_DATA["source_tree_sha256"],
-               "exporter": payload["exporter"], "args": payload["args"], "toolchain": toolchain,
-               "build_kind": os.environ.get("CUTEAFD_BUILD_KIND", "development"),
-               "environment": {key: os.environ[key] for key in ("CUTEAFD_EXPORT_NARROW_AOT", "CUTEAFD_EXPORT_HC_LAGGED")},
-               "exporter_sha256": sha(path.read_bytes()), "comparison_script_sha256": sha(Path(__file__).read_bytes()),
-               "export_sources_sha256": export_sources,
-               "max_shared_memory_per_block": 101376, "max_shared_memory_per_multiprocessor": 102400,
-               "seconds": time.monotonic() - start}
-    if recorder is not None:
-        inspector = load_file("placement_cuda_images", ROOT / "scripts/qualify/deepseek_v41/inspect-cute-object.py")
-        program_records = recorder.finish(inspector, summary, plans)
-        scoped = recorder.scoped
-        recorder.scoped = False
-        summary["source_reads_sha256"] = recorder.reads()
-        if scoped:
-            # Worker import order and cache bookkeeping are not semantic inputs.
-            # A conservative job inventory makes its skip independent of shards.
-            inventory = [source for directory in ("python/tools", "third_party/sparkinfer/b12x")
-                         for source in (ROOT / directory).rglob("*.py")]
-            inventory += [ROOT / "rust/crates/cuteafd-core/src/dspark_verify.rs",
-                          ROOT / "scripts/build/verify-sparkinfer-source.py"]
-            summary["source_reads_sha256"].update({str(source.relative_to(ROOT)): sha(source.read_bytes())
-                                                 for source in inventory if source.is_file()})
-            summary["source_reads_sha256"] = dict(sorted(summary["source_reads_sha256"].items()))
-        recorder.scoped = scoped
-        summary["stage0_inputs"] = records_module.stage0_inputs(ROOT, payload, capability)
-        if backend_cache is not None:
-            summary["backend_reuse"] = {"hits": backend_cache.hits, "misses": backend_cache.misses}
-    (Path(payload["output"]) / "comparison-context.json").write_text(json.dumps(summary, indent=2) + "\n")
+        AotProgram.export_to_c = original_export
+        if recorder is not None and recorder.active:
+            recorder.stop_monitoring()
+            recorder.active = False
+            for cls, method, original in reversed(recorder.restores):
+                setattr(cls, method, original)
+        PROGRAM_RECORDER = None
+        PROGRAM_PLANS = None
 
 
 def cuda_sections(blob):
