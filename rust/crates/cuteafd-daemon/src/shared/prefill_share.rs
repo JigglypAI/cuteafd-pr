@@ -421,22 +421,23 @@ impl<P> PrefillQueue<P> {
         let mut ran = vec![false; pool.len()];
         let mut out = Vec::new();
         let mut steps = 0;
+        // Each live prompt's (rows left, index), refilled every step in one buffer.
+        let mut keyed: Vec<(usize, usize)> = Vec::with_capacity(pool.len());
         loop {
-            // Each live prompt's rows left, read once per step: a key may change between reads
-            // (a client leaving), and the sort needs one consistent order. Ties go to the oldest.
-            let mut keyed: Vec<(usize, usize)> = (0..pool.len())
-                .filter_map(|i| pool[i].as_ref().map(|prompt| (remaining(prompt), i))).collect();
+            // Rows left are read once per step: a key may change between reads (a client
+            // leaving), and the sort needs one consistent order. Ties go to the oldest.
+            keyed.clear();
+            keyed.extend((0..pool.len()).filter_map(|i| pool[i].as_ref().map(|prompt| (remaining(prompt), i))));
             if keyed.is_empty() { break; }
             let spent = !whole && steps > 0
                 && started.elapsed().saturating_sub(excluded.get()).as_secs_f64() >= self.round_s;
             // Index 0 is the oldest prompt of the round; it is gone only once it finished.
             if spent && ran[0] { break; }
             keyed.sort_unstable();
-            let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
-            let lead = if spent { 0 } else { order[0] };
+            let lead = if spent { 0 } else { keyed[0].1 };
             let mut members = vec![lead];
             let mut group = vec![pool[lead].take().expect("live prompt")];
-            for &next in order.iter().filter(|&&i| i != lead) {
+            for &(_, next) in keyed.iter().filter(|&&(_, i)| i != lead) {
                 if group.len() >= most || !eligible(&group, pool[next].as_ref().expect("live prompt")) { break; }
                 group.push(pool[next].take().expect("live prompt"));
                 members.push(next);
