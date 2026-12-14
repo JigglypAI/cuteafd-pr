@@ -3,7 +3,7 @@
 //! At startup, after its EXL3 down weights are resident, the rank derives for every served
 //! layer `l` and expert `e` the canonical BF16 direction
 //! `q_r = bf16(normalize(2^k * W_r (2^-k * m_h[U_r])))` from the package's sidecar mean
-//! `m_h`, where `W_r` is the rank's exact down map (`ergo_exl3_down_{width}`, the production
+//! `m_h`, where `W_r` is the rank's exact down map (rank or grouped K16/N16, the production
 //! `down_in -> down -> down_out` chain) and `k` puts `max|x|` in `[1, 2)` for the F16
 //! rotation. The table `[layers][256][8192]` BF16 is uploaded once for the referenced writer
 //! and copied into a REMOTE_READ arena the coordinator reads once.
@@ -11,9 +11,10 @@
 //! The weights-only fallback (`svd`) is not bound in this build: a sidecar expert below
 //! `min_rows`, or a degenerate rank mean, refuses startup rather than sending against a
 //! direction the design does not define.
-use super::{ergo::{sub, widths, PackedLayer}, Exl3Weights};
+use super::{ergo::{down_planes, sub, widths}, Exl3Weights};
 use crate::shared::memory::{DeviceAllocation, LoadStream, Tag};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::ErgoSparkExl3Mode;
 use cuteafd_core::reply_ref::{direction, prescale_exponent, scale_pow2};
 use cuteafd_ffi::{
     ergo::{exl3_down_workspace, Exl3Down, Exl3DownBatch, EXPERTS, HIDDEN},
@@ -114,9 +115,13 @@ pub(crate) fn derive<'a>(
 ) -> Result<DirectionTable<'a>> {
     ensure!(!weights.is_empty(), "reply-ref derivation needs resident layers");
     ensure!(host.len() == weights.len() * DirectionTable::LAYER_BYTES, "reply-ref host table extent differs");
+    let grouped = weights[0].layout.ergo_spark_grouped;
+    ensure!(weights.iter().all(|w| w.layout.world == world && w.layout.ergo_spark_grouped == grouped),
+        "reply-ref resident layers disagree on the Spark world or down layout");
+    let mode = if grouped { ErgoSparkExl3Mode::Grouped } else { ErgoSparkExl3Mode::Rank };
     let widths = widths(world)?;
     let stride = *widths.last().context("Ergo rank widths empty")?;
-    let downs = widths.iter().map(|&w| Exl3Down::load(programs, w)).collect::<Result<Vec<_>>>()?;
+    let downs = widths.iter().map(|&w| Exl3Down::load(programs, w, mode)).collect::<Result<Vec<_>>>()?;
     let (offsets, scratch_bytes) = exl3_down_workspace(&widths, 1)?;
     let derive_tag = Tag::workspace("reply-ref/derive");
     let scratch = DeviceAllocation::new(library, scratch_bytes, derive_tag)?;
@@ -135,7 +140,7 @@ pub(crate) fn derive<'a>(
         let cuteafd_loader::V41Exl3Layer::Backbone(layer) = resident.layout.layer else {
             anyhow::bail!("reply-ref derivation covers routed backbone layers only");
         };
-        let packed = PackedLayer::bind(resident)?;
+        let planes = down_planes(resident, mode)?;
         // A compact layout carries its unit map; an even split owns one contiguous column slice.
         let layout = &resident.layout;
         let contiguous;
@@ -152,7 +157,7 @@ pub(crate) fn derive<'a>(
         };
         let inputs = layer_inputs(&sidecar.layer(layer)?, Some(units), min_rows, stride)?;
         library.copy_h2d(x.buffer, bytemuck_f32(&inputs.x))?;
-        for (expert, (planes, &width)) in packed.down_planes().zip(&inputs.widths).enumerate() {
+        for (expert, (planes, &width)) in planes.zip(&inputs.widths).enumerate() {
             ensure!(planes.width == width, "layer {layer} expert {expert}: unit map width {width} differs from its packed width {}", planes.width);
             let down = downs.iter().find(|d| d.width() == width).context("reply-ref down width not exported")?;
             // SAFETY: every operand is a live owner on this device; launches are ordered on one stream.

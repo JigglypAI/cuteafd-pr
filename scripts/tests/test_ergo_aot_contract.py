@@ -120,7 +120,7 @@ def test_attention_and_exl3_worklists(monkeypatch):
             exl3_entries = programs("ergo_exl3", sm, cap)
             exl3 = {label: fn() for label, _, _, fn in exl3_entries}
             # The RFC #573 PR5 writers and down programs are Spark-only and follow every existing entry.
-            added = 5 + len(widths) if sm == 121 else 0
+            added = 7 + len(widths) if sm == 121 else 0
             assert len(exl3) == (18 if sm == 120 else 16) + added
             assert all(not (label.endswith("_ref") or label.startswith("down_") or label.endswith("partial_i6"))
                        for label, *_ in exl3_entries[:len(exl3_entries) - added])
@@ -137,6 +137,10 @@ def test_attention_and_exl3_worklists(monkeypatch):
                 for width in widths:
                     assert exl3[f"down_{width}"] == ("compile_ergo_exl3_down_aot", dict(width=width, max_rows=256))
                     assert ops[f"down_{width}"] == ("ergo_exl3_down", {"max_rows": 256, "width": width})
+                for width in (640, 768):
+                    assert exl3[f"down_grouped_{width}"] == (
+                        "compile_ergo_exl3_down_aot", dict(width=width, max_rows=256, grouped=True))
+                    assert ops[f"down_grouped_{width}"] == ("ergo_exl3_down_grouped", {"max_rows": 256, "width": width})
                 assert ops["partial_i6"] == ("ergo_exl3_partial", {"max_rows": cap, "format": "i6"})
                 assert ops["partial_i8_ref"] == ("ergo_exl3_partial_ref", {"max_rows": cap, "format": "i8"})
             if sm == 120:
@@ -259,7 +263,11 @@ def _exl3_abi(p):
             assert g["reference"] is reference and g["format"] in ("i8", "i6")
             assert g["row_bytes"] == {"i8": 8592, "i6": 6416}[g["format"]]
             assert g["gain_offset"] == ({"i8": 8576, "i6": 6404}[g["format"]] if reference else None)
-    elif op == "ergo_exl3_down":
+    elif op in ("ergo_exl3_down", "ergo_exl3_down_grouped"):
+        if op == "ergo_exl3_down_grouped":
+            assert g["width"] in (640, 768) and g["arithmetic_route"] == "native_legacy_m16_k16n16"
+        else:
+            assert g["arithmetic_route"] == "native_legacy_m16"
         ptrs = list(zip(("x down_trellis down_suh down_svh down_rotated rotation_table down_scales partial "
                          "down_accum output").split(),
                         "float32 uint8 float16 float16 float16 int64 float16 float32 float32 float32".split(),
@@ -286,10 +294,10 @@ def test_exported_abi():
     manifest = json.loads(Path(path).read_text())
     # ergo_tp (SM120): 4 combines + the RFC #573 PR5 i6 combine, i8/i6 referenced combines and gather.
     # ergo_exl3: 6 ranks, gather/scatter, 4 + 4 partials; SM121 adds rank and grouped i6 partials, i8/i6
-    # referenced partials and 6 down projections.
+    # referenced partials and 6 rank and 2 grouped down projections.
     sm120 = manifest["capability"] == [12, 0]
     counts = {"ergo_tp": 8, "ergo_mxfp4": 2 * 6 if sm120 else 3 * 9,
-              "ergo_attention": 33, "ergo_exl3": 16 if sm120 else 27}
+              "ergo_attention": 33, "ergo_exl3": 16 if sm120 else 29}
     if manifest["capability"] == [12, 0]:
         names={p["name"] for p in manifest["programs"]}
         producers={"ergo_attention_expert_input_quant","ergo_attention_rope_s128_plain"}

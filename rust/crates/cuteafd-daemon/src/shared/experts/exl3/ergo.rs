@@ -7,7 +7,7 @@
 use super::Exl3Weights;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, Tag};
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::SparkIngress;
+use cuteafd_core::{ErgoSparkExl3Mode, SparkIngress};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer, CuteafdHostBuffer, NativeLibrary, V41Exl3Wire,
     ergo::{
@@ -230,16 +230,25 @@ struct ExpertPlanes<T = Buffer> {
 /// path with logical byte ranges, never a fabricated device allocation.
 fn bind_plane_geometry<T>(
     layout: &cuteafd_loader::V41Exl3Residency,
+    mode: ErgoSparkExl3Mode,
     mut view: impl FnMut(usize, usize, usize) -> Result<T>,
 ) -> Result<Vec<ExpertPlanes<T>>> {
+    let grouped = mode == ErgoSparkExl3Mode::Grouped;
     ensure!(
-        layout.ergo_unit_major
-            && layout.experts == EXPERTS
-            && layout.tiers == [4]
-            && layout.projection_counts == [[0, EXPERTS, EXPERTS]]
+        layout.ergo_spark_grouped == grouped && layout.ergo_unit_major != grouped
+            && layout.codebook == cuteafd_loader::Exl3Codebook::Mul1
+            && layout.experts == EXPERTS && layout.loads.len() == EXPERTS * 6
             && layout.buffers.iter().all(|b| b.name != "gate_suh"),
-        "Ergo needs a single-tier native two-projection packed layer"
+        "Ergo needs native K4 MUL1 two-projection planes in the selected layout"
     );
+    if grouped {
+        ensure!(layout.world == 6 && layout.intermediate == 768 && layout.unit_map.is_some()
+            && layout.tiers == [4, 5] && layout.projection_counts == [[0, EXPERTS, EXPERTS], [0; 3]],
+            "Ergo grouped directions need compact TP6 K4 with an empty K5 tier");
+    } else {
+        ensure!(layout.tiers == [4] && layout.projection_counts == [[0, EXPERTS, EXPERTS]],
+            "Ergo rank needs a single K4 tier");
+    }
     ensure!(
         layout.unit_map.as_ref().is_none_or(|map| map.experts.len() == EXPERTS),
         "Ergo rank unit map differs from the expert inventory"
@@ -252,15 +261,21 @@ fn bind_plane_geometry<T>(
         let stored_bytes = if owner == "intermediate_rotations" {
             layout.intermediate * 2
         } else { bytes };
+        // Grouped metadata duplicates rotations for the empty decoder tier.
+        // Bind the K4 copy after validating both copies inside the same owner.
+        let copies = if suffix == ".trellis" { 1 } else { layout.tiers.len() };
         ensure!(
-            load.tensor.ends_with(suffix) && load.destinations.len() == 1
+            load.tensor.ends_with(suffix) && load.destinations.len() == copies
                 && load.bytes == stored_bytes && bytes <= stored_bytes,
             "Ergo projection has unexpected storage tier copies, order or extent"
         );
         let (idx, at) = load.destinations[0];
         ensure!(
             layout.buffers.get(idx).is_some_and(|b|
-                b.name == owner && at.checked_add(stored_bytes).is_some_and(|end| end <= b.bytes)),
+                b.name == owner && load.destinations.iter().enumerate().all(|(copy, &(id, offset))| {
+                    id == idx && at.checked_add(copy * (b.bytes / copies)) == Some(offset)
+                        && offset.checked_add(stored_bytes).is_some_and(|end| end <= b.bytes)
+                })),
             "Ergo projection differs from its resident owner"
         );
         view(idx, at, bytes)
@@ -268,6 +283,8 @@ fn bind_plane_geometry<T>(
     let widths = widths(layout.world)?;
     let mut planes = Vec::with_capacity(EXPERTS);
     for (expert, loads) in layout.loads.chunks_exact(6).enumerate() {
+        ensure!(!grouped || loads.iter().all(|load| load.expert == Some(expert)),
+            "Ergo grouped plane does not match its expert");
         let width = layout
             .unit_map
             .as_ref()
@@ -307,20 +324,25 @@ pub(crate) struct DownPlanes {
     pub down_svh: Buffer,
 }
 
-impl<'w, 'a> PackedLayer<'w, 'a> {
-    /// Every expert's down planes, in expert order.
-    pub(crate) fn down_planes(&self) -> impl Iterator<Item = DownPlanes> + '_ {
-        self.planes.iter().map(|p| DownPlanes {
-            width: p.width,
-            down_trellis: p.down_trellis,
-            down_suh: p.down_suh,
-            down_svh: p.down_svh,
-        })
-    }
+/// Startup may read either resident layout. Serving via PackedLayer stays rank-only.
+pub(super) fn down_planes(weights: &Exl3Weights<'_>, mode: ErgoSparkExl3Mode)
+    -> Result<impl Iterator<Item = DownPlanes>> {
+    let layout = &weights.layout;
+    let planes = bind_plane_geometry(layout, mode, |idx, at, bytes| {
+        sub(weights.buffer(&layout.buffers[idx].name)?, at, bytes)
+    })?;
+    Ok(planes.into_iter().map(|p| DownPlanes {
+        width: p.width,
+        down_trellis: p.down_trellis,
+        down_suh: p.down_suh,
+        down_svh: p.down_svh,
+    }))
+}
 
+impl<'w, 'a> PackedLayer<'w, 'a> {
     pub(crate) fn bind(weights: &'w Exl3Weights<'a>) -> Result<Self> {
         let layout = &weights.layout;
-        let planes = bind_plane_geometry(layout, |idx, at, bytes| {
+        let planes = bind_plane_geometry(layout, ErgoSparkExl3Mode::Rank, |idx, at, bytes| {
             sub(weights.buffer(&layout.buffers[idx].name)?, at, bytes)
         })?;
         Ok(Self {
@@ -962,7 +984,7 @@ mod tests {
                 assert_eq!(descriptor.bytes, rows * EXPERTS * 4);
                 assert_eq!(descriptor.initial_words.len(), rows * EXPERTS);
                 assert!(descriptor.initial_words[..EXPERTS].iter().all(|&word| word == -1));
-                let bound = bind_plane_geometry(&layout, |owner, offset, bytes| Ok((owner, offset, bytes)))?;
+                let bound = bind_plane_geometry(&layout, ErgoSparkExl3Mode::Rank, |owner, offset, bytes| Ok((owner, offset, bytes)))?;
                 assert_eq!(bound.len(), EXPERTS);
                 let mut counts = std::collections::BTreeMap::new();
                 for (expert, p) in bound.iter().enumerate() {
@@ -987,6 +1009,27 @@ mod tests {
             }
         }
 
+        for rank in 0..6 {
+            let mut layout = manifest.balanced_residency_with_mode(layer, 6, rank, ErgoSparkExl3Mode::Grouped)?;
+            let bind = |layout: &cuteafd_loader::V41Exl3Residency| {
+                bind_plane_geometry(layout, ErgoSparkExl3Mode::Grouped, |_, at, bytes| Ok((at, bytes)))
+            };
+            assert!(bind_plane_geometry(&layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err());
+            let planes = bind(&layout)?;
+            let mut offset = 0;
+            let mut widths = std::collections::BTreeSet::new();
+            for (expert, p) in planes.iter().enumerate() {
+                widths.insert(p.width);
+                assert_eq!(p.down_trellis, (offset, HIDDEN * p.width / 2));
+                offset += p.down_trellis.1;
+                assert_eq!(p.down_suh, ((expert * 2 + 1) * 768 * 2, p.width * 2));
+                assert_eq!(p.down_svh, (expert * HIDDEN * 2, HIDDEN * 2));
+            }
+            assert_eq!(widths, [640, 768].into_iter().collect());
+            layout.loads[4].destinations[1].1 += 2;
+            assert!(bind(&layout).is_err());
+        }
+
         let mut layout = manifest.balanced_residency_with_mode(
             layer,
             6,
@@ -994,7 +1037,7 @@ mod tests {
             cuteafd_core::ErgoSparkExl3Mode::Rank,
         )?;
         let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
-            bind_plane_geometry(layout, |_, _, _| Ok(())).is_err()
+            bind_plane_geometry(layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err()
         };
         layout.ergo_unit_major = false;
         assert!(rejected(&layout));

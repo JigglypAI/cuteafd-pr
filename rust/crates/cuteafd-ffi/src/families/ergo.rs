@@ -11,7 +11,7 @@ use crate::{
     CuteafdDeviceBuffer as Buffer,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{reply_ref::ReferenceFormat, GqaRowServingLayout as KvLayout, SparkReplyFormat};
+use cuteafd_core::{reply_ref::ReferenceFormat, ErgoSparkExl3Mode, GqaRowServingLayout as KvLayout, SparkReplyFormat};
 use std::ffi::c_void;
 
 pub mod core_ops;
@@ -2463,21 +2463,32 @@ pub struct Exl3Down<'a> {
 }
 
 impl<'a> Exl3Down<'a> {
-    pub fn program_name(width: usize) -> String {
-        format!("ergo_exl3_down_{width}")
+    fn program_name(width: usize, mode: ErgoSparkExl3Mode) -> Result<String> {
+        match mode {
+            ErgoSparkExl3Mode::Rank => Ok(format!("ergo_exl3_down_{width}")),
+            ErgoSparkExl3Mode::Grouped => {
+                ensure!(matches!(width, 640 | 768), "grouped Ergo down requires a TP6 width");
+                Ok(format!("ergo_exl3_down_grouped_{width}"))
+            }
+        }
     }
 
-    /// Loads the width's down projection at its compiled capacity ([`Self::max_rows`]).
-    pub fn load(programs: &'a Programs<'a>, width: usize) -> Result<Self> {
-        let name = Self::program_name(width);
+    /// The two layouts share the same one-row scratch and arithmetic. Their tile
+    /// addressing differs, so never fall back to the other program on a miss.
+    pub fn load(programs: &'a Programs<'a>, width: usize, mode: ErgoSparkExl3Mode) -> Result<Self> {
+        let name = Self::program_name(width, mode)?;
         let program = programs.program(&name, EXL3_DOWN_POINTERS)?;
         let max_rows = program.spec().capacity_rows as usize;
-        Self::validate_manifest(program.spec(), width, max_rows)?;
+        Self::validate_manifest(program.spec(), width, max_rows, mode)?;
         Ok(Self { program, width, max_rows })
     }
 
-    pub fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize) -> Result<()> {
-        let name = Self::program_name(width);
+    fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize, mode: ErgoSparkExl3Mode) -> Result<()> {
+        let name = Self::program_name(width, mode)?;
+        let route = match mode {
+            ErgoSparkExl3Mode::Rank => "native_legacy_m16",
+            ErgoSparkExl3Mode::Grouped => "native_legacy_m16_k16n16",
+        };
         let scratch = exl3_down_scratch_extents(width, max_rows)?;
         check_program_abi(spec, &name, EXL3_DOWN_POINTERS, b"ii")?;
         ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
@@ -2495,7 +2506,7 @@ impl<'a> Exl3Down<'a> {
         }
         for (key, expected) in [
             ("codebook", "mul1"),
-            ("arithmetic_route", "native_legacy_m16"),
+            ("arithmetic_route", route),
             ("input_dtype", "f32"),
             ("output_dtype", "f32"),
         ] {
@@ -2921,11 +2932,16 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
                 .with_context(|| format!("{}: missing format", spec.name))?;
             Exl3Partial::validate_manifest(spec, parse_partial_format(fmt)?, op == "ergo_exl3_partial_ref", cap)
         }
-        "ergo_exl3_down" => {
+        "ergo_exl3_down" | "ergo_exl3_down_grouped" => {
             let width = g["width"]
                 .as_u64()
                 .with_context(|| format!("{}: missing width", spec.name))? as usize;
-            Exl3Down::validate_manifest(spec, width, cap)
+            let mode = if op == "ergo_exl3_down_grouped" {
+                ErgoSparkExl3Mode::Grouped
+            } else {
+                ErgoSparkExl3Mode::Rank
+            };
+            Exl3Down::validate_manifest(spec, width, cap, mode)
         }
         "ergo_exl3_rot_partial" | "ergo_exl3_rot_partial_ref" => {
             Exl3RotPartial::validate_entry(spec, entry)?;
@@ -4044,6 +4060,20 @@ mod tests {
     }
 
     #[test]
+    fn grouped_down_rejects_rank_tile_order_and_non_tp6_widths() {
+        let mut entry = reply_reference_entries().into_iter()
+            .find(|e| e["name"] == "ergo_exl3_down_768").unwrap();
+        entry["name"] = "ergo_exl3_down_grouped_768".into();
+        entry["op"] = "ergo_exl3_down_grouped".into();
+        assert!(validate_entry(&spec_from_entry(&entry), &entry).is_err());
+        entry["geometry"]["arithmetic_route"] = "native_legacy_m16_k16n16".into();
+        validate_entry(&spec_from_entry(&entry), &entry).unwrap();
+        entry["op"] = "ergo_exl3_down".into();
+        assert!(validate_entry(&spec_from_entry(&entry), &entry).is_err());
+        assert!(Exl3Down::program_name(512, ErgoSparkExl3Mode::Grouped).is_err());
+    }
+
+    #[test]
     fn reply_reference_manifests_validate_and_refuse_drift_and_unexported_pairs() {
         let entries = reply_reference_entries();
         for entry in &entries {
@@ -4237,8 +4267,9 @@ mod tests {
         }
 
         // Down: one expert per launch, scratch from the shared workspace helper.
-        assert!(Exl3Down::load(&programs, 640).is_err(), "not exported in this manifest");
-        let down = Exl3Down::load(&programs, 768)?;
+        assert!(Exl3Down::load(&programs, 640, ErgoSparkExl3Mode::Rank).is_err(), "not exported in this manifest");
+        assert!(Exl3Down::load(&programs, 768, ErgoSparkExl3Mode::Grouped).is_err());
+        let down = Exl3Down::load(&programs, 768, ErgoSparkExl3Mode::Rank)?;
         assert_eq!((down.width(), down.max_rows()), (768, 256));
         let (offsets, total) = exl3_down_workspace(&[640, 768], 1)?;
         let scratch = fake(total);
