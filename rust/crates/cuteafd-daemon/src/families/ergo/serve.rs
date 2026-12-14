@@ -360,10 +360,15 @@ pub(super) fn admit_spark(
     let catalog = input.expert_catalog()?;
     let is_exl3 = catalog.exl3().is_some();
     let exl3_mode = cuteafd_core::resolve_ergo_spark_exl3_mode(is_exl3, peers.len())?;
+    let input_rows = cuteafd_core::ergo_expert_input();
+    input_rows.validate(is_exl3).map_err(anyhow::Error::msg)?;
     let geometry = ExpertGeometry::ERGO;
     let prepared = fit::prepared_spark_link(cfg, prefill, policy, decode, peers.len(), intake_home)?;
     let spec = prepared.geometry();
     let endpoint = spec.endpoints.endpoint;
+    tracing::info!(expert_input = input_rows.label(), ingress = ?endpoint.ingress,
+        request_row_bytes = endpoint.ingress.request_row_bytes(geometry.hidden as usize),
+        "Ergo Spark request rows");
     let executions = fit::spark_executions_for_rows(
         is_exl3,
         prefill.waves,
@@ -462,7 +467,7 @@ pub(super) fn link_spark_for_backend<'a>(
     let mut shape = SparkSessionShape::for_geometry(
         endpoint.capacity,
         geometry,
-        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        super::exchange::request_dtype(cuteafd_core::ergo_expert_input()),
     )?;
     shape.flags |= cuteafd_transport::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES;
     let (send, recv) = endpoint

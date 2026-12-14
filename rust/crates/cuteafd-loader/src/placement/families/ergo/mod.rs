@@ -448,6 +448,17 @@ pub fn spark_endpoint(
     policy: crate::families::ergo::replies::ErgoPartialPolicy,
     decode_rows: usize,
 ) -> Result<(cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings)> {
+    spark_endpoint_for(cfg, prefill, policy, decode_rows, cuteafd_core::ergo_expert_input().ingress())
+}
+
+/// [`spark_endpoint`] for explicit request rows.
+pub fn spark_endpoint_for(
+    cfg: &ErgoConfig,
+    prefill: PrefillPlan,
+    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    decode_rows: usize,
+    ingress: cuteafd_core::SparkIngress,
+) -> Result<(cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings)> {
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let unit = usize::try_from(prefill.unit_rows)?;
     let reply = policy.max_rank_bytes(unit, decode_rows, cfg.topk, cfg.hidden);
@@ -458,7 +469,7 @@ pub fn spark_endpoint(
     let endpoint = cuteafd_core::SparkEndpoint {
         ring_depth: Some(depth),
         capacity: u32::try_from(unit)?,
-        ingress: cuteafd_core::SparkIngress::Fp8K32,
+        ingress,
         partial_reply_bytes: Some(u64::try_from(reply)?),
     };
     let mut rings = cuteafd_core::SparkRings {
@@ -541,7 +552,7 @@ pub fn host_transport(
         .context("Ergo host ring geometry")?;
     let unit = u32::try_from(prefill.unit_rows)?;
     let egress = geometry
-        .compact_wire_bytes(unit, false)
+        .compact_wire_bytes_for(unit, endpoint.ingress.request_row_bytes(geometry.hidden as usize))
         .context("Ergo egress geometry")?
         .0 as u64;
     let (_, intake) = intake(cfg, prefill, policy, decode_rows, spark_ranks)?;
@@ -588,6 +599,7 @@ pub fn spark_reserve_bytes_for_rows(
 ) -> Result<u64> {
     let mode = cuteafd_core::resolve_ergo_spark_exl3_mode(exl3, world)?;
     let grouped = exl3 && mode == cuteafd_core::ErgoSparkExl3Mode::Grouped;
+    cuteafd_core::ergo_expert_input().validate(exl3).map_err(anyhow::Error::msg)?;
     let executions = spark_executions_for_rows(exl3, waves, unit_rows, decode_rows)?;
     let owners = if grouped {
         executions
@@ -617,6 +629,17 @@ pub fn owner_bytes(
     world: usize,
     extent: cuteafd_core::OwnerExtent,
 ) -> Result<cuteafd_core::OwnerBytes> {
+    owner_bytes_for(exl3, world, extent, cuteafd_core::ergo_expert_input())
+}
+
+/// [`owner_bytes`] for explicit request rows; MXFP4 programs read FP8 only.
+pub fn owner_bytes_for(
+    exl3: bool,
+    world: usize,
+    extent: cuteafd_core::OwnerExtent,
+    input: cuteafd_core::ErgoExpertInput,
+) -> Result<cuteafd_core::OwnerBytes> {
+    input.validate(exl3).map_err(anyhow::Error::msg)?;
     ensure!((1..=8).contains(&world), "Ergo Spark world {world} outside 1..=8");
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let topk = u64::from(geometry.topk);
@@ -631,7 +654,8 @@ pub fn owner_bytes(
                 .context("Ergo EXL3 rank scratch sum overflow")? as u64;
         // Includes the complete restored-F32 scatter plane, separate
         // gather/result and wire reconstruction, plus packed slot tables.
-        let io_planes = cuteafd_ffi::ergo::exl3_rank_io_bytes(usize::try_from(capacity)?, true)? as u64;
+        let io_planes = cuteafd_ffi::ergo::exl3_rank_io_bytes(usize::try_from(capacity)?,
+            input == cuteafd_core::ErgoExpertInput::Fp8)? as u64;
         (rank_scratch, io_planes, 0)
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
@@ -783,18 +807,28 @@ fn validate_grouped_exl3_manifests(
 ///
 /// Charges `Exl3WorkspaceLayout::from_manifests(..., fp8_k32=true, PartialReplies)` once
 /// (zero double-charge of BF16 `fc2` aliasing FP16 `rotation_gate`, omits unused `output`),
-/// exact EXL3 device I/O (`hidden` FP8-K32 + `ids` + `weights`), exact checked rotated
+/// exact EXL3 device I/O (`hidden` request rows + `ids` + `weights`), exact checked rotated
 /// partial epilogue device/pinned owners ([`crate::serving_capacity::ErgoPartialOwners`]),
 /// and exact per-queued-unit route staging — zero `other_bytes`, zero arbitrary margins.
 pub fn grouped_exl3_owner_bytes(
     manifests: &[serde_json::Value],
     extent: cuteafd_core::OwnerExtent,
 ) -> Result<cuteafd_core::OwnerBytes> {
+    grouped_exl3_owner_bytes_for(manifests, extent, cuteafd_core::ergo_expert_input())
+}
+
+/// [`grouped_exl3_owner_bytes`] for explicit request rows. BF16 rows need no
+/// decoded plane but a wider landing plane, as `Exl3Worker::plan_for_input` charges.
+pub fn grouped_exl3_owner_bytes_for(
+    manifests: &[serde_json::Value],
+    extent: cuteafd_core::OwnerExtent,
+    input: cuteafd_core::ErgoExpertInput,
+) -> Result<cuteafd_core::OwnerBytes> {
     validate_grouped_exl3_manifests(manifests, extent)?;
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let layout = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
         manifests,
-        true,
+        input == cuteafd_core::ErgoExpertInput::Fp8,
         crate::serving_capacity::Exl3Epilogue::PartialReplies,
     )?;
     let scratch = layout.bytes()?;
@@ -802,7 +836,7 @@ pub fn grouped_exl3_owner_bytes(
         extent.capacity,
         extent.buffered_units,
     )?;
-    let wire_row = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
+    let wire_row = input.ingress().request_row_bytes(geometry.hidden as usize) as u64;
     let route_row = u64::from(geometry.topk) * 8;
     let io_planes = u64::from(extent.capacity)
         .checked_mul(wire_row + route_row)
@@ -832,16 +866,17 @@ pub fn grouped_exl3_allocations(
     use crate::placement::planner::Allocation;
     validate_grouped_exl3_manifests(manifests, extent)?;
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let input = cuteafd_core::ergo_expert_input();
     let layout = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
         manifests,
-        true,
+        input == cuteafd_core::ErgoExpertInput::Fp8,
         crate::serving_capacity::Exl3Epilogue::PartialReplies,
     )?;
     let partial = crate::serving_capacity::ErgoPartialOwners::new(
         extent.capacity,
         extent.buffered_units,
     )?;
-    let wire_row = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
+    let wire_row = input.ingress().request_row_bytes(geometry.hidden as usize) as u64;
     let route_row = u64::from(geometry.topk) * 8;
     let mut allocations = layout.allocations(prefix, device, lifetime);
     allocations.extend(partial.allocations(prefix, device, pinned, lifetime)?);
@@ -1005,6 +1040,54 @@ mod runtime_geometry_tests {
             mxfp4_waves_for(prefill, cuteafd_ffi::ergo::ExpertActivations::A4)?,
             Mxfp4Waves { rows: 2752, ..Default::default() }
         );
+        Ok(())
+    }
+
+    /// #819: BF16 requests widen the link and the worker's landing plane, and the
+    /// worker no longer holds a decoded plane.
+    #[test]
+    fn bf16_requests_charge_wider_rows_and_no_decode_plane() -> Result<()> {
+        use cuteafd_core::{ErgoExpertInput, SparkIngress};
+        assert_eq!(cuteafd_core::ergo_expert_input(), ErgoExpertInput::Fp8);
+        assert!(ErgoExpertInput::Bf16.validate(true).is_ok());
+        assert!(ErgoExpertInput::Bf16.validate(false).is_err());
+        let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
+        let prefill = PrefillPlan { unit_rows: 2752, waves: 3, span_rows: 8256 };
+        let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats::default(),
+            crate::families::ergo::NativeSparkFormat::Exl3);
+        let geometry = cuteafd_core::ExpertGeometry::ERGO;
+        let wire = |ingress| -> Result<(usize, usize, usize)> {
+            let (endpoint, rings) = spark_endpoint_for(&cfg, prefill, policy, 64, ingress)?;
+            let (request, _) = endpoint.wire_bytes(geometry).context("wire")?;
+            Ok((request, endpoint.ring_bytes(geometry, rings).context("rings")?, rings.max_frame_bytes))
+        };
+        let (fp8, fp8_ring, _) = wire(SparkIngress::Fp8K32)?;
+        let (bf16, bf16_ring, frame) = wire(SparkIngress::Bf16)?;
+        assert_eq!(bf16 - fp8, 2752 * (16_384 - 8_448));
+        assert!(bf16_ring >= fp8_ring && bf16 <= frame);
+
+        // The worker's own plan charges the same difference (`Exl3Worker::plan_for_input`).
+        let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3 };
+        let census = crate::plan::layout::spark_slots::exl3_census();
+        let row = census.iter().find(|row| row["family"] == "ergo" && row["world"] == 6).context("census")?;
+        let caps = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(2752)?;
+        let manifests = caps.iter().map(|&cap| row["manifests"].as_array().unwrap().iter()
+            .find(|m| m["capacity"] == u64::from(cap)).cloned().context("capacity")).collect::<Result<Vec<_>>>()?;
+        let fp8 = grouped_exl3_owner_bytes_for(&manifests, extent, ErgoExpertInput::Fp8)?;
+        let bf16 = grouped_exl3_owner_bytes_for(&manifests, extent, ErgoExpertInput::Bf16)?;
+        assert_eq!(bf16.io - fp8.io, 2752 * (16_384 - 8_448));
+        assert!(fp8.scratch - bf16.scratch >= 2752 * 16_384);
+        assert_eq!(bf16.pinned_staging, fp8.pinned_staging);
+
+        // The rank worker lands BF16 rows where it would hold the decoded ones.
+        for world in [1, 2, 4, 6, 7, 8] {
+            let fp8 = owner_bytes_for(true, world, extent, ErgoExpertInput::Fp8)?;
+            let bf16 = owner_bytes_for(true, world, extent, ErgoExpertInput::Bf16)?;
+            assert_eq!(fp8.io - bf16.io, 2752 * 8_448);
+            assert_eq!((bf16.scratch, bf16.pinned_staging), (fp8.scratch, fp8.pinned_staging));
+        }
+        assert!(owner_bytes_for(false, 6, extent, ErgoExpertInput::Bf16).is_err());
         Ok(())
     }
 

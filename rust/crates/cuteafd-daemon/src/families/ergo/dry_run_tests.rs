@@ -249,7 +249,7 @@ fn listening(port: u16) -> bool {
 /// serve-ergo's coordinator half for `onboard` RTX layers: the witness kit's argv
 /// (run.sh) for prefill and decode, the default reply policy, and the solver's
 /// working-set shape (routed layers after the onboarded prefix go to the Sparks).
-fn dry_run(package: Package, onboard: usize) -> Result<()> {
+fn dry_run(package: Package, onboard: usize, input_rows: cuteafd_core::ErgoExpertInput) -> Result<()> {
     let test = std::thread::current().name().context("test name")?.to_owned();
     let child = |role: String| {
         let mut command = Command::new(std::env::current_exe()?);
@@ -343,6 +343,8 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
             .map_err(|old| anyhow::anyhow!("geometry already {old:?}"))?;
+        // Set in the coordinator only: workers learn the rows from their admission.
+        cuteafd_core::set_ergo_expert_input(input_rows).map_err(anyhow::Error::msg)?;
         let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
             cuteafd_core::spark_reply::requested(), match package {
                 Package::Mxfp4 => cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4,
@@ -398,18 +400,24 @@ fn dry_run(package: Package, onboard: usize) -> Result<()> {
 /// Merge gate: TP4 with 61 onboarded layers (two Spark layers), the same code path.
 #[test]
 fn ergo_mxfp4_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Mxfp4, 61)
+    dry_run(Package::Mxfp4, 61, Default::default())
 }
 
 /// Merge gate: the same TP4 path for the EXL3-K4-MC package (two Spark layers).
 #[test]
 fn ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Exl3K4Mc, 61)
+    dry_run(Package::Exl3K4Mc, 61, Default::default())
+}
+
+/// The TP4 EXL3 rank path with `ERGO_EXPERT_INPUT=bf16` (#819).
+#[test]
+fn ergo_exl3_k4_mc_spark_workers_admit_bf16_requests_on_cpu() -> Result<()> {
+    dry_run(Package::Exl3K4Mc, 61, cuteafd_core::ErgoExpertInput::Bf16)
 }
 
 /// Full tier (scripts/dev/cpu-gate FULL_TESTS): the r4-r6 witness split, TP4 with 13
 /// onboarded layers (50 Spark layers, ~107 GiB of sparse checkpoint reads per rank).
 #[test]
 fn ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu() -> Result<()> {
-    dry_run(Package::Mxfp4, 13)
+    dry_run(Package::Mxfp4, 13, Default::default())
 }

@@ -892,6 +892,10 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         // an explicit --ergo-expert-activations that differs is refused.
         cuteafd_ffi::ergo::set_expert_activations(value.parse().context("ERGO_EXPERT_ACTIVATIONS")?)?;
     }
+    if let Some(value) = get("ERGO_EXPERT_INPUT") {
+        cuteafd_core::set_ergo_expert_input(value.parse().map_err(anyhow::Error::msg).context("ERGO_EXPERT_INPUT")?)
+            .map_err(anyhow::Error::msg)?;
+    }
     if let Some(value) = get("ERGO_SPARK_EXL3") {
         cuteafd_core::set_ergo_spark_exl3_mode(value.parse().map_err(anyhow::Error::msg).context("ERGO_SPARK_EXL3")?)
             .map_err(anyhow::Error::msg)?;

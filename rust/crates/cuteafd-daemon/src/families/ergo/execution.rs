@@ -1176,6 +1176,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let normed = r.p("normed", wave)?;
         let ids = r.p("route_ids", wave)?;
         let weights = r.p("route_weights", wave)?;
+        let bf16_rows = cuteafd_core::ergo_expert_input() == cuteafd_core::ErgoExpertInput::Bf16;
         self.ffn_pre_norm.route(wave, layer, || self.segment(self.spark, layer, wave, Section::RouteQuant, || {
             r.core.pre_norm(
                 &r.weights,
@@ -1196,14 +1197,17 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 weights,
                 r.raw(),
             )?;
+            if bf16_rows { return Ok(()); }
             self.quant
                 .as_ref()
                 .context("Ergo remote quantizer absent")?
                 .run(r, rows, wave)
         }))?;
-        let wire = r.p("expert_wire", wave)?;
-        // SAFETY: the sources are wave-private until shared scheduler lands
-        // and commits this unit; the global scratch is not a wire source.
+        // BF16 requests ship the router's own input. Every wave shares `normed`, which is
+        // safe: the send copies its sources in stream order, before later work rewrites it.
+        let wire = if bf16_rows { normed } else { r.p("expert_wire", wave)? };
+        // SAFETY: ids, weights and the FP8 wire are wave-private until the shared scheduler
+        // lands and commits this unit; BF16 rows are covered by the stream order above.
         unsafe {
             self.exchange.send(
                 self.link

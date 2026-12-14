@@ -3793,6 +3793,7 @@ def test_spark_reply_transform_refuses_everything_but_off_before_launch(tmp_path
 @pytest.mark.parametrize("key,value,plan_flag,serve,worker", [
     ("ERGO_SPARK_EXL3", "rank", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=rank", True),
     ("ERGO_SPARK_EXL3", "grouped", "--ergo-spark-exl3", "CUTEAFD_ERGO_SPARK_EXL3=grouped", True),
+    ("ERGO_EXPERT_INPUT", "bf16", "--ergo-expert-input", "CUTEAFD_ERGO_EXPERT_INPUT=bf16", True),
     ("ERGO_EXPERT_ACTIVATIONS", "a4", "--ergo-expert-activations", "CUTEAFD_ERGO_EXPERT_ACTIVATIONS=a4", True),
     ("DRAFT_KV_CACHE", "bf16", "--draft-kv-cache", "--draft-kv-cache bf16", False),
     ("DRAFT_KV_CACHE", "i8", "--draft-kv-cache", "--draft-kv-cache i8", False),

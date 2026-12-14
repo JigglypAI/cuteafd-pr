@@ -27,7 +27,14 @@ use std::ffi::c_void;
 const H: usize = cuteafd_ffi::ergo::HIDDEN;
 const K: usize = cuteafd_ffi::ergo::TOPK;
 const E: u32 = cuteafd_ffi::ergo::EXPERTS as u32;
-const WIRE: usize = H + H / 32;
+
+/// The request dtype of the selected rows (`ERGO_EXPERT_INPUT`).
+pub(super) fn request_dtype(input: cuteafd_core::ErgoExpertInput) -> ExpertV2Dtype {
+    match input {
+        cuteafd_core::ErgoExpertInput::Fp8 => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        cuteafd_core::ErgoExpertInput::Bf16 => ExpertV2Dtype::Bf16,
+    }
+}
 
 /// Request row identities, not inferred from the number of packed rows. The
 /// worker validates phase and quantization and receives the real token positions.
@@ -42,6 +49,7 @@ fn request(
     placement_version: u64,
     layer: usize,
     kind: ExpertV2SourceKind,
+    input: cuteafd_core::ErgoExpertInput,
     origins: &[Origin],
     reply: Reply,
     routes: Vec<ExpertProtocolV2RouteEntry>,
@@ -60,8 +68,8 @@ fn request(
         "Ergo route entries exceed exact top-k geometry"
     );
     ensure!(
-        hidden.len() == rows * WIRE,
-        "Ergo FP8 K32 wire extent differs"
+        hidden.len() == rows * input.ingress().request_row_bytes(H),
+        "Ergo {} wire extent differs", input.label()
     );
     let descriptors = origins
         .iter()
@@ -80,7 +88,7 @@ fn request(
         placement_version,
         layer as u32,
         H as u32,
-        ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        request_dtype(input),
         descriptors,
         routes,
         hidden,
@@ -276,7 +284,8 @@ impl<'a> Exchange<'a> {
         );
         let reply = Reply::spark(self.policy, prefill);
         let payload = reply.wire(rows)?.payload(K, H)?.3;
-        let layout = RouteStaging::new(rows, K, WIRE)?;
+        let input = cuteafd_core::ergo_expert_input();
+        let layout = RouteStaging::new(rows, K, input.ingress().request_row_bytes(H))?;
         let sequence = self
             .sequence
             .checked_add(1)
@@ -299,6 +308,7 @@ impl<'a> Exchange<'a> {
                             placement_version,
                             layer,
                             kind,
+                            input,
                             &origins,
                             reply,
                             routes,
@@ -409,7 +419,11 @@ mod tests {
                 gate_weight: 0.125,
             })
             .collect::<Vec<_>>();
-        let wire = bytes::Bytes::from(vec![0; rows * WIRE]);
+        for (input, dtype, row_bytes) in [
+            (cuteafd_core::ErgoExpertInput::Fp8, ExpertV2Dtype::Fp8E4m3Ue8m0K32, 8448),
+            (cuteafd_core::ErgoExpertInput::Bf16, ExpertV2Dtype::Bf16, 16384),
+        ] {
+        let wire = bytes::Bytes::from(vec![0; rows * row_bytes]);
         for prefill in [
             SparkReplyFormat::Bf16,
             SparkReplyFormat::Nvfp4,
@@ -437,11 +451,13 @@ mod tests {
                         17,
                         1,
                         kind,
+                        input,
                         &origins,
                         reply,
                         routes.clone(),
                         wire.clone(),
                     )?;
+                    assert_eq!((req.header.hidden_dtype, req.hidden_payload.len()), (dtype, rows * row_bytes));
                     for (r, o) in req.rows.iter().zip(&origins) {
                         assert_eq!(r.source_request_id, o.request);
                         assert_eq!(r.token_position, o.position);
@@ -456,6 +472,7 @@ mod tests {
                     assert_eq!(ExpertProtocolV2Request::decode(&req.encode()?)?, req);
                 }
             }
+        }
         }
         Ok(())
     }

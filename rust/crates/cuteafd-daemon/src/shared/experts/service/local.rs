@@ -1959,7 +1959,22 @@ struct Serve<'s, 'w, 'a> {
 impl<'w, 'a> Serve<'_, 'w, 'a> {
     fn parse<'v>(view: &'v cuteafd_transport::ExpertProtocolV2RequestView<'_>, config: &NativeExpertServiceConfig)
         -> Result<BackboneRequest<'v>> {
-        BackboneRequest::parse(view.frame_bytes(), config.capacity)
+        let request = BackboneRequest::parse(view.frame_bytes(), config.capacity)?;
+        Self::log_request_dtype(view, config);
+        Ok(request)
+    }
+
+    /// Once per worker for each pair of source kind and hidden-row dtype that reaches it (#819).
+    /// Every served request is parsed here, so a format that is not logged never arrived.
+    fn log_request_dtype(view: &cuteafd_transport::ExpertProtocolV2RequestView<'_>, config: &NativeExpertServiceConfig) {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Ok(row) = view.row(0) else { return };
+        let (kind, dtype) = (row.source_kind, view.header.hidden_dtype);
+        let bit = 1u64 << ((kind as u64 * 16 + dtype as u64) % 64);
+        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::info!(rank = config.rank, source_kind = ?kind, request_dtype = ?dtype, rows = view.header.row_count,
+                hidden_payload_bytes = view.header.hidden_payload_bytes, "Spark request rows");
+        }
     }
 
     /// The device response a launched request writes into its send slot.
