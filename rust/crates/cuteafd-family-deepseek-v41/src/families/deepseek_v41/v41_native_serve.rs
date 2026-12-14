@@ -633,6 +633,7 @@ fn worker(
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_host_cache_placement(&pool.host_cache_decision);
     admission::publish_engram_placement(&pool.host.engram_decision);
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     let usage = expert_usage(&lib, &args, pool.expert_usage.as_ref())?;
@@ -841,7 +842,7 @@ fn worker(
     // allocations are counted before choosing KV capacity and local expert layers.
     ensure!(args.resolved_prefix_entries() <= 128, "invalid retained-turn limit");
     admission::startup_phase(&lib, "v41/vision", device_total)?;
-    let snapshot_slots = prefix::Arenas::slots_for(&args);
+    let snapshot_slots = pool.prefix_mark_slots;
     let prefix_arenas = prefix::Arenas::new(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
         draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?;
@@ -919,6 +920,7 @@ fn worker(
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
+    admission::publish_host_cache_placement(&pool.host_cache_decision);
     admission::publish_engram_placement(&pool.host.engram_decision);
     let mut spark_engram_session = if pool.host.spark_engram_active {
         if let Some(pending) = spark_admission.take() {
@@ -1058,7 +1060,7 @@ fn worker(
         &requests,
         prefix_arenas,
         draft.is_some(),
-        &pool,
+        &mut pool,
         shared_remote_ctx,
     )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);

@@ -5759,6 +5759,9 @@ fn v41_host_capacity_is_a_boundary_of_the_same_contract() {
     let mut options = PlanOptions { layout: Some(layout::LayoutOptions {
         host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES],
         context_tokens: 262_144, host_cache_bytes: Some(1 << 30),
+        // Pin HostCache local so shrinking host RAM to `peak - 1` tests the coordinator host RAM
+        // refusal boundary rather than overflowing the 1 GiB HostCache onto Sparks (#821).
+        host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
         workspace_manifest: v41_workspace(dir.path()), ..Default::default()
     }), ..sparks(4) };
     let roomy = input.plan(&options).unwrap();
@@ -5776,6 +5779,17 @@ fn v41_host_capacity_is_a_boundary_of_the_same_contract() {
         assert!(counted.hints.iter().any(|other| other.what == hint.what));
     }
     assert!(!counted.hints.iter().any(|hint| hint.what.contains("reserve does not fit")));
+    // With HOST_CACHE_PLACEMENT=auto on the exact same `peak - 1` coordinator RAM, overflowing the
+    // 1 GiB HostCache onto 4 Sparks frees 1 GiB of coordinator RAM and makes the plan executable (#821).
+    let mut auto_overflow = options.clone();
+    auto_overflow.layout.as_mut().unwrap().host_cache_placement =
+        cuteafd_core::remote_arena::HostCachePlacementMode::Auto;
+    let rescued = input.plan(&auto_overflow).unwrap();
+    assert!(rescued.executable(), "{}", render(&rescued));
+    assert_eq!(
+        rescued.host_cache_placement.as_ref().map(|p| p.resolved),
+        Some(cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark)
+    );
 }
 
 #[test]

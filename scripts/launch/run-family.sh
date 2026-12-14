@@ -721,8 +721,13 @@ release_validate_tp2_options
 [[ -z "$HTTP_QUEUE_DEPTH" || ( "$HTTP_QUEUE_DEPTH" =~ ^[1-9][0-9]*$ && "$HTTP_QUEUE_DEPTH" -le 4096 ) ]] || release_die "HTTP_QUEUE_DEPTH must be in 1..4096"
 [[ "$HTTP_QUEUE_WAIT_MS" =~ ^[0-9]+$ ]] || release_die "HTTP_QUEUE_WAIT_MS must be non-negative"
 [[ "$HOST_CACHE_BYTES" == auto || "$HOST_CACHE_BYTES" =~ ^[0-9]+([.][0-9]{1,6})?(B|MB|GB|MiB|GiB)?$ ]] || release_die "HOST_CACHE_BYTES must be auto, 0, or a byte size"
-# HOST_CACHE_PLACEMENT (auto|local|spark; default auto): auto/local pin coordinator host RAM;
-# spark attaches 2 MiB-striped Spark remote-arena/kv arenas via GPUDirect dma-buf RDMA
+# HOST_CACHE_PLACEMENT (auto|local|spark; default auto): local pins coordinator host RAM;
+# auto prefers coordinator pinned RAM whenever host admission fits the quota, and promotes to
+# Spark remote-arena/kv when local host admission cannot fit the quota, Spark attic fits without
+# starving ENGRAM_PLACEMENT=auto, and RDMA + GPUDirect dma-buf checks pass (emitting
+# [UNQUALIFIED_WORK] on promotion, and falling back cleanly to off with full host-off GPU
+# prefix snapshots if live Spark setup/attach fails before commit or after confirmed cleanup); explicit spark attaches 2 MiB-striped Spark remote-arena/kv arenas
+# first per SPARK_ADMISSION_ORDER via GPUDirect dma-buf RDMA
 # (forwarded to `serve-native --host-cache-placement` below; all non-V4.1 families reject spark).
 v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
