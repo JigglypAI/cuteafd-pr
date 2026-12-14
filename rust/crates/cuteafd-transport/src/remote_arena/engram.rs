@@ -140,6 +140,13 @@ impl RegisteredHostBuffer {
         self.teardown_inner()
     }
 
+    /// Leaks the MR, its registrar (and so its context) and the backing: a READ into this
+    /// buffer could not be proven quiescent.
+    pub fn quarantine(&mut self) {
+        self.mr = None;
+        std::mem::forget((self.backing.take(), Arc::clone(&self.registrar)));
+    }
+
     fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {
         if let Some(mr) = self.mr {
             self.registrar.deregister(mr.region)?;
@@ -381,6 +388,54 @@ pub struct SparkRankServingTarget<'a, B: RemoteArenaBackend> {
     pub serving_rkey: u32,
 }
 
+impl<B: RemoteArenaBackend> SparkRankServingTarget<'_, B> {
+    /// The caller lends one registered buffer to one batch at a time. Return it only
+    /// after completion or a proven terminal drain, including on a partial post.
+    fn read_spot_batch(
+        &mut self,
+        ops: Vec<TransferOp>,
+        readback: &mut RegisteredHostBuffer,
+        rank: usize,
+        timeout: Duration,
+    ) -> Result<(), EngramRemoteError> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let engine = &mut *self.engine;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let read = engine
+                .submit(RemoteArenaOpcode::Read, ops, None)
+                .and_then(|tid| engine.wait(tid, timeout));
+            let error = match read {
+                Ok(true) => return Ok(()),
+                Ok(false) => EngramRemoteError::Timeout {
+                    operation: "engram_spot_check_read",
+                    rank,
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                },
+                Err(err) => EngramRemoteError::Transport(err),
+            };
+            // Idempotent if the engine already drained on a post or CQ error.
+            engine.fail_and_drain("Engram spot-check READ failed or timed out");
+            Err(error)
+        }));
+        match result {
+            Ok(read) => {
+                if read.is_err() && !engine.is_drain_quiescent() {
+                    readback.quarantine();
+                }
+                read
+            }
+            Err(payload) => {
+                // A panic can interrupt WR accounting or the drain itself. Retain the
+                // registration before touching the engine again, then propagate the panic.
+                readback.quarantine();
+                engine.fail_and_drain("Engram spot-check READ panicked");
+                resume_unwind(payload)
+            }
+        }
+    }
+}
+
 /// Summary of one passed 1,024-row per-column byte-exact spot-check + `drop_cached`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngramSpotCheckReport {
@@ -450,15 +505,7 @@ pub fn spot_check_spark_engram<B: RemoteArenaBackend>(
                     bytes: loc.row_bytes,
                 });
             }
-            let tid = target.engine.submit(RemoteArenaOpcode::Read, ops, None)?;
-            let done = target.engine.wait(tid, timeout)?;
-            if !done {
-                return Err(EngramRemoteError::Timeout {
-                    operation: "engram_spot_check_read",
-                    rank: col.rank,
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
+            target.read_spot_batch(ops, readback, col.rank, timeout)?;
 
             let expected_slice = &mut expected_buf[..batch_bytes];
             table
@@ -1175,6 +1222,17 @@ Committed_AS:     1000000 kB\n"
         sq: VecDeque<LiveSqEntry>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SpotFault {
+        Hang,
+        FailDrain,
+        FailDestroy,
+        PartialPost,
+        PanicPost,
+        PanicDrain,
+        CqError,
+    }
+
     /// Real-pointer RDMA backend wired to [`LiveHostRegistrar`] so RDMA READs land straight into
     /// real `RowCache::backing_ptr()` / `RegisteredHostBuffer` memory, RDMA WRITEs land straight
     /// into real `CommittedRemoteArena` 2 MiB THP memory, MR `rkey` + `access` flags are strictly
@@ -1186,6 +1244,7 @@ Committed_AS:     1000000 kB\n"
         window_per_qp: usize,
         max_msg_sz: u32,
         cq: VecDeque<CuteafdRemoteArenaWc>,
+        spot_fault: Option<SpotFault>,
         auto_complete: bool,
         complete_on_poll: bool,
         fail_after_wrs: Option<usize>,
@@ -1216,6 +1275,7 @@ Committed_AS:     1000000 kB\n"
                 window_per_qp,
                 max_msg_sz,
                 cq: VecDeque::new(),
+                spot_fault: None,
                 auto_complete: true,
                 complete_on_poll: false,
                 fail_after_wrs: None,
@@ -1367,6 +1427,11 @@ Committed_AS:     1000000 kB\n"
                 });
             }
             for (i, &op) in ops.iter().enumerate() {
+                if self.spot_fault == Some(SpotFault::PartialPost) && i == 1 {
+                    return Err(BackendPostError {
+                        posted: 1, requested, detail: "injected partial post".into(),
+                    });
+                }
                 let signaled = opcode == RemoteArenaOpcode::Read || (i + 1 == ops.len());
                 self.qps[qp_idx].sq.push_back(LiveSqEntry {
                     wr_id: op.wr_id,
@@ -1375,6 +1440,7 @@ Committed_AS:     1000000 kB\n"
                     op,
                 });
             }
+            assert_ne!(self.spot_fault, Some(SpotFault::PanicPost));
             if self.auto_complete {
                 self.complete_qp(qp_idx);
             }
@@ -1396,6 +1462,10 @@ Committed_AS:     1000000 kB\n"
             Ok(n)
         }
         fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+            assert_ne!(self.spot_fault, Some(SpotFault::PanicDrain));
+            if matches!(self.spot_fault, Some(SpotFault::FailDrain | SpotFault::PartialPost)) {
+                return Err(RemoteArenaError::Backend("injected drain failure".into()));
+            }
             let qp = &mut self.qps[qp_idx];
             qp.errored = true;
             let qp_num = qp.qp_num;
@@ -1419,6 +1489,9 @@ Committed_AS:     1000000 kB\n"
             Ok(())
         }
         fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+            if self.spot_fault == Some(SpotFault::FailDestroy) {
+                return Err(RemoteArenaError::Backend("injected destroy failure".into()));
+            }
             self.destroyed = true;
             Ok(())
         }
@@ -1722,6 +1795,9 @@ Committed_AS:     1000000 kB\n"
                 spot.rows_checked * encoding.row_bytes() as u64
             );
             assert_eq!(spot.tables_dropped_cached, 2);
+            let region = readback.region();
+            drop(readback);
+            assert!(local_reg.lookup_local(region).is_none());
 
             // 4. Exhaustive byte-exact readback across EVERY row via RemoteEngramLayerReader
             // (exercising both cached RowCache landing under DmaHold AND Uncached scratch!).
@@ -1841,6 +1917,63 @@ Committed_AS:     1000000 kB\n"
                 "scratch lease returned cleanly on drop"
             );
             drop(pins);
+        }
+    }
+
+    #[test]
+    fn spot_check_releases_readback_only_after_proven_drain() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use SpotFault::*;
+
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let fixture = build_filled_spark_fixture(32);
+        let map = &fixture.column_map;
+        let first = map.all_columns().next().unwrap().rank;
+        for fault in [Hang, FailDrain, FailDestroy, PartialPost, PanicPost, PanicDrain, CqError] {
+            let local = LiveHostRegistrar::new();
+            let mut readback = RegisteredHostBuffer::allocate_and_register(
+                map.row_bytes() * 2, Arc::clone(&local),
+            ).unwrap();
+            let region = readback.region();
+            let (sink, failures) = test_failure_sink();
+            let mut engines: Vec<_> = (0..map.num_ranks()).map(|_| {
+                let mut backend = LiveMemoryRdmaBackend::new(
+                    Arc::clone(&local), Arc::clone(&fixture.remote_reg), 1, 32, 64 * 1024,
+                );
+                backend.spot_fault = Some(fault);
+                backend.auto_complete = fault == CqError;
+                backend.fail_after_wrs = Some(1);
+                RemoteArenaEngine::with_failure_sink(
+                    backend, EngineConfig::default(), Arc::clone(&sink),
+                ).unwrap()
+            }).collect();
+            let mut ranks: Vec<_> = engines.iter_mut().zip(&fixture.serving_rkeys)
+                .map(|(engine, &serving_rkey)| SparkRankServingTarget { engine, serving_rkey })
+                .collect();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                spot_check_spark_engram(
+                    &[&fixture.tables[0], &fixture.tables[1]], map, &mut ranks,
+                    &mut readback, Duration::ZERO,
+                )
+            }));
+            match fault {
+                PanicPost | PanicDrain => assert!(result.is_err()),
+                PartialPost => assert!(matches!(result.unwrap(), Err(EngramRemoteError::Transport(
+                    RemoteArenaError::PostFailed { posted: 1, .. }
+                )))),
+                CqError => assert!(matches!(result.unwrap(), Err(EngramRemoteError::Transport(_)))),
+                _ => assert!(matches!(result.unwrap(), Err(EngramRemoteError::Timeout {
+                    rank, operation: "engram_spot_check_read", timeout_ms: 0,
+                }) if rank == first)),
+            }
+            assert!(engines[first].is_terminal(), "{fault:?}");
+            assert_eq!(failures.load(Ordering::Relaxed), usize::from(fault != PanicDrain));
+            let retained = !matches!(fault, Hang | CqError);
+            assert_eq!(readback.is_empty(), retained, "{fault:?}");
+            drop(engines);
+            drop(readback);
+            assert_eq!(local.lookup_local(region).is_some(), retained, "{fault:?}");
+            assert_eq!(Arc::strong_count(&local), 1 + usize::from(retained), "{fault:?}");
         }
     }
 
