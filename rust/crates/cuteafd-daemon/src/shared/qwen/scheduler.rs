@@ -1005,12 +1005,47 @@ fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::pr
     queue.round_packed_excluding(limits.map_or(0, |l| l.rows), most, excluded,
         |p| shape(p).map(|(_, rows)| rows),
         |group, next| {
-            let shapes = group.iter().chain([next]).filter_map(&shape).collect::<Vec<_>>();
+            // A client can close between the row-count check and this one.
+            // Never validate a subset and then submit the original group.
+            let Some(shapes) = group.iter().chain([next]).map(&shape).collect::<Option<Vec<_>>>() else {
+                return false;
+            };
             limits.is_some_and(|limits| crate::shared::prefill_packing::plan(&shapes, &limits).is_ok())
                 && (!bms || crate::shared::bms_seal::packable(&shapes))
                 && budget.is_none_or(|budget| budget.fits(group.iter().chain([next]).map(&entries)))
         },
         chunk)
+}
+
+#[cfg(test)]
+#[test]
+fn packing_rechecks_a_departure_between_capacity_and_shape_validation() {
+    use crate::shared::prefill_packing::Limits;
+    let limits = Limits { rows: 64, chunk_rows: 64, max_context: 64, taps: None };
+    for leaving in [0, 1] {
+        let mut queue = PrefillQueue::new(0.2).unbounded_rounds().shortest_first(|id: &usize| *id + 1);
+        for id in 0..3 { queue.push(id); }
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let receiver = std::cell::Cell::new(Some(receiver));
+        let mut seen = Vec::new();
+        let finished = round_packed(&mut queue, Some(limits), None, 3, false, &Default::default(),
+            |&id| {
+                let eligible = id != leaving || !events.is_closed();
+                // While sizing the second member, close either side of the candidate pair.
+                if id == 1 { drop(receiver.take()); }
+                eligible.then_some((0, id + 1))
+            }, |_| [1, 1], |group| {
+                seen.push(group.to_vec());
+                group.iter().map(|_| Ok(Chunk::Done)).collect()
+            });
+        assert_eq!(finished.len(), 3);
+        assert!(finished.iter().all(|(_, result)| result.is_ok()));
+        if leaving == 0 {
+            assert_eq!(seen, [vec![0], vec![1, 2]]);
+        } else {
+            assert_eq!(seen, [vec![0], vec![1], vec![2]]);
+        }
+    }
 }
 
 #[cfg(test)]
