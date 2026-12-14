@@ -466,11 +466,11 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
 }
 
 impl Engine {
-    fn built(&self, turn: &TurnRequest, names: &ToolNames) -> Result<super::Built, GatewayError> {
+    fn built(&self, turn: &TurnRequest, names: &ToolNames, receipt: Option<super::Receipt>) -> Result<super::Built, GatewayError> {
         // The native chat builder is the authority for supported formats,
         // schema validity, tool selection and per-request grammar construction.
         let body = chat_body_with(turn, self.profile(), names, self.systems)?;
-        super::build(self.profile(), self.limits(), &HeaderMap::new(), body).map_err(rejection)
+        super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, receipt).map_err(rejection)
     }
 }
 
@@ -505,13 +505,14 @@ impl Backend for Engine {
     fn start(&self, turn: TurnRequest) -> BoxFuture<'static, Result<TurnStream, GatewayError>> {
         let this = self.clone();
         Box::pin(async move {
+            let receipt = super::Receipt::start(this.profile(), "gateway_turn");
             // Per-turn engine admission: every front end, socket and compact
             // turn passes here, not only the routes the health layer sees.
             if let Some(reason) = this.profile().engine_health.as_ref().and_then(super::health::HealthWitness::reason) {
                 return Err(GatewayError::new(ErrorKind::Overloaded, format!("engine unavailable: {reason}")));
             }
             let names = ToolNames::new(&turn);
-            let built = this.built(&turn, &names)?;
+            let built = this.built(&turn, &names, receipt)?;
             let stops = built.stop_sequences.clone();
             // The gateway accounts the turn from its events; the engine fills
             // admission and retirement through the handle in the job.
@@ -529,7 +530,7 @@ impl Backend for Engine {
             // shapes the prompt (tools, formats, thinking) stays as generated.
             turn.max_output_tokens = None;
             turn.sampling = Default::default();
-            let built = this.built(&turn, &names)?;
+            let built = this.built(&turn, &names, None)?;
             let Some(snapshot) = this.snapshot.clone() else {
                 return Err(GatewayError::unsupported("exact token counting requires the serving snapshot tokenizer; refusing an estimated count"));
             };

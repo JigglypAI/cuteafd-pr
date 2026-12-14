@@ -200,7 +200,7 @@ mod tests {
     }
 
     fn request(media: Vec<Arc<PreparedImage>>) -> NativeRequest {
-        NativeRequest {
+        NativeRequest { prefill_timing: None,
             image_groups: Vec::new(),
             prefix_cache_source: Default::default(),
             finish_detail: Default::default(),

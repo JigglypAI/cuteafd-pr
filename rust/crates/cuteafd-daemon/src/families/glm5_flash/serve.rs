@@ -44,7 +44,7 @@ use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeSha
 use anyhow::{Context, Result};
 use cuteafd_api::openai::chat::glm5::{GlmEncoding, GlmThinkingOff};
 use cuteafd_api::openai::{
-    InferenceChunk, InferenceFinishReason, ModelEncoding, ModelProfile, NativeFailure, NativeRequest,
+    first_prefill, InferenceChunk, InferenceFinishReason, ModelEncoding, ModelProfile, NativeFailure, NativeRequest,
     PromptUsage,
 };
 use std::path::PathBuf;
@@ -207,6 +207,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
         args.model_id.clone().or_else(|| model_id(&snapshot)).context("model id")?,
         ModelEncoding::Glm(Arc::new(encoding)),
     );
+    profile.trace_prefill = true;
     let (queue, receive) = mpsc::channel::<NativeRequest>(cuteafd_core::concurrency::queue_depth(max_sequences as u64) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -938,6 +939,9 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                             }
                         };
 
+                        if let Some(timing) = &job.prefill_timing {
+                            timing.dequeued();
+                        }
                         if let Err(error) = probe::validate_scoring(&job.probe, true) {
                             let _ = job.events.send(Err(NativeFailure::BadRequest(format!("scoring: {error:#}"))));
                             continue;
@@ -1056,6 +1060,10 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                 probe.encoding(encoded, ms);
             }
             let (super::media::Prompt { job, tokens, keys }, request_media) = ready.into_parts();
+            if let Some(timing) = &job.prefill_timing {
+                tracing::info!(request_id = %timing.request_id(), tokens = tokens.len(), cached = resume,
+                    receipt_to_admit_us = timing.received().elapsed().as_micros() as u64, "request_admitted");
+            }
             job.prefix_cache_source.set(resume, admitted.source.as_ref().is_some_and(|source| source.host));
             probe::admitted(&job.probe, "glm5_flash", &tokens, resume);
             prefix_state_probe(engine, &family, &admitted.placement, &job.probe, "admitted")?;
@@ -1066,10 +1074,14 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
             if let Some(from) = probe::scoring(&job.probe) {
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
                 let mut placement = admitted.placement;
+                let mut first_pass = true;
                 let scored = probe::score(&opened.library, &job.probe, &tokens, from, engine.prefill_capacity(),
                     verify_rows, probe::verify_rows(&job.probe), true, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
+                        if std::mem::take(&mut first_pass) {
+                            first_prefill(std::iter::once((job.prefill_timing.as_deref(), 0)));
+                        }
                         if rows > 1 {
                             engine.prefill_streamed_scoring(placement, chunk, &request_media,
                                 probe::ScoringRows { consumer: &job.probe, position })
@@ -1201,7 +1213,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                         elapsed_ms = p.started.elapsed().as_millis() as u64, busy_ms = (1e3 * p.busy) as u64,
                         tok_s = (p.tokens.len() - resume) as f64 / p.busy, gpu_wait_ms = (1e3 * p.phases[0]) as u64,
                         experts_ms = (1e3 * p.phases[1]) as u64, head_ms = (1e3 * p.phases[2]) as u64,
-                        packed_chunks = p.packed, "prefill");
+                        packed_chunks = p.packed,
+                        request_id = p.job.prefill_timing.as_deref().map(|t| tracing::field::display(t.request_id())), "prefill");
                 }
                 // The prompt snapshot, taken once the first token is out (it only enqueues copies).
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
@@ -1747,6 +1760,7 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
             }
             logits
         } else {
+            first_prefill(std::iter::once((p.job.prefill_timing.as_deref(), p.chunks)));
             engine.prefill_draft_chunk(&mut p.placement, chunk, Some(&p.media), draft_end)?
         };
         let units = (!decode).then(|| units.finish().unwrap_or(1));
@@ -1869,11 +1883,12 @@ fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
             let Prefill { job, constraint, tokens, done, resume, placement, first, prompt_row, .. } = p;
             let len = tokens.len();
             sequences.push((placement, &tokens[*done..end]));
-            firsts.push((&*job, constraint, first, prompt_row, *resume, len, end));
+            firsts.push((&*job, constraint, first, prompt_row, *resume, len, end, p.chunks));
         }
+        first_prefill(firsts.iter().map(|(job, .., chunks)| (job.prefill_timing.as_deref(), *chunks)));
         let ((segments, outcomes), units) = crate::shared::qwen::scheduler::observe_prefill(|| {
             engine.prefill_packed_draft_ends(&mut sequences, &draft_ends, &mut |i, logits| {
-                let (job, constraint, first, prompt_row, resume, len, end) = &mut firsts[i];
+                let (job, constraint, first, prompt_row, resume, len, end, _) = &mut firsts[i];
                 if *end < *len {
                     return Ok(Ok(()));
                 }
