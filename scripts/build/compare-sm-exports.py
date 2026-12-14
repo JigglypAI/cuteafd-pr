@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import functools
 import hashlib
 import importlib.util
@@ -1077,10 +1077,8 @@ def worker(payload, *, placement_mode=False):
     import importlib.metadata
     toolchain = {name: importlib.metadata.version(name) for name in ("torch", "triton", "nvidia-cutlass-dsl")}
     from b12x.integration.cuteafd import AotProgram
-    export_cache = sys.modules.get("_export_cache")
-    disable_standalone = (export_cache.standalone_program_cache_disabled()
-                          if export_cache is not None and hasattr(export_cache, "standalone_program_cache_disabled")
-                          else nullcontext())
+    import _export_cache
+    disable_standalone = _export_cache.standalone_program_cache_disabled()
     plans = PROGRAM_PLANS = {}
     original_export = AotProgram.export_to_c
 

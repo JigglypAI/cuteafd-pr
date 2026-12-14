@@ -472,6 +472,12 @@ def fake_worker(tmp_path, monkeypatch, fake_cutlass):
     monkeypatch.setattr(worker, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "argv", list(sys.argv))
+    # worker() imports _export_cache and fails closed without it (#803). This ROOT has no
+    # python/tools/lib, so serve the real module, restored after the test.
+    spec = importlib.util.spec_from_file_location("_export_cache", ROOT / "python/tools/lib/_export_cache.py")
+    export_cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(export_cache)
+    monkeypatch.setitem(sys.modules, "_export_cache", export_cache)
     for name in ("b12x", "b12x._lib", "b12x._lib.compile_pool", "b12x._lib.compiler",
                  "b12x.integration", "b12x.integration.cuteafd", "_pinned_sparkinfer", "torch"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
