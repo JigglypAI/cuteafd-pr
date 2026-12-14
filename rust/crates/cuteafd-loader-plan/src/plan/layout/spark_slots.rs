@@ -253,7 +253,9 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let decoder_tiers = exl3.decoder_tiers();
     let layout = format!("tp{}-rank{rank}", working.spark_ranks);
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, &layout)? {
-        let fitq_prefill = fitq_prefill.routed_for(codebook, cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?);
+        let requested = fitq_prefill;
+        let fitq_prefill = requested.routed_for(codebook, cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?);
+        log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
         let manifests = capacities.iter().map(|&cap|
@@ -265,6 +267,16 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     }
     recorded_exl3_owner_bytes_for(rows, family, geometry, width, working.spark_ranks, compact,
         Some(codebook), Some(decoder_tiers), fitq_prefill, extent)
+}
+
+/// The planner's half of the worker's "EXL3 Spark routed prefill" line.
+fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
+    if codebook == cuteafd_loader_io::Exl3Codebook::Fitq
+        && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
+        tracing::info!(%requested, %resolved, %package, "EXL3 Spark routed prefill plan");
+    }
 }
 
 pub fn exl3_census() -> &'static [serde_json::Value] {
@@ -330,8 +342,13 @@ fn select_recorded_exl3_manifests(
     };
     let a16_pool = row["manifests"].as_array().context("EXL3 census manifests absent")?;
     let a8_pool = row.get("a8_manifests").and_then(serde_json::Value::as_array);
+    let requested = fitq_prefill;
     let fitq_prefill = codebook.map_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-        |cb| fitq_prefill.routed_for(cb, a8_pool.is_some()));
+        |cb| requested.routed_for(cb, a8_pool.is_some()));
+    if let (Some(cb), Some(&capacity)) = (codebook, capacities.last()) {
+        log_spark_prefill(cb, capacity, requested, fitq_prefill,
+            &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
+    }
     let manifests = capacities.iter().map(|&capacity| {
         let a8 = codebook.is_some_and(|cb| fitq_prefill.routed_a8(cb, capacity));
         let pool = a8_pool.filter(|_| a8).unwrap_or(a16_pool);
