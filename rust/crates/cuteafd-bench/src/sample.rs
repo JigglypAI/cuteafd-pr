@@ -31,9 +31,11 @@ pub fn report(failed: bool) -> Report {
             QuantGroup { group: "shared expert".into(), formats: vec!["fp8_block".into()] }],
         speculator: Some("dSpark (≤5 drafts)".into()),
         layout: Some("1 RTX · experts TP4 over 4 Sparks".into()),
-        mapped_placement: None,
+        // The V4.1 Engram tables served as classic demand-paged mmap (#809).
+        mapped_placement: Some(cuteafd_loader::formats::mapped_preload::MappedPlacement::resolve(2, 0, 0, 0, 0)),
         settings: vec![setting("dspark", "true", Some("false"), "cli"), setting("concurrency", "16", Some("16"), "cli"),
             setting("prefill-batch-tokens", "4096", Some("2048"), "cli"),
+            setting("engram-placement", "local", Some("auto"), "resolved"),
             setting("CUTEAFD_NVFP4_ACTIVATIONS", "a16", None, "env")],
     };
     let timing = |completion: u64, decode_s: f64| StreamTiming { prompt_tokens: 61, completion_tokens: completion,
@@ -243,9 +245,9 @@ mod tests {
             assert!(!card.contains("rtx-expert-layers="));
         }
         report.baseline = None;
-        assert_eq!(report.capacity_line(), "11 RTX expert layers · 16 req max");
+        assert_eq!(report.capacity_line(), "11 RTX expert layers · Engram mmap classic · 16 req max");
         report.server.hardware.sparks.clear();
-        assert_eq!(report.capacity_line(), "all RTX · 16 req max");
+        assert_eq!(report.capacity_line(), "all RTX · Engram mmap classic · 16 req max");
     }
 
     #[test]
@@ -265,6 +267,77 @@ mod tests {
     }
 
     #[test]
+    fn engram_style_is_the_resolved_runtime_placement_on_the_capacity_line() {
+        use cuteafd_loader::formats::mapped_preload::MappedPlacement;
+        let (scales, tables) = (6u64 << 30, 200u64 << 30);
+        let local = |placement: MappedPlacement| {
+            let mut report = super::report(false);
+            report.server.configuration.mapped_placement = Some(placement);
+            report
+        };
+        let style = |report: &Report| report.server.engram_tables();
+        // Local placement: what the mapped placement holds after preload and fallback.
+        let preloaded = MappedPlacement::resolve(2, 1, scales, tables, tables).admit_tables(tables);
+        assert!(preloaded.tables_preloaded());
+        assert_eq!(style(&local(preloaded.clone())), Some("Engram local (preloaded)"));
+        let scale_only = MappedPlacement::resolve(2, 1, scales, tables - 1, tables).admit_tables(tables);
+        assert_eq!(style(&local(scale_only)), Some("Engram local (scales only)"));
+        let mut failed = preloaded.clone();
+        failed.fallback(&"read error");
+        assert_eq!(style(&local(failed)), Some("Engram mmap classic"));
+        assert_eq!(style(&local(MappedPlacement::resolve(2, 0, 0, 0, 0))), Some("Engram mmap classic"));
+        // Spark RemoteArena wins over the (suppressed) local placement.
+        let mut spark = local(preloaded.clone());
+        spark.server.configuration.settings.iter_mut().find(|s| s.name == "engram-placement").unwrap()
+            .value = Some("spark".into());
+        let mut suppressed = preloaded.clone();
+        suppressed.suppress_preload("suppressed by ENGRAM_PLACEMENT=spark");
+        spark.server.configuration.mapped_placement = Some(suppressed);
+        assert_eq!(style(&spark), Some("Engram spark (RemoteArena)"));
+        let card = render::card::card_svg(&spark);
+        assert!(card.contains("Engram spark (RemoteArena)"));
+        assert!(!card.contains("engram-placement="), "the capacity line replaces the option chip");
+
+        // Requested options never decide it: V4.1 needs the resolved setting.
+        let mut requested = local(preloaded.clone());
+        let setting = requested.server.configuration.settings.iter_mut()
+            .find(|s| s.name == "engram-placement").unwrap();
+        setting.source = "cli".into();
+        setting.value = Some("spark".into());
+        assert_eq!(style(&requested), Some("Engram unknown"));
+        // An older V4.1 report without the resolved setting is unknown, never a guess.
+        let mut old = local(MappedPlacement::resolve(2, 0, 0, 0, 0));
+        old.server.configuration.settings.retain(|s| s.name != "engram-placement");
+        assert_eq!(style(&old), Some("Engram unknown"));
+        assert!(old.capacity_line().contains("Engram unknown"));
+        old.server.configuration.mapped_placement = None;
+        assert_eq!(style(&old), Some("Engram unknown"));
+
+        // Hy4 Flash has no Spark mode: its runtime mapped placement decides.
+        let mut hy4 = old.clone();
+        hy4.server.family = Some("hy4_flash".into());
+        assert_eq!(style(&hy4), Some("Engram unknown"));
+        hy4.server.configuration.mapped_placement = Some(MappedPlacement::resolve(4, 0, 0, 0, 0));
+        assert_eq!(style(&hy4), Some("Engram mmap classic"));
+        let restored: Report = serde_json::from_str(&serde_json::to_string(&hy4).unwrap()).unwrap();
+        assert_eq!(restored.capacity_line(), hy4.capacity_line());
+        assert!(render::card::card_svg(&restored).contains("Engram mmap classic"));
+
+        // Other families, including mapped PLE tables (Qwen4), state nothing.
+        for family in [Some("qwen4"), Some("glm5"), None] {
+            let mut other = hy4.clone();
+            other.server.family = family.map(str::to_string);
+            assert_eq!(style(&other), None);
+            assert!(!other.capacity_line().contains("Engram"));
+        }
+        // Without a capacity-line style (no family recorded), the resolved option keeps its chip.
+        spark.server.family = None;
+        assert_eq!(style(&spark), None);
+        let card = render::card::card_svg(&spark);
+        assert!(card.contains("engram-placement=spark") && !card.contains("Engram spark"));
+    }
+
+    #[test]
     fn spark_capacity_keeps_maximum_before_resolved_expert_count() {
         let mut report = super::report(false);
         assert!(!report.server.hardware.sparks.is_empty());
@@ -273,12 +346,12 @@ mod tests {
         report.baseline.as_mut().unwrap().card.capacity = Some(Capacity {
             kv_tokens: Some(1_800_000), max_tokens: Some(2_100_000),
             kv_format: Some("FP8 MLA latent".into()), ..Default::default() });
-        let expected = "KV 1.8M tok (max 2.1M) · 20 RTX expert layers · FP8 MLA latent";
+        let expected = "KV 1.8M tok (max 2.1M) · 20 RTX expert layers · Engram mmap classic · FP8 MLA latent";
         assert_eq!(report.capacity_line(), expected);
         let restored: Report = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(restored.capacity_line(), expected);
         report.baseline.as_mut().unwrap().card.capacity.as_mut().unwrap().kv_tokens = Some(0);
-        assert_eq!(report.capacity_line(), "20 RTX expert layers · FP8 MLA latent");
+        assert_eq!(report.capacity_line(), "20 RTX expert layers · Engram mmap classic · FP8 MLA latent");
     }
 
     #[test]
