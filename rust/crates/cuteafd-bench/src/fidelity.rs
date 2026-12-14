@@ -604,6 +604,7 @@ pub fn minimax_golden_report(score: Fidelity, provenance: serde_json::Value) -> 
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
     "fitq-prefill", "CUTEAFD_FITQ_PREFILL",
     "fp8-decode", "fp8-prefill-w8a8", "fp8-scales", "fp8-o-proj", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
+    "ergo-expert-input", "CUTEAFD_ERGO_EXPERT_INPUT",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
     "spark-prefill-reply-format", "spark-decode-reply-format",
     "spark-prefill-reply-format-explicit", "spark-decode-reply-format-explicit",

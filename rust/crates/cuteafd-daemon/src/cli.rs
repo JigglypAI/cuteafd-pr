@@ -200,6 +200,10 @@ pub(crate) struct Cli {
     /// K4 `ergo_exl3_rank_*`). Coordinator and Spark workers read the same key.
     #[arg(long, global = true, env = "CUTEAFD_ERGO_SPARK_EXL3")]
     pub(crate) ergo_spark_exl3: Option<cuteafd_core::ErgoSparkExl3Mode>,
+    /// Ergo Spark request rows (`ERGO_EXPERT_INPUT`): `fp8` (default, FP8 K32) or
+    /// `bf16` (unquantized normed rows, about twice the request bytes; EXL3 only).
+    #[arg(long, global = true, env = "CUTEAFD_ERGO_EXPERT_INPUT")]
+    pub(crate) ergo_expert_input: Option<cuteafd_core::ErgoExpertInput>,
     /// Reference transform on compressed Spark partial replies (off, mean, svd; default off).
     /// Everything but off is refused until the referenced reply kernels are bound.
     #[arg(long, global = true, env = "CUTEAFD_SPARK_REPLY_TRANSFORM")]
