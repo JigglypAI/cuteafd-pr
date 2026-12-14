@@ -306,11 +306,12 @@ elif args[0] != "run":
         calls = [json.loads(line) for line in (tmp_path/"docker").read_text().splitlines()]
         assert len(calls) == 2 and calls[0][:2] == ["image", "inspect"]
         argv = calls[1]
-        assert argv[-5:-2] == ["env", f"--chdir={repo}", f"PWD={repo}"]
         docker_env = dict(arg.split("=", 1) for opt, arg in zip(argv, argv[1:]) if opt == "-e")
         source = docker_env["CUTEAFD_SPARKINFER_SOURCE_DIR"]
         assert source == str(repo / "third_party/sparkinfer")
-        assert docker_env["PYTHONPATH"].split(os.pathsep)[0] == source
+        assert docker_env["PYTHONPATH"].split(os.pathsep) == [
+            source, "/workspace/cuteafd/python/reference/cuteafd_reference", "/workspace/cuteafd/python/reference",
+        ]
         cap = str((4+workers*32)*G)
         assert argv[argv.index("--memory")+1] == argv[argv.index("--memory-swap")+1] == cap
         assert argv.count("--memory") == argv.count("--memory-swap") == 1

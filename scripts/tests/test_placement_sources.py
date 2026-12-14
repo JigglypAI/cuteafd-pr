@@ -142,8 +142,8 @@ def test_ernie55f_target_requires_separate_verified_source_and_lock(tmp_path, mo
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(ValueError, match='requires both'):
         publisher.target_candidate_source()
-    monkeypatch.setenv('CUTEAFD_SPARKINFER_SOURCE_DIR', str(ROOT / 'third_party/sparkinfer'))
-    monkeypatch.setenv('CUTEAFD_SPARKINFER_LOCK_FILE', str(ROOT / 'third_party/sparkinfer.lock.json'))
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_SOURCE_DIR', str(publisher.ROOT / 'third_party/sparkinfer'))
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_LOCK_FILE', str(publisher.ROOT / 'third_party/sparkinfer.lock.json'))
     with pytest.raises(ValueError, match='separately staged'):
         publisher.target_candidate_source()
     source, lock_path = tmp_path / 'source', tmp_path / 'candidate-lock.json'
