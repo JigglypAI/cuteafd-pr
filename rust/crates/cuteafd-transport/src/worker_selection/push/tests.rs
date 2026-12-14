@@ -622,18 +622,7 @@ fn partial_commit_delimiter_failure_retires_committed_worker_before_ready() -> R
 
 fn partial_commit_failure(phase: &'static str) -> Result<()> {
     let socket = format!("@cuteafd-push-partial-{phase}-{}", std::process::id());
-    let listener = Listener::bind(&socket)?;
-    let hub = thread::spawn(move || -> Result<()> {
-        let conn = listener.accept()?;
-        conn.set_timeout(Some(Duration::from_secs(5)))?;
-        assert!(matches!(request(&conn)?, Request::Create { .. }));
-        conn.send_event(&Event::Created { group: 23, token: 29 })?;
-        assert!(matches!(request(&conn)?, Request::Start));
-        conn.send_event(&Event::Planned(Forecast::default()))?;
-        conn.send_event(&Event::Done)?;
-        assert!(conn.event()?.is_none());
-        Ok(())
-    });
+    let hub = committed_hub(&socket)?;
     // One admitted Spark followed by two in-process coordinator ranks.
     let selection = super::super::tests::admission_selection().with_push_weights();
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -716,5 +705,90 @@ fn push_ready_requires_an_open_driver_even_if_writes_still_succeed() -> Result<(
     installed.acknowledge(&mut worker)?;
     let ready: super::super::Ready = read(&driver)?;
     assert_eq!(ready.worker_session_id, Some(71));
+    Ok(())
+}
+
+fn committed_hub(socket: &str) -> Result<thread::JoinHandle<Result<()>>> {
+    let listener = Listener::bind(socket)?;
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 23, token: 29 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        conn.send_event(&Event::Done)?;
+        assert!(conn.event()?.is_none());
+        Ok(())
+    });
+    Ok(hub)
+}
+
+#[test]
+fn engram_only_push_ready_rejects_fin_after_host_commit() -> Result<()> {
+    let selection = super::super::tests::admission_selection().with_remote_engram(
+        super::super::RemoteEngramSelection { row_bytes: 264, push_host_arena: true })?;
+    assert!(!selection.push_weights());
+    let socket = format!("@cuteafd-engram-ready-{}", std::process::id());
+    let hub = committed_hub(&socket)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let peer = listener.local_addr()?;
+    let mut pending = super::super::start_model_admission(&[peer], &selection, Duration::from_secs(5))?;
+    let (mut worker, _) = listener.accept()?;
+    let received = super::super::receive_worker_selection(&worker, 0, Duration::from_secs(5))?;
+    assert_eq!(received, selection);
+    let job = thread::spawn(move || -> Result<_> {
+        assert!(offer(&mut worker, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut worker, true)?;
+        assert!(completed(&mut worker, true)?);
+        Ok(worker)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = pending.push_host_arena_pass(|offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    assert!(matches!(outcome, Outcome::Committed { ranks: 1, .. }));
+    hub.join().unwrap()?;
+    let mut worker = job.join().unwrap()?;
+    let report = super::super::tests::admission_report(&received);
+    let installed = super::super::InstalledModelAdmission::new(0, received, Some(report))?
+        .with_session_id(73)?;
+    let driver = &pending.streams[0];
+    driver.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(worker.peek(&mut [0u8])?, 0);
+    let err = installed.acknowledge(&mut worker).expect_err("Engram Ready accepted a closed driver");
+    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    drop(worker);
+    assert_eq!(driver.peek(&mut [0u8])?, 0);
+    assert!(super::super::peer_selection_digest(peer)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
+    for push_host_arena in [true, false] {
+        let selection = super::super::tests::admission_selection().with_remote_engram(
+            super::super::RemoteEngramSelection { row_bytes: 264, push_host_arena })?;
+        assert!(!selection.push_weights());
+        let report = super::super::tests::admission_report(&selection);
+        let installed = super::super::InstalledModelAdmission::new(0, selection.clone(), Some(report))?
+            .with_session_id(73)?;
+        let (driver, mut worker) = pair()?;
+        if !push_host_arena {
+            // A local mount has no Commit broadcast to invalidate.
+            driver.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(worker.peek(&mut [0u8])?, 0);
+        }
+        installed.acknowledge(&mut worker)?;
+        let ready: super::super::Ready = read(&driver)?;
+        assert_eq!(ready.worker_session_id, Some(73));
+        assert_eq!(ready.selection, selection);
+        let start = serde_json::to_value(super::super::Start {
+            message: "worker_selection_start".into(), rank: 0, digest: selection.digest()?,
+            selection, admission_timeout_ms: 5000,
+        })?;
+        let (retry, mut stream) = pair()?;
+        installed.acknowledge_repeat(&mut stream, start)?;
+        assert_eq!(read::<super::super::Ready>(&retry)?.worker_session_id, Some(73));
+    }
     Ok(())
 }
