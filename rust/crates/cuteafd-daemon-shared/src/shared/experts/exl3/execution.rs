@@ -547,10 +547,8 @@ impl Manifest {
                         "FITQ Q WS A8 requires broadcast SUH without shared FC1 rotation and refuses PerExpertGU");
                     ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
                         && contract.prerotate && contract.accum_bits == 32 && !contract.in_kernel_finalize
-                        && self.capacity > Exl3Prefill::DECODE_ROWS as usize && self.route_block == 64
-                        && (self.hidden, self.experts, self.top_k) == (2048, 256, 8)
-                        && matches!(self.intermediate, 256 | 512),
-                        "FITQ Q WS A8 requires the SM120 Qwen4 TP1/TP2 FP32 prefill contract");
+                        && self.capacity > Exl3Prefill::DECODE_ROWS as usize && self.route_block == 64,
+                        "FITQ Q WS A8 requires the SM120 FP32 prefill contract");
                 }
                 contract.validate(self.intermediate, self.buffers.get("workspace")
                     .filter(|buffer| buffer.allocation == "workspace")
@@ -707,15 +705,10 @@ impl Manifest {
             codebook.marker(), layout.codebook.marker());
         if codebook == cuteafd_loader::Exl3Codebook::Fitq {
             for (tier, &bits) in layout.tiers.iter().enumerate() {
-                let mut first_header = None;
                 for (_, source) in &tier_weight_sources(codebook, tier)[4..] {
                     let table = layout.buffers.iter().find(|buffer| &buffer.name == source)
                         .with_context(|| format!("FITQ EXL3 residency lacks its {source} row-scale table"))?;
                     fitq_q_unit_header(bits, table)?;
-                    if self.fitq_ws_a8.is_some() && cuteafd_loader::formats::exl3_storage::fitq_q(bits) {
-                        ensure!(*first_header.get_or_insert(&table.initial_words) == &table.initial_words,
-                            "FITQ Q gate/up and down units disagree");
-                    }
                 }
             }
         }
@@ -1219,10 +1212,6 @@ impl<'a> Exl3Modules<'a> {
             );
 
             meta.validate_native_contract()?;
-            if meta.fitq_ws_a8.is_some() && meta.bits.iter().copied().any(cuteafd_loader::formats::exl3_storage::fitq_q) {
-                let info = library.cuda_device_info(device.id)?;
-                super::fitq_ws_a8::check_q_device(info.compute_capability_major, info.compute_capability_minor)?;
-            }
             let sealed = match &source {
                 ModuleSource::Paths(_) => None,
                 ModuleSource::Sealed(export) => {
@@ -2881,6 +2870,11 @@ mod tests {
             q["fitq_ws_a8"]["prerotate"] = true.into();
             let validate = |m| serde_json::from_value::<Manifest>(m).unwrap().validate_native_contract();
             validate(q.clone()).unwrap();
+            // A different intermediate must supply its own matching stride.
+            let mut other = q.clone();
+            other["intermediate"] = 128.into();
+            other["fitq_ws_a8"]["activated_stride_bytes"] = 144.into();
+            validate(other).unwrap();
             for (key, invalid) in [("compute", serde_json::json!([12, 1])), ("compute", serde_json::Value::Null),
                 ("capacity", 128.into()), ("intermediate", 128.into()), ("warp_specialized", false.into())] {
                 let mut bad = q.clone();

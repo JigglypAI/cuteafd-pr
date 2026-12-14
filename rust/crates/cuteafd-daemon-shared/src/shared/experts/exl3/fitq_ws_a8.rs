@@ -181,11 +181,6 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_q_device(major: i32, minor: i32) -> Result<()> {
-    ensure!((major, minor) == (12, 0), "FITQ Q WS A8 requires SM120, got SM{major}{minor}");
-    Ok(())
-}
-
 /// Read the same rows as the native FC2 pointer. An empty Q tier retains a
 /// 16-byte addressable pad, which contains no scales and need not be initialized.
 pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader::V41Exl3ResidentBuffer,
@@ -327,10 +322,44 @@ mod tests {
     const MIXED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py");
 
     #[test]
+    fn mixed_q_fc2_rows_use_each_tiers_own_unit_and_keep_the_last_columns() -> Result<()> {
+        use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
+        let factors = fitq_q_unit_factors("codes.json", include_bytes!("../../../../tests/fixtures/fitq_q3_codes.json"))?;
+        // Layer 0 FITQp K2/K3 MC, K6 view. Each H128 block holds F16 down_proj
+        // fitq_srow then svh. These blocks are identical in both snapshots.
+        // Expert 24 block 8 peaks at column 125, expert 31 block 14 at 123.
+        let (high, low) = include_bytes!("../../../../tests/fixtures/fitqp_fc2_h128.bin").split_at(512);
+        let halves = |bytes: &[u8]| bytes.chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        let decode = |tier: usize, block: &[u8]| -> Result<_> {
+            let key = FITQ_Q3_TIERS[tier];
+            let spec = V41Exl3ResidentBuffer {
+                name: format!("tier{tier}_w2_srow"), bytes: FITQ_Q_SROW_HEADER_BYTES + 256,
+                initial_words: vec![0, 0, 0, factors[&key] as i32],
+            };
+            let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            raw.extend_from_slice(&block[..256]);
+            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128)?;
+            Ok((halves(rows), unit))
+        };
+        for (blocks, expected) in [([high, low], 45.0 * f64::from(f32::from_bits(factors[&FITQ_Q3K2]))),
+                                   ([low, high], 53.0 * f64::from(f32::from_bits(factors[&FITQ_Q3K3])))] {
+            let (k2, unit2) = decode(0, blocks[0])?;
+            let (k3, unit3) = decode(1, blocks[1])?;
+            let svh = halves(&[&blocks[0][256..], &blocks[1][256..]].concat());
+            let bound = effective_w2_bound(&ScaleTables {
+                hidden: 128, bits: FITQ_Q3_TIERS, q_factors: [unit2, unit3],
+                w2_srow: [&k2, &k3], down_svh: &svh,
+                descriptor: &[0, 0, 0, 0, 0, 1 << 9], total_experts: 2, descriptor_bits: 9,
+            })?;
+            assert_eq!(bound, expected * 0.03033447265625);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn q_code_bounds_use_the_resident_package_unit_and_exclude_padding() -> Result<()> {
         use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
-        check_q_device(12, 0)?;
-        assert!(check_q_device(12, 1).is_err());
         for bad in [[1022, 1033], [1032, 1023], [2, 1023], [1032, 1032]] {
             assert!(check_tiers(&bad).is_err());
         }
