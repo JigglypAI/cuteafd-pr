@@ -997,7 +997,9 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def scopes(codebook, sparks, bits=4, codes=None):
+    def scopes(codebook, sparks, bits=4, codes=None, storage=True):
+        if codes is None and storage and codebook == 'fitq' and bits in (2, 3):
+            codes = (f'fitq_t{bits}',)
         model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC' + (f'-{codes[0]}' if codes else '')
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True, exist_ok=True)
@@ -1056,8 +1058,15 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         if package != 'qwen4moe:exl3-k23-fitq':
             with pytest.raises(ValueError, match='no Spark layout yet'):
                 scopes('fitq', 2, bits, codes)
-    with pytest.raises(ValueError, match='mix FITQ Q2 and Q3 codes'):
-        scopes('fitq', 0, 3, ('fitq_q3k3', 'fitq_q2k3'))
+    # A Q code beside the other Q pair, a SyAv code or an unknown Q name is no package (#802 review #2990).
+    for codes in (('fitq_q3k3', 'fitq_q2k3'), ('fitq_q3k2', 'fitq_t2'), ('fitq_q3k3', 'fitq_q4k3'), ('fitq_q3k4',)):
+        with pytest.raises(ValueError, match='must all store one FITQ Q pair'):
+            scopes('fitq', 0, 3, codes)
+    # Width 2 or 3 alone does not name the code: without the storage map the scope is refused, not read as SyAv.
+    for bits in (2, 3):
+        with pytest.raises(ValueError, match='quantize_config.json is missing'):
+            scopes('fitq', 0, bits, storage=False)
+    assert scopes('fitq', 0, 4, storage=False)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k46-fitq'
 
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):

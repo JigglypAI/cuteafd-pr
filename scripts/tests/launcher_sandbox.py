@@ -447,6 +447,10 @@ def seed_checkpoint_metadata(hf):
             elif config.get("model_type") == "qwen4_moe":
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook,
                                 stem="model.language_model.layers.1.mlp.experts.0.gate_proj")
+                bits = (config.get("quantization_config") or {}).get("bits")
+                if codebook == "fitq" and bits in (2, 3):  # the storage map tells SyAv from a FITQ Q code
+                    (snapshot / "quantize_config.json").write_text(json.dumps({"tensor_storage": {
+                        "model.language_model.layers.1.mlp.experts.0.gate_proj": {"codebook": f"fitq_t{bits}"}}}))
             else:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
         elif name == "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5":

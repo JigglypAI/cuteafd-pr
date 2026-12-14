@@ -251,6 +251,7 @@ impl CheckpointView {
             bind("exlr8-v4-manifest-sha256", v4.sha256.as_bytes());
         }
         let mut quantize_config = None;
+        let mut stores_fitq_q = false;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {
             let path = snapshot.join(name);
             let bytes = if name == config_name { config_bytes.clone() } else { metadata_bytes(&path)? };
@@ -260,6 +261,8 @@ impl CheckpointView {
             };
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
+            // The parsed storage map is an object only when it names FITQ Q codes.
+            stores_fitq_q |= name != config_name && value.get("tensor_storage").is_some_and(Value::is_object);
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let weight_map = if snapshot.join(&index_name).is_file() {
@@ -279,9 +282,10 @@ impl CheckpointView {
             ensure!(mc.is_none(), "MC view requires selected index {index_name}");
             None
         };
-        // A package's FITQ Q code units live in its codes.json; every view shares it.
+        // A package's FITQ Q code units live in its codes.json; every view that stores a Q code reads and
+        // binds it. In any other view such a file means nothing, so it is neither opened nor bound.
         let codes_path = snapshot.join(crate::formats::exl3_storage::FITQ_CODES_JSON);
-        let fitq_codes = if codes_path.is_file() {
+        let fitq_codes = if stores_fitq_q && codes_path.is_file() {
             let bytes = metadata_bytes(&codes_path)?;
             bind(crate::formats::exl3_storage::FITQ_CODES_JSON, &bytes);
             Some(Arc::new(bytes))

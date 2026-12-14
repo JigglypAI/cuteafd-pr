@@ -631,16 +631,23 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
         #[serde(default, deserialize_with = "present")] codebook: Option<Value>,
         #[serde(default)] stored_tensors: Option<std::collections::HashMap<String, StoredTensor>>,
     }
-    struct Storage(std::collections::HashMap<String, StorageEntry>);
-    impl<'de> serde::Deserialize<'de> for Storage {
+    /// An entry of the metadata-only pass (no headers to check): its code name, every other field skipped
+    /// without being built.
+    #[derive(serde::Deserialize)]
+    struct CodeEntry { #[serde(default, deserialize_with = "present")] codebook: Option<Value> }
+    trait Coded { fn codebook(&self) -> Option<&Value>; }
+    impl Coded for StorageEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
+    impl Coded for CodeEntry { fn codebook(&self) -> Option<&Value> { self.codebook.as_ref() } }
+    struct Storage<E>(std::collections::HashMap<String, E>);
+    impl<'de, E: serde::Deserialize<'de>> serde::Deserialize<'de> for Storage<E> {
         fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-            struct Entries;
-            impl<'de> Visitor<'de> for Entries {
-                type Value = Storage;
+            struct Entries<E>(std::marker::PhantomData<E>);
+            impl<'de, E: serde::Deserialize<'de>> Visitor<'de> for Entries<E> {
+                type Value = Storage<E>;
                 fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("EXL3 tensor_storage map") }
-                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Storage, M::Error> {
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Storage<E>, M::Error> {
                     let mut entries = std::collections::HashMap::new();
-                    while let Some((name, entry)) = map.next_entry::<String, StorageEntry>()? {
+                    while let Some((name, entry)) = map.next_entry::<String, E>()? {
                         if entries.insert(name.clone(), entry).is_some() {
                             return Err(M::Error::custom(format!("duplicate EXL3 module {name}")));
                         }
@@ -648,12 +655,12 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                     Ok(Storage(entries))
                 }
             }
-            de.deserialize_map(Entries)
+            de.deserialize_map(Entries(std::marker::PhantomData))
         }
     }
     /// The FITQ Q codes the map names (module -> code name): the headers cannot tell them from t2 / t3.
-    fn q_codes(storage: &Storage) -> serde_json::Map<String, Value> {
-        storage.0.iter().filter_map(|(name, entry)| entry.codebook.as_ref().and_then(Value::as_str)
+    fn q_codes<E: Coded>(storage: &Storage<E>) -> serde_json::Map<String, Value> {
+        storage.0.iter().filter_map(|(name, entry)| entry.codebook().and_then(Value::as_str)
             .filter(|code| fitq_q_key(code).is_some())
             .map(|code| (name.clone(), serde_json::json!({"codebook": code})))).collect()
     }
@@ -662,7 +669,7 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
     fn kept(codes: serde_json::Map<String, Value>) -> Value {
         if codes.is_empty() { Value::Bool(true) } else { Value::Object(codes) }
     }
-    fn check_storage(file: &str, storage: Storage, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
+    fn check_storage(file: &str, storage: Storage<StorageEntry>, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
         ensure!(!storage.0.is_empty(), "tensor_storage missing or empty");
         let actual: std::collections::HashMap<&str, &Exl3Module> = derived.iter().map(|(name, module)| (name.as_str(), module)).collect();
         let mut seen = std::collections::HashSet::with_capacity(actual.len());
@@ -722,13 +729,14 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                 if key == "tensor_storage" {
                     if storage { return Err(M::Error::custom("duplicate tensor_storage")); }
                     storage = true;
-                    let storage = map.next_value::<Storage>()?;
-                    let codes = q_codes(&storage);
                     if let Some(derived) = self.derived {
+                        let storage = map.next_value::<Storage<StorageEntry>>()?;
+                        let codes = q_codes(&storage);
                         check_storage(self.file, storage, derived, self.routed_only).map_err(M::Error::custom)?;
                         fields.insert(key, kept(codes));
-                    } else if !codes.is_empty() {
-                        fields.insert(key, kept(codes));
+                    } else {
+                        let codes = q_codes(&map.next_value::<Storage<CodeEntry>>()?);
+                        if !codes.is_empty() { fields.insert(key, kept(codes)); }
                     }
                 } else {
                     let value = map.next_value()?;

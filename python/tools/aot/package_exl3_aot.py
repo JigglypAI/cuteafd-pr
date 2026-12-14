@@ -107,6 +107,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if (fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])) and (
                     meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'):
                 raise ValueError(f'EXL3 FITQ t2p5 and Q exports are cooperative A16 only: {directory}')
+            if (fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])) and (
+                    meta.get('input_format', 'bf16') != 'bf16'):
+                raise ValueError(f'EXL3 FITQ t2p5 and Q exports read BF16 input only: {directory}')
             if meta.get('row_addresses') and (fitq_syav('fitq', meta['bits'])
                                               or fitq_t2p5('fitq', meta['bits']) or fitq_q('fitq', meta['bits'])):
                 raise ValueError(f'EXL3 FITQ SyAv, t2p5 and Q exports have no row-addressed segment form: {directory}')

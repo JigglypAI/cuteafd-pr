@@ -475,12 +475,16 @@ def test_a_package_with_fitq_q_codes_carries_the_codebooks_units(snapshot, tmp_p
     adapter, _ = adapter_and_plan(snapshot)
     book = Fitq("fitq")
     book.codes = {4: codebook.codes[2], 6: codebook.codes[6], 8: codebook.codes[8]}      # the tiny plan's K4 stands in
+    with pytest.raises(ValueError, match=r"fitq_q3 codes only at K\[2\]"):      # one width of the pair has no unit
+        writer.fitq_codes(book, modules(4))
+    assert writer.fitq_codes(book, modules(8, 6)) == {}
+    book.codes[3] = codebook.codes[3]
     plan = writer.Plan(adapter, book)
     journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), journal_files(plan, "fitq"))
     sink = writer.Writer(journal, plan, adapter, book, directory="fitq", provenance={})
     journal.close()
     stored = sink._metadata["codes.json"]
-    assert [row["name"] for row in json.loads(stored)["codes"]] == ["fitq_q3k2"]
+    assert [row["name"] for row in json.loads(stored)["codes"]] == ["fitq_q3k2", "fitq_q3k3"]
     path = tmp_path / "codes.json"
     path.write_bytes(stored)
     verify._fitq_codes(tmp_path, plan, book)

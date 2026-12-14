@@ -644,18 +644,25 @@ def qwen4_moe_exl3_bits(values):
 def qwen4_moe_fitq_q(values):
     """The FITQ Q value function (3 or 2) a Qwen4 MoE MC checkpoint's routed experts store, from the
     storage codes in its quantize_config.json (FITQp writes fitq_q3k2 / fitq_q3k3 at K2 / K3, the
-    Q2 codebook fitq_q2k2 / fitq_q2k3), or None (SyAv or split codes, or no local metadata)."""
+    Q2 codebook fitq_q2k2 / fitq_q2k3), or None (SyAv codes). The width alone cannot tell Q from SyAv,
+    so a local snapshot must hold its storage map; without one only a recorded release is accepted."""
     snapshot = checkpoint_snapshot(values, default_model='')
     path = snapshot / 'quantize_config.json' if snapshot is not None else None
     if path is None or not path.is_file():
+        if snapshot is not None and (snapshot / 'config.json').is_file():
+            raise ValueError(f'cannot tell the FITQ K2/K3 code of {snapshot}: quantize_config.json is missing; '
+                             "download the checkpoint's metadata")
         return None
     storage = json.loads(path.read_text()).get('tensor_storage') or {}
     codes = {entry.get('codebook') for name, entry in storage.items()
              if '.mlp.experts.' in name and not name.startswith('mtp.') and isinstance(entry, dict)}
-    values_found = {int(code[6]) for code in codes if isinstance(code, str) and code.startswith('fitq_q')}
-    if len(values_found) > 1:
-        raise ValueError(f'Qwen4 MoE MC routed experts mix FITQ Q2 and Q3 codes: {sorted(codes)}')
-    return values_found.pop() if values_found else None
+    if not any(isinstance(code, str) and code.startswith('fitq_q') for code in codes):
+        return None
+    for value in (3, 2):
+        if codes <= {f'fitq_q{value}k2', f'fitq_q{value}k3'}:
+            return value
+    raise ValueError('Qwen4 MoE MC routed experts must all store one FITQ Q pair (fitq_q3k2 / fitq_q3k3 or '
+                     f'fitq_q2k2 / fitq_q2k3), not {sorted(map(str, codes))}')
 
 
 def qwen4_moe_exl3_package(values, suffix):

@@ -320,6 +320,11 @@ fn mc_fitq_q_units_come_from_the_packages_codes_json() -> anyhow::Result<()> {
     let catalog = crate::read_expert_catalog_view(&CheckpointView::select(syav.path(), CoreView::Original)?)?;
     let plan = catalog.exl3().unwrap().residency(crate::V41Exl3Layer::Backbone(0), 1, 0)?;
     assert!(plan.buffers.iter().filter(|b| b.name.ends_with("_srow")).all(|b| b.initial_words.is_empty()));
+    // A stray codes.json there is not read and does not change the view's identity.
+    let identity = || CheckpointView::select(syav.path(), CoreView::Original).map(|view| (view.fingerprint().to_owned(), view.fitq_codes().is_some()));
+    let plain = identity()?;
+    std::fs::write(syav.path().join(FITQ_CODES_JSON), b"not json")?;
+    assert_eq!((identity()?, plain.1), (plain.clone(), false));
     Ok(())
 }
 

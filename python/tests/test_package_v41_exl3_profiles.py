@@ -2237,9 +2237,12 @@ class PackageProfileTests(unittest.TestCase):
                     original = meta_path.read_text()
                     for change, refusal in (({'warp_specialized': True}, 'cooperative A16 only'),
                                             ({'activations': 'a8'}, 'cooperative A16 only'),
+                                            ({'input_format': 'e4m3_k32'}, 'read BF16 input only'),
                                             ({'row_addresses': True}, 'no row-addressed segment form')):
                         meta_path.write_text(json.dumps({**json.loads(original), **change}))
                         signed = json.loads(json.dumps(manifest))
+                        if 'input_format' in change:  # the variant agrees, so only the code's own rule refuses
+                            next(v for v in signed['variants'] if v['directory'] == variant['directory']).update(change)
                         signed['files'][str(meta_path.relative_to(out))] = {'bytes': meta_path.stat().st_size,
                                                                             'sha256': package.digest(meta_path)}
                         (out / 'manifest.json').write_text(json.dumps(signed))
