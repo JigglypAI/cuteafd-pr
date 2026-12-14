@@ -1122,6 +1122,7 @@ mod tests {
                 std::fs::create_dir_all(&directory)?;
                 let mut manifest = manifest.clone();
                 manifest["objects"] = serde_json::json!([]);
+                manifest["trellis_lut"]["sha256"] = "unread".into();
                 manifest["decode_capacity"] = (capacity <= 128).into();
                 std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?;
             }
