@@ -41,7 +41,7 @@ pub fn guard(format:GqaRowServingLayout, graphs:bool, draft:bool, media:crate::p
 }
 
 pub fn pinned_revision()->Result<String> {
-    let lock:Value=serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../../third_party/sparkinfer.lock.json")))?;
+    let lock:Value=serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     Ok(lock["revision"].as_str().context("native pin lacks revision")?.to_owned())
 }
 pub fn base_format(layout:GqaBmsKvLayout)->Result<GqaRowServingLayout> {Ok(format_pair(layout)?.0)}

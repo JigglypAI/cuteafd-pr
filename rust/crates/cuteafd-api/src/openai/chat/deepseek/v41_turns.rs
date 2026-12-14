@@ -184,7 +184,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn cases_file(name: &str) -> Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v41-encoding").join(name);
+        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-api").join("tests/fixtures/v41-encoding").join(name);
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 

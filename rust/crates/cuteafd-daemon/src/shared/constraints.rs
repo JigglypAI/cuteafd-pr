@@ -709,7 +709,7 @@ mod tests {
             return;
         };
         let library = unsafe { NativeLibrary::load(path).unwrap() };
-        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
         let compiler = library.xgrammar_compiler(&tokenizer, 8, &[6]).unwrap();
         let schema = r#"{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}"#;
@@ -760,7 +760,7 @@ mod tests {
             return;
         };
         let library = unsafe { NativeLibrary::load(path).unwrap() };
-        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
         // Vocabulary: 1 `{`, 2 `"x"`, 3 `:`, 4 `"a"`, 5 `}`, 6 <eos>, 7 space.
         let compiler = library.xgrammar_compiler(&tokenizer, 8, &[6]).unwrap();
@@ -804,7 +804,7 @@ mod tests {
         // SAFETY: the test supplies the engine's native library, retained for
         // the lifetime of every compiler, grammar and matcher below.
         let library = unsafe { NativeLibrary::load(path).unwrap() };
-        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
         // Explicit compiler stops override token spelling; token 0 supplies a
         // second EOS without needing a second fixture or any model weights.
@@ -866,7 +866,7 @@ mod tests {
         // SAFETY: the test supplies the engine's native library, retained for
         // the lifetime of every compiler, grammar and matcher below.
         let library = unsafe { NativeLibrary::load(path).unwrap() };
-        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
         let mut compiler = Compiler::with_vocab(&library, tokenizer, 8, vec![6, 0]);
         let spec = NativeConstraint(serde_json::json!({"type":"structural_tag", "format":{
@@ -905,7 +905,7 @@ mod tests {
         // SAFETY: the test supplies the engine's native library, retained for
         // the lifetime of every compiler, grammar and matcher below.
         let library = unsafe { NativeLibrary::load(path).unwrap() };
-        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
         let mut compiler = Compiler::with_vocab(&library, tokenizer, 8, vec![6]);
         let spec = NativeConstraint(serde_json::json!({"type":"structural_tag", "format":{

@@ -364,8 +364,7 @@ mod tests {
         placement::OnboardSetting};
 
     fn cfg() -> Result<Ernie55FlashConfig> {
-        Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")))?)
+        Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)
     }
 
     fn args(extra: &[&str]) -> Result<ServeArgs> {

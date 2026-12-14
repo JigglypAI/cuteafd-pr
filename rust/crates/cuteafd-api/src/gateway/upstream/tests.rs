@@ -219,7 +219,7 @@ async fn capture_scratch_fixtures() {
         }
     }
     let cases:Vec<Value> = serde_json::from_slice(&std::fs::read(cuteafd_core::paths::builds_root().unwrap().join("api-gateway/scratch/upstream-cases.json")).unwrap()).unwrap();
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway/upstream");
+    let directory = cuteafd_core::paths::crate_manifest_dir("cuteafd-api").join("tests/fixtures/gateway/upstream");
     std::fs::create_dir_all(&directory).unwrap();
     let sanitizer = Sanitizer::from_env([]);
     for case in cases {

@@ -10,8 +10,7 @@ use std::collections::BTreeSet;
 /// The native core table and the native expert modules must match the engine's
 /// pinned source. Family and shape checks follow during individual binding.
 pub fn validate_coordinator_source(manifest: &serde_json::Value) -> Result<()> {
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     ensure!(manifest["sparkinfer_revision"] == lock["revision"], "ERNIE program/source mismatch");
     ensure!(manifest["capability"] == serde_json::json!([12, 0]), "ERNIE coordinator programs require SM120");
     Ok(())

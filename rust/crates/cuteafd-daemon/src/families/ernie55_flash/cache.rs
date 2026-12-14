@@ -346,9 +346,7 @@ mod tests {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
-        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
-        )))?)?;
+        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
         for id in 0..2 {
             let device = crate::shared::memory::device::Device { library: &library, id };
             let stream = Rc::new(Stream::new(device)?);
@@ -379,9 +377,7 @@ mod tests {
         fixture.immediate_copies(&library)?;
         let device = crate::shared::memory::device::Device { library: &library, id: 0 };
         let stream = Rc::new(Stream::new(device)?);
-        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
-        )))?)?;
+        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
         let formats = KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT };
         let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, false, formats)?;
         let rank = Rc::new(CacheRank::new(vec![stream], geometry, 256)?);

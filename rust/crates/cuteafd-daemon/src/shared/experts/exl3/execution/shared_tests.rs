@@ -174,8 +174,7 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
     }
     std::fs::write(directory.join("routes.json"), b"{}")?;
     std::fs::write(directory.join("lut"), [0u8; 16])?;
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../../../third_party/sparkinfer.lock.json"))?;
     let mut buffers = serde_json::Map::new();
     for (name, bytes, dtype) in [("output", 5120*4, "torch.float32"), ("fc2", 16, "torch.float32"),
         ("packed_route_indices", 16, "torch.int32"), ("block_expert_ids", 16, "torch.int32"),

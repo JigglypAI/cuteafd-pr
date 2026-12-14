@@ -1022,8 +1022,7 @@ impl Drop for EncoderService {
 mod tests {
     #[test]
     fn muse_axial_frequencies_match_official_torch_cpu_bytes() {
-        let fixture = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../../../scripts/tests/fixtures/muse-vision-inv-freq.txt"));
+        let fixture = include_str!("../../../../../scripts/tests/fixtures/muse-vision-inv-freq.txt");
         let expected = fixture.lines().map(|line| u32::from_str_radix(line, 16).unwrap()).collect::<Vec<_>>();
         assert_eq!(expected.len(), 24);
         assert_eq!((0..24).map(|i| super::axial_frequency(i, 24).to_bits()).collect::<Vec<_>>(), expected);
@@ -1054,7 +1053,7 @@ mod tests {
         // Cargo's CPU-only gate needs no Python. The script gate additionally
         // executes each real ctypes packer over these same header-only fixtures.
         if let Some(python) = std::env::var_os("CUTEAFD_MEDIA_PARITY_PYTHON") {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+            let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
             let prefix = if family == "mimo_v2" { "visual." } else { "model.visual." };
             let placements: BTreeMap<_, _> = tower.reads.iter().map(|read| (
                 read.metadata.name.strip_prefix(prefix).unwrap(),

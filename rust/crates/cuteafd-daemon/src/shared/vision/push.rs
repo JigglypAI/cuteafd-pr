@@ -371,8 +371,7 @@ pub(crate) mod tests {
         use cuteafd_loader::plan::testing::{write_safetensors, Tensor};
         use serde_json::json;
         let root = tempfile::tempdir().unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/tests/fixtures/mimo-qualified-pro.json"))).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/mimo-qualified-pro.json")).unwrap();
         std::fs::write(root.path().join("config.json"), fixture["target_config"].to_string()).unwrap();
         let tokenizer = root.path().join("audio_tokenizer");
         std::fs::create_dir(&tokenizer).unwrap();

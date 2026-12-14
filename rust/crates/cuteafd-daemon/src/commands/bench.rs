@@ -529,7 +529,7 @@ mod tests {
         }
         assert!(checked.contains(&"minimax_m3") && checked.contains(&"mimo_v2") && checked.contains(&"kimi_k3"), "{checked:?}");
         // Families amend the captured context; replacing it drops every recorded option.
-        let families = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
+        let families = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families");
         let mut stack = vec![families];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {

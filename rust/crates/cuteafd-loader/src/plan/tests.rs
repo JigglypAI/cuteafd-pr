@@ -912,7 +912,7 @@ fn check_concurrency_plan_cell(
 #[test]
 fn release_matrix_current_cells_have_measured_shape_reports() {
     let matrix: Value = serde_json::from_str(include_str!("../../../../../benchmarks/current-matrix.json")).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
     for cell in matrix["cells"].as_array().unwrap() {
         for column in ["5090", "1rtx", "2rtx"] {
             if cell[column]["status"] != "current" { continue; }
@@ -7025,7 +7025,7 @@ fn release_smoke_prefix_working_set_geometry_ceilings() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use crate::serving_capacity::{self as capacity, CacheOptions, GlmfIndexCache, KvPlacement};
     use cuteafd_core::prefix::{HostCacheGeometry, mark_slots_for, mark_slots_with_host};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
     let matrix: Value = serde_json::from_slice(&std::fs::read(root.join("scripts/bench/release-smoke-v3.json"))?)?;
     let hf = std::env::var_os("HF_HOME").context("set HF_HOME to the checkpoint cache")?;
     let hub = std::path::PathBuf::from(hf).join("hub");

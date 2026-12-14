@@ -147,10 +147,7 @@ mod tests {
         let sparks = if nvfp4 { 4 } else { 6 };
         let package = if nvfp4 { "fp8-step5-nvfp4a4" } else { "fp8-step5" };
         let dir = tempfile::tempdir()?;
-        let source: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"
-        )))?;
+        let source: serde_json::Value = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"))?;
         let tensors = source["tensors"]
             .as_object()
             .unwrap()
@@ -175,8 +172,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (config, tensors) = if nvfp4 {
-            let config = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-                "/../cuteafd-loader/src/plan/families/step5/fixtures/official-nvfp4-config.json")))?;
+            let config = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-nvfp4-config.json"))?;
             let mut native = Vec::new();
             for (name, dtype, shape) in tensors {
                 if name.ends_with("weight_scale_inv") { continue; }

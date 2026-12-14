@@ -2681,7 +2681,7 @@ mod tests {
     fn installed_kimi_min_auto_context_matches_serve_and_admitted_pool() -> Result<()> {
         use clap::Parser;
         use cuteafd_loader::placement::planner::Context;
-        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let config = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
             .join("../../../examples/configs/kimi-k3-exl3-k6-min.config");
         let cfg = launch_config(Some(&config))?;
         let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
@@ -6232,8 +6232,8 @@ mod tests {
     #[test]
     fn auto_speculators_equal_the_sanitized_release_configs() {
         use cuteafd_loader::plan::testing::*;
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/fixtures/release-configs");
-        let v41 = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"))).unwrap();
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../../scripts/fixtures/release-configs");
+        let v41 = serde_json::from_str(include_str!("../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json")).unwrap();
         let v4 = serde_json::json!({"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"});
         for (name, config, expected) in [
             ("glm53-exl3", glm5_config(), "dflash2"),

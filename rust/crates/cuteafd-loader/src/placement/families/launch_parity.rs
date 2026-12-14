@@ -57,7 +57,7 @@ fn fixture() -> Vec<Value> {
 
 fn fixture_and_lock() -> (Value, Value) {
     (serde_json::from_str(include_str!("../../../tests/fixtures/glmf_record_programs/programs.json")).unwrap(),
-        serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json"))).unwrap())
+        serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json")).unwrap())
 }
 
 /// The fixture must come from the pinned exporter. Two missing revisions don't match.

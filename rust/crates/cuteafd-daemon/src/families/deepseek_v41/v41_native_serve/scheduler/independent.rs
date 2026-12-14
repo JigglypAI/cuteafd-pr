@@ -791,7 +791,7 @@ mod graph_cycle_contract_tests {
             }
             spans
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families/deepseek_v41");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/deepseek_v41");
         let mut raw = Vec::new();
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {

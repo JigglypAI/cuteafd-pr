@@ -534,7 +534,8 @@ fn production_uses(crates: &Path) -> Result<Vec<(String, String, String, usize)>
 
 #[test]
 fn only_the_entry_points_select_records_and_only_the_listed_calls_select_precision() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let manifest = crate::paths::crate_manifest_dir("cuteafd-core");
+    let crates = manifest.parent().unwrap();
     let found: BTreeSet<_> = production_uses(crates).unwrap().into_iter().collect();
     let expected: BTreeSet<_> = ENTRY_POINTS.iter().chain(&METHODS).chain(&PRECISION_CALLS)
         .map(|(file, function, name, count)| (file.to_string(), function.to_string(), name.to_string(), *count)).collect();

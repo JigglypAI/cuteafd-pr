@@ -1161,10 +1161,7 @@ impl<'a> Exl3Modules<'a> {
             let core_reads_wire = meta.wire_input()?;
             ensure!(!core_reads_wire || format == Exl3InputFormat::Fp8K32,
                 "EXL3 wire-input export requires FP8 K32 expert inputs");
-            let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../third_party/sparkinfer.lock.json"
-            )))?;
+            let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json"))?;
             ensure!(
                 meta.schema == "cuteafd.v41-exl3-aot.v1"
                     && meta.sparkinfer_revision == lock["revision"].as_str().unwrap_or(""),
@@ -2378,8 +2375,7 @@ mod tests {
 
         // Install a complete MCG package tree on disk (both Spark TP6 and RTX TP1),
         // with NO -mul1 package installed.
-        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+        let lock: serde_json::Value = serde_json::from_str(include_str!("../../../../../../../third_party/sparkinfer.lock.json"))?;
         for (sublayout, out_dtype, width) in [("tp6-rank0", "bf16", 384), ("rtx-tp1", "fp32", geometry.intermediate)] {
             for capacity in cuteafd_core::EXL3_CAPACITIES {
                 let dir = lib_dir.join("exl3").join(&mcg_pkg).join(sublayout).join(format!("m{capacity}"));

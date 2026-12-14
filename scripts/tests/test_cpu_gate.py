@@ -1365,7 +1365,8 @@ def test_reused_task_cmake_install_prefix_preserved_and_stale_cache_self_heals(t
         assert not (bld_dir / 'CMakeCache.txt').exists()
         assert not (bld_dir / 'CMakeFiles').exists()
         cfg1 = subprocess.run(
-            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}', f'-DCMAKE_C_COMPILER={env1["CC"]}'],
+            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}',
+             f'-DCMAKE_C_COMPILER={env1["CC"]}', f'-DCMAKE_CXX_COMPILER={env1["CXX"]}'],
             cwd=bld_dir, env=env1, capture_output=True, text=True, check=True,
         )
         assert 'You have changed variables' not in cfg1.stderr
@@ -1373,16 +1374,19 @@ def test_reused_task_cmake_install_prefix_preserved_and_stale_cache_self_heals(t
                        cwd=bld_dir, env=env1, check=True, capture_output=True)
         assert (out_dir / 'lib' / 'librepro.a').is_file()
 
-    # Run 2 (reused task slug, new run_id): CMakeCache.txt matches the stable wrapper, is NOT
+    # Run 2 (reused task slug, new run_id): CMakeCache.txt matches the stable wrapper (including
+    # cmake-rs's unused CMAKE_CXX_COMPILER:UNINITIALIZED entry on a C-only project), is NOT
     # purged, and re-running cmake preserves CMAKE_INSTALL_PREFIX without wiping the cache.
     cache_before = (bld_dir / 'CMakeCache.txt').read_text()
     assert f'CMAKE_INSTALL_PREFIX:PATH={out_dir}' in cache_before
+    assert f'CMAKE_CXX_COMPILER:UNINITIALIZED={env1["CXX"]}' in cache_before
     with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env2, target2, _, _):
         assert target2 == target1
         assert (bld_dir / 'CMakeCache.txt').is_file()
         assert (bld_dir / 'CMakeFiles').is_dir()
         cfg2 = subprocess.run(
-            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}', f'-DCMAKE_C_COMPILER={env2["CC"]}'],
+            [cmake_bin, str(src), f'-DCMAKE_INSTALL_PREFIX={out_dir}',
+             f'-DCMAKE_C_COMPILER={env2["CC"]}', f'-DCMAKE_CXX_COMPILER={env2["CXX"]}'],
             cwd=bld_dir, env=env2, capture_output=True, text=True, check=True,
         )
         assert 'You have changed variables' not in cfg2.stderr
@@ -1390,6 +1394,13 @@ def test_reused_task_cmake_install_prefix_preserved_and_stale_cache_self_heals(t
         subprocess.run([cmake_bin, '--build', '.', '--target', 'install'],
                        cwd=bld_dir, env=env2, check=True, capture_output=True)
         assert (out_dir / 'lib' / 'librepro.a').is_file()
+
+    # Run 3 (after CMake reconfigure turned CMAKE_C_COMPILER into UNINITIALIZED while keeping
+    # CMAKE_C_COMPILER-ADVANCED:INTERNAL=1): steady state stays intact, no false purge.
+    with gate.prepared_rust_target(ROOT, head, ARGS, base_env, 'target-cpu-gate') as (env3, target3, _, _):
+        assert target3 == target1
+        assert (bld_dir / 'CMakeCache.txt').is_file()
+        assert (bld_dir / 'CMakeFiles').is_dir()
 
 
 def test_purge_stale_cmake_caches_handles_managed_transitions_and_plain_mode(tmp_path):
@@ -1548,6 +1559,155 @@ def test_purge_stale_cmake_caches_handles_plain_to_managed_transition(tmp_path):
     # Steady-state C-only managed cache (even with CXX launcher in env) and custom clang+ccache are preserved.
     for kept in (managed_c_only_ok, custom_clang_ccache):
         assert (kept / 'CMakeCache.txt').is_file() and (kept / 'CMakeFiles').is_dir()
+
+
+def test_purge_stale_cmake_caches_preserves_c_only_cache_with_uninitialized_cxx_compiler(tmp_path):
+    """Real turbojpeg-sys #738 shape: cmake-rs writes CMAKE_CXX_COMPILER:UNINITIALIZED on C-only projects."""
+    head = tmp_path / 'head'
+    launcher = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    cc_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cxx_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'c++'
+    cc_old = head / 'compiler-cache-runs' / 'oldrun123456' / 'compiler-cache' / 'bin' / '0000' / 'cc'
+    for path in (launcher, cc_cur, cxx_cur, cc_old):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+
+    target = head / 'target-cpu-gate-kache'
+
+    def seed(crate, text):
+        bld = target / 'debug' / 'build' / crate / 'out' / 'build'
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('x')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    # Exact turbojpeg-sys CMakeCache.txt shape from maxq #15823/#15971: C enabled with launcher,
+    # CXX unused (UNINITIALIZED only, no CXX launcher or language markers).
+    turbojpeg_run1 = seed(
+        'turbojpeg-sys-run1',
+        f'CMAKE_C_COMPILER:STRING={cc_cur}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+        f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_cur}\n',
+    )
+    # Run 2 reconfigure shape: C compiler reverted to UNINITIALIZED, C-ADVANCED marker stays.
+    turbojpeg_run2_ok = seed(
+        'turbojpeg-sys-run2-ok',
+        f'CMAKE_C_COMPILER:UNINITIALIZED={cc_cur}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+        f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_cur}\n',
+    )
+    # Run 2 reconfigure shape where enabled C compiler IS stale -> MUST still purge.
+    turbojpeg_run2_stale_cc = seed(
+        'turbojpeg-sys-run2-stale-cc',
+        f'CMAKE_C_COMPILER:UNINITIALIZED={cc_old}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n',
+    )
+    # Run 2 reconfigure shape where enabled C language lacks launcher -> MUST still purge.
+    turbojpeg_run2_no_launcher = seed(
+        'turbojpeg-sys-run2-no-launcher',
+        f'CMAKE_C_COMPILER:UNINITIALIZED={cc_cur}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n',
+    )
+    # Cargo 1.100 nested build-dir layout: debug/build/<crate>/<hash>/out/build/CMakeCache.txt
+    nested_ok = target / 'debug' / 'build' / 'turbojpeg-sys' / 'abcd1234' / 'out' / 'build'
+    (nested_ok / 'CMakeFiles').mkdir(parents=True)
+    (nested_ok / 'CMakeCache.txt').write_text(
+        f'CMAKE_C_COMPILER:STRING={cc_cur}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+        f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_cur}\n'
+    )
+    nested_stale = target / 'debug' / 'build' / 'turbojpeg-sys' / 'deadbeef' / 'out' / 'build'
+    (nested_stale / 'CMakeFiles').mkdir(parents=True)
+    (nested_stale / 'CMakeCache.txt').write_text(
+        f'CMAKE_C_COMPILER:STRING={cc_old}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+    )
+
+    kache_env = {
+        'PATH': os.environ['PATH'],
+        'CC': str(cc_cur),
+        'CXX': str(cxx_cur),
+        'CMAKE_C_COMPILER_LAUNCHER': str(launcher),
+        'CMAKE_CXX_COMPILER_LAUNCHER': str(launcher),
+    }
+    purged = gate.purge_stale_cmake_caches(target, kache_env)
+    assert set(purged) == {str(turbojpeg_run2_stale_cc), str(turbojpeg_run2_no_launcher), str(nested_stale)}
+    for kept in (turbojpeg_run1, turbojpeg_run2_ok, nested_ok):
+        assert (kept / 'CMakeCache.txt').is_file() and (kept / 'CMakeFiles').is_dir()
+    for stale in (turbojpeg_run2_stale_cc, turbojpeg_run2_no_launcher, nested_stale):
+        assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
+
+
+def test_stable_cargo_linker_keeps_cargo_fresh_across_two_source_checkouts(tmp_path, monkeypatch):
+    """Staging .cargo/link-with-lld.sh keeps CARGO_TARGET_*_LINKER stable and Cargo Fresh across dirA -> dirB (#738)."""
+    import platform as _platform
+    if _platform.system() != 'Linux':
+        pytest.skip('Linux-only linker config')
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path)
+    gate.BUILD_FOLDERS.clear()
+
+    def make_checkout(name):
+        src = tmp_path / name
+        (src / '.cargo').mkdir(parents=True)
+        shutil.copy2(ROOT / '.cargo/config.toml', src / '.cargo/config.toml')
+        shutil.copy2(ROOT / '.cargo/link-with-lld.sh', src / '.cargo/link-with-lld.sh')
+        (src / 'rust/src').mkdir(parents=True)
+        (src / 'rust/Cargo.toml').write_text('[package]\nname = "mini_fresh"\nversion = "0.1.0"\nedition = "2021"\n')
+        (src / 'rust/src/lib.rs').write_text('pub fn answer() -> i32 { 42 }\n#[test] fn ok() { assert_eq!(answer(), 42); }\n')
+        return src
+
+    gen1 = make_checkout('j15823')
+    gen2 = make_checkout('j15971')
+    head = tmp_path / 'task' / 'head'
+    base_env, _ = gate.scrub_compiler_cache_env(os.environ)
+    base_env.update(CUTEAFD_BUILD_CACHES='off', CUTEAFD_BUILD_ROOT=str(tmp_path.resolve()))
+    triple = gate._rustc_host_triple(base_env)
+    assert triple
+    linker_var = gate._cargo_target_linker_env_var(triple)
+
+    with gate.prepared_rust_target(gen1, head, ARGS, base_env, 'target-cpu-gate') as (env1, target1, _, _):
+        assert linker_var in env1
+        staged = Path(env1[linker_var])
+        assert staged == (head / 'compiler-cache-wrappers' / 'link-with-lld.sh').resolve()
+        assert staged.is_file() and os.access(staged, os.X_OK)
+        mtime1 = staged.stat().st_mtime_ns
+        run1 = subprocess.run(
+            ['cargo', 'test', '--no-run', '-v'],
+            cwd=gen1 / 'rust', env={**env1, 'CARGO_TARGET_DIR': str(target1)},
+            capture_output=True, text=True, check=True,
+        )
+        assert f'linker={staged}' in run1.stderr
+
+    # Delete gen1 as remote sync GC would between jobs, then build gen2 against the same target dir.
+    shutil.rmtree(gen1)
+    with gate.prepared_rust_target(gen2, head, ARGS, base_env, 'target-cpu-gate') as (env2, target2, _, _):
+        assert target2 == target1
+        assert env2[linker_var] == env1[linker_var]
+        assert Path(env2[linker_var]).stat().st_mtime_ns == mtime1
+        run2 = subprocess.run(
+            ['cargo', 'test', '--no-run', '-v'],
+            cwd=gen2 / 'rust', env={**env2, 'CARGO_TARGET_DIR': str(target2),
+                                    'CARGO_LOG': 'cargo::core::compiler::fingerprint=info'},
+            capture_output=True, text=True, check=True,
+        )
+        assert 'Fresh mini_fresh' in run2.stderr
+        assert 'Dirty mini_fresh' not in run2.stderr
+        assert 'Compiling mini_fresh' not in run2.stderr
+
+    # Symlinked wrapper_root is refused fail-soft without writing through the symlink.
+    outside = tmp_path / 'outside'
+    outside.mkdir(mode=0o700)
+    bad_wrappers = tmp_path / 'bad-wrappers'
+    bad_wrappers.symlink_to(outside)
+    fallback = gate.stable_cargo_linker_env(gen2, bad_wrappers, base_env)
+    assert linker_var not in fallback
+    assert list(outside.iterdir()) == []
 
 
 def test_purge_stale_cmake_caches_skips_symlinks_at_every_level(tmp_path):
@@ -1914,7 +2074,7 @@ def test_merge_installed_planners_are_unique_in_input_tests_and_match_programs_e
             ['missing-programs-manifest']
 
 
-@pytest.mark.parametrize('cpus,mem_gib,cap', [(64, 183, 21), (24, 94, 8), (24, 30, 5), (2, 4, 1)])
+@pytest.mark.parametrize('cpus,mem_gib,cap', [(64, 183, 21), (24, 94, 4), (24, 18, 3), (2, 4, 1)])
 def test_host_test_capacity_derives_from_cores_and_memory(monkeypatch, cpus, mem_gib, cap):
     monkeypatch.delenv('CUTEAFD_TEST_THREAD_CAP', raising=False)
     monkeypatch.setattr(gate.os, 'cpu_count', lambda: cpus)
@@ -1931,14 +2091,50 @@ def test_default_budget_and_suite_split_respect_the_host_cap(monkeypatch):
     monkeypatch.setattr(gate.os, 'cpu_count', lambda: 24)
     pages = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': 94 * (1 << 30) // 4096}
     monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages[name])
-    assert gate.default_test_jobs() == 12  # min(24 // 2, 2 * 8)
-    # The #581 shape: cargo alone at --jobs 20 on maxq runs 8 test threads, not 20.
-    assert gate.suite_jobs(20, False, gate.host_test_capacity()) == (8, 8, 0, False)
-    assert gate.suite_jobs(16, True, gate.host_test_capacity()) == (8, 8, 0, False)
-    assert gate.suite_jobs(16, True, 21) == (8, 8, 0, False)  # raptor's usual --jobs 16 is unchanged
+    assert gate.host_test_capacity() == 4
+    assert gate.default_test_jobs() == 8  # min(24 // 2, 2 * 4)
+    # On <= 24-vCPU maxq, per-suite cap stays <= 4 even if --jobs 20 or --jobs 16 is passed (#581, #738).
+    assert gate.suite_jobs(20, False, gate.host_test_capacity()) == (4, 4, 0, False)
+    assert gate.suite_jobs(16, True, gate.host_test_capacity()) == (4, 4, 0, False)
+    assert gate.suite_jobs(gate.default_test_jobs(), True, gate.host_test_capacity(), run_mcq=True, run_scripts=True) == (4, 3, 1, True)
+    # 64-vCPU raptor keeps full throughput.
+    assert gate.suite_jobs(16, True, 21) == (8, 8, 0, False)
     assert gate.suite_jobs(5, True, 21) == (2, 3, 0, False)
     monkeypatch.setenv('CUTEAFD_TEST_JOBS', '6')
     assert gate.default_test_jobs() == 6
+
+
+def test_host_build_jobs_cap_and_maxq_build_capacity(monkeypatch):
+    """Phase A CARGO_BUILD_JOBS is host-CPU-capped and peerswarm.toml limits maxq-build to 2 slots (#738)."""
+    import tomllib
+
+    for cpus, expected_build_cap in ((64, 16), (48, 12), (24, 8), (12, 4), (2, 1)):
+        monkeypatch.setattr(gate.os, 'cpu_count', lambda c=cpus: c)
+        assert gate.host_build_jobs_cap() == expected_build_cap
+
+    # On 24-vCPU maxq, omitted cargo_jobs/cargo_build_jobs never falls back to hardcoded 16.
+    monkeypatch.setattr(gate.os, 'cpu_count', lambda: 24)
+    pages = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': 94 * (1 << 30) // 4096}
+    monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages[name])
+    monkeypatch.delenv('CUTEAFD_TEST_THREAD_CAP', raising=False)
+    bare = SimpleNamespace()
+    assert gate._resolve_cargo_build_jobs(bare) == 8
+    assert gate._resolve_cargo_test_threads(bare) == 4
+    assert gate._resolve_cargo_build_jobs(SimpleNamespace(cargo_build_jobs=16)) == 8
+    assert gate._resolve_cargo_build_jobs(SimpleNamespace(cargo_build_jobs=4)) == 4
+
+    # On 64-vCPU raptor, Phase A keeps 16 cargo build jobs.
+    monkeypatch.setattr(gate.os, 'cpu_count', lambda: 64)
+    pages_raptor = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': 183 * (1 << 30) // 4096}
+    monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages_raptor[name])
+    assert gate._resolve_cargo_build_jobs(bare) == 16
+    assert gate._resolve_cargo_test_threads(bare) == 21
+
+    # peerswarm.toml keeps maxq-build capacity at 2 (with <= 8 default_build_jobs).
+    ps_cfg = tomllib.loads((ROOT / 'peerswarm.toml').read_text(encoding='utf-8'))
+    maxq_build = ps_cfg['resources']['definitions']['maxq-build']
+    assert maxq_build['capacity'] == 2
+    assert maxq_build['default_build_jobs'] <= 8
 
 
 def test_suite_jobs_accounts_for_mcq_within_total_budget_and_serializes_when_tight(tmp_path, monkeypatch):

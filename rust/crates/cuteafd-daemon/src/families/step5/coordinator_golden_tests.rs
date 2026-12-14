@@ -58,7 +58,7 @@ pub(crate) fn digest(library: &NativeLibrary, buffer: cuteafd_ffi::CuteafdDevice
 
 pub(crate) fn path() -> std::path::PathBuf {
     std::env::var_os("CUTEAFD_STEP5_GOLDEN").map(std::path::PathBuf::from).unwrap_or_else(||
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families/step5/coordinator_golden.json"))
+        cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/families/step5/coordinator_golden.json"))
 }
 
 pub(crate) fn check(actual: &Digests, subset: bool) -> Result<()> {

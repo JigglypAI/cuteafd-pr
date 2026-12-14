@@ -978,7 +978,7 @@ const MIB: u64 = 1 << 20;
 /// module owner and cannot be reproduced by a current launch.
 #[test]
 fn planner_equals_runtime_deepseek_v4_measured() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shared/placement_fixtures");
+    let dir = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("src/shared/placement_fixtures");
     let inputs = cuteafd_loader::plan::inputs::v4_placement_inputs().unwrap();
     let mut checked = 0;
     let mut failures = Vec::new();

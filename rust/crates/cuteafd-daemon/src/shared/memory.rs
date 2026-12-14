@@ -500,7 +500,7 @@ impl Drop for LoadStream<'_> {
 pub(crate) fn cpu_stream_fixture() -> Result<(tempfile::TempDir, cuteafd_ffi::native_library_lifetime_fixture::Fixture)> {
     use anyhow::Context;
     let root = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repo = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon").join("../../..");
     let status = std::process::Command::new("python3")
         .arg(repo.join("scripts/build/assert-build-filesystem.py"))
         .arg(&root)

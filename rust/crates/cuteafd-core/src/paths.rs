@@ -94,14 +94,92 @@ pub fn builds_root_with(start: &Path, env_get: impl Fn(&str) -> Option<OsString>
     cache_root_with(start, env_get).map(|cache| cache.join("builds"))
 }
 
+fn default_start_dir() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR").filter(|value| !value.is_empty()) {
+        candidates.push(PathBuf::from(dir));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.to_path_buf());
+        }
+    }
+    for candidate in &candidates {
+        if resolve_existing(candidate).ancestors().any(|probe| probe.join("peerswarm.toml").is_file()) {
+            return candidate.clone();
+        }
+    }
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Resolve the repository root containing `rust/Cargo.toml` from `start` without baking a
+/// compile-time `CARGO_MANIFEST_DIR` path into compiled artifacts (which busts Cargo
+/// fingerprints and kache cache keys across worktrees and remote staging paths; #738).
+pub fn repo_root_from(start: &Path) -> Option<PathBuf> {
+    resolve_existing(start)
+        .ancestors()
+        .find(|probe| probe.join("rust/Cargo.toml").is_file() && probe.join("rust/crates").is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Resolve a workspace crate's manifest directory (`<repo>/rust/crates/<crate_name>`) at runtime.
+pub fn crate_manifest_dir_with(
+    crate_name: &str,
+    manifest_env: Option<&OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(dir) = manifest_env.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(dir);
+        if path.file_name().is_some_and(|name| name == crate_name) && path.join("Cargo.toml").is_file() {
+            return path;
+        }
+        candidates.push(path);
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.to_path_buf());
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.to_path_buf());
+    }
+    for start in &candidates {
+        if let Some(root) = repo_root_from(start) {
+            let candidate = root.join("rust/crates").join(crate_name);
+            if candidate.join("Cargo.toml").is_file() {
+                return candidate;
+            }
+        }
+    }
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Resolve a workspace crate's manifest directory at runtime using `CARGO_MANIFEST_DIR`
+/// (set by `cargo test` and `cargo-nextest`), `current_dir`, or `current_exe`.
+pub fn crate_manifest_dir(crate_name: &str) -> PathBuf {
+    let manifest_env = std::env::var_os("CARGO_MANIFEST_DIR");
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    crate_manifest_dir_with(crate_name, manifest_env.as_deref(), cwd.as_deref(), exe_dir.as_deref())
+}
+
+/// Resolve the repository root at runtime without baking `CARGO_MANIFEST_DIR` at compile time.
+pub fn repo_root() -> PathBuf {
+    let manifest = crate_manifest_dir("cuteafd-core");
+    repo_root_from(&manifest).unwrap_or_else(|| manifest.join("../../.."))
+}
+
 /// Canonical ephemeral cache root for this checkout and process environment.
 pub fn cache_root() -> Option<PathBuf> {
-    cache_root_with(Path::new(env!("CARGO_MANIFEST_DIR")), |key| std::env::var_os(key))
+    cache_root_with(&default_start_dir(), |key| std::env::var_os(key))
 }
 
 /// Canonical builds root for this checkout and process environment.
 pub fn builds_root() -> Option<PathBuf> {
-    builds_root_with(Path::new(env!("CARGO_MANIFEST_DIR")), |key| std::env::var_os(key))
+    builds_root_with(&default_start_dir(), |key| std::env::var_os(key))
 }
 
 const UNSAFE_BUILD_FSTYPES: &[&[u8]] = &[b"ntfs", b"ntfs3", b"fuseblk", b"fuse.ntfs", b"fuse.ntfs-3g"];
@@ -240,7 +318,7 @@ pub fn allowed_build_roots_with(
 /// `assert_safe_build_filesystem` (e.g. `/mnt/scratch`, NTFS, read-only) is excluded.
 pub fn allowed_build_roots() -> Vec<PathBuf> {
     allowed_build_roots_with(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &default_start_dir(),
         |key| std::env::var_os(key),
         assert_safe_build_filesystem,
     )
@@ -443,5 +521,38 @@ mod tests {
         );
         assert!(!roots.contains(&unsafe_canon), "unsafe NTFS override must be excluded: {roots:?}");
         assert!(roots.is_empty(), "no fallback root may replace the refused override: {roots:?}");
+    }
+
+    #[test]
+    fn crate_manifest_dir_resolves_same_crate_sibling_crate_and_fallback_without_compile_time_env() {
+        let tmp = TestDir::new("manifest-dir");
+        let repo = tmp.path().join("repo");
+        let core_dir = repo.join("rust/crates/cuteafd-core");
+        let loader_dir = repo.join("rust/crates/cuteafd-loader");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&loader_dir).unwrap();
+        std::fs::write(repo.join("rust/Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(core_dir.join("Cargo.toml"), "[package]\nname = \"cuteafd-core\"\n").unwrap();
+        std::fs::write(loader_dir.join("Cargo.toml"), "[package]\nname = \"cuteafd-loader\"\n").unwrap();
+
+        let repo_canon = repo.canonicalize().unwrap();
+        // 1. Direct match when runtime CARGO_MANIFEST_DIR matches the requested crate.
+        assert_eq!(
+            crate_manifest_dir_with("cuteafd-loader", Some(loader_dir.as_os_str()), None, None),
+            loader_dir
+        );
+        // 2. Sibling crate resolution when a daemon/core test invokes a cuteafd-loader helper.
+        assert_eq!(
+            crate_manifest_dir_with("cuteafd-loader", Some(core_dir.as_os_str()), None, None),
+            repo_canon.join("rust/crates/cuteafd-loader")
+        );
+        // 3. Fallback via cwd when CARGO_MANIFEST_DIR is unset (e.g. direct binary invocation).
+        assert_eq!(
+            crate_manifest_dir_with("cuteafd-core", None, Some(&repo.join("rust")), None),
+            repo_canon.join("rust/crates/cuteafd-core")
+        );
+        // 4. Live workspace check: crate_manifest_dir resolves real crates in this checkout.
+        assert!(crate_manifest_dir("cuteafd-core").join("Cargo.toml").is_file());
+        assert!(repo_root().join("rust/Cargo.toml").is_file());
     }
 }

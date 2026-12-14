@@ -143,13 +143,12 @@ pub fn validate_placement_inputs(manifest: &std::path::Path) -> anyhow::Result<P
         let root = share.parent().context("placement publication root")?;
         let metadata: Value = serde_json::from_slice(&fs::read(root.join("INPUTS.json"))
             .with_context(|| format!("missing placement provenance {}", root.join("INPUTS.json").display()))?)?;
-        let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../../../third_party/sparkinfer.lock.json")))?;
+        let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json"))?;
         anyhow::ensure!(metadata["schema"] == 1 && metadata["engine_commit"].as_str().is_some_and(|sha| sha.len() == 40),
             "invalid placement input provenance");
         anyhow::ensure!(metadata["sparkinfer_revision"] == lock["revision"]
             && metadata["source_tree_sha256"] == lock["source_tree_sha256"], "stale placement inputs: fork pin mismatch");
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
         validate_sources(&metadata, &source, "all", "stale placement inputs")?;
         let exports = metadata["exports"].as_array().context("missing placement worker provenance")?;
         anyhow::ensure!(!exports.is_empty() && exports.iter().all(|export|
@@ -184,15 +183,14 @@ fn validate_v4_placement_inputs(root: &std::path::Path) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
     let metadata: Value = serde_json::from_slice(&fs::read(root.join("INPUTS.json"))
         .with_context(|| format!("missing live V4 inputs at {}; regenerate with scripts/build/compare-sm-exports.py --v4-placement-inputs", root.display()))?)?;
-    let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json")))?;
+    let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json"))?;
     anyhow::ensure!(metadata["schema"] == 1 && metadata["engine_commit"].as_str().is_some_and(|s| s.len() == 40),
         "invalid V4 input provenance");
     anyhow::ensure!(metadata["sparkinfer_revision"] == lock["revision"]
         && metadata["source_tree_sha256"] == lock["source_tree_sha256"],
         "stale V4 placement inputs: exported fork {} differs from tree {}; regenerate inputs",
         metadata["sparkinfer_revision"], lock["revision"]);
-    validate_v4_placement_sources(&metadata, &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))?;
+    validate_v4_placement_sources(&metadata, &cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../.."))?;
     let exports = metadata["exports"].as_array().ok_or_else(|| anyhow::anyhow!("missing V4 worker provenance"))?;
     anyhow::ensure!(exports.len() == 3 && exports.iter().all(|export|
         export["sparkinfer_revision"] == lock["revision"]
@@ -246,9 +244,8 @@ fn validate_v4_native_experts(manifest: &str, document: &Value) -> anyhow::Resul
 #[cfg(test)]
 pub(crate) fn write_test_publication(root: &std::path::Path, files: &[(&str, &[u8])]) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
-    let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"))).unwrap();
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json")).unwrap();
+    let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
     let mut checksums = serde_json::Map::new();
     for (name, bytes) in files {
         let path = root.join(name);
@@ -365,7 +362,7 @@ mod tests {
 
     #[test]
     fn checked_in_placement_sources_hash_on_this_checkout() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
         for kind in ["all", "v4"] {
             let compiled = compiled_source_hashes(&root, kind).unwrap();
             assert!(compiled.get("scripts/build/placement-jobs.json").is_some());
@@ -386,9 +383,8 @@ mod tests {
         assert!(format!("{:#}", validate_placement_inputs(&manifest).unwrap_err()).contains("PROGRAMS.json missing"));
         fs::write(&manifest, r#"{"programs":[]}"#).unwrap();
         assert!(format!("{:#}", validate_placement_inputs(&manifest).unwrap_err()).contains("missing placement provenance"));
-        let lock: Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/../../../third_party/sparkinfer.lock.json"))).unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json")).unwrap();
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
         let valid = json!({"schema": 1, "engine_commit": "a".repeat(40),
             "sparkinfer_revision": lock["revision"], "source_tree_sha256": lock["source_tree_sha256"],
             "engine_sources_sha256": compiled_source_hashes(&root, "all").unwrap(),
