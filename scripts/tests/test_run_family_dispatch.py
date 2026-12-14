@@ -65,7 +65,7 @@ def _namespace(tmp_path: Path) -> Path:
 
 
 def _run(repo: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "HF_HOME": str(hf)}
+    env = {**os.environ, "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(repo / "empty-namespace")}
     return subprocess.run(["bash", str(repo / "run.sh"), *args], cwd=repo, env=env,
                           capture_output=True, text=True, timeout=60)
 
@@ -136,7 +136,8 @@ def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subpr
         # It records the call and prints nothing, so the container would look like it's gone.
         (tools / name).write_text(f'#!{shutil.which("bash")}\necho "{name} $*" >> {shlex.quote(str(calls))}\n')
         (tools / name).chmod(0o755)
-    env = {"HOME": str(own), "HF_HOME": str(hf), "LANG": "C.UTF-8", "PATH": str(tools)}
+    env = {"HOME": str(own), "HF_HOME": str(hf), "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "empty-namespace"),
+           "LANG": "C.UTF-8", "PATH": str(tools)}
     _check_launch(env, tmp_path)
     before = _files(own, folders=True), _files(outside, folders=True)
     result = subprocess.run([shutil.which("bash"), str(ROOT / "scripts/launch/run-family.sh"), *args],
@@ -589,7 +590,10 @@ def test_nest_availability_hung_mount_cannot_hang_the_launcher(tmp_path, monkeyp
     assert len(found) == 1 and "did not answer in time" in found[0]
 
 
-def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
+def test_glm_flash_config_goes_to_run_family(tmp_path: Path, monkeypatch) -> None:
+    # An inherited namespace with a hub would take precedence over the fixture's HF_HOME.
+    (tmp_path / "outside/hf-home").mkdir(parents=True)
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "outside"))
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
                                            "layer_types": ["linear_attention"] * 45,
@@ -874,8 +878,9 @@ def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
     """A launch deletes and replaces files in some of its folders. After following links, each one must be
     inside `folder`, the test's own folder."""
     places = {name: value for name, value in env.items() if FOLDER_SETTING.fullmatch(name) and value}
-    if env.get("CUTEAFD_NAMESPACE_ROOT"):
-        places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
+    if not env.get("CUTEAFD_NAMESPACE_ROOT"):
+        raise ValueError("a launch without a namespace would probe the host's SparkNest")
+    places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
     # The checkout's peerswarm.sh can use PEERSWARM_CACHES. A copied launcher doesn't have that file.
     cache = env.get("CUTEAFD_CACHE_ROOT") or env.get("PEERSWARM_CACHES") or os.path.join(env["HOME"], LAUNCH_CACHE)
     for name in ("builds", "run-config", "wip-run", "wip-slots"):
@@ -913,7 +918,9 @@ def _launch_environment(folder: Path, settings: dict[str, str]) -> _LaunchEnviro
     from launcher_sandbox import FAKE_GPU_UUIDS
     temporary, inputs = folder / "launch-tmp", folder / "launch-inputs"
     folders = {"CUTEAFD_FUSE_SYSFS_ROOT": inputs / "fuse", "CUTEAFD_GPU_POWERD_DIR": inputs / "gpu-powerd",
-               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run"}
+               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run",
+               # No hf-home here, so the launcher uses the fixture hub unless a test selects its own namespace.
+               "CUTEAFD_NAMESPACE_ROOT": inputs / "empty-namespace"}
     for place in (temporary, *folders.values()):
         place.mkdir(parents=True, exist_ok=True)
     spec = inputs / "nvidia.yaml"
@@ -1161,9 +1168,11 @@ def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch
     assert not taken, f"the launch took settings it doesn't need: {taken}"
     assert sorted(set(env) - LAUNCH_SETTINGS) == [
         "CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
-        "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE",
-        "STUB_MADE_UP", "TMPDIR"]
-    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"):
+        "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH",
+        "PYTHONDONTWRITEBYTECODE", "STUB_MADE_UP", "TMPDIR"]
+    assert not (Path(env["CUTEAFD_NAMESPACE_ROOT"]) / "hf-home").exists()
+    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
+                 "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_SPARKNEST_RUN_DIR"):
         assert Path(env[name]).is_relative_to(tmp_path), f"{name} isn't the test's own"
 
 
@@ -3869,6 +3878,28 @@ def test_ergo_missing_default_drafter_refuses_before_launch(tmp_path, keys):
 
 def _qwen4_moe_config() -> dict:
     return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_family_hub_probes_use_only_fixture_paths(tmp_path: Path, monkeypatch, selected: bool) -> None:
+    (tmp_path / "outside/hf-home").mkdir(parents=True)
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "outside"))
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    # Trap the first namespace lookup even on hosts without a mounted SparkNest,
+    # where a leaked probe could otherwise still produce the expected site bind.
+    guard = tmp_path / "readlink"
+    guard.write_text("#!/usr/bin/env bash\n"
+                     f'[[ "${{@: -1}}" != /mnt/sparknest && "${{@: -1}}" != {shlex.quote(str(tmp_path / "outside"))} ]] || exit 1\n'
+                     f'exec {shlex.quote(shutil.which("readlink"))} "$@"\n')
+    guard.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    settings = {"CUTEAFD_NAMESPACE_ROOT": str(_namespace(launch))} if selected else {}
+    result = _family_launch_result(launch, GLMF_CONFIG, "test/glmf", _GLMF_SPARKS.format(1),
+                                   extra_env=settings)
+    assert result.returncode == 0, result.stderr
+    mount = launch / "sparknest" if selected else launch / "hf/hub"
+    assert f"{mount}:{mount}:ro" in result.stderr
 
 
 def test_v41_reuses_the_bounded_snapshot_resolution(tmp_path: Path) -> None:
