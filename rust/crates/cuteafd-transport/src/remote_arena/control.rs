@@ -2016,8 +2016,9 @@ struct LandingGuard<'a, L: ReplyRefLanding + ?Sized> {
 impl<L: ReplyRefLanding + ?Sized> Drop for LandingGuard<'_, L> {
     fn drop(&mut self) {
         if !self.quiescent {
-            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
+            // First, so that a panicking log subscriber cannot skip it.
             self.landing.quarantine();
+            tracing::error!("reply-ref READ quiescence unproven; retaining the landing table, its MR and context");
         }
     }
 }
