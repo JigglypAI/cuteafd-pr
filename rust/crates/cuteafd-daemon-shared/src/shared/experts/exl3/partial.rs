@@ -5,7 +5,7 @@
 //! `svh`, as the sum's own helper) into the region its row descriptor names.
 //!
 //! - **Muse**: 6-pointer `expert_partial_{bf16,nvfp4,fp8}` consuming FP16 FC2.
-//! - **Ergo Spark grouped**: 7-pointer fail-closed `ergo_exl3_rot_partial_{bf16,nvfp4,fp8,i8}`
+//! - **Ergo Spark grouped**: checked rotated partials (seven pointers, eight for i6 with mean)
 //!   consuming rotated BF16 FC2, with a stream-ordered device `u32` `nonfinite_flag`
 //!   reset before each unit and stream-ordered D2H readback into a per-FIFO-slot
 //!   pinned host status word checked strictly after the unit's GPU fence completes
@@ -52,6 +52,8 @@ enum Mode<'a> {
     },
     ErgoChecked {
         program: Exl3RotPartial<'a>,
+        /// Borrowed subviews of the one device table, indexed by resident layer.
+        directions: Option<Vec<(usize, CuteafdDeviceBuffer)>>,
         reply: crate::shared::experts::exl3::ergo::Reply,
         /// Per-FIFO-slot pinned row-map staging (`buffered_units * 3 * capacity * 4` bytes).
         staging: crate::shared::memory::HostAllocation<'a>,
@@ -127,7 +129,7 @@ impl<'a> PartialEpilogue<'a> {
         })
     }
 
-    /// Resolve the 7-pointer checked rotated Ergo partial epilogue for this
+    /// Resolve the checked rotated Ergo partial epilogue for this
     /// phase (`reply`), allocating exact named device and per-FIFO-slot pinned
     /// status owners matching [`ErgoPartialOwners`].
     pub fn load_ergo(
@@ -136,13 +138,22 @@ impl<'a> PartialEpilogue<'a> {
         capacity: usize,
         buffered_units: usize,
         reply: crate::shared::experts::exl3::ergo::Reply,
+        table: Option<&super::reply_ref::DirectionTable<'a>>,
     ) -> Result<Self> {
         let owners = ErgoPartialOwners::new(
             u32::try_from(capacity).context("Ergo partial capacity overflow")?,
             u8::try_from(buffered_units).context("Ergo partial buffered_units overflow")?,
         )?;
         let format = reply.native_format()?;
-        let program = Exl3RotPartial::load(programs, format)?;
+        let directions = if reply.reference() {
+            let table = table.context("referenced grouped replies need this rank's direction table")?;
+            Some(table.layers.iter().enumerate().map(|(i, &layer)| {
+                Ok((layer, table.layer(i)?))
+            }).collect::<Result<Vec<_>>>()?)
+        } else {
+            None
+        };
+        let program = Exl3RotPartial::load(programs, format, reply.reference())?;
         ensure!(
             capacity <= program.max_region_rows(),
             "Ergo checked partial capacity {capacity} exceeds compiled max_region_rows {}",
@@ -188,6 +199,7 @@ impl<'a> PartialEpilogue<'a> {
         Ok(Self {
             mode: Mode::ErgoChecked {
                 program,
+                directions,
                 reply,
                 staging,
                 nonfinite_flags,
@@ -201,6 +213,14 @@ impl<'a> PartialEpilogue<'a> {
             library,
             identity: false,
         })
+    }
+
+    pub(crate) fn validate_layers(&self, resident: &[usize]) -> Result<()> {
+        if let Mode::ErgoChecked { directions: Some(table), .. } = &self.mode {
+            ensure!(table.iter().map(|(layer, _)| layer).eq(resident),
+                "grouped reply direction layers differ from the resident layers");
+        }
+        Ok(())
     }
 
     /// FIFO slots this epilogue owns (per-slot row-map staging, and for a
@@ -251,14 +271,6 @@ impl<'a> PartialEpilogue<'a> {
         fc2_dtype: PartialFc2Dtype,
     ) -> Result<()> {
         ensure!(
-            !partial_reference,
-            "partial-reply epilogue refuses partial-reference requests (EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE)"
-        );
-        ensure!(
-            plan.wide != PartialWire::I6,
-            "partial-reply epilogue refuses unsupported i6 wire format"
-        );
-        ensure!(
             rows > 0 && rows <= self.capacity && plan.regions.len() == rows,
             "partial-reply plan of {} regions for {rows} rows (capacity {})",
             plan.regions.len(),
@@ -270,6 +282,10 @@ impl<'a> PartialEpilogue<'a> {
         );
         match &self.mode {
             Mode::Muse { .. } => {
+                ensure!(
+                    !partial_reference,
+                    "Muse partial-reply epilogue refuses partial-reference requests (EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE)"
+                );
                 ensure!(
                     fc2_dtype == PartialFc2Dtype::Fp16,
                     "Muse 6-pointer partial epilogue requires FP16 rotated FC2"
@@ -285,7 +301,8 @@ impl<'a> PartialEpilogue<'a> {
                     fc2_dtype == PartialFc2Dtype::Bf16,
                     "Ergo checked rotated partial epilogue requires BF16 rotated FC2"
                 );
-                reply.validate_wire(plan, rows)?;
+                // The phase-bound format and reference, the flag checked both ways.
+                reply.validate_wire(plan, rows, partial_reference)?;
                 let maps = row_maps(plan);
                 let mut total = 0usize;
                 for map in &maps {
@@ -328,7 +345,7 @@ impl<'a> PartialEpilogue<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_slot(0, plan, rows, topk, width, false, sources, ids, out, stream) }
+        unsafe { self.launch_slot(0, 0, plan, rows, topk, width, false, sources, ids, out, stream) }
     }
 
     /// Write `plan`'s regions of `rows` rows into `out` (the reply payload) for
@@ -344,6 +361,7 @@ impl<'a> PartialEpilogue<'a> {
     pub unsafe fn launch_slot(
         &mut self,
         slot: usize,
+        layer: usize,
         plan: &PartialReplyPlan,
         rows: usize,
         topk: usize,
@@ -355,7 +373,7 @@ impl<'a> PartialEpilogue<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         // SAFETY: forwarded caller contract; the unit's rows are the whole source.
-        unsafe { self.launch_rows(slot, plan, rows, 0, rows, topk, width, partial_reference, sources, ids, out, stream) }
+        unsafe { self.launch_rows(slot, layer, plan, rows, 0, rows, topk, width, partial_reference, sources, ids, out, stream) }
     }
 
     /// One member of a merged wave: its `rows` rows are wave rows
@@ -383,13 +401,14 @@ impl<'a> PartialEpilogue<'a> {
     ) -> Result<()> {
         ensure!(self.merges_waves(), "this partial epilogue never runs merged waves");
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_rows(slot, plan, rows, first, source_rows, topk, width, false, sources, ids, out, stream) }
+        unsafe { self.launch_rows(slot, 0, plan, rows, first, source_rows, topk, width, false, sources, ids, out, stream) }
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_rows(
         &mut self,
         slot: usize,
+        layer: usize,
         plan: &PartialReplyPlan,
         rows: usize,
         first: usize,
@@ -407,7 +426,7 @@ impl<'a> PartialEpilogue<'a> {
             && u32::try_from(source_rows).is_ok(),
             "partial-reply member rows {first}+{rows} exceed the {source_rows}-row source");
         ensure!(first == 0 || self.merges_waves(), "checked partial epilogues run whole units only");
-        let layout = plan.layout(topk, width)?;
+        let layout = plan.layout_with(topk, width, partial_reference)?;
         ensure!(
             out.bytes >= layout.total,
             "partial-reply slot of {} bytes under the {}-byte payload",
@@ -474,6 +493,7 @@ impl<'a> PartialEpilogue<'a> {
             }
             Mode::ErgoChecked {
                 program,
+                directions,
                 staging,
                 nonfinite_flags,
                 nonfinite_zero,
@@ -495,6 +515,8 @@ impl<'a> PartialEpilogue<'a> {
                     !slot_pending[slot],
                     "Ergo checked partial FIFO slot {slot} already has an unchecked pending unit"
                 );
+                let q = directions.as_ref().map(|table| table.get(layer).map(|(_, q)| *q)
+                    .context("missing grouped direction layer")).transpose()?;
                 let slot_map_base = slot * 3 * capacity * 4;
                 if !identity {
                     let staged = staging.bytes_mut();
@@ -547,9 +569,10 @@ impl<'a> PartialEpilogue<'a> {
                         expert_map: sources.expert_map,
                         row_map: map_buffer,
                         out: region,
+                        q,
                         nonfinite_flag: flag_dev_slot,
                     };
-                    // SAFETY: Exl3RotPartial::launch validates all 7 operands, alignment, device, and disjointness.
+                    // SAFETY: Exl3RotPartial::launch validates all operands, alignment, device, and disjointness.
                     unsafe { program.launch(&batch, stream)?; }
                 }
                 let host_status_slot = CuteafdHostBuffer {
@@ -729,7 +752,7 @@ mod tests {
         // Rows outside the wave, an unowned slot and a referenced request are refused.
         for (slot, first, reference) in [(0, 5, false), (2, 0, false), (0, 0, true)] {
             // SAFETY: refused before any copy or launch.
-            let refused = unsafe { epilogue.launch_rows(slot, &plans[0], 4, first, rows, topk, width, reference,
+            let refused = unsafe { epilogue.launch_rows(slot, 0, &plans[0], 4, first, rows, topk, width, reference,
                 sources, ids.buffer, outs[0].buffer, stream) };
             assert!(refused.is_err(), "slot {slot} first {first} reference {reference}");
         }
@@ -748,10 +771,18 @@ mod tests {
     }
 
     #[test]
-    fn ergo_checked_epilogue_prevalidates_wire_refuses_i6_and_ref_and_fails_closed_per_slot() -> Result<()> {
+    fn ergo_checked_epilogue_prevalidates_wire_and_fails_closed_per_slot() -> Result<()> {
+        for format in [PartialFormat::I8, PartialFormat::I6] {
+            check_ergo_epilogue(format, false)?;
+        }
+        check_ergo_epilogue(PartialFormat::I6, true)
+    }
+
+    fn check_ergo_epilogue(format: PartialFormat, reference: bool) -> Result<()> {
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat};
         use cuteafd_ffi::ergo::{Exl3RotPartial, PartialFormat, EXPERTS, HIDDEN, TOPK};
-        use cuteafd_loader::families::ergo::{replies::ErgoPartialPolicy, NativeSparkFormat};
+        use cuteafd_core::spark_reply::SparkReplyTransform;
+        use cuteafd_loader::families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat};
 
         let make_entry = |format: PartialFormat, max_region_rows: usize| {
             let out_dtype = if format == PartialFormat::Bf16 { "bfloat16" } else { "uint8" };
@@ -799,7 +830,16 @@ mod tests {
         fixture.configure_device_flags(&library, 0)?;
         fixture.immediate_copies(&library)?;
         library.cuda_set_device(0)?;
-        let entries: Vec<_> = PartialFormat::ALL.into_iter().map(|f| make_entry(f, 64)).collect();
+        let mut entries: Vec<_> = PartialFormat::ALL.into_iter().chain([PartialFormat::I6]).map(|f| make_entry(f, 64)).collect();
+        let mut mean = make_entry(PartialFormat::I6, 64);
+        mean["name"] = "ergo_exl3_rot_partial_i6_ref".into();
+        mean["op"] = "ergo_exl3_rot_partial_ref".into();
+        mean["geometry"]["reference"] = true.into();
+        mean["geometry"]["gain_offset"] = 6404.into();
+        mean["pointers"].as_array_mut().unwrap().insert(5, serde_json::json!({
+            "name": "q", "dtype": "bfloat16", "shape": "[local_experts,8192]", "role": "in"
+        }));
+        entries.push(mean);
         fixture.register_programs(&library, &entries)?;
         for index in 0..entries.len() {
             fixture.register_reply(&library, index as u32, 7, b'p')?;
@@ -809,18 +849,27 @@ mod tests {
             "programs": entries
         }))?;
 
-        let policy = ErgoPartialPolicy::from_formats(
-            SparkReplyFormats {
-                prefill: Some(SparkReplyFormat::I8),
+        let resolve = |transform, spark_exl3| ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats {
+                prefill: Some(if format == PartialFormat::I6 { SparkReplyFormat::I6 } else { SparkReplyFormat::I8 }),
                 decode: Some(SparkReplyFormat::Bf16),
             },
-            NativeSparkFormat::Exl3,
-        );
+            transform,
+            experts: NativeSparkFormat::Exl3,
+            sidecar: true,
+            spark_exl3,
+        });
+        use cuteafd_core::ErgoSparkExl3Mode::{Grouped, Rank};
+        let transform = if reference { SparkReplyTransform::Mean } else { SparkReplyTransform::Off };
+        let policy = resolve(transform, Grouped)?;
         let decode_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, false);
         let prefill_reply = crate::shared::experts::exl3::ergo::Reply::spark(policy, true);
+        // Referenced phases fail closed without the table.
+        let referenced = crate::shared::experts::exl3::ergo::Reply::spark(resolve(SparkReplyTransform::Mean, Rank)?, true);
+        assert!(PartialEpilogue::load_ergo(&library, &programs, 16, 1, referenced, None).is_err());
 
         // Exceeding compiled max_region_rows refuses at load time.
-        assert!(PartialEpilogue::load_ergo(&library, &programs, 128, 1, decode_reply).is_err());
+        assert!(PartialEpilogue::load_ergo(&library, &programs, 128, 1, decode_reply, None).is_err());
 
         // Exact device & pinned memory ledger receipts match ErgoPartialOwners down to 1 byte
         // (scoped to our named partial_* owners so parallel tests cannot perturb totals).
@@ -836,9 +885,26 @@ mod tests {
                 .map(|row| row.bytes)
                 .sum()
         };
+        use super::super::reply_ref::DirectionTable;
+        let table = if reference {
+            Some(DirectionTable {
+                device: crate::shared::memory::DeviceAllocation::new(&library, 2 * DirectionTable::LAYER_BYTES,
+                    crate::shared::memory::Tag::workspace("reply-ref/q"))?,
+                layers: vec![3, 5], fingerprints: Vec::new(), sha256: String::new(),
+            })
+        } else { None };
+        let planned = cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(policy, 6)?;
+        let charged = planned.map(|owners| owners.q(2)).transpose()?.unwrap_or_default();
+        let measured = table.as_ref().map_or(0, |table| table.device.raw_buffer().bytes);
+        assert_eq!(charged, measured as u64);
         let before_dev = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Device, 0);
         let before_pin = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Pinned, -1);
-        let mut epilogue = PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply)?;
+        let mut epilogue = PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply, table.as_ref())?;
+        epilogue.validate_layers(&[3, 5])?;
+        if reference {
+            assert!(epilogue.validate_layers(&[5, 3]).is_err());
+            assert!(epilogue.validate_layers(&[3]).is_err());
+        }
         let used_dev = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Device, 0)
             .saturating_sub(before_dev);
         let used_pin = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
@@ -853,17 +919,17 @@ mod tests {
         let stream = library.cuda_stream_create()?;
         assert!(epilogue.initialize_identity(stream).is_err());
 
-        // Pre-launch validation refuses I6, partial_reference (#573), wrong fc2_dtype, wrong phase format, and >capacity.
+        // Pre-launch validation refuses a mismatched integer format, partial_reference (#573), wrong fc2_dtype, wrong phase format, and >capacity.
         let valid_plan = prefill_reply.wire(4)?;
-        epilogue.validate_request_before_launch(&valid_plan, 4, false, PartialFc2Dtype::Bf16)?;
-        assert!(epilogue.validate_request_before_launch(&valid_plan, 4, true, PartialFc2Dtype::Bf16).is_err());
-        assert!(epilogue.validate_request_before_launch(&valid_plan, 4, false, PartialFc2Dtype::Fp16).is_err());
+        epilogue.validate_request_before_launch(&valid_plan, 4, reference, PartialFc2Dtype::Bf16)?;
+        assert!(epilogue.validate_request_before_launch(&valid_plan, 4, !reference, PartialFc2Dtype::Bf16).is_err());
+        assert!(epilogue.validate_request_before_launch(&valid_plan, 4, reference, PartialFc2Dtype::Fp16).is_err());
         assert!(epilogue.validate_request_before_launch(
-            &PartialReplyPlan { wide: PartialWire::I6, regions: vec![1; 4] },
-            4, false, PartialFc2Dtype::Bf16,
+            &PartialReplyPlan { wide: if format == PartialFormat::I6 { PartialWire::I8 } else { PartialWire::I6 }, regions: vec![1; 4] },
+            4, reference, PartialFc2Dtype::Bf16,
         ).is_err());
-        assert!(epilogue.validate_request_before_launch(&decode_reply.wire(4)?, 4, false, PartialFc2Dtype::Bf16).is_err());
-        assert!(epilogue.validate_request_before_launch(&prefill_reply.wire(20)?, 20, false, PartialFc2Dtype::Bf16).is_err());
+        assert!(epilogue.validate_request_before_launch(&decode_reply.wire(4)?, 4, reference, PartialFc2Dtype::Bf16).is_err());
+        assert!(epilogue.validate_request_before_launch(&prefill_reply.wire(20)?, 20, reference, PartialFc2Dtype::Bf16).is_err());
 
         // Per-FIFO-slot launch + completion-status protocol:
         // allocate real device backing on stub device 0 so operand/alias validation passes.
@@ -872,7 +938,7 @@ mod tests {
         let svh = crate::shared::memory::DeviceAllocation::new(&library, EXPERTS * HIDDEN * 2, crate::shared::memory::Tag::workspace("test/svh"))?;
         let ids = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * 4, crate::shared::memory::Tag::workspace("test/ids"))?;
         let expert_map = crate::shared::memory::DeviceAllocation::new(&library, EXPERTS * 4, crate::shared::memory::Tag::workspace("test/emap"))?;
-        let out = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * PartialFormat::I8.row_bytes(), crate::shared::memory::Tag::workspace("test/out"))?;
+        let out = crate::shared::memory::DeviceAllocation::new(&library, 4 * TOPK * format.row_bytes(), crate::shared::memory::Tag::workspace("test/out"))?;
         let sources = super::super::execution::PartialSources {
             fc2: fc2.buffer,
             fc2_dtype: PartialFc2Dtype::Bf16,
@@ -887,28 +953,32 @@ mod tests {
             // SAFETY: distinct allocated device buffers live through stream sync below.
             unsafe {
                 epilogue.launch_slot(
-                    slot, &valid_plan, 4, TOPK, HIDDEN, false, sources, ids.buffer, out.buffer, stream,
+                    slot, slot % 2, &valid_plan, 4, TOPK, HIDDEN, reference, sources, ids.buffer, out.buffer, stream,
                 )?;
             }
         }
-        // Verify exact 7-pointer ABI with distinct per-slot nonfinite_flag addresses and 4 scalars.
+        // Verify the phase ABI with distinct per-slot nonfinite_flag addresses and 4 scalars.
         let launches = fixture.program_launches(&library)?;
         assert_eq!(launches.len(), 3);
-        let flag_base = launches[0].ptrs[6];
+        let flag = 6 + usize::from(reference);
+        let flag_base = launches[0].ptrs[flag];
         for (slot, launch) in launches.iter().enumerate() {
-            assert_eq!(launch.ptrs.len(), 7);
+            assert_eq!(launch.ptrs.len(), flag + 1);
             assert_eq!(launch.ptrs[0], fc2.buffer.ptr as usize);
             assert_eq!(launch.ptrs[1], svh.buffer.ptr as usize);
             assert_eq!(launch.ptrs[2], ids.buffer.ptr as usize);
             assert_eq!(launch.ptrs[3], expert_map.buffer.ptr as usize);
-            assert_eq!(launch.ptrs[5], out.buffer.ptr as usize);
-            assert_eq!(launch.ptrs[6], flag_base + slot * 4);
+            if let Some(table) = &table {
+                assert_eq!(launch.ptrs[5], table.layer(slot % 2)?.ptr as usize);
+            }
+            assert_eq!(launch.ptrs[flag - 1], out.buffer.ptr as usize);
+            assert_eq!(launch.ptrs[flag], flag_base + slot * 4);
             assert_eq!(launch.scalars, vec![4, 4, EXPERTS as u64, EXPERTS as u64]);
         }
         // Re-launching an unchecked slot is refused.
         assert!(unsafe {
             epilogue.launch_slot(
-                0, &valid_plan, 4, TOPK, HIDDEN, false, sources, ids.buffer, out.buffer, stream,
+                0, 0, &valid_plan, 4, TOPK, HIDDEN, reference, sources, ids.buffer, out.buffer, stream,
             )
         }.is_err());
 

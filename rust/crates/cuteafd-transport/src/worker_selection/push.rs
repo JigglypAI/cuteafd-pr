@@ -4,7 +4,7 @@
 mod tests;
 
 use super::{read, write};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::RoutedSparkSlice;
 pub use cuteafd_loader::push_load::Credentials;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ pub fn coordinate_outcome(streams: &mut [TcpStream],
     match &result {
         Ok(outcome) => cuteafd_core::push_outcome::record(outcome.clone()),
         Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "weight push driver failed; every rank loads through the mount");
+            tracing::warn!(error = %format!("{error:#}"), "weight push driver failed; shutting down rank control streams");
             cuteafd_core::push_outcome::record(Outcome::Fallback { group: None,
                 failures: vec![(None, format!("driver: {error:#}"))] });
             for stream in streams { let _ = stream.shutdown(std::net::Shutdown::Both); }
@@ -90,6 +90,32 @@ fn bounded(mut reason: String) -> String {
         reason.push_str(" …");
     }
     reason
+}
+
+/// A worker may already have rejected its candidate while the hub continues
+/// reporting progress from other ranks. Inspect only complete control lines:
+/// a partial reply must neither block delivery nor change the socket mode.
+/// Leave every reply queued for the normal completion and drain barriers.
+fn pending_rejection(streams: &[TcpStream], buf: &mut [u8]) -> Result<Option<usize>> {
+    use rustix::net::{recv, RecvFlags};
+    for (rank, stream) in streams.iter().enumerate() {
+        let len = match recv(stream, &mut *buf, RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Ok((_, len)) => len,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error).with_context(|| format!("push rank {rank} completion")),
+        };
+        ensure!(len > 0, "push rank {rank} closed before completion");
+        let Some(end) = buf[..len].iter().position(|&b| b == b'\n') else {
+            ensure!(len < buf.len(), "push rank {rank} exceeded the control frame limit");
+            continue;
+        };
+        match super::parse_control::<Frame>(&buf[..=end])? {
+            Frame::Completed { success: false, .. } => return Ok(Some(rank)),
+            Frame::Completed { success: true, .. } => {}
+            _ => anyhow::bail!("expected initialized push result from rank {rank}"),
+        }
+    }
+    Ok(None)
 }
 
 fn coordinate_inner(streams: &mut [TcpStream],
@@ -135,11 +161,17 @@ fn coordinate_inner(streams: &mut [TcpStream],
             _ => anyhow::bail!("expected push join result"),
         }
     }
+    let mut rejected = None;
     if failures.is_empty() {
         let delivered = (|| -> Result<()> {
             group.start()?;
-            loop {
-                if matches!(group.next()?, cuteafd_loader::push_load::proto::Event::Done) { break; }
+            let mut buf = vec![0; super::CONTROL_LIMIT];
+            while !matches!(group.next()?, cuteafd_loader::push_load::proto::Event::Done) {
+                rejected = pending_rejection(streams, &mut buf)?;
+                if let Some(rank) = rejected {
+                    tracing::warn!(group = id, rank, "rank rejected push during delivery; cancelling all hub groups");
+                    break;
+                }
             }
             Ok(())
         })();
@@ -149,9 +181,9 @@ fn coordinate_inner(streams: &mut [TcpStream],
     }
     // On failure, cancel before waiting for consumers. On success, retain the
     // hub until every rank has consumed its own Done and initialized its arena.
-    let group = if failures.is_empty() { Some(group) } else { drop(group); None };
+    let group = if failures.is_empty() && rejected.is_none() { Some(group) } else { drop(group); None };
     for (rank, stream) in streams.iter().enumerate() {
-        match read(stream)? {
+        match read(stream).with_context(|| format!("push group {} rank {rank} completion", id.unwrap_or_default()))? {
             Frame::Completed { success: initialized, reason } => if !initialized {
                 failures.push((Some(rank), format!("initialize: {}", reason.as_deref().unwrap_or("failed"))));
             },
@@ -159,14 +191,27 @@ fn coordinate_inner(streams: &mut [TcpStream],
         }
     }
     drop(group);
-    let success = failures.is_empty();
+    let success = failures.is_empty() && rejected.is_none();
+    // A control frame requires its newline. Stage every body first so a
+    // broken rank cannot release an earlier candidate during this pass.
+    // The final delimiters are still independent TCP writes. A late error
+    // aborts admission and closes every stream, never retries or mounts.
+    use std::io::Write;
+    let decision = serde_json::to_vec(&Frame::Commit { success })?;
+    for (phase, bytes) in [("body", decision.as_slice()), ("delimiter", &b"\n"[..])] {
+        for (rank, stream) in streams.iter_mut().enumerate() {
+            #[cfg(test)]
+            tests::inject_commit_failure(phase, rank, stream)?;
+            stream.write_all(bytes).with_context(|| format!(
+                "push group {} rank {rank} commit decision {phase}", id.unwrap_or_default()))?;
+        }
+    }
     let outcome = if success {
-        tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push committed on every rank");
+        tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push commit sent to every initialized rank");
         Outcome::Committed { group: id.unwrap_or_default(), ranks: streams.len() }
     } else {
         fell_back(id, failures)
     };
-    for stream in streams.iter_mut() { write(stream, &Frame::Commit { success })?; }
     if !success {
         for stream in streams.iter() {
             ensure!(matches!(read::<Frame>(stream)?, Frame::Drained), "expected discarded push owner");
@@ -232,9 +277,13 @@ pub fn completed(stream: &mut TcpStream, success: bool) -> Result<bool> {
 
 /// [`completed`] carrying this rank's cause on failure.
 pub fn completed_with(stream: &mut TcpStream, result: std::result::Result<(), String>) -> Result<bool> {
-    write(stream, &Frame::Completed { success: result.is_ok(), reason: result.err() })?;
+    let initialized = result.is_ok();
+    write(stream, &Frame::Completed { success: initialized, reason: result.err() })?;
     match read(stream)? {
-        Frame::Commit { success } => Ok(success),
+        Frame::Commit { success } => {
+            ensure!(!success || initialized, "coordinator committed a rejected push candidate");
+            Ok(success)
+        }
         _ => anyhow::bail!("expected whole-group push commit"),
     }
 }

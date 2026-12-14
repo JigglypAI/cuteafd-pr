@@ -8,6 +8,8 @@
 //!   with direct-CQ `completed`/`wait`/`release_barrier` and 5-step `#408` terminal drain.
 //! - [`lifecycle`]: strict 2 MiB THP two-phase `allocate` -> `commit`/`abort` lifecycle,
 //!   MR registration, Engram read-only serving re-registration, and named ledger accounting.
+//! - [`control`]: the `b"RACT"` startup handshake for `kv`, `engram`, and the single-use
+//!   `reply-ref` table read (#573).
 //! - `mock` (`#[cfg(test)]`): deterministic in-memory mock backend & registrar for CPU fault-injection tests.
 
 pub mod control;
@@ -33,6 +35,7 @@ pub use cuteafd_core::remote_arena::{
     RemoteRowLocation, ResolvedEngramPlacement, ResolvedHostCachePlacement, StripeSlice,
     ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
     OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    OWNER_REMOTE_ARENA_REPLY_REF,
     OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH, REMOTE_ARENA_DEFAULT_QPS,
     REMOTE_ARENA_DEFAULT_WINDOW, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_DRAIN_BOUND_MS,
     REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_MAX_POLL, REMOTE_ARENA_STRIPE_BYTES,
@@ -47,14 +50,14 @@ pub use cuteafd_ffi::thp_arena::{
 pub use control::{
     configure_control_stream, peek_is_remote_arena_control, read_len_frame,
     release_remote_arena_peers_with_deadline, write_len_frame,
-    AttachedEngramServingRank, AttachedKvRank,
+    AttachedEngramServingRank, AttachedKvRank, AttachedReplyRefRank,
     NativeRemoteArenaInitiatorDriver, NativeRemoteArenaResponderDriver, NativeResponderQpSet,
     ReadyQpSets, RemoteArenaClusterClient, RemoteArenaControlError, RemoteArenaControlRequest,
     RemoteArenaControlResponse, RemoteArenaInitiatorDriver, RemoteArenaResponderDriver,
-    RequestedQpSets, ResponderEndpoint, SparkControlPeer, SparkRemoteArenaHost,
+    ReplyRefLanding, RequestedQpSets, ResponderEndpoint, SparkControlPeer, SparkRemoteArenaHost,
     DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES,
     POST_COMMIT_RELEASE_DEADLINE, RELEASE_IN_PROGRESS_DEADLINE, REMOTE_ARENA_CONTROL_MAGIC,
-    REMOTE_ARENA_CONTROL_VERSION,
+    REMOTE_ARENA_CONTROL_VERSION, REPLY_REF_READ_TIMEOUT,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,

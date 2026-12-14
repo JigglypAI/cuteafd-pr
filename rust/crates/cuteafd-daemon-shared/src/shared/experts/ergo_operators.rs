@@ -12,7 +12,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::ergo::replies::ErgoPartialPolicy;
+use cuteafd_loader::families::ergo::replies::ErgoPhases;
 use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
@@ -174,7 +174,7 @@ pub struct CoordinatorCombine<'a> {
 impl<'a> CoordinatorCombine<'a> {
     pub fn load(programs: &'a Programs<'a>, reply: Reply) -> Result<Self> {
         Ok(Self {
-            kernel: TpCombine::load(programs, reply.native_format()?)?,
+            kernel: TpCombine::load(programs, reply.native_format()?, reply.reference())?,
         })
     }
 
@@ -206,8 +206,23 @@ impl<'a> CoordinatorCombine<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_core::spark_reply::{SparkReplyFormats, SparkReplyTransform};
     use cuteafd_ffi::ergo::TOPK;
+    use cuteafd_loader::families::ergo::{
+        replies::{ErgoPartialPolicy, PartialFormat as Format, ReplyInputs},
+        NativeSparkFormat,
+    };
+
+    fn phases(prefill: SparkReplyFormat, decode: SparkReplyFormat, transform: SparkReplyTransform) -> ErgoPhases {
+        ErgoPartialPolicy::resolve(ReplyInputs {
+            formats: SparkReplyFormats { prefill: Some(prefill), decode: Some(decode) },
+            transform,
+            experts: NativeSparkFormat::Exl3,
+            sidecar: true,
+            spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+        })
+        .unwrap()
+    }
 
     #[test]
     fn wire_replays_each_selected_phase_over_every_row() -> Result<()> {
@@ -216,28 +231,49 @@ mod tests {
             SparkReplyFormat::Nvfp4,
             SparkReplyFormat::I8,
             SparkReplyFormat::Fp8,
+            SparkReplyFormat::I6,
         ];
         for prefill in formats {
             for decode in formats {
-                let policy = ErgoPartialPolicy::from_formats(SparkReplyFormats {
-                    prefill: Some(prefill),
-                    decode: Some(decode),
-                }, cuteafd_loader::families::ergo::NativeSparkFormat::Exl3);
+                let policy = phases(prefill, decode, SparkReplyTransform::Off);
                 for (phase, expected) in [(true, prefill), (false, decode)] {
                     let reply = Reply::spark(policy, phase);
+                    assert!(!reply.reference());
                     for rows in [1, 64, 65, 2752, 4096] {
                         let mut wire = reply.wire(rows)?;
-                        reply.validate_wire(&wire, rows)?;
-                        assert_eq!(
-                            wire.payload(TOPK, HIDDEN)?.3,
-                            rows * TOPK * cuteafd_loader::families::ergo::replies::PartialFormat::from(expected).row_bytes(HIDDEN)
-                        );
+                        reply.validate_wire(&wire, rows, false)?;
+                        // A plain phase refuses a referenced request.
+                        assert!(reply.validate_wire(&wire, rows, true).is_err());
+                        assert_eq!(reply.payload_bytes(rows)?, wire.payload(TOPK, HIDDEN)?.3);
+                        assert_eq!(reply.payload_bytes(rows)?, rows * TOPK * Format::from(expected).row_bytes(HIDDEN));
                         wire.regions[0] = 2;
-                        assert!(reply.validate_wire(&wire, rows).is_err());
+                        assert!(reply.validate_wire(&wire, rows, false).is_err());
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `mean` on EXL3 i8/i6 prefill: the prefill phase is referenced (i8 records +16 B,
+    /// i6 unchanged), decode stays plain, and each refuses the other's flag.
+    #[test]
+    fn referenced_prefill_phase_sizes_its_trailer_and_checks_the_flag_both_ways() -> Result<()> {
+        for (format, record) in [(SparkReplyFormat::I8, 8592), (SparkReplyFormat::I6, 6416)] {
+            let policy = phases(format, format, SparkReplyTransform::Mean);
+            let (prefill, decode) = (Reply::spark(policy, true), Reply::spark(policy, false));
+            assert!(prefill.reference() && !decode.reference());
+            for rows in [1, 2752] {
+                assert_eq!(prefill.payload_bytes(rows)?, rows * TOPK * record);
+                assert_eq!(decode.payload_bytes(rows)?, rows * TOPK * Format::from(format).row_bytes(HIDDEN));
+                prefill.validate_wire(&prefill.wire(rows)?, rows, true)?;
+                assert!(prefill.validate_wire(&prefill.wire(rows)?, rows, false).is_err());
+                decode.validate_wire(&decode.wire(rows)?, rows, false)?;
+                assert!(decode.validate_wire(&decode.wire(rows)?, rows, true).is_err());
+            }
+        }
+        assert_eq!(Reply::spark(phases(SparkReplyFormat::I8, SparkReplyFormat::I8, SparkReplyTransform::Mean), false)
+            .payload_bytes(1)?, TOPK * 8576);
         Ok(())
     }
 
@@ -278,7 +314,7 @@ mod tests {
             ranks: 2, region_rows: rows, rows,
             rank_regions: alloc(2 * 8)?, row_map: alloc(rows * 4)?,
             ids: alloc(rows * TOPK * 4)?, weights: alloc(rows * TOPK * 4)?,
-            scale: alloc(EXPERTS * HIDDEN * 4)?, out: alloc(rows * HIDDEN * 2)?,
+            scale: alloc(EXPERTS * HIDDEN * 4)?, staging: None, out: alloc(rows * HIDDEN * 2)?,
         };
         // SAFETY: the stub's device storage is host memory of at least 256 bytes.
         unsafe { batch.rank_regions.ptr.cast::<u32>().write(READY) };
