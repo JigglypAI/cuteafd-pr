@@ -15,7 +15,8 @@ The twins of every program a bucketed Inkling decode/verify section launches
 - the decode producer stems: F32 clips, gate, value norm, the F32 KV writers of every
   non-BMS record, the BF16 attention-input norm, the one-query residual mix and the router;
 - FIR: the strided bank and the replay sinks (``replay`` and ``replay_m128``);
-- the expert input quantizer;
+- the expert input quantizer and fused K8 target projections (F32 output on one
+  rank or an output split, raw F32 on the TP2 input split);
 - the shared projection twins (``_shared.append_live_twins``): the section's
   ordered-K16 BF16 projections, its native FP8 decode projections and its compact
   trellis cores, never the vocabulary head (eager at exact rows) or the relative-bias
@@ -64,7 +65,15 @@ HEAD_N = frozenset({201088, 100608, 100480})
 
 def decode_entry(family: str, suffix: str, op: str, params: dict) -> bool:
     """Whether an exact Inkling 2 worklist entry has a family live twin."""
-    if family != FAMILY or params.get("live_rows") or suffix.endswith("_live"):
+    if params.get("live_rows") or suffix.endswith("_live"):
+        return False
+    if family == "dense_trellis_k6" and op == "trellis_linear_fused":
+        # The shared converter skips fused K8 routes. Follow the exact target
+        # projection selected by the loader, including deduplicated stems.
+        side = params["sharded_side"]
+        return (params["bits"] == 8 and params["output_dtype"] == ("raw_f32" if side == 2 else "f32")
+                and (params["input_features"], params["output_features"], side) in CORE_SHAPES)
+    if family != FAMILY:
         return False
     if op == "attention":
         return params.get("route") == "decode" and ATTENTION.fullmatch(suffix) is not None
