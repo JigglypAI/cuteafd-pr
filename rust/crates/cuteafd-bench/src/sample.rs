@@ -330,6 +330,11 @@ mod tests {
             assert_eq!(style(&other), None);
             assert!(!other.capacity_line().contains("Engram"));
         }
+        // Without a capacity-line style (no family recorded), the resolved option keeps its chip.
+        spark.server.family = None;
+        assert_eq!(style(&spark), None);
+        let card = render::card::card_svg(&spark);
+        assert!(card.contains("engram-placement=spark") && !card.contains("Engram spark"));
     }
 
     #[test]
