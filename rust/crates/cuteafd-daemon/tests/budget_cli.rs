@@ -2018,8 +2018,15 @@ fn qwen4_moe_bms_auto_speculator_settings_only_and_launcher_parity() {
     };
 
     for kv in ["i4m", "i8:i4m", "i4mr"] {
-        for (rtx, sparks) in [(1usize, 0usize), (2, 0), (1, 1), (1, 8), (2, 4)] {
-            // 1. DFlash2 installed -> SPECULATOR=auto resolves to dflash2 (matches run-family.sh).
+        for (rtx, sparks, auto_qualified) in [
+            (1usize, 0usize, true),
+            (2, 0, true),
+            (1, 1, false),
+            (1, 8, false),
+            (2, 4, false),
+        ] {
+            // 1. DFlash2 installed: qualified 0-Spark layouts resolve auto -> dflash2;
+            //    Spark-expert layouts keep auto -> off (never MTP).
             let out = run_plan(&seeded_hf, kv, rtx, sparks, "auto");
             assert!(
                 out.status.success(),
@@ -2027,29 +2034,49 @@ fn qwen4_moe_bms_auto_speculator_settings_only_and_launcher_parity() {
                 String::from_utf8_lossy(&out.stderr)
             );
             let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(json["speculator"], "dflash2", "kv={kv} rtx={rtx} sparks={sparks}: {json}");
+            let expected_auto = if auto_qualified { "dflash2" } else { "off" };
+            assert_eq!(json["speculator"], expected_auto, "kv={kv} rtx={rtx} sparks={sparks}: {json}");
             assert_eq!(json["default_drafter"], MODEL_ID);
             assert_eq!(json["default_drafter_revision"], REVISION);
             assert_eq!(json["resolved_settings"]["native_mtp_layers"]["value"], 0);
 
-            // 2. No DFlash2 installed on MTP-equipped checkpoint -> auto falls back to off (never mtp).
+            // 2. Missing DFlash2 on MTP-equipped checkpoint: qualified 0-Spark layouts fail closed
+            //    with download instructions rather than silently degrading to off; Spark layouts
+            //    resolve cleanly to off (never mtp).
             let out_empty = run_plan(&empty_hf, kv, rtx, sparks, "auto");
-            assert!(
-                out_empty.status.success(),
-                "empty auto kv={kv} rtx={rtx} sparks={sparks}: {}",
-                String::from_utf8_lossy(&out_empty.stderr)
-            );
-            let json_empty: serde_json::Value = serde_json::from_slice(&out_empty.stdout).unwrap();
-            assert_eq!(json_empty["speculator"], "off", "kv={kv} rtx={rtx} sparks={sparks}: {json_empty}");
-            assert_eq!(json_empty["resolved_settings"]["native_mtp_layers"]["value"], 0);
+            if auto_qualified {
+                assert!(
+                    !out_empty.status.success(),
+                    "empty auto on qualified 0-Spark layout must refuse: kv={kv} rtx={rtx}",
+                );
+                let stderr = String::from_utf8_lossy(&out_empty.stderr);
+                assert!(
+                    stderr.contains(MODEL_ID)
+                        && stderr.contains(REVISION)
+                        && stderr.contains("nest hf download")
+                        && stderr.contains("SPECULATOR=off"),
+                    "kv={kv} rtx={rtx}: {stderr}",
+                );
+            } else {
+                assert!(
+                    out_empty.status.success(),
+                    "empty auto on Spark layout must resolve off: kv={kv} rtx={rtx} sparks={sparks}: {}",
+                    String::from_utf8_lossy(&out_empty.stderr)
+                );
+                let json_empty: serde_json::Value = serde_json::from_slice(&out_empty.stdout).unwrap();
+                assert_eq!(json_empty["speculator"], "off", "kv={kv} rtx={rtx} sparks={sparks}: {json_empty}");
+                assert_eq!(json_empty["resolved_settings"]["native_mtp_layers"]["value"], 0);
+            }
 
-            // 3. Explicit SPECULATOR=off stays off even with DFlash2 installed.
-            let out_off = run_plan(&seeded_hf, kv, rtx, sparks, "off");
-            assert!(out_off.status.success());
-            let json_off: serde_json::Value = serde_json::from_slice(&out_off.stdout).unwrap();
-            assert_eq!(json_off["speculator"], "off");
+            // 3. Explicit SPECULATOR=off stays off with either seeded or empty HF_HOME.
+            for hf in [&seeded_hf, &empty_hf] {
+                let out_off = run_plan(hf, kv, rtx, sparks, "off");
+                assert!(out_off.status.success());
+                let json_off: serde_json::Value = serde_json::from_slice(&out_off.stdout).unwrap();
+                assert_eq!(json_off["speculator"], "off");
+            }
 
-            // 4. Explicit SPECULATOR=dflash2 stays accepted.
+            // 4. Explicit SPECULATOR=dflash2 stays accepted across 1..=2 RTX and 0..=8 Sparks.
             let out_df = run_plan(&seeded_hf, kv, rtx, sparks, "dflash2");
             assert!(out_df.status.success());
             let json_df: serde_json::Value = serde_json::from_slice(&out_df.stdout).unwrap();

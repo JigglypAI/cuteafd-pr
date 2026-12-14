@@ -2208,14 +2208,23 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs) -> bool {
 
 /// Layouts where Qwen4 MoE BMS KV caches (`i4m`, `i8:i4m`, `i4mr`) default
 /// `SPECULATOR=auto` to the external DFlash2 drafter (#788): `1..=2` RTX
-/// coordinators and `0..=8` Sparks (non-range). Native MTP stays refused on BMS
-/// (RFC #402 C2), so if no DFlash2 drafter is available `auto` falls back to `off`.
+/// coordinators and `0` Sparks (non-range, matching the hardware-qualified
+/// 0-Spark lossless matrix and non-BMS `qwen4_moe` auto default). Spark-expert
+/// BMS layouts (`1..=8` Sparks) keep `SPECULATOR=auto -> off` until qualified on
+/// hardware, while explicit `SPECULATOR=dflash2` stays accepted across `1..=2`
+/// RTX and `0..=8` Sparks. Native MTP stays refused on BMS (RFC #402 C2), and a
+/// missing pinned/configured DFlash2 drafter on a qualified 0-Spark layout is
+/// refused via `require_default_drafter` rather than silently degraded to `off`.
 fn qwen4_moe_bms_dflash2_layout_qualified(
     args: &PlanArgs,
     cfg: &std::collections::BTreeMap<String, String>,
 ) -> bool {
     let (rtx, sparks) = effective_rtx_sparks(args, cfg);
-    let effective_sparks = if args.spark_ranks.is_none()
+    let effective_sparks = if !args.explicit_settings.contains("spark_ranks")
+        && cfg.get("EXPERT_BACKEND").is_some_and(|v| v == "local")
+    {
+        0
+    } else if args.spark_ranks.is_none()
         && cfg.get("SPARK_COUNT").is_none_or(|v| v.is_empty() || v == "auto")
         && cfg.get("SPARK_HOSTS").is_none_or(|v| v.trim().is_empty())
     {
@@ -2223,34 +2232,7 @@ fn qwen4_moe_bms_dflash2_layout_qualified(
     } else {
         sparks
     };
-    !args.spark_range && matches!(rtx, 1 | 2) && effective_sparks <= 8
-}
-
-/// True iff an external Qwen4 MoE DFlash2 drafter snapshot is explicitly supplied
-/// (`--drafter-snapshot`) or installed with a readable `config.json` in `HF_HOME`
-/// (either `SPECULATOR_MODEL_ID`[/`SPECULATOR_MODEL_REVISION`] or the pinned default
-/// `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`).
-fn qwen4_moe_dflash2_available(
-    args: &PlanArgs,
-    cfg: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
-    if let Some(path) = args.drafter_snapshot.as_deref() {
-        return path.join("config.json").is_file();
-    }
-    let model = cfg.get("SPECULATOR_MODEL_ID")
-        .filter(|v| !v.is_empty())
-        .map(String::as_str)
-        .unwrap_or(MODEL_ID);
-    let revision = cfg.get("SPECULATOR_MODEL_REVISION")
-        .filter(|v| !v.is_empty())
-        .map(String::as_str)
-        .or_else(|| (model == MODEL_ID).then_some(REVISION));
-    let home = args.hf_home.clone().unwrap_or_else(default_hf_home);
-    resolve_snapshot_at_revision(model, Some(&home), revision)
-        .ok()
-        .and_then(|resolved| resolved.snapshot_path)
-        .is_some_and(|path| path.join("config.json").is_file())
+    !args.spark_range && matches!(rtx, 1 | 2) && effective_sparks == 0
 }
 
 fn qwen4_moe_auto_mtp(snapshot: &std::path::Path, core_view: cuteafd_loader::plan::checkpoint::CoreView) -> Result<bool> {
@@ -2309,13 +2291,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             && args.native_mtp_layers > 0 && qwen4_moe_mtp_layout_qualified(args)
             && qwen4_moe_auto_mtp(snapshot, args.attention.core_view)? => "mtp",
         // Qwen4 MoE BMS KV caches (i4m, i8:i4m, i4mr) refuse native MTP (RFC #402 C2) and
-        // default SPECULATOR=auto to the external DFlash2 drafter across 1..=2 RTX and 0..=8
-        // Sparks when a DFlash2 drafter snapshot is available; otherwise auto falls back to off (#788).
+        // default SPECULATOR=auto to the external DFlash2 drafter on qualified 0-Spark layouts
+        // (1..=2 RTX, 0 Sparks); Spark-expert BMS layouts keep auto -> off until qualified on
+        // hardware (#788).
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")
             && args.kv.qwen.bms_layout().is_some()
-            && qwen4_moe_bms_dflash2_layout_qualified(args, cfg)
-            && qwen4_moe_dflash2_available(args, cfg) => "dflash2",
+            && qwen4_moe_bms_dflash2_layout_qualified(args, cfg) => "dflash2",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
         // weights, experts and context rings.
@@ -2324,6 +2306,10 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                 &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
         _ => "off",
     };
+    if family == "qwen4_moe" && !args.no_speculator && default == "dflash2" {
+        use cuteafd_loader::families::qwen4::draft_prefix::{MODEL_ID, REVISION};
+        require_default_drafter(args, cfg, MODEL_ID, Some(REVISION))?;
+    }
     if family == "glm5_flash" && !args.no_speculator {
         let resolved = cuteafd_core::launch_settings::glmf_speculator((args.speculator != "auto" || args.explicit_settings.contains("speculator")).then_some(args.speculator.as_str()),
             cfg.get("SPECULATOR").map(String::as_str));
@@ -6209,10 +6195,12 @@ mod tests {
             resolve_speculator(&mut explicit, target.path(), "qwen4_moe", &Default::default()).unwrap();
             assert_eq!(explicit.speculator, "mtp", "explicit SPECULATOR=mtp is not layout-scoped");
         }
-        // #788: On BMS KV caches (i4m, i8:i4m, i4mr), SPECULATOR=auto resolves to dflash2 across
-        // 1..=2 RTX and 0..=8 Sparks when a DFlash2 drafter snapshot is available (and falls back
-        // cleanly to off when unavailable — never picking native MTP even on an MTP-equipped
-        // checkpoint); explicit SPECULATOR=dflash2/off work identically and explicit mtp stays refused.
+        // #788: On BMS KV caches (i4m, i8:i4m, i4mr), SPECULATOR=auto resolves to dflash2 on the
+        // qualified 0-Spark layouts (1..=2 RTX, 0 Sparks) and refuses cleanly when the pinned
+        // drafter is missing (never silently degrading to off or selecting native MTP); Spark-expert
+        // BMS layouts (1..=8 Sparks) keep SPECULATOR=auto -> off until qualified on hardware while
+        // explicit SPECULATOR=dflash2 stays accepted across 1..=2 RTX and 0..=8 Sparks and explicit
+        // mtp stays refused.
         let empty_hf = tempfile::tempdir().unwrap();
         let seeded_hf = tempfile::tempdir().unwrap();
         let pinned_dir = seeded_hf.path()
@@ -6231,44 +6219,60 @@ mod tests {
             cuteafd_core::GqaRowServingLayout::I8I4m,
             cuteafd_core::GqaRowServingLayout::I4mr,
         ] {
-            for (rtx, ranks) in [
-                (1, Some(0)),
-                (2, Some(0)),
-                (1, Some(1)),
-                (1, Some(8)),
-                (2, Some(4)),
+            for (rtx, ranks, auto_qualified) in [
+                (1, Some(0), true),
+                (2, Some(0), true),
+                (1, Some(1), false),
+                (1, Some(8), false),
+                (2, Some(4), false),
             ] {
-                // With DFlash2 drafter installed in HF_HOME: auto -> dflash2.
+                // With DFlash2 drafter installed in HF_HOME: 0-Spark -> dflash2, Sparks -> off.
                 let mut auto_with = args(target.path(), 0, false);
                 (auto_with.rtx, auto_with.spark_ranks, auto_with.available_sparks) = (rtx, ranks, ranks.unwrap_or(0));
                 auto_with.hf_home = Some(seeded_hf.path().to_path_buf());
                 auto_with.kv.qwen = kv;
                 auto_with.speculator = "auto".into();
                 resolve_speculator(&mut auto_with, target.path(), "qwen4_moe", &Default::default()).unwrap();
-                assert_eq!(auto_with.speculator, "dflash2",
-                    "BMS auto with installed DFlash2 must resolve dflash2: kv={kv:?} rtx={rtx} ranks={ranks:?}");
+                let expected_auto = if auto_qualified { "dflash2" } else { "off" };
+                assert_eq!(auto_with.speculator, expected_auto,
+                    "BMS auto with installed DFlash2: kv={kv:?} rtx={rtx} ranks={ranks:?}");
                 assert_eq!(auto_with.native_mtp_layers, 0);
 
-                // Without DFlash2 drafter (native-MTP-only checkpoint): auto -> off (never MTP).
+                // Without DFlash2 drafter (native-MTP-only checkpoint): qualified 0-Spark layouts
+                // refuse clearly with download instructions; Spark layouts resolve off (never MTP).
                 let mut auto_without = args(target.path(), 0, false);
                 (auto_without.rtx, auto_without.spark_ranks, auto_without.available_sparks) = (rtx, ranks, ranks.unwrap_or(0));
                 auto_without.hf_home = Some(empty_hf.path().to_path_buf());
                 auto_without.kv.qwen = kv;
                 auto_without.speculator = "auto".into();
-                resolve_speculator(&mut auto_without, target.path(), "qwen4_moe", &Default::default()).unwrap();
-                assert_eq!(auto_without.speculator, "off",
-                    "BMS auto without DFlash2 must fall back to off (never mtp): kv={kv:?} rtx={rtx} ranks={ranks:?}");
-                assert_eq!(auto_without.native_mtp_layers, 0);
+                if auto_qualified {
+                    let err = resolve_speculator(&mut auto_without, target.path(), "qwen4_moe", &Default::default()).unwrap_err();
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains(cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID)
+                            && msg.contains(cuteafd_loader::families::qwen4::draft_prefix::REVISION)
+                            && msg.contains("nest hf download")
+                            && msg.contains("SPECULATOR=off"),
+                        "missing pinned drafter on qualified BMS layout must refuse clearly: kv={kv:?} rtx={rtx} err={msg}",
+                    );
+                } else {
+                    resolve_speculator(&mut auto_without, target.path(), "qwen4_moe", &Default::default()).unwrap();
+                    assert_eq!(auto_without.speculator, "off",
+                        "BMS Spark auto without DFlash2 must resolve off (never mtp): kv={kv:?} rtx={rtx} ranks={ranks:?}");
+                    assert_eq!(auto_without.native_mtp_layers, 0);
+                }
 
-                // Explicit off stays off even when DFlash2 is installed.
-                let mut explicit_off = args(target.path(), 0, false);
-                (explicit_off.rtx, explicit_off.spark_ranks, explicit_off.available_sparks) = (rtx, ranks, ranks.unwrap_or(0));
-                explicit_off.hf_home = Some(seeded_hf.path().to_path_buf());
-                explicit_off.kv.qwen = kv;
-                explicit_off.speculator = "off".into();
-                resolve_speculator(&mut explicit_off, target.path(), "qwen4_moe", &Default::default()).unwrap();
-                assert_eq!(explicit_off.speculator, "off");
-                assert_eq!(explicit_off.native_mtp_layers, 0);
+                // Explicit off stays off with either seeded or empty HF_HOME.
+                for hf in [&seeded_hf, &empty_hf] {
+                    let mut explicit_off = args(target.path(), 0, false);
+                    (explicit_off.rtx, explicit_off.spark_ranks, explicit_off.available_sparks) = (rtx, ranks, ranks.unwrap_or(0));
+                    explicit_off.hf_home = Some(hf.path().to_path_buf());
+                    explicit_off.kv.qwen = kv;
+                    explicit_off.speculator = "off".into();
+                    resolve_speculator(&mut explicit_off, target.path(), "qwen4_moe", &Default::default()).unwrap();
+                    assert_eq!(explicit_off.speculator, "off");
+                    assert_eq!(explicit_off.native_mtp_layers, 0);
+                }
 
                 let mut explicit_dflash = args(target.path(), 0, false);
                 (explicit_dflash.rtx, explicit_dflash.spark_ranks, explicit_dflash.available_sparks) =
@@ -6311,7 +6315,9 @@ mod tests {
         let draft_cfg = include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json");
         let empty_hf = tempfile::tempdir().unwrap();
 
-        // 1. Pinned default drafter installed in HF_HOME resolves auto -> dflash2 AND file_args finds it.
+        // 1. Pinned default drafter installed in HF_HOME resolves auto -> dflash2 on qualified
+        //    0-Spark layouts AND file_args finds it; Spark-expert layouts resolve auto -> off
+        //    while explicit SPECULATOR=dflash2 on Sparks still resolves dflash2 and finds it.
         let pinned_hf = tempfile::tempdir().unwrap();
         let pinned_snap = pinned_hf.path()
             .join("hub")
@@ -6322,22 +6328,48 @@ mod tests {
         std::fs::write(pinned_snap.join("config.json"), draft_cfg).unwrap();
 
         for kv in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m, GqaRowServingLayout::I4mr] {
-            for (rtx, sparks) in [(1usize, 0usize), (2, 0), (1, 1), (1, 6), (1, 8), (2, 4)] {
-                let mut req = args(target.path(), sparks, false);
+            for rtx in [1usize, 2usize] {
+                let mut req = args(target.path(), 0, false);
                 req.rtx = rtx;
-                req.spark_ranks = Some(sparks);
-                req.available_sparks = sparks;
+                req.spark_ranks = Some(0);
+                req.available_sparks = 0;
                 req.hf_home = Some(pinned_hf.path().to_path_buf());
                 req.kv.qwen = kv;
                 req.speculator = "auto".into();
                 let resolved = file_args(req, target.path()).unwrap();
-                assert_eq!(resolved.speculator, "dflash2", "kv={kv:?} rtx={rtx} sparks={sparks}");
+                assert_eq!(resolved.speculator, "dflash2", "kv={kv:?} rtx={rtx}");
                 assert_eq!(resolved.native_mtp_layers, 0);
                 assert_eq!(resolved.drafter_snapshot.as_deref(), Some(pinned_snap.as_path()));
             }
+            for (rtx, sparks) in [(1usize, 1usize), (1, 6), (1, 8), (2, 4)] {
+                let mut auto_req = args(target.path(), sparks, false);
+                auto_req.rtx = rtx;
+                auto_req.spark_ranks = Some(sparks);
+                auto_req.available_sparks = sparks;
+                auto_req.hf_home = Some(pinned_hf.path().to_path_buf());
+                auto_req.kv.qwen = kv;
+                auto_req.speculator = "auto".into();
+                let resolved_auto = file_args(auto_req, target.path()).unwrap();
+                assert_eq!(resolved_auto.speculator, "off", "spark auto must stay off: kv={kv:?} rtx={rtx} sparks={sparks}");
+                assert_eq!(resolved_auto.native_mtp_layers, 0);
+                assert_eq!(resolved_auto.drafter_snapshot, None);
+
+                let mut explicit_req = args(target.path(), sparks, false);
+                explicit_req.rtx = rtx;
+                explicit_req.spark_ranks = Some(sparks);
+                explicit_req.available_sparks = sparks;
+                explicit_req.hf_home = Some(pinned_hf.path().to_path_buf());
+                explicit_req.kv.qwen = kv;
+                explicit_req.speculator = "dflash2".into();
+                let resolved_exp = file_args(explicit_req, target.path()).unwrap();
+                assert_eq!(resolved_exp.speculator, "dflash2", "spark explicit dflash2: kv={kv:?} rtx={rtx} sparks={sparks}");
+                assert_eq!(resolved_exp.native_mtp_layers, 0);
+                assert_eq!(resolved_exp.drafter_snapshot.as_deref(), Some(pinned_snap.as_path()));
+            }
         }
 
-        // 2. Snapshot directory missing config.json is treated as unavailable -> auto falls back to off.
+        // 2. Snapshot directory missing config.json on a qualified 0-Spark layout is refused
+        //    clearly with download instructions rather than silently degrading to off.
         let incomplete_hf = tempfile::tempdir().unwrap();
         let incomplete_snap = incomplete_hf.path()
             .join("hub")
@@ -6351,11 +6383,15 @@ mod tests {
         req.hf_home = Some(incomplete_hf.path().to_path_buf());
         req.kv.qwen = GqaRowServingLayout::I4mr;
         req.speculator = "auto".into();
-        resolve_speculator(&mut req, target.path(), "qwen4_moe", &Default::default()).unwrap();
-        assert_eq!(req.speculator, "off");
-        assert_eq!(req.native_mtp_layers, 0);
+        let err = resolve_speculator(&mut req, target.path(), "qwen4_moe", &Default::default()).unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("config.json") && err_msg.contains("nest hf download") && err_msg.contains("SPECULATOR=off"),
+            "incomplete snapshot must refuse clearly: {err_msg}",
+        );
 
-        // 3. Custom SPECULATOR_MODEL_ID resolves auto -> dflash2 when installed, off when absent.
+        // 3. Custom SPECULATOR_MODEL_ID resolves auto -> dflash2 on 0-Spark when installed,
+        //    and refuses clearly when absent.
         let custom_hf = tempfile::tempdir().unwrap();
         let custom_rev = "0123456789abcdef0123456789abcdef01234567";
         let custom_repo = custom_hf.path().join("hub/models--custom--Qwen4-DFlash2");
@@ -6369,9 +6405,9 @@ mod tests {
             ("SPECULATOR".into(), "auto".into()),
             ("SPECULATOR_MODEL_ID".into(), "custom/Qwen4-DFlash2".into()),
         ]);
-        let mut custom_req = args(target.path(), 2, false);
+        let mut custom_req = args(target.path(), 0, false);
         custom_req.rtx = 1;
-        custom_req.spark_ranks = Some(2);
+        custom_req.spark_ranks = Some(0);
         custom_req.hf_home = Some(custom_hf.path().to_path_buf());
         custom_req.kv.qwen = GqaRowServingLayout::I4mr;
         custom_req.speculator = "auto".into();
@@ -6384,23 +6420,45 @@ mod tests {
         missing_custom.hf_home = Some(empty_hf.path().to_path_buf());
         missing_custom.kv.qwen = GqaRowServingLayout::I4mr;
         missing_custom.speculator = "auto".into();
-        resolve_speculator(&mut missing_custom, target.path(), "qwen4_moe", &custom_cfg).unwrap();
-        assert_eq!(missing_custom.speculator, "off");
+        let custom_err = resolve_speculator(&mut missing_custom, target.path(), "qwen4_moe", &custom_cfg).unwrap_err();
+        let custom_err_msg = format!("{custom_err:#}");
+        assert!(
+            custom_err_msg.contains("custom/Qwen4-DFlash2") && custom_err_msg.contains("nest hf download"),
+            "missing custom drafter must refuse clearly: {custom_err_msg}",
+        );
 
-        // 4. Explicit --drafter-snapshot activates dflash2 under auto even with empty HF_HOME.
-        let mut snap_req = args(target.path(), 1, false);
-        snap_req.rtx = 1;
-        snap_req.spark_ranks = Some(1);
-        snap_req.hf_home = Some(empty_hf.path().to_path_buf());
-        snap_req.drafter_snapshot = Some(custom_snap.clone());
-        snap_req.kv.qwen = GqaRowServingLayout::I8I4m;
-        snap_req.speculator = "auto".into();
-        resolve_speculator(&mut snap_req, target.path(), "qwen4_moe", &Default::default()).unwrap();
-        assert_eq!(snap_req.speculator, "dflash2");
+        // 4. Explicit --drafter-snapshot activates dflash2 under auto even with empty HF_HOME
+        //    (both on qualified 0-Spark and Spark layouts), and EXPERT_BACKEND=local qualifies as 0-Spark.
+        for sparks in [0usize, 1usize] {
+            let mut snap_req = args(target.path(), sparks, false);
+            snap_req.rtx = 1;
+            snap_req.spark_ranks = Some(sparks);
+            snap_req.hf_home = Some(empty_hf.path().to_path_buf());
+            snap_req.drafter_snapshot = Some(custom_snap.clone());
+            snap_req.kv.qwen = GqaRowServingLayout::I8I4m;
+            snap_req.speculator = "auto".into();
+            resolve_speculator(&mut snap_req, target.path(), "qwen4_moe", &Default::default()).unwrap();
+            assert_eq!(snap_req.speculator, "dflash2", "sparks={sparks}");
+        }
 
-        // 5. Out-of-range topologies (3 RTX, 9 Sparks, spark_range) and --no-speculator stay off.
+        let local_cfg = std::collections::BTreeMap::from([("EXPERT_BACKEND".into(), "local".into())]);
+        let mut local_req = args(target.path(), 6, false);
+        local_req.rtx = 1;
+        local_req.spark_ranks = None;
+        local_req.available_sparks = 6;
+        local_req.hf_home = Some(pinned_hf.path().to_path_buf());
+        local_req.kv.qwen = GqaRowServingLayout::I4mr;
+        local_req.speculator = "auto".into();
+        resolve_speculator(&mut local_req, target.path(), "qwen4_moe", &local_cfg).unwrap();
+        assert_eq!(local_req.speculator, "dflash2");
+
+        // 5. Non-qualified topologies (3 RTX, Sparks, spark_range) and --no-speculator stay off
+        //    even without DFlash2 installed.
         for (label, rtx, sparks, range, no_spec) in [
             ("3xRTX", 3, Some(0), false, false),
+            ("1 Spark", 1, Some(1), false, false),
+            ("8 Sparks", 1, Some(8), false, false),
+            ("2xRTX 4 Sparks", 2, Some(4), false, false),
             ("9 Sparks", 1, Some(9), false, false),
             ("spark_range", 1, Some(0), true, false),
             ("no_speculator", 1, Some(0), false, true),
@@ -6411,20 +6469,20 @@ mod tests {
             req.available_sparks = sparks.unwrap_or(0);
             req.spark_range = range;
             req.no_speculator = no_spec;
-            req.hf_home = Some(pinned_hf.path().to_path_buf());
+            req.hf_home = Some(empty_hf.path().to_path_buf());
             req.kv.qwen = GqaRowServingLayout::I4m;
             req.speculator = "auto".into();
             resolve_speculator(&mut req, target.path(), "qwen4_moe", &Default::default()).unwrap();
             assert_eq!(req.speculator, "off", "{label} must resolve to off");
         }
 
-        // 6. Config-file SPECULATOR=off overrides auto even when DFlash2 is installed, and
+        // 6. Config-file SPECULATOR=off overrides auto (even with empty HF_HOME), and
         //    config-file SPECULATOR=mtp is refused on BMS.
         let cfg_off = std::collections::BTreeMap::from([("SPECULATOR".into(), "off".into())]);
         let mut off_req = args(target.path(), 0, false);
         off_req.rtx = 1;
         off_req.spark_ranks = Some(0);
-        off_req.hf_home = Some(pinned_hf.path().to_path_buf());
+        off_req.hf_home = Some(empty_hf.path().to_path_buf());
         off_req.kv.qwen = GqaRowServingLayout::I4mr;
         off_req.speculator = "auto".into();
         resolve_speculator(&mut off_req, target.path(), "qwen4_moe", &cfg_off).unwrap();
@@ -8205,7 +8263,20 @@ mod tests {
         )
         .unwrap();
 
-        let run_settings_only = |extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
+        let seeded_hf = tempfile::tempdir().unwrap();
+        let pinned_dir = seeded_hf.path()
+            .join("hub")
+            .join(format!("models--{}", cuteafd_loader::families::qwen4::draft_prefix::MODEL_ID.replace('/', "--")))
+            .join("snapshots")
+            .join(cuteafd_loader::families::qwen4::draft_prefix::REVISION);
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        std::fs::write(
+            pinned_dir.join("config.json"),
+            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+        ).unwrap();
+        let empty_hf = tempfile::tempdir().unwrap();
+
+        let run_settings_only_with_hf = |hf_home: &std::path::Path, extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
             let cfg_dir = (!cfg_lines.is_empty()).then(|| {
                 let tmp = tempfile::tempdir().unwrap();
                 std::fs::write(tmp.path().join("launch.config"), cfg_lines.join("\n") + "\n").unwrap();
@@ -8215,6 +8286,8 @@ mod tests {
                 "cuteafd".to_string(), "plan".to_string(),
                 dir.path().to_str().unwrap().to_string(),
                 "--resolve-settings-only".to_string(),
+                "--hf-home".to_string(),
+                hf_home.to_str().unwrap().to_string(),
             ];
             if let Some(ref d) = cfg_dir {
                 argv.push("--config".into());
@@ -8234,6 +8307,9 @@ mod tests {
             }
             run_plan_with_host(plan_args)
         };
+        let run_settings_only = |extra: &[&str], cfg_lines: &[&str]| -> Result<()> {
+            run_settings_only_with_hf(seeded_hf.path(), extra, cfg_lines)
+        };
 
         let assert_needs_bms_rollout = |err: anyhow::Error, context: &str| {
             let has_typed = err.chain().any(|cause| {
@@ -8242,27 +8318,42 @@ mod tests {
             assert!(has_typed, "{context}: expected NeedsBmsRollout, got {err:#}");
         };
 
-        // Positive (#493, #788): 1x/2x RTX, 0..=8 Sparks, DECODE_ROWS<=64, SPECULATOR=auto (dflash2 when installed, else off) | off | dflash2 across i4m, i8:i4m, i4mr.
-        for (label, extra, cfg) in [
-            ("1xRTX i4mr off", &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
-            ("1xRTX i4mr:i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"][..]),
-            ("1xRTX i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
-            ("1xRTX i4m auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
-            ("1xRTX i8:i4m auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
-            ("2xRTX i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
-            ("1xRTX spark1 i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
-            ("1xRTX spark8 i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=8"][..]),
-            ("2xRTX spark4 i4mr auto", &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=4"][..]),
-            ("1xRTX i4mr vision spark", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"][..]),
-            ("2xRTX cfg i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
-            ("2xRTX cli i4mr dflash2", &["--rtx", "2", "--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr"][..]),
-            ("1xRTX spark1 i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
-            ("1xRTX spark_hosts i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
-            ("2xRTX spark4 i4mr dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=4"][..]),
-            ("2xRTX i4m dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
-            ("2xRTX i8:i4m dflash2", &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+        // Positive (#493, #788): 1x/2x RTX, 0..=8 Sparks, DECODE_ROWS<=64, SPECULATOR=auto
+        // (dflash2 on 0-Spark with installed drafter, off on Sparks) | off | dflash2 across i4m, i8:i4m, i4mr.
+        for (label, hf_home, extra, cfg) in [
+            ("1xRTX i4mr off", empty_hf.path(), &["--speculator", "off"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i4mr:i4mr dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr:i4mr", "RTX_GPUS=1", "SPARK_COUNT=0", "DECODE_ROWS=64", "DECODE_GRAPH_BUCKETS=off"][..]),
+            ("1xRTX i4mr auto", seeded_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i4m auto", seeded_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("1xRTX i8:i4m auto", seeded_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=1", "SPARK_COUNT=0"][..]),
+            ("2xRTX i4mr auto", seeded_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+            ("1xRTX spark1 i4mr auto (empty hf -> off)", empty_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
+            ("1xRTX spark8 i4mr auto (empty hf -> off)", empty_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=8"][..]),
+            ("2xRTX spark4 i4mr auto (empty hf -> off)", empty_hf.path(), &["--speculator", "auto"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=4"][..]),
+            ("1xRTX i4mr vision spark", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "VISION=spark"][..]),
+            ("2xRTX cfg i4mr dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+            ("2xRTX cli i4mr dflash2", seeded_hf.path(), &["--rtx", "2", "--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr"][..]),
+            ("1xRTX spark1 i4mr dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_COUNT=1"][..]),
+            ("1xRTX spark_hosts i4mr dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=1", "SPARK_HOSTS=ostrich"][..]),
+            ("2xRTX spark4 i4mr dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4mr", "RTX_GPUS=2", "SPARK_COUNT=4"][..]),
+            ("2xRTX i4m dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
+            ("2xRTX i8:i4m dflash2", seeded_hf.path(), &["--speculator", "dflash2"][..], &["GQA_KV_CACHE=i8:i4m", "RTX_GPUS=2", "SPARK_COUNT=0"][..]),
         ] {
-            run_settings_only(extra, cfg).unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            run_settings_only_with_hf(hf_home, extra, cfg).unwrap_or_else(|e| panic!("{label}: {e:#}"));
+        }
+
+        // Negative: missing pinned drafter on qualified 0-Spark BMS auto refuses clearly.
+        for rtx in ["1", "2"] {
+            let missing = run_settings_only_with_hf(
+                empty_hf.path(),
+                &["--speculator", "auto"],
+                &["GQA_KV_CACHE=i4mr", &format!("RTX_GPUS={rtx}"), "SPARK_COUNT=0"],
+            ).unwrap_err();
+            let msg = format!("{missing:#}");
+            assert!(
+                msg.contains("nest hf download") && msg.contains("SPECULATOR=off"),
+                "{rtx}xRTX missing pinned drafter must refuse clearly: {msg}",
+            );
         }
 
         // Negative: i8:i4mr, >2 RTX, and >8 Sparks fail closed with NeedsBmsRollout.

@@ -1936,7 +1936,8 @@ if [[ -n "$p3_check_phase" ]]; then
       p3_check_settings+=("DECODE_ROWS=$(get DECODE_ROWS)")
     fi
     if [[ "$family" == qwen4_moe ]]; then
-      for key in SPARK_COUNT SPARK_HOSTS DECODE_GRAPH_BUCKETS VISION; do
+      p3_check_settings+=("SPARK_COUNT=$ranks")
+      for key in DECODE_GRAPH_BUCKETS VISION SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION; do
         [[ -z "$(get "$key")" ]] || p3_check_settings+=("$key=$(get "$key")")
       done
     fi
@@ -2169,37 +2170,24 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
-# With the coordinator cards resolved: Qwen4 MoE's qualified non-BMS layouts (one or two RTX coordinators,
-# no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551; on
-# 2 RTX it drafts beside the head on the first card). On BMS KV caches (`i4m`, `i8:i4m`, `i4mr`) across
-# 1..=2 RTX and 0..=8 Sparks (#788), `SPECULATOR=auto` resolves to DFlash2 whenever a DFlash2 drafter
-# snapshot is installed/configured, and falls back cleanly to `off` when unavailable (native MTP stays
-# refused on BMS per RFC #402 C2). Non-BMS Spark-expert layouts keep the planner's automatic choice (`off`).
+# With the coordinator cards resolved: Qwen4 MoE's qualified 0-Spark layouts (one or two RTX coordinators,
+# no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
+# on 2 RTX it drafts beside the head on the first card) for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`)
+# KV caches; a missing drafter checkpoint fails launch with its download command rather than silently serving
+# without speculation. Spark-expert layouts (`1..=8` Sparks, both non-BMS and BMS) keep the planner's
+# automatic choice (`off`) until qualified on hardware; explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
+# and 0..=8 Sparks across both non-BMS and BMS KV (native MTP stays refused on BMS per RFC #402 C2).
 # The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
 # COORDINATOR_SPLIT=off keeps the first alone.
 qwen4_moe_coordinators=1
 [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
-if [[ "$family" == qwen4_moe && "$speculator" == auto ]]; then
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
+  speculator=dflash2
   if [[ "$kv_cache" == *i4m* ]]; then
     qwen4_bms_drafter="$(get SPECULATOR_MODEL_ID)"
     [[ -n "$qwen4_bms_drafter" ]] || qwen4_bms_drafter="$default_drafter"
-    qwen4_bms_draft_rev="$(get SPECULATOR_MODEL_REVISION)"
-    if [[ -z "$qwen4_bms_draft_rev" && "$qwen4_bms_drafter" == RadixArk/Qwen4-35B-A3B-Dflash2 ]]; then
-      qwen4_bms_draft_rev=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
-    fi
-    if qwen4_bms_snap="$(snapshot_of "$qwen4_bms_drafter" "$qwen4_bms_draft_rev" 2>/dev/null)" && [[ -f "$qwen4_bms_snap/config.json" ]]; then
-      speculator=dflash2
-      if ((ranks == 0)); then
-        echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
-      else
-        echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX + $ranks Spark(s) with BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
-      fi
-    else
-      speculator=off
-      echo "note: Qwen4 MoE with BMS $kv_cache has no installed DFlash2 drafter ($qwen4_bms_drafter${qwen4_bms_draft_rev:+@$qwen4_bms_draft_rev}); serving SPECULATOR=off (native MTP is refused on BMS)" >&2
-    fi
-  elif [[ "$ranks" == 0 ]]; then
-    speculator=dflash2
+    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
+  else
     echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
   fi
 fi
@@ -2391,6 +2379,11 @@ case "$speculator" in
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
+      if [[ "$family" == qwen4_moe && ! -f "$draft_snapshot/config.json" ]]; then
+        echo "missing config.json in drafter snapshot $drafter${draft_revision:+@$draft_revision} ($draft_snapshot)" >&2
+        echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2
+        exit 1
+      fi
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
