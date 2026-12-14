@@ -1522,6 +1522,10 @@ fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
         let measured = live.admit(request)?;
         assert_charged_once(&forecast.solved, &measured.solved, &samples);
         assert_eq!(measured.onboard, forecast.onboard);
+        for gpu in 0..gpus as u8 {
+            assert!(crate::placement::planner::assert_pooled_small_rounding(&forecast.solved,
+                crate::placement::planner::Location::coordinator(gpu)) > 0);
+        }
         crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
     }
     Ok(())

@@ -601,6 +601,63 @@ fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
     Ok(())
 }
 
+/// Sub-MiB device requests share SM120 driver blocks, so each GPU charges one
+/// rounding per phase over every live small request. Measured LFM3 1.7B
+/// graphs-off runs (2026-12-12, b650bf2b22, TP1 and TP2 rtx0): the 15 device
+/// sampler planes (2,779,136 B) and the 768 B selector output occupied two
+/// blocks, 1,414,400 B the plan did not hold.
+#[test]
+fn sub_mib_requests_charge_the_shared_driver_block_rounding() -> Result<()> {
+    use crate::placement::{graph_reserve, planner as p};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let checkpoint = synthetic_checkpoint();
+    let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+        id: id.into(),
+        locations,
+        physical_bytes: 32 << 30,
+        logical_bytes: 32 << 30,
+        headroom: 1 << 30,
+        baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+    };
+    for world in [1usize, 2] {
+        let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+        let mut budgets = (0..world)
+            .map(|rank| budget(&format!("rtx{rank}"), vec![p::Location::coordinator(rank as u8)]))
+            .collect::<Vec<_>>();
+        budgets.push(budget("host", vec![p::Location::HOST, p::Location::PINNED]));
+        let plan = MemoryPolicy::default().scoped(|| {
+            lfm3_placement::solve(
+                &checkpoint,
+                lfm3_placement::Settings {
+                    formats: cache::KvFormats::default(),
+                    context: p::Context::pinned(8192),
+                    pool: None,
+                    target: None,
+                    slots: 4,
+                    rows: 4096,
+                    head_rows: 64,
+                    mark_slots: 4,
+                    device_sampling: true,
+                    peer_diagnostics: false,
+                    weight_limit: crate::placement::ResidentWeights(u64::MAX),
+                    host_prefix: None,
+                    graphs: &graphs,
+                },
+                budgets,
+                64 << 20,
+            )
+        })?;
+        for rank in 0..world {
+            let small = p::assert_pooled_small_rounding(&plan, p::Location::coordinator(rank as u8));
+            assert!(small > 0, "world={world} rank={rank}");
+            if world == 1 {
+                assert_eq!(small, 2_779_904, "measured TP1 sampler planes and selector output");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the published LiquidAI checkpoint at LFM3_TEST_SNAPSHOT"]
 fn published_checkpoint_headers_roles_and_pages() -> Result<()> {

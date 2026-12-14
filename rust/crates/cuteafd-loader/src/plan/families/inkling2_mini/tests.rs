@@ -408,6 +408,41 @@ fn mini_ordinary_host_mapping_admission_is_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sub-MiB device requests share SM120 driver blocks: each phase charges one
+/// rounding over every live small request on the GPU. Measured Mini 1x RTX
+/// min runs (2026-12-10, w47 and w49): 15,192,320 B of small requests (the
+/// device sampler's 15 planes among them) took 1,584,896 B the plan lacked.
+#[test]
+fn mini_sub_mib_requests_charge_the_shared_driver_block_rounding() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather,Coordinator,FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Location,Operation,PrefillShape};
+    let (cfg,dir,checkpoint)=mini_test_checkpoint()?;
+    let input=PlanInput::open(dir.path())?;
+    let shape=PrefillShape {rows:256,waves:1};
+    let facts=gather(&FactsRequest {
+        vision:crate::plan::MediaMode::Off,vision_replicas:1,media_cache_bytes:None,
+        checkpoint:&checkpoint,catalog:input.expert_catalog()?,cfg:&cfg,
+        kv_format:cuteafd_core::GqaRowServingLayout::I8,swa_format:cuteafd_core::GqaRowServingLayout::I8,
+        drafter:None,dflash:None,manifest_path:None,manifest:None,
+        coordinator:Coordinator::Planned {card:crate::placement::CoordinatorCard::planned(96<<30,None)},
+        prefill:shape,decode_graphs:false,decode_graph_buckets:false,decode_rows:64,context_tokens:4096,pool_tokens:Some(8192),
+        target_pool_tokens:None,sequences:4,host:(512<<30,480<<30),
+        host_cache_bytes:None,prefix_entries:8,prefix_mark_budget:2<<30,
+        head:crate::plan::layout::LayoutOptions::default().bf16_target_head,expert_usage:false,
+        resident_weight_limit:crate::placement::ResidentWeights(u64::MAX),
+    })?;
+    let req=shared::request(facts.context,Some(8192),facts.routed.len(),shape,
+        Operation::Serving,facts.resident_weight_limit);
+    // Default policy: a GPU reserve override drops anonymous allowances.
+    let plan=cuteafd_core::memory_policy::MemoryPolicy::default().scoped(||facts.admit(req))?.solved;
+    let gpu=Location::coordinator(0);
+    assert!(plan.facts.allocations.iter().any(|owner| owner.id.contains(".sampler.") && owner.location==gpu),
+        "the device sampler planes are planned");
+    assert!(crate::placement::planner::assert_pooled_small_rounding(&plan,gpu)>0);
+    Ok(())
+}
+
 /// CPU-only actual bundled checkpoint header/manifest, fixed injected budgets.
 /// No DSO, CUDA, payload fetch or private BMS activation.
 #[test]
