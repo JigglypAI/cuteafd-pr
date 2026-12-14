@@ -200,6 +200,8 @@ fn coordinate_inner(streams: &mut [TcpStream],
     let decision = serde_json::to_vec(&Frame::Commit { success })?;
     for (phase, bytes) in [("body", decision.as_slice()), ("delimiter", &b"\n"[..])] {
         for (rank, stream) in streams.iter_mut().enumerate() {
+            #[cfg(test)]
+            tests::inject_commit_failure(phase, rank, stream)?;
             stream.write_all(bytes).with_context(|| format!(
                 "push group {} rank {rank} commit decision {phase}", id.unwrap_or_default()))?;
         }

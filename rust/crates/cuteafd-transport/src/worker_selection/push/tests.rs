@@ -596,9 +596,32 @@ fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
     Ok(())
 }
 
+// Only the test driver thread can arm this one-shot fault. Half-close the
+// real socket immediately before the selected write, without racing TCP.
+thread_local! {
+    static FAIL_COMMIT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn inject_commit_failure(phase: &str, rank: usize, stream: &TcpStream) -> Result<()> {
+    if rank == 1 && FAIL_COMMIT.get() == Some(phase) {
+        FAIL_COMMIT.set(None);
+        stream.shutdown(std::net::Shutdown::Write)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
-    let socket = format!("@cuteafd-push-partial-{}", std::process::id());
+    partial_commit_failure("body")
+}
+
+#[test]
+fn partial_commit_delimiter_failure_retires_committed_worker_before_ready() -> Result<()> {
+    partial_commit_failure("delimiter")
+}
+
+fn partial_commit_failure(phase: &'static str) -> Result<()> {
+    let socket = format!("@cuteafd-push-partial-{phase}-{}", std::process::id());
     let listener = Listener::bind(&socket)?;
     let hub = thread::spawn(move || -> Result<()> {
         let conn = listener.accept()?;
@@ -622,38 +645,53 @@ fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
     let (second, local_b) = pair()?;
     let mut jobs = Vec::new();
     for (rank, mut stream) in [spark, local_a, local_b].into_iter().enumerate() {
-        let fault = (rank == 1).then(|| first.try_clone()).transpose()?;
+        let selection = selection.clone();
         jobs.push(thread::spawn(move || -> Result<_> {
             assert!(offer(&mut stream, Some(rank_offer(rank)))?.credentials().is_some());
             joined(&mut stream, true)?;
-            // Begin arrived and the coordinator cannot start the broadcast
-            // until our Completed. Half-close only its outgoing direction.
-            if let Some(driver) = fault {
-                driver.shutdown(std::net::Shutdown::Write)?;
-            }
-            let candidate = tempfile::tempfile()?;
-            match completed(&mut stream, true) {
-                Ok(true) => Ok(Some(candidate)),
+            let candidate = std::sync::Arc::new(tempfile::tempfile()?);
+            let owner = std::sync::Arc::downgrade(&candidate);
+            let committed = match completed(&mut stream, true) {
+                Ok(true) => {
+                    assert_eq!((rank, phase), (0, "delimiter"));
+                    // Order the driver's FIN before Ready. The Spark service
+                    // owns weights locally until installed.acknowledge succeeds.
+                    assert_eq!(stream.peek(&mut [0u8])?, 0);
+                    let startup = move || -> Result<_> {
+                        let report = super::super::tests::admission_report(&selection);
+                        let installed = super::super::InstalledModelAdmission::new(
+                            rank, selection, Some(report))?.with_session_id(71)?;
+                        installed.acknowledge(&mut stream)?;
+                        Ok((installed, candidate))
+                    };
+                    let error = startup().err().context("entered serving with a cancelled push")?;
+                    assert!(error.to_string().contains("push coordinator disconnected before Ready"),
+                        "{error:#}");
+                    true
+                }
                 Ok(false) => anyhow::bail!("mount fallback after a broken control stream"),
                 Err(error) => {
                     assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
                         Some(std::io::ErrorKind::UnexpectedEof), "rank {rank}: {error:#}");
-                    Ok(None)
+                    drop(candidate);
+                    false
                 }
-            }
+            };
+            assert!(owner.upgrade().is_none(), "rank {rank} still owns its push candidate");
+            Ok(committed)
         }));
     }
     let client = PushClient::at(socket, Duration::from_secs(5))?;
+    FAIL_COMMIT.set(Some(phase));
     let err = pending.push_weights(vec![first, second], |offers|
         Ok(client.create(specs(offers), &empty_plan())?)).unwrap_err();
-    assert!(err.to_string().contains("push group 23 rank 1 commit decision body"), "{err:#}");
+    assert_eq!(FAIL_COMMIT.take(), None);
+    assert!(err.to_string().contains(&format!("push group 23 rank 1 commit decision {phase}")), "{err:#}");
     assert!(pending.wait().unwrap_err().is::<super::super::AdmissionCancelled>());
     assert!(super::super::peer_selection_digest(peer)?.is_none());
     hub.join().unwrap()?;
-    let mut retained = Vec::new();
     for (rank, job) in jobs.into_iter().enumerate() {
-        if job.join().unwrap()?.is_some() { retained.push(rank); }
+        assert_eq!(job.join().unwrap()?, rank == 0 && phase == "delimiter");
     }
-    assert!(retained.is_empty(), "ranks kept candidates: {retained:?}");
     Ok(())
 }

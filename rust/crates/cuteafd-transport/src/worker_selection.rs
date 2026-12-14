@@ -2456,7 +2456,7 @@ mod tests {
                 rings: SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } }).unwrap()
     }
 
-    fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
+    pub(super) fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {
         use cuteafd_core::{
             ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
             SparkRuntimeInventory, SparkSlice,
