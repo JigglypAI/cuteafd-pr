@@ -335,10 +335,48 @@ wip_resolve_coordinator_memory_budget() {
 
 wip_resolve_coordinator_memory_budget
 
+wip_requested_slot="$slot"
+wip_clone_allow_existing=0
+wip_clone_resolution_note=""
+wip_resolve_clone_slot_target() {
+  local target_state_dir="$1" mode="$2" rev res status=0
+  [[ -n "$from_slot" ]] || return 0
+  rev="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)"
+  [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=no 2>/dev/null || true)" ]] || rev+=" dirty"
+  local -a args=(
+    "$repo_root/scripts/lib/wip_slot_lifecycle.py" resolve-clone-slot
+    --state-dir "$target_state_dir"
+    --cache-root "$(cuteafd_cache_root)"
+    --instance "${WIP_INSTANCE:-}"
+    --slot "$wip_requested_slot"
+    --from-slot "$from_slot"
+    --revision "$rev"
+    --owner "${PEERSWARM_PEER:-}"
+    --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+    --task "${CUTEAFD_WIP_TASK:-}"
+  )
+  if [[ "$mode" == dry ]]; then
+    args+=(--check-locks --no-docker)
+  fi
+  res="$(python3 "${args[@]}")" || status=$?
+  ((status == 0)) || exit "$status"
+  local parsed resolved_slot allow_existing action redirected reason
+  parsed="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); r=" ".join(str(d.get("reason") or "").split()); print("\t".join([d["slot"], str(int(bool(d["allow_existing"]))), d["action"], str(int(bool(d["redirected"]))), r]))' "$res")"
+  IFS=$'\t' read -r resolved_slot allow_existing action redirected reason <<<"$parsed"
+  slot="$resolved_slot"
+  wip_clone_allow_existing="$allow_existing"
+  if ((redirected)); then
+    wip_clone_resolution_note="clone from $from_slot -> $action (from $wip_requested_slot${reason:+; $reason})"
+  else
+    wip_clone_resolution_note="clone from $from_slot -> $action"
+  fi
+}
+
 if ((dry_run)); then
+  wip_resolve_clone_slot_target "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" dry
   echo "WIP dry-run passed; no container, image, SSH or build operation was performed."
   echo "  config: $RELEASE_CONFIG"
-  echo "  slot: $slot (role $role)"
+  echo "  slot: $slot (role $role${wip_clone_resolution_note:+; $wip_clone_resolution_note})"
   echo "  PeerSwarm item: ${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-<unset>}}"
   echo "  containers: $(release_wip_container coordinator), $(release_wip_container spark-expert)"
   echo "  WIP root: ${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
@@ -643,6 +681,10 @@ exec {wip_instance_lock}>"$wip_builds_parent/.${coordinator_container}.lock"
 flock -w 14400 "$wip_instance_lock" || release_die "timed out waiting for $coordinator_container build lock"
 exec {wip_root_lock}>"$state_dir/.build.lock"
 flock -w 14400 "$wip_root_lock" || release_die "timed out waiting for $state_dir build lock"
+wip_resolve_clone_slot_target "$state_dir" live
+if [[ -n "$wip_clone_resolution_note" ]]; then
+  echo "WIP clone target: slot=$slot ($wip_clone_resolution_note)"
+fi
 wip_generation="$(</proc/sys/kernel/random/uuid)"
 wip_slot_writer() {
   local host="$1"; shift
@@ -671,6 +713,14 @@ wip_publish_expert() {
   return "$status"
 }
 wip_slot_writer '' claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"
+wip_claim_revision="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)"
+[[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=no 2>/dev/null || true)" ]] || wip_claim_revision+=" dirty"
+python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" record-slot-owner \
+  --state-dir "$state_dir" --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+  --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+  --from-slot "${from_slot:-}" --revision "$wip_claim_revision" \
+  --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" \
+  --task "${CUTEAFD_WIP_TASK:-}"
 
 snapshot_args=(
   -a --delete --delete-excluded
@@ -1549,7 +1599,9 @@ wip_clone_role() {
 }
 if [[ -n "$from_slot" ]]; then
   echo "== cloning WIP slot $from_slot -> $slot =="
-  [[ ! -e "$state_dir/slots/$slot" ]] || release_die "destination already exists: $state_dir/slots/$slot"
+  if (( ! wip_clone_allow_existing )); then
+    [[ ! -e "$state_dir/slots/$slot" ]] || release_die "destination already exists: $state_dir/slots/$slot"
+  fi
   wip_clone_role '' coordinator
   if ((wip_spark_leg)); then wip_clone_role "$seed_host" spark-expert; fi
 fi
@@ -2429,7 +2481,14 @@ if ((wip_spark_leg)); then
   printf '%s\n' "$seed_host" >"$state_dir/slots/$slot/seed-host.tmp"
   mv "$state_dir/slots/$slot/seed-host.tmp" "$state_dir/slots/$slot/seed-host"
 fi
-release_record_wip_slot "$slot"
+CUTEAFD_WIP_REQUESTED_SLOT="${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" release_record_wip_slot "$slot"
+if [[ -n "$from_slot" ]]; then
+  python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" retire-clone-slots \
+    --state-dir "$state_dir" --cache-root "$(cuteafd_cache_root)" \
+    --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+    --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+    --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" >/dev/null || true
+fi
 if [[ "$role" == both || -n "$from_slot" ]]; then
   echo "WIP slot '$slot' is ready. Launch it with: ./run.sh --wip '$slot' --restart"
 else

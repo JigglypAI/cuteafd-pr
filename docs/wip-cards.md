@@ -171,10 +171,17 @@ next alternating pair, 1 is final failure and 2 invalid evidence. Supply
 all existing summaries in launch order using repeated `--summary` options;
 retain the kit's pinned slot/commit and family-specific correctness gates.
 
-Optional `--build baseline=REV --build candidate=REV` freezes separate source
-worktrees, uses identical family scopes, stages sealed slots to the union of
-selected Spark hosts, and checks every card's local/remote seals before launch.
-Builds use `build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
+Optional `--build baseline=REV --build candidate=REV` freezes separate commit-scoped
+source worktrees (`source-<arm>-<sha12>`), uses identical family scopes, stages
+sealed slots to the union of selected Spark hosts, and checks every card's
+local/remote seals before launch. Rebuilding a new commit under the same `--task`
+reuses its idle WIP root in place without colliding with the old commit's source
+checkout; if the WIP root is in use by a running container/active lock or owned by
+a prior task of the same `(PEERSWARM_PEER, PEERSWARM_ITEM_ID)`, `--build` derives
+a fresh commit-scoped instance and slot (`<name>-<sha8>`) without touching the
+existing root, retires superseded idle slot registrations for GC after seal, and
+prints every resolved name in `--dry-run`. Roots owned by another owner/item still
+fail closed. Builds use `build.lock`, nice 19 and 16 CPU jobs. Sources with opt-in export
 locking take the specifically mounted raptor GPU lock only during native/AOT
 work. Legacy frozen sources hold that lock for the full build instead; the
 mode is logged and recorded per arm. No scripts are overlaid into frozen arms.

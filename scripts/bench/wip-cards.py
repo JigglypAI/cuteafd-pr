@@ -59,6 +59,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import card_qualification  # noqa: E402
+import wip_slot_lifecycle  # noqa: E402
 _cdi_spec = importlib.util.spec_from_file_location('cdi_gpus', REPO / 'scripts/lib/cdi_gpus.py')
 _cdi = importlib.util.module_from_spec(_cdi_spec)
 _cdi_spec.loader.exec_module(_cdi)
@@ -1945,8 +1946,8 @@ def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry):
     for name, arm in arms.items():
         if name in builds:
             # The commit pinned by resolve_builds, never a ref resolved again here.
-            repo = cuteafd_paths.builds_root(REPO) / task / ('source-' + name)
             wanted = builds[name]
+            repo = Path(arm['source']) if arm.get('source') else resolve_build_source(task, name, wanted, dry=dry)[0]
         elif name in explicit:
             repo, wanted = explicit[name], None
         elif 'release' in arm:
@@ -5569,6 +5570,10 @@ def marker(path):
     path=path/'.wip-card-owner.json'
     if path.is_symlink(): raise RuntimeError('refusing marker symlink '+str(path))
     return json.loads(path.read_text()) if path.is_file() else None
+def meta_marker(path):
+    path=path/'.wip-card-meta.json'
+    if path.is_symlink(): raise RuntimeError('refusing meta symlink '+str(path))
+    return json.loads(path.read_text()) if path.is_file() else None
 def sealed_payload(root,instance):
     # A root whose own marker is missing is ours only if all it holds are slots
     # wip.sh sealed for this instance: every role's META matches its FINGERPRINT
@@ -5999,7 +6004,29 @@ def resolve_builds(items):
     return builds
 
 
-def owner_marker_script(root, task, instance, slot, revision, local=False):
+class _SameOwnerForeignRoot(ValueError):
+    """Remote host holds a prior task's WIP root belonging to the same `(owner, item_id)`."""
+
+    def __init__(self, host, foreign_task, message, claimed_hosts=()):
+        super().__init__(message)
+        self.host = host
+        self.foreign_task = foreign_task
+        self.claimed_hosts = tuple(claimed_hosts)
+
+
+def owner_marker_script(
+    root,
+    task,
+    instance,
+    slot,
+    revision,
+    local=False,
+    *,
+    owner=None,
+    item_id=None,
+    requested_instance=None,
+    requested_slot=None,
+):
     # A direct WIP retry may predate the cards owner marker. Adopt only a single
     # slot whose seals, identity and frozen source all match this build task.
     # The marker goes in the root wip.sh builds on this host (host_root_sources).
@@ -6007,7 +6034,16 @@ def owner_marker_script(root, task, instance, slot, revision, local=False):
     # tree, still proves this task's ownership of a root that is empty or holds
     # only slots sealed for this instance; the legacy tree is never written.
     here, base, legacy_root = host_root_sources(root, local)
-    return """import hashlib,json,pathlib
+    meta = {'schema': 1, 'task': task, 'instance': instance, 'slot': slot, 'revision': revision}
+    if owner:
+        meta['owner'] = owner
+    if item_id is not None:
+        meta['item_id'] = int(item_id)
+    if requested_instance:
+        meta['requested_instance'] = requested_instance
+    if requested_slot:
+        meta['requested_slot'] = requested_slot
+    return """import hashlib,json,pathlib,tempfile
 """ + ROOT_GUARDS + """
 p=ROOT_HERE
 legacy=ROOT_LEGACY
@@ -6018,12 +6054,29 @@ require_inside(legacy,pathlib.Path.home())
 p.mkdir(parents=True,exist_ok=True)
 m=p/'.wip-card-owner.json'
 owner=OWNER
+meta_new=META_NEW
+def foreign_hint(base_dir):
+    try:
+        em=meta_marker(base_dir)
+    except Exception:
+        return ''
+    if not isinstance(em,dict): return ''
+    parts=[]
+    if isinstance(em.get('owner'),str) and em['owner'].strip(): parts.append('owner='+em['owner'].strip())
+    if isinstance(em.get('item_id'),int) and not isinstance(em.get('item_id'),bool) and em['item_id']>0: parts.append('item_id='+str(em['item_id']))
+    return (' '+' '.join(parts)) if parts else ''
 got=marker(p)
 if got is not None:
-    assert got==owner, 'foreign WIP owner task='+str(got.get('task') if isinstance(got,dict) else got)
+    assert got==owner, 'foreign WIP owner task='+str(got.get('task') if isinstance(got,dict) else got)+foreign_hint(p)
+    em=meta_marker(p)
+    if isinstance(em,dict):
+        if meta_new.get('owner') and em.get('owner') and em.get('owner')!=meta_new.get('owner'):
+            assert False, 'foreign WIP owner task='+str(got.get('task'))+foreign_hint(p)
+        if meta_new.get('item_id') is not None and em.get('item_id') is not None and em.get('item_id')!=meta_new.get('item_id'):
+            assert False, 'foreign WIP owner task='+str(got.get('task'))+foreign_hint(p)
 elif legacy!=p and marker(legacy) is not None:
     old=marker(legacy)
-    assert old==owner, 'foreign WIP owner (pre-PeerSwarm marker) task='+str(old.get('task') if isinstance(old,dict) else old)
+    assert old==owner, 'foreign WIP owner (pre-PeerSwarm marker) task='+str(old.get('task') if isinstance(old,dict) else old)+foreign_hint(legacy)
     assert not any(p.iterdir()) or sealed_payload(p,INSTANCE), 'a pre-PeerSwarm marker vouches only for slots sealed for this instance'
 elif any(p.iterdir()):
     slots=p/'slots'
@@ -6042,7 +6095,17 @@ elif any(p.iterdir()):
         assert revision_bytes.decode().strip()==REVISION, 'source revision mismatch'
         assert hashlib.sha256(revision_bytes).hexdigest()+'  ./.cuteafd-source-revision' in proof(d/'SOURCE_SHA256SUMS',d).decode().splitlines(), 'unsealed source revision'
 m.write_text(json.dumps(owner))
-""".replace('ROOT_HERE', here).replace('ROOT_BASE', base).replace('ROOT_LEGACY', legacy_root).replace('OWNER', repr(dict(task=task, instance=instance))).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
+mp=p/'.wip-card-meta.json'
+if mp.is_symlink(): raise RuntimeError('refusing meta symlink '+str(mp))
+fd,tmp_name=tempfile.mkstemp(prefix='.wip-card-meta.',dir=p)
+try:
+    with os.fdopen(fd,'w') as fh:
+        json.dump(meta_new,fh,sort_keys=True)
+    os.replace(tmp_name,mp)
+except BaseException:
+    pathlib.Path(tmp_name).unlink(missing_ok=True)
+    raise
+""".replace('ROOT_HERE', here).replace('ROOT_BASE', base).replace('ROOT_LEGACY', legacy_root).replace('OWNER', repr(dict(task=task, instance=instance))).replace('META_NEW', repr(meta)).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
 
 
 def inline_check_error(error, host, what, instance=None):
@@ -6058,7 +6121,34 @@ def inline_check_error(error, host, what, instance=None):
     return ValueError(f'{host}: {what} check failed: {tail}')
 
 
-def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
+def _parse_foreign_owner_hint(stderr):
+    """Extract `(task, owner, item_id)` from an `owner_marker_script` foreign WIP owner stderr line."""
+    match = re.search(r'^AssertionError: foreign WIP owner[^\n]*?task=(\S+)(.*)$', stderr or '', re.M)
+    if not match:
+        return None
+    foreign_task = match.group(1)
+    rest = match.group(2)
+    owner_m = re.search(r'\bowner=(\S+)', rest)
+    item_m = re.search(r'\bitem_id=(\d+)\b', rest)
+    return (
+        foreign_task,
+        owner_m.group(1) if owner_m else None,
+        int(item_m.group(1)) if item_m else None,
+    )
+
+
+def claim_root(
+    root,
+    task,
+    arm,
+    revision,
+    seed_candidates,
+    staged,
+    dry=False,
+    *,
+    owner=None,
+    item_id=None,
+):
     """Write this task's owner marker before any build work touches the root: on
     raptor and, for a both-role build, every host the slot is staged to
     (`staged`, the staging config's Spark ranks) plus any seed that may compile
@@ -6074,55 +6164,159 @@ def claim_root(root, task, arm, revision, seed_candidates, staged, dry=False):
     unused = [h for h in HOSTS if h not in hosts]
     if arm['build_role'] == 'both' and unused:
         print(f"# owner marker skips Sparks this build does not stage to: {','.join(unused)}")
+    claimed_hosts = []
     for host in hosts:
         if dry:
             continue
-        marker = owner_marker_script(root, task, arm['instance'], arm['slot'], revision, local=host == 'raptor')
+        marker = owner_marker_script(
+            root, task, arm['instance'], arm['slot'], revision, local=host == 'raptor',
+            owner=owner, item_id=item_id,
+            requested_instance=arm.get('requested_instance'),
+            requested_slot=arm.get('requested_slot'),
+        )
         command = ['python3', '-c', marker]
         try:
             run(command if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(command)])
+            claimed_hosts.append(host)
         except subprocess.CalledProcessError as error:
             # An unreachable automatic seed is skipped by wip.sh too; anything else stops.
             if arm['seed_explicit'] or host not in seed_hosts or error.returncode != 255:
+                if host != 'raptor' and owner and item_id is not None:
+                    hint = _parse_foreign_owner_hint(error.stderr or '')
+                    if hint and hint[1] == owner and hint[2] == item_id:
+                        err = inline_check_error(error, host, 'owner marker', arm['instance'])
+                        raise _SameOwnerForeignRoot(host, hint[0], str(err), claimed_hosts=claimed_hosts) from None
                 raise inline_check_error(error, host, 'owner marker', arm['instance']) from None
             print(f'# build seed {host} unreachable; wip.sh will not choose it')
 
 
-def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
+def resolve_build_source(task, name, revision, *, dry=False):
+    """Resolve the source checkout directory for `--build name=revision` under `task`.
+
+    Uses commit-derived `<builds>/<task>/source-<name>-<rev12>` so a new commit
+    under the same `--task` never collides with an earlier commit's checkout.
+    Reuses a pre-existing legacy `<builds>/<task>/source-<name>` when it is
+    already a clean checkout of the exact target `revision`.
+    """
+    task_dir = cuteafd_paths.builds_root(REPO) / task
+    legacy = task_dir / ('source-' + name)
+    if not legacy.is_symlink() and (legacy / '.git').exists():
+        try:
+            head = run(['git', '-C', str(legacy), 'rev-parse', 'HEAD']).stdout.strip()
+            dirty = run(['git', '-C', str(legacy), 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            head, dirty = None, 'error'
+        if head == revision and not dirty and not submodule_problems(legacy):
+            return legacy, 'reuse-legacy'
+    source = task_dir / wip_slot_lifecycle.source_checkout_name(name, revision)
+    if source.is_symlink():
+        raise ValueError(f'refusing symlink source checkout: {source}')
+    if (source / '.git').exists():
+        head = run(['git', '-C', str(source), 'rev-parse', 'HEAD']).stdout.strip()
+        dirty = run(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
+        if head != revision or dirty:
+            raise ValueError(f'{source} holds {head[:12]}{" (dirty)" if dirty else ""}, not {revision}; remove it or use a new --task')
+        return source, 'reuse-commit'
+    if source.exists():
+        raise ValueError(f'{source} exists but is not a git checkout; remove it or use a new --task')
+    return source, 'checkout-commit'
+
+
+def _build_cache_root(builds_dir):
+    return builds_dir.parent if builds_dir.name == 'builds' else cuteafd_paths.cache_root(REPO)
+
+
+def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED, *, owner=None, item_id=None):
     scopes = build_scopes(cards)
+    builds_dir = cuteafd_paths.builds_root(REPO)
+    cache_root = _build_cache_root(builds_dir)
+    resolved_owner, resolved_item_id = wip_slot_lifecycle.resolve_owner_and_item(
+        REPO, owner=owner, item_id=item_id,
+    )
+    used_instances = {a['instance'] for n, a in arms.items() if n not in builds}
+    requested_seed_arg = seed
     for name, revision in builds.items():
         if name not in arms:
             raise ValueError('unknown build arm ' + name)
         arm = arms[name]
         if 'release' in arm:
             raise ValueError('--build refuses release arm ' + name)
-        source = cuteafd_paths.builds_root(REPO) / task / ('source-' + name)
+        requested_instance = arm.get('requested_instance', arm['instance'])
+        requested_slot = arm.get('requested_slot', arm['slot'])
+        target = wip_slot_lifecycle.resolve_build_target(
+            builds_dir,
+            cache_root,
+            task,
+            requested_instance,
+            requested_slot,
+            revision,
+            owner=resolved_owner,
+            item_id=resolved_item_id,
+            existing_arm_instances=used_instances,
+            check_docker=True,
+        )
+        arm['requested_instance'] = requested_instance
+        arm['requested_slot'] = requested_slot
+        arm['instance'] = target['instance']
+        arm['slot'] = target['slot']
+        root = target['root']
+        arm['root'] = str(root)
+        arm['build_resolution'] = {
+            'action': target['action'],
+            'redirected': target['redirected'],
+            'reason': target.get('reason'),
+        }
+        if target.get('superseded'):
+            arm['superseded_from'] = target['superseded']
+        used_instances.add(arm['instance'])
+        source, source_mode = resolve_build_source(task, name, revision, dry=dry)
+        arm['source'] = str(source)
+        arm['source_mode'] = source_mode
         if not dry:
             source.parent.mkdir(parents=True, exist_ok=True)
-        root = cuteafd_paths.builds_root(REPO) / ('wip-' + arm['instance'])
-        arm['root'] = str(root)
+        redirect_note = (
+            f" (from {requested_instance}:{requested_slot}; {target['reason']})"
+            if target['redirected'] else ''
+        )
+        print(
+            f"# build target {name}: revision={revision[:12]} action={target['action']} "
+            f"instance={arm['instance']} slot={arm['slot']} root={arm['root']} "
+            f"source={source} ({source_mode}){redirect_note}"
+        )
+        if target.get('superseded'):
+            sup = target['superseded']
+            sup_reason = f", reason={sup['reason']}" if sup.get('reason') else ''
+            print(
+                f"# build supersede {name}: {sup['instance']}:{sup['slot']} "
+                f"(task={sup.get('task')}, status={sup['status']}{sup_reason})"
+            )
         arm['build_revision'] = revision
         arm['build_lock_mode'] = build_lock_mode(revision)
         # 0-Spark cards only (#90): a coordinator-only slot, no Spark stage or seed turn.
         spark_cards = [card for card in cards if int((card['resolved_values'] if 'resolved_values' in card else {**config(card['config']), **card.get('set', {})}).get('SPARK_COUNT', len(card.get('sparks', [])))) > 0]
         build_role = 'both' if spark_cards else 'coordinator'
         arm['build_role'] = build_role
-        build_cmd = [str(CLOCK_RESUME), 'nice', '-n', '19', str(source / 'wip.sh'), '--slot', arm['slot'], '--role', build_role, '--config', str(state / ('build-' + name + '.config'))]
+
+        def _make_build_cmd(slot_name, seed_host_val, include_seed):
+            build_cmd = [str(CLOCK_RESUME), 'nice', '-n', '19', str(source / 'wip.sh'), '--slot', slot_name, '--role', build_role, '--config', str(state / ('build-' + name + '.config'))]
+            if include_seed:
+                build_cmd += ['--seed', seed_host_val]
+            if arm['build_lock_mode'] == 'legacy-full-build' and 'gpu1' not in held_by_ancestor():
+                build_cmd = hwlock.exec_argv(['gpu1'], build_cmd, wait=BUILD_LEASE_WAIT_S, owner='wip-cards-legacy-build')
+            return build_cmd
+
         # A wip.sh that takes a build slot around Cargo itself needs no outer build.lock:
         # staging, reuse, GPU export turns and distribution then never block other builds.
         arm['build_slot'] = build_slot_capable(revision)
         if arm['build_lock_mode'] == 'legacy-full-build':
             print('# legacy arm: GPU lock held for the full build')
-            # hwlock refuses to nest inside an enclosing hold (exit 77); one that covers gpu1 already holds it for us.
-            if 'gpu1' not in held_by_ancestor():
-                build_cmd = hwlock.exec_argv(['gpu1'], build_cmd, wait=BUILD_LEASE_WAIT_S, owner='wip-cards-legacy-build')
         print('# build locking ' + name + ': ' + arm['build_lock_mode'])
         # Seed on an out-of-pool host; stage the sealed slot to the whole serving union.
         # The seed is wip.sh's own parameter (WIP_SEED_HOST), never a SPARK_* rank,
         # unless this revision's wip.sh predates it.
         union = {h for card in cards for h in card.get('sparks', [])}
         arm['seed_separate'] = seed_option_capable(revision)
-        requested = seed
+        requested = requested_seed_arg
         seed, arm['seed_explicit'], seed_candidates = resolve_seed(requested, revision, arm['seed_separate'])
         arm['seed_candidates'] = list(seed_candidates)
         arm['cleanup_hosts'] = list(dict.fromkeys(('raptor', *HOSTS, *seed_candidates, seed)))
@@ -6133,8 +6327,8 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         if not dry:
             # Preserve ownership inventory even if compiling/sealing later fails.
             save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
-        if build_role == 'both' and arm['seed_separate'] and arm['seed_explicit']:
-            build_cmd += ['--seed', seed]
+        include_seed_flag = build_role == 'both' and arm['seed_separate'] and arm['seed_explicit']
+        build_cmd = _make_build_cmd(arm['slot'], seed, include_seed_flag)
         if build_role == 'both' and len(hosts) > 6:
             raise ValueError(f'{name}: {revision} predates WIP_SEED_HOST, so its wip.sh builds on SPARK_0_HOST and '
                              f'{seed} plus the {len(union)}-Spark union makes {len(hosts)} ranks; use --seed rhea|moa '
@@ -6171,22 +6365,72 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         arm['seed_claims'] = [h for h in seed_candidates if h not in hosts] if build_role == 'both' else []
         if not dry:
             save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
-        claim_root(root, task, arm, revision, seed_candidates, hosts, dry)
+        try:
+            claim_root(
+                root, task, arm, revision, seed_candidates, hosts, dry,
+                owner=resolved_owner, item_id=resolved_item_id,
+            )
+        except _SameOwnerForeignRoot as foreign:
+            if target['redirected']:
+                raise ValueError(str(foreign)) from None
+            used_instances.discard(arm['instance'])
+            new_inst = wip_slot_lifecycle.commit_scoped_instance(requested_instance, revision)
+            new_slot = wip_slot_lifecycle.commit_scoped_slot(requested_slot, revision)
+            if new_inst == arm['instance']:
+                new_inst = wip_slot_lifecycle.commit_scoped_instance(requested_instance, f'{revision}:{task}')
+                new_slot = wip_slot_lifecycle.commit_scoped_slot(requested_slot, f'{revision}:{task}')
+            new_root, derived_action = wip_slot_lifecycle._validate_derived_build_target(
+                builds_dir, cache_root, task, new_inst, new_slot,
+                resolved_owner, resolved_item_id, used_instances,
+                check_docker=True, docker_inspector=None,
+            )
+            old_inst, old_slot, old_root = arm['instance'], arm['slot'], root
+            if target['action'] == 'fresh':
+                old_arm_snapshot = dict(arm)
+                for prev_host in foreign.claimed_hosts:
+                    try:
+                        run(cleanup_command(old_arm_snapshot, task, prev_host))
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        pass
+            arm['instance'], arm['slot'], root = new_inst, new_slot, new_root
+            arm['root'] = str(root)
+            arm['build_resolution'] = {
+                'action': derived_action,
+                'redirected': True,
+                'reason': f'{foreign.host}: prior task {foreign.foreign_task} (same owner/item)',
+            }
+            arm['superseded_from'] = {
+                'instance': old_inst,
+                'slot': old_slot,
+                'root': str(old_root),
+                'task': foreign.foreign_task,
+                'status': 'eligible-for-cleanup',
+            }
+            used_instances.add(arm['instance'])
+            build_cmd = _make_build_cmd(arm['slot'], seed, include_seed_flag)
+            print(
+                f"# build target {name}: revision={revision[:12]} action={derived_action} "
+                f"instance={arm['instance']} slot={arm['slot']} root={arm['root']} "
+                f"source={source} ({source_mode}) (from {old_inst}:{old_slot}; "
+                f"{foreign.host}: prior task {foreign.foreign_task}, same owner/item)"
+            )
+            if not dry:
+                save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
+            claim_root(
+                root, task, arm, revision, seed_candidates, hosts, dry,
+                owner=resolved_owner, item_id=resolved_item_id,
+            )
         # Only the submodules a WIP build reads, from the local module stores
         # (scripts/build/wip-source-checkout.sh, verified against the tree locks).
-        checkout = REPO / 'scripts/build/wip-source-checkout.sh'
-        if checkout.is_file():
-            prepare = [['bash', str(checkout), str(REPO), revision, str(source)]]
-        else:
-            prepare = [['git', '-C', str(REPO), 'worktree', 'add', '--detach', str(source), revision],
-                       ['git', '-C', str(source), 'submodule', 'update', '--init', '--recursive']]
-        if not dry and (source / '.git').exists():
-            # A rerun of this task (e.g. after a failed build) reuses the checkout of the same commit.
-            head = run(['git', '-C', str(source), 'rev-parse', 'HEAD']).stdout.strip()
-            dirty = run(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
-            if head != revision or dirty:
-                raise ValueError(f'{source} holds {head[:12]}{" (dirty)" if dirty else ""}, not {revision}; remove it or use a new --task')
+        if source_mode in ('reuse-legacy', 'reuse-commit'):
             prepare = []
+        else:
+            checkout = REPO / 'scripts/build/wip-source-checkout.sh'
+            if checkout.is_file():
+                prepare = [['bash', str(checkout), str(REPO), revision, str(source)]]
+            else:
+                prepare = [['git', '-C', str(REPO), 'worktree', 'add', '--detach', str(source), revision],
+                           ['git', '-C', str(source), 'submodule', 'update', '--init', '--recursive']]
         commands = [
             *prepare,
             [sys.executable, str(REPO / 'scripts/build/assert-build-filesystem.py'), str(root), str(source)],
@@ -6196,7 +6440,19 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
             print(shlex.join(cmd))
             if not dry:
                 if cmd is commands[-1]:
-                    env = {**os.environ, **scopes, 'WIP_INSTANCE': arm['instance'], 'WIP_ROOT': str(root)}
+                    env = {
+                        **os.environ,
+                        **scopes,
+                        'WIP_INSTANCE': arm['instance'],
+                        'WIP_ROOT': str(root),
+                        'CUTEAFD_WIP_TASK': task,
+                        'CUTEAFD_WIP_REQUESTED_INSTANCE': requested_instance,
+                        'CUTEAFD_WIP_REQUESTED_SLOT': requested_slot,
+                    }
+                    if resolved_owner and not env.get('PEERSWARM_PEER'):
+                        env['PEERSWARM_PEER'] = resolved_owner
+                    if resolved_item_id is not None and not env.get('PEERSWARM_ITEM_ID'):
+                        env['PEERSWARM_ITEM_ID'] = str(resolved_item_id)
                     env.pop('WIP_SEED_HOST', None)
                     env.pop('WIP_SEED_ADDR', None)
                     env.update(seed_env(arm, seed, dry))
@@ -6206,7 +6462,11 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                         env['CUTEAFD_WIP_EXPORT_LOCKS'] = 'on'
                     else:
                         env.pop('CUTEAFD_WIP_EXPORT_LOCKS', None)
-                    save(state / ('build-' + name + '.json'), dict(revision=revision, lock_mode=arm['build_lock_mode'], scopes=scopes, command=cmd))
+                    save(state / ('build-' + name + '.json'), dict(
+                        revision=revision, lock_mode=arm['build_lock_mode'], scopes=scopes, command=cmd,
+                        instance=arm['instance'], slot=arm['slot'], root=str(root), source=str(source),
+                        requested_instance=requested_instance, requested_slot=requested_slot,
+                    ))
                     # Lease wrappers here (build, legacy gpu1) queue with the timer paused;
                     # clock-resume ends the pause at the grant, wip.sh pauses its own waits.
                     failed = None
@@ -6220,6 +6480,35 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
                         arm['seed_used'] = recorded_seed(arm) if failed == 0 else None
                         if arm['seed_used']:
                             arm['seed_claims'] = release_unused_claims(arm, task)
+                        if failed == 0:
+                            wip_slot_lifecycle.enrich_slot_registration(
+                                cache_root,
+                                instance=arm['instance'],
+                                slot=arm['slot'],
+                                owner=resolved_owner,
+                                item_id=resolved_item_id,
+                                task=task,
+                                revision=revision,
+                                requested_instance=requested_instance,
+                                requested_slot=requested_slot,
+                            )
+                            retired = wip_slot_lifecycle.retire_superseded_slots(
+                                builds_dir,
+                                cache_root,
+                                active_instance=arm['instance'],
+                                active_slot=arm['slot'],
+                                requested_instance=requested_instance,
+                                requested_slot=requested_slot,
+                                owner=resolved_owner,
+                                item_id=resolved_item_id,
+                                explicit_superseded=arm.get('superseded_from'),
+                                check_docker=True,
+                            )
+                            if retired:
+                                arm['superseded_slots'] = retired
+                                for item in retired:
+                                    reason_txt = f" ({item['reason']})" if item.get('reason') else ''
+                                    print(f"# superseded slot {item['instance']}:{item['slot']}: {item['status']}{reason_txt}")
                         save(state / 'plan.json', {'task': task, 'arms': arms, 'jobs': []})
                     if failed:
                         raise ValueError('build failed: ' + name)
@@ -6648,7 +6937,20 @@ def main():
         plan = state / 'plan.json'
         if plan.exists():
             recorded = json.loads(plan.read_text())
-            if recorded['task'] != args.task or set(recorded['arms']) != set(arms) or any(recorded['arms'][name]['instance'] != arm['instance'] or recorded['arms'][name]['slot'] != arm['slot'] or recorded['arms'][name].get('release') != arm.get('release') for name, arm in arms.items()):
+
+            def _cleanup_arm_matches(rec_arm, cli_arm):
+                if rec_arm.get('release') != cli_arm.get('release'):
+                    return False
+                if rec_arm['instance'] == cli_arm['instance'] and rec_arm['slot'] == cli_arm['slot']:
+                    return True
+                return (
+                    rec_arm.get('requested_instance') == cli_arm['instance']
+                    and rec_arm.get('requested_slot') == cli_arm['slot']
+                )
+
+            if recorded['task'] != args.task or set(recorded['arms']) != set(arms) or any(
+                not _cleanup_arm_matches(recorded['arms'][name], arm) for name, arm in arms.items()
+            ):
                 raise ValueError('cleanup does not match this task plan')
             arms = recorded['arms']
         cleanup(arms, args.task, args.dry_run, args.seed_host)
@@ -6901,7 +7203,11 @@ def main():
         check_launcher_submodules(arms, args.arm_repo, builds, args.repo)
     install_stop_handlers()
     try:
-        build_arms(builds, arms, build_cards, state, args.task, args.dry_run, args.seed_host)
+        build_arms(
+            builds, arms, build_cards, state, args.task, args.dry_run, args.seed_host,
+            owner=os.environ.get('PEERSWARM_PEER', '').strip() or None,
+            item_id=notify_item,
+        )
     except hwlock.Cancelled:
         return stopped_code() or 1
     if stopped_code():
