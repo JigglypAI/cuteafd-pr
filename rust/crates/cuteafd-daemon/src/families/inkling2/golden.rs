@@ -412,14 +412,24 @@ fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
         args.check_headers = true;
         assert!(args.bms_oracle()?.is_some());
         macro_rules! refuse {
-            ($field:ident, $value:expr) => {{
-                let saved = args.$field;
-                args.$field = $value;
-                assert!(args.bms_oracle().is_err(), stringify!($field));
-                args.$field = saved;
+            ($($field:ident).+, $value:expr) => {{
+                let saved = std::mem::replace(&mut args.$($field).+, $value);
+                assert!(args.bms_oracle().is_err(), stringify!($($field).+));
+                args.$($field).+ = saved;
             }};
         }
+        args.check_headers = false;
+        refuse!(attention.core_view, cuteafd_loader::plan::checkpoint::CoreView::K8Compact);
+        refuse!(prefix.host_cache_bytes, crate::shared::prefix::budget::HostBudget::Auto);
+        refuse!(prefix.host_cache_bytes, crate::shared::prefix::budget::HostBudget::Bytes(1));
+        refuse!(decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::Auto);
+        refuse!(golden, Some("/reference".into()));
+        refuse!(tap_layers, vec![1]);
+        refuse!(last_layer, 1);
+        refuse!(device, -1);
+        refuse!(split_device, Some(-1));
         refuse!(split_device, Some(0));
+        refuse!(decode_rows, 4);
         refuse!(commit_invariance, false);
         refuse!(prefill, 121);
         refuse!(prefill_waves, 2);

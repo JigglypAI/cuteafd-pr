@@ -131,20 +131,27 @@ fn state(execution:&Execution<'_>,placement:&Placement)->Result<BTreeMap<String,
     }
     Ok(output)
 }
-// A serial decode can seal and overwrite the open prompt page. The positional
-// mark owns staging, rings and FIR only. Reserve one unused pool page for the
-// single-slot oracle and restore the original records and headers every time.
+// A serial next-token probe can be the first seal, even when all tested
+// widths stop short of the boundary. Restore all 64 records and headers so
+// both trials start with identical bytes beyond the prompt frontier too.
+fn copy_prompt_page(saved: &Placement, pages: usize, capture: bool,
+    copy: impl FnOnce(usize, usize, usize) -> Result<()>) -> Result<()> {
+    if saved.len % 64 == 0 { return Ok(()); }
+    let page = *saved.units.get(saved.len / 64).context("missing open prompt page")? as usize;
+    let spare = pages.checked_sub(1).context("empty page pool")?;
+    ensure!(page < pages && !saved.units.contains(&u32::try_from(spare)?),
+        "BMS oracle needs one spare pool page");
+    let (src, dst) = if capture { (page, spare) } else { (spare, page) };
+    copy(src, dst, 64)
+}
+
 fn prompt_mark(execution: &Execution<'_>, saved: &Placement, capture: bool) -> Result<()> {
     ensure!(saved.slot == 0 && saved.len == saved.state_len, "invalid oracle prompt frontier");
     for requests in execution.request_ranks() {
         let bank = &requests.cache;
-        let rows = saved.len % 64;
-        if bank.bms().is_some() && rows > 0 {
-            let page = *saved.units.get(saved.len / 64).context("missing open prompt page")? as usize;
-            let spare = bank.layout.pool_pages.checked_sub(1).context("empty page pool")?;
-            ensure!(!saved.units.contains(&(spare as u32)), "BMS oracle needs one spare pool page");
-            let (src, dst) = if capture { (page, spare) } else { (spare, page) };
-            bank.copy_page_rows(src, dst, rows)?;
+        if bank.bms().is_some() {
+            copy_prompt_page(saved, bank.layout.pool_pages, capture,
+                |src, dst, rows| bank.copy_page_rows(src, dst, rows))?;
         }
         if capture { bank.capture_at(0, 0, saved.len)?; }
         else { bank.restore_at(0, 0, saved.len)?; }
@@ -291,6 +298,46 @@ mod tests{
                 assert!(staged_spans(plan, 2, 65).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn next_token_first_seal_restores_every_record_and_header() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{I4m, I8I4m};
+        use cuteafd_loader::families::inkling2::bms::copy_page_spans;
+        for (len, width) in [(120, 7), (126, 1)] {
+            assert_eq!(len + width + 1, 128);
+            let saved = Placement { len, state_len: len, units: vec![1, 0], slot: 0, media: None };
+            for heads in [4, 8] {
+                for format in [I4m, I8I4m] {
+                    let bytes = format.page_bytes(heads, 128, 64);
+                    let mut transfers = Vec::new();
+                    for capture in [true, false] {
+                        copy_prompt_page(&saved, 3, capture, |src, dst, rows| {
+                            let spans = copy_page_spans(format, heads, 128, bytes, rows)?;
+                            let record_end = 64 * format.record_bytes(heads, 128);
+                            assert_eq!(spans, [0..record_end, record_end..bytes]);
+                            transfers.push((src, dst));
+                            Ok(())
+                        })?;
+                    }
+                    assert_eq!(transfers, [(0, 2), (2, 0)]);
+                }
+            }
+            assert!(copy_prompt_page(&saved, 2, true, |_, _, _| Ok(())).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_bit_in_a_nonwinning_word_fails_equality() -> Result<()> {
+        // Signed zero has equal numeric value but differs in one FP32 bit.
+        let words = |last: f32| [1.0f32.to_le_bytes(), last.to_le_bytes()].concat();
+        let diff = logit_difference(&words(-0.0), &words(0.0), 1, 2)?.unwrap();
+        assert_eq!(diff["row"], 0);
+        assert_eq!(diff["vocab_index"], 1);
+        assert_eq!(diff["actual_bits"], 1u32 << 31);
+        assert_eq!(diff["reference_bits"], 0);
         Ok(())
     }
 
@@ -626,6 +673,10 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
     ensure!(args.prefill>0 && tokens.len()>=extent,"width oracle needs prefix plus maximum-width teacher-forced tokens");
     let view=args.attention.selected_view.clone().map(Ok).unwrap_or_else(||args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
+    if oracle.is_some() {
+        ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
+            "Small BMS commit verification requires the original MC view");
+    }
     let checkpoint=Checkpoint::open_view(&view)?;
     let cfg=cuteafd_loader::families::inkling2::Inkling2Config::from_hf(&checkpoint.config)?;
     ensure!(extent <= cfg.max_position,"Inkling oracle exceeds model context");
@@ -651,8 +702,6 @@ pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)
             selected.compact_programs(&manifest, rank, args.prefill_rows.max(args.decode_rows as usize))?;
         }
         if oracle.is_some() {
-            ensure!(view.is_mc() && view.mode() == cuteafd_loader::plan::checkpoint::CoreView::Original,
-                "Small BMS commit verification requires the original MC view");
             let layout = args.kv_format.bms_layout().context("missing BMS format")?;
             let prefill = PrefillShape { rows: args.prefill_rows as u64, waves: args.prefill_waves };
             let shape = bms_plan::shape(args.max_sequences as u64, cfg.max_position as u64,
