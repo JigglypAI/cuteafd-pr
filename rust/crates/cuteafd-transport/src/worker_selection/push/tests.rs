@@ -611,17 +611,24 @@ fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
         assert!(conn.event()?.is_none());
         Ok(())
     });
-    let pairs = (0..3).map(|_| pair()).collect::<Result<Vec<_>>>()?;
-    let (mut drivers, workers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    // One admitted Spark followed by two in-process coordinator ranks.
+    let selection = super::super::tests::admission_selection().with_push_weights();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let peer = listener.local_addr()?;
+    let mut pending = super::super::start_model_admission(&[peer], &selection, Duration::from_secs(5))?;
+    let (spark, _) = listener.accept()?;
+    assert_eq!(super::super::receive_worker_selection(&spark, 0, Duration::from_secs(5))?, selection);
+    let (first, local_a) = pair()?;
+    let (second, local_b) = pair()?;
     let mut jobs = Vec::new();
-    for (rank, mut stream) in workers.into_iter().enumerate() {
-        let driver = drivers[rank].try_clone()?;
+    for (rank, mut stream) in [spark, local_a, local_b].into_iter().enumerate() {
+        let fault = (rank == 1).then(|| first.try_clone()).transpose()?;
         jobs.push(thread::spawn(move || -> Result<_> {
             assert!(offer(&mut stream, Some(rank_offer(rank)))?.credentials().is_some());
             joined(&mut stream, true)?;
             // Begin arrived and the coordinator cannot start the broadcast
             // until our Completed. Half-close only its outgoing direction.
-            if rank == 1 {
+            if let Some(driver) = fault {
                 driver.shutdown(std::net::Shutdown::Write)?;
             }
             let candidate = tempfile::tempfile()?;
@@ -637,9 +644,11 @@ fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
         }));
     }
     let client = PushClient::at(socket, Duration::from_secs(5))?;
-    let err = coordinate_outcome(&mut drivers, |offers|
+    let err = pending.push_weights(vec![first, second], |offers|
         Ok(client.create(specs(offers), &empty_plan())?)).unwrap_err();
-    assert!(err.to_string().contains("push group 23 rank 1 commit decision"), "{err:#}");
+    assert!(err.to_string().contains("push group 23 rank 1 commit decision body"), "{err:#}");
+    assert!(pending.wait().unwrap_err().is::<super::super::AdmissionCancelled>());
+    assert!(super::super::peer_selection_digest(peer)?.is_none());
     hub.join().unwrap()?;
     let mut retained = Vec::new();
     for (rank, job) in jobs.into_iter().enumerate() {

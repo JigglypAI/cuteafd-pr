@@ -1747,7 +1747,9 @@ impl PendingModelAdmission {
         let mut streams = self.streams.iter().map(TcpStream::try_clone).collect::<std::io::Result<Vec<_>>>()?;
         for stream in &coordinator { self.cancel.register(stream)?; }
         streams.extend(coordinator);
-        push::coordinate(&mut streams, prepare)
+        // Even a late Commit write failure is terminal. Never reconnect
+        // for Ready or seal a subset of workers from a failed weight push.
+        self.cancel.run(|| push::coordinate(&mut streams, prepare)).0
     }
 
     /// Drive one SparkNest host-arena push pass (e.g. Remote Engram `Interleaved`,

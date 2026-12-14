@@ -192,9 +192,17 @@ fn coordinate_inner(streams: &mut [TcpStream],
     }
     drop(group);
     let success = failures.is_empty() && rejected.is_none();
-    for (rank, stream) in streams.iter_mut().enumerate() {
-        write(stream, &Frame::Commit { success })
-            .with_context(|| format!("push group {} rank {rank} commit decision", id.unwrap_or_default()))?;
+    // A control frame requires its newline. Stage every body first so a
+    // broken rank cannot release an earlier candidate during this pass.
+    // The final delimiters are still independent TCP writes. A late error
+    // aborts admission and closes every stream, never retries or mounts.
+    use std::io::Write;
+    let decision = serde_json::to_vec(&Frame::Commit { success })?;
+    for (phase, bytes) in [("body", decision.as_slice()), ("delimiter", &b"\n"[..])] {
+        for (rank, stream) in streams.iter_mut().enumerate() {
+            stream.write_all(bytes).with_context(|| format!(
+                "push group {} rank {rank} commit decision {phase}", id.unwrap_or_default()))?;
+        }
     }
     let outcome = if success {
         tracing::info!(group = id, ranks = streams.len(), hub_groups, "weight push commit sent to every initialized rank");
