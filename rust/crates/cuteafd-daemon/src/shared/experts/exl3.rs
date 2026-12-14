@@ -109,7 +109,7 @@ pub(crate) struct Exl3Weights<'a> {
     /// FITQ WS A8 `B_eff` of these immutable FC2 scales, certified at the first A8 bind.
     fitq_ws_a8_bound: std::cell::OnceCell<f64>,
     /// Set once the resident gate/up SUH tables are verified uniform (shared FC1 rotation).
-    fitq_ws_a8_shared_suh: std::cell::OnceCell<()>,
+    fitq_ws_a8_shared_suh: std::cell::OnceCell<bool>,
 }
 
 enum ArenaOwner<'a> {
@@ -702,11 +702,25 @@ impl<'a> Exl3Weights<'a> {
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 
-    /// A shared-FC1-rotation A8 export (#622) rotates every route with the SUH of row 0
-    /// of `gate_suh`: verify once, from the resident tables, that every expert's gate and
-    /// up SUH equal it. Precedes every graph capture: it runs at the first A8 bind.
-    pub(crate) fn fitq_ws_a8_shared_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<()> {
-        if self.fitq_ws_a8_shared_suh.get().is_some() { return Ok(()); }
+    /// A one-SUH A8 export rotates every route with row 0 of each projection's table
+    /// (broadcast SUH, #750), or with row 0 of `gate_suh` for both projections (shared FC1
+    /// rotation, #622, `shared`): verify once, from the resident tables, that every expert's
+    /// rows equal it. Precedes every graph capture: it runs at the first A8 bind.
+    pub(crate) fn fitq_ws_a8_one_suh(&self, library: &NativeLibrary, hidden: usize, shared: bool) -> Result<()> {
+        let same = match self.fitq_ws_a8_shared_suh.get() {
+            Some(&same) => same,
+            None => {
+                let same = self.read_uniform_suh(library, hidden)?;
+                let _ = self.fitq_ws_a8_shared_suh.set(same);
+                same
+            }
+        };
+        ensure!(same || !shared, "layer {:?}: FITQ WS A8 shared rotation needs one SUH for both projections, \
+            but up SUH row 0 differs from gate row 0", self.layout.layer);
+        Ok(())
+    }
+
+    fn read_uniform_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<bool> {
         library.cuda_device_synchronize()?;
         let read = |name: &str| -> Result<Vec<u16>> {
             let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
@@ -715,10 +729,8 @@ impl<'a> Exl3Weights<'a> {
             if spec.bytes > 0 { library.copy_d2h_quiescent(&mut host, self.buffer(name)?)?; }
             Ok(host.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
         };
-        fitq_ws_a8::shared_suh(&read("gate_suh")?, &read("up_suh")?, hidden)
-            .with_context(|| format!("layer {:?}", self.layout.layer))?;
-        let _ = self.fitq_ws_a8_shared_suh.set(());
-        Ok(())
+        fitq_ws_a8::uniform_suh(&read("gate_suh")?, &read("up_suh")?, hidden)
+            .with_context(|| format!("layer {:?}", self.layout.layer))
     }
 }
 

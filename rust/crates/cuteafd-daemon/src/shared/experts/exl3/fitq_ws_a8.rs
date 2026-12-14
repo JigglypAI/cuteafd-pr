@@ -56,8 +56,13 @@ pub(super) struct SumInput {
 }
 
 impl Contract {
-    /// The program reads one SUH for every expert, so it binds only over uniform tables.
-    pub(super) fn one_suh(&self) -> bool { self.shared_fc1_rotation || self.broadcast_suh }
+    /// The SUH check a program needs before it binds: `Some(true)` when one table serves
+    /// both projections (shared FC1 rotation: every gate and up row equals gate row 0),
+    /// `Some(false)` when each projection reads its own row 0 (broadcast SUH: every row of
+    /// a table equals that table's row 0), `None` for per-expert SUH.
+    pub(super) fn suh_check(&self) -> Option<bool> {
+        if self.shared_fc1_rotation { Some(true) } else if self.broadcast_suh { Some(false) } else { None }
+    }
 
     /// Rows one merged wave of this program may hold: `None` when no row count
     /// reaches the FC2 token-range split (a singleton contract, or `fc2_split_rows`
@@ -101,16 +106,26 @@ impl Contract {
 /// and both projections: every row of the F16 `[experts, hidden]` gate and up tables
 /// must equal it, bit for bit.
 pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> {
+    ensure!(uniform_suh(gate, up, hidden)?,
+        "FITQ WS A8 shared rotation needs one SUH for both projections, but up SUH row 0 differs from gate row 0");
+    Ok(())
+}
+
+/// A broadcast-SUH export reads row 0 of each projection's table for every route: every
+/// row of the gate table must equal gate row 0 and every row of the up table up row 0,
+/// bit for bit. Returns whether the two tables also share one row (what a shared FC1
+/// rotation further needs).
+pub(super) fn uniform_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<bool> {
     ensure!(hidden > 0 && !gate.is_empty() && gate.len() % hidden == 0 && up.len() == gate.len(),
-        "FITQ WS A8 shared rotation needs equal [experts, {hidden}] gate and up SUH tables, got {} and {}",
+        "FITQ WS A8 one-SUH programs need equal [experts, {hidden}] gate and up SUH tables, got {} and {}",
         gate.len(), up.len());
-    let shared = &gate[..hidden];
     for (name, table) in [("gate", gate), ("up", up)] {
-        if let Some(row) = table.chunks_exact(hidden).position(|row| row != shared) {
-            anyhow::bail!("FITQ WS A8 shared rotation needs one SUH for every expert, but {name} SUH row {row} differs from gate row 0");
+        let first = &table[..hidden];
+        if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
+            anyhow::bail!("FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs from {name} row 0");
         }
     }
-    Ok(())
+    Ok(gate[..hidden] == up[..hidden])
 }
 
 /// FITQ SyAv tiers (`FITQ_WS_A8_SYAV_BITS`, #629): INT8 `q - 128` fragments plus a zero
@@ -319,11 +334,11 @@ mod tests {
             "workspace_words": 2_101_632, "tok_exp_off": 8_390_144, "in_kernel_finalize": true,
             "activated_stride_bytes": 1088, "sum_input": {"buffer": "fc2", "offset_bytes": 0},
             "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "prerotate": true});
-        assert!(!serde_json::from_value::<Contract>(record.clone()).unwrap().one_suh());
-        for key in ["shared_fc1_rotation", "broadcast_suh"] {
-            let mut shared = record.clone();
-            shared[key] = true.into();
-            assert!(serde_json::from_value::<Contract>(shared).unwrap().one_suh(), "{key}");
+        assert_eq!(serde_json::from_value::<Contract>(record.clone()).unwrap().suh_check(), None);
+        for (key, shared) in [("shared_fc1_rotation", true), ("broadcast_suh", false)] {
+            let mut contract = record.clone();
+            contract[key] = true.into();
+            assert_eq!(serde_json::from_value::<Contract>(contract).unwrap().suh_check(), Some(shared), "{key}");
         }
 
         let hidden = 4;
@@ -336,6 +351,17 @@ mod tests {
         assert!(shared_suh(&table, &other, hidden).unwrap_err().to_string().contains("up SUH row 2"));
         assert!(shared_suh(&table, &table[..hidden], hidden).is_err());
         assert!(shared_suh(&[], &[], hidden).is_err());
+
+        // Broadcast SUH (#750) checks each projection against its own row 0: uniform gate and
+        // up tables with different rows bind it, but not a shared FC1 rotation.
+        let up_row = [0xbc00u16, 0x3c00, 0x3c00, 0xbc00];
+        let up = up_row.repeat(3);
+        assert!(!uniform_suh(&table, &up, hidden).unwrap());
+        assert!(uniform_suh(&table, &table, hidden).unwrap());
+        assert!(shared_suh(&table, &up, hidden).unwrap_err().to_string().contains("up SUH row 0 differs from gate row 0"));
+        let mut ragged = up.clone();
+        ragged[hidden + 2] = 0xbc00;
+        assert!(uniform_suh(&table, &ragged, hidden).unwrap_err().to_string().contains("up SUH row 1 differs from up row 0"));
     }
 
     #[test]
