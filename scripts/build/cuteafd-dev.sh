@@ -98,7 +98,6 @@ docker_args+=(
   -e "TORCH_EXTENSIONS_DIR=$container_home/torch-extensions"
   -e "XDG_CACHE_HOME=$container_home/.cache"
   -e "B12X_ROCE_CACHE_DIR=$container_home/roce"
-  -e "PYTHONPATH=/workspace/cuteafd/third_party/sparkinfer:/workspace/cuteafd/python/reference/cuteafd_reference:/workspace/cuteafd/python/reference"
   -e "CARGO_HOME=$container_home/cargo"
 )
 
@@ -269,6 +268,9 @@ if [[ "$repo_root" != "/workspace/cuteafd" ]]; then
                 -e "CUTEAFD_SPARKINFER_LOCK_FILE=$repo_root/third_party/sparkinfer.lock.json")
 fi
 
+# A preloaded b12x must come from the same mount as the verified source.
+docker_args+=(-e "PYTHONPATH=$repo_root/third_party/sparkinfer:$repo_root/python/reference/cuteafd_reference:$repo_root/python/reference")
+
 if [[ -t 0 && -t 1 ]]; then
   docker_args+=(-it)
 fi
@@ -299,6 +301,9 @@ if [[ -n "${CUTEAFD_KACHE:-}" || "${CUTEAFD_SCCACHE_CUDA:-0}" == 1 ]]; then
     cuteafd_compiler_cache_setup "${CARGO_TARGET_DIR:-$HOME/compiler-cache-build}";
     exec "$@"' cuteafd-cache "$@"
 fi
+# The image entrypoint changes to /workspace/cuteafd even with --workdir.
+# Start relative commands on the same mount as imports and submodule gitfiles.
+set -- env --chdir="$repo_root" PWD="$repo_root" "$@"
 if [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   if [[ "$placement_export" == 1 ]]; then
     peerswarm_ephemeral_admit "$placement_cap" "$placement_cap" || exit 2

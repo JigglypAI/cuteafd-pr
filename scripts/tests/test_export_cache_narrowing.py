@@ -34,6 +34,8 @@ def _run_cached(source: Path, build: Path, store: Path, stats: Path, script: str
         for key, value in os.environ.items()
         if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_", "CUTLASS_", "NVCC_", "PTXAS_"))
     }
+    # Inherited import roots outside the fixture make its exports uncacheable.
+    environment.pop("PYTHONPATH", None)
     environment.update({
         "CUTEAFD_EXPORT_CACHE": str(store),
         "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
@@ -246,7 +248,8 @@ if __name__ == "__main__":
     return source, build, store, stats
 
 
-def test_pycache_env_and_metadata_isolation_with_miss_reasons(tmp_path):
+def test_pycache_env_and_metadata_isolation_with_miss_reasons(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "python/reference"))
     source, build, store, stats = _make_multi_program_tree(tmp_path)
     out = build / "out"
 
