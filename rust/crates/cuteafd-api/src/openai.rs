@@ -978,10 +978,33 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let v41_isolated = matches!(profile.encoding, ModelEncoding::DeepseekV41)
         && profile.v41_turns.isolates_control_tokens();
     let mut shield = literals::Shield::new(&body);
+    build_shielded(profile, limits, probe, body, v41_isolated, &mut shield).map_err(|mut err| {
+        err.message = shield.unescape(&err.message);
+        err
+    })
+}
+
+fn build_shielded(
+    profile: &ModelProfile,
+    limits: NativeLimits,
+    probe: Option<Arc<probe::Probe>>,
+    mut body: Value,
+    v41_isolated: bool,
+    shield: &mut literals::Shield,
+) -> Result<Built, Rejection> {
     let v41_image_escape = if v41_isolated {
         deepseek::v41_turns::escape_recipe_image_token(&mut body)
     } else {
         None
+    };
+    let arg_mode = match &profile.encoding {
+        ModelEncoding::DeepseekV41
+            if profile.v41_turns == deepseek::v41_turns::V41Turns::DropCompleted =>
+        {
+            literals::JsonArgMode::DoubleEncodedObject
+        }
+        ModelEncoding::Mistral(_) => literals::JsonArgMode::StringAndObject,
+        _ => literals::JsonArgMode::ObjectOnly,
     };
     // Kimi shields while rendering. ERNIE's renderer and DeepSeek V4.1 1214's
     // isolated renderer keep every non-control segment one uninterrupted
@@ -989,7 +1012,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // split those BPE runs at marker boundaries. Ergo shields the final
     // template inputs, including tool definitions, without touching tool-result ids.
     if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
-        shield.messages(&mut body, &profile.literal_tokens);
+        shield.messages(&mut body, &profile.literal_tokens, arg_mode);
     }
     let audio_sources = if profile.capabilities.audio {
         if profile.audio_preparer.is_none() { return Err(Rejection::unavailable("audio processor unavailable")); }
@@ -1477,7 +1500,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 // Supplied native ids already contain image rows; do not render another prompt.
                 (String::new(), Vec::new(), OutputProcessor::Deepseek(glm5::GlmStreamProcessor::new(generator, deepseek::parser::DeepseekOutputParser::with_stream_args(converted.parsing_options, stream_args))))
             } else {
-            shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
+            if !v41_isolated {
+                shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
+            }
             let rendered = if matches!(profile.encoding, ModelEncoding::DeepseekV4) {
                 DeepseekV4Encoding::new().render_conversation(&converted.conversation)
             } else if v41_isolated {
