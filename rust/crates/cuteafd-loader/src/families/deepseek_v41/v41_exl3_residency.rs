@@ -1179,14 +1179,17 @@ pub(super) mod tests {
     fn every_expert_loads_its_own_suh_rows() {
         let (hidden, experts) = (5120, 384);
         for tiers in [&[4][..], &[3, 4]] {
-            let plan = fixture(tiers).residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
+            let manifest = fixture(tiers);
+            // One copy of every suh per decoder tier (a uniform checkpoint keeps its empty adjacent tier).
+            let copies = manifest.decoder_tiers().len();
+            let plan = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
             let name = |index: usize| plan.buffers[index].name.as_str();
             let mut down_rows = std::collections::BTreeSet::new();
             for expert in 0..experts {
                 for (projection, buffer) in [("w1", "gate_suh"), ("w3", "up_suh"), ("w2", "intermediate_rotations")] {
                     let tensor = format!("layers.0.ffn.experts.{expert}.{projection}.suh");
                     let load = plan.loads.iter().find(|load| load.tensor == tensor).unwrap_or_else(|| panic!("{tensor}"));
-                    assert_eq!(load.destinations.len(), tiers.len(), "{tensor}");
+                    assert_eq!(load.destinations.len(), copies, "{tensor}");
                     for (copy, &(index, offset)) in load.destinations.iter().enumerate() {
                         assert_eq!(name(index), buffer, "{tensor}");
                         if projection == "w2" {
@@ -1197,7 +1200,7 @@ pub(super) mod tests {
                     }
                 }
             }
-            assert_eq!(down_rows.len(), experts * tiers.len());
+            assert_eq!(down_rows.len(), experts * copies);
         }
     }
 

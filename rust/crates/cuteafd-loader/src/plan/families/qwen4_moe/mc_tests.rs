@@ -45,6 +45,11 @@ use crate::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P
 
 /// Whether a quant's package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
 /// no A8 prefill.
+/// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5), k46 (FITQ t4) and FITQ SyAv t2/t3.
+fn spark_layouts(quant: &Quant) -> bool {
+    matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && !t2p5(quant))
+}
+
 fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || crate::formats::exl3_storage::fitq_q(quant.tiers[0]) }
 
 fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
@@ -306,9 +311,9 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
         assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
         let contract = report.experts.as_ref().expect("routed expert contract");
         assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark ranks take the K4 and FITQ SyAv K2/K3 packages' even worlds only (no compact
-        // storage); MCG/MUL1 K2 and FITQ t2p5 have no Spark layouts yet (#630, #631).
-        let worlds: &[usize] = if bits == 4 || (codebook == "fitq" && !t2p5(quant)) { &[1, 2, 4] } else { &[] };
+        // Spark ranks take the K4/K5 (k45, k46) and FITQ SyAv K2/K3 packages' even worlds only (no
+        // compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 / Q have no Spark layouts yet (#630, #631).
+        let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
         assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
         let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
         assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
@@ -520,7 +525,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
             let options = PlanOptions { placement: crate::plan::ExpertPlacement::Sparks { ranks }, ..Default::default() };
             let report = input.plan(&options)?;
             let refusal = report.hints.iter().find(|hint| hint.what.contains("no Spark layouts yet"));
-            if quant.bits == 4 || (quant.codebook == "fitq" && !t2p5(quant)) {
+            if spark_layouts(quant) {
                 assert!(refusal.is_none(), "{} K{} {ranks} Sparks: {:?}", quant.codebook, quant.bits, report.hints);
                 continue;
             }
