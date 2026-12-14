@@ -1486,7 +1486,7 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     let ranks = ring.ranks;
     let row_bytes = ring.row_bytes;
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
-        prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
+        prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), unstaged_rows: bytes::Bytes::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
         placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() },
         control, pulls)
 }
@@ -2438,6 +2438,7 @@ fn guarded_ring_backend(ring: GuardedRing, slots: usize) -> (Native<GuardedRing>
             mixed_decode_rows: 0,
             timing: false,
             arenas: Vec::new(),
+            unstaged_rows: bytes::Bytes::new(),
             words,
             pulls: pulls_at,
             slots,
