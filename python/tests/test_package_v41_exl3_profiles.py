@@ -2350,12 +2350,14 @@ class PackageProfileTests(unittest.TestCase):
                            {'fitq_ws_a8': {**contract, 'broadcast_suh': True}},
                            {'fitq_ws_a8': {**contract, 'prerotate': False}},
                            {'route_block': 32}, {'warp_specialized': False}):
+                refusal = ('warp specialization mismatch' if 'warp_specialized' in change
+                           else 'one SUH for every expert .*in its spark form')
                 path.write_text(json.dumps({**original, **change}))
                 signed = json.loads(json.dumps(manifest))
                 signed['files'][str(path.relative_to(out))] = {'bytes': path.stat().st_size,
                                                               'sha256': package.digest(path)}
                 (out / 'manifest.json').write_text(json.dumps(signed))
-                with self.assertRaisesRegex(ValueError, 'one SUH for every expert .*in its spark form'):
+                with self.assertRaisesRegex(ValueError, refusal):
                     package.verify(out)
 
     def test_fitq_t2p5_builds_refuse_a_pin_without_the_t2p5_code(self):
