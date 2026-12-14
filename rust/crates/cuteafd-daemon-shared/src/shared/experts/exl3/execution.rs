@@ -2826,7 +2826,7 @@ mod tests {
                         if mode.a8(capacity) {
                             let rejected: Manifest = serde_json::from_value(read(&controls)?)?;
                             let error = rejected.validate_native_contract().unwrap_err();
-                            assert!(error.to_string().contains("shared FC1 rotation"), "{error}");
+                            assert!(error.to_string().contains("shared FC1 row"), "{error}");
                         }
                         for rank in 0..world {
                             let layout = catalog.exl3().unwrap().residency(V41Exl3Layer::Backbone(0), world, rank)?;
@@ -2898,8 +2898,9 @@ mod tests {
             let mut spark = q.clone();
             spark["output_dtype"] = "bf16".into();
             spark["compute"] = serde_json::json!([12, 1]);
-            for width in [512, 256, 128] {
+            for (width, stride) in [(512, 544), (256, 272), (128, 144)] {
                 spark["intermediate"] = width.into();
+                spark["fitq_ws_a8"]["activated_stride_bytes"] = stride.into();
                 validate(spark.clone()).unwrap();
             }
             for (key, invalid) in [("compute", serde_json::Value::Null), ("compute", serde_json::json!([12, 2])),
