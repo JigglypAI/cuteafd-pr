@@ -1,0 +1,159 @@
+// CPU-only companion kernel DSO fixture (`libcuteafd_kernels.so`) paired with
+// `liblifetime_fixture.so`. Exports only the standalone `cuteafd_kernels_program_*`
+// entry points plus test-fixture registration hooks, and never duplicates
+// `memory_failure.h` callback ownership.
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int (*fixture_get_device_fn)(int *device);
+typedef void (*fixture_emit_event_fn)(char value);
+typedef int (*fixture_is_extent_only_fn)(void);
+
+static fixture_get_device_fn host_get_device;
+static fixture_emit_event_fn host_emit_event;
+static fixture_is_extent_only_fn host_is_extent_only;
+
+void fixture_kernels_bind(fixture_get_device_fn get_device,
+                          fixture_emit_event_fn emit_event,
+                          fixture_is_extent_only_fn is_extent_only) {
+    host_get_device = get_device;
+    host_emit_event = emit_event;
+    host_is_extent_only = is_extent_only;
+}
+
+struct fixture_program_info {
+    char name[128];
+    uint32_t pointers, scalars;
+    char scalar_kinds[16];
+};
+
+enum { FIXTURE_PROGRAM_CAPACITY = 16384 };
+static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
+static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
+static uint32_t draft_program_count;
+/* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
+static int record_program_loads;
+static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
+static int program_load_fail_status[FIXTURE_PROGRAM_CAPACITY];
+static int program_load_fail_device[FIXTURE_PROGRAM_CAPACITY];
+
+enum { FIXTURE_LAUNCH_CAPACITY = 256, FIXTURE_LAUNCH_MAX_PTRS = 24, FIXTURE_LAUNCH_MAX_SCALARS = 8 };
+struct fixture_launch_record {
+    uint32_t index;
+    uint32_t nptrs;
+    uint32_t nscalars;
+    uint32_t _pad;
+    uint64_t ptrs[FIXTURE_LAUNCH_MAX_PTRS];
+    uint64_t scalars[FIXTURE_LAUNCH_MAX_SCALARS];
+};
+static int record_program_launches;
+static uint32_t recorded_launch_count;
+static struct fixture_launch_record recorded_launches[FIXTURE_LAUNCH_CAPACITY];
+
+void fixture_record_program_launches(void) {
+    record_program_launches = 1;
+    recorded_launch_count = 0;
+}
+
+uint32_t fixture_program_launch_count(void) { return recorded_launch_count; }
+
+int fixture_program_launch_record(uint32_t at, struct fixture_launch_record *out) {
+    if (at >= recorded_launch_count || !out) return 1;
+    memcpy(out, &recorded_launches[at], sizeof(*out));
+    return 0;
+}
+
+void fixture_record_program_loads(void) {
+    record_program_loads = 1;
+    memset(program_loaded, 0, sizeof(program_loaded));
+}
+
+int fixture_program_loaded(uint32_t index) {
+    return index < draft_program_count && program_loaded[index];
+}
+
+int fixture_fail_program_load(uint32_t index, int device, int status) {
+    if (index >= FIXTURE_PROGRAM_CAPACITY) return 1;
+    program_load_fail_device[index] = device;
+    program_load_fail_status[index] = status;
+    return 0;
+}
+
+int fixture_register_program(uint32_t index, const char *name, uint32_t pointers,
+                             const char *scalar_kinds, uint32_t scalars) {
+    if (index >= FIXTURE_PROGRAM_CAPACITY || strlen(name) >= sizeof(draft_programs[0].name) || scalars > 16) return 1;
+    struct fixture_program_info *info = &draft_programs[index];
+    memset(info, 0, sizeof(*info));
+    memset(&program_replies[index], 0, sizeof(program_replies[index]));
+    program_load_fail_status[index] = 0;
+    program_load_fail_device[index] = -1;
+    memcpy(info->name, name, strlen(name));
+    info->pointers = pointers;
+    info->scalars = scalars;
+    memcpy(info->scalar_kinds, scalar_kinds, scalars);
+    draft_program_count = index + 1;
+    return 0;
+}
+
+int fixture_draft_projection(uint32_t index, uint32_t k, uint32_t n) {
+    int extent_only = host_is_extent_only ? host_is_extent_only() : 0;
+    if (!extent_only || index >= 32) return 1;
+    struct fixture_program_info *info = &draft_programs[index];
+    memset(info, 0, sizeof(*info));
+    snprintf(info->name, sizeof(info->name), "draft_bf16_k%u_n%u", k, n);
+    info->pointers = 3;
+    info->scalars = 1;
+    info->scalar_kinds[0] = 'i';
+    draft_program_count = index + 1;
+    return 0;
+}
+
+int fixture_register_reply(uint32_t index, uint32_t ready, char dispatch_event) {
+    if (index >= draft_program_count || !ready || !dispatch_event) return 1;
+    program_replies[index].ready = ready;
+    program_replies[index].event = dispatch_event;
+    return 0;
+}
+
+uint32_t cuteafd_kernels_program_count(void) { return draft_program_count; }
+
+int32_t cuteafd_kernels_program_info(uint32_t index, void *out) {
+    if (index >= draft_program_count || !out) return 1;
+    memcpy(out, &draft_programs[index], sizeof(draft_programs[index]));
+    return 0;
+}
+
+int32_t cuteafd_kernels_program_load(uint32_t index) {
+    if (index >= draft_program_count) return 1;
+    int current_device = 0;
+    if (host_get_device) (void)host_get_device(&current_device);
+    if (program_load_fail_status[index] != 0
+            && (program_load_fail_device[index] < 0 || program_load_fail_device[index] == current_device)) {
+        return program_load_fail_status[index];
+    }
+    if (record_program_loads) program_loaded[index] = 1;
+    return 0;
+}
+
+int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
+                                       const uint64_t *scalars, void *stream) {
+    (void)stream;
+    if (index >= draft_program_count || !program_replies[index].ready || !ptrs || !ptrs[0]
+            || !scalars || !scalars[0] || *(uint32_t *)ptrs[0] != program_replies[index].ready) return 1;
+    if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {
+        struct fixture_launch_record *rec = &recorded_launches[recorded_launch_count++];
+        memset(rec, 0, sizeof(*rec));
+        rec->index = index;
+        uint32_t np = draft_programs[index].pointers;
+        if (np > FIXTURE_LAUNCH_MAX_PTRS) np = FIXTURE_LAUNCH_MAX_PTRS;
+        uint32_t ns = draft_programs[index].scalars;
+        if (ns > FIXTURE_LAUNCH_MAX_SCALARS) ns = FIXTURE_LAUNCH_MAX_SCALARS;
+        rec->nptrs = np;
+        rec->nscalars = ns;
+        for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
+        for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
+    }
+    if (host_emit_event) host_emit_event(program_replies[index].event);
+    return 0;
+}

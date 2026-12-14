@@ -113,15 +113,23 @@ def check(baseline_path: str, candidate_path: str, fixture: Path):
     # Establish the current device context before an AOT program load.
     source = load_file(str(fixture), device="cuda")
     baseline_file = Path(baseline_path)
-    kernels_file = baseline_file.with_name("libcuteafd_kernels.so")
-    if not kernels_file.is_file() and baseline_file.parent.name in ("x86-64-v2", "x86-64-v4"):
-        kernels_file = baseline_file.parent.parent / "libcuteafd_kernels.so"
+    kernels_env = os.environ.get("CUTEAFD_KERNELS_LIB", "").strip()
+    if kernels_env:
+        kernels_file = Path(kernels_env)
+    else:
+        kernels_file = baseline_file.with_name("libcuteafd_kernels.so")
+        if not kernels_file.is_file() and baseline_file.parent.name in ("x86-64-v2", "x86-64-v4"):
+            kernels_file = baseline_file.parent.parent / "libcuteafd_kernels.so"
+    if not kernels_file.is_file():
+        raise FileNotFoundError(
+            f"missing kernel library {kernels_file} beside {baseline_file} (set CUTEAFD_KERNELS_LIB)"
+        )
     baseline, candidate = ct.CDLL(baseline_path), ct.CDLL(candidate_path)
-    kernels = ct.CDLL(str(kernels_file)) if kernels_file.is_file() else baseline
-    count_fn = getattr(kernels, "cuteafd_kernels_program_count", None) or getattr(kernels, "cuteafd_dsv4_program_count")
-    info_fn = getattr(kernels, "cuteafd_kernels_program_info", None) or getattr(kernels, "cuteafd_dsv4_program_info")
-    load_fn = getattr(kernels, "cuteafd_kernels_program_load", None) or getattr(kernels, "cuteafd_dsv4_program_load")
-    launch_fn = getattr(kernels, "cuteafd_kernels_program_launch", None) or getattr(kernels, "cuteafd_dsv4_program_launch")
+    kernels = ct.CDLL(str(kernels_file))
+    count_fn = kernels.cuteafd_kernels_program_count
+    info_fn = kernels.cuteafd_kernels_program_info
+    load_fn = kernels.cuteafd_kernels_program_load
+    launch_fn = kernels.cuteafd_kernels_program_launch
     count_fn.restype = ct.c_uint32
     info_fn.argtypes = [ct.c_uint32, ct.POINTER(ProgramInfo)]
     load_fn.argtypes = [ct.c_uint32]

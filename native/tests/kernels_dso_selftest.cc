@@ -1,5 +1,5 @@
 // CPU-only ABI & isolation selftest for the standalone libcuteafd_kernels.so DSO.
-// Verifies RTLD_NOW | RTLD_LOCAL loading, explicit cuteafd_kernels_api lookup,
+// Verifies RTLD_NOW | RTLD_LOCAL loading, direct cuteafd_kernels_program_* exports,
 // hidden stubs / non-empty unique program table, single memory_failure callback
 // ownership in libcuteafd_native.so, and reversed load order (kernels before native).
 #include "cuteafd_dsv4_programs.h"
@@ -60,39 +60,30 @@ int main(int argc, char** argv) {
   void* kernels = require_dlopen_local(kernels_path);
   void* native = require_dlopen_local(native_path);
 
-  // Explicit per-handle entry point lookup table.
-  using ApiFn = int32_t (*)(cuteafd_kernels_api_t*);
-  auto api_fn = reinterpret_cast<ApiFn>(dlsym(kernels, "cuteafd_kernels_api"));
-  assert(api_fn != nullptr);
-
-  // Reject null output and mismatched struct_size cleanly.
-  assert(api_fn(nullptr) != 0);
-  cuteafd_kernels_api_t bad{};
-  bad.struct_size = 1;
-  assert(api_fn(&bad) != 0);
-
-  cuteafd_kernels_api_t api{};
-  api.struct_size = sizeof(api);
-  assert(api_fn(&api) == 0);
-  assert(api.abi_version == CUTEAFD_KERNELS_ABI_VERSION);
-  assert(api.struct_size == sizeof(api));
-  assert(api.program_count != nullptr);
-  assert(api.program_info != nullptr);
-  assert(api.program_load != nullptr);
-  assert(api.program_launch != nullptr);
-
-  auto count_sym = reinterpret_cast<cuteafd_kernels_program_count_fn>(
+  // Explicit per-handle entry points (single ABI surface, no version handshake).
+  auto program_count = reinterpret_cast<cuteafd_kernels_program_count_fn>(
       dlsym(kernels, "cuteafd_kernels_program_count"));
-  assert(count_sym != nullptr);
-  const uint32_t count = api.program_count();
-  assert(count == count_sym());
+  auto program_info = reinterpret_cast<cuteafd_kernels_program_info_fn>(
+      dlsym(kernels, "cuteafd_kernels_program_info"));
+  auto program_load = reinterpret_cast<cuteafd_kernels_program_load_fn>(
+      dlsym(kernels, "cuteafd_kernels_program_load"));
+  auto program_launch = reinterpret_cast<cuteafd_kernels_program_launch_fn>(
+      dlsym(kernels, "cuteafd_kernels_program_launch"));
+  assert(program_count != nullptr);
+  assert(program_info != nullptr);
+  assert(program_load != nullptr);
+  assert(program_launch != nullptr);
+  assert(dlsym(kernels, "cuteafd_kernels_api") == nullptr);
+  assert(dlsym(kernels, "cuteafd_dsv4_program_count") == nullptr);
+
+  const uint32_t count = program_count();
   assert(count > 0);
 
   // Every entry has a unique, NUL-terminated name and valid scalar kinds.
   std::set<std::string> names;
   for (uint32_t i = 0; i < count; ++i) {
     cuteafd_dsv4_program_info_t info{};
-    assert(api.program_info(i, &info) == 0);
+    assert(program_info(i, &info) == 0);
     assert(info.name[sizeof(info.name) - 1] == '\0');
     const std::string name(info.name);
     assert(!name.empty());
@@ -106,10 +97,10 @@ int main(int argc, char** argv) {
 
   // Out-of-bounds index and null args fail closed.
   cuteafd_dsv4_program_info_t oob{};
-  assert(api.program_info(count, &oob) != 0);
-  assert(api.program_info(0, nullptr) != 0);
-  assert(api.program_load(count) != 0);
-  assert(api.program_launch(count, nullptr, nullptr, nullptr) != 0);
+  assert(program_info(count, &oob) != 0);
+  assert(program_info(0, nullptr) != 0);
+  assert(program_load(count) != 0);
+  assert(program_launch(count, nullptr, nullptr, nullptr) != 0);
 
   // Single memory-failure callback owner stays in libcuteafd_native.so;
   // libcuteafd_kernels.so must NEVER duplicate it.
@@ -118,8 +109,9 @@ int main(int argc, char** argv) {
   assert(dlsym(kernels, "cuteafd_set_memory_event_callback_v3") == nullptr);
   assert(dlsym(kernels, "cuteafd_last_allocation_tag") == nullptr);
 
-  // libcuteafd_native.so must NOT embed the dsv4_programs table anymore.
+  // libcuteafd_native.so must NOT embed the program table anymore.
   assert(dlsym(native, "cuteafd_dsv4_program_count") == nullptr);
+  assert(dlsym(native, "cuteafd_kernels_program_count") == nullptr);
   assert(dlsym(native, "cuteafd_kernels_api") == nullptr);
 
   // Verify the single callback owner in libcuteafd_native.so fires cleanly

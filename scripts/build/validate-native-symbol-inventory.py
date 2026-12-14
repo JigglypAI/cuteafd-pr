@@ -43,12 +43,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 # Any direct lookup whose argument is a literal name, with or without a
 # turbofish: `lib.get(b"name")` and `lib.get::<T>(b"name")` are both used.
-LOOKUP = re.compile(r'\.get(?:::<?\s*[^>]*>)?\(\s*b"(cuteafd_[A-Za-z0-9_]+)(?:\\0)?"\s*\)')
+LOOKUP = re.compile(r'\.get(?:::<?\s*[^>]*>)?\(\s*b"(cuteafd_[A-Za-z0-9_]+)"\s*\)')
 # Standalone kernel DSOs (libcuteafd_kernels.so, libcuteafd_exl3.so, libcuteafd_fp8moe.so)
 # export their own symbols outside libcuteafd_native.so.
 STANDALONE_DSO_PREFIXES = (
     "cuteafd_kernels_",
-    "cuteafd_dsv4_program_",
     "cuteafd_exl3_",
     "cuteafd_fp8moe_",
 )
@@ -167,10 +166,14 @@ def selftest() -> int:
         (directory / "v41_fp8.rs").write_text(
             'let f = unsafe { *self.lib.get(b"cuteafd_v41_fp8_matrix_info")? };\n'
             'let g = unsafe { *self.lib.get::<Fn>(b"cuteafd_optional_thing").ok() };\n'
+            'let k = unsafe { *self.lib.get::<Fn>(b"cuteafd_kernels_program_count")? };\n'
+            'let p = unsafe { *self.lib.get(b"cuteafd_pcm_required\\0")? };\n'
         )
         required, optional = covered_symbols(directory)
         assert "cuteafd_v41_fp8_matrix_info" in required, sorted(required)
         assert "cuteafd_optional_thing" in optional, sorted(optional)
+        assert "cuteafd_kernels_program_count" not in required, sorted(required)
+        assert "cuteafd_pcm_required" not in required, sorted(required)
         (directory / "v41_experts.rs").write_text(
             'let symbol = |operation: &str| format!("{prefix}_expert_{operation}");\n'
             'const A: &str = "cuteafd_v41_spark_tp6";\n'

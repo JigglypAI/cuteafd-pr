@@ -1,6 +1,5 @@
 {
   global:
-    cuteafd_kernels_api;
     cuteafd_kernels_program_count;
     cuteafd_kernels_program_info;
     cuteafd_kernels_program_load;

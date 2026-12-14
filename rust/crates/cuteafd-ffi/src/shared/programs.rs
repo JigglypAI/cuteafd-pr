@@ -171,33 +171,6 @@ type InfoFn = unsafe extern "C" fn(u32, *mut ProgramInfo) -> i32;
 type LoadFn = unsafe extern "C" fn(u32) -> i32;
 type LaunchFn = unsafe extern "C" fn(u32, *const *mut c_void, *const u64, *mut c_void) -> i32;
 
-const KERNELS_ABI_VERSION: u32 = 1;
-
-#[repr(C)]
-struct KernelsApi {
-    abi_version: u32,
-    struct_size: u32,
-    program_count: Option<CountFn>,
-    program_info: Option<InfoFn>,
-    program_load: Option<LoadFn>,
-    program_launch: Option<LaunchFn>,
-}
-
-impl KernelsApi {
-    fn new() -> Self {
-        Self {
-            abi_version: 0,
-            struct_size: std::mem::size_of::<Self>() as u32,
-            program_count: None,
-            program_info: None,
-            program_load: None,
-            program_launch: None,
-        }
-    }
-}
-
-type KernelsApiFn = unsafe extern "C" fn(*mut KernelsApi) -> i32;
-
 #[derive(Clone, Copy)]
 struct ProgramDispatch {
     count: CountFn,
@@ -220,8 +193,8 @@ pub(crate) struct ProgramLibrary {
 
 impl ProgramLibrary {
     /// Opens a standalone kernel DSO via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`,
-    /// resolves its explicit `cuteafd_kernels_api` table, and verifies it does
-    /// not duplicate `memory_failure.h` callback ownership.
+    /// resolves its explicit `cuteafd_kernels_program_*` entry points, and verifies
+    /// it does not duplicate `memory_failure.h` callback ownership.
     pub(crate) unsafe fn open_local(path: &Path, canonical_path: PathBuf) -> Result<Self> {
         use libloading::os::unix::Library as UnixLibrary;
         // SAFETY: caller supplies a trusted kernel DSO path; RTLD_NOW resolves all
@@ -245,55 +218,22 @@ impl ProgramLibrary {
                 );
             }
         }
-        // SAFETY: `cuteafd_kernels_api` writes a POD dispatch table pointing into `lib`.
-        let api_fn = *unsafe { lib.get::<KernelsApiFn>(b"cuteafd_kernels_api\0") }
-            .with_context(|| format!("kernel library {} lacks cuteafd_kernels_api", path.display()))?;
-        let mut api = KernelsApi::new();
-        let status = unsafe { api_fn(&mut api) };
-        ensure!(status == 0, "kernel library {} cuteafd_kernels_api failed with status {status}", path.display());
-        ensure!(
-            api.abi_version == KERNELS_ABI_VERSION,
-            "kernel library {} reports unsupported ABI version {} (expected {KERNELS_ABI_VERSION})",
-            path.display(),
-            api.abi_version
-        );
-        ensure!(
-            api.struct_size as usize == std::mem::size_of::<KernelsApi>(),
-            "kernel library {} reports struct_size {} (expected {})",
-            path.display(),
-            api.struct_size,
-            std::mem::size_of::<KernelsApi>()
-        );
-        let dispatch = ProgramDispatch {
-            count: api.program_count.with_context(|| format!("kernel library {} returned null program_count", path.display()))?,
-            info: api.program_info.with_context(|| format!("kernel library {} returned null program_info", path.display()))?,
-            load: api.program_load.with_context(|| format!("kernel library {} returned null program_load", path.display()))?,
-            launch: api.program_launch.with_context(|| format!("kernel library {} returned null program_launch", path.display()))?,
-        };
+        // SAFETY: resolving the four explicit `cuteafd_kernels_program_*` entry points
+        // exported by `libcuteafd_kernels.so`; `lib` is retained inside `Self`.
+        let count = *unsafe { lib.get::<CountFn>(b"cuteafd_kernels_program_count\0") }
+            .with_context(|| format!("kernel library {} lacks cuteafd_kernels_program_count", path.display()))?;
+        let info = *unsafe { lib.get::<InfoFn>(b"cuteafd_kernels_program_info\0") }
+            .with_context(|| format!("kernel library {} lacks cuteafd_kernels_program_info", path.display()))?;
+        let load = *unsafe { lib.get::<LoadFn>(b"cuteafd_kernels_program_load\0") }
+            .with_context(|| format!("kernel library {} lacks cuteafd_kernels_program_load", path.display()))?;
+        let launch = *unsafe { lib.get::<LaunchFn>(b"cuteafd_kernels_program_launch\0") }
+            .with_context(|| format!("kernel library {} lacks cuteafd_kernels_program_launch", path.display()))?;
         Ok(Self {
             _lib: lib,
             path: path.to_path_buf(),
             canonical_path,
-            dispatch,
-        })
-    }
-
-    /// Binds a self-contained test fixture library that directly exports `cuteafd_dsv4_program_*`.
-    fn from_inline_native(lib: &Arc<Library>, path: &Path) -> Result<Option<Self>> {
-        // SAFETY: probing optional fixture-only symbols on the already-loaded native library.
-        let Ok(count) = (unsafe { lib.get::<CountFn>(b"cuteafd_dsv4_program_count\0") }) else {
-            return Ok(None);
-        };
-        let count = *count;
-        let info = unsafe { *lib.get::<InfoFn>(b"cuteafd_dsv4_program_info\0")? };
-        let load = unsafe { *lib.get::<LoadFn>(b"cuteafd_dsv4_program_load\0")? };
-        let launch = unsafe { *lib.get::<LaunchFn>(b"cuteafd_dsv4_program_launch\0")? };
-        Ok(Some(Self {
-            _lib: Arc::clone(lib),
-            path: path.to_path_buf(),
-            canonical_path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
             dispatch: ProgramDispatch { count, info, load, launch },
-        }))
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -302,6 +242,11 @@ impl ProgramLibrary {
 
     pub(crate) fn canonical_path(&self) -> &Path {
         &self.canonical_path
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn raw_library(&self) -> &Library {
+        &self._lib
     }
 }
 
@@ -427,35 +372,30 @@ pub struct Programs<'a> {
 
 impl NativeLibrary {
     /// The coordinator/Spark programs from the standalone baseline kernel DSO
-    /// (`libcuteafd_kernels.so`), resolved via `CUTEAFD_KERNELS_LIB` or beside
-    /// `libcuteafd_native.so` (sharing one copy across `x86-64-v2` and `x86-64-v4`).
+    /// (`libcuteafd_kernels.so`), resolved once at [`NativeLibrary::load`] via
+    /// `CUTEAFD_KERNELS_LIB` or beside `libcuteafd_native.so` (sharing one copy
+    /// across `x86-64-v2` and `x86-64-v4`).
     pub fn programs(&self) -> Result<Programs<'_>> {
-        let env_override = std::env::var_os(crate::host_isa::KERNELS_LIB_ENV);
-        let resolved = crate::host_isa::resolve_kernels_library(
-            &self.requested_path,
-            &self.loaded_path,
-            env_override.as_deref(),
-        )?;
+        let resolved = self
+            .kernels_resolution
+            .as_ref()
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
         let owner = match resolved {
             crate::host_isa::KernelsLibraryPath::Explicit(path)
             | crate::host_isa::KernelsLibraryPath::Discovered(path) => {
-                self.open_and_pin_kernel_library(&path)?
+                self.open_and_pin_kernel_library(path)?
             }
             crate::host_isa::KernelsLibraryPath::Absent { searched } => {
-                if let Some(inline) = ProgramLibrary::from_inline_native(&self.lib, &self.loaded_path)? {
-                    Arc::new(inline)
-                } else {
-                    let searched_display = searched
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    bail!(
-                        "missing kernel library {} (searched: {searched_display}; set {} or build with coordinator/Spark programs)",
-                        crate::host_isa::KERNELS_LIB_NAME,
-                        crate::host_isa::KERNELS_LIB_ENV,
-                    );
-                }
+                let searched_display = searched
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "missing kernel library {} (searched: {searched_display}; set {} or build with coordinator/Spark programs)",
+                    crate::host_isa::KERNELS_LIB_NAME,
+                    crate::host_isa::KERNELS_LIB_ENV,
+                );
             }
         };
         self.build_programs(vec![owner])
@@ -463,7 +403,8 @@ impl NativeLibrary {
 
     /// Loads and merges one or more standalone kernel DSOs via `RTLD_NOW | RTLD_LOCAL`,
     /// pinning every handle on `self` and rejecting duplicate program names across the union.
-    pub fn programs_from_paths(&self, paths: &[&Path]) -> Result<Programs<'_>> {
+    #[cfg(test)]
+    pub(crate) fn programs_from_paths(&self, paths: &[&Path]) -> Result<Programs<'_>> {
         ensure!(!paths.is_empty(), "programs_from_paths requires at least one kernel library path");
         let mut owners = Vec::with_capacity(paths.len());
         for &path in paths {
@@ -474,7 +415,7 @@ impl NativeLibrary {
     }
 
     fn build_programs(&self, owners: Vec<Arc<ProgramLibrary>>) -> Result<Programs<'_>> {
-        let mut programs = HashMap::new();
+        let mut programs: HashMap<String, ProgramEntry> = HashMap::new();
         let mut native_entries: u32 = 0;
         for owner in &owners {
             // SAFETY: `owner` pins the DSO; count/info only read its static program table.
@@ -494,7 +435,19 @@ impl NativeLibrary {
                 ensure!(raw.name.contains(&0), "DeepSeek V4 program {index} name is not NUL-terminated within {PROGRAM_NAME_MAX} bytes");
                 let name = c_string(&raw.name);
                 ensure!(!name.is_empty(), "DeepSeek V4 program {index} has an empty name");
-                ensure!(!programs.contains_key(&name), "native table lists repeated program {name}");
+                if let Some(existing) = programs.get(&name) {
+                    if existing.owner.canonical_path() == owner.canonical_path() {
+                        bail!(
+                            "kernel library {} lists repeated program {name}",
+                            owner.path().display(),
+                        );
+                    }
+                    bail!(
+                        "repeated program {name} exported by multiple kernel libraries: {} and {}",
+                        existing.owner.path().display(),
+                        owner.path().display(),
+                    );
+                }
                 let kinds = c_string(&raw.scalar_kinds).into_bytes();
                 ensure!(kinds.len() == raw.scalars as usize, "program {name} scalar table is inconsistent");
                 let spec = ProgramSpec {
@@ -1549,31 +1502,39 @@ mod tests {
         let directory = tempfile::tempdir_in(parent).unwrap();
         let root = directory.path();
         let manifest = root.join("PROGRAMS.json");
-        let source = root.join("mock.c");
+        let native_source = root.join("mock_native.c");
         let shared = root.join("mock.so");
+        let kernels_source = root.join("mock_kernels.c");
+        let kernels = root.join("libcuteafd_kernels.so");
         let names = entries.iter().map(|e| format!("\"{}\"", e["name"].as_str().unwrap())).collect::<Vec<_>>().join(",");
         let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
         let scalars = entries.iter().map(|e| e["scalars"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
-        std::fs::write(&source, format!(r#"
+        std::fs::write(&native_source, r#"
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
+"#).unwrap();
+        std::fs::write(&kernels_source, format!(r#"
 #include <stdint.h>
 #include <string.h>
 struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{names}}};
 static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
-int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
-int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
-unsigned cuteafd_dsv4_program_count(void) {{ return 18; }}
-int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
+uint32_t cuteafd_kernels_program_count(void) {{ return 18; }}
+int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *p) {{
   if (i >= 18) return 1;
   memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]);
   p->pointers = pointers[i]; p->scalars = scalars[i]; memset(p->kinds, 'i', scalars[i]); return 0;
 }}
-int cuteafd_dsv4_program_load(unsigned i) {{ return 0; }}
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ return 0; }}
+int32_t cuteafd_kernels_program_load(uint32_t i) {{ (void)i; return 0; }}
+int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_t *s, void *stream) {{
+  (void)i; (void)p; (void)s; (void)stream; return 0;
+}}
 "#)).unwrap();
-        let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
-            .arg(&source).arg("-o").arg(&shared).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for (src, out) in [(&native_source, &shared), (&kernels_source, &kernels)] {
+            let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+                .arg(src).arg("-o").arg(out).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
         std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries})).unwrap()).unwrap();
         // SAFETY: this test compiles the library above; its table functions only
         // read static CPU data and no CUDA entry point is invoked.
@@ -1601,8 +1562,14 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
         drop(library);
     }
 
-    /// A compiled stand-in for the native table. It remembers the last index loaded and launched.
-    struct RecordMock { _directory: tempfile::TempDir, shared: std::path::PathBuf, manifest: std::path::PathBuf, names: Vec<String> }
+    /// A compiled stand-in for the split native + kernel DSOs. The kernel DSO remembers the last index loaded and launched.
+    struct RecordMock {
+        _directory: tempfile::TempDir,
+        shared: std::path::PathBuf,
+        kernels_path: std::path::PathBuf,
+        manifest: std::path::PathBuf,
+        names: Vec<String>,
+    }
 
     impl RecordMock {
         fn new(entries: &[serde_json::Value]) -> Self { Self::build(entries).unwrap() }
@@ -1618,7 +1585,11 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             }).collect::<Result<Vec<_>>>()?;
             let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
             let directory = tempfile::tempdir_in(parent).unwrap();
-            let (source, shared) = (directory.path().join("mock.c"), directory.path().join("mock.so"));
+            let (native_source, shared) = (directory.path().join("mock_native.c"), directory.path().join("mock.so"));
+            let (kernels_source, kernels_path) = (
+                directory.path().join("mock_kernels.c"),
+                directory.path().join("libcuteafd_kernels.so"),
+            );
             let manifest = directory.path().join("PROGRAMS.json");
             let names: Vec<String> = entries.iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect();
             for name in &names {
@@ -1629,58 +1600,75 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
             let scalars = kinds.iter().map(|kinds| kinds.len().to_string()).collect::<Vec<_>>().join(",");
             let kinds = kinds.iter().map(|kinds| format!("\"{kinds}\"")).collect::<Vec<_>>().join(",");
-            std::fs::write(&source, format!(r#"
+            std::fs::write(&native_source, r#"
+#include <stdint.h>
+static int sms = 170;
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
+int32_t cuteafd_sm_count(void) { return sms; } /* the current card, 170 SMs unless a test changes it */
+void mock_sms(int count) { sms = count; }
+"#).unwrap();
+            std::fs::write(&kernels_source, format!(r#"
 #include <stdint.h>
 #include <string.h>
 struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{list}}};
 static const char *kinds[] = {{{kinds}}};
 static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
-static int loaded = -1, launched = -1, fail = 0, sms = 170;
+static int loaded = -1, launched = -1, fail = 0;
 static uintptr_t qwen4moe_slots[14];
 uintptr_t mock_qwen4moe_slot(unsigned i) {{ return qwen4moe_slots[i]; }}
-int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
-int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
-unsigned cuteafd_dsv4_program_count(void) {{ return {count}; }}
-int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
+uint32_t cuteafd_kernels_program_count(void) {{ return {count}; }}
+int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *p) {{
   memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); memcpy(p->kinds, kinds[i], scalars[i]);
   p->pointers = pointers[i]; p->scalars = scalars[i]; return 0;
 }}
-int cuteafd_dsv4_program_load(unsigned i) {{ loaded = (int)i; return fail; }}
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{
+int32_t cuteafd_kernels_program_load(uint32_t i) {{ loaded = (int)i; return fail; }}
+int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_t *s, void *stream) {{
   if (!strncmp(names[i], "qwen4moe_fp8_", 13)) {{
     for (int n = 0; n < 12; n++) qwen4moe_slots[n] = (uintptr_t)p[n];
     qwen4moe_slots[12] = s[0]; qwen4moe_slots[13] = (uintptr_t)stream;
   }}
   launched = (int)i; return fail;
 }}
-int32_t cuteafd_sm_count(void) {{ return sms; }} /* the current card, 170 SMs unless a test changes it */
 int mock_loaded(void) {{ return loaded; }}
 int mock_launched(void) {{ return launched; }}
 void mock_fail(int status) {{ fail = status; }}
-void mock_sms(int count) {{ sms = count; }}
 "#, count = names.len())).unwrap();
-            let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
-                .arg(&source).arg("-o").arg(&shared).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            for (src, out) in [(&native_source, &shared), (&kernels_source, &kernels_path)] {
+                let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+                    .arg(src).arg("-o").arg(out).output().unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            }
             std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries})).unwrap()).unwrap();
-            Ok(Self { _directory: directory, shared, manifest, names })
+            Ok(Self { _directory: directory, shared, kernels_path, manifest, names })
         }
 
         fn library(&self) -> NativeLibrary {
-            // SAFETY: the library above only reads and writes its own static CPU data.
+            // SAFETY: the libraries above only read and write their own static CPU data.
             unsafe { NativeLibrary::load(&self.shared).unwrap() }
         }
 
+        fn kernels(&self, library: &NativeLibrary) -> Arc<ProgramLibrary> {
+            library.open_and_pin_kernel_library(&self.kernels_path).unwrap()
+        }
+
         fn last(&self, library: &NativeLibrary, which: &[u8]) -> String {
-            // SAFETY: a no-argument function of the mock above.
-            let index = unsafe { (*library.lib.get::<unsafe extern "C" fn() -> i32>(which).unwrap())() };
+            let kernels = self.kernels(library);
+            // SAFETY: a no-argument function of the mock kernel library above.
+            let index = unsafe { (*kernels.raw_library().get::<unsafe extern "C" fn() -> i32>(which).unwrap())() };
             self.names[usize::try_from(index).unwrap()].clone()
         }
 
         fn set(&self, library: &NativeLibrary, which: &[u8], value: i32) {
-            // SAFETY: a setter of the mock above.
-            unsafe { (*library.lib.get::<unsafe extern "C" fn(i32)>(which).unwrap())(value) };
+            if which == b"mock_sms" {
+                // SAFETY: a setter of the mock native library above.
+                unsafe { (*library.lib.get::<unsafe extern "C" fn(i32)>(which).unwrap())(value) };
+            } else {
+                let kernels = self.kernels(library);
+                // SAFETY: a setter of the mock kernel library above.
+                unsafe { (*kernels.raw_library().get::<unsafe extern "C" fn(i32)>(which).unwrap())(value) };
+            }
         }
     }
 
@@ -1713,8 +1701,9 @@ void mock_sms(int count) {{ sms = count; }}
             let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs":[wrong]}))?;
             assert!(decl.bind(&programs).is_err(), "accepted {field}");
         }
+        let mock_kernels = mock.kernels(&library);
         // SAFETY: this CPU table returns its last load index without dereferencing operands.
-        assert_eq!(unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"mock_loaded")?() }, -1);
+        assert_eq!(unsafe { mock_kernels.raw_library().get::<unsafe extern "C" fn() -> i32>(b"mock_loaded")?() }, -1);
         let mut extended = entry.clone();
         extended["pointers"][0]["description"] = "model input".into();
         extended["scalars"][0]["description"] = "runtime rows".into();
@@ -1733,8 +1722,8 @@ void mock_sms(int count) {{ sms = count; }}
         // SAFETY: the repository's CPU table copies opaque slots, never dereferences a buffer or stream.
         unsafe {
             for rows in [-1, 0, 65] { assert!(kernel.launch(&operands, rows, slots[12]).is_err()); }
-            assert_eq!(library.lib.get::<unsafe extern "C" fn() -> i32>(b"mock_launched")?(), -1);
-            let seen = library.lib.get::<unsafe extern "C" fn(u32) -> usize>(b"mock_qwen4moe_slot")?;
+            assert_eq!(mock_kernels.raw_library().get::<unsafe extern "C" fn() -> i32>(b"mock_launched")?(), -1);
+            let seen = mock_kernels.raw_library().get::<unsafe extern "C" fn(u32) -> usize>(b"mock_qwen4moe_slot")?;
             for rows in [1, 64] {
                 kernel.launch(&operands, rows, slots[12])?;
                 for (i, &ptr) in slots[..12].iter().enumerate() { assert_eq!(seen(i as u32), ptr as usize); }
@@ -2147,9 +2136,11 @@ void mock_sms(int count) {{ sms = count; }}
                         check(&format!("direct {case}"), &old, ROUTE, sms, plan.is_some());
                         let bound = new.bound(ROUTE, &["q", "kv", "out"]).unwrap();
                         let BoundProgram { _library: own, owner, index, spec } = &bound;
-                        // SAFETY: only the symbol's address is read.
-                        let native_launch = unsafe { *library.lib.get::<LaunchFn>(b"cuteafd_dsv4_program_launch").unwrap() };
-                        assert!(std::ptr::eq(*own, &library) && owner.dispatch.launch as usize == native_launch as usize, "{case}");
+                        // SAFETY: only the symbol's address is read from the pinned kernel library.
+                        let kernels_launch = unsafe {
+                            *mock.kernels(&library).raw_library().get::<LaunchFn>(b"cuteafd_kernels_program_launch").unwrap()
+                        };
+                        assert!(std::ptr::eq(*own, &library) && owner.dispatch.launch as usize == kernels_launch as usize, "{case}");
                         if *index != INDEX { other_failures.push(format!("{case}, bound: index {index}")); }
                         other_failures.extend(spec_differences(spec, &expected(sms, plan.is_some())).into_iter()
                             .map(|text| format!("{case}, bound: {text}")));
@@ -2204,7 +2195,12 @@ void mock_sms(int count) {{ sms = count; }}
         let mut guarded = Guarded { info: ProgramInfo::default(), after: [0xa5; 8] };
         // SAFETY: the mock writes one `ProgramInfo`. The pointer covers the bytes after it too, so a
         // terminator written past its end stays inside `guarded`.
-        let status = unsafe { (*library.lib.get::<InfoFn>(b"cuteafd_dsv4_program_info").unwrap())(0, std::ptr::addr_of_mut!(guarded).cast()) };
+        let status = unsafe {
+            (*mock.kernels(&library).raw_library().get::<InfoFn>(b"cuteafd_kernels_program_info").unwrap())(
+                0,
+                std::ptr::addr_of_mut!(guarded).cast(),
+            )
+        };
         assert_eq!((status, guarded.info.scalars, &guarded.info.scalar_kinds, guarded.after), (0, 16, SIXTEEN, [0xa5; 8]));
         let programs = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
         assert_eq!(programs.spec("many_scalars").unwrap().scalar_kinds, SIXTEEN);
@@ -2250,29 +2246,35 @@ void mock_sms(int count) {{ sms = count; }}
         let err = RecordMock::build(&[entry(&over_128)]).err().expect("128-byte name must fail closed");
         assert!(err.to_string().contains("128 bytes"), "{err:#}");
 
-        // Also verify NativeLibrary::programs() fails closed if a native library returns a
+        // Also verify NativeLibrary::programs() fails closed if a kernel library returns a
         // non-NUL-terminated 128-byte name buffer or an error status.
         let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
         let dir = tempfile::tempdir_in(parent).unwrap();
-        let source = dir.path().join("bad_name.c");
+        let native_source = dir.path().join("bad_name_native.c");
         let shared = dir.path().join("bad_name.so");
-        std::fs::write(&source, r#"
+        let kernels_source = dir.path().join("bad_name_kernels.c");
+        let kernels = dir.path().join("libcuteafd_kernels.so");
+        std::fs::write(&native_source, r#"
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
+"#).unwrap();
+        std::fs::write(&kernels_source, r#"
 #include <stdint.h>
 #include <string.h>
 struct Info { char name[128]; uint32_t pointers, scalars; char kinds[16]; };
-int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
-int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
-unsigned cuteafd_dsv4_program_count(void) { return 1; }
-int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {
+uint32_t cuteafd_kernels_program_count(void) { return 1; }
+int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *p) {
   (void)i; memset(p, 0, sizeof(*p)); memset(p->name, 'x', sizeof(p->name)); p->pointers = 1; return 0;
 }
-int cuteafd_dsv4_program_load(unsigned i) { (void)i; return 0; }
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
+int32_t cuteafd_kernels_program_load(uint32_t i) { (void)i; return 0; }
+int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
 "#).unwrap();
-        let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
-            .arg(&source).arg("-o").arg(&shared).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        // SAFETY: self-contained CPU-only mock library above.
+        for (src, out) in [(&native_source, &shared), (&kernels_source, &kernels)] {
+            let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+                .arg(src).arg("-o").arg(out).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        // SAFETY: self-contained CPU-only mock libraries above.
         let bad_lib = unsafe { NativeLibrary::load(&shared).unwrap() };
         let bad_err = bad_lib.programs().err().expect("unterminated 128-byte name must fail closed");
         assert!(bad_err.to_string().contains("not NUL-terminated"), "{bad_err:#}");
@@ -2724,7 +2726,10 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
         let mock = RecordMock::new(&[entry(a), entry(a)]);
         let library = mock.library();
         let error = library.programs().err().unwrap();
-        assert_eq!(error.to_string(), "native table lists repeated program program_a");
+        assert_eq!(
+            error.to_string(),
+            format!("kernel library {} lists repeated program program_a", mock.kernels_path.display()),
+        );
     }
 
     #[test]
@@ -3451,28 +3456,34 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
         // Library exporting `cuteafd_cuda_get_device` that fails must propagate the error.
         let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
         let dir = tempfile::tempdir_in(parent).unwrap();
-        let source = dir.path().join("fail_dev.c");
+        let native_source = dir.path().join("fail_dev_native.c");
         let shared = dir.path().join("fail_dev.so");
+        let kernels_source = dir.path().join("fail_dev_kernels.c");
+        let kernels = dir.path().join("libcuteafd_kernels.so");
         let manifest = dir.path().join("PROGRAMS.json");
-        std::fs::write(&source, r#"
+        std::fs::write(&native_source, r#"
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
+int cuteafd_cuda_get_device(int *device) { *device = -1; return 77; }
+"#).unwrap();
+        std::fs::write(&kernels_source, r#"
 #include <stdint.h>
 #include <string.h>
 struct Info { char name[128]; uint32_t pointers, scalars; char kinds[16]; };
-int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
-int cuteafd_set_expert_hidden(unsigned hidden) { return 0; }
-int cuteafd_cuda_get_device(int *device) { *device = -1; return 77; }
-unsigned cuteafd_dsv4_program_count(void) { return 1; }
-int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {
+uint32_t cuteafd_kernels_program_count(void) { return 1; }
+int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *p) {
   (void)i; memset(p, 0, sizeof(*p)); strcpy(p->name, "probe_prog"); p->pointers = 1; return 0;
 }
-int cuteafd_dsv4_program_load(unsigned i) { (void)i; return 0; }
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
+int32_t cuteafd_kernels_program_load(uint32_t i) { (void)i; return 0; }
+int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
 "#).unwrap();
-        let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
-            .arg(&source).arg("-o").arg(&shared).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for (src, out) in [(&native_source, &shared), (&kernels_source, &kernels)] {
+            let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+                .arg(src).arg("-o").arg(out).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
         std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": [entry]})).unwrap()).unwrap();
-        // SAFETY: self-contained CPU-only mock library above.
+        // SAFETY: self-contained CPU-only mock libraries above.
         let failing_lib = unsafe { NativeLibrary::load(&shared).unwrap() };
         let failing_programs = failing_lib.programs().unwrap().with_manifest(&manifest).unwrap();
         let err = failing_programs.program("probe_prog", &["p"]).err().unwrap();
@@ -4304,7 +4315,7 @@ void fixture_trigger_oom(void) {{
         std::fs::write(
             &ver,
             format!(
-                "{{\n  global:\n    cuteafd_kernels_api;\n    cuteafd_kernels_program_count;\n    cuteafd_kernels_program_info;\n    cuteafd_kernels_program_load;\n    cuteafd_kernels_program_launch;\n{forbidden_ver}  local:\n    *;\n}};\n"
+                "{{\n  global:\n    cuteafd_kernels_program_count;\n    cuteafd_kernels_program_info;\n    cuteafd_kernels_program_load;\n    cuteafd_kernels_program_launch;\n{forbidden_ver}  local:\n    *;\n}};\n"
             ),
         )
         .unwrap();
@@ -4316,14 +4327,6 @@ void fixture_trigger_oom(void) {{
 #include <stdio.h>
 #include <string.h>
 struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
-typedef struct {{
-  uint32_t abi_version;
-  uint32_t struct_size;
-  uint32_t (*program_count)(void);
-  int32_t (*program_info)(uint32_t, struct Info*);
-  int32_t (*program_load)(uint32_t);
-  int32_t (*program_launch)(uint32_t, void* const*, const uint64_t*, void*);
-}} kernels_api_t;
 static const char *kNames[] = {{{names}}};
 static const uint32_t kPointers[] = {{{ptrs}}};
 static const char *kKinds[] = {{{kinds}}};
@@ -4332,8 +4335,8 @@ static const uint32_t kCount = {count};
 uint32_t hidden_aot_stub_symbol(void) {{ return {tag}u; }}
 static int loaded_devices[16];
 __attribute__((destructor)) static void on_unload(void) {{ {unload_body} }}
-static uint32_t count_impl(void) {{ return kCount; }}
-static int32_t info_impl(uint32_t i, struct Info *out) {{
+__attribute__((visibility("default"))) uint32_t cuteafd_kernels_program_count(void) {{ return kCount; }}
+__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *out) {{
   if (i >= kCount || !out) return 1;
   memset(out, 0, sizeof(*out));
   strcpy(out->name, kNames[i]);
@@ -4342,32 +4345,18 @@ static int32_t info_impl(uint32_t i, struct Info *out) {{
   memcpy(out->kinds, kKinds[i], out->scalars);
   return 0;
 }}
-static int32_t load_impl(uint32_t i) {{
+__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_load(uint32_t i) {{
   if (i >= kCount) return 1;
   loaded_devices[i] = 1;
   return 0;
 }}
-static int32_t launch_impl(uint32_t i, void* const* ptrs, const uint64_t* scalars, void* stream) {{
+__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(
+    uint32_t i, void* const* ptrs, const uint64_t* scalars, void* stream) {{
   (void)scalars; (void)stream;
   if (i >= kCount || !loaded_devices[i] || !ptrs || !ptrs[0]) return 1;
   *(uint32_t*)ptrs[0] = hidden_aot_stub_symbol() + i;
   return 0;
 }}
-__attribute__((visibility("default"))) int32_t cuteafd_kernels_api(kernels_api_t *out) {{
-  if (!out) return 1;
-  if (out->struct_size != 0 && out->struct_size != sizeof(kernels_api_t)) return 1;
-  out->abi_version = 1;
-  out->struct_size = (uint32_t)sizeof(kernels_api_t);
-  out->program_count = &count_impl;
-  out->program_info = &info_impl;
-  out->program_load = &load_impl;
-  out->program_launch = &launch_impl;
-  return 0;
-}}
-__attribute__((visibility("default"))) uint32_t cuteafd_kernels_program_count(void) {{ return count_impl(); }}
-__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *o) {{ return info_impl(i, o); }}
-__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_load(uint32_t i) {{ return load_impl(i); }}
-__attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(uint32_t i, void* const* p, const uint64_t* s, void* st) {{ return launch_impl(i, p, s, st); }}
 {forbidden_code}
 "#,
                 count = programs.len()
@@ -4399,7 +4388,7 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(ui
             false,
         );
 
-        // Verify hidden stubs via nm -D: only the 5 explicit cuteafd_kernels_* symbols are exported.
+        // Verify hidden stubs via nm -D: only the 4 explicit cuteafd_kernels_program_* symbols are exported.
         if let Ok(out) = Command::new("nm").args(["-D", "--defined-only"]).arg(&kernels).output() {
             if out.status.success() {
                 let syms: Vec<String> = String::from_utf8_lossy(&out.stdout)
@@ -4408,8 +4397,8 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(ui
                     .filter(|s| s.starts_with("cuteafd_") || s.contains("hidden_aot_stub"))
                     .collect();
                 assert!(!syms.iter().any(|s| s.contains("hidden_aot_stub")), "hidden stub leaked: {syms:?}");
+                assert!(!syms.iter().any(|s| s == "cuteafd_kernels_api"), "removed table export present: {syms:?}");
                 for expected in [
-                    "cuteafd_kernels_api",
                     "cuteafd_kernels_program_count",
                     "cuteafd_kernels_program_info",
                     "cuteafd_kernels_program_load",
@@ -4451,10 +4440,10 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(ui
             drop(bound);
             assert_eq!(std::fs::read_to_string(&events)?, "", "kernels DSO must remain pinned until NativeLibrary drops");
 
-            // Healthy drop unloads both DSOs cleanly.
+            // Healthy drop unloads kernels BEFORE native (exact order "KN").
             drop(library);
             let log = std::fs::read_to_string(&events)?;
-            assert!(log.contains('K') && log.contains('N'), "healthy drop must unload kernels then native: {log:?}");
+            assert_eq!(log, "KN", "healthy drop must unload kernels then native: {log:?}");
         }
 
         // Quarantined drop (failed drain) MUST keep BOTH libcuteafd_kernels.so AND libcuteafd_native.so pinned!
@@ -4547,9 +4536,14 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(ui
             assert_eq!(library.cuda_get_device()?, 1, "failed load_sibling must still restore caller device");
         }
 
-        // Duplicate program name across union fails closed.
+        // Duplicate program name across union fails closed and names both owning kernel DSOs.
         let dup_err = library.programs_from_paths(&[a.as_path(), dup.as_path()]).err().unwrap().to_string();
-        assert!(dup_err.contains("repeated program prog_a"), "{dup_err}");
+        assert!(
+            dup_err.contains("repeated program prog_a")
+                && dup_err.contains(&a.display().to_string())
+                && dup_err.contains(&dup.display().to_string()),
+            "{dup_err}"
+        );
 
         // 3. Reject any kernel DSO that illegally duplicates memory_failure callback ownership.
         let bad_cb = build_kernels_dso(
@@ -4600,9 +4594,13 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(ui
                 std::env::set_var(crate::host_isa::KERNELS_LIB_ENV, &custom);
                 // SAFETY: self-contained CPU-only mock DSOs compiled in this test.
                 let library = unsafe { NativeLibrary::load(&native)? };
+                // Mutating CUTEAFD_KERNELS_LIB after NativeLibrary::load must NOT change
+                // subsequent programs() resolution (captured once at load time).
+                let other = build_kernels_dso(&relocated, "other_kernels.so", &[("other_prog", 1, "i")], 777, None, false);
+                std::env::set_var(crate::host_isa::KERNELS_LIB_ENV, &other);
                 let programs = library.programs()?;
                 assert_eq!(library.kernels_path().as_deref(), Some(custom.as_path()));
-                assert!(programs.contains("env_prog"));
+                assert!(programs.contains("env_prog") && !programs.contains("other_prog"));
             }
             "env_missing" => {
                 let missing = tmp.path().join("nonexistent_kernels.so");

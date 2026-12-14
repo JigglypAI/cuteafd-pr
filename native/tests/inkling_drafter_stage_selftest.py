@@ -76,9 +76,17 @@ class Native:
     def __init__(self, path):
         lib_path = Path(path)
         self.lib = ct.CDLL(str(lib_path))
-        kernels_path = lib_path.with_name("libcuteafd_kernels.so")
-        if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
-            kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        kernels_env = os.environ.get("CUTEAFD_KERNELS_LIB", "").strip()
+        if kernels_env:
+            kernels_path = Path(kernels_env)
+        else:
+            kernels_path = lib_path.with_name("libcuteafd_kernels.so")
+            if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
+                kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        if not kernels_path.is_file():
+            raise FileNotFoundError(
+                f"missing kernel library {kernels_path} beside {lib_path} (set CUTEAFD_KERNELS_LIB)"
+            )
         self.kernels = ct.CDLL(str(kernels_path))
         self.kernels.cuteafd_kernels_program_count.restype = ct.c_uint32
         self.kernels.cuteafd_kernels_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]

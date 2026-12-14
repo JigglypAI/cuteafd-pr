@@ -147,20 +147,6 @@ int32_t program_launch_impl(uint32_t index, void* const* pointers,
 
 #define CUTEAFD_KERNELS_EXPORT __attribute__((visibility("default")))
 
-extern "C" CUTEAFD_KERNELS_EXPORT int32_t cuteafd_kernels_api(cuteafd_kernels_api_t* out) {
-  if (!out) return cudaErrorInvalidValue;
-  if (out->struct_size != 0 && out->struct_size != sizeof(cuteafd_kernels_api_t)) {
-    return cudaErrorInvalidValue;
-  }
-  out->abi_version = CUTEAFD_KERNELS_ABI_VERSION;
-  out->struct_size = static_cast<uint32_t>(sizeof(cuteafd_kernels_api_t));
-  out->program_count = &program_count_impl;
-  out->program_info = &program_info_impl;
-  out->program_load = &program_load_impl;
-  out->program_launch = &program_launch_impl;
-  return cudaSuccess;
-}
-
 extern "C" CUTEAFD_KERNELS_EXPORT uint32_t cuteafd_kernels_program_count(void) {
   return program_count_impl();
 }

@@ -7,6 +7,7 @@ Each family contributes its context FC, QKV, context KV, O, gate/up and down.
 import argparse
 import ctypes as ct
 import json
+import os
 from pathlib import Path
 import sys
 import warnings
@@ -109,9 +110,17 @@ def main():
             _fields_ = [("name", ct.c_char * 128), ("pointers", ct.c_uint32),
                         ("scalars", ct.c_uint32), ("scalar_kinds", ct.c_char * 16)]
         lib_path = Path(args.library)
-        kernels_path = lib_path.with_name("libcuteafd_kernels.so")
-        if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
-            kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        kernels_env = os.environ.get("CUTEAFD_KERNELS_LIB", "").strip()
+        if kernels_env:
+            kernels_path = Path(kernels_env)
+        else:
+            kernels_path = lib_path.with_name("libcuteafd_kernels.so")
+            if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
+                kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        if not kernels_path.is_file():
+            raise FileNotFoundError(
+                f"missing kernel library {kernels_path} beside {lib_path} (set CUTEAFD_KERNELS_LIB)"
+            )
         kernels_lib = ct.CDLL(str(kernels_path))
         kernels_lib.cuteafd_kernels_program_count.restype = ct.c_uint32
         kernels_lib.cuteafd_kernels_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]

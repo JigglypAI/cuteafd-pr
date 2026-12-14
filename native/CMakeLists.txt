@@ -654,7 +654,7 @@ if(CUTEAFD_BUILD_DSV4_PROGRAMS)
     INSTALL_RPATH "${CUTEAFD_KERNELS_RPATH}"
   )
   # Whole archive: the table in dsv4_programs.cc names every program symbol, while
-  # the version script hides every AOT stub and exports only cuteafd_kernels_*.
+  # the version script hides every AOT stub and exports only cuteafd_kernels_program_*.
   target_link_libraries(cuteafd_kernels PRIVATE
     "-Wl,--whole-archive" "${CUTEAFD_DSV4_ARCHIVE}" "-Wl,--no-whole-archive"
     CUDA::cudart CUDA::cuda_driver "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}")
@@ -662,6 +662,9 @@ if(CUTEAFD_BUILD_DSV4_PROGRAMS)
     "-Wl,--version-script=${CUTEAFD_KERNELS_VERSION_SCRIPT}"
     "-Wl,-z,defs"
     "-Wl,--enable-new-dtags")
+else()
+  # Clear any stale kernel DSO from a reused build directory when programs are OFF.
+  file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/libcuteafd_kernels.so")
 endif()
 if(CUTEAFD_EXPERT_FAMILY_TARGETS)
   add_dependencies(cuteafd_native ${CUTEAFD_EXPERT_FAMILY_TARGETS})

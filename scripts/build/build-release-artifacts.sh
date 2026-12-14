@@ -520,6 +520,15 @@ if [[ "$role" == coordinator && "$(uname -m)" == x86_64 ]]; then
   python3 "$source_dir/scripts/build/check-host-isa.py" \
     "$output_dir/libcuteafd_native.so" "$output_dir/libcuteafd_kernels.so" "$output_dir/exl3" "$output_dir/fp8"
 fi
+# Always verify the real shipped libcuteafd_kernels.so: exact dynamic export set,
+# RUNPATH, reversed-order dlopen/single-callback selftest, and Rust loader parity
+# against PROGRAMS.json.
+"$source_dir/scripts/build/verify-kernels-dso.sh" \
+  --kernels "$output_dir/libcuteafd_kernels.so" \
+  --native "$output_dir/libcuteafd_native.so" \
+  --selftest "$build_root/native/cuteafd_kernels_dso_selftest" \
+  --cuteafd "$output_dir/cuteafd" \
+  --manifest "$output_dir/PROGRAMS.json"
 # EXLR8 images: the engine's fail-closed loader validates the built table and
 # its manifest, and the role's EXLR8 programs must all be present.
 if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] || grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then

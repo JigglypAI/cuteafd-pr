@@ -20,6 +20,7 @@ fn main() {
     for input in [
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_lifetime.c",
         "rust/crates/cuteafd-ffi/tests/fixtures/native_library_kernels.cc",
+        "rust/crates/cuteafd-ffi/tests/fixtures/native_library_kernels_fixture.c",
         "native/families/deepseek_v41/include/cuteafd_v41_live_rows.h",
         "native/shared/cuda/expert_pack_layout.h",
         "native/shared/cuda/fp8_load_quant.h",
@@ -58,4 +59,8 @@ fn main() {
     run(compiler("c++").args(["-shared", "-fPIC"])
         .arg(out.join("fixture.o")).arg(out.join("kernels.o"))
         .arg("-o").arg(out.join("liblifetime_fixture.so")));
+    run(compiler("cc")
+        .args(["-shared", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror"])
+        .arg(fixtures.join("native_library_kernels_fixture.c"))
+        .arg("-o").arg(out.join("libcuteafd_kernels.so")));
 }

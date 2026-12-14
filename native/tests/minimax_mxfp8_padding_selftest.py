@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import json
+import os
 from pathlib import Path
 import re
 
@@ -23,10 +24,20 @@ def main():
 
     torch.cuda.set_device(0)
     lib_path = args.library
-    kernels_path = lib_path.with_name('libcuteafd_kernels.so')
-    if not kernels_path.is_file() and lib_path.parent.name in ('x86-64-v2', 'x86-64-v4'):
-        kernels_path = lib_path.parent.parent / 'libcuteafd_kernels.so'
-    library = C.CDLL(str(kernels_path if kernels_path.is_file() else lib_path))
+    kernels_env = os.environ.get('CUTEAFD_KERNELS_LIB', '').strip()
+    if kernels_env:
+        kernels_path = Path(kernels_env)
+    elif lib_path.name == 'libcuteafd_kernels.so':
+        kernels_path = lib_path
+    else:
+        kernels_path = lib_path.with_name('libcuteafd_kernels.so')
+        if not kernels_path.is_file() and lib_path.parent.name in ('x86-64-v2', 'x86-64-v4'):
+            kernels_path = lib_path.parent.parent / 'libcuteafd_kernels.so'
+    if not kernels_path.is_file():
+        raise FileNotFoundError(
+            f'missing kernel library {kernels_path} beside {lib_path} (set CUTEAFD_KERNELS_LIB)'
+        )
+    library = C.CDLL(str(kernels_path))
 
     class Info(C.Structure):
         _fields_ = [('name', C.c_char * 128), ('pointers', C.c_uint32),

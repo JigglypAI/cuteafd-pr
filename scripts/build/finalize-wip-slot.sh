@@ -78,6 +78,15 @@ if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
     --kit "$build_output/qwen4moe" \
     ${qwen4_moe_verify_args[@]+"${qwen4_moe_verify_args[@]}"}
 fi
+# Always validate the real shipped libcuteafd_kernels.so through the Rust loader
+# and export-set audit whenever this slot carries coordinator/Spark programs.
+if [[ -f "$build_output/libcuteafd_kernels.so" ]]; then
+  "$source_dir/scripts/build/verify-kernels-dso.sh" \
+    --kernels "$build_output/libcuteafd_kernels.so" \
+    --native "$build_output/libcuteafd_native.so" \
+    --cuteafd "$build_output/cuteafd" \
+    --manifest "$build_output/PROGRAMS.json"
+fi
 # EXLR8 slots: the engine's own fail-closed loader opens the built table with its
 # manifest (pointer/scalar ABI, scratch, geometry) and requires the role's programs.
 if grep -q kimi_pmul1x_k1p5_ "$build_output/PROGRAMS.json"; then

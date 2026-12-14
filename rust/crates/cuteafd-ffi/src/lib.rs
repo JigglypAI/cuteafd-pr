@@ -1959,9 +1959,11 @@ impl PhysicalMemoryQuery {
 
 pub struct NativeLibrary {
     artifact_root: std::path::PathBuf,
-    requested_path: std::path::PathBuf,
     loaded_path: std::path::PathBuf,
     lib: ManuallyDrop<Arc<Library>>,
+    /// Standalone `libcuteafd_kernels.so` path resolved once at load time
+    /// (capturing `CUTEAFD_KERNELS_LIB` or sibling/base layout; never re-read mid-process).
+    kernels_resolution: std::result::Result<host_isa::KernelsLibraryPath, String>,
     /// Standalone kernel DSOs (`libcuteafd_kernels.so`) pinned for the full
     /// lifetime of this library (including CUDA graphs and stream drains).
     /// Retained indefinitely when `quarantine_after_failed_drain` is set.
@@ -2537,6 +2539,13 @@ impl NativeLibrary {
         let artifact_root = requested_path.parent().context("native library has no parent")?.to_owned();
         // The host-ISA variant beside `path` when one is installed (host_isa.rs).
         let path = host_isa::native_library(&requested_path);
+        let kernels_env = std::env::var_os(host_isa::KERNELS_LIB_ENV);
+        let kernels_resolution = host_isa::resolve_kernels_library(
+            &requested_path,
+            &path,
+            kernels_env.as_deref(),
+        )
+        .map_err(|err| err.to_string());
         let lib = Arc::new(unsafe { Library::new(&path) }
             .with_context(|| format!("loading native library {}", path.display()))?);
         let rdma_rc_endpoint_try_poll_fn =
@@ -2545,9 +2554,9 @@ impl NativeLibrary {
         memory_ledger::fault::install(&lib);
         Ok(Self {
             artifact_root,
-            requested_path,
             loaded_path: path,
             lib: ManuallyDrop::new(lib),
+            kernels_resolution,
             kernels_libs: ManuallyDrop::new(Mutex::new(Vec::new())),
             symbols: NativeSymbols::default(),
             quarantine_after_failed_drain: AtomicBool::new(false),
@@ -2563,7 +2572,8 @@ impl NativeLibrary {
     pub fn loaded_path(&self) -> &Path { &self.loaded_path }
 
     /// Path of the standalone `libcuteafd_kernels.so` handle pinned by this library, if loaded.
-    pub fn kernels_path(&self) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    pub(crate) fn kernels_path(&self) -> Option<std::path::PathBuf> {
         self.kernels_libs
             .lock()
             .ok()

@@ -892,7 +892,11 @@ if [[ -n "$wip_slot" ]]; then
     release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
     wip_layout="$RELEASE_WIP_LAYOUT"
   fi
-  engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
+  if [[ -f "$wip_layout/lib/libcuteafd_kernels.so" ]]; then
+    engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" "$wip_layout/lib/libcuteafd_kernels.so" | sha256sum | cut -c1-12)"
+  else
+    engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
+  fi
 else
   engine_commit="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"
   image_sparkinfer="$(docker image inspect -f '{{index .Config.Labels "io.cuteafd.sparkinfer.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"

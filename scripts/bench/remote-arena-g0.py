@@ -372,6 +372,7 @@ def build_spark_ssh_command(
     ]
 
     if spark_image:
+        spark_kernels_lib = str(Path(spark_native_lib).with_name("libcuteafd_kernels.so"))
         docker_argv = [
             "timeout",
             "--signal=TERM",
@@ -397,6 +398,8 @@ def build_spark_ssh_command(
             f"{spark_bin}:/opt/cuteafd/bin/cuteafd:ro",
             "-v",
             f"{spark_native_lib}:/opt/cuteafd/lib/libcuteafd_native.so:ro",
+            "-v",
+            f"{spark_kernels_lib}:/opt/cuteafd/lib/libcuteafd_kernels.so:ro",
             "-e",
             "CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so",
             "-e",
@@ -408,10 +411,12 @@ def build_spark_ssh_command(
             spark_image,
             *server_argv,
         ]
+        q_kernels = shlex.quote(spark_kernels_lib)
         remote_docker_script = (
             'if [ -z "${CUTEAFD_G0_AUTH_TOKEN:-}" ]; then '
             "IFS= read -r CUTEAFD_G0_AUTH_TOKEN || exit 1; fi; "
             "export CUTEAFD_G0_AUTH_TOKEN; "
+            f'test -f {q_kernels} || {{ echo "missing companion kernel library: "{q_kernels} >&2; exit 1; }}; '
             f"exec {shlex.join(docker_argv)} </dev/null"
         )
         launch = [*ssh_launch_base, remote_docker_script]
