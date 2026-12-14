@@ -199,7 +199,8 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
-        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Prefill, sequences, pool, rows, false).map(Some)
+        // A plain live step with replay off (#838): on PMUL1x the phase is the Spark source kind.
+        self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, false).map(Some)
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
@@ -309,6 +310,21 @@ mod tests {
     use super::*;
     use crate::shared::qwen::scheduler::DraftState as _;
     use anyhow::Context;
+
+    /// #838: on PMUL1x, where the phase picks the Spark wave, scored decode steps went out as
+    /// prefill. They differ from a plain live step only in the replay flag.
+    #[test]
+    fn decode_scoring_is_a_plain_decode_step_without_replay() {
+        let source = include_str!("backend.rs").split_once("mod tests {").unwrap().0;
+        let body = |name: &str, next: &str| source.split_once(name).unwrap().1.split_once(next).unwrap().0;
+        let score = body("    fn score_device(", "    fn verify_bucket_rows(");
+        let live = body("    fn verify_device(", "    fn score_device(");
+        let step = "step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, ";
+        assert!(score.contains(&format!("{step}false)")) && live.contains(&format!("{step}true)")));
+        assert!(!score.contains("Prefill"));
+        assert!(body("    fn prefill_device(", "    fn streamed_prefill_scoring(").contains("UsagePhase::Prefill"));
+        assert!(include_str!("layers.rs").contains("if self.execution.pmul1x { self.execution.usage_phase.get() == UsagePhase::Prefill }"));
+    }
 
     struct LiveMember {
         logits: Vec<Vec<f32>>,
