@@ -96,12 +96,20 @@ def test_install_places_base_and_variants_and_always_creates_variant_dirs(tmp_pa
     (native / 'x86-64-v4').mkdir(parents=True)
     (native / 'libcuteafd_native.so').write_text('lib v3')
     (native / 'x86-64-v4/libcuteafd_native.so').write_text('lib v4')
+    (native / 'libcuteafd_kernels.so').write_text('kernels baseline x86-64')
     result = run(f'cuteafd_host_isa_install {output} {native} {target} x86-64-v2 x86-64-v4')
     assert result.returncode == 0, result.stderr
     assert (output / 'cuteafd').read_text() == 'x86-64-v2'
     assert (output / 'libcuteafd_native.so').read_text() == 'lib v3'
+    assert (output / 'libcuteafd_kernels.so').read_text() == 'kernels baseline x86-64'
     assert (output / 'bin-variants/x86-64-v4/cuteafd').read_text() == 'x86-64-v4'
     assert (output / 'lib-variants/x86-64-v4/libcuteafd_native.so').read_text() == 'lib v4'
+    assert not (output / 'lib-variants/x86-64-v4/libcuteafd_kernels.so').exists()
+    # Re-installing from a native build without libcuteafd_kernels.so removes stale copy.
+    (native / 'libcuteafd_kernels.so').unlink()
+    result = run(f'cuteafd_host_isa_install {output} {native} {target} x86-64-v2 x86-64-v4')
+    assert result.returncode == 0, result.stderr
+    assert not (output / 'libcuteafd_kernels.so').exists()
     single = tmp_path / 'single'
     result = run(f'cuteafd_host_isa_install {single} {native} {target} x86-64-v2')
     assert result.returncode == 0, result.stderr

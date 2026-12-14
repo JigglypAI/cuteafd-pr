@@ -542,7 +542,9 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     set(CUTEAFD_PARTIAL_REPLY_PROGRAMS ON)
   endif()
 endforeach()
+set(CUTEAFD_BUILD_DSV4_PROGRAMS OFF)
 if(CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
+  set(CUTEAFD_BUILD_DSV4_PROGRAMS ON)
   include(cmake/shared/dsv4_programs.cmake)
 endif()
 if(CUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT)
@@ -625,11 +627,44 @@ if(CUTEAFD_V41_SPARK_TP_EXPERT_TARGETS)
   add_dependencies(cuteafd_native ${CUTEAFD_V41_SPARK_TP_EXPERT_TARGETS})
   target_include_directories(cuteafd_native PRIVATE ${CUTEAFD_V41_SPARK_TP_EXPERT_INCLUDE_DIRS})
 endif()
-if(CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
-  add_dependencies(cuteafd_native cuteafd_dsv4_programs_export)
-  target_include_directories(cuteafd_native PRIVATE "${CUTEAFD_DSV4_DIR}")
-  # Whole archive: the table in dsv4_programs.cc names every program symbol.
-  target_link_libraries(cuteafd_native PRIVATE "-Wl,--whole-archive" "${CUTEAFD_DSV4_ARCHIVE}" "-Wl,--no-whole-archive")
+if(CUTEAFD_BUILD_DSV4_PROGRAMS)
+  if(NOT CUTEAFD_ENABLE_CUDA)
+    message(FATAL_ERROR "Coordinator/Spark program kernel library requires CUTEAFD_ENABLE_CUDA=ON")
+  endif()
+  # Single baseline host-ISA kernel DSO (libcuteafd_kernels.so) shared across all
+  # coordinator host-ISA variants (x86-64-v2 and x86-64-v4). Kept completely out
+  # of libcuteafd_native.so and never duplicated by cuteafd_host_isa_variants().
+  add_library(cuteafd_kernels SHARED shared/src/dsv4_programs.cc)
+  add_dependencies(cuteafd_kernels cuteafd_dsv4_programs_export)
+  target_include_directories(cuteafd_kernels PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shared/include
+    "${CUTEAFD_DSV4_DIR}")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    target_compile_options(cuteafd_kernels PRIVATE
+      -march=x86-64 -ffp-contract=off -fvisibility=hidden -fvisibility-inlines-hidden)
+  else()
+    target_compile_options(cuteafd_kernels PRIVATE
+      -ffp-contract=off -fvisibility=hidden -fvisibility-inlines-hidden)
+  endif()
+  set(CUTEAFD_KERNELS_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/cuteafd_kernels.version")
+  set(CUTEAFD_KERNELS_RPATH "${CUTEAFD_B12X_AOT_RUNTIME_DIR};${CUDAToolkit_LIBRARY_DIR};$ORIGIN")
+  set_target_properties(cuteafd_kernels PROPERTIES
+    LINK_DEPENDS "${CUTEAFD_KERNELS_VERSION_SCRIPT}"
+    BUILD_RPATH "${CUTEAFD_KERNELS_RPATH}"
+    INSTALL_RPATH "${CUTEAFD_KERNELS_RPATH}"
+  )
+  # Whole archive: the table in dsv4_programs.cc names every program symbol, while
+  # the version script hides every AOT stub and exports only cuteafd_kernels_program_*.
+  target_link_libraries(cuteafd_kernels PRIVATE
+    "-Wl,--whole-archive" "${CUTEAFD_DSV4_ARCHIVE}" "-Wl,--no-whole-archive"
+    CUDA::cudart CUDA::cuda_driver "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}")
+  target_link_options(cuteafd_kernels PRIVATE
+    "-Wl,--version-script=${CUTEAFD_KERNELS_VERSION_SCRIPT}"
+    "-Wl,-z,defs"
+    "-Wl,--enable-new-dtags")
+else()
+  # Clear any stale kernel DSO from a reused build directory when programs are OFF.
+  file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/libcuteafd_kernels.so")
 endif()
 if(CUTEAFD_EXPERT_FAMILY_TARGETS)
   add_dependencies(cuteafd_native ${CUTEAFD_EXPERT_FAMILY_TARGETS})
@@ -736,6 +771,20 @@ if(CUTEAFD_ENABLE_XGRAMMAR)
     target_compile_options(cuteafd_xgrammar_selftest PRIVATE -UNDEBUG)
   endif()
   add_test(NAME cuteafd_xgrammar_selftest COMMAND cuteafd_xgrammar_selftest)
+endif()
+
+if(CUTEAFD_BUILD_DSV4_PROGRAMS)
+  add_executable(cuteafd_kernels_dso_selftest tests/kernels_dso_selftest.cc)
+  target_include_directories(cuteafd_kernels_dso_selftest PRIVATE ${CUTEAFD_NATIVE_INCLUDE_DIRS})
+  target_link_libraries(cuteafd_kernels_dso_selftest PRIVATE ${CMAKE_DL_LIBS})
+  if(MSVC)
+    target_compile_options(cuteafd_kernels_dso_selftest PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(cuteafd_kernels_dso_selftest PRIVATE -UNDEBUG)
+  endif()
+  add_dependencies(cuteafd_kernels_dso_selftest cuteafd_kernels cuteafd_native)
+  add_test(NAME cuteafd_kernels_dso_selftest
+    COMMAND cuteafd_kernels_dso_selftest $<TARGET_FILE:cuteafd_kernels> $<TARGET_FILE:cuteafd_native>)
 endif()
 
 if(CUTEAFD_ENABLE_CUDA)
@@ -993,6 +1042,13 @@ function(cuteafd_source_uses_memory_callbacks source visited result)
   set(${result} FALSE PARENT_SCOPE)
 endfunction()
 function(cuteafd_check_memory_callback_links)
+  if(TARGET cuteafd_kernels)
+    get_target_property(kernel_links cuteafd_kernels LINK_LIBRARIES)
+    if("cuteafd_memory_callbacks" IN_LIST kernel_links OR "cuteafd_native" IN_LIST kernel_links)
+      message(FATAL_ERROR
+        "cuteafd_kernels must not link cuteafd_memory_callbacks or cuteafd_native (single memory-failure callback owner)")
+    endif()
+  endif()
   get_property(targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
   foreach(target IN LISTS targets)
     if(target STREQUAL "cuteafd_memory_callbacks")

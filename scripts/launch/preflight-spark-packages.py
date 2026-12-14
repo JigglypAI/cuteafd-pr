@@ -27,6 +27,8 @@ def verify_pmul(root, manifest, expected, identity):
         raise ValueError(f'{identity}: PMUL worker PROGRAMS.json differs from the validated SM121 companion')
     if not (root / "libcuteafd_native.so").is_file():
         raise ValueError(f'{identity}: missing native Spark library for PMUL')
+    if not (root / "libcuteafd_kernels.so").is_file():
+        raise ValueError(f'{identity}: missing kernel Spark library for PMUL')
 
 
 def main():

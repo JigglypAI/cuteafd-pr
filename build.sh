@@ -1127,7 +1127,9 @@ coordinator_container="$(docker create "$COORDINATOR_DOCKER_INFERENCE")"
 
 docker cp "$coordinator_container:/opt/cuteafd/bin/cuteafd" "$repo_root/dist/coordinator/cuteafd"
 docker cp "$coordinator_container:/opt/cuteafd/lib/libcuteafd_native.so" "$repo_root/dist/coordinator/libcuteafd_native.so"
+docker cp "$coordinator_container:/opt/cuteafd/lib/libcuteafd_kernels.so" "$repo_root/dist/coordinator/libcuteafd_kernels.so"
 # Host-ISA variants (scripts/build/host-isa.sh): dist/coordinator/x86-64-v4/{cuteafd,libcuteafd_native.so}.
+# Both variants share the single baseline dist/coordinator/libcuteafd_kernels.so.
 for host_isa in x86-64-v4; do
   mkdir -p "$repo_root/dist/coordinator/$host_isa"
   docker cp "$coordinator_container:/opt/cuteafd/bin/$host_isa/cuteafd" "$repo_root/dist/coordinator/$host_isa/cuteafd"
@@ -1180,6 +1182,7 @@ container="$(docker create "$image")"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 docker cp "$container:/opt/cuteafd/bin/cuteafd" "$destination/cuteafd"
 docker cp "$container:/opt/cuteafd/lib/libcuteafd_native.so" "$destination/libcuteafd_native.so"
+docker cp "$container:/opt/cuteafd/lib/libcuteafd_kernels.so" "$destination/libcuteafd_kernels.so"
 docker cp "$container:/opt/cuteafd/lib/exl3" "$destination/exl3"
 docker cp "$container:/opt/cuteafd/lib/fp8" "$destination/fp8"
 if [[ "$3" == pmul ]]; then
@@ -1281,7 +1284,7 @@ done
   [[ ! -f coordinator/share/PROGRAMS.spark.json ]] ||
     pmul_files+=(coordinator/share/PROGRAMS.json coordinator/share/PROGRAMS.spark.json spark-expert/share/PROGRAMS.json)
   sha256sum ${pmul_files[@]+"${pmul_files[@]}"} \
-    coordinator/cuteafd coordinator/libcuteafd_native.so coordinator/x86-64-v4/cuteafd coordinator/x86-64-v4/libcuteafd_native.so coordinator/V41_EXPERT_AOT.json coordinator/V41_EXPERT_TP_AOT.json coordinator/V41_FP8_AOT.json \
+    coordinator/cuteafd coordinator/libcuteafd_native.so coordinator/libcuteafd_kernels.so coordinator/x86-64-v4/cuteafd coordinator/x86-64-v4/libcuteafd_native.so coordinator/V41_EXPERT_AOT.json coordinator/V41_EXPERT_TP_AOT.json coordinator/V41_FP8_AOT.json \
     coordinator/THIRD_PARTY_NOTICES.md \
     coordinator/SPARKINFER_PROVENANCE.json \
     coordinator/SPARKINFER_LICENSE \
@@ -1289,7 +1292,7 @@ done
     coordinator/XGRAMMAR_PROVENANCE.json \
     coordinator/XGRAMMAR_LICENSE \
     coordinator/XGRAMMAR_SHA256SUMS \
-    spark-expert/cuteafd spark-expert/libcuteafd_native.so spark-expert/V41_EXPERT_AOT.json spark-expert/V41_EXPERT_TP_AOT.json spark-expert/V41_FP8_AOT.json \
+    spark-expert/cuteafd spark-expert/libcuteafd_native.so spark-expert/libcuteafd_kernels.so spark-expert/V41_EXPERT_AOT.json spark-expert/V41_EXPERT_TP_AOT.json spark-expert/V41_FP8_AOT.json \
     spark-expert/THIRD_PARTY_NOTICES.md \
     spark-expert/SPARKINFER_PROVENANCE.json \
     spark-expert/SPARKINFER_LICENSE \

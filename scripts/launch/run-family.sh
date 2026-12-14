@@ -892,7 +892,11 @@ if [[ -n "$wip_slot" ]]; then
     release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout_base"
     wip_layout="$RELEASE_WIP_LAYOUT"
   fi
-  engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
+  if [[ -f "$wip_layout/lib/libcuteafd_kernels.so" ]]; then
+    engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" "$wip_layout/lib/libcuteafd_kernels.so" | sha256sum | cut -c1-12)"
+  else
+    engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
+  fi
 else
   engine_commit="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"
   image_sparkinfer="$(docker image inspect -f '{{index .Config.Labels "io.cuteafd.sparkinfer.revision"}}' "$COORDINATOR_DOCKER_INFERENCE")"
@@ -1093,6 +1097,7 @@ if [[ "$wip_slot" != __none__ ]]; then
     die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
   mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
   mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+  [[ ! -f "$raw/libcuteafd_kernels.so" ]] || mv "$raw/libcuteafd_kernels.so" "$tmp_dir/lib/"
   if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
   if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
   [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
@@ -3915,6 +3920,7 @@ wip_cp "slots/$slot/spark-expert/workspace/.cuteafd-wip/." "$raw/"
 wip_cp "slots/$slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/"
 mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
 mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+[[ ! -f "$raw/libcuteafd_kernels.so" ]] || mv "$raw/libcuteafd_kernels.so" "$tmp_dir/lib/"
 if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
 if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
 [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"

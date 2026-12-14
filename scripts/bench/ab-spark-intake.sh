@@ -96,12 +96,19 @@ build_arm() { # build_arm NAME REV
     -e CUTEAFD_RELEASE_QWEN4_AOT -v "$src:/source:ro" -v "$art:/output" \
     cuteafd-coordinator-dev:latest /source/scripts/build/build-release-artifacts.sh /source coordinator 120 /output \
     > "$OUT/build-$name.log" 2>&1 || { tail -20 "$OUT/build-$name.log"; exit 1; }
+  local kernels_copy="" variants_copy=""
+  if [[ -f "$art/libcuteafd_kernels.so" ]]; then
+    kernels_copy=$'COPY libcuteafd_kernels.so /opt/cuteafd/lib/libcuteafd_kernels.so\n'
+  fi
+  if [[ -d "$art/bin-variants" && -d "$art/lib-variants" ]]; then
+    variants_copy=$'COPY bin-variants/ /opt/cuteafd/bin/\nCOPY lib-variants/ /opt/cuteafd/lib/\n'
+  fi
   cat > "$art/Dockerfile" <<EOF
 FROM $OVERLAY_FROM
-RUN rm -rf /opt/cuteafd/lib/exl3 /opt/cuteafd/lib/fp8
+RUN rm -rf /opt/cuteafd/lib/exl3 /opt/cuteafd/lib/fp8 /opt/cuteafd/lib/libcuteafd_kernels.so /opt/cuteafd/bin/x86-64-v4 /opt/cuteafd/lib/x86-64-v4
 COPY cuteafd /opt/cuteafd/bin/cuteafd
 COPY libcuteafd_native.so /opt/cuteafd/lib/libcuteafd_native.so
-COPY exl3 /opt/cuteafd/lib/exl3
+${kernels_copy}${variants_copy}COPY exl3 /opt/cuteafd/lib/exl3
 COPY fp8 /opt/cuteafd/lib/fp8
 COPY *.json /opt/cuteafd/share/
 LABEL io.cuteafd.intake-ab.revision=$rev org.opencontainers.image.revision=$rev \

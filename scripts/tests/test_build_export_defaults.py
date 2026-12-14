@@ -41,7 +41,9 @@ def test_dense_qwen_aot_opt_in_reaches_native_and_fingerprints():
     cmake = (ROOT / 'native/CMakeLists.txt').read_text()
     assert 'option(CUTEAFD_ENABLE_QWEN_DENSE_AOT ' in cmake
     assert cmake.split('option(CUTEAFD_ENABLE_QWEN_DENSE_AOT ', 1)[1].splitlines()[0].endswith(' OFF)')
-    assert cmake.count('OR CUTEAFD_ENABLE_QWEN_DENSE_AOT') == 3
+    assert cmake.count('OR CUTEAFD_ENABLE_QWEN_DENSE_AOT') == 2
+    assert 'set(CUTEAFD_BUILD_DSV4_PROGRAMS ON)' in cmake
+    assert 'add_library(cuteafd_kernels SHARED shared/src/dsv4_programs.cc)' in cmake
     programs = (ROOT / 'native/cmake/shared/dsv4_programs.cmake').read_text()
     dense = programs.split('if(CUTEAFD_ENABLE_QWEN_DENSE_AOT)', 1)[1].split('set(CUTEAFD_DSV4_DIR', 1)[0]
     assert '"qwen35,qwen38"' in dense
