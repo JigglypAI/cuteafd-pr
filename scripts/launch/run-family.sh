@@ -1936,7 +1936,8 @@ if [[ -n "$p3_check_phase" ]]; then
       p3_check_settings+=("DECODE_ROWS=$(get DECODE_ROWS)")
     fi
     if [[ "$family" == qwen4_moe ]]; then
-      for key in SPARK_COUNT SPARK_HOSTS DECODE_GRAPH_BUCKETS VISION; do
+      p3_check_settings+=("SPARK_COUNT=$ranks")
+      for key in DECODE_GRAPH_BUCKETS VISION SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION; do
         [[ -z "$(get "$key")" ]] || p3_check_settings+=("$key=$(get "$key")")
       done
     fi
@@ -1954,8 +1955,8 @@ if ((p3_candidate)); then
   if [[ "$family" == qwen3_5 && "$(get SPECULATOR)" == mtp ]]; then p3_check_speculator=mtp; fi
   if ((p3_check_rtx_needed)) && [[ "$family" == qwen4_moe ]]; then
     p3_qwen4_spec="$(get SPECULATOR)"
-    if [[ "$p3_qwen4_spec" == mtp || "$p3_qwen4_spec" == dflash2 ]]; then
-      p3_check_speculator="$p3_qwen4_spec"
+    if [[ -z "$p3_qwen4_spec" || "$p3_qwen4_spec" == auto || "$p3_qwen4_spec" == mtp || "$p3_qwen4_spec" == dflash2 ]]; then
+      p3_check_speculator="${p3_qwen4_spec:-auto}"
     fi
   fi
   kv_check_rc=0
@@ -2169,18 +2170,26 @@ if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explic
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
-# With the coordinator cards resolved: Qwen4 MoE's qualified layouts (one or two RTX coordinators, no Spark
-# experts, non-BMS KV cache) default to their fastest drafter by delivered tokens, the external DFlash2 (#551;
-# on 2 RTX it drafts beside the head on the first card). BMS (`i4m`, `i8:i4m`, `i4mr`) and Spark-expert
-# layouts keep the planner's automatic choice (`off`) pending hardware `spec == decode` lossless qualification
-# (#788); explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX and 0..=8 Sparks across both non-BMS and BMS KV.
+# With the coordinator cards resolved: Qwen4 MoE's qualified 0-Spark layouts (one or two RTX coordinators,
+# no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
+# on 2 RTX it drafts beside the head on the first card) for both non-BMS and BMS (`i4m`, `i8:i4m`, `i4mr`)
+# KV caches; a missing drafter checkpoint fails launch with its download command rather than silently serving
+# without speculation. Spark-expert layouts (`1..=8` Sparks, both non-BMS and BMS) keep the planner's
+# automatic choice (`off`) until qualified on hardware; explicit SPECULATOR=dflash2 is accepted on 1..=2 RTX
+# and 0..=8 Sparks across both non-BMS and BMS KV (native MTP stays refused on BMS per RFC #402 C2).
 # The count is the coordinators that serve: two resolved cards serve as two whole-layer owners unless
 # COORDINATOR_SPLIT=off keeps the first alone.
 qwen4_moe_coordinators=1
 [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || qwen4_moe_coordinators=2
-if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 && "$kv_cache" != *i4m* ]]; then
+if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
   speculator=dflash2
-  echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  if [[ "$kv_cache" == *i4m* ]]; then
+    qwen4_bms_drafter="$(get SPECULATOR_MODEL_ID)"
+    [[ -n "$qwen4_bms_drafter" ]] || qwen4_bms_drafter="$default_drafter"
+    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
+  else
+    echo "note: Qwen4 MoE on $qwen4_moe_coordinators RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
+  fi
 fi
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
@@ -2370,6 +2379,11 @@ case "$speculator" in
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
+      if [[ "$family" == qwen4_moe && ! -f "$draft_snapshot/config.json" ]]; then
+        echo "missing config.json in drafter snapshot $drafter${draft_revision:+@$draft_revision} ($draft_snapshot)" >&2
+        echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2
+        exit 1
+      fi
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"

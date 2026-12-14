@@ -1201,6 +1201,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
                           native_fixture: Path | None = None,
+                          stage_qwen4_dflash2: bool = True,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
@@ -1280,7 +1281,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                   json.loads((ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures"
                               "/drafters/nvidia.json").read_text()),
                   "22e2669e4c60689f9bff0749a34d9d8e59ce7cd6")
-    if model == "Qwen/Qwen4-35B-A3B-FP8" and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists():
+    if (stage_qwen4_dflash2 and model == "Qwen/Qwen4-35B-A3B-FP8"
+            and not (hf / "hub/models--RadixArk--Qwen4-35B-A3B-Dflash2").exists()):
         _snapshot(hf, "RadixArk/Qwen4-35B-A3B-Dflash2",
                   json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures"
                               "/qwen4_dflash2_config.json").read_text()),
@@ -1474,6 +1476,24 @@ if "--resolve-settings-only" in args:
             if named.get("DECODE_GRAPH_BUCKETS") == "on":
                 print("Error: Qwen4 BMS live decode is unqualified", file=sys.stderr)
                 sys.exit(2)
+            if drafter == "auto" and 1 <= rtx_gpus <= 2 and spark_count == 0:
+                d_model = named.get("SPECULATOR_MODEL_ID") or "RadixArk/Qwen4-35B-A3B-Dflash2"
+                d_rev = named.get("SPECULATOR_MODEL_REVISION") or (
+                    "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8" if d_model == "RadixArk/Qwen4-35B-A3B-Dflash2" else ""
+                )
+                repo_dir = hf / "hub" / ("models--" + d_model.replace("/", "--"))
+                resolved_rev = d_rev
+                if not resolved_rev and (repo_dir / "refs/main").is_file():
+                    resolved_rev = (repo_dir / "refs/main").read_text().strip()
+                snap_dir = repo_dir / "snapshots" / resolved_rev if resolved_rev else None
+                if snap_dir is None or not (snap_dir / "config.json").is_file():
+                    rev_flag = f" --revision {d_rev}" if d_rev else ""
+                    print(
+                        f"Error: default drafter {d_model}@{d_rev or 'main'} is unavailable or missing config.json; "
+                        f"run `nest hf download {d_model}{rev_flag}` or set SPECULATOR=off",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
         if model_type == "minimax_m3_vl" and named.get("GQA_KV_CACHE") in ("i4m", "i8:i4m", "i4mr"):
             decode_rows = named.get("DECODE_ROWS", "")
             if decode_rows.isdigit() and int(decode_rows) > 64:
@@ -1824,9 +1844,13 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
     topology=dict(tp=expert_world), peers=peers,
     speculator=("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) > 0
         else "off") if family == "qwen4" and value("--speculator") == "auto" else
-        # Qwen4 MoE auto: one MTP layer on the qualified 1 RTX / no-Spark-expert non-BMS layout (#551, #788).
-        ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1 and gpus == 1
-         and expert_world == 0 and "i4m" not in value("--gqa-kv-cache", "fp8") else "off")
+        # Qwen4 MoE auto: one MTP layer on the qualified 1 RTX / no-Spark-expert non-BMS layout (#551);
+        # BMS KV caches (i4m, i8:i4m, i4mr) refuse native MTP and resolve to dflash2 on qualified
+        # 1..=2 RTX / 0-Spark layouts while Spark-expert BMS layouts keep auto -> off (#788).
+        (("dflash2" if (1 <= gpus <= 2 and expert_world == 0) else "off")
+         if "i4m" in value("--gqa-kv-cache", "fp8") else
+         ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1 and gpus == 1
+          and expert_world == 0 else "off"))
         if family == "qwen4_moe" and value("--speculator") == "auto"
         else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
     admission=dict(kv_pool_size=value("--kv-pool-size"), memory_policy={}),
@@ -4110,24 +4134,31 @@ QWEN_MOE_DFLASH2 = "models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/162f0a55c9
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "", 1, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=auto\n", 0, "dflash2"),
     (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=mtp\n", 1, "mtp"),
-    # BMS KV pages (i4m, i8:i4m, i4mr) and Spark-expert layouts keep the planner's automatic choice
-    # (`off`) pending hardware `spec == decode` lossless qualification (#788); explicit
-    # `SPECULATOR=dflash2` is tested separately in `test_qwen_moe_dflash2_is_an_explicit_pinned_drafter`.
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 1, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
-    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4mr\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4m\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
-    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "off"),
+    # BMS KV pages (i4m, i8:i4m, i4mr) on qualified 0-Spark layouts (1x RTX, 2x RTX) resolve
+    # SPECULATOR=auto/unset to DFlash2 (#788); explicit SPECULATOR=off stays off, and Spark-expert
+    # layouts (1..=8 Sparks, both non-BMS and BMS) keep the planner's auto (off).
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 0, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4m\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=auto\nGQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_1RTX_LOCAL, (0,), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4m\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i8:i4m\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "GQA_KV_CACHE=i4mr\n", 1, "dflash2"),
+    (QWEN_MOE_2RTX_LOCAL, (0, 1), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4m\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i8:i4m\n", 1, "off"),
     (QWEN_MOE_1RTX_SPARKS, (0,), "GQA_KV_CACHE=i4mr\n", 1, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "SPECULATOR=auto\nGQA_KV_CACHE=i4mr\n", 0, "off"),
+    (QWEN_MOE_1RTX_SPARKS, (0,), "SPECULATOR=off\nGQA_KV_CACHE=i4mr\n", 1, "off"),
 ])
 def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configured, mtp_layers, expected):
-    """Qwen4 MoE on its qualified non-BMS 1 or 2 RTX / no-Spark layouts defaults to the pinned
-    external DFlash2 drafter (#551); SPECULATOR=mtp (non-BMS) or off overrides it, while BMS KV
-    pages (i4m, i8:i4m, i4mr) and Spark-expert layouts keep the planner's auto (off) pending
-    hardware lossless qualification (#788)."""
+    """Qwen4 MoE defaults SPECULATOR=auto/unset to the pinned external DFlash2 drafter on qualified
+    0-Spark 1/2 RTX local layouts for both non-BMS (#551) and BMS KV caches (i4m, i8:i4m, i4mr; #788);
+    SPECULATOR=mtp (non-BMS) or off overrides it, and Spark-expert layouts (non-BMS and BMS) keep
+    the planner's auto (off) until qualified on hardware."""
     config = _qwen4_moe_config()
     config["text_config"]["mtp_num_hidden_layers"] = mtp_layers
     keys = layout + "VISION=off\n" + configured
@@ -4140,8 +4171,11 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
     requested = next((value for value in ("mtp", "off") if f"SPECULATOR={value}" in configured),
                      "dflash2" if expected == "dflash2" else "auto")
     assert plan[plan.index("--speculator") + 1] == requested, plan
-    note = "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it"
-    assert (note in result.stderr) == (expected == "dflash2")
+    is_bms = "i4m" in configured
+    note = ("drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=off overrides it"
+            if is_bms else
+            "drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it")
+    assert (note in result.stderr) == (expected == "dflash2"), result.stderr
     if expected == "dflash2":
         assert plan[plan.index("--drafter-snapshot") + 1].endswith(QWEN_MOE_DFLASH2), plan
         assert serve[serve.index("--draft") + 1].endswith(QWEN_MOE_DFLASH2), serve
@@ -4152,6 +4186,102 @@ def test_qwen_moe_default_speculator_by_layout(tmp_path, layout, gpus, configure
             assert serve[serve.index("--mtp") + 1] == "3", serve
         else:
             assert "--mtp" not in serve, serve
+
+
+@pytest.mark.parametrize("label,layout,gpus,kv", [
+    ("1rtx-i4m", QWEN_MOE_1RTX_LOCAL, (0,), "i4m"),
+    ("1rtx-i8-i4m", QWEN_MOE_1RTX_LOCAL, (0,), "i8:i4m"),
+    ("1rtx-i4mr", QWEN_MOE_1RTX_LOCAL, (0,), "i4mr"),
+    ("2rtx-i4mr", QWEN_MOE_2RTX_LOCAL, (0, 1), "i4mr"),
+])
+def test_qwen_moe_bms_auto_refuses_missing_dflash2_on_qualified_0_spark_layouts(tmp_path, label, layout, gpus, kv):
+    """#788: On qualified 0-Spark BMS layouts (1..=2 RTX, 0 Sparks), a missing pinned DFlash2
+    drafter fails closed with download instructions rather than silently degrading to off;
+    explicit SPECULATOR=off still launches cleanly without the drafter."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    keys = layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=auto\n"
+    result = _family_launch_result(tmp_path / label, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
+                                   physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert result.returncode != 0, (label, result.stderr)
+    assert "RadixArk/Qwen4-35B-A3B-Dflash2" in result.stderr, result.stderr
+    assert "SPECULATOR=off" in result.stderr, result.stderr
+    assert "serve-qwen4 --snapshot" not in result.stderr
+    assert "docker run -d" not in result.stderr
+
+    off_res = _family_launch_result(tmp_path / f"{label}-off", config, "Qwen/Qwen4-35B-A3B-FP8",
+                                    layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=off\n",
+                                    physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert off_res.returncode == 0, (label, off_res.stderr)
+    serve = shlex.split(next(line for line in off_res.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert "--draft" not in serve and "--mtp" not in serve
+
+
+@pytest.mark.parametrize("label,layout,gpus,kv", [
+    ("1rtx-sparks-i4mr", QWEN_MOE_1RTX_SPARKS, (0,), "i4mr"),
+    ("1rtx-spark1-i4m", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\n", (0,), "i4m"),
+    ("1rtx-spark8-i4mr", "RTX_GPUS=1\nSPARK_COUNT=8\nEXPERT_BACKEND=auto\n", (0,), "i4mr"),
+    ("2rtx-spark4-i4mr", "RTX_GPUS=2\nSPARK_COUNT=4\nEXPERT_BACKEND=auto\n", (0, 1), "i4mr"),
+])
+def test_qwen_moe_bms_auto_spark_layouts_stay_off_without_dflash2(tmp_path, label, layout, gpus, kv):
+    """#788: Spark-expert BMS layouts (1..=8 Sparks) keep SPECULATOR=auto -> off (never MTP)
+    even when no DFlash2 drafter is installed."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    keys = layout + f"VISION=off\nGQA_KV_CACHE={kv}\nSPECULATOR=auto\n"
+    result = _family_launch_result(tmp_path / label, config, "Qwen/Qwen4-35B-A3B-FP8", keys,
+                                   physical_gpus=gpus, root_launcher=True, stage_qwen4_dflash2=False)
+    assert result.returncode == 0, (label, result.stderr)
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert plan[plan.index("--speculator") + 1] == "auto", plan
+    assert "--drafter-snapshot" not in plan and "--draft" not in serve
+    assert "--mtp" not in serve
+
+
+def test_qwen_moe_bms_auto_custom_drafter_and_incomplete_snapshot(tmp_path):
+    """#788: On qualified 0-Spark BMS auto, an installed custom SPECULATOR_MODEL_ID resolves to
+    dflash2, while a missing SPECULATOR_MODEL_ID or a pinned snapshot directory without config.json
+    fails closed before launch rather than silently degrading to off."""
+    config = _qwen4_moe_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 1
+    # Installed custom drafter (`test/draft` staged by _family_launch_result) -> dflash2.
+    custom_ok = _family_launch_result(
+        tmp_path / "custom-ok", config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4mr\nSPECULATOR=auto\nSPECULATOR_MODEL_ID=test/draft\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert custom_ok.returncode == 0, custom_ok.stderr
+    plan = shlex.split(next(line for line in custom_ok.stderr.splitlines()
+                            if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in custom_ok.stderr.splitlines() if "serve-qwen4 --snapshot" in line))
+    assert plan[plan.index("--speculator") + 1] == "dflash2", plan
+    assert "models--test--draft" in serve[serve.index("--draft") + 1], serve
+
+    # Missing custom drafter -> fails closed before launch (never silently off or MTP).
+    custom_missing = _family_launch_result(
+        tmp_path / "custom-missing", config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4mr\nSPECULATOR=auto\nSPECULATOR_MODEL_ID=missing/draft\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert custom_missing.returncode != 0, custom_missing.stderr
+    assert "missing/draft" in custom_missing.stderr and "SPECULATOR=off" in custom_missing.stderr
+    assert "serve-qwen4 --snapshot" not in custom_missing.stderr
+
+    # Snapshot directory present but missing config.json -> fails closed before launch.
+    incomplete_root = tmp_path / "incomplete"
+    incomplete_snap = (incomplete_root / "hf/hub/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots"
+                       "/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8")
+    incomplete_snap.mkdir(parents=True)
+    incomplete = _family_launch_result(
+        incomplete_root, config, "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nGQA_KV_CACHE=i4m\nSPECULATOR=auto\n",
+        physical_gpus=(0,), root_launcher=True, stage_qwen4_dflash2=False,
+    )
+    assert incomplete.returncode != 0, incomplete.stderr
+    assert "config.json" in incomplete.stderr and "SPECULATOR=off" in incomplete.stderr
+    assert "serve-qwen4 --snapshot" not in incomplete.stderr
 
 
 def test_qwen_moe_host_embedding_is_still_unqualified(tmp_path):
@@ -4273,24 +4403,26 @@ def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
                                       one_rtx + configured, root_launcher=True)
         assert plain.returncode == 0, plain.stderr
         assert "--qwen4-moe-prefix-draft" not in plain.stderr
-    # Where the default is not DFlash2 (explicit MTP or BMS auto->off) there is no drafter ring
-    # to restore: refused before launch.
-    for name, extra in (
-        ("mtp", "SPECULATOR=mtp\n"),
-        ("bms-auto", "GQA_KV_CACHE=i4m\n"),
+    # Where the resolved speculator is not DFlash2 (explicit MTP, or Spark-expert BMS auto->off)
+    # there is no drafter ring to restore: refused before launch.
+    for name, base_keys in (
+        ("mtp", one_rtx + "SPECULATOR=mtp\n"),
+        ("bms-sparks-auto", QWEN_MOE_1RTX_SPARKS + "VISION=off\nGQA_KV_CACHE=i4m\n"),
     ):
         refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
-                                        one_rtx + extra + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
+                                        base_keys + "QWEN4_MOE_PREFIX_DRAFT=on\n", root_launcher=True)
         assert refused.returncode != 0, name
         assert "QWEN4_MOE_PREFIX_DRAFT=on requires SPECULATOR=dflash2" in refused.stderr, refused.stderr
-    # With explicit SPECULATOR=dflash2 on BMS KV, warm prefix marks still require non-BMS target KV (#788).
+    # With BMS KV + DFlash2 (via auto default or explicit SPECULATOR=dflash2), warm prefix marks
+    # still require non-BMS target KV (#788).
     for kv in ("i4m", "i8:i4m", "i4mr"):
-        refused = _family_launch_result(tmp_path / f"bms-{kv.replace(':', '_')}", _qwen4_moe_config(),
-                                        "Qwen/Qwen4-35B-A3B-FP8",
-                                        one_rtx + f"SPECULATOR=dflash2\nGQA_KV_CACHE={kv}\nQWEN4_MOE_PREFIX_DRAFT=on\n",
-                                        root_launcher=True)
-        assert refused.returncode != 0, kv
-        assert "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE" in refused.stderr, refused.stderr
+        for mode, extra in (("auto", ""), ("explicit", "SPECULATOR=dflash2\n")):
+            refused = _family_launch_result(tmp_path / f"bms-{mode}-{kv.replace(':', '_')}", _qwen4_moe_config(),
+                                            "Qwen/Qwen4-35B-A3B-FP8",
+                                            one_rtx + extra + f"GQA_KV_CACHE={kv}\nQWEN4_MOE_PREFIX_DRAFT=on\n",
+                                            root_launcher=True)
+            assert refused.returncode != 0, (mode, kv)
+            assert "QWEN4_MOE_PREFIX_DRAFT=on requires non-BMS GQA_KV_CACHE" in refused.stderr, refused.stderr
     # 2 RTX drafts with DFlash2 by default, but the exact warm ring is one-RTX only.
     for name, configured in (("dual", ""), ("dual-explicit", "SPECULATOR=dflash2\n")):
         refused = _family_launch_result(tmp_path / name, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
@@ -4493,18 +4625,21 @@ def test_qwen4_moe_and_dense_qwen_refuse_rotated_bms_before_launch(tmp_path, fam
 
 @pytest.mark.parametrize("label,layout_keys,gpus,setting,expected_spec", [
     ("1rtx-i4mr-off", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n", (0,), "i4mr", "off"),
-    ("1rtx-i4mr-pair-auto", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0,), "i4mr:i4mr", "off"),
+    ("1rtx-i4mr-pair-auto", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0,), "i4mr:i4mr", "dflash2"),
     ("1rtx-i4mr-dflash2", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", (0,), "i4mr", "dflash2"),
-    ("2rtx-i4mr-auto", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0, 1), "i4mr", "off"),
+    ("2rtx-i4mr-auto", "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", (0, 1), "i4mr", "dflash2"),
     ("coord-pair-i4mr-dflash2", "COORDINATOR_GPUS=0,1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=dflash2\n", (0, 1), "i4mr", "dflash2"),
     ("1rtx-spark1-i4mr-off", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=off\n", (0,), "i4mr", "off"),
+    ("1rtx-spark1-i4mr-auto", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\n", (0,), "i4mr", "off"),
     ("1rtx-spark1-i4mr-dflash2", "RTX_GPUS=1\nSPARK_COUNT=1\nEXPERT_BACKEND=auto\nSPECULATOR=dflash2\n", (0,), "i4mr", "dflash2"),
+    ("1rtx-spark8-i4mr-auto", "RTX_GPUS=1\nSPARK_COUNT=8\nEXPERT_BACKEND=auto\n", (0,), "i4mr", "off"),
     ("2rtx-spark2-i4mr-dflash2", "RTX_GPUS=2\nSPARK_COUNT=2\nEXPERT_BACKEND=auto\nSPECULATOR=dflash2\n", (0, 1), "i4mr", "dflash2"),
 ])
 def test_qwen4_moe_rotated_i4mr_reaches_plan_and_serve(tmp_path, label, layout_keys, gpus, setting, expected_spec):
     """#493, #788: Qwen4 MoE accepts GQA_KV_CACHE=i4mr (and i4mr:i4mr) across 1x/2x RTX and 0..=8 Sparks:
-    SPECULATOR=auto resolves to off pending hardware lossless qualification while explicit SPECULATOR=dflash2
-    (and off) are accepted, validated via P3-D preflight, and forwarded with `--gqa-kv-cache i4mr`."""
+    SPECULATOR=auto resolves to dflash2 on qualified 0-Spark layouts and off on Spark layouts (while
+    explicit SPECULATOR=dflash2 or off are accepted across 0..=8 Sparks), validated via P3-D preflight,
+    and forwarded with `--gqa-kv-cache i4mr`."""
     keys = f"{layout_keys}VISION=off\nGQA_KV_CACHE={setting}\n"
     result = _family_launch_result(tmp_path / label, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8", keys,
                                    physical_gpus=gpus, root_launcher=True)

@@ -16,8 +16,8 @@ use std::{
 
 const KV_HEADS: usize = 2;
 const HEAD_DIM: usize = 128;
-const MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
-const REVISION: &str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
+pub const MODEL_ID: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
+pub const REVISION: &str = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8";
 /// B10's next-layer mixed-input tap, checkpoint-native BF16 body, K then V raw planes,
 /// same modulo positions in the live ring and the saved mark. A semantic/layout change
 /// must bump this discriminant, even when the byte extents happen to match.
