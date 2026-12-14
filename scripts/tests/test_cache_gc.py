@@ -2217,18 +2217,15 @@ def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_
     backdate(checkout, age=NOW - 30 * 3600)
     make(task_dir / 'fresh-marker.txt', age=NOW)
 
-    dry = subprocess.run(
-        [sys.executable, str(SCRIPT), '--days', '1', '--dry-run', '--no-docker-prune', '--root', str(root)],
-        capture_output=True, text=True, check=True,
-    )
+    env_path = fake_docker(tmp_path, [])
+    dry = run_script(root, '--days', '1', '--dry-run', path=env_path)
+    assert dry.returncode == 0, dry.stderr
     assert checkout.name not in dry.stdout
     assert checkout.name not in dry.stderr
     assert checkout.exists()
 
-    live = subprocess.run(
-        [sys.executable, str(SCRIPT), '--days', '1', '--no-docker-prune', '--root', str(root)],
-        capture_output=True, text=True, check=True,
-    )
+    live = run_script(root, '--days', '1', path=env_path)
+    assert live.returncode == 0, live.stderr
     assert checkout.name not in live.stdout
     assert checkout.exists()
     assert (checkout / 'README.md').is_file()

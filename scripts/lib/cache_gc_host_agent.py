@@ -8943,6 +8943,48 @@ def _run_git(args: list[str], *, cwd: Path | None = None, timeout: int = 15) -> 
         return None
 
 
+def _is_ignored_pycache_entry(repo_dir: Path, raw_path: str) -> bool:
+    """Return True iff an ignored git-status path is strictly a __pycache__/ dir or __pycache__/*.py[co]."""
+    if not raw_path or raw_path.startswith('/') or '\x00' in raw_path:
+        return False
+    is_dir = raw_path.endswith('/')
+    parts = Path(raw_path.rstrip('/')).parts
+    if not parts or any(p in ('', '.', '..') for p in parts):
+        return False
+    cur = repo_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    if is_dir:
+        if parts[-1] != '__pycache__' or not cur.is_dir():
+            return False
+        try:
+            for child in cur.iterdir():
+                cst = os.lstat(child)
+                if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or not child.name.endswith(('.pyc', '.pyo')):
+                    return False
+        except OSError:
+            return False
+        return True
+    return len(parts) >= 2 and parts[-2] == '__pycache__' and parts[-1].endswith(('.pyc', '.pyo'))
+
+
+def _git_status_clean_except_pycache(repo_dir: Path, *, check_submodules: bool = False) -> bool:
+    args = ['status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=all']
+    if check_submodules:
+        args.append('--ignore-submodules=none')
+    st = _run_git(args, cwd=repo_dir)
+    if not st or st.returncode != 0:
+        return False
+    for entry in st.stdout.split('\x00'):
+        if not entry:
+            continue
+        if not entry.startswith('!! ') or not _is_ignored_pycache_entry(repo_dir, entry[3:]):
+            return False
+    return True
+
+
 def _inspect_commit_scoped_source_checkout(checkout: Path, expected_sha12: str) -> tuple[bool, str, dict]:
     """Verify commit-scoped checkout is detached at exact sha12, ref-reachable, unlocked, and completely clean."""
     cmode, gmode = _lstat_mode(checkout), _lstat_mode(checkout / '.git')
@@ -8970,8 +9012,7 @@ def _inspect_commit_scoped_source_checkout(checkout: Path, expected_sha12: str) 
     ref = _run_git(['--git-dir', str(common_dir), 'for-each-ref', '--contains', head_sha, '--count=1', '--format=%(refname)'])
     if not ref or ref.returncode != 0 or not ref.stdout.strip():
         return False, f'protected: git commit {head_sha[:12]} not reachable from any ref', {}
-    st = _run_git(['status', '--porcelain', '--ignored=matching', '--untracked-files=all', '--ignore-submodules=none'], cwd=checkout)
-    if not st or st.returncode != 0 or st.stdout.strip():
+    if not _git_status_clean_except_pycache(checkout, check_submodules=True):
         return False, 'protected: git working tree dirty or has untracked/ignored files', {}
     sm = _run_git(['submodule', 'status', '--recursive'], cwd=checkout)
     if not sm or sm.returncode != 0:
@@ -8985,8 +9026,7 @@ def _inspect_commit_scoped_source_checkout(checkout: Path, expected_sha12: str) 
         sub = checkout / parts[1]
         if _lstat_mode(sub) is None or sub.is_symlink() or not inside(real(sub), real(checkout)):
             return False, f'protected: invalid git submodule path ({parts[1]})', {}
-        sst = _run_git(['status', '--porcelain', '--ignored=matching', '--untracked-files=all'], cwd=sub)
-        if not sst or sst.returncode != 0 or sst.stdout.strip():
+        if not _git_status_clean_except_pycache(sub):
             return False, f'protected: git submodule dirty or has ignored files ({parts[1]})', {}
     return True, '', {
         'head_sha': head_sha, 'is_linked_worktree': stat.S_ISREG(gmode) and real(git_dir) != real(common_dir),

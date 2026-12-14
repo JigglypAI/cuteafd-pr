@@ -11645,3 +11645,224 @@ def test_open_item_12h_local_mtime_guard_and_829_lifecycle_roundtrip(cluster):
     assert not wt_913_fresh.exists()
     assert not (builds / 'wip-rt914-aaaa1111').exists()
     assert (builds / 'wip-rt914-bbbb2222').exists()
+
+
+def test_surviving_sibling_slot_apply_and_container_and_corrupt_meta_guards(cluster):
+    """Review #3049 [IMPORTANT] 1 + §4 mutation guards:
+    - Single wip-<inst> with TWO slots (s-old >24h superseded by surviving s-new):
+      `apply` deletes ONLY `slots/s-old` while `wip-<inst>` root AND `slots/s-new` survive intact.
+    - Open item with stopped/exited container active <12h ago mounting superseded root -> KEPT.
+    - Corrupt/unreadable META.json on another surviving slot -> clone-base scan fails closed (KEPT)."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+    age_1h = NOW_TS - 1 * 3600
+    age_14h = NOW_TS - 14 * 3600
+    rev_old, rev_new = '3' * 40, '4' * 40
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (920, 'Closed surviving sibling apply', 'done', 'agy'),
+            (921, 'Open recent stopped container', 'in_progress', 'agy'),
+            (922, 'Closed corrupt meta clone guard', 'done', 'agy'),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Single wip-sib920 with s-old (>24h, superseded) and surviving s-new (1h old).
+    _make_sealed_wip_slot(root, 'sib920', 's-old', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, 'sib920', 's-new', revision=rev_new, age=age_1h)
+    _write_wip_slot_reg(
+        root, 'sib920', 's-old', item_id=920, owner='agy', age=OLD_TS,
+        superseded_by={'wip_instance': 'sib920', 'slot': 's-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'sib920', 's-new', item_id=920, owner='agy', age=age_1h)
+
+    # 2. Open item #921 (0 DB jobs, old slot + successor aged 14h) with exited container active 1h ago -> KEPT!
+    _make_sealed_wip_slot(root, 'cont921old', 's921-old', revision=rev_old, age=age_14h)
+    _make_sealed_wip_slot(root, 'cont921new', 's921-new', revision=rev_new, age=age_14h)
+    _write_wip_slot_reg(
+        root, 'cont921old', 's921-old', item_id=921, owner='agy', age=age_14h,
+        superseded_by={'wip_instance': 'cont921new', 'slot': 's921-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'cont921new', 's921-new', item_id=921, owner='agy', age=age_14h)
+    t_1h_ago = (FIXED_NOW - dt.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    t_14h_ago = (FIXED_NOW - dt.timedelta(hours=14)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    c_recent = _container_obj(
+        'c' * 64, 'cuteafd-coordinator-wip-cont921old',
+        running=False, created=t_14h_ago, started=t_14h_ago, finished=t_1h_ago,
+        wip_mount=builds / 'wip-cont921old', wip_instance='cont921old', cmd=['sleep', 'infinity'],
+    )
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_3049_1', cluster['tmp'] / 'dk_3049_1.json', [c_recent])
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0, rep_p
+    cands = {c['rel']: c for c in h_p['candidates']}
+    kept = {k.get('rel') or k['target']: k['reasons'] for k in h_p['kept']}
+    assert 'builds/wip-sib920' not in cands
+    assert any('protected: surviving sibling slot (s-new)' in r for r in kept['builds/wip-sib920']), kept['builds/wip-sib920']
+    assert 'builds/wip-sib920/slots/s-old' in cands and cands['builds/wip-sib920/slots/s-old']['kind'] == 'wip_slot'
+    assert 'builds/wip-cont921old' not in cands
+    assert any('protected: container active <12h ago' in r for r in kept['cuteafd-coordinator-wip-cont921old']), kept['cuteafd-coordinator-wip-cont921old']
+
+    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec_a == 0, rep_a
+    # Superseded sibling slot deleted; root AND surviving sibling slot remain intact!
+    assert not (builds / 'wip-sib920/slots/s-old').exists()
+    assert (builds / 'wip-sib920').is_dir()
+    assert (builds / 'wip-sib920/slots/s-new/coordinator/FINGERPRINT').is_file()
+    # Open item with container active <12h ago survives!
+    assert (builds / 'wip-cont921old').is_dir()
+
+    # 3. Unreadable/corrupt META.json on a surviving slot -> clone-base scan fails closed, protecting closed superseded slot!
+    _make_sealed_wip_slot(root, 'cb922old', 's922-old', revision=rev_old, age=OLD_TS)
+    _make_sealed_wip_slot(root, 'cb922new', 's922-new', revision=rev_new, age=age_1h)
+    _write_wip_slot_reg(
+        root, 'cb922old', 's922-old', item_id=922, owner='agy', age=OLD_TS,
+        superseded_by={'wip_instance': 'cb922new', 'slot': 's922-new', 'revision': rev_new},
+    )
+    _write_wip_slot_reg(root, 'cb922new', 's922-new', item_id=922, owner='agy', age=age_1h)
+    corrupt_meta = builds / 'wip-corrupt922/slots/s-bad/coordinator/META.json'
+    corrupt_meta.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_meta.write_text('{not-valid-json\n', encoding='utf-8')
+
+    fake_dk_empty = _make_fake_docker(cluster['tmp'] / 'dk_3049_2', cluster['tmp'] / 'dk_3049_2.json', [])
+    ec_c, rep_c, h_c = _run_raptor_gc(cluster, fake_dk_empty, apply=True)
+    assert ec_c == 0, rep_c
+    kept_c = {k['rel']: k['reasons'] for k in h_c['kept']}
+    assert (builds / 'wip-cb922old').is_dir()
+    assert any('protected: clone base scan failed' in r for r in kept_c['builds/wip-cb922old']), kept_c['builds/wip-cb922old']
+
+
+def test_commit_scoped_source_checkout_pycache_and_branch_lock_build_json_guards(cluster):
+    """Review #3049 [NIT] 2 + §4 checkout mutation guards:
+    - Git-ignored `__pycache__/*.py[co]` (both dir-ignored `__pycache__/` and file-ignored `*.pyc` inside
+      `__pycache__/`) counts as clean and IS reclaimed; non-bytecode inside `__pycache__/`, stray `*.pyc`
+      outside `__pycache__/`, and git-ignored `results/out.json` MUST be kept.
+    - Checkout on a real git branch, locked linked worktree, and latest `build-<arm>.json` target on an
+      open quiet item MUST all be kept."""
+    _upgrade_db_for_834(cluster['db'])
+    root = cluster['raptor_cache']
+    builds = root / 'builds'
+    repo, sha1, sha2 = _init_git_repo_for_checkouts(cluster['tmp'])
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    # Commit with file-level `*.pyc` ignore (emits `!! scripts/__pycache__/foo.pyc`) AND dir-level `__pycache__/` ignore.
+    (repo / '.gitignore').write_text('*.pyc\n*.pyo\nresults/\n*.ignored\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', '.gitignore'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'ignore pyc files'], check=True, capture_output=True, env=env)
+    sha_pyc_file = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, env=env).strip()
+    (repo / '.gitignore').write_text('__pycache__/\n*.pyc\nresults/\n*.ignored\n', encoding='utf-8')
+    subprocess.run(['git', '-C', str(repo), 'add', '.gitignore'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-m', 'ignore pycache dir'], check=True, capture_output=True, env=env)
+    sha3 = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, env=env).strip()
+    age_15h = NOW_TS - 15 * 3600
+    t_15h_ago = (FIXED_NOW - dt.timedelta(hours=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.executemany(
+        'INSERT INTO items (id, title, status, owner_peer) VALUES (?, ?, ?, ?)',
+        [
+            (923, 'Closed checkout pycache & git guards', 'done', 'agy'),
+            (924, 'Open quiet active build-json target', 'in_progress', 'agy'),
+        ],
+    )
+    task_923 = builds / 'task-923-pyc'
+    task_924 = builds / 'task-924-bj'
+    for td in (task_923, task_924):
+        td.mkdir(parents=True, exist_ok=True)
+        _make_file(td / 'keep-parent.txt', age=FRESH_TS, content=b'keep')
+    conn.executemany(
+        'INSERT INTO jobs (id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command, status, finished_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (701, 'j-923', 'u-701.service', 'raptor', 'agy', 923, str(task_923), '[]', 'echo ok', 'succeeded', t_15h_ago),
+            (702, 'j-924', 'u-702.service', 'raptor', 'agy', 924, str(task_924), '[]', 'echo ok', 'succeeded', t_15h_ago),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    def _add_wt(parent: Path, name: str, rev: str, *, branch: str | None = None) -> Path:
+        dest = parent / name
+        cmd = ['git', '-C', str(repo), 'worktree', 'add']
+        cmd.extend(['-b', branch, str(dest), rev] if branch else ['--detach', str(dest), rev])
+        subprocess.run(cmd, check=True, capture_output=True, env=env)
+        return dest
+
+    # 1a. Clean checkout with dir-ignored `scripts/__pycache__/foo.cpython-314.pyc` + `.pyo` -> RECLAIMED!
+    wt_pyc = _add_wt(task_923, f'source-pyc-{sha3[:12]}', sha3)
+    (wt_pyc / 'scripts/__pycache__').mkdir(parents=True)
+    (wt_pyc / 'scripts/__pycache__/foo.cpython-314.pyc').write_bytes(b'\x00pyc')
+    (wt_pyc / 'scripts/__pycache__/bar.cpython-314.pyo').write_bytes(b'\x00pyo')
+
+    # 1b. Clean checkout with file-ignored `scripts/__pycache__/foo.cpython-314.pyc` -> RECLAIMED!
+    wt_pyc_file = _add_wt(task_923, f'source-pycfile-{sha_pyc_file[:12]}', sha_pyc_file)
+    (wt_pyc_file / 'scripts/__pycache__').mkdir(parents=True)
+    (wt_pyc_file / 'scripts/__pycache__/foo.cpython-314.pyc').write_bytes(b'\x00pyc')
+
+    # 2. Checkout with non-bytecode file inside ignored `__pycache__/` -> KEPT!
+    wt_pyc_bad = _add_wt(task_923, f'source-pycbad-{sha3[:12]}', sha3)
+    (wt_pyc_bad / 'scripts/__pycache__').mkdir(parents=True)
+    (wt_pyc_bad / 'scripts/__pycache__/notes.txt').write_text('keep me\n', encoding='utf-8')
+
+    # 3. Checkout with stray ignored `.pyc` outside `__pycache__/` -> KEPT!
+    wt_stray_pyc = _add_wt(task_923, f'source-stray-{sha3[:12]}', sha3)
+    (wt_stray_pyc / 'stray.pyc').write_bytes(b'\x00stray')
+
+    # 4. Checkout with git-ignored `results/out.json` -> KEPT!
+    wt_res = _add_wt(task_923, f'source-res-{sha3[:12]}', sha3)
+    (wt_res / 'results').mkdir()
+    (wt_res / 'results/out.json').write_text('{"ok": true}\n', encoding='utf-8')
+
+    # 5. Checkout on a real git branch (not detached HEAD) -> KEPT!
+    wt_branch = _add_wt(task_923, f'source-branch-{sha3[:12]}', sha3, branch='tmp-branch-923')
+
+    # 6. Locked linked worktree -> KEPT!
+    wt_locked = _add_wt(task_923, f'source-locked-{sha3[:12]}', sha3)
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'lock', str(wt_locked)], check=True, capture_output=True, env=env)
+
+    # 7. Open quiet (>14h) checkout still referenced as latest `build-<arm>.json` target -> KEPT!
+    wt_bj = _add_wt(task_924, f'source-livearm-{sha2[:12]}', sha2)
+    _backdate_tree(wt_bj, age=age_15h)
+    _make_file(
+        task_924 / 'build-livearm.json', age=age_15h,
+        content=json.dumps({'item_id': 924, 'owner': 'agy', 'revision': sha2}).encode('utf-8'),
+    )
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_3049_3', cluster['tmp'] / 'dk_3049_3.json', [])
+    ec_p, rep_p, h_p = _run_raptor_gc(cluster, fake_dk, apply=False)
+    assert ec_p == 0, rep_p
+    cands = {c['rel']: c for c in h_p['candidates']}
+    kept = {k['rel']: k['reasons'] for k in h_p['kept']}
+
+    rel_pyc = f'builds/task-923-pyc/source-pyc-{sha3[:12]}'
+    rel_pyc_file = f'builds/task-923-pyc/source-pycfile-{sha_pyc_file[:12]}'
+    rel_pyc_bad = f'builds/task-923-pyc/source-pycbad-{sha3[:12]}'
+    rel_stray = f'builds/task-923-pyc/source-stray-{sha3[:12]}'
+    rel_res = f'builds/task-923-pyc/source-res-{sha3[:12]}'
+    rel_branch = f'builds/task-923-pyc/source-branch-{sha3[:12]}'
+    rel_locked = f'builds/task-923-pyc/source-locked-{sha3[:12]}'
+    rel_bj = f'builds/task-924-bj/source-livearm-{sha2[:12]}'
+
+    assert rel_pyc in cands and cands[rel_pyc]['kind'] == 'source_checkout'
+    assert rel_pyc_file in cands and cands[rel_pyc_file]['kind'] == 'source_checkout'
+    assert rel_pyc_bad not in cands and any('untracked/ignored' in r for r in kept[rel_pyc_bad])
+    assert rel_stray not in cands and any('untracked/ignored' in r for r in kept[rel_stray])
+    assert rel_res not in cands and any('untracked/ignored' in r for r in kept[rel_res])
+    assert rel_branch not in cands and any('protected: git checkout on branch' in r for r in kept[rel_branch])
+    assert rel_locked not in cands and any('protected: git worktree locked' in r for r in kept[rel_locked])
+    assert rel_bj not in cands and any('protected: active build-json target' in r for r in kept[rel_bj])
+
+    ec_a, rep_a, _ = _run_raptor_gc(cluster, fake_dk, apply=True)
+    assert ec_a == 0, rep_a
+    assert not wt_pyc.exists()
+    assert not wt_pyc_file.exists()
+    for surv in (wt_pyc_bad, wt_stray_pyc, wt_res, wt_branch, wt_locked, wt_bj):
+        assert surv.exists(), f'{surv} should have been protected'
+    wt_list = subprocess.check_output(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'], text=True, env=env)
+    assert str(wt_pyc) not in wt_list
+    assert str(wt_pyc_file) not in wt_list
+    assert str(wt_locked) in wt_list
