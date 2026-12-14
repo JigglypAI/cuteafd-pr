@@ -1081,9 +1081,12 @@ fn reusable_frame_buffer_preserves_response_allocation() -> Result<()> {
 fn device_payload_request_keeps_the_wire_prefix_and_has_no_host_frame() -> Result<()> {
     let host = request(4, ExpertV2SourceKind::Prefill)?;
     let bytes = host.hidden_payload.len();
-    let plane = crate::DevicePayload { plane: 0x7f00_0000_0100, plane_bytes: bytes + 512, bytes };
+    // SAFETY: never sent; only the request's bookkeeping is under test.
+    let at = |plane, plane_bytes, bytes| unsafe { crate::DevicePayload::new(plane, plane_bytes, bytes) };
+    let plane = at(0x7f00_0000_0100, bytes + 512, bytes);
     let device = host.clone().with_device_payload(plane)?;
     assert!(device.hidden_payload.is_empty());
+    assert_eq!(device.device_payload(), Some(plane));
     assert_eq!((device.payload_len(), device.wire_stats()), (bytes, host.wire_stats()));
     assert_eq!(device.header, host.header);
 
@@ -1100,9 +1103,9 @@ fn device_payload_request_keeps_the_wire_prefix_and_has_no_host_frame() -> Resul
     // The checksum is computed from host bytes; a second or mis-sized plane is refused.
     assert!(host.clone().with_debug_checksum().with_device_payload(plane).is_err());
     assert!(device.clone().with_device_payload(plane).is_err());
-    assert!(host.clone().with_device_payload(crate::DevicePayload { bytes: bytes - 1, ..plane }).is_err());
-    assert!(host.clone().with_device_payload(crate::DevicePayload { plane_bytes: bytes - 1, ..plane }).is_err());
-    assert!(host.with_device_payload(crate::DevicePayload { plane: 0, ..plane }).is_err());
+    assert!(host.clone().with_device_payload(at(0x7f00_0000_0100, bytes + 512, bytes - 1)).is_err());
+    assert!(host.clone().with_device_payload(at(0x7f00_0000_0100, bytes - 1, bytes)).is_err());
+    assert!(host.with_device_payload(at(0, bytes + 512, bytes)).is_err());
     Ok(())
 }
 

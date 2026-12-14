@@ -435,6 +435,8 @@ struct CuteafdRdmaRcEndpointHandle {
   std::vector<ibv_mr*> regions;
   // Each region's first address: a dma-buf MR reports its export offset in `addr`, not this.
   std::vector<uintptr_t> region_bases;
+  // Each region's extent from that address (a device region is registered wider, in whole pages).
+  std::vector<size_t> region_extents;
   // Send-buffer prefix a peer RDMA-reads (`cuteafd_rdma_rc_endpoint_expose_send_read`).
   ibv_mr* read_mr = nullptr;
   uint32_t pending_send_completions = 0;
@@ -499,6 +501,7 @@ bool destroy_rdma_rc_endpoint(CuteafdRdmaRcEndpointHandle* endpoint) {
   }
   endpoint->regions.clear();
   endpoint->region_bases.clear();
+  endpoint->region_extents.clear();
   if (endpoint->send_mr != nullptr) {
     deregister(endpoint->send_mr);
   }
@@ -5633,6 +5636,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_region(void* handl
   }
   endpoint->regions.push_back(mr);
   endpoint->region_bases.push_back(reinterpret_cast<uintptr_t>(ptr));
+  endpoint->region_extents.push_back(bytes);
   *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
   return ok();
 #else
@@ -5651,12 +5655,26 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
   if (endpoint->regions.size() >= 64) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint has 64 regions already");
   }
+  // dma-buf exports whole host pages: register the pages that hold the range.
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "host page size is unavailable");
+  }
+  const uintptr_t page = static_cast<uintptr_t>(page_size);
+  const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+  if (bytes > std::numeric_limits<uintptr_t>::max() - start - (page - 1)) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint device region extent overflows");
+  }
+  const uintptr_t first = start / page * page;
+  const uintptr_t end = (start + bytes + page - 1) / page * page;
   ibv_mr* mr = nullptr;
   const cuteafd_status_t status = register_device_dmabuf(
-      endpoint->pd, ptr, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING, &mr);
+      endpoint->pd, reinterpret_cast<void*>(first), end - first,
+      IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING, &mr);
   if (status != CUTEAFD_STATUS_OK) return status;
   endpoint->regions.push_back(mr);
-  endpoint->region_bases.push_back(reinterpret_cast<uintptr_t>(ptr));
+  endpoint->region_bases.push_back(start);
+  endpoint->region_extents.push_back(bytes);
   *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
   return ok();
 #else
@@ -5690,7 +5708,8 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_post_send_slot_region(
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint region is not registered");
   }
   ibv_mr* mr = endpoint->regions[region];
-  if (region_offset > mr->length || region_bytes > mr->length - region_offset) {
+  const size_t extent = endpoint->region_extents[region];
+  if (region_offset > extent || region_bytes > extent - region_offset) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint send exceeds its region");
   }
   ibv_sge sge[2] = {};

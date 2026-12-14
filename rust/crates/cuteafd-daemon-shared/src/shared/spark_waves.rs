@@ -970,6 +970,10 @@ struct Native<T: Transport> {
     mixed_decode_rows: u64,
     timing: bool,
     arenas: Vec<StagingArena>,
+    /// Zeroes as long as a request slot: what the request builder is given
+    /// for the rows of an in-place wave, whose real rows stay in device
+    /// memory. Never sent, and its pages are never touched.
+    unstaged_rows: bytes::Bytes,
     words: Words,
     pulls: Pulls,
     /// Admitted slots (the descriptor block's extent).
@@ -1032,15 +1036,18 @@ impl<T: Transport> Backend for Native<T> {
                 // SAFETY: `staged[slot]` reached this wave, so the engine's
                 // copies into the arena are complete; the next copies into it
                 // wait (on the GPU) for this wave's landing.
-                let staged = unsafe { arena.read(layout.bytes)? };
-                let routes = layout.routes(staged)?;
-                let wire = arena.payload(2 * layout.route_bytes, layout.wire_bytes)?;
-                let request = build(routes, wire)?;
-                // In place: the arena's rows were never staged, and the
-                // request drops that view unread for the device plane.
+                // In place, that is the routes only: the arena's rows were
+                // never written and no host view of them is made.
+                let staged_bytes = if in_place.is_some() { 2 * layout.route_bytes } else { layout.bytes };
+                let routes = layout.routes(unsafe { arena.read(staged_bytes)? })?;
                 match in_place {
-                    Some(payload) => request.with_device_payload(payload)?,
-                    None => request,
+                    Some(payload) => {
+                        ensure!(layout.wire_bytes <= self.unstaged_rows.len(),
+                            "in-place wave of {} bytes exceeds the link's {}-byte request slot",
+                            layout.wire_bytes, self.unstaged_rows.len());
+                        build(routes, self.unstaged_rows.slice(..layout.wire_bytes))?.with_device_payload(payload)?
+                    }
+                    None => build(routes, arena.payload(2 * layout.route_bytes, layout.wire_bytes)?)?,
                 }
             }
         };
@@ -1434,6 +1441,7 @@ impl<'a> Waves<'a> {
             "reply reducer does not match physical link policy");
         let mut native = Native { transport, reply_formats: cuteafd_core::spark_reply::requested(), reply_payloads: vec![0; slots],
             prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing, arenas: arenas.clone(), words,
+            unstaged_rows: bytes::Bytes::from(vec![0u8; if in_place { arenas.first().map_or(0, StagingArena::bytes) } else { 0 }]),
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
             receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() };
@@ -1586,8 +1594,10 @@ impl<'a> Waves<'a> {
     pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
         -> Result<WaveTicket> {
-        let in_place = (self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES).then(|| cuteafd_transport::DevicePayload {
-            plane: sources[2].ptr as u64, plane_bytes: sources[2].bytes, bytes: layout.wire_bytes });
+        ensure!(sources[2].bytes >= layout.wire_bytes && !sources[2].ptr.is_null(), "Spark in-place source is short or null");
+        // SAFETY: this function's contract and fence are `DevicePayload::new`'s.
+        let in_place = (self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES).then(|| unsafe {
+            cuteafd_transport::DevicePayload::new(sources[2].ptr as u64, sources[2].bytes, layout.wire_bytes) });
         self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place },
             Some((stream, layout, sources)))
     }

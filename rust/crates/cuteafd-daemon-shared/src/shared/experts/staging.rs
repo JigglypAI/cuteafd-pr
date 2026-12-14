@@ -64,8 +64,9 @@ impl RouteStaging {
         Ok(())
     }
 
+    /// The route entries in the staging's first `2 * route_bytes` bytes.
     pub fn routes(&self, staged: &[u8]) -> Result<Vec<ExpertProtocolV2RouteEntry>> {
-        ensure!(staged.len() >= self.bytes, "staged routes and wire rows are short");
+        ensure!(staged.len() >= 2 * self.route_bytes, "staged routes are short");
         let word = |offset: usize, i: usize| u32::from_le_bytes(staged[offset + i * 4..][..4].try_into().unwrap());
         Ok((0..self.rows * self.topk).map(|i| ExpertProtocolV2RouteEntry {
             row_index: (i / self.topk) as u32,

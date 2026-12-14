@@ -1520,9 +1520,11 @@ mod tests {
                         let expected: Vec<u8> = (0..rows as usize * row_bytes)
                             .map(|i| ((i * 11 + index * 17) % 251) as u8).collect();
                         library.copy_h2d(CuteafdDeviceBuffer { bytes: expected.len(), ..plane(slot) }, &expected)?;
+                        // SAFETY: the backing outlives the client; the upload above completed;
+                        // the plane is next written after this request's reply.
+                        let payload = unsafe { crate::DevicePayload::new(plane(slot).ptr as u64, plane_bytes, expected.len()) };
                         let request = bf16_request(index as u64 + 1, rows, hidden, vec![0u8; expected.len()].into())?
-                            .with_device_payload(crate::DevicePayload { plane: plane(slot).ptr as u64, plane_bytes,
-                                bytes: expected.len() })?;
+                            .with_device_payload(payload)?;
                         client.dispatch(&request, None)?;
                         sent.push_back((expected, slot));
                     }

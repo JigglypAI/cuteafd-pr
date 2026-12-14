@@ -56,30 +56,24 @@ impl VerbsHostProtocolV2PersistentClientSession {
         Ok(stats.send_completions > 0)
     }
 
-    /// The region and offset `payload` is sent from: its plane, widened to
-    /// whole host pages and registered on first use. The registration lasts
-    /// as long as the session, so a link sends from a fixed set of planes.
-    fn device_payload_region(&mut self, payload: crate::DevicePayload) -> Result<(u32, usize)> {
+    /// The region `payload`'s plane is sent from, registered on first use.
+    /// The registration lasts as long as the session, so a link sends from a
+    /// fixed set of planes.
+    fn device_payload_region(&mut self, payload: crate::DevicePayload) -> Result<u32> {
         anyhow::ensure!(self.endpoint.info.max_sge >= 2,
             "this session sends one segment per request; a device payload needs a GPU landing or registered egress");
-        let page = 4096u64;
-        let first = payload.plane / page * page;
-        let end = payload.plane.checked_add(payload.plane_bytes as u64).and_then(|end| end.checked_next_multiple_of(page))
-            .context("device request plane extent overflows")?;
-        let offset = (payload.plane - first) as usize;
-        if let Some(&(_, _, region)) = self.device_planes.iter().find(|plane| (plane.0, plane.1) == (first, (end - first) as usize)) {
-            return Ok((region, offset));
+        let plane = (payload.plane(), payload.plane_bytes());
+        if let Some(&(_, _, region)) = self.device_planes.iter().find(|known| (known.0, known.1) == plane) {
+            return Ok(region);
         }
-        // SAFETY: the request's owner keeps the plane allocated while this
-        // session is open (`ExpertProtocolV2Request::with_device_payload`'s caller).
+        // SAFETY: `DevicePayload::new`'s caller keeps the plane allocated
+        // until this session is torn down.
         let region = unsafe { self.endpoint.library.rdma_rc_endpoint_register_device_region(
-            self.endpoint.info.handle, first as *mut std::ffi::c_void, (end - first) as usize) }
-            .with_context(|| format!("registering the {}-byte request plane at {:#x} for in-place sends",
-                payload.plane_bytes, payload.plane))?;
-        tracing::info!(plane = payload.plane, plane_bytes = payload.plane_bytes, region,
-            "registered a device request plane");
-        self.device_planes.push((first, (end - first) as usize, region));
-        Ok((region, offset))
+            self.endpoint.info.handle, plane.0 as *mut std::ffi::c_void, plane.1) }
+            .with_context(|| format!("registering the {}-byte request plane at {:#x} for in-place sends", plane.1, plane.0))?;
+        tracing::info!(plane = plane.0, plane_bytes = plane.1, region, "registered a device request plane");
+        self.device_planes.push((plane.0, plane.1, region));
+        Ok(region)
     }
 
     /// Validates `request`, stages its frame in this session's send slot (the
@@ -119,7 +113,7 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let send_started = config.timing.then(Instant::now);
         let slot_offset = self.request_ring.slot_offset(self.request_send_sequence);
         let wr_id = VERBS_HOST_SEND_WR_ID + (self.request_send_sequence % self.request_ring.depth) as u64;
-        let device_region = request.device_payload.map(|payload| self.device_payload_region(payload)).transpose()?;
+        let device_region = request.device_payload().map(|payload| self.device_payload_region(payload)).transpose()?;
         let payload_region = self.egress.as_ref()
             .and_then(|(buffer, region)| Some((*region, buffer.offset_of(&request.hidden_payload)?)))
             .filter(|_| !request.hidden_payload.is_empty());
@@ -135,11 +129,11 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let (head, payload) = slot.split_at_mut(prefix_bytes);
         head.copy_from_slice(self.request_frame.as_slice());
         let egress_slot = match (device_region, payload_region) {
-            (Some((region, at)), _) => {
+            (Some(region), _) => {
                 // The header from this session's slot, the payload straight
                 // from device memory: the NIC never reads it from the host.
                 self.endpoint.library.rdma_rc_endpoint_post_send_slot_region(self.endpoint.info.handle, slot_offset,
-                    prefix_bytes, region, at, request.payload_len(), wr_id)?;
+                    prefix_bytes, region, 0, request.payload_len(), wr_id)?;
                 self.endpoint.traffic.sent(bytes);
                 None
             }

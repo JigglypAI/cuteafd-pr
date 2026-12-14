@@ -2059,7 +2059,7 @@ struct VerbsHostProtocolV2PersistentClientSession {
     /// endpoint. Declared after `endpoint`, so the registration goes first.
     egress: Option<(Arc<egress::EgressBuffer>, u32)>,
     /// Device planes this session registered to send request payloads from:
-    /// (first registered address, registered bytes, region).
+    /// (address, bytes, region).
     device_planes: Vec<(u64, usize, u32)>,
 }
 

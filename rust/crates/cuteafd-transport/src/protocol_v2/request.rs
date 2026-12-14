@@ -394,6 +394,9 @@ impl ExpertProtocolV2Request {
         self.device_payload.map_or(self.hidden_payload.len(), |payload| payload.bytes)
     }
 
+    /// Where the payload is when it is in device memory instead of `hidden_payload`.
+    pub fn device_payload(&self) -> Option<DevicePayload> { self.device_payload }
+
     /// The payload's host bytes. A request whose payload is in device memory
     /// has none: every path that needs them refuses it here.
     pub fn host_payload(&self) -> Result<&Bytes> {
@@ -407,8 +410,8 @@ impl ExpertProtocolV2Request {
     /// (`payload`), which the caller keeps unchanged until every reply to
     /// this request has arrived. The host bytes are dropped unread.
     pub fn with_device_payload(mut self, payload: DevicePayload) -> Result<Self> {
-        anyhow::ensure!(self.device_payload.is_none() && payload.bytes == self.hidden_payload.len(),
-            "device payload of {} bytes replaces a {}-byte request payload", payload.bytes, self.hidden_payload.len());
+        anyhow::ensure!(self.device_payload.is_none() && payload.bytes() == self.hidden_payload.len(),
+            "device payload of {} bytes replaces a {}-byte request payload", payload.bytes(), self.hidden_payload.len());
         self.hidden_payload = Bytes::new();
         self.device_payload = Some(payload);
         self.validate()?;

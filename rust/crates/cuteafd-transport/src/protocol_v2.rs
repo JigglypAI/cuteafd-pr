@@ -437,9 +437,27 @@ pub struct ExpertProtocolV2ResponseHeader {
 /// host copy of it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DevicePayload {
-    pub plane: u64,
-    pub plane_bytes: usize,
-    pub bytes: usize,
+    plane: u64,
+    plane_bytes: usize,
+    bytes: usize,
+}
+
+impl DevicePayload {
+    /// The first `bytes` of the `plane_bytes`-long device plane at `plane`.
+    ///
+    /// # Safety
+    /// - `plane` is live device memory of `plane_bytes` bytes and stays
+    ///   allocated until every transport session it is sent on is torn down
+    ///   (a session keeps the plane registered once it has sent from it);
+    /// - whatever wrote the payload has completed on the device;
+    /// - nothing rewrites the payload until every reply to its request has
+    ///   arrived (each rank's SEND has then completed).
+    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
+        Self { plane, plane_bytes, bytes }
+    }
+    pub fn plane(&self) -> u64 { self.plane }
+    pub fn plane_bytes(&self) -> usize { self.plane_bytes }
+    pub fn bytes(&self) -> usize { self.bytes }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -451,7 +469,7 @@ pub struct ExpertProtocolV2Request {
     pub hidden_payload: Bytes,
     /// Set by [`Self::with_device_payload`]: the payload is in device memory
     /// and only a registered RDMA session can send the request.
-    pub device_payload: Option<DevicePayload>,
+    device_payload: Option<DevicePayload>,
     /// Per-expert partial replies: set exactly when the flag is.
     pub partial: Option<PartialReplyPlan>,
 }
