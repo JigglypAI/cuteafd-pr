@@ -1,4 +1,4 @@
-//! Raw compiler contracts for integer global pages and local rings on both Inkling targets.
+//! Raw compiler contracts for integer records and scaled FP8 rings on both Inkling targets.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsPageLayout, GqaBmsKvLayout, GqaRowIntKvLayout,
     KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
@@ -51,15 +51,26 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
     } else {
         return Ok(());
     };
-    let Some(format) = GqaRowIntKvLayout::ALL.into_iter().find(|f| f.program_tag() == tag) else { return Ok(()); };
     let kv_heads = 8 / parts;
     let heads = if mini { 24 } else { 48 } / parts;
-    let record = format.record_bytes(kv_heads, 128, 128);
+    // The existing FP8 packers serve both global pages and local rings.
+    // Only local readers have the ring ABI. Global FP8 attention retains its own contract.
+    let fp8 = tag == "fp8" && (writer || local);
+    let (label, record, scale_offset) = if fp8 {
+        let layout = cuteafd_core::GqaRowKvLayout::Fp8;
+        ensure!(entry["name"] == name && (!mini || parts == 1),
+            "{name}: FP8 export name or head partition differs");
+        ("fp8", layout.record_bytes(kv_heads, 128), layout.payload_bytes(kv_heads, 128))
+    } else if let Some(format) = GqaRowIntKvLayout::ALL.into_iter().find(|f| f.program_tag() == tag) {
+        (format.label(), format.record_bytes(kv_heads, 128, 128), 0)
+    } else {
+        return Ok(());
+    };
     let geometry = &entry["geometry"];
     ensure!(entry["family"] == if mini { "inkling2_mini" } else { "inkling2" }
-        && geometry["cache_abi"] == 2 && geometry["kv_format"] == format.label()
-        && geometry["record_bytes"] == record && geometry["scale_offset"] == 0,
-        "{name}: integer cache family, format or byte layout differs");
+        && geometry["cache_abi"] == 2 && geometry["kv_format"] == label
+        && geometry["record_bytes"] == record && geometry["scale_offset"] == scale_offset,
+        "{name}: cache family, format or byte layout differs");
     let query = format!("[rows,{heads},128]");
     let kv = format!("[rows,{kv_heads},128]");
     let cache = format!("[slots,{record}]");
@@ -73,6 +84,12 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
         ensure!(entry["op"] == "kv_pack" && entry["capacity_rows"] == 4096 && geometry["max_rows"] == 4096
             && geometry["heads"] == kv_heads && geometry["dim"] == 128 && geometry["input_dtype"] == format!("torch.{dtype}"),
             "{name}: pack geometry or precision differs");
+        if fp8 {
+            let params = &entry["params"];
+            ensure!(params["input_dtype"] == dtype && params["kv_format"] == label && params["max_rows"] == 4096
+                && entry["scratch_bytes_at_capacity"].as_object().is_some_and(|s| s.is_empty()),
+                "{name}: FP8 pack parameters or scratch differ");
+        }
         &[("k",dtype,&kv,"in"), ("v",dtype,&kv,"in"), ("slots","int64","[rows]","in"), ("cache","uint8",&cache,"inout")]
     } else {
         let capacity: usize = detail.parse().with_context(|| format!("{name}: invalid attention capacity suffix"))?;
@@ -83,6 +100,21 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
             && geometry["heads"] == heads && geometry["kv_heads"] == kv_heads && geometry["head_dim"] == 128
             && geometry["page_rows"] == 64 && geometry["ring_rows"] == 1088,
             "{name}: attention geometry or capacity differs");
+        if fp8 {
+            let params = &entry["params"];
+            let route = if prefill { "prefill" } else { "decode" };
+            ensure!(core == format!("local_attention_{route}_fp8_v2_m{capacity}")
+                && matches!((prefill, capacity), (true, 4096) | (false, 64 | 128))
+                && params["kind"] == "local" && params["route"] == route
+                && params["max_rows"] == capacity && params["kv_format"] == label
+                && geometry["record_elems"] == scale_offset
+                && geometry["window"] == 1024 && geometry["extent"] == 1024
+                && geometry["sinks"] == "per_row_head" && geometry["max_splits"] == 1
+                && geometry["split_chunk"] == 0 && geometry["runtime_sm_count"] == false
+                && geometry["rows_per_cta"] == if !prefill { 1 } else if mini { 21 } else { 10 }
+                && entry["scratch_bytes_at_capacity"] == serde_json::json!({"scratch": 1024}),
+                "{name}: FP8 ring route, geometry or scratch differs");
+        }
         if local {
             &[("q","bfloat16",&query,"in"), ("kv_step","uint8",&step,"in"), ("ring","uint8",&ring,"inout"),
               ("positions","int64","[rows]","in"), ("ring_slots","int64","[rows]","in"), ("seq_first","int32","[rows]","in"),

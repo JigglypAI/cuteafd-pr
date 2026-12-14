@@ -1488,6 +1488,63 @@ void mock_sms(int count) {{ sms = count; }}
     }
 
     #[test]
+    fn inkling_fp8_ring_binds_compiled_records_and_rejects_corrupt_operands() -> Result<()> {
+        use crate::inkling2::{Attention, Kind::Local, Route::{Decode, Prefill}, producers::{self, Precision}};
+        use crate::inkling2_mini as mini;
+        use cuteafd_core::GqaRowServingLayout::Fp8;
+        use serde_json::{Value, json};
+
+        // Exact records from the SM120 development role used for #524 restores.
+        // RecordMock exposes the native descriptor table and records loads without a GPU.
+        let entries: Vec<Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/inkling_fp8_ring_sm120.json"))?;
+        assert_eq!(entries.len(), 15);
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let programs = library.programs()?.with_manifest(&mock.manifest)?;
+        for precision in [Precision::Bf16, Precision::F32] {
+            for parts in [1, 2] {
+                let op = producers::Op::KvPack { precision, format: Fp8 };
+                producers::Producer::load_rank(&programs, op, parts)?;
+                assert_eq!(mock.last(&library, b"mock_loaded"), op.rank_name(parts)?);
+            }
+            let op = mini::producers::Op::KvPack { precision, format: Fp8 };
+            mini::producers::Producer::load(&programs, op)?;
+            assert_eq!(mock.last(&library, b"mock_loaded"), op.name()?);
+        }
+        for (route, rows) in [(Decode, 64), (Decode, 128), (Prefill, 4096)] {
+            for parts in [1, 2] {
+                let reader = Attention::load_rank_rows(&programs, Local, route, Fp8, parts, rows)?;
+                assert_eq!(reader.scratch_bytes(), 1024);
+            }
+            let reader = mini::Attention::load_rows(&programs, Local, route, Fp8, rows)?;
+            assert_eq!(reader.scratch_bytes(), 1024);
+        }
+
+        for entry in &entries {
+            let name = entry["name"].as_str().unwrap();
+            let mut bad = entry.clone();
+            for field in ["/geometry/cache_abi", "/geometry/record_bytes", "/geometry/scale_offset",
+                "/params/kv_format", "/capacity_rows", "/pointers/1/dtype", "/pointers/2/role",
+                "/pointers/2/shape", "/scalars/0/type", "/scratch_bytes_at_capacity"] {
+                *bad.pointer_mut(field).unwrap() = Value::Null;
+                assert!(crate::inkling2::records::validate_entry(name, &bad).is_err(), "{name} accepted {field}");
+                bad = entry.clone();
+            }
+        }
+        // An invalid candidate must fail on selection without poisoning another family.
+        let mut bad = entries;
+        let broken = "inkling2_local_attention_decode_fp8_v2_m64_tp2";
+        let entry = bad.iter_mut().find(|e| e["name"] == broken).unwrap();
+        entry["pointers"][2]["shape"] = "[rings*1088,2112]".into();
+        let programs = library.programs()?.with_manifest_value(json!({"programs": bad}))?;
+        assert!(programs.spec(broken).is_err());
+        assert!(Attention::load_rank_rows(&programs, Local, Decode, Fp8, 2, 64).is_err());
+        mini::Attention::load_rows(&programs, Local, Decode, Fp8, 64)?;
+        Ok(())
+    }
+
+    #[test]
     fn qwen4moe_record_binds_only_the_verified_physical_export() -> Result<()> {
         use crate::qwen4_moe::Declaration;
         let entry: serde_json::Value = serde_json::from_str(include_str!(
