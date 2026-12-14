@@ -612,7 +612,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
             ok = run_bash(f'release_check_decode_graph_buckets {qualified_family} on "{value}"')
             assert ok.returncode == 0, (qualified_family, value, ok.stderr)
         assert run_bash(f"release_check_decode_graph_buckets {qualified_family} off on").returncode == 2
-    # Wired families (Ergo, LFM3, Inkling 2 #650) let the Rust planner and daemon resolve the launch profile.
+    # Wired families (LFM3, Hy4-Flash #648, Inkling 2 Mini #650, Ling #506) let the Rust planner and daemon resolve the launch profile.
     for wired_family in wired_families:
         assert run_bash(f"family_supports_decode_graph_buckets {wired_family}").returncode != 0
         assert run_bash(f"family_wires_decode_graph_buckets {wired_family}").returncode == 0
