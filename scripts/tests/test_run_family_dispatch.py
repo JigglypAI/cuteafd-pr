@@ -1384,7 +1384,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         if tool == "docker":
             stub = (bin_dir / tool).read_text()
             intercept = ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
-                         'inspect*State.Status*) echo running; exit 0 ;; esac\n')
+                         'inspect*State.Status*) echo running; exit 0 ;; '
+                         'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
+                         'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
             if native_fixture is not None and not wip:
                 intercept += ('case "$*" in *"python3"*"/opt/cuteafd/lib/libcuteafd_native.so RELEASE"*) '
                               'while [[ $1 != /opt/cuteafd/lib/libcuteafd_native.so ]]; do shift; done; shift; '
@@ -4072,6 +4074,69 @@ def test_v41_allows_zero_preload_with_spark_and_full_preload_with_local_or_auto(
         extra_args=("--wip", "v41-preload-ok"),
     )
     assert ok.returncode == 0, ok.stderr
+
+
+def test_launcher_surfaces_unqualified_work_warnings_after_readiness(tmp_path: Path) -> None:
+    """Review #2957 I1: run-family.sh surfaces coordinator [UNQUALIFIED_WORK] warnings after API readiness."""
+    warn_line = (
+        "WARN cuteafd::unqualified_work: [UNQUALIFIED_WORK] area=engram_placement "
+        "family=deepseek_v41 cell=2xRTX+6xSpark/fp8: ENGRAM_PLACEMENT=auto promoted to Spark "
+        "on an unverified topology/cell; hardware verification pending"
+    )
+    normal_line = "INFO cuteafd_daemon: coordinator listening on 0.0.0.0:8000"
+
+    # 1. V4.1: prints [UNQUALIFIED_WORK] lines to stderr after readiness, excluding ordinary INFO lines.
+    surfaced = _family_launch_result(
+        tmp_path / "v41-warn",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-warn"),
+        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}"},
+    )
+    assert surfaced.returncode == 0, surfaced.stderr
+    assert "CUTEAFD native API is ready at" in surfaced.stdout
+    assert warn_line in surfaced.stderr.splitlines(), surfaced.stderr
+    assert normal_line not in surfaced.stderr
+    assert "[UNQUALIFIED_WORK]" not in surfaced.stdout
+
+    # 2. V4.1: stays silent when coordinator logs contain no [UNQUALIFIED_WORK] lines (e.g. local/declined/verified).
+    silent = _family_launch_result(
+        tmp_path / "v41-silent",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-silent"),
+        extra_env={"STUB_COORDINATOR_LOGS": normal_line},
+    )
+    assert silent.returncode == 0, silent.stderr
+    assert "[UNQUALIFIED_WORK]" not in silent.stderr
+    assert "[UNQUALIFIED_WORK]" not in silent.stdout
+    assert normal_line not in silent.stderr
+
+    # 3. V4.1: docker logs failure must never abort run-family.sh under set -euo pipefail.
+    logs_fail = _family_launch_result(
+        tmp_path / "v41-logs-fail",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n",
+        extra_args=("--wip", "v41-unqual-fail"),
+        extra_env={"STUB_COORDINATOR_LOGS": warn_line, "STUB_COORDINATOR_LOGS_EXIT": "1"},
+    )
+    assert logs_fail.returncode == 0, logs_fail.stderr
+    assert "[UNQUALIFIED_WORK]" not in logs_fail.stderr
+
+    # 4. Generic non-V4.1 family path also surfaces [UNQUALIFIED_WORK] after readiness and stays silent otherwise.
+    generic_warn = _family_launch_result(
+        tmp_path / "glmf-warn",
+        GLMF_CONFIG,
+        "test/glmf",
+        _GLMF_SPARKS.format(1),
+        extra_env={"STUB_COORDINATOR_LOGS": f"{normal_line}\n{warn_line}"},
+    )
+    assert generic_warn.returncode == 0, generic_warn.stderr
+    assert warn_line in generic_warn.stderr.splitlines(), generic_warn.stderr
+    assert normal_line not in generic_warn.stderr
 
 
 def test_v41_host_cache_placement_rejects_invalid_and_changes_fingerprint(tmp_path: Path) -> None:

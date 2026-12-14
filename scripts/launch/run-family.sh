@@ -666,6 +666,13 @@ gateway="$(get GATEWAY "")"
 case "$gateway" in on|off) api_args+=(--gateway "$gateway") ;; "") ;; *) echo "GATEWAY must be on or off" >&2; exit 2 ;; esac
 }
 
+shared_surface_unqualified_work_warnings() {
+  local container="$1" logs="" lines=""
+  logs="$(docker logs "$container" 2>&1)" || return 0
+  lines="$(grep -F '[UNQUALIFIED_WORK]' <<<"$logs" || true)"
+  [[ -z "$lines" ]] || printf '%s\n' "$lines" >&2
+}
+
 # ---------------------------------------------------------------------------
 # DeepSeek V4.1 (serve-native). Its launch differs from the other families in
 # the release loader it validates with (scripts/lib/release-common.sh), its
@@ -761,10 +768,14 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 v41_mapped_scale_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
-# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas on the
-# qualified 1x RTX + 4x Spark FP8/StridedPLE cell when local preload leaves Engram bytes
-# un-preloaded and every Spark commits (keeping unqualified cells local); spark refuses
-# ENGRAM_WARM=on and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #1712 I5, #570 PR 2).
+# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto is fit-driven across all Spark
+# topologies (SPARK_COUNT > 0) with ABI-supported 264 B/row FP8/StridedPLE Engram tables,
+# using Spark RemoteArenas whenever local preload leaves Engram bytes un-preloaded,
+# ENGRAM_WARM=off, Spark leftovers fit after remote-arena/kv, all Spark peers share one
+# coordinator RDMA endpoint, and every Spark commits (staying local on shortfall/ABI/routing
+# limits, or falling back to mapped-only local on Spark decline; verified 1x RTX 96 GB + 4x Spark
+# FP8/StridedPLE cells promote silently, unverified cells emit [UNQUALIFIED_WORK]). Explicit spark
+# refuses ENGRAM_WARM=on, SPARK_COUNT=0, and nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #810).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
@@ -1551,6 +1562,7 @@ echo "  RTX layout: $RELEASE_RTX_GPUS GPU(s), host indices $gpu_index_csv ($gpu_
 echo "  cache: FP4 compressed source, FP8 SWA, FP4 index"
 echo "  concurrency: $CONCURRENCY; retained turns: $PREFIX_CACHE_ENTRIES"
 echo "  context/output: $MAX_CONTEXT_TOKENS/$MAX_OUTPUT_TOKENS; dSpark: $SPECULATOR"
+shared_surface_unqualified_work_warnings "$coordinator"
 }
 
 # The family: run.sh passes --family; a direct call reads the checkpoint's own config.json.
@@ -4094,3 +4106,4 @@ done
 echo "API ready at $url/v1/ ($(release_api_curl -s "$url/v1/models" | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])'))"
 
 if ((console_supported)); then release_print_console_link "http://$(hostname):${addr##*:}"; fi
+shared_surface_unqualified_work_warnings "$coordinator_name"

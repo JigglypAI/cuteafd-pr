@@ -1939,6 +1939,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         return Ok(());
     }
     let report = input.plan_spark_count(&options, args.available_sparks, args.spark_ranks)?;
+    report.emit_unqualified_work_warnings();
     if args.json || args.deployment {
         if let Some(warning) = &report.spark_count_warning { eprintln!("warning: {warning}"); }
     }
