@@ -639,11 +639,11 @@ fn native_library_path() -> Option<PathBuf> {
     if env::var_os("CUTEAFD_DISABLE_NATIVE_AUTO_DISCOVERY").is_some() {
         return None;
     }
-    let manifest_path = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
-        .join("../../..")
-        .join("native/build/libcuteafd_native.so");
-    if manifest_path.exists() {
-        return Some(manifest_path);
+    if let Ok(root) = cuteafd_core::paths::try_repo_root() {
+        let manifest_path = root.join("native/build/libcuteafd_native.so");
+        if manifest_path.exists() {
+            return Some(manifest_path);
+        }
     }
     let cwd_path = PathBuf::from("native/build/libcuteafd_native.so");
     cwd_path.exists().then_some(cwd_path)

@@ -125,20 +125,14 @@ pub fn repo_root_from(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Resolve a workspace crate's manifest directory (`<repo>/rust/crates/<crate_name>`) at runtime.
-pub fn crate_manifest_dir_with(
-    crate_name: &str,
+fn candidate_start_dirs(
     manifest_env: Option<&OsStr>,
     cwd: Option<&Path>,
     exe_dir: Option<&Path>,
-) -> PathBuf {
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = manifest_env.filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(dir);
-        if path.file_name().is_some_and(|name| name == crate_name) && path.join("Cargo.toml").is_file() {
-            return path;
-        }
-        candidates.push(path);
+        candidates.push(PathBuf::from(dir));
     }
     if let Some(dir) = cwd {
         candidates.push(dir.to_path_buf());
@@ -146,30 +140,116 @@ pub fn crate_manifest_dir_with(
     if let Some(dir) = exe_dir {
         candidates.push(dir.to_path_buf());
     }
+    candidates
+}
+
+fn format_candidates(candidates: &[PathBuf]) -> String {
+    if candidates.is_empty() {
+        "<none>".to_string()
+    } else {
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Resolve the repository root (`<repo>` containing `rust/Cargo.toml` and `rust/crates/`) from
+/// runtime candidates, failing closed when none belongs to a recognizable workspace checkout.
+pub fn try_repo_root_with(
+    manifest_env: Option<&OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let candidates = candidate_start_dirs(manifest_env, cwd, exe_dir);
+    for start in &candidates {
+        if let Some(root) = repo_root_from(start) {
+            return Ok(root);
+        }
+    }
+    Err(format!(
+        "cannot locate CuteAFD repository root (rust/Cargo.toml and rust/crates/) from [{}]",
+        format_candidates(&candidates)
+    ))
+}
+
+/// Resolve a workspace crate's manifest directory (`<repo>/rust/crates/<crate_name>`) at runtime.
+///
+/// Fails closed when none of the candidate paths belongs to a recognizable workspace checkout
+/// or when `rust/crates/<crate_name>/Cargo.toml` is absent.
+pub fn try_crate_manifest_dir_with(
+    crate_name: &str,
+    manifest_env: Option<&OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let mut components = Path::new(crate_name).components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("invalid workspace crate name '{crate_name}'"));
+    }
+    if let Some(dir) = manifest_env.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(dir);
+        if path.file_name().is_some_and(|name| name == crate_name)
+            && path.join("Cargo.toml").is_file()
+            && repo_root_from(&path).is_some_and(|root| {
+                resolve_existing(&path) == root.join("rust/crates").join(crate_name)
+            })
+        {
+            return Ok(path);
+        }
+    }
+    let candidates = candidate_start_dirs(manifest_env, cwd, exe_dir);
     for start in &candidates {
         if let Some(root) = repo_root_from(start) {
             let candidate = root.join("rust/crates").join(crate_name);
             if candidate.join("Cargo.toml").is_file() {
-                return candidate;
+                return Ok(candidate);
             }
         }
     }
-    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+    Err(format!(
+        "cannot locate workspace crate '{crate_name}' (rust/crates/{crate_name}/Cargo.toml) from [{}]",
+        format_candidates(&candidates)
+    ))
 }
 
 /// Resolve a workspace crate's manifest directory at runtime using `CARGO_MANIFEST_DIR`
 /// (set by `cargo test` and `cargo-nextest`), `current_dir`, or `current_exe`.
-pub fn crate_manifest_dir(crate_name: &str) -> PathBuf {
+///
+/// Fails closed with a descriptive error when no candidate belongs to a recognizable workspace
+/// checkout or the requested crate is absent.
+pub fn try_crate_manifest_dir(crate_name: &str) -> Result<PathBuf, String> {
     let manifest_env = std::env::var_os("CARGO_MANIFEST_DIR");
     let cwd = std::env::current_dir().ok();
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    crate_manifest_dir_with(crate_name, manifest_env.as_deref(), cwd.as_deref(), exe_dir.as_deref())
+    try_crate_manifest_dir_with(crate_name, manifest_env.as_deref(), cwd.as_deref(), exe_dir.as_deref())
 }
 
-/// Resolve the repository root at runtime without baking `CARGO_MANIFEST_DIR` at compile time.
+/// Resolve a workspace crate's manifest directory at runtime, panicking with a clear message if
+/// the workspace or crate cannot be located. Prefer [`try_crate_manifest_dir`] in fallible runtime
+/// callers.
+pub fn crate_manifest_dir(crate_name: &str) -> PathBuf {
+    try_crate_manifest_dir(crate_name).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Resolve the repository root at runtime using `CARGO_MANIFEST_DIR`, `current_dir`, or
+/// `current_exe`, failing closed when none belongs to a recognizable workspace checkout.
+pub fn try_repo_root() -> Result<PathBuf, String> {
+    let manifest_env = std::env::var_os("CARGO_MANIFEST_DIR");
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    try_repo_root_with(manifest_env.as_deref(), cwd.as_deref(), exe_dir.as_deref())
+}
+
+/// Resolve the repository root at runtime without baking `CARGO_MANIFEST_DIR` at compile time,
+/// panicking with a clear message if the workspace cannot be located. Prefer [`try_repo_root`]
+/// in fallible runtime callers.
 pub fn repo_root() -> PathBuf {
-    let manifest = crate_manifest_dir("cuteafd-core");
-    repo_root_from(&manifest).unwrap_or_else(|| manifest.join("../../.."))
+    try_repo_root().unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// Canonical ephemeral cache root for this checkout and process environment.
@@ -538,21 +618,74 @@ mod tests {
         let repo_canon = repo.canonicalize().unwrap();
         // 1. Direct match when runtime CARGO_MANIFEST_DIR matches the requested crate.
         assert_eq!(
-            crate_manifest_dir_with("cuteafd-loader", Some(loader_dir.as_os_str()), None, None),
+            try_crate_manifest_dir_with("cuteafd-loader", Some(loader_dir.as_os_str()), None, None).unwrap(),
             loader_dir
         );
         // 2. Sibling crate resolution when a daemon/core test invokes a cuteafd-loader helper.
         assert_eq!(
-            crate_manifest_dir_with("cuteafd-loader", Some(core_dir.as_os_str()), None, None),
+            try_crate_manifest_dir_with("cuteafd-loader", Some(core_dir.as_os_str()), None, None).unwrap(),
             repo_canon.join("rust/crates/cuteafd-loader")
         );
         // 3. Fallback via cwd when CARGO_MANIFEST_DIR is unset (e.g. direct binary invocation).
         assert_eq!(
-            crate_manifest_dir_with("cuteafd-core", None, Some(&repo.join("rust")), None),
+            try_crate_manifest_dir_with("cuteafd-core", None, Some(&repo.join("rust")), None).unwrap(),
             repo_canon.join("rust/crates/cuteafd-core")
         );
-        // 4. Live workspace check: crate_manifest_dir resolves real crates in this checkout.
+        assert_eq!(
+            try_repo_root_with(None, Some(&repo.join("rust")), None).unwrap(),
+            repo_canon
+        );
+        // 4. Live workspace check: crate_manifest_dir and repo_root resolve real paths in this checkout.
         assert!(crate_manifest_dir("cuteafd-core").join("Cargo.toml").is_file());
         assert!(repo_root().join("rust/Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn crate_manifest_dir_and_repo_root_fail_closed_outside_workspace_or_for_missing_crate() {
+        let tmp = TestDir::new("manifest-fail-closed");
+        let unrelated = tmp.path().join("launch-dir");
+        let fake_crate = unrelated.join("cuteafd-loader");
+        std::fs::create_dir_all(&fake_crate).unwrap();
+        std::fs::write(fake_crate.join("Cargo.toml"), "[package]\nname = \"cuteafd-loader\"\n").unwrap();
+
+        // 1. Unrelated directory (even one containing a decoy crate Cargo.toml) must fail closed,
+        //    never silently returning the launch directory or decoy crate.
+        let err = try_crate_manifest_dir_with(
+            "cuteafd-loader",
+            Some(fake_crate.as_os_str()),
+            Some(&unrelated),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("cuteafd-loader"), "{err}");
+
+        let root_err = try_repo_root_with(None, Some(&unrelated), None).unwrap_err();
+        assert!(root_err.contains("repository root"), "{root_err}");
+
+        // 2. Empty candidate set fails closed cleanly.
+        let empty_err = try_crate_manifest_dir_with("cuteafd-core", None, None, None).unwrap_err();
+        assert!(empty_err.contains("<none>"), "{empty_err}");
+        let empty_root_err = try_repo_root_with(None, None, None).unwrap_err();
+        assert!(empty_root_err.contains("<none>"), "{empty_root_err}");
+
+        // 3. Valid workspace with an absent crate name fails closed instead of returning cwd/manifest_env.
+        let repo = tmp.path().join("repo");
+        let core_dir = repo.join("rust/crates/cuteafd-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::write(repo.join("rust/Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(core_dir.join("Cargo.toml"), "[package]\nname = \"cuteafd-core\"\n").unwrap();
+
+        let missing_err = try_crate_manifest_dir_with(
+            "cuteafd-nonexistent",
+            Some(core_dir.as_os_str()),
+            Some(&repo),
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("cuteafd-nonexistent"), "{missing_err}");
+
+        // 4. Path-traversal or multi-segment crate names are rejected.
+        let invalid_err = try_crate_manifest_dir_with("../evil", Some(core_dir.as_os_str()), None, None).unwrap_err();
+        assert!(invalid_err.contains("invalid workspace crate name"), "{invalid_err}");
     }
 }

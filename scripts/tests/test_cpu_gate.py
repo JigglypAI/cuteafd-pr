@@ -1,6 +1,7 @@
 """scripts/dev/cpu-gate: verdicts from parsed test summaries, never exit codes alone."""
 import base64
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -1644,8 +1645,100 @@ def test_purge_stale_cmake_caches_preserves_c_only_cache_with_uninitialized_cxx_
         assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
 
 
+def test_purge_stale_cmake_caches_ignores_preseeded_unused_language_flags_and_launcher(tmp_path):
+    """Preseeded FLAGS/LAUNCHER on an UNINITIALIZED unused language do not count as enabled; real markers do."""
+    head = tmp_path / 'head'
+    launcher = head / 'compiler-cache-wrappers' / 'compiler-cache.sh'
+    custom_launcher = tmp_path / 'tools' / 'ccache'
+    cc_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'cc'
+    cxx_cur = head / 'compiler-cache-wrappers' / 'bin' / 'aaaa1111bbbb2222' / 'c++'
+    cxx_old = head / 'compiler-cache-wrappers' / 'bin' / '0000111122223333' / 'c++'
+    for path in (launcher, custom_launcher, cc_cur, cxx_cur, cxx_old):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+
+    target = head / 'target-cpu-gate-kache'
+
+    def seed(crate, text):
+        bld = target / 'debug' / 'build' / crate / 'out' / 'build'
+        (bld / 'CMakeFiles').mkdir(parents=True)
+        (bld / 'CMakeFiles' / 'stamp').write_text('x')
+        (bld / 'CMakeCache.txt').write_text(text)
+        return bld
+
+    c_header = (
+        f'CMAKE_C_COMPILER:STRING={cc_cur}\n'
+        f'CMAKE_C_COMPILER_LAUNCHER:STRING={launcher}\n'
+        f'CMAKE_C_COMPILER-ADVANCED:INTERNAL=1\n'
+    )
+    # C-only caches where CXX is UNINITIALIZED (stale compiler wrapper) with preseeded FLAGS and/or LAUNCHER:
+    # none of these prove CMake enabled CXX, so none may be purged.
+    preseeded_all = seed(
+        'c-only-preseeded-flags-and-launcher',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_FLAGS:STRING=-O2\n'
+        + f'CMAKE_CXX_COMPILER_LAUNCHER:STRING={launcher}\n',
+    )
+    preseeded_flags_only = seed(
+        'c-only-preseeded-flags-only',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_FLAGS:STRING=-O2\n',
+    )
+    preseeded_custom_launcher = seed(
+        'c-only-preseeded-custom-launcher',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_FLAGS:STRING=-O2\n'
+        + f'CMAKE_CXX_COMPILER_LAUNCHER:STRING={custom_launcher}\n',
+    )
+
+    # Caches where CXX actually WAS enabled (detection marker written by CMake) and compiler changed -> MUST purge.
+    enabled_advanced = seed(
+        'cxx-enabled-advanced',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_COMPILER-ADVANCED:INTERNAL=1\n',
+    )
+    enabled_ar = seed(
+        'cxx-enabled-ar',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_COMPILER_AR:FILEPATH=/usr/bin/gcc-ar\n',
+    )
+    enabled_ranlib = seed(
+        'cxx-enabled-ranlib',
+        c_header
+        + f'CMAKE_CXX_COMPILER:UNINITIALIZED={cxx_old}\n'
+        + 'CMAKE_CXX_COMPILER_RANLIB:FILEPATH=/usr/bin/gcc-ranlib\n',
+    )
+
+    for bld in (preseeded_all, preseeded_flags_only, preseeded_custom_launcher):
+        entries = gate._parse_cmake_cache_entries(bld / 'CMakeCache.txt')
+        assert not gate._cmake_language_enabled(entries, 'CXX')
+    for bld in (enabled_advanced, enabled_ar, enabled_ranlib):
+        entries = gate._parse_cmake_cache_entries(bld / 'CMakeCache.txt')
+        assert gate._cmake_language_enabled(entries, 'CXX')
+
+    kache_env = {
+        'PATH': os.environ['PATH'],
+        'CC': str(cc_cur),
+        'CXX': str(cxx_cur),
+        'CMAKE_C_COMPILER_LAUNCHER': str(launcher),
+        'CMAKE_CXX_COMPILER_LAUNCHER': str(launcher),
+    }
+    purged = gate.purge_stale_cmake_caches(target, kache_env)
+    assert set(purged) == {str(enabled_advanced), str(enabled_ar), str(enabled_ranlib)}
+    for kept in (preseeded_all, preseeded_flags_only, preseeded_custom_launcher):
+        assert (kept / 'CMakeCache.txt').is_file() and (kept / 'CMakeFiles').is_dir()
+    for stale in (enabled_advanced, enabled_ar, enabled_ranlib):
+        assert not (stale / 'CMakeCache.txt').exists() and not (stale / 'CMakeFiles').exists()
+
+
 def test_stable_cargo_linker_keeps_cargo_fresh_across_two_source_checkouts(tmp_path, monkeypatch):
-    """Staging .cargo/link-with-lld.sh keeps CARGO_TARGET_*_LINKER stable and Cargo Fresh across dirA -> dirB (#738)."""
+    """Staging .cargo/link-with-lld.sh keeps CARGO_TARGET_*_LINKER stable across dirA -> dirB and invalidates on edits (#738)."""
     import platform as _platform
     if _platform.system() != 'Linux':
         pytest.skip('Linux-only linker config')
@@ -1670,11 +1763,12 @@ def test_stable_cargo_linker_keeps_cargo_fresh_across_two_source_checkouts(tmp_p
     triple = gate._rustc_host_triple(base_env)
     assert triple
     linker_var = gate._cargo_target_linker_env_var(triple)
+    expected_sha1 = hashlib.sha256((gen1 / '.cargo/link-with-lld.sh').read_bytes()).hexdigest()
 
     with gate.prepared_rust_target(gen1, head, ARGS, base_env, 'target-cpu-gate') as (env1, target1, _, _):
         assert linker_var in env1
         staged = Path(env1[linker_var])
-        assert staged == (head / 'compiler-cache-wrappers' / 'link-with-lld.sh').resolve()
+        assert staged == (head / 'compiler-cache-wrappers' / f'link-with-lld-{expected_sha1}.sh').resolve()
         assert staged.is_file() and os.access(staged, os.X_OK)
         mtime1 = staged.stat().st_mtime_ns
         run1 = subprocess.run(
@@ -1699,6 +1793,28 @@ def test_stable_cargo_linker_keeps_cargo_fresh_across_two_source_checkouts(tmp_p
         assert 'Fresh mini_fresh' in run2.stderr
         assert 'Dirty mini_fresh' not in run2.stderr
         assert 'Compiling mini_fresh' not in run2.stderr
+
+    # Modifying .cargo/link-with-lld.sh must produce a new content-qualified staged path and invalidate Cargo.
+    edited = (gen2 / '.cargo/link-with-lld.sh').read_bytes() + b'\n# linker wrapper change\n'
+    (gen2 / '.cargo/link-with-lld.sh').write_bytes(edited)
+    expected_sha3 = hashlib.sha256(edited).hexdigest()
+    assert expected_sha3 != expected_sha1
+    with gate.prepared_rust_target(gen2, head, ARGS, base_env, 'target-cpu-gate') as (env3, target3, _, _):
+        assert target3 == target1
+        staged3 = Path(env3[linker_var])
+        assert staged3 != staged
+        assert staged3 == (head / 'compiler-cache-wrappers' / f'link-with-lld-{expected_sha3}.sh').resolve()
+        assert staged3.is_file() and os.access(staged3, os.X_OK)
+        assert staged3.read_bytes() == edited
+        run3 = subprocess.run(
+            ['cargo', 'test', '--no-run', '-v'],
+            cwd=gen2 / 'rust', env={**env3, 'CARGO_TARGET_DIR': str(target3),
+                                    'CARGO_LOG': 'cargo::core::compiler::fingerprint=info'},
+            capture_output=True, text=True, check=True,
+        )
+        assert 'Compiling mini_fresh' in run3.stderr
+        assert 'Fresh mini_fresh' not in run3.stderr
+        assert f'linker={staged3}' in run3.stderr
 
     # Symlinked wrapper_root is refused fail-soft without writing through the symlink.
     outside = tmp_path / 'outside'

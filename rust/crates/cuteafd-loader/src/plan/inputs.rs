@@ -148,7 +148,7 @@ pub fn validate_placement_inputs(manifest: &std::path::Path) -> anyhow::Result<P
             "invalid placement input provenance");
         anyhow::ensure!(metadata["sparkinfer_revision"] == lock["revision"]
             && metadata["source_tree_sha256"] == lock["source_tree_sha256"], "stale placement inputs: fork pin mismatch");
-        let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
+        let source = cuteafd_core::paths::try_repo_root().map_err(anyhow::Error::msg)?;
         validate_sources(&metadata, &source, "all", "stale placement inputs")?;
         let exports = metadata["exports"].as_array().context("missing placement worker provenance")?;
         anyhow::ensure!(!exports.is_empty() && exports.iter().all(|export|
@@ -190,7 +190,8 @@ fn validate_v4_placement_inputs(root: &std::path::Path) -> anyhow::Result<()> {
         && metadata["source_tree_sha256"] == lock["source_tree_sha256"],
         "stale V4 placement inputs: exported fork {} differs from tree {}; regenerate inputs",
         metadata["sparkinfer_revision"], lock["revision"]);
-    validate_v4_placement_sources(&metadata, &cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../.."))?;
+    let source = cuteafd_core::paths::try_repo_root().map_err(anyhow::Error::msg)?;
+    validate_v4_placement_sources(&metadata, &source)?;
     let exports = metadata["exports"].as_array().ok_or_else(|| anyhow::anyhow!("missing V4 worker provenance"))?;
     anyhow::ensure!(exports.len() == 3 && exports.iter().all(|export|
         export["sparkinfer_revision"] == lock["revision"]
@@ -245,7 +246,7 @@ fn validate_v4_native_experts(manifest: &str, document: &Value) -> anyhow::Resul
 pub(crate) fn write_test_publication(root: &std::path::Path, files: &[(&str, &[u8])]) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json")).unwrap();
-    let source = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader").join("../../..");
+    let source = cuteafd_core::paths::repo_root();
     let mut checksums = serde_json::Map::new();
     for (name, bytes) in files {
         let path = root.join(name);
