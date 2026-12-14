@@ -95,16 +95,53 @@ def test_days_threshold(cache):
     assert selected == set()
 
 
-def test_directory_mtime_counts_too(cache):
-    touch(cache / 'builds/idle/target/debug', NOW)  # a file was just deleted there: still active
+def test_dir_mtime_bump_does_not_refresh_nonempty_build_but_empty_dir_and_files_stay_protected(cache):
+    # #805: kache target-cleanup unlinking stale files bumps directory st_mtime on dead build dirs;
+    # that directory-only bump must NOT falsely reset the grace timer while regular files are old.
+    touch(cache / 'builds/idle/target/debug', NOW)
+    touch(cache / 'builds/idle/target', NOW)
+    touch(cache / 'builds/idle', NOW)
+
+    # Freshly created empty directory tree (zero regular files/symlinks) falls back to dir mtime -> protected.
+    fresh_empty = cache / 'builds/empty-fresh/sub'
+    fresh_empty.mkdir(parents=True)
+    touch(fresh_empty, NOW)
+    touch(cache / 'builds/empty-fresh', NOW)
+
+    # Old empty directory tree (zero regular files/symlinks, old dir mtime) -> selectable.
+    old_empty = cache / 'builds/empty-old/sub'
+    old_empty.mkdir(parents=True)
+    backdate(cache / 'builds/empty-old', age=OLD)
+
+    selected, _ = chosen(cache)
+    assert 'builds/idle' in selected
+    assert 'builds/empty-old' in selected
+    assert 'builds/empty-fresh' not in selected
+
+    # Freshly modified regular file inside builds/idle -> protected.
+    touch(cache / 'builds/idle/target/debug/big.rlib', NOW)
     selected, _ = chosen(cache)
     assert 'builds/idle' not in selected
+
+    # Backdate regular file again and add a fresh symlink (even dangling) -> protected.
+    backdate(cache / 'builds/idle', age=OLD)
+    fresh_link = cache / 'builds/idle/target/latest-link'
+    fresh_link.symlink_to('/nonexistent/target')
+    touch(fresh_link, NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' not in selected
+
+    # Old symlink + fresh directory mtime bump -> selectable.
+    touch(fresh_link, OLD)
+    touch(cache / 'builds/idle/target', NOW)
+    selected, _ = chosen(cache)
+    assert 'builds/idle' in selected
 
 
 @pytest.mark.parametrize('mount, protected', [
     ('builds/idle', 'builds/idle'),                       # is the mount source
     ('builds/idle/target', 'builds/idle'),                # contains the mount source
-    ('builds', 'builds/idle'),                            # inside the mount source
+    ('builds/active', 'builds/active/head/tmp'),          # inside a specific subdir mount source
     ('builds/active/head/tmp/pytest', 'builds/active/head/tmp'),
 ])
 def test_container_mount_sources_are_never_deleted(cache, mount, protected):
@@ -112,6 +149,23 @@ def test_container_mount_sources_are_never_deleted(cache, mount, protected):
     selected, kept = chosen(cache, env)
     assert protected not in selected
     assert 'mounted by a Docker container' in kept[protected]
+
+
+@pytest.mark.parametrize('broad_rel', ['builds', '.', '..'])
+def test_broad_container_mounts_do_not_blanket_protect_unrelated_builds(cache, broad_rel):
+    # #805: Mounting caches/builds (-> /opt/cuteafd-target), caches, or an ancestor (repo/state root)
+    # must NOT blanket-protect unrelated idle builds/* subdirectories.
+    broad_path = gc.real(cache / broad_rel)
+    env = gc.Environment(mounts=[broad_path])
+    selected, kept = chosen(cache, env)
+    assert 'builds/idle' in selected
+    assert 'builds/idle' not in kept
+
+    # Specific subdir mount alongside the broad mount stays 100% protected.
+    env_both = gc.Environment(mounts=[broad_path, gc.real(cache / 'builds/idle/target')])
+    selected2, kept2 = chosen(cache, env_both)
+    assert 'builds/idle' not in selected2
+    assert 'mounted by a Docker container' in kept2['builds/idle']
 
 
 def test_unrelated_mount_does_not_protect(cache):
@@ -1269,7 +1323,7 @@ def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monke
     assert (target_a / 'debug/a.rlib').is_file()
     assert 'locked by active cpu-gate (.target-cpu-gate-kache.lock)' in capsys.readouterr().out
 
-    # Case B: retry locked, refreshed mtime, and released lock AFTER plan() -> post-lock scan_fd sees 'used again'.
+    # Case B: retry locked, refreshed file mtime, and released lock AFTER plan() -> post-lock scan_fd sees 'used again'.
     root_b = tmp_path / 'race_refreshed'
     make(root_b / 'builds/aaa_first/blob', age=old_36h)
     backdate(root_b / 'builds/aaa_first', age=old_36h)
@@ -1286,7 +1340,7 @@ def test_cache_gc_rechecks_flock_and_mtime_after_locking_on_race(tmp_path, monke
             fd = os.open(lock_b, os.O_RDWR | os.O_CLOEXEC)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                touch(target_b, time.time())
+                touch(target_b / 'debug/b.rlib', time.time())
             finally:
                 os.close(fd)
 
