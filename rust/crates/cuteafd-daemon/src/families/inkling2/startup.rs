@@ -337,6 +337,19 @@ pub(crate) fn whole<'a>(library: &'a Arc<NativeLibrary>, programs: &'a Programs<
     } else {
         ordinary.insert(prepare(library, programs, checkpoint, cfg, options)?)
     };
+    // Use the allocating solve, including all Spark owners. The shared READY and
+    // first-retirement captures index the pre-weight samples by coordinator rank.
+    let solved = &prepared.admitted.solved;
+    cuteafd_loader::placement::reserve::log_plan(solved, "inkling2");
+    let mut provenance = reconciliation_provenance(&prepared.runtime, prepared.inputs.spark_ranks,
+        options.sequences, options.decode_rows, solved.pool_tokens);
+    provenance["native_sha256"] = crate::shared::memory_report::ready::hash_file(library.loaded_path())?.into();
+    provenance["programs_sha256"] = crate::shared::memory_report::ready::hash_file(options.manifest)?.into();
+    provenance["layout"] = format!("{}; {} RTX + {} Sparks", checkpoint.core_view().name(),
+        prepared.runtime.gpus.len(), prepared.inputs.spark_ranks).into();
+    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
+        "memory_reconciliation_provenance": provenance
+    }));
     phase.log("inkling2 code and admission");
     cuteafd_bench::context::phase("Inkling code and admission");
     let phase = crate::shared::memory::load_timing::Split::start();
@@ -539,4 +552,48 @@ fn inkling_reports_recurrent_draft_rank_shape() -> Result<()> {
     assert_eq!(split.arena_bytes, [2048, 1024]);
     assert_eq!(drafter_report(1, 0, &[4], &admitted)?.placement, Some(Placement::Whole));
     Ok(())
+}
+
+fn reconciliation_provenance(runtime: &RuntimeInventory, spark_world: usize, sequences: u64,
+    decode_rows: u32, pool_tokens: u64) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1, "family": "inkling2",
+        "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
+        "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        "devices": runtime.gpus, "device_sample_phase": "after native preload before weight allocation",
+        "spark_world": spark_world, "sequences": sequences, "decode_rows": decode_rows, "pool_tokens": pool_tokens,
+    })
+}
+
+#[test]
+fn allocating_samples_reach_ready_and_first_retirement_in_rank_order() {
+    use crate::shared::memory_report::reconcile::capture_and_qualify_with;
+    use cuteafd_core::memory_policy::DeviceKind;
+    use serde_json::json;
+    let runtime = RuntimeInventory { gpus: [3, 1].map(|device| cuteafd_core::RuntimeSample {
+        device, total_bytes: 1000, free_bytes: 900, context_bytes: 70, module_bytes: 30,
+        sms: 188, arch: "sm_120".into(), driver: "test".into(),
+    }).to_vec() };
+    let mut inputs = json!({"memory_reconciliation_provenance":
+        reconciliation_provenance(&runtime, 1, 64, 128, 2194944)});
+    for (name, kind) in [("rtx0", DeviceKind::Gpu), ("rtx1", DeviceKind::Gpu), ("spark0", DeviceKind::Spark)] {
+        inputs[format!("device.{name}")] = json!(cuteafd_loader::placement::reserve::breakdown(name, kind, 1000, 0, &[]));
+    }
+    let mut out = json!({});
+    for stage in ["ready", "first_request"] {
+        capture_and_qualify_with(&mut out, stage, &inputs, &Default::default(),
+            &|device| Ok(Some((100 * device as usize, 1000, 0))), &|_, _| None);
+        let rows = out[stage]["devices"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (id, used) in [("rtx0", 700), ("rtx1", 900)] {
+            let row = rows.iter().find(|r| r["device"] == id).unwrap();
+            assert_eq!(row["measured_bytes"], used);
+            let p = &row["provenance"];
+            assert_eq!(p["sequences"], 64);
+            assert_eq!(p["decode_rows"], 128);
+            assert_eq!(p["pool_tokens"], 2194944);
+        }
+        let worker = rows.iter().find(|r| r["device"] == "spark0").unwrap();
+        assert!(worker["measured_bytes"].is_null());
+    }
 }
