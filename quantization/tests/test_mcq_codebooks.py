@@ -26,7 +26,7 @@ import mc_package
 import mcq_glm5_flash_tiny as tiny
 
 CODEBOOKS = ("mcg", "mul1", "fitq")
-NAMES = {codebook: f"glm5-flash-tiny-{codebook.upper()}-K4-MC" for codebook in CODEBOOKS}
+NAMES = {"mcg": "glm5-flash-tiny-MCG-K4-MC", "mul1": "glm5-flash-tiny-MUL1-K4-MC", "fitq": "glm5-flash-tiny-FITQp-K4-MC"}
 SIDECAR = mc_package.mc_manifest.REPLY_REF_FILE
 # The metadata files whose bytes carry the recipe's codebook list (provenance) or digests of those.
 PROVENANCE_FILES = {"cuteafd-mc.json", "quantize_config.json", "quantize_config.k8.json", "quantize_config.k6.json"}
@@ -37,24 +37,27 @@ TOOL_COMMIT = "c0ffee" + "0" * 34
 
 @pytest.mark.parametrize("repo,codebook,bits,mc,name", [
     ("zai-org/GLM-5.3-Flash-BF16", "mcg", 4, True, "GLM-5.3-Flash-MCG-K4-MC"),
-    ("Qwen/Qwen4-35B-A3B", "fitq", 4, True, "Qwen4-35B-A3B-FITQ-K4-MC"),
+    ("Qwen/Qwen4-35B-A3B", "fitq", 4, True, "Qwen4-35B-A3B-FITQp-K4-MC"),
     ("inclusionAI/Ling-3.2-flash", "mul1", 4, False, "Ling-3.2-flash-MUL1-K4"),
     ("org/Model-bf16", "mul1", 3, False, "Model-MUL1-K3"),            # the suffix in any case
     ("Model-BF16", "mcg", 8, True, "Model-MCG-K8-MC"),                # a bare name
     ("org/Model-BF16-Base", "mcg", 4, True, "Model-BF16-Base-MCG-K4-MC"),   # only a trailing suffix
     ("org/Model-BF16-BF16", "mcg", 4, False, "Model-BF16-MCG-K4"),    # and only once
     ("test/glm5-flash-tiny", "fitq", 4, True, NAMES["fitq"]),
-    ("Qwen/Qwen4-35B-A3B", "fitq", 2.5, True, "Qwen4-35B-A3B-FITQ-K2P5-MC"),   # FITQ t2p5 (#631)
+    ("Qwen/Qwen4-35B-A3B", "fitq", 2.5, True, "Qwen4-35B-A3B-FITQp-K2P5-MC"),   # FITQ t2p5 (#631)
 ])
 def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc, name):
     assert naming.package_name(repo, codebook, bits, mc=mc) == name
     assert naming.repo_id(repo, codebook, bits, mc=mc) == f"{naming.ORGANIZATION}/{name}" == f"wrldsuksgo2mars/{name}"
 
 
-@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQ-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQ-K2-REFIT")])
+@pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-FITQp-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-FITQp-K2-REFIT")])
 def test_a_refitted_package_says_so_after_its_width(mc, name):
     assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == name
     assert naming.repo_id("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True) == f"wrldsuksgo2mars/{name}"
+    # The research per-expert gate / up package spells its scales first, then the refit.
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=mc, refit=True, fc1_scales="per-expert") == \
+        name.replace("-K2-REFIT", "-K2-PerExpertGU-REFIT")
 
 
 @pytest.mark.parametrize("codebook", ["MCG", "mc-g", "", "mul 1", "mul1/x", "fitq."])
@@ -84,7 +87,7 @@ def test_package_names_refuse_a_codebook_that_is_not_text(codebook):
 
 @pytest.mark.parametrize("bits", [0, -4, True, 4.0, "4", None])
 def test_package_names_refuse_an_invalid_expert_width(bits):
-    with pytest.raises(ValueError, match="invalid codebook .* or expert width"):
+    with pytest.raises(ValueError, match="invalid codebook .*, expert width .* or fc1 scales"):
         naming.package_name("org/Model", "mcg", bits, mc=True)
 
 
@@ -469,6 +472,39 @@ def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
             cli.Recipe.load(path)
 
 
+def test_a_fitq_entry_may_give_routed_gate_and_up_per_expert_input_scales(snapshot, tmp_path, monkeypatch):
+    """Research only (#797): a FITQ table may set expert_fc1_scales = "per-expert". The package is a separate one
+    (its own name and evidence key, so it sits beside the standard package of the same width), and its codec takes
+    no shared gate / up vector, so each expert's gate and up store their own scales. Any other codebook or value
+    is refused; the standard entry stays shared."""
+    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=entries)
+    recipe = cli.Recipe.load(path)
+    assert recipe.variants() == [("fitq", 4), ("fitq", 4)]
+    rows = cli.packages(recipe, sourcing.SnapshotSource(snapshot), tmp_path / "root")
+    assert [row.fc1_scales for row in rows] == ["shared", "per-expert"]
+    assert rows[1].name == NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC") != rows[0].name
+    assert [cli._output_key(recipe, row) for row in rows] == ["fitq", "fitq-per-expert-gu"]
+    assert naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-expert") == \
+        "Qwen4-35B-A3B-FITQp-K2-PerExpertGU-MC"
+    with pytest.raises(ValueError):
+        naming.package_name("Qwen/Qwen4-35B-A3B", "fitq", 2, mc=True, fc1_scales="per-layer")
+    shared, research = (row.codec() for row in rows)
+    assert shared.shares_input_scales and not research.shares_input_scales
+    assert research.name == shared.name == "fitq"          # one core encode serves both packages
+    with pytest.raises(ValueError, match="takes expert_fc1_scales 'shared', not"):
+        encode.ForkCodec("mul1", expert_fc1_scales="per-expert")
+    text = path.read_text()
+    line = 'expert_fc1_scales = "per-expert"'
+    for replacement in ('expert_fc1_scales = "shared"', 'expert_fc1_scales = "per-layer"', 'expert_fc1_scales = true'):
+        path.write_text(text.replace(line, replacement))
+        with pytest.raises(ValueError, match="invalid recipe field types"):
+            cli.Recipe.load(path)
+    path.write_text(text.replace('codebook = "fitq", expert_bits = 4', 'codebook = "mul1", expert_bits = 4'))
+    with pytest.raises(ValueError, match="invalid recipe field types"):
+        cli.Recipe.load(path)
+
+
 @pytest.fixture(scope="module")
 def widths(snapshot, tmp_path_factory):
     return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2)
@@ -532,7 +568,7 @@ def test_verify_takes_a_package_name_when_a_codebook_has_two(widths, monkeypatch
 
 # The scale refit (#780): one pass writes every package without and with the refit, from the same encodes.
 
-REFIT = {codebook: f"glm5-flash-tiny-{codebook.upper()}-K4-REFIT-MC" for codebook in CODEBOOKS}
+REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codebook in CODEBOOKS}
 SCALE = {"mcg": "svh", "mul1": "svh", "fitq": "fitq_srow"}       # what the stand-in's refit changes
 
 
@@ -633,3 +669,22 @@ def test_packages_of_one_codebook_and_width_differ_in_their_scales():
         outputs = [calibrate.Output(codec, sink, name=f"p{index}", scales=value) for index, value in enumerate(scales)]
         with pytest.raises(ValueError, match="differ in their scales"):
             calibrate.CausalPass(None, None, None, outputs, contract=None, profile=None, device="cpu")
+
+
+def test_the_research_package_encodes_its_own_experts_and_shares_them_with_its_refit(snapshot, tmp_path):
+    """FITQp with the research per-expert gate / up scales beside the standard package, the refit on: four packages
+    from one pass. The plain and refitted packages of one kind share every encode, so they store the same routed
+    gate / up suh; the research package's experts are their own encode (no shared vector), so its routed gate / up
+    suh differ from the standard package's."""
+    entries = ["fitq", {"codebook": "fitq", "expert_bits": 4, "expert_fc1_scales": "per-expert"}]
+    _, _, output, result, _ = complete(tmp_path, snapshot, entries, workers=2, refit_scales=2)
+    research = NAMES["fitq"].replace("-K4-MC", "-K4-PerExpertGU-MC")
+    names = [NAMES["fitq"], REFIT["fitq"], research, research.replace("-K4-PerExpertGU-MC", "-K4-PerExpertGU-REFIT-MC")]
+    assert list(result["packages"]) == names
+    _, plan = plan_of(snapshot, "fitq")
+    entries = [entry for entry in plan.entries.values()
+               if entry.name.endswith((".gate_proj.suh", ".up_proj.suh")) and ".experts." in entry.name]
+    assert entries
+    for entry in entries:
+        shared, shared_refit, own, own_refit = (stored_bytes(output / name, plan, entry) for name in names)
+        assert shared == shared_refit and own == own_refit and shared != own, entry.name

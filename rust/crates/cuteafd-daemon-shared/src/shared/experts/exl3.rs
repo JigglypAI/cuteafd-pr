@@ -677,10 +677,10 @@ impl<'a> Exl3Weights<'a> {
     /// from the resident tables (the device's committed load or push work is
     /// drained first). Precedes every graph capture: it runs at the first A8 bind.
     pub fn fitq_ws_a8_bound(&self, library: &NativeLibrary, hidden: usize, bits: &[usize]) -> Result<f64> {
-        if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
         ensure!(self.layout.codebook == cuteafd_loader::Exl3Codebook::Fitq && bits.len() == 2
             && self.layout.tiers == bits && self.layout.projection_counts.len() == 2,
             "FITQ WS A8 needs a two-tier FITQ residency");
+        if let Some(&bound) = self.fitq_ws_a8_bound.get() { return Ok(bound); }
         library.cuda_device_synchronize()?;
         let read = |name: &str| -> Result<Vec<u8>> {
             let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
@@ -689,15 +689,23 @@ impl<'a> Exl3Weights<'a> {
             if spec.bytes > 0 { library.copy_d2h_quiescent(&mut host, self.buffer(name)?)?; }
             Ok(host)
         };
-        let halves = |bytes: Vec<u8>| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
-        let srow = [halves(read("tier0_w2_srow")?), halves(read("tier1_w2_srow")?)];
-        let svh = halves(read("down_svh")?);
+        let halves = |bytes: &[u8]| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        let scales = |tier: usize| -> Result<_> {
+            let name = format!("tier{tier}_w2_srow");
+            let spec = self.layout.buffers.iter().find(|buffer| buffer.name == name)
+                .context("FITQ WS A8 missing FC2 table")?;
+            let raw = read(&name)?;
+            let (rows, factor) = fitq_ws_a8::w2_rows(bits[tier], spec, &raw, self.layout.projection_counts[tier][2], hidden)?;
+            Ok((halves(rows), factor))
+        };
+        let [(srow0, factor0), (srow1, factor1)] = [scales(0)?, scales(1)?];
+        let svh = halves(&read("down_svh")?);
         let descriptor = read("descriptor_map")?.chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
         // Combined experts: every tier binds `experts` route slots (`tier{t}_num_experts`).
         let total_experts = self.layout.experts * 2;
         let bound = fitq_ws_a8::effective_w2_bound(&fitq_ws_a8::ScaleTables {
-            hidden, bits: [bits[0], bits[1]], w2_srow: [&srow[0], &srow[1]], down_svh: &svh,
+            hidden, bits: [bits[0], bits[1]], q_factors: [factor0, factor1], w2_srow: [&srow0, &srow1], down_svh: &svh,
             descriptor: &descriptor, total_experts,
             descriptor_bits: if self.layout.experts <= 512 { 9 } else { 10 },
         })?;

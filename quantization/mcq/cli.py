@@ -70,12 +70,18 @@ class Recipe:
         # An entry is a codebook name (routed experts at ``expert_bits``) or a table
         # {codebook = NAME, expert_bits = K} for a package whose experts take another width.
         # A width is an integer or a non-integer rate with whole int16 tiles (FITQ t2p5: 2.5).
+        # Research only (#797): a FITQ table may add expert_fc1_scales = "per-expert", giving each
+        # routed expert's gate / up its own input scales instead of the layer's shared vector
+        # (such a package has no shared-rotation A8 prefill).
         valid = isinstance(codebooks, list) and bool(codebooks) and all(
             (isinstance(entry, str) and entry) or (
-                isinstance(entry, dict) and entry.keys() == {"codebook", "expert_bits"}
-                and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"]))
+                isinstance(entry, dict)
+                and {"codebook", "expert_bits"} <= entry.keys() <= {"codebook", "expert_bits", "expert_fc1_scales"}
+                and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"])
+                and entry.get("expert_fc1_scales", "per-expert") == "per-expert"
+                and ("expert_fc1_scales" not in entry or entry["codebook"] == "fitq"))
             for entry in codebooks)
-        variants = [_variant(entry, bits) for entry in codebooks] if valid else []
+        variants = [(*_variant(entry, bits), _fc1_scales(entry)) for entry in codebooks] if valid else []
         if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
                 or len(set(widths)) != len(widths) or not naming.is_width(bits)
                 or not valid or len(set(variants)) != len(variants)
@@ -110,16 +116,28 @@ def _variant(entry, bits):
     return (entry, bits) if isinstance(entry, str) else (entry["codebook"], entry["expert_bits"])
 
 
+def _fc1_scales(entry):
+    """An entry's routed gate / up input scales: ``shared`` (one vector per layer) or the research
+    ``per-expert``."""
+    return "shared" if isinstance(entry, str) else entry.get("expert_fc1_scales", "shared")
+
+
 @dataclass(frozen=True)
 class Package:
-    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, and whether its
-    scales are the refitted ones (a pass with ``refit_scales`` writes each package both ways)."""
+    """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, whether its
+    scales are the refitted ones (a pass with ``refit_scales`` writes each package both ways), and its routed
+    gate / up input scales (``shared``, or the research ``per-expert``)."""
     codebook: str
     expert_bits: int
     name: str
     output: Path
     receipts: Path
     refit: bool = False
+    fc1_scales: str = "shared"
+
+    def codec(self, refit_scales=0):
+        from . import encode
+        return encode.ForkCodec(self.codebook, refit_scales=refit_scales, expert_fc1_scales=self.fc1_scales)
 
     @property
     def repo(self):
@@ -130,10 +148,12 @@ def packages(recipe, source, root):
     """The pass's packages, in recipe order: with ``refit_scales``, each without and then with the refit."""
     mc = bool(recipe.core_widths)
     rows = []
-    for codebook, bits in recipe.variants():
+    for entry, (codebook, bits) in zip(recipe.codebooks, recipe.variants(), strict=True):
+        fc1 = _fc1_scales(entry)
         for refit in (False, True) if recipe.refit_scales else (False,):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=refit)
-            rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit))
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=refit, fc1_scales=fc1)
+            rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
+                                fc1))
     return rows
 
 
@@ -215,10 +235,13 @@ def _pilot(adapter_class, source, recipe, layers):
 
 def _output_key(recipe, package):
     """The package's key in the journal's per-unit evidence: its codebook, with the expert width
-    when that differs from the recipe's (two packages of one codebook), and ``-refit`` for refitted scales."""
+    when that differs from the recipe's (two packages of one codebook), ``-per-expert-gu`` for the research
+    per-expert gate / up input scales, and ``-refit`` for refitted scales."""
     key = package.codebook
     if package.expert_bits != recipe.expert_bits:
         key += f"-k{naming.width_tag(package.expert_bits)}"
+    if package.fc1_scales == "per-expert":
+        key += "-per-expert-gu"
     return key + ("-refit" if package.refit else "")
 
 
@@ -300,7 +323,7 @@ def audit(recipe, root, *, layers=None):
     rows = {}
     for package in packages(recipe, source, root):
         plan = _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, package.expert_bits),
-                     encode.ForkCodec(package.codebook).codebook)
+                     package.codec().codebook)
         stacks = {}
         for filename in plan.files:
             row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
@@ -428,9 +451,10 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
     rows = packages(recipe, source, root)
-    codecs = {row.codebook: encode.ForkCodec(row.codebook, refit_scales=recipe.refit_scales) for row in rows}
+    # One codec per codebook and routed gate / up scales: the packages with and without the refit share it.
+    codecs = {(row.codebook, row.fc1_scales): row.codec(recipe.refit_scales) for row in rows}
     plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
-                             codecs[row.codebook].codebook) for row in rows}
+                             codecs[row.codebook, row.fc1_scales].codebook) for row in rows}
     reply = None
     if adapter.complete and not plans[rows[0].name].plain:
         reply = _reply_ref(adapter_class, source, records, manifest, root, device=device, store=reply_ref_store)
@@ -443,13 +467,18 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     acquire(create=True)
     files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
-    sinks = {row.name: writer.Writer(journal, plans[row.name], adapter, codecs[row.codebook].codebook,
+    sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
+                                     codecs[row.codebook, row.fc1_scales].codebook,
                                      directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **({"scale_refit": row.refit} if recipe.refit_scales else {})),
+                                                     **({"scale_refit": row.refit} if recipe.refit_scales else {}),
+                                                     **({"expert_fc1_scales": row.fc1_scales}
+                                                        if row.fc1_scales != "shared" else {})),
                                      reply_ref=reply)
              for row in rows}
-    read_plan = [group for unit in adapter.units() if unit not in journal.sealed for group in adapter.read_plan(unit)]
+    input_scales = any(codecs[row.codebook, row.fc1_scales].shares_input_scales for row in rows)
+    read_plan = [group for unit in adapter.units() if unit not in journal.sealed
+                 for group in calibrate.read_plan(adapter, unit, input_scales=input_scales)]
     workers = profile.workers if workers is None else workers
     watchdog = None
 
@@ -467,7 +496,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
                 lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal,
-                                     [calibrate.Output(codecs[row.codebook], sinks[row.name],
+                                     [calibrate.Output(codecs[row.codebook, row.fc1_scales], sinks[row.name],
                                                        expert_bits=row.expert_bits, name=_output_key(recipe, row),
                                                        scales=(("refit" if row.refit else "plain")
                                                                if recipe.refit_scales else None))
@@ -507,7 +536,7 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
-    codec = encode.ForkCodec(package.codebook)
+    codec = package.codec()
     options = _options(recipe, package.expert_bits)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)
     plan = _plan(recipe, subject, codec.codebook)

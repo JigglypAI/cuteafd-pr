@@ -6,6 +6,8 @@
 //! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
+use cuteafd_loader::formats::exl3_storage::{fitq_q, FITQ_Q2K2, FITQ_Q2K3, FITQ_Q3K2, FITQ_Q3K3,
+    FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_Q_SROW_HEADER_BYTES};
 
 /// `FitqWsA8Kernel.WS_ABI_VERSION` of the pinned fused schedule.
 pub(super) const ABI_VERSION: u32 = 315;
@@ -32,6 +34,8 @@ pub(super) struct Contract {
     pub zero_initialized: bool,
     pub exclusive_owner: bool,
     pub prefill_only: bool,
+    #[serde(default)]
+    pub prerotate: bool,
     /// One INT8 row per token for both FC1 projections, rotated with row 0 of
     /// `gate_suh` (#622): binds only over uniform resident SUH tables.
     #[serde(default)]
@@ -122,7 +126,9 @@ pub(super) fn uniform_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<boo
     for (name, table) in [("gate", gate), ("up", up)] {
         let first = &table[..hidden];
         if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
-            anyhow::bail!("FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs from {name} row 0");
+            anyhow::bail!("FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
+                from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
+                package); prefill it A16 with FITQ_PREFILL=exact");
         }
     }
     Ok(gate[..hidden] == up[..hidden])
@@ -138,7 +144,20 @@ const SYAV_ZERO_POINT: f64 = 421.0 / 256.0;
 
 /// `C_t * u_t`: the centered FITQ code maximum times the FP32 output unit factor
 /// (`FITQ_WS_A8_CODE_MAX_MAG`); for SyAv, `(128 + 421/256) * u_t` bounds `|q - centre| * u_t`.
-fn code_max_magnitude(bits: usize) -> Result<f64> {
+fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
+    // Q fragments are centered at twice the code's centre. The resident header
+    // carries fp32(unit)/2 from this package, never the reference's default.
+    if fitq_q(bits) {
+        let centre2 = match bits {
+            FITQ_Q2K2 => 30, FITQ_Q2K3 => 36, FITQ_Q3K2 => 45, FITQ_Q3K3 => 53,
+            _ => bail!("unknown FITQ Q code {bits}"),
+        };
+        let Some(half) = factor.filter(|v| v.is_finite() && *v > 0.0) else {
+            bail!("FITQ Q tier {bits} has no positive finite package unit factor");
+        };
+        return Ok(f64::from(centre2) * f64::from(half));
+    }
+    ensure!(factor.is_none(), "unexpected Q unit factor for FITQ tier {bits}");
     Ok(match bits {
         2 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3C99_E99B)),
         3 => (128.0 + SYAV_ZERO_POINT) * f64::from(f32::from_bits(0x3CAB_35F1)),
@@ -149,18 +168,34 @@ fn code_max_magnitude(bits: usize) -> Result<f64> {
 }
 
 /// The decoder tiers an `a8` export records are ones the pinned kernel certifies: the two
-/// distinct tiers of one family (split t4/t6 or SyAv t2/t3), in either order. The widths
+/// distinct tiers of one family (split, SyAv, Q2 or Q3), in either order. The widths
 /// come from the export; this only refuses what the bind cannot certify. A uniform
 /// checkpoint still ships its family's pair (the other tier empty), so a duplicate or
 /// single tier is a malformed export.
 pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
     let mut sorted = bits.to_vec();
     sorted.sort_unstable();
-    ensure!([SPLIT_TIERS, SYAV_TIERS].iter().any(|family| sorted == family)
-        && bits.iter().all(|&bits| code_max_magnitude(bits).is_ok()),
+    ensure!([SPLIT_TIERS, SYAV_TIERS, FITQ_Q2_TIERS, FITQ_Q3_TIERS].iter().any(|family| sorted == family),
         "FITQ WS A8 export decodes tiers {bits:?}, which the pinned FITQ WS A8 kernel cannot certify \
-         (two tiers of one family: split t4/t6 or SyAv t2/t3); set FITQ_PREFILL=exact to run A16");
+         (two tiers of one family: split t4/t6, SyAv t2/t3, Q2 or Q3); set FITQ_PREFILL=exact to run A16");
     Ok(())
+}
+
+/// Read the same rows as the native FC2 pointer. An empty Q tier retains a
+/// 16-byte addressable pad, which contains no scales and need not be initialized.
+pub(super) fn w2_rows<'a>(bits: usize, spec: &cuteafd_loader::V41Exl3ResidentBuffer,
+    raw: &'a [u8], rows: usize, hidden: usize) -> Result<(&'a [u8], Option<f32>)> {
+    super::execution::fitq_q_unit_header(bits, spec)?;
+    ensure!(raw.len() == spec.bytes, "FITQ WS A8 row-scale read differs from residency");
+    if !fitq_q(bits) { return Ok((raw, None)); }
+    let (header, payload) = raw.split_at(FITQ_Q_SROW_HEADER_BYTES);
+    ensure!(header.chunks_exact(4).zip(&spec.initial_words).all(|(word, expected)| word == expected.to_le_bytes()),
+        "FITQ Q tier {bits} device unit header differs from package codes.json");
+    let bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("FITQ Q FC2 row-scale extent overflow"))?;
+    ensure!(payload.len() == if rows == 0 { 16 } else { bytes },
+        "FITQ Q tier {bits} FC2 row-scale payload differs from {rows} rows of {hidden}");
+    Ok((&payload[..bytes], Some(f32::from_bits(spec.initial_words[3] as u32))))
 }
 
 /// |f16| as an exact f32; `None` for Inf/NaN.
@@ -190,6 +225,7 @@ fn block_maxima(table: &[u16], hidden: usize, what: &str, empty: bool) -> Result
 pub(super) struct ScaleTables<'s> {
     pub hidden: usize,
     pub bits: [usize; 2],
+    pub q_factors: [Option<f32>; 2],
     /// Each tier's raw F16 `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
     pub w2_srow: [&'s [u16]; 2],
     /// F16 `down_svh`, `[svh_rows, hidden]`.
@@ -206,7 +242,9 @@ pub(super) struct ScaleTables<'s> {
 pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
     let hidden = tables.hidden;
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
-    let magnitudes = [code_max_magnitude(tables.bits[0])?, code_max_magnitude(tables.bits[1])?];
+    check_tiers(&tables.bits)?;
+    let magnitudes = [code_max_magnitude(tables.bits[0], tables.q_factors[0])?,
+        code_max_magnitude(tables.bits[1], tables.q_factors[1])?];
     let units = hidden / 128;
     let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh", false)?;
     let srows = [block_maxima(tables.w2_srow[0], hidden, "tier0 w2 row scale", true)?,
@@ -284,6 +322,158 @@ mod tests {
     const MIXED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py");
 
     #[test]
+    fn mixed_q_fc2_rows_use_each_tiers_own_unit_and_keep_the_last_columns() -> Result<()> {
+        use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
+        let factors = fitq_q_unit_factors("codes.json", include_bytes!("../../../../tests/fixtures/fitq_q3_codes.json"))?;
+        // Layer 0 FITQp K2/K3 MC, K6 view. Each H128 block holds F16 down_proj
+        // fitq_srow then svh. These blocks are identical in both snapshots.
+        // Expert 24 block 8 peaks at column 125, expert 31 block 14 at 123.
+        let (high, low) = include_bytes!("../../../../tests/fixtures/fitqp_fc2_h128.bin").split_at(512);
+        let halves = |bytes: &[u8]| bytes.chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        let decode = |tier: usize, block: &[u8]| -> Result<_> {
+            let key = FITQ_Q3_TIERS[tier];
+            let spec = V41Exl3ResidentBuffer {
+                name: format!("tier{tier}_w2_srow"), bytes: FITQ_Q_SROW_HEADER_BYTES + 256,
+                initial_words: vec![0, 0, 0, factors[&key] as i32],
+            };
+            let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            raw.extend_from_slice(&block[..256]);
+            let (rows, unit) = w2_rows(key, &spec, &raw, 1, 128)?;
+            Ok((halves(rows), unit))
+        };
+        for (blocks, expected) in [([high, low], 45.0 * f64::from(f32::from_bits(factors[&FITQ_Q3K2]))),
+                                   ([low, high], 53.0 * f64::from(f32::from_bits(factors[&FITQ_Q3K3])))] {
+            let (k2, unit2) = decode(0, blocks[0])?;
+            let (k3, unit3) = decode(1, blocks[1])?;
+            let svh = halves(&[&blocks[0][256..], &blocks[1][256..]].concat());
+            let bound = effective_w2_bound(&ScaleTables {
+                hidden: 128, bits: FITQ_Q3_TIERS, q_factors: [unit2, unit3],
+                w2_srow: [&k2, &k3], down_svh: &svh,
+                descriptor: &[0, 0, 0, 0, 0, 1 << 9], total_experts: 2, descriptor_bits: 9,
+            })?;
+            assert_eq!(bound, expected * 0.03033447265625);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q_code_bounds_use_the_resident_package_unit_and_exclude_padding() -> Result<()> {
+        use cuteafd_loader::{V41Exl3ResidentBuffer, formats::exl3_storage::fitq_q_unit_factors};
+        for bad in [[1022, 1033], [1032, 1023], [2, 1023], [1032, 1032]] {
+            assert!(check_tiers(&bad).is_err());
+        }
+        // Sealed #802 codes.json records. Keep independent of the reference's default units.
+        for (bits, codes, centres) in [
+            (FITQ_Q2_TIERS, include_bytes!("../../../../tests/fixtures/fitq_q2_codes.json").as_slice(), [30., 36.]),
+            (FITQ_Q3_TIERS, include_bytes!("../../../../tests/fixtures/fitq_q3_codes.json").as_slice(), [45., 53.]),
+        ] {
+            check_tiers(&bits)?;
+            let factors = fitq_q_unit_factors("codes.json", codes)?;
+            for (tier, key) in bits.into_iter().enumerate() {
+                let factor = f32::from_bits(factors[&key]);
+                let spec = V41Exl3ResidentBuffer { name: format!("tier{tier}_w2_srow"), bytes: 32,
+                    initial_words: vec![0, 0, 0, factors[&key] as i32] };
+                let mut raw: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                raw.resize(32, 0xff); // A NaN if the unused addressable pad is read as F16.
+                let (empty, unit) = w2_rows(key, &spec, &raw, 0, 128)?;
+                assert!(empty.is_empty());
+                assert_eq!(unit, Some(factor));
+                let expected = centres[tier] * f64::from(factor);
+                assert_eq!(code_max_magnitude(key, unit)?, expected);
+                // Layer 0 FC2 maxima from all 256 experts of FITQQ2-K{2,3} and
+                // FITQp-K{2,3} (expert 15, H128 block 2 in each snapshot).
+                let (peak, shift) = match key {
+                    FITQ_Q2K2 => (0.032806396484375, 11),
+                    FITQ_Q2K3 => (0.032806396484375, 10),
+                    _ => (0.032867431640625, 10),
+                };
+                for (width, acc, result) in [(512, 32, shift), (256, 32, shift + 1),
+                    (512, 64, shift + 32), (256, 64, shift + 33)] {
+                    assert_eq!(accum_shift(width, 8, acc, expected * peak)?, result);
+                    let doubled = code_max_magnitude(key, Some(factor * 2.0))?;
+                    assert_eq!(accum_shift(width, 8, acc, doubled * peak)?, result - 1);
+                }
+                for invalid in [None, Some(0.0), Some(-factor), Some(f32::INFINITY), Some(f32::NAN)] {
+                    assert!(code_max_magnitude(key, invalid).is_err());
+                }
+                assert!(w2_rows(key, &spec, &raw, 1, 128).is_err());
+                assert!(w2_rows(key, &spec, &raw[..15], 0, 128).is_err());
+                raw[12] ^= 1;
+                assert!(w2_rows(key, &spec, &raw, 0, 128).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed plain FITQp K2 and K3 and PerExpertGU K2 snapshots"]
+    fn installed_fitqp_scales_bound_fc2_and_refuse_per_expert_gu() -> Result<()> {
+        use cuteafd_loader::{V41Exl3Layer, plan::checkpoint::{CheckpointView, CoreView}};
+        let halves = |bytes: &[u8]| bytes.chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+        for (var, active) in [("FITQP_K2", 0), ("FITQP_K3", 1), ("FITQP_PER_EXPERT_GU", 0)] {
+            let path = std::path::PathBuf::from(std::env::var(var)?);
+            let view = CheckpointView::select(&path, CoreView::K6Compact)?;
+            let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
+            let layout = catalog.exl3().unwrap().residency(V41Exl3Layer::Backbone(0), 1, 0)?;
+            assert_eq!(layout.tiers, FITQ_Q3_TIERS);
+            let hidden = 2048;
+            // Stage only the real rotation and scale operands at their declared offsets.
+            let stage = |name: &str| -> Result<Vec<u8>> {
+                let index = layout.buffers.iter().position(|b| b.name == name).unwrap();
+                let spec = &layout.buffers[index];
+                let mut bytes: Vec<_> = spec.initial_words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                bytes.resize(spec.bytes, 0xff);
+                for load in &layout.loads {
+                    for &(buffer, offset) in &load.destinations {
+                        if buffer == index {
+                            assert_eq!(catalog.read_exl3_tensor_into(&load.tensor, 1, 0,
+                                &mut bytes[offset..offset + load.bytes], &mut [])?, load.bytes);
+                        }
+                    }
+                }
+                Ok(bytes)
+            };
+            let rotation = shared_suh(&halves(&stage("gate_suh")?), &halves(&stage("up_suh")?), hidden);
+            if var == "FITQP_PER_EXPERT_GU" {
+                let err = rotation.unwrap_err();
+                assert!(err.to_string().contains("PerExpertGU"), "{err}");
+                eprintln!("{var}: {err}");
+                continue;
+            }
+            rotation?;
+            let mut rows = [Vec::new(), Vec::new()];
+            let mut q_factors = [None; 2];
+            for (tier, &key) in layout.tiers.iter().enumerate() {
+                let name = format!("tier{tier}_w2_srow");
+                let spec = layout.buffers.iter().find(|b| b.name == name).unwrap();
+                let raw = stage(&name)?;
+                let (payload, factor) = w2_rows(key, spec, &raw, layout.projection_counts[tier][2], hidden)?;
+                rows[tier] = halves(payload);
+                q_factors[tier] = factor;
+            }
+            let svh = halves(&stage("down_svh")?);
+            let descriptor = &layout.buffers.iter().find(|b| b.name == "descriptor_map").unwrap().initial_words;
+            let bound = effective_w2_bound(&ScaleTables { hidden, bits: FITQ_Q3_TIERS, q_factors,
+                w2_srow: [&rows[0], &rows[1]], down_svh: &svh, descriptor,
+                total_experts: layout.experts * 2, descriptor_bits: 9 })?;
+            // Uniform K2/K3 snapshots bind FC2 rows in expert order. Independently
+            // check the block maximum against the first copy of each down rotation.
+            assert!(rows[1 - active].is_empty());
+            assert_eq!(rows[active].len(), hidden * layout.experts);
+            let peak = |x: &[u16]| x.iter().map(|&v| f16_magnitude(v).unwrap()).fold(0f32, f32::max);
+            let scale = rows[active].chunks_exact(128).zip(svh.chunks_exact(128))
+                .map(|(w, v)| peak(w) * peak(v)).fold(0f32, f32::max);
+            assert_eq!(bound, f64::from(scale) * [45., 53.][active] * f64::from(q_factors[active].unwrap()));
+            assert!(bound > 0.);
+            eprintln!("{var} half_units={q_factors:?} B_eff={bound} shift32={} shift64={}",
+                accum_shift(512, 8, 32, bound)?, accum_shift(512, 8, 64, bound)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pinned_constants_match_sparkinfer() {
         for needle in [
             &format!("WS_ABI_VERSION = {ABI_VERSION}"),
@@ -297,6 +487,11 @@ mod tests {
         ] {
             assert!(PINNED.contains(needle), "pinned fitq_ws_a8.py lacks {needle:?}");
         }
+        for spec in ["(1022, False, 2, 0, 30)", "(1023, False, 3, 6, 36)",
+            "(1032, True, 2, 0, 45)", "(1033, True, 3, 8, 53)"] {
+            assert!(FITQ.contains(spec), "{spec}");
+        }
+        assert!(MIXED.contains("float(FITQ_Q_SPECS[code][4]) * fitq_q_unit_factor(unit)"));
         assert!(FITQ.contains("FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}"));
         assert!(FITQ.contains("FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8"));
         // SyAv t2/t3 (#629): output units, zero point, code bound and the one-family rule.
@@ -315,7 +510,7 @@ mod tests {
         Contract { abi_version: ABI_VERSION, schedule: "fused".into(), accum_bits: 32, workspace_words: 4_195_712,
             tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
             sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
-            zero_initialized: true, exclusive_owner: true, prefill_only: true, shared_fc1_rotation: false,
+            zero_initialized: true, exclusive_owner: true, prefill_only: true, prerotate: true, shared_fc1_rotation: false,
             broadcast_suh: false, fc2_split_rows: None }
     }
 
@@ -347,7 +542,9 @@ mod tests {
         shared_suh(&table, &table, hidden).unwrap();
         let mut other = table.clone();
         other[2 * hidden + 1] = 0x3c00;
-        assert!(shared_suh(&other, &table, hidden).unwrap_err().to_string().contains("gate SUH row 2"));
+        let refusal = shared_suh(&other, &table, hidden).unwrap_err().to_string();
+        assert!(refusal.contains("gate SUH row 2") && refusal.contains("per-expert gate / up input scales")
+            && refusal.contains("FITQ_PREFILL=exact"), "{refusal}");
         assert!(shared_suh(&table, &other, hidden).unwrap_err().to_string().contains("up SUH row 2"));
         assert!(shared_suh(&table, &table[..hidden], hidden).is_err());
         assert!(shared_suh(&[], &[], hidden).is_err());
@@ -413,7 +610,7 @@ mod tests {
         // Row 2 = FC2 descriptors: tier << 9 | local; -1 is an absent route.
         let mut descriptor = vec![0i32; 3 * 4];
         descriptor[8..12].copy_from_slice(&[0, 1, 1 << 9, (1 << 9) | 1]);
-        let bound = |srow0: &[u16], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, bits: [4, 6],
+        let bound = |srow0: &[u16], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, q_factors: [None; 2], bits: [4, 6],
             w2_srow: [srow0, &srow1], down_svh: &svh, descriptor, total_experts: 4, descriptor_bits: 9 });
         let c4 = 57.0 * f64::from(f32::from_bits(0x3D76_2ACF));
         let c6 = 225.0 * f64::from(f32::from_bits(0x3C96_A4F8));
@@ -457,7 +654,7 @@ mod tests {
         let srow = vec![f16(0.5); hidden];
         let svh = vec![f16(1.0); 2 * hidden];
         let descriptor = [0, 0, 0, 0, 0, 1 << 9];
-        let bound = |bits| effective_w2_bound(&ScaleTables { hidden, bits, w2_srow: [&srow, &srow], down_svh: &svh,
+        let bound = |bits| effective_w2_bound(&ScaleTables { hidden, bits, q_factors: [None; 2], w2_srow: [&srow, &srow], down_svh: &svh,
             descriptor: &descriptor, total_experts: 2, descriptor_bits: 9 });
         let syav = |unit: u32| (128.0 + 421.0 / 256.0) * f64::from(f32::from_bits(unit));
         assert_eq!(bound([2, 3]).unwrap(), 0.5 * syav(0x3C99_E99B).max(syav(0x3CAB_35F1)));

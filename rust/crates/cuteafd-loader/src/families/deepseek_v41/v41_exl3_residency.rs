@@ -628,8 +628,9 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits) || p.bits == crate::formats::exl3_storage::FITQ_T2P5,
-                    "EXL3 projection tier outside K2..K6 and FITQ t2p5"
+                    (2..=6).contains(&p.bits) || p.bits == crate::formats::exl3_storage::FITQ_T2P5
+                        || crate::formats::exl3_storage::fitq_q(p.bits),
+                    "EXL3 projection tier outside K2..K6, FITQ t2p5 and the FITQ Q codes"
                 );
                 row.push(p);
             }
@@ -738,12 +739,28 @@ impl V41Exl3Manifest {
         add("unit_scales".into(), experts * 4, vec![0x3f800000; experts]);
         // FITQ binds each tier's raw F16 row scales where MCG/MUL1 bind unit
         // scales: FC1 (gate plane, then up) at `slot * width`, FC2 at `slot * hidden`.
+        // A Q code tier's tables start with a 16-byte header holding its `fp32(unit) / 2`
+        // (the package's codes.json); the rows follow it, and the kernels bind them there.
         let fitq = self.codebook == crate::Exl3Codebook::Fitq;
         let srow_buffers = if fitq {
-            (0..tiers.len()).map(|tier| [
-                add(format!("tier{tier}_w13_srow"), (counts[tier][0] + counts[tier][1]) * width * 2, vec![]),
-                add(format!("tier{tier}_w2_srow"), counts[tier][2] * hidden * 2, vec![]),
-            ]).collect()
+            (0..tiers.len()).map(|tier| {
+                let header = crate::formats::exl3_storage::fitq_srow_header_bytes(tiers[tier]);
+                let words = if header == 0 { Vec::new() } else {
+                    let factor = *self.fitq_q_units.get(&tiers[tier]).with_context(|| format!(
+                        "FITQ Q tier {} has no unit from the package's codes.json",
+                        crate::formats::exl3_storage::bits_tag(tiers[tier])))?;
+                    let mut words = vec![0; header / 4];
+                    *words.last_mut().unwrap() = factor as i32;
+                    words
+                };
+                // An empty Q table keeps 16 addressable bytes after its header (SparkInfer
+                // fitq_q_bound_row_scales), so the bound row pointer stays inside the buffer.
+                let table = |rows: usize| header + if header > 0 && rows == 0 { 16 } else { rows };
+                Ok([
+                    add(format!("tier{tier}_w13_srow"), table((counts[tier][0] + counts[tier][1]) * width * 2), words.clone()),
+                    add(format!("tier{tier}_w2_srow"), table(counts[tier][2] * hidden * 2), words),
+                ])
+            }).collect::<Result<Vec<_>>>()?
         } else { Vec::new() };
         // Per expert and projection: trellis, suh, svh, then FITQ's fitq_srow.
         let mut loads = Vec::new();
@@ -799,11 +816,12 @@ impl V41Exl3Manifest {
                 }
                 if fitq {
                     let outputs = if projection == 2 { hidden } else { width };
+                    let header = crate::formats::exl3_storage::fitq_srow_header_bytes(p.bits);
                     loads.push(V41Exl3Load {
                         tensor: format!("{}.fitq_srow", p.name),
                         expert: None,
                         bytes: outputs * 2,
-                        destinations: vec![(srow_buffers[tier][usize::from(projection == 2)], slot * outputs * 2)],
+                        destinations: vec![(srow_buffers[tier][usize::from(projection == 2)], header + slot * outputs * 2)],
                     });
                 }
             }
@@ -1054,6 +1072,7 @@ pub(super) mod tests {
             projections,
             storage: crate::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,
+            fitq_q_units: Default::default(),
             resident_bytes: Default::default(),
         }
     }
@@ -1166,6 +1185,40 @@ pub(super) mod tests {
                 }
                 assert_eq!(total_width, 2304);
             }
+        }
+    }
+
+    /// Every expert's gate, up and down `suh` is its own load into its own row: gate / up at
+    /// `(copy * experts + expert) * hidden` of `gate_suh` / `up_suh`, down in its own rows of
+    /// `intermediate_rotations`. The A16 kernels read these rows per expert, so per-expert input
+    /// scales (FITQp routed down, and the research per-expert gate / up option, #797) load as
+    /// stored; only shared-rotation A8 prefill needs equal gate / up rows (checked at bind).
+    #[test]
+    fn every_expert_loads_its_own_suh_rows() {
+        let (hidden, experts) = (5120, 384);
+        for tiers in [&[4][..], &[3, 4]] {
+            let manifest = fixture(tiers);
+            // One copy of every suh per decoder tier (a uniform checkpoint keeps its empty adjacent tier).
+            let copies = manifest.decoder_tiers().len();
+            let plan = manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
+            let name = |index: usize| plan.buffers[index].name.as_str();
+            let mut down_rows = std::collections::BTreeSet::new();
+            for expert in 0..experts {
+                for (projection, buffer) in [("w1", "gate_suh"), ("w3", "up_suh"), ("w2", "intermediate_rotations")] {
+                    let tensor = format!("layers.0.ffn.experts.{expert}.{projection}.suh");
+                    let load = plan.loads.iter().find(|load| load.tensor == tensor).unwrap_or_else(|| panic!("{tensor}"));
+                    assert_eq!(load.destinations.len(), copies, "{tensor}");
+                    for (copy, &(index, offset)) in load.destinations.iter().enumerate() {
+                        assert_eq!(name(index), buffer, "{tensor}");
+                        if projection == "w2" {
+                            assert!(down_rows.insert(offset), "{tensor} shares a down suh row");
+                        } else {
+                            assert_eq!((load.bytes, offset), (hidden * 2, (copy * experts + expert) * hidden * 2), "{tensor}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(down_rows.len(), experts * copies);
         }
     }
 
@@ -1302,6 +1355,55 @@ pub(super) mod tests {
         for projection in manifest.projections.values_mut() { projection.codebook = crate::Exl3Codebook::Fitq; }
         manifest.decoder_tiers = crate::families::deepseek_v41::v41_exl3::decoder_family(&manifest.projections).unwrap();
         manifest
+    }
+
+    /// #802: in a layer whose experts mix a Q code's K2 and K3 tiles, every projection's row scales land
+    /// behind the unit `codes.json` gives the code id of its own tiles (their `.fitq` marker), whatever
+    /// the order of the file. Two codes' units exchanged in the file exchange the headers.
+    #[test]
+    fn fitq_q_tiers_take_the_unit_of_their_own_code() -> Result<()> {
+        use crate::formats::exl3_storage::fitq_q_unit_factors;
+        let (hidden, intermediate, experts) = (4096, 2048, 8);
+        let entry = |id: usize, unit: f64| { // the K2 code, or K3 with its delta
+            let (v, k) = (id / 10 % 10, id % 10);
+            let delta = match (v, k) { (2, 3) => 6, (3, 3) => 8, _ => 0 };
+            serde_json::json!({"name": format!("fitq_q{v}k{k}"), "code_id": id, "value": format!("q{v}"), "K": k,
+                "delta": delta, "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
+        };
+        for pair in [[1032, 1033], [1022, 1023]] {
+            let mut headers = Vec::new();
+            for (units, reversed) in [([0.5, 0.25], false), ([0.5, 0.25], true), ([0.25, 0.5], false)] {
+                let mut codes = vec![entry(pair[0], units[0]), entry(pair[1], units[1])];
+                if reversed { codes.reverse(); }
+                let mut manifest = fitq_fixture(&pair, hidden, intermediate, experts);
+                assert_eq!(manifest.decoder_tiers(), &pair);
+                manifest.fitq_q_units = fitq_q_unit_factors("codes.json",
+                    &serde_json::to_vec(&serde_json::json!({"codes": codes}))?)?;
+                for (world, rank) in [(1, 0), (2, 0), (2, 1)] {
+                    let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?;
+                    assert!(plan.projection_counts.iter().all(|counts| counts.iter().all(|&n| n > 0)), "both tiers hold experts");
+                    let mut seen = std::collections::BTreeSet::new();
+                    for loads in plan.loads.chunks_exact(4) {
+                        let marker = plan.trellis_marker(&loads[0])?.unwrap().1 as usize;
+                        let unit = units[pair.iter().position(|&code| code == marker).unwrap()] as f32;
+                        let (buffer, offset) = loads[3].destinations[0];
+                        let buffer = &plan.buffers[buffer];
+                        assert_eq!(buffer.initial_words, [0, 0, 0, (unit * 0.5).to_bits() as i32], "{}", loads[3].tensor);
+                        assert!(offset >= 16 && offset + loads[3].bytes <= buffer.bytes, "{}", loads[3].tensor);
+                        seen.insert((marker, buffer.name.clone()));
+                    }
+                    assert_eq!(seen.len(), 4, "two planes of two codes");
+                    if world == 1 {
+                        headers.push(plan.buffers.iter().filter(|b| b.name.ends_with("_srow"))
+                            .map(|b| b.initial_words[3]).collect::<Vec<_>>());
+                    }
+                }
+            }
+            assert_eq!(headers[0], headers[1], "entries are found by code, not by position");
+            assert_eq!(headers[2], [headers[0][2], headers[0][3], headers[0][0], headers[0][1]]);
+            assert_ne!(headers[0], headers[2]);
+        }
+        Ok(())
     }
 
     /// FITQ adds one `fitq_srow` load per projection and one F16 row-scale

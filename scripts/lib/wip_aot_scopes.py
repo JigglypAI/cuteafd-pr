@@ -642,15 +642,40 @@ def qwen4_moe_exl3_bits(values):
     return bits
 
 
+def qwen4_moe_fitq_q(values):
+    """The FITQ Q value function (3 or 2) a Qwen4 MoE MC checkpoint's routed experts store, from the
+    storage codes in its quantize_config.json (FITQp writes fitq_q3k2 / fitq_q3k3 at K2 / K3, the
+    Q2 codebook fitq_q2k2 / fitq_q2k3), or None (SyAv codes). The width alone cannot tell Q from SyAv,
+    so a local snapshot must hold its storage map; without one only a recorded release is accepted."""
+    snapshot = checkpoint_snapshot(values, default_model='')
+    path = snapshot / 'quantize_config.json' if snapshot is not None else None
+    if path is None or not path.is_file():
+        if snapshot is not None and (snapshot / 'config.json').is_file():
+            raise ValueError(f'cannot tell the FITQ K2/K3 code of {snapshot}: quantize_config.json is missing; '
+                             "download the checkpoint's metadata")
+        return None
+    storage = json.loads(path.read_text()).get('tensor_storage') or {}
+    codes = {entry.get('codebook') for name, entry in storage.items()
+             if '.mlp.experts.' in name and not name.startswith('mtp.') and isinstance(entry, dict)}
+    if not any(isinstance(code, str) and code.startswith('fitq_q') for code in codes):
+        return None
+    for value in (3, 2):
+        if codes <= {f'fitq_q{value}k2', f'fitq_q{value}k3'}:
+            return value
+    raise ValueError('Qwen4 MoE MC routed experts must all store one FITQ Q pair (fitq_q3k2 / fitq_q3k3 or '
+                     f'fitq_q2k2 / fitq_q2k3), not {sorted(map(str, codes))}')
+
+
 def qwen4_moe_exl3_package(values, suffix):
     """The exl3-qwen4moe package of a Qwen4 MoE MC checkpoint: K4 on the two-tier K4/K5
-    MCG or MUL1 package or FITQ t4/t6 (#610); K2 MCG or MUL1 on the K2/K3 package, and FITQ
-    SyAv K2 or K3 on the t2/t3 one (#619). MCG/MUL1 K3 has no package."""
+    MCG or MUL1 package or FITQ t4/t6 (#610); K2 or K3 MCG or MUL1 on the K2/K3 package, FITQ
+    SyAv K2 or K3 on the t2/t3 one (#619), and the FITQ Q codes on their Q pair (#796:
+    k23q3 for FITQp, k23q2 for the Q2 codebook)."""
     bits = qwen4_moe_exl3_bits(values)
     if bits == 4:
         return 'qwen4moe:exl3-k46-fitq' if suffix == '-fitq' else 'qwen4moe:exl3-k45' + suffix
-    if bits == 3 and suffix != '-fitq':
-        raise ValueError('Qwen4 MoE MC K3 routed experts ship for FITQ only (qwen4moe:exl3-k23-fitq)')
+    if suffix == '-fitq' and (value := qwen4_moe_fitq_q(values)) is not None:
+        return f'qwen4moe:exl3-k23q{value}-fitq'
     return 'qwen4moe:exl3-k23' + suffix
 
 

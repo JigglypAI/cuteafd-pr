@@ -255,6 +255,9 @@ pub struct V41Exl3Manifest {
     pub storage: Exl3StorageSource,
     /// Explicit LayerRotation contract, bound only by Ling catalog admission.
     pub(crate) ling3: Option<crate::families::ling3::Ling3Config>,
+    /// FP32 bits of `fp32(unit) / 2` of each FITQ Q decoder tier (by width key), from the
+    /// package's `codes.json`: the header word in front of the tier's row-scale tables.
+    pub(crate) fitq_q_units: BTreeMap<usize, u32>,
     pub(crate) resident_bytes: super::v41_exl3_residency::ResidentBytesCache,
 }
 
@@ -280,23 +283,29 @@ pub(crate) fn decoder_family(
 ) -> Result<Vec<usize>> {
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
     // FITQ routed programs decode one trellis family: the split t4/t6 pair, the SyAv
-    // t2/t3 pair (#619) or the SyAv t2p5/t3 pair (#631), a uniform checkpoint keeping the
-    // other tier empty. The t2p5 pair is ordered t2p5 then t3 (its width key 25 sorts last).
+    // t2/t3 pair (#619), the SyAv t2p5/t3 pair (#631) or a Q pair (Q3 or Q2 at K2/K3, #796),
+    // a uniform checkpoint keeping the other tier empty. The t2p5 pair is ordered t2p5 then t3
+    // (its width key 25 sorts last).
     if fitq_projections(projections) {
-        use crate::formats::exl3_storage::{tier_tag, FITQ_SPLIT_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SYAV_TIERS, FITQ_T2P5};
+        use crate::formats::exl3_storage::{fitq_q, tier_tag, FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_SPLIT_TIERS,
+            FITQ_SYAV_T2P5_TIERS, FITQ_SYAV_TIERS, FITQ_T2P5};
         ensure!(!bits.is_empty(), "EXL3 FITQ routed experts have no projections");
         let widths = format!("K{{{}}}", bits.iter().map(|&b| tier_tag(&[b])).collect::<Vec<_>>().join(", "));
-        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SPLIT_TIERS].into_iter()
-            .find(|tiers| bits.iter().all(|b| tiers.contains(b))) {
+        if let Some(tiers) = [FITQ_SYAV_TIERS, FITQ_SYAV_T2P5_TIERS, FITQ_SPLIT_TIERS, FITQ_Q3_TIERS, FITQ_Q2_TIERS]
+            .into_iter().find(|tiers| bits.iter().all(|b| tiers.contains(b))) {
             return Ok(tiers.to_vec());
         }
+        ensure!(!bits.iter().any(|&b| fitq_q(b)),
+            "unsupported: EXL3 FITQ routed experts at {widths}: a FITQ Q routed package decodes one Q pair \
+             (q3k2/q3k3 or q2k2/q2k3), with no other code");
         ensure!(!(bits.contains(&2) && bits.contains(&FITQ_T2P5)),
             "unsupported: EXL3 FITQ routed experts at {widths} mix t2 and t2p5; a FITQ SyAv routed package \
              decodes t2/t3 or t2p5/t3");
         ensure!(!bits.iter().all(|b| matches!(*b, 2 | FITQ_T2P5 | 3 | 4 | 6)),
             "unsupported: EXL3 FITQ routed experts at {widths} mix SyAv (t2/t2p5/t3) and split (t4/t6) widths; \
              a FITQ routed package decodes one family");
-        anyhow::bail!("unsupported: EXL3 FITQ routed experts at {widths} (FITQ expert tiers are t2/t3, t2p5/t3 or t4/t6)");
+        anyhow::bail!("unsupported: EXL3 FITQ routed experts at {widths} (FITQ expert tiers are t2/t3, t2p5/t3, t4/t6, \
+            q3k2/q3k3 or q2k2/q2k3)");
     }
     ensure!(
         !bits.is_empty() && bits.iter().all(|b| (2..=6).contains(b)),
@@ -318,9 +327,10 @@ fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
     projections.values().any(|p| p.codebook == crate::formats::exl3_storage::Exl3Codebook::Fitq)
 }
 
-/// The checkpoint's decoder tiers, or `preferred` (the tier pair the
-/// family's packages ship) when it covers every projection's bits. FITQ
-/// always resolves its own t2/t3 or t4/t6 pair.
+/// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
+/// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
+/// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
+/// uniform K3 on k23 and a uniform K5 on k45. FITQ always resolves its own pair.
 pub(crate) fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
@@ -329,11 +339,12 @@ pub(crate) fn decoder_family_preferring(
     if fitq_projections(projections) {
         return Ok(family);
     }
-    let covered = preferred.len() == 2
-        && preferred[0] + 1 == preferred[1]
-        && preferred.iter().all(|bits| (2..=6).contains(bits))
-        && projections.values().all(|p| preferred.contains(&p.bits));
-    Ok(if covered { preferred.to_vec() } else { family })
+    let covering = preferred.chunks_exact(2).find(|pair| {
+        pair[0] + 1 == pair[1]
+            && pair.iter().all(|bits| (2..=6).contains(bits))
+            && projections.values().all(|p| pair.contains(&p.bits))
+    });
+    Ok(covering.map_or(family, <[usize]>::to_vec))
 }
 
 pub(crate) fn read_json(path: &Path, limit: u64) -> Result<Value> {
@@ -452,12 +463,12 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     let snapshot = view.snapshot();
     let config = view.config()?;
     let headers = headers.into_iter().collect::<Vec<_>>();
-    let derived = derive_storage_map(headers.iter().copied())?;
+    let mut derived = derive_storage_map(headers.iter().copied())?;
     // MTP starts after every target layer, which can exceed the routed bound
     // (Step-5's last target layer is dense).
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
-    let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers, routed_only)?;
+    let source = check_storage_maps_view(view, &config, &mut derived, target_layers, &headers, routed_only)?;
     let compact = &config["quantization_config"];
     crate::formats::exl3_contract::check_native_quantization_config(compact)?;
     if crate::families::ling3::Ling3Config::detect(&config) {
@@ -473,7 +484,8 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     } else {
         TierScope::Routed
     };
-    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
+    let mut manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
+    manifest.fitq_q_units = fitq_q_units(view, &manifest.decoder_tiers)?;
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = crate::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
@@ -491,7 +503,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
 /// copy), an exllamav3 `quantization_config.json`, or none (the compact
 /// `config.json` block alone).
 fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, config: &Value,
-    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool)
+    derived: &mut Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool)
     -> Result<Exl3StorageSource> {
     let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
     use sha2::{Digest, Sha256};
@@ -520,6 +532,10 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
             crate::formats::exl3_storage::parse_storage_metadata(path, bytes, Some(derived))?
         };
         normalize_legacy_names(&mut manifest);
+        // The map names the FITQ Q codes the headers derive as t2 / t3 widths.
+        crate::formats::exl3_storage::adopt_declared_codes(derived, &manifest)
+            .with_context(|| format!("checking {file}"))?;
+        let derived = &*derived;
         let flavor = if manifest.get("checkpoint_format").is_some() {
             if routed_only {
                 crate::formats::exl3_contract::check_routed_gptqmodel_manifest(compact, &manifest, derived, backbone_layers)
@@ -664,9 +680,10 @@ fn build_deepseek_v4_manifest(
                         module.codebook.marker()
                     );
                     ensure!(
-                        (2..=6).contains(&module.bits) || module.bits == crate::formats::exl3_storage::FITQ_T2P5,
-                        "projection {name} is K{}; the expert kernels run K2..K6 (and FITQ t2p5)",
-                        module.bits
+                        (2..=6).contains(&module.bits) || module.bits == crate::formats::exl3_storage::FITQ_T2P5
+                            || crate::formats::exl3_storage::fitq_q(module.bits),
+                        "projection {name} is K{}; the expert kernels run K2..K6 (and FITQ t2p5 and Q codes)",
+                        crate::formats::exl3_storage::bits_tag(module.bits)
                     );
                     ensure!(
                         input % 128 == 0 && output % 128 == 0,
@@ -707,8 +724,30 @@ fn build_deepseek_v4_manifest(
         projections,
         storage,
         ling3: None,
+        fitq_q_units: BTreeMap::new(),
         resident_bytes: Default::default(),
     })
+}
+
+/// The `fp32(unit) / 2` header word of every FITQ Q decoder tier, from the package's own
+/// `codes.json` (#802): the unit is data of the encoded weights, so a Q package without it, or
+/// without an entry for one of its Q tiers, is refused. Never a built-in default.
+fn fitq_q_units(view: &crate::plan::checkpoint::CheckpointView, tiers: &[usize]) -> Result<BTreeMap<usize, u32>> {
+    use crate::formats::exl3_storage::{bits_tag, fitq_q, fitq_q_unit_factors, FITQ_CODES_JSON};
+    let q_tiers = tiers.iter().copied().filter(|&bits| fitq_q(bits)).collect::<Vec<_>>();
+    if q_tiers.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let path = view.snapshot().join(FITQ_CODES_JSON);
+    let bytes = view.fitq_codes().with_context(|| format!(
+        "the routed experts store FITQ Q codes, whose units are data of the package: {} is missing",
+        path.display()))?;
+    let factors = fitq_q_unit_factors(&path.display().to_string(), bytes)?;
+    q_tiers.into_iter().map(|bits| {
+        let factor = factors.get(&bits).copied().with_context(|| format!(
+            "{} has no unit for fitq_{}, a decoder tier of the routed experts", path.display(), bits_tag(bits)))?;
+        Ok((bits, factor))
+    }).collect()
 }
 
 #[cfg(test)]

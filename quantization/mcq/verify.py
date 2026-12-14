@@ -39,8 +39,8 @@ import torch
 from . import calibrate, encode, journal as journaling, plain
 from .fork import REPOSITORY, fork_module
 from .journal import tensor_bytes
-from .writer import (MANIFEST, adapter_extras, adapter_stored, file_layout, package as mc_package, packed_kind,
-                     packed_specs, required_features, storage_entry)
+from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, package as mc_package,
+                     packed_kind, packed_specs, required_features, storage_entry)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20
@@ -268,6 +268,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
+        _fitq_codes(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
         for unit in plan.units:
             extras.update(adapter_extras(adapter)(unit))
@@ -292,6 +293,15 @@ def _planned_files(output, plan, reader):
         if (output / filename).stat().st_size != plan.sizes[filename] \
                 or _pread(reader.fd(filename), 0, len(header)) != header:
             raise ValueError(f"{filename} differs from its planned header or length")
+
+
+def _fitq_codes(output, plan, codebook):
+    """A package that stores FITQ Q codes carries the encoding codebook's units, and no other package does."""
+    expected = fitq_codes(codebook, plan.modules.values()).get(FITQ_CODES)
+    path = output / FITQ_CODES
+    if (path.read_bytes() if path.is_file() else None) != expected:
+        raise ValueError(f"{FITQ_CODES} differs from the encoding codebook's Q codes" if expected
+                         else f"{FITQ_CODES} in a package without FITQ Q codes")
 
 
 def _markers(plan, codebook, reader):
@@ -335,6 +345,7 @@ def plain_package(adapter, plan, codebook, output):
     try:
         _planned_files(output, plan, reader)
         _markers(plan, codebook, reader)
+        _fitq_codes(output, plan, codebook)
     finally:
         reader.close()
     return dict(kind="plain", layout=layout, discovered=discovered.summary(), modules=len(plan.modules),
@@ -355,19 +366,24 @@ class FitqReference:
     """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale."""
     dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-engine-reference-exact"
 
-    def __init__(self):
-        self.oracle = _reference_module("fitq_trellis.py")
+    def __init__(self, codebook):
+        self.oracle, self.code = _reference_module("fitq_trellis.py"), codebook.code
+        # A Q code's unit is data of the package: the codebook that encoded it, never the oracle's own default (#802).
+        for code in getattr(codebook, "codes", {}).values():
+            if getattr(code, "value", None) in ("q2", "q3"):
+                self.oracle.UNIT_BITS[code.name] = code.unit_bits
 
     def decode_tiles(self, data, bits):
-        code = next(name for name, width in self.oracle.BITS.items() if width == bits)
+        # The codebook's code at this width, by name: 32- and 48-int16 tiles are shared by several codes.
+        code = self.code(bits)
         codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
         return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
 
 
 def engine_reference(codebook):
     """The engine's independent decode oracle for the codebook (no kernel or quantizer imports)."""
-    if codebook.name == "fitq":
-        return FitqReference()
+    if codebook.marker_suffix == "fitq":
+        return FitqReference(codebook)
     return _reference_module("native_trellis.py").Reference(codebook.name)
 
 
@@ -379,9 +395,10 @@ def plugin_tiles(codebook, raw, bits, device):
     decode = getattr(codebook, "decode_tiles", None)
     if decode is not None:
         output = decode(packed, bits)
-    elif codebook.name == "fitq":
-        output = fork_module("exllamav3.modules.quant.exl3_lib.fitq").reconstruct_rotated(
-            packed, torch.ones(128, dtype=torch.float16, device=device))
+    elif codebook.marker_suffix == "fitq":
+        fitq = fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+        output = fitq.reconstruct_rotated(packed, torch.ones(128, dtype=torch.float16, device=device),
+                                          fitq.code_for_width(bits, codebook.codes))
     else:
         output = torch.empty((16, 128), dtype=torch.float16, device=device)
         fork_module("exllamav3.modules.quant.exl3_lib.quantize").ext.reconstruct(

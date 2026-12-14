@@ -40,8 +40,9 @@ class Codec(Protocol):
 
     def supports(self, bits: int) -> bool: ...
     def encode(self, weight: torch.Tensor, raw: dict, bits: int, device) -> tuple[dict[str, torch.Tensor], dict]: ...
-    def encode_many(self, items, bits: int, device) -> list[tuple[dict[str, torch.Tensor], dict]]:
-        """``encode`` of each ``(weight, raw)`` pair, in order and bit-identically."""
+    def encode_many(self, items, bits: int, device, *, input_scales=None) -> list[tuple[dict[str, torch.Tensor], dict]]:
+        """``encode`` of each ``(weight, raw)`` pair, in order and bit-identically. ``input_scales`` (only for a
+        codec that ``shares_input_scales``) is one input-scale vector every pair stores."""
     def reconstruct(self, packed: dict[str, torch.Tensor], shape, device) -> torch.Tensor: ...
 
 
@@ -77,13 +78,24 @@ class ForkCodec:
     Nothing here names a particular codebook: the marker, the code name for a
     width and any extra tensors come from the registry entry. With ``refit_scales`` (rounds of the fork's scale
     refit once the codes are fixed) every encode also returns the plain scales, so that one encode writes the package
-    with the refit and the one without it (``package_tensors``).
+    with the refit and the one without it (``package_tensors``). FITQ (FITQp) stores input-channel
+    scales: each core projection its own; a layer's routed experts share one gate / up vector
+    (``shares_input_scales``, ``expert_input_scales``: the shared FC1 rotation of A8 prefill),
+    and each expert's down projection takes its own. The refit changes only ``fitq_srow``, never ``suh``.
     """
 
-    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0):
+    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0, expert_fc1_scales="shared"):
         self.name, self.seed, self.sigma = name, seed, sigma
         self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
         self.codebook = fork.codebook(name)
+        fitq = self.codebook.marker_suffix == "fitq"
+        # Research only (#797): "per-expert" gives each routed expert's gate / up its own input scales,
+        # which shared-rotation A8 prefill cannot run (the engine refuses it at bind).
+        if expert_fc1_scales not in ("shared", "per-expert") or (expert_fc1_scales != "shared" and not fitq):
+            raise ValueError(f"codebook {name} takes expert_fc1_scales 'shared'"
+                             + (" or 'per-expert'" if fitq else "") + f", not {expert_fc1_scales!r}")
+        self.expert_fc1_scales = expert_fc1_scales
+        self.shares_input_scales = fitq and expert_fc1_scales == "shared"
 
     def supports(self, bits):
         return bool(self.codebook.supports(bits))
@@ -94,12 +106,18 @@ class ForkCodec:
             **self.options)
         return packed, self._record(metrics, evidence, bits)
 
-    def encode_many(self, items, bits, device):
+    def encode_many(self, items, bits, device, *, input_scales=None):
         """The fork's ``quantize_projections``: bit-identical to ``encode`` in order; a codebook with a
-        batched quantizer runs each chunk of same-shape projections in lockstep."""
+        batched quantizer runs each chunk of same-shape projections in lockstep. ``input_scales``: the
+        stage's shared vector (``expert_input_scales``), for a codec that ``shares_input_scales``."""
+        extra = {}
+        if input_scales is not None:
+            if not self.shares_input_scales:
+                raise ValueError(f"codebook {self.name} stores no input scales")
+            extra["fitq_input_scales"] = input_scales
         results = fork.fork_module("utils.glm5_core").quantize_projections(
             items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-            max_batch=EXPERT_BATCH, **self.options)
+            max_batch=EXPERT_BATCH, **self.options, **extra)
         return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
 
     def _record(self, metrics, evidence, bits):
@@ -118,6 +136,28 @@ class ForkCodec:
             valid.logical_and_(torch.isfinite(chunk).all())
         torch._assert_async(valid, f"nonfinite serialized {self.name} reconstruction")
         return restored
+
+
+# The expert stages whose input-scale vector a layer's routed experts share: the first (gate and up, fed the
+# layer's hidden rows, under A8 prefill's one shared FC1 rotation). Later stages (down) take each expert's own
+# scales, from its own weights (Ask #264).
+SHARED_SCALE_STAGES = (0,)
+
+
+def expert_input_scales(weights_by_stage):
+    """One input-scale vector per shared stage (``SHARED_SCALE_STAGES``) for a layer's routed experts: the RMS of
+    each input channel over every expert's projections of the stage, through the fork's definition.
+    ``weights_by_stage`` yields ``(stage, native [out, in] weight)`` pairs in a fixed order (expert, then part);
+    the weights may be streamed, one group of experts at a time. Returns ``{stage: fp32 [in]}``."""
+    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+    energy, columns = {}, {}
+    for stage, weight in weights_by_stage:
+        if stage not in SHARED_SCALE_STAGES:
+            raise ValueError(f"expert stage {stage} takes each expert's own input scales, not a shared vector")
+        part = fitq.input_channel_energy(weight.T)
+        energy[stage] = part if stage not in energy else energy[stage] + part
+        columns[stage] = columns.get(stage, 0) + int(weight.shape[0])
+    return {stage: fitq.input_scales_from_energy(energy[stage], columns[stage]) for stage in sorted(energy)}
 
 
 @dataclass
@@ -398,10 +438,11 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
 
 
 @torch.inference_mode()
-def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None):
+def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None, input_scales=None):
     """Encode one stage of a group for every target, one ``encode_many`` call per target, so same-shape
     projections reach the fork together. Fills ``fitted`` and empties ``raws``. Returns False once
-    ``stop`` is set (checked before each target and after the last)."""
+    ``stop`` is set (checked before each target and after the last). ``input_scales`` is the stage's
+    shared vector, given to every target that ``shares_input_scales``."""
     jobs = [(expert, part) for expert in experts for part in parts]
     try:
         for target in targets:
@@ -410,8 +451,9 @@ def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, 
             bits = spec.bits if target.bits is None else target.bits
             if not target.codec.supports(bits):
                 raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
+            shared = input_scales is not None and getattr(target.codec, "shares_input_scales", False)
             encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in jobs],
-                                               bits, device)
+                                               bits, device, **({"input_scales": input_scales} if shared else {}))
             if len(encoded) != len(jobs):
                 raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(jobs)}")
             for (expert, part), (packed, record) in zip(jobs, encoded):
@@ -431,7 +473,8 @@ def _witness(math, raws, parts, fitted):
 
 
 @torch.inference_mode()
-def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False, stop=None):
+def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, workspace, witness=False, stop=None,
+              input_scales=None):
     """Encode a group of experts from their selected observations, for every target, stage by stage.
 
     ``weights`` maps each expert to its source weights by part; ``codecs`` are codecs or
@@ -441,7 +484,8 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
     for the widest stage input. Returns, in expert order,
     ``[(expert, (packed by target and part, metrics by target and part, Hessian witnesses))]``,
     or None once ``stop`` is set (checked on entry, between experts, stages and targets, and before
-    returning).
+    returning). ``input_scales`` maps a shared stage to the layer's vector (``expert_input_scales``); other
+    stages (down) take each expert's own scales.
     """
     if _stopped(stop):
         return None
@@ -455,7 +499,8 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
         if witness:
             _witness(math, raws, parts, fitted)
         if not encode_stage(experts, weights, raws, parts, fitted, spec=spec, math=math, targets=targets,
-                            device=bank.inputs.device, stop=stop):
+                            device=bank.inputs.device, stop=stop,
+                            input_scales=None if input_scales is None else input_scales.get(stage)):
             return None
     return None if _stopped(stop) else [(expert, fitted[expert]) for expert in experts]
 
@@ -471,7 +516,7 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace):
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None, original=None):
+               witness=False, progress=None, stop=None, original=None, input_scales=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -481,7 +526,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
     the committer then replays the group's source experts into ``reducer``. With no codecs
     nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
-    cancels the pass: once it is set no group is dispatched, published or committed.
+    cancels the pass: once it is set no group is dispatched, published or committed. ``input_scales``
+    maps a shared stage to the layer's input-scale vector (``expert_input_scales``); down takes each expert's own.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -504,11 +550,12 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     pending = [None] * workers           # each slot's last queued encode: at most one in flight
     encodes = []
 
-    def encode(index, native, raws, parts, fitted, final, ready):
+    def encode(index, native, raws, parts, fitted, final, ready, stage):
         """A slot's encode thread: one stage of a group; the group is done after its last stage."""
         try:
             run = functools.partial(encode_stage, groups[index], native, raws, parts, fitted, spec=spec, math=math,
-                                    targets=targets, device=device, stop=stop)
+                                    targets=targets, device=device, stop=stop,
+                                    input_scales=None if input_scales is None else input_scales.get(stage))
             # On the device the encode runs on this thread's quant stream, after the capture's event.
             finished = _on_stream(device, ready, run) if device.type == "cuda" else run()
             if finished and final and not stop.is_set():
@@ -557,7 +604,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 if stop.is_set():
                     return
                 pending[slot] = run_on_slot(f"encode-{slot}", encode, index, native, raws, parts, fitted,
-                                            stage == len(spec.stages) - 1, ready)
+                                            stage == len(spec.stages) - 1, ready, stage)
                 encodes.append(pending[slot])
                 del raws
         except BaseException as error:

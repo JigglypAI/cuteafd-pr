@@ -415,6 +415,90 @@ def test_fitq_golden_decode_compares_the_fork_decode_with_the_engine_fitq_oracle
     assert not np.array_equal(verify.plugin_tiles(codebook, bytes(flipped), bits, "cpu")[0], expected[0])
 
 
+@pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3"), (2.5, "fitq_t2p5")])
+def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(bits, code):
+    """The FITQ Q codes share the t2 / t3 tile widths (#796): the engine oracle decodes the code
+    FITQp writes at that width (Q3), bit for bit with the pinned fork's decode, never the SyAv
+    code a width lookup would pick."""
+    import numpy as np
+    codebook = encode.fork.codebook("fitq")
+    reference = verify.engine_reference(codebook)
+    assert type(reference).__name__ == "FitqReference" and reference.code(bits) == code
+    raw = np.random.default_rng(int(10 * bits)).integers(0, 256, int(8 * 32 * bits), dtype=np.uint8).tobytes()
+    expected = reference.decode_tiles(raw, bits)
+    assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
+    actual = verify.plugin_tiles(codebook, raw, bits, "cpu")
+    assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    if isinstance(bits, int):
+        syav = reference.oracle.format_weight(
+            reference.oracle.tile_matrix(reference.oracle.decode_codes(raw, f"fitq_t{bits}")),
+            torch.ones((), dtype=torch.float32), f"fitq_t{bits}").numpy()
+        assert not np.array_equal(syav, expected)
+
+
+@pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3")])
+def test_fitq_golden_decode_uses_the_encoding_codebooks_unit(bits, code, monkeypatch):
+    """A Q code's unit is the codebook's (#802): the engine oracle takes it from there, whatever default it has."""
+    import dataclasses
+    import numpy as np
+    codebook = encode.fork.codebook("fitq")
+    assert codebook.code(bits) == code
+    raw = np.random.default_rng(bits).integers(0, 256, 8 * 32 * bits, dtype=np.uint8).tobytes()
+    shipped = verify.engine_reference(codebook).decode_tiles(raw, bits)
+    table = dict(codebook.codes)
+    table[bits] = dataclasses.replace(table[bits], unit=0.25)
+    monkeypatch.setattr(codebook, "codes", table, raising=False)
+    changed = verify.engine_reference(codebook).decode_tiles(raw, bits)
+    assert not np.array_equal(changed, shipped)
+    assert np.array_equal(changed.view(np.uint32), verify.plugin_tiles(codebook, raw, bits, "cpu").view(np.uint32))
+
+
+def test_a_package_with_fitq_q_codes_carries_the_codebooks_units(snapshot, tmp_path):
+    """``codes.json`` (#802): K2 and K3 packages list both Q codes of the encoding codebook with its own units, other
+    packages have none, the writer emits it and verification compares it."""
+    import numpy as np
+    codebook = encode.fork.codebook("fitq")
+    modules = lambda *widths: [SimpleNamespace(bits=tuple(widths))]
+    files = writer.fitq_codes(codebook, modules(2))
+    assert files == writer.fitq_codes(codebook, modules(3)) and list(files) == [writer.FITQ_CODES] == ["codes.json"]
+    rows = json.loads(files["codes.json"])["codes"]
+    assert [(row["name"], row["code_id"], row["value"], row["K"], row["delta"], row["centre"]) for row in rows] == [
+        ("fitq_q3k2", 1032, "q3", 2, 0, 22.5), ("fitq_q3k3", 1033, "q3", 3, 8, 26.5)]
+    assert [np.float32(row["unit"]).view(np.uint32).item() for row in rows] == [
+        codebook.codes[2].unit_bits, codebook.codes[3].unit_bits] == [0x3E080380, 0x3DF515B1]
+    # The SparkInfer oracle's codes.json describes the codes with the same fields and values.
+    oracle = verify._reference_module("fitq_trellis.py").q_codes_json()["codes"]
+    assert rows == [row for row in oracle if row["name"] in ("fitq_q3k2", "fitq_q3k3")]
+    for other, widths in ((codebook, (4,)), (codebook, (2.5,)), (codebook, (8, 6)), (tiny.Codebook("mul1"), (2,))):
+        assert writer.fitq_codes(other, modules(*widths)) == {}
+    # The writer adds it to the package metadata; verification refuses a changed, missing or stray file.
+    adapter, _ = adapter_and_plan(snapshot)
+    book = Fitq("fitq")
+    book.codes = {4: codebook.codes[2], 6: codebook.codes[6], 8: codebook.codes[8]}      # the tiny plan's K4 stands in
+    with pytest.raises(ValueError, match=r"fitq_q3 codes only at K\[2\]"):      # one width of the pair has no unit
+        writer.fitq_codes(book, modules(4))
+    assert writer.fitq_codes(book, modules(8, 6)) == {}
+    book.codes[3] = codebook.codes[3]
+    plan = writer.Plan(adapter, book)
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test=1), journal_files(plan, "fitq"))
+    sink = writer.Writer(journal, plan, adapter, book, directory="fitq", provenance={})
+    journal.close()
+    stored = sink._metadata["codes.json"]
+    assert [row["name"] for row in json.loads(stored)["codes"]] == ["fitq_q3k2", "fitq_q3k3"]
+    path = tmp_path / "codes.json"
+    path.write_bytes(stored)
+    verify._fitq_codes(tmp_path, plan, book)
+    path.write_bytes(stored.replace(b"0.13", b"0.12"))
+    with pytest.raises(ValueError, match="differs from the encoding codebook"):
+        verify._fitq_codes(tmp_path, plan, book)
+    with pytest.raises(ValueError, match="without FITQ Q codes"):
+        verify._fitq_codes(tmp_path, plan, Fitq("fitq"))
+    path.unlink()
+    with pytest.raises(ValueError, match="differs from the encoding codebook"):
+        verify._fitq_codes(tmp_path, plan, book)
+    verify._fitq_codes(tmp_path, plan, Fitq("fitq"))
+
+
 def test_golden_decode_compares_in_the_reference_dtype(reference, snapshot):
     """A reference that declares FP32 values refuses a plugin that returns F16, even with equal values."""
     _, _, output, _ = reference
