@@ -114,8 +114,8 @@ impl std::fmt::Display for PhaseWire {
     }
 }
 
-/// The one resolution of `(format, transform)` per phase (RFC #573 §1a, contract C1). Score
-/// steps take the prefill wire; decode and MtpVerify take the decode wire. Admission, stride,
+/// The one resolution of `(format, transform)` per phase (RFC #573 §1a, contract C1). Prefill
+/// units take the prefill wire; decode, MtpVerify and scored decode steps the decode wire. Admission, stride,
 /// the request flag, the worker check, the writer and the inverse all read this value and
 /// never the raw keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
