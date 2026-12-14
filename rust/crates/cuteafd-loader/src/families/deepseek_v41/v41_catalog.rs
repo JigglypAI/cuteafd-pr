@@ -2472,7 +2472,7 @@ mod tests {
                         bits: 4, input_features: 128, output_features: 128 })
                 }).collect(), decoder_tiers: vec![4],
                 storage: crate::formats::exl3_storage::Exl3StorageSource::Headers,
-                ling3: None,
+                ling3: None, fitq_q_units: Default::default(),
                 resident_bytes: Default::default(),
             }), nvfp4: None, fp8: None,
         };

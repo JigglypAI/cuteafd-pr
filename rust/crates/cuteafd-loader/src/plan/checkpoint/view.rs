@@ -30,6 +30,8 @@ pub struct CheckpointView {
     engram_fp8: Option<Arc<EngramFp8>>,
     exl3_codebook: Option<Exl3CodebookDeclaration>,
     reply_ref: Option<Arc<ReplyRef>>,
+    /// The package's FITQ `codes.json` (the units of its Q codes), bound into the fingerprint.
+    fitq_codes: Option<Arc<Vec<u8>>>,
     pub(super) classification_headers: Arc<Vec<super::CheckpointTensor>>,
 }
 
@@ -277,13 +279,20 @@ impl CheckpointView {
             ensure!(mc.is_none(), "MC view requires selected index {index_name}");
             None
         };
+        // A package's FITQ Q code units live in its codes.json; every view shares it.
+        let codes_path = snapshot.join(crate::formats::exl3_storage::FITQ_CODES_JSON);
+        let fitq_codes = if codes_path.is_file() {
+            let bytes = metadata_bytes(&codes_path)?;
+            bind(crate::formats::exl3_storage::FITQ_CODES_JSON, &bytes);
+            Some(Arc::new(bytes))
+        } else { None };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
         let reply_ref = mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new);
         Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
-            reply_ref, metadata_digests, classification_headers: Arc::default() })
+            reply_ref, metadata_digests, fitq_codes, classification_headers: Arc::default() })
     }
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
@@ -362,6 +371,8 @@ impl CheckpointView {
     pub fn mode(&self) -> CoreView { self.mode }
     pub fn original_core_dtype(&self) -> Option<&str> { self.original_core_dtype.as_deref() }
     pub fn is_mc(&self) -> bool { self.metadata_digests.contains_key(MC_MANIFEST) }
+    /// The bytes of the package's FITQ `codes.json`, when it has one.
+    pub fn fitq_codes(&self) -> Option<&[u8]> { self.fitq_codes.as_deref().map(Vec::as_slice) }
     /// The core view this checkpoint serves, when it declares views at all (an MC checkpoint
     /// with `cuteafd-mc.json`). A plain checkpoint has only its own core: `None`, not
     /// `original`, so nothing downstream labels it with a view it cannot switch.
@@ -439,6 +450,7 @@ mod tests {
             engram_fp8: None,
             exl3_codebook: None,
             reply_ref: None,
+            fitq_codes: None,
             classification_headers: Arc::default(),
         };
         let lock = view.dense_checksums.clone();

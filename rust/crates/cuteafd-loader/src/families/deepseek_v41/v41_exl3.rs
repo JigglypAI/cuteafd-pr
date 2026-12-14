@@ -255,6 +255,9 @@ pub struct V41Exl3Manifest {
     pub storage: Exl3StorageSource,
     /// Explicit LayerRotation contract, bound only by Ling catalog admission.
     pub(crate) ling3: Option<crate::families::ling3::Ling3Config>,
+    /// FP32 bits of `fp32(unit) / 2` of each FITQ Q decoder tier (by width key), from the
+    /// package's `codes.json`: the header word in front of the tier's row-scale tables.
+    pub(crate) fitq_q_units: BTreeMap<usize, u32>,
     pub(crate) resident_bytes: super::v41_exl3_residency::ResidentBytesCache,
 }
 
@@ -481,7 +484,8 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     } else {
         TierScope::Routed
     };
-    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
+    let mut manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
+    manifest.fitq_q_units = fitq_q_units(view, &manifest.decoder_tiers)?;
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = crate::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
@@ -720,8 +724,30 @@ fn build_deepseek_v4_manifest(
         projections,
         storage,
         ling3: None,
+        fitq_q_units: BTreeMap::new(),
         resident_bytes: Default::default(),
     })
+}
+
+/// The `fp32(unit) / 2` header word of every FITQ Q decoder tier, from the package's own
+/// `codes.json` (#802): the unit is data of the encoded weights, so a Q package without it, or
+/// without an entry for one of its Q tiers, is refused. Never a built-in default.
+fn fitq_q_units(view: &crate::plan::checkpoint::CheckpointView, tiers: &[usize]) -> Result<BTreeMap<usize, u32>> {
+    use crate::formats::exl3_storage::{bits_tag, fitq_q, fitq_q_unit_factors, FITQ_CODES_JSON};
+    let q_tiers = tiers.iter().copied().filter(|&bits| fitq_q(bits)).collect::<Vec<_>>();
+    if q_tiers.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let path = view.snapshot().join(FITQ_CODES_JSON);
+    let bytes = view.fitq_codes().with_context(|| format!(
+        "the routed experts store FITQ Q codes, whose units are data of the package: {} is missing",
+        path.display()))?;
+    let factors = fitq_q_unit_factors(&path.display().to_string(), bytes)?;
+    q_tiers.into_iter().map(|bits| {
+        let factor = factors.get(&bits).copied().with_context(|| format!(
+            "{} has no unit for fitq_{}, a decoder tier of the routed experts", path.display(), bits_tag(bits)))?;
+        Ok((bits, factor))
+    }).collect()
 }
 
 #[cfg(test)]

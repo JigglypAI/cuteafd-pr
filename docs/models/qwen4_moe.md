@@ -250,7 +250,12 @@ and the Q2 codes `fitq_q2k2` / `fitq_q2k3` are written only for experiments (the
 16 x K int16, the t2 / t3 width, so the headers cannot tell a Q module from a SyAv one: the
 storage map names the code, the loader takes the module's width key from it (its `.fitq`
 marker value, 1000 + 10v + K: 1032 / 1033, 1022 / 1023), and a Q name on another width,
-codebook or outside the routed experts is refused. K2 and K3 Q experts resolve the decoder
+codebook or outside the routed experts is refused. A Q code's step (`unit`) is data of the
+package, in `codes.json` at its root: `{"codes": [{"name", "code_id", "value", "K", "delta",
+"centre", "unit"}, ...]}`, one entry for each code of the K2/K3 pair, written by MCQ from the
+codebook that encoded the weights. The loader writes `fp32(unit) / 2` into the 16-byte header in
+front of each Q tier's row scales, where the kernels read it, and refuses a Q package whose file,
+entry or unit is missing or invalid (#802). K2 and K3 Q experts resolve the decoder
 tiers [1032, 1033] (package `exl3-qwen4moe-k23q3-fitq`) or [1022, 1023]
 (`exl3-qwen4moe-k23q2-fitq`); Q beside any other code, or Q2 beside Q3, is refused. The Q
 packages run the cooperative kernel only (like t2p5: no warp-specialized prefill, A8 siblings

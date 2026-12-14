@@ -269,6 +269,60 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
 }
 
 /// The routed packages the plan names, per stored expert width and codebook.
+/// #802: a Q package's units are data of the package. Each Q tier's row-scale tables open with a
+/// 16-byte header whose last word is `fp32(unit) / 2` from its `codes.json`, the rows follow it, and
+/// the empty tier of a uniform package keeps its header too. No file, no entry for a tier, or a bad
+/// entry refuses the checkpoint: there is no built-in unit.
+#[test]
+fn mc_fitq_q_units_come_from_the_packages_codes_json() -> anyhow::Result<()> {
+    use crate::formats::exl3_storage::FITQ_CODES_JSON;
+    let dir = snapshot("fitq", FITQ_Q3K2);
+    let read = || crate::read_expert_catalog_view(&CheckpointView::select(dir.path(), CoreView::Original)?);
+    let fingerprint = || CheckpointView::select(dir.path(), CoreView::Original).unwrap().fingerprint().to_owned();
+    let mut seen = std::collections::BTreeSet::new();
+    for (k2, k3) in [(0.1328258514404297, 0.11967027932405472), (0.1265008151531219, 0.11967027932405472), (0.3, 7.0)] {
+        testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, k2), (FITQ_Q3K3, k3)]);
+        assert!(seen.insert(fingerprint()), "codes.json is part of the view's identity");
+        let catalog = read()?;
+        let exl3 = catalog.exl3().expect("EXL3 routed catalog");
+        let plan = exl3.residency(crate::V41Exl3Layer::Backbone(0), 1, 0)?;
+        assert_eq!(plan.tiers, FITQ_Q3_TIERS);
+        assert_eq!(plan.projection_counts, [[256; 3], [0; 3]]);
+        for (tier, unit) in [(0, k2), (1, k3)] {
+            for (plane, rows) in [("w13", 512 * 512 * 2), ("w2", 256 * 2048 * 2)] {
+                let name = format!("tier{tier}_{plane}_srow");
+                let index = plan.buffers.iter().position(|b| b.name == name).unwrap();
+                let buffer = &plan.buffers[index];
+                assert_eq!(buffer.initial_words, [0, 0, 0, (unit as f32 * 0.5).to_bits() as i32], "{name}");
+                assert_eq!(buffer.bytes, 16 + if tier == 0 { rows } else { 16 }, "{name}");
+                // The rows tile the buffer after the header.
+                let mut spans = plan.loads.iter().flat_map(|load| load.destinations.iter()
+                    .filter(|d| d.0 == index).map(|d| (d.1, d.1 + load.bytes))).collect::<Vec<_>>();
+                spans.sort_unstable();
+                let end = spans.iter().fold(16, |cursor, &(start, end)| { assert_eq!(start, cursor, "{name}"); end });
+                assert_eq!(end, if tier == 0 { buffer.bytes } else { 16 }, "{name}");
+            }
+        }
+        assert_eq!(exl3.resident_arena_bytes(crate::V41Exl3Layer::Backbone(0), 1, 0, false)?, plan.device_arena_layout()?.1 as u64);
+    }
+    let refused = || format!("{:#}", read().err().expect("a Q package without its units must be refused"));
+    testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, 0.25)]);
+    assert!(refused().contains("has no unit for fitq_q3k3"), "{}", refused());
+    testing::write_fitq_codes(dir.path(), &[(1022, 0.25), (1023, 0.25)]);
+    assert!(refused().contains("has no unit for fitq_q3k2"), "{}", refused());
+    testing::write_fitq_codes(dir.path(), &[(FITQ_Q3K2, 0.0), (FITQ_Q3K3, 0.25)]);
+    assert!(refused().contains("no positive finite FP32 factor"), "{}", refused());
+    std::fs::remove_file(dir.path().join(FITQ_CODES_JSON))?;
+    assert!(refused().contains("units are data of the package") && refused().contains(FITQ_CODES_JSON), "{}", refused());
+    // SyAv packages need none, and their tables carry no header.
+    let syav = snapshot("fitq", 2);
+    assert!(!syav.path().join(FITQ_CODES_JSON).exists());
+    let catalog = crate::read_expert_catalog_view(&CheckpointView::select(syav.path(), CoreView::Original)?)?;
+    let plan = catalog.exl3().unwrap().residency(crate::V41Exl3Layer::Backbone(0), 1, 0)?;
+    assert!(plan.buffers.iter().filter(|b| b.name.ends_with("_srow")).all(|b| b.initial_words.is_empty()));
+    Ok(())
+}
+
 #[test]
 fn mc_package_follows_the_routed_width_family() {
     use crate::Exl3Codebook::{Fitq, Mcg, Mul1};

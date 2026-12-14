@@ -739,12 +739,28 @@ impl V41Exl3Manifest {
         add("unit_scales".into(), experts * 4, vec![0x3f800000; experts]);
         // FITQ binds each tier's raw F16 row scales where MCG/MUL1 bind unit
         // scales: FC1 (gate plane, then up) at `slot * width`, FC2 at `slot * hidden`.
+        // A Q code tier's tables start with a 16-byte header holding its `fp32(unit) / 2`
+        // (the package's codes.json); the rows follow it, and the kernels bind them there.
         let fitq = self.codebook == crate::Exl3Codebook::Fitq;
         let srow_buffers = if fitq {
-            (0..tiers.len()).map(|tier| [
-                add(format!("tier{tier}_w13_srow"), (counts[tier][0] + counts[tier][1]) * width * 2, vec![]),
-                add(format!("tier{tier}_w2_srow"), counts[tier][2] * hidden * 2, vec![]),
-            ]).collect()
+            (0..tiers.len()).map(|tier| {
+                let header = crate::formats::exl3_storage::fitq_srow_header_bytes(tiers[tier]);
+                let words = if header == 0 { Vec::new() } else {
+                    let factor = *self.fitq_q_units.get(&tiers[tier]).with_context(|| format!(
+                        "FITQ Q tier {} has no unit from the package's codes.json",
+                        crate::formats::exl3_storage::bits_tag(tiers[tier])))?;
+                    let mut words = vec![0; header / 4];
+                    *words.last_mut().unwrap() = factor as i32;
+                    words
+                };
+                // An empty Q table keeps 16 addressable bytes after its header (SparkInfer
+                // fitq_q_bound_row_scales), so the bound row pointer stays inside the buffer.
+                let table = |rows: usize| header + if header > 0 && rows == 0 { 16 } else { rows };
+                Ok([
+                    add(format!("tier{tier}_w13_srow"), table((counts[tier][0] + counts[tier][1]) * width * 2), words.clone()),
+                    add(format!("tier{tier}_w2_srow"), table(counts[tier][2] * hidden * 2), words),
+                ])
+            }).collect::<Result<Vec<_>>>()?
         } else { Vec::new() };
         // Per expert and projection: trellis, suh, svh, then FITQ's fitq_srow.
         let mut loads = Vec::new();
@@ -800,11 +816,12 @@ impl V41Exl3Manifest {
                 }
                 if fitq {
                     let outputs = if projection == 2 { hidden } else { width };
+                    let header = crate::formats::exl3_storage::fitq_srow_header_bytes(p.bits);
                     loads.push(V41Exl3Load {
                         tensor: format!("{}.fitq_srow", p.name),
                         expert: None,
                         bytes: outputs * 2,
-                        destinations: vec![(srow_buffers[tier][usize::from(projection == 2)], slot * outputs * 2)],
+                        destinations: vec![(srow_buffers[tier][usize::from(projection == 2)], header + slot * outputs * 2)],
                     });
                 }
             }
@@ -1055,6 +1072,7 @@ pub(super) mod tests {
             projections,
             storage: crate::formats::exl3_storage::Exl3StorageSource::GptqModel,
             ling3: None,
+            fitq_q_units: Default::default(),
             resident_bytes: Default::default(),
         }
     }

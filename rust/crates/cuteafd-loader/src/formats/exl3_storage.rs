@@ -177,6 +177,54 @@ pub fn fitq_q_key(code: &str) -> Option<usize> {
     }
 }
 
+/// The package file holding the parameters of its FITQ Q codes (the FITQ format's `codes.json`):
+/// `{"codes": [{"name", "code_id", "value", "K", "delta", "centre", "unit"}, ...]}`. A Q code's
+/// `unit` (its FP32 step) is data of the package that was encoded with it: no engine or kernel
+/// constant holds it (#802).
+pub const FITQ_CODES_JSON: &str = "codes.json";
+
+/// Bytes of the header in front of a FITQ Q tier's row-scale table (SparkInfer
+/// `fitq_q_bound_row_scales`): its last word holds the code's `fp32(unit) / 2`, which the routed
+/// kernels read 4 bytes before the table's first row. Other codes bind their table as is.
+pub const FITQ_Q_SROW_HEADER_BYTES: usize = 16;
+
+/// The row-scale header bytes of a `bits`-keyed tier: [`FITQ_Q_SROW_HEADER_BYTES`] for a Q code, else 0.
+pub const fn fitq_srow_header_bytes(bits: usize) -> usize {
+    if fitq_q(bits) { FITQ_Q_SROW_HEADER_BYTES } else { 0 }
+}
+
+/// The FP32 bits of each FITQ Q code's `fp32(unit) / 2` in a package's [`FITQ_CODES_JSON`], by
+/// width key: the word written into the header in front of the code's row-scale tables. Every Q
+/// entry must describe its code (code id, value function, K, delta and centre), appear once, and
+/// carry a unit whose halved FP32 value is positive and finite (as SparkInfer's
+/// `fitq_q_unit_factor` requires). Entries of other codes are ignored.
+pub fn fitq_q_unit_factors(file: &str, bytes: &[u8]) -> anyhow::Result<BTreeMap<usize, u32>> {
+    use anyhow::{bail, ensure, Context};
+    let document: Value = serde_json::from_slice(bytes).with_context(|| format!("decoding {file}"))?;
+    let codes = document.get("codes").and_then(Value::as_array)
+        .with_context(|| format!("{file} has no \"codes\" list"))?;
+    let mut factors = BTreeMap::new();
+    for entry in codes {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else { bail!("{file}: a code entry has no name") };
+        let Some(key) = fitq_q_key(name) else { continue };
+        // (value function v, delta): q = c + delta * f, centre = (15 v + delta) / 2.
+        let (v, delta) = match key { FITQ_Q2K2 => (2, 0), FITQ_Q2K3 => (2, 6), FITQ_Q3K2 => (3, 0), _ => (3, 8) };
+        let described = entry.get("code_id").and_then(Value::as_u64) == Some(key as u64)
+            && entry.get("value").and_then(Value::as_str) == Some(if v == 2 { "q2" } else { "q3" })
+            && entry.get("K").and_then(Value::as_u64) == Some((key % 10) as u64)
+            && entry.get("delta").and_then(Value::as_u64) == Some(delta)
+            && entry.get("centre").and_then(Value::as_f64) == Some((15 * v + delta) as f64 / 2.0);
+        ensure!(described, "{file}: the entry of {name} does not describe code {key}");
+        let unit = entry.get("unit").and_then(Value::as_f64)
+            .with_context(|| format!("{file}: {name} has no numeric unit"))?;
+        let half = unit as f32 * 0.5;
+        ensure!(half.is_finite() && half > 0.0,
+            "{file}: {name} unit {unit} has no positive finite FP32 factor unit / 2 (got {half:e})");
+        ensure!(factors.insert(key, half.to_bits()).is_none(), "{file} has more than one entry for {name}");
+    }
+    Ok(factors)
+}
+
 /// The int16 values per 16x16 trellis tile of a `bits`-keyed module (the trellis's last
 /// dimension, 16 x its bits per weight): 40 for FITQ t2p5, `16 * bits` otherwise.
 pub const fn trellis_width(bits: usize) -> usize {
@@ -1368,6 +1416,40 @@ mod tests {
         // SyAv and split names leave the derived width alone.
         adopt_declared_codes(&mut t2, &declared("fitq_t2")).unwrap();
         assert_eq!(t2[stem].bits, 2);
+    }
+
+    /// #802: `codes.json` gives each Q code's `fp32(unit) / 2`. The entry must describe its code, once,
+    /// and the halved FP32 unit must stay positive and finite; other codes' entries are ignored.
+    #[test]
+    fn fitq_q_unit_factors_read_codes_json_and_refuse_bad_entries() {
+        let entry = || serde_json::json!({"name": "fitq_q3k3", "code_id": 1033, "value": "q3", "K": 3, "delta": 8,
+            "centre": 26.5, "unit": 0.11967027932405472});
+        let read = |codes: Value| fitq_q_unit_factors("codes.json",
+            &serde_json::to_vec(&serde_json::json!({"codes": codes})).unwrap()).map_err(|e| format!("{e:#}"));
+        let pinned = serde_json::json!([{"name": "fitq_q2k2", "code_id": 1022, "value": "q2", "K": 2, "delta": 0, "centre": 15.0, "unit": 0.16897252202033997},
+            {"name": "fitq_q2k3", "code_id": 1023, "value": "q2", "K": 3, "delta": 6, "centre": 18.0, "unit": 0.15669238567352295},
+            {"name": "fitq_q3k2", "code_id": 1032, "value": "q3", "K": 2, "delta": 0, "centre": 22.5, "unit": 0.1328258514404297},
+            entry(), {"name": "fitq_t4", "unit": 1.0}]);
+        // Half of the quantizer's fp32 units 0x3E2D0722, 0x3E2073F8, 0x3E080380, 0x3DF515B1.
+        assert_eq!(read(pinned).unwrap(), BTreeMap::from([(FITQ_Q2K2, 0x3DAD_0722), (FITQ_Q2K3, 0x3DA0_73F8),
+            (FITQ_Q3K2, 0x3D88_0380), (FITQ_Q3K3, 0x3D75_15B1)]));
+        for (field, bad) in [("code_id", 1032.into()), ("value", "q2".into()), ("K", 2.into()), ("delta", 0.into()),
+            ("centre", 22.5.into())] {
+            let mut wrong = entry();
+            wrong[field] = bad;
+            assert!(read(serde_json::json!([wrong])).unwrap_err().contains("does not describe code 1033"), "{field}");
+        }
+        // 2^-149 halves to zero and 1e39 overflows FP32.
+        for bad in [0.0, -0.1, f64::from(f32::from_bits(1)), 1e39] {
+            let mut wrong = entry();
+            wrong["unit"] = bad.into();
+            assert!(read(serde_json::json!([wrong])).unwrap_err().contains("no positive finite FP32 factor"), "{bad}");
+        }
+        let mut missing = entry();
+        missing.as_object_mut().unwrap().remove("unit");
+        assert!(read(serde_json::json!([missing])).unwrap_err().contains("has no numeric unit"));
+        assert!(read(serde_json::json!([entry(), entry()])).unwrap_err().contains("more than one entry"));
+        assert!(fitq_q_unit_factors("codes.json", b"{}").unwrap_err().to_string().contains("no \"codes\" list"));
     }
 
     fn gptqmodel_entry(stem: &str, bits: usize, k: usize, n: usize, mcg: Value) -> Value {

@@ -2848,6 +2848,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
     }
     write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft,
         crate::formats::exl3_storage::fitq_q(bits).then_some(bits));
+    if crate::formats::exl3_storage::fitq_q(bits) { write_fitq_codes(dir, &[(1022, 0.5), (1023, 0.25), (1032, 0.1328258514404297), (1033, 0.11967027932405472)]); }
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(super::checkpoint::mc::MC_MANIFEST);
@@ -2858,6 +2859,17 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
         _ => manifest["exl3_codebook"] = json!({"name": "mul1", "multiplier": 0x83DC_D12Du64}),
     }
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// A package's FITQ `codes.json` with these `(code id, unit)` entries.
+pub fn write_fitq_codes(dir: &Path, codes: &[(usize, f64)]) {
+    let rows = codes.iter().map(|&(id, unit)| {
+        let (v, k) = (id / 10 % 10, id % 10);
+        let delta = match (v, k) { (2, 3) => 6, (3, 3) => 8, _ => 0 };
+        json!({"name": format!("fitq_q{v}k{k}"), "code_id": id, "value": format!("q{v}"), "K": k, "delta": delta,
+            "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
+    }).collect::<Vec<_>>();
+    fs::write(dir.join(crate::formats::exl3_storage::FITQ_CODES_JSON), serde_json::to_vec(&json!({"codes": rows})).unwrap()).unwrap();
 }
 
 /// The dense_trellis_k6 row policies and their input/core/output programs for every whole

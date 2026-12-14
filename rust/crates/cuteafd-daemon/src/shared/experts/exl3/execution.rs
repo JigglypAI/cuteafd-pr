@@ -688,10 +688,11 @@ impl Manifest {
             "EXL3 export codebook ({}) differs from checkpoint ({})",
             codebook.marker(), layout.codebook.marker());
         if codebook == cuteafd_loader::Exl3Codebook::Fitq {
-            for tier in 0..layout.tiers.len() {
+            for (tier, &bits) in layout.tiers.iter().enumerate() {
                 for (_, source) in &tier_weight_sources(codebook, tier)[4..] {
-                    ensure!(layout.buffers.iter().any(|buffer| &buffer.name == source),
-                        "FITQ EXL3 residency lacks its {source} row-scale table");
+                    let table = layout.buffers.iter().find(|buffer| &buffer.name == source)
+                        .with_context(|| format!("FITQ EXL3 residency lacks its {source} row-scale table"))?;
+                    fitq_q_unit_header(bits, table)?;
                 }
             }
         }
@@ -884,6 +885,30 @@ fn tier_weight_sources(codebook: cuteafd_loader::Exl3Codebook, tier: usize) -> [
         ("w13_global", w13_global),
         ("w2_global", w2_global),
     ]
+}
+
+/// A FITQ Q tier's row-scale table must open with its 16-byte unit header, whose last word is the
+/// code's `fp32(unit) / 2` from the package's codes.json (positive and finite); other codes carry none.
+fn fitq_q_unit_header(bits: usize, table: &cuteafd_loader::V41Exl3ResidentBuffer) -> Result<()> {
+    let header = cuteafd_loader::formats::exl3_storage::fitq_srow_header_bytes(bits);
+    if header == 0 {
+        ensure!(table.initial_words.is_empty(), "FITQ row-scale table {} carries initial words", table.name);
+        return Ok(());
+    }
+    let factor = (table.initial_words.len() == header / 4 && table.bytes > header)
+        .then(|| f32::from_bits(table.initial_words[header / 4 - 1] as u32));
+    ensure!(factor.is_some_and(|factor| factor.is_finite() && factor > 0.0)
+            && table.initial_words[..header / 4 - 1].iter().all(|&word| word == 0),
+        "FITQ Q row-scale table {} lacks its unit header (fp32(unit) / 2 from the package's codes.json)", table.name);
+    Ok(())
+}
+
+/// A FITQ tier's row-scale table as its kernels bind it: the first row, past a Q tier's unit header
+/// (the kernels read `fp32(unit) / 2` from the 4 bytes before it).
+fn fitq_row_scale_rows(bits: usize, table: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
+    let header = cuteafd_loader::formats::exl3_storage::fitq_srow_header_bytes(bits);
+    let bytes = table.bytes.checked_sub(header).context("FITQ row-scale table is shorter than its unit header")?;
+    Ok(CuteafdDeviceBuffer { ptr: table.ptr.cast::<u8>().wrapping_add(header).cast(), bytes, ..table })
 }
 
 /// Bind per-layer rotation pointers according to the manifest's gatedness:
@@ -1654,8 +1679,13 @@ impl<'a> Exl3Execution<'a> {
                 // the sum of tierN_num_experts. Bind the empty Ling decoder to
                 // valid pointers with all extents zero, including its stride.
                 let (source_tier, experts, counts) = meta.tier_binding(&weight.layout, tier)?;
+                let source_bits = *weight.layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
                 for (field, source) in tier_weight_sources(weight.layout.codebook, source_tier) {
-                    pointers.insert(format!("t{tier}_{field}_ptr"), weight.buffer(&source)?);
+                    let mut buffer = weight.buffer(&source)?;
+                    if field.ends_with("_global") && weight.layout.codebook == cuteafd_loader::Exl3Codebook::Fitq {
+                        buffer = fitq_row_scale_rows(source_bits, buffer)?;
+                    }
+                    pointers.insert(format!("t{tier}_{field}_ptr"), buffer);
                 }
                 for (name, value) in [
                     ("num_experts", experts),
@@ -2158,6 +2188,31 @@ mod tests {
         unzeroed["buffers"]["workspace"]["zero_on_create"] = false.into();
         assert!(serde_json::from_value::<Manifest>(unzeroed)?.fitq_ws_a8().is_err());
         Ok(())
+    }
+
+    /// #802: a Q tier binds its row scales 16 bytes into their buffer, past the header whose last word
+    /// is `fp32(unit) / 2`; a table without a valid header never binds, and other codes' carry none.
+    #[test]
+    fn fitq_q_row_scales_bind_past_their_unit_header() {
+        use cuteafd_loader::V41Exl3ResidentBuffer;
+        let mut host = [0u8; 48];
+        let buffer = CuteafdDeviceBuffer { ptr: host.as_mut_ptr().cast(), bytes: 48, ..Default::default() };
+        for (bits, offset) in [(1022, 16), (1023, 16), (1032, 16), (1033, 16), (2, 0), (3, 0), (4, 0), (6, 0), (25, 0)] {
+            let rows = fitq_row_scale_rows(bits, buffer).unwrap();
+            assert_eq!((rows.ptr as usize - buffer.ptr as usize, rows.bytes), (offset, 48 - offset), "{bits}");
+        }
+        assert!(fitq_row_scale_rows(1032, CuteafdDeviceBuffer { bytes: 12, ..buffer }).is_err());
+        let table = |bytes, initial_words: &[i32]| V41Exl3ResidentBuffer {
+            name: "tier0_w2_srow".into(), bytes, initial_words: initial_words.to_vec() };
+        let half = 0x3D88_0380;
+        fitq_q_unit_header(1032, &table(32, &[0, 0, 0, half])).unwrap();
+        fitq_q_unit_header(2, &table(32, &[])).unwrap();
+        for (bits, bad) in [(1032, table(32, &[])), (1032, table(16, &[0, 0, 0, half])), (1032, table(32, &[0, 0, half])),
+            (1032, table(32, &[half, 0, 0, half])), (1032, table(32, &[0; 4])),
+            (1032, table(32, &[0, 0, 0, f32::NAN.to_bits() as i32])), (1032, table(32, &[0, 0, 0, (-1f32).to_bits() as i32])),
+            (2, table(32, &[0, 0, 0, half]))] {
+            assert!(fitq_q_unit_header(bits, &bad).unwrap_err().to_string().contains("tier0_w2_srow"));
+        }
     }
 
     #[test]
