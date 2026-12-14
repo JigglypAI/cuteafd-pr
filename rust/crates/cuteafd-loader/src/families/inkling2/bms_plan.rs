@@ -31,10 +31,10 @@ pub fn validate_manifest(candidate:&CandidateAdmission, manifest:Option<&Value>,
     Ok(())
 }
 
-pub fn guard(format:GqaRowServingLayout, graphs:bool, draft:bool, media:crate::plan::MediaMode)
+pub fn guard(format:GqaRowServingLayout, graphs:bool, draft:Option<cuteafd_core::GqaPlaneKvLayout>, media:crate::plan::MediaMode)
     ->Result<GqaBmsKvLayout> {
-    ensure!(!graphs && !draft && matches!(media,crate::plan::MediaMode::Off),
-        "private Inkling BMS presently requires graphs, draft and media off");
+    ensure!(!graphs && matches!(draft, None | Some(cuteafd_core::GqaPlaneKvLayout::Fp8)) && matches!(media,crate::plan::MediaMode::Off),
+        "Inkling BMS needs eager text execution and optional FP8 verification");
     let layout=format.bms_layout().context("private Inkling request requires a BMS global layout")?;
     format_pair(layout)?;
     Ok(layout)
@@ -60,11 +60,14 @@ pub struct SolvedSmall {
     inputs:InklingInputs,
     admitted:AdmittedInkling,
     candidate:CandidateAdmission,
+    prototype:CandidateAdmission,
 }
 
 impl PreparedSmall {
     pub(crate) fn new(inputs:InklingInputs, layout:GqaBmsKvLayout)->Result<Self> {
-        ensure!(inputs.kv_format==format_pair(layout)?.0 && inputs.drafter.is_none()
+        ensure!(inputs.kv_format==format_pair(layout)?.0
+            && inputs.drafter.as_ref().is_none_or(|draft| draft.layout.runtime.len()==inputs.gpus
+                && draft.layout.runtime.iter().all(|r| r.kv_cache==cuteafd_core::GqaPlaneKvLayout::Fp8))
             && inputs.vision.is_none() && inputs.graph_reserve.iter().all(|&b| b==0)
             && inputs.placement==crate::placement::AttentionPlacement::Heads,
             "private Inkling base recipe has unsupported execution facts");
@@ -91,7 +94,7 @@ impl PreparedSmall {
             shape(self.inputs.sequences,self.inputs.context.maximum,self.inputs.decode_rows,self.inputs.prefill,
                 self.inputs.prefix_mark_slots,admitted.solved.pool_tokens.div_ceil(64)).map_err(refusal)?).map_err(refusal)?;
         candidate.validate_solved(&admitted.solved).map_err(refusal)?;
-        Ok(SolvedSmall {inputs:self.inputs,admitted,candidate})
+        Ok(SolvedSmall {inputs:self.inputs,admitted,candidate,prototype:self.prototype})
     }
 }
 impl Recipe for PreparedSmall {
@@ -102,6 +105,10 @@ impl Recipe for PreparedSmall {
 
 
 impl SolvedSmall {
+    /// Reconstruct the one-page curves used by the solve for runtime reconciliation.
+    pub fn contract(&self) -> Result<Contract, Refusal> {
+        self.inputs.prepare_target(&self.solved().request, Some(&self.prototype))
+    }
     pub fn inputs(&self)->&InklingInputs {&self.inputs}
     pub fn admitted(&self)->&AdmittedInkling {&self.admitted}
     pub fn candidate(&self)->&CandidateAdmission {&self.candidate}
@@ -120,4 +127,37 @@ pub(crate) fn test_manifest()->Result<std::sync::Arc<Value>> {
     bms["programs"].as_array_mut().context("missing BMS records")?
         .extend(base["programs"].as_array().context("missing ordinary records")?.iter().cloned());
     Ok(std::sync::Arc::new(bms))
+}
+
+impl SolvedSmall {
+    /// Return logical owner indices in execution order only after every
+    /// physical stream and every rank's solved BMS inventory agree.
+    pub fn request_ranks(&self, sampled:&[i32], streams:&[i32])->Result<(usize,Option<usize>)> {
+        request_ranks(self.inputs(),self.solved(),self.candidate(),sampled,streams)
+    }
+}
+
+pub(crate) fn request_ranks(inputs:&InklingInputs, solved:&ResolvedPlan, candidate:&CandidateAdmission,
+    sampled:&[i32], streams:&[i32])->Result<(usize,Option<usize>)> {
+    use crate::placement::{LayerMode,planner::CoordinatorDevices};
+    let devices=CoordinatorDevices::new(sampled)?;
+    let parts=inputs.gpus;
+    ensure!(parts==sampled.len() && parts==streams.len() && parts==candidate.ranks.len(),
+        "Small BMS rank count differs from pre-weight witnesses");
+    ensure!(solved.pool_page_rows==64 && solved.decisions.attention.len()==inputs.cfg.layers
+        && solved.decisions.attention.iter().all(|mode| match parts {
+            1=>matches!(mode,LayerMode::Whole {gpu:0,..}),
+            2=>*mode==LayerMode::HeadSplit,
+            _=>false,
+        }),"Small BMS requires whole or head-split placement");
+    let expected=shape(inputs.sequences,inputs.context.maximum,inputs.decode_rows,inputs.prefill,
+        inputs.prefix_mark_slots,solved.pool_tokens.div_ceil(64))?;
+    for (index,(&stream,rank)) in streams.iter().zip(&candidate.ranks).enumerate() {
+        ensure!(devices.logical_rank(stream)? as usize==index && usize::from(rank.rank)==index
+            && rank.parts==parts && !rank.mini && rank.shape==expected
+            && rank.layout==candidate.ranks[0].layout && rank.swa_format==inputs.swa_format,
+            "Small BMS stream or candidate mismatch on rank {index}");
+    }
+    candidate.validate_solved(solved)?;
+    Ok((0,(parts==2).then_some(1)))
 }

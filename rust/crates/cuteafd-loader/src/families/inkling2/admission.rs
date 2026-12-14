@@ -432,7 +432,7 @@ pub fn gather_bms_with_weights(request:&FactsRequest<'_>,weights:SelectedWeights
     pinned_revision:&str)->Result<super::bms_plan::PreparedSmall,Refused> {
     use super::{bms_admission::CandidateAdmission,bms_plan};
     let reject=|error:anyhow::Error|refused(format!("private Inkling BMS: {error:#}"),"Use exact linked role and supported candidate geometry.");
-    let layout=bms_plan::guard(request.kv_format,request.decode_graphs,request.drafter.is_some(),request.vision).map_err(reject)?;
+    let layout=bms_plan::guard(request.kv_format,request.decode_graphs,request.drafter.map(|d| d.kv_cache),request.vision).map_err(reject)?;
     let gpus=request.coordinator.gpus();
     if !(1..=2).contains(&gpus) || (gpus==2 && request.attention!=crate::placement::AttentionPlacement::Heads) {
         return Err(refused("private Inkling BMS requires whole or pure head TP2","Select Heads."));
