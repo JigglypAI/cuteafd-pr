@@ -228,11 +228,19 @@ fn header_and_installed_min_plans_share_one_arena_backing_and_tail(input: &testi
         options.layout.as_mut().unwrap().workspace_manifest = installed.then(|| manifest.clone());
         let report = input.plan(&options)?;
         let placed = report.solver_placement.as_ref().unwrap_or_else(|| panic!("installed={installed}: {:?}", report.hints));
-        // One named tail per fixed single-request device owner: the arena, the
-        // KDA state/marks, and on an installed layout the lane buffers and code.
+        // The transport geometry is known even when native workspace metadata is absent.
+        let intake = placed.items[0].iter().filter(|item| item.group == "Kimi Spark lane 0 latent intake")
+            .map(|item| item.bytes).collect::<Vec<_>>();
+        let plane = cuteafd_core::serving_capacity::spark_intake_allocation_bytes(
+            report.prefill_span_rows.unwrap() * 3584 * 2)?;
+        assert_eq!(intake, [6 * plane], "installed={installed}");
+        let intake_tail = allocation_granularity_forecast(&[plane; 6])?;
         let owners = placed.items[0].iter().filter(|item| item.group == ALLOCATION_GRANULARITY_GROUP).collect::<Vec<_>>();
         assert!(owners.iter().all(|item| item.basis == Basis::Estimated && item.bytes > 0),
             "installed={installed}: {:?}", owners.iter().map(|item| item.bytes).collect::<Vec<_>>());
+        let tails = owners.iter().filter(|item| item.format.starts_with("Kimi Spark lane 0 latent intake.0.tail "))
+            .map(|item| item.bytes).collect::<Vec<_>>();
+        assert_eq!(tails, [intake_tail], "installed={installed}");
         let tail = owners.iter().find(|item| item.bytes == expected)
             .unwrap_or_else(|| panic!("installed={installed}: missing weight arena tail {expected}"));
         let roots = placed.items[0].iter().filter(|item| item.group == "weight arena").collect::<Vec<_>>();

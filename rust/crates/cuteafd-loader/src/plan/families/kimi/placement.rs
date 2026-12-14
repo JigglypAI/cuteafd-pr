@@ -354,6 +354,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         report.refuse_placement("Kimi compact core requires installed workspace inventory".into(),
             "Supply the matching PROGRAMS.json through --workspace-manifest.");
         return memory;
+    } else {
+        // Header-only forecasts have no native workspace inventory. The fixed
+        // intake depends only on the prefill shape and transport topology.
+        match allocation::spark_demand_on(shape, 0, ranks, head_rank as u8, opts.resolved_spark_reply_format(false)) {
+            Ok(demand) => fixed.push(demand),
+            Err(error) => {
+                report.refuse_placement(format!("Kimi Spark intake refused: {error:#}"),
+                    "Supply supported Spark endpoint geometry.");
+                return memory;
+            }
+        }
     }
     let inventory = (|| -> anyhow::Result<_> {
         let catalog = input.expert_catalog()?;

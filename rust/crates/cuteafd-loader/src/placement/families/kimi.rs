@@ -702,18 +702,18 @@ impl Recipe for KimiRecipe {
         // before fixed_request_tails can round the aggregate a second time.
         for (lane, link) in self.links.iter().enumerate() {
             let group = allocation::spark_intake_group(lane);
-            if let Some(fixed) = self.fixed.iter().find(|owner| owner.group == group) {
-                let intake = link.geometry().intake;
-                let location = Location::coordinator(fixed.rank);
-                let requests = intake.allocations(&group, fixed.lifetime)?.into_iter()
-                    .filter(|plane| plane.location == location).map(|plane| plane.bytes).collect::<Vec<_>>();
-                let bytes = requests.iter().try_fold(0u64, |sum, n| sum.checked_add(*n));
-                if requests.len() != intake.ranks || bytes != Some(fixed.bytes) {
-                    return Err(invalid("Spark intake planes differ from the fixed lane owner"));
-                }
-                let id = format!("{group}.{}", fixed.rank);
-                contract.components.extend(request_list_tail(&id, location, fixed.lifetime, requests, self.maximum_pages)?);
+            let fixed = self.fixed.iter().find(|owner| owner.group == group)
+                .ok_or_else(|| invalid(&format!("missing Spark intake owner for lane {lane}")))?;
+            let intake = link.geometry().intake;
+            let location = Location::coordinator(fixed.rank);
+            let requests = intake.allocations(&group, fixed.lifetime)?.into_iter()
+                .filter(|plane| plane.location == location).map(|plane| plane.bytes).collect::<Vec<_>>();
+            let bytes = requests.iter().try_fold(0u64, |sum, n| sum.checked_add(*n));
+            if requests.len() != intake.ranks || bytes != Some(fixed.bytes) {
+                return Err(invalid("Spark intake planes differ from the fixed lane owner"));
             }
+            let id = format!("{group}.{}", fixed.rank);
+            contract.components.extend(request_list_tail(&id, location, fixed.lifetime, requests, self.maximum_pages)?);
             // The payload itself stays with the lane. Only host/pinned storage
             // comes from the transport envelope.
             contract.components.extend(link.components(self.maximum_pages)?.into_iter().filter(|component|
@@ -1579,6 +1579,11 @@ mod tests {
         assert!(host_bytes >= 1_466_499_072, "host envelope: {host_bytes}");
         let before = recipe.prepare(&single()).unwrap();
         recipe.links = links;
+        assert!(matches!(recipe.prepare(&single()), Err(Refusal::InvalidFact(reason))
+            if reason.contains("missing Spark intake owner")));
+        let shape = crate::serving_capacity::PrefillShape { unit_rows: 2752, waves: 3 };
+        let demand = allocation::spark_demand_on(shape, 0, 6, 0, cuteafd_core::SparkReplyFormat::Bf16).unwrap();
+        recipe.fixed.push(FixedOwner::ready(&demand));
         let contract = recipe.prepare(&single()).unwrap();
         let device_allowances = |contract: &Contract| contract.components.iter().filter(|component|
             matches!(&component.kind, ComponentKind::Allowance(owner)
