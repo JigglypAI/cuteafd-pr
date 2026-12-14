@@ -129,6 +129,10 @@ def _exl3_reply_reference(max_rows):
     entries += [(f"down_{width}", "ergo_exl3_down", {"max_rows": EXL3_DOWN_MAX_ROWS, "width": width},
                  partial(compile_ergo_exl3_down_aot, width=width, max_rows=EXL3_DOWN_MAX_ROWS))
                 for width in WIDTHS]
+    entries += [(f"down_grouped_{width}", "ergo_exl3_down_grouped",
+                 {"max_rows": EXL3_DOWN_MAX_ROWS, "width": width},
+                 partial(compile_ergo_exl3_down_aot, width=width, max_rows=EXL3_DOWN_MAX_ROWS, grouped=True))
+                for width in (640, 768)]
     entries.append(("rot_partial_i6", "ergo_exl3_rot_partial",
                     {"max_rows": max_rows, "format": "i6", "fc2_dtype": "bf16"},
                     partial(compile_ergo_exl3_rot_partial_aot, format="i6", fc2_dtype="bf16")))

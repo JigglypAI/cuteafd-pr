@@ -170,7 +170,15 @@ impl<'a> WarmModules<'a> {
             let formats = [phases.prefill, phases.decode].map(|wire|
                 cuteafd_ffi::ergo::PartialFormat::from_reply_format(wire.format.into()))
                 .into_iter().collect::<Result<Vec<_>>>()?;
-            if is_ergo_spark_grouped(catalog, config.world)? {
+            let grouped = is_ergo_spark_grouped(catalog, config.world)?;
+            let mode = if grouped { cuteafd_core::ErgoSparkExl3Mode::Grouped } else { cuteafd_core::ErgoSparkExl3Mode::Rank };
+            if phases.reference() {
+                // The startup derivation's down programs, one per rank width.
+                for width in crate::shared::experts::exl3::ergo::widths(config.world)? {
+                    cuteafd_ffi::ergo::Exl3Down::load(programs, width, mode)?;
+                }
+            }
+            if grouped {
                 cuteafd_ffi::ergo::Exl3RotPartial::validate_exports(programs, &formats)?;
                 let directory = config.exl3_directory(catalog)?;
                 let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook());
@@ -189,12 +197,6 @@ impl<'a> WarmModules<'a> {
             }).into_iter().collect::<Result<Vec<_>>>()?;
             crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
                 config.capacity as usize, &wires)?;
-            if phases.reference() {
-                // The startup derivation's down programs, one per rank width.
-                for width in crate::shared::experts::exl3::ergo::widths(config.world)? {
-                    cuteafd_ffi::ergo::Exl3Down::load(programs, width)?;
-                }
-            }
             return Ok(Self::ErgoExl3(programs));
         }
         if super::ergo_mxfp4::is_checkpoint(catalog)? {
