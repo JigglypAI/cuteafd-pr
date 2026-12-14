@@ -334,7 +334,7 @@ spark_prefill_reply_format="$(get SPARK_PREFILL_REPLY_FORMAT "")"
 spark_decode_reply_format="$(get SPARK_DECODE_REPLY_FORMAT "")"
 for phase in prefill decode; do
   key="spark_${phase}_reply_format"
-  case "${!key}" in ""|bf16|fp8|nvfp4|i8) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4 or i8" ;; esac
+  case "${!key}" in ""|bf16|fp8|nvfp4|i8|i6) ;; *) release_die "SPARK_${phase^^}_REPLY_FORMAT must be bf16, fp8, nvfp4, i8 or i6" ;; esac
 done
 ergo_expert_activations="$(get ERGO_EXPERT_ACTIVATIONS "")"
 case "$ergo_expert_activations" in ""|a4|a8) ;; *) release_die "ERGO_EXPERT_ACTIVATIONS must be a4 or a8" ;; esac
@@ -1624,12 +1624,17 @@ case "$described_status" in
   *) exit 2 ;;
 esac
 read -r detected model_type first_layer last_layer <<<"$described"
-[[ "$detected" == ergo || "$(get SPARK_PREFILL_REPLY_FORMAT)" != i8 && "$(get SPARK_DECODE_REPLY_FORMAT)" != i8 ]] ||
-  release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 is an Ergo reply format"
-# Only off until the referenced reply kernels are bound (docs/options.md).
+case "$detected:$(get SPARK_PREFILL_REPLY_FORMAT):$(get SPARK_DECODE_REPLY_FORMAT)" in
+  ergo:*|*:i8:*|*:i6:*|*:*:i8|*:*:i6)
+    [[ "$detected" == ergo ]] ||
+      release_die "SPARK_PREFILL_REPLY_FORMAT / SPARK_DECODE_REPLY_FORMAT = i8 or i6 is an Ergo reply format" ;;
+esac
+# Ergo resolves mean per phase at startup against its checkpoint (docs/options.md); svd is not bound yet.
 case "$(get SPARK_REPLY_TRANSFORM "")" in
   ""|off) ;;
-  mean|svd) release_die "SPARK_REPLY_TRANSFORM=$(get SPARK_REPLY_TRANSFORM) is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
+  mean) [[ "$detected" == ergo ]] ||
+    release_die "SPARK_REPLY_TRANSFORM=mean applies to Ergo's per-expert partial replies; leave it off" ;;
+  svd) release_die "SPARK_REPLY_TRANSFORM=svd is refused: the reply-transform kernels are not bound in this build; leave it off" ;;
   *) release_die "SPARK_REPLY_TRANSFORM must be off, mean or svd" ;;
 esac
 [[ -z "$family" || "$family" == "$detected" ]] ||

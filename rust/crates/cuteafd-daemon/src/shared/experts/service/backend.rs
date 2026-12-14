@@ -249,8 +249,9 @@ impl<'a> Weights<'a> {
                 .filter(|width| experts.iter().all(|group| group.module.info().slice == *width)),
         }
     }
-    pub(super) fn execution(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execution<'s>(
+        &'s self,
         library: &'a NativeLibrary,
         config: &NativeExpertServiceConfig,
         compiled: u32,
@@ -258,7 +259,8 @@ impl<'a> Weights<'a> {
         remaining: usize,
         modules: &mut super::modules::WarmModules<'a>,
         epilogue: Exl3Epilogue,
-    ) -> Result<Execution<'_, 'a>> {
+        directions: Option<&'s super::super::exl3::reply_ref::DirectionTable<'a>>,
+    ) -> Result<Execution<'s, 'a>> {
         let staged = match self { Self::Full(weights) => weights.first().is_some_and(|weight| !weight.is_nvfp4()),
             Self::Exlr8(_) | Self::Qwen4Moe(_) => true, _ => false };
         let remaining = if staged {
@@ -312,7 +314,8 @@ impl<'a> Weights<'a> {
             }
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ergo_unit_major) => {
                 Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
-                    modules.ergo_exl3()?, library, weights, config.world, extent, remaining)?)
+                    modules.ergo_exl3()?, library, weights, config.ergo_replies()?, directions, config.world, extent,
+                    remaining)?)
             }
             Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ling_slice.is_some()) => {
                 let ling = modules.ling_exl3()?;
@@ -337,7 +340,7 @@ impl<'a> Weights<'a> {
                 Execution::Exl3(execution)
             }
             Self::ErgoMxfp4(weights) => Execution::ErgoMxfp4(super::ergo_mxfp4::Worker::new(
-                modules.ergo_mxfp4()?, library, weights, config.world, extent, remaining)?),
+                modules.ergo_mxfp4()?, library, weights, config.ergo_replies()?, config.world, extent, remaining)?),
             Self::Fp8(experts) => {
                 let capacity = config.capacity as usize;
                 let scratch_bytes = experts.iter().map(|group| group.owner_scratch_bytes(extent))
@@ -1023,8 +1026,20 @@ pub(super) fn load_exl3<'a>(
     let staging = plans.iter().map(|p| p.device_staging_bytes).max().unwrap_or(0);
     let pinned = plans.iter().map(|p| p.pinned_host_bytes).max().unwrap_or(0);
     let scratch = plans.iter().map(|p| p.read_scratch_bytes).max().unwrap_or(0);
-    let peak = spark_admission_budget(config, resident, staging, pinned, scratch, workspace)?;
+    // The reply directions are derived after the weights are resident (RFC #573 C6); charge
+    // them here, from the planner's own owners, before anything is allocated.
+    let reply_ref = if ergo {
+        cuteafd_loader::placement::families::ergo::ReplyRefOwners::worker(config.ergo_replies()?, config.world)?
+    } else { None };
+    let reply_ref = reply_ref.map(|owners| -> Result<(usize, usize)> {
+        let served = layers.len() as u64;
+        Ok((usize::try_from(owners.q(served)?)?, usize::try_from(owners.spark_load(served)?)?))
+    }).transpose()?.unwrap_or_default();
+    let admit = |resident: usize| spark_admission_budget(config, resident, staging, pinned, scratch, workspace)?
+        .with_reply_ref(resident, reply_ref.0, reply_ref.1);
+    let peak = admit(resident)?;
     tracing::info!(rank=config.rank, resident_bytes=resident, device_staging_bytes=staging,
+        reply_ref_steady_bytes=reply_ref.0, reply_ref_load_bytes=reply_ref.1,
         pinned_host_bytes=pinned, read_scratch_bytes=scratch, load_peak_bytes=peak.load_peak,
         serve_peak_bytes=peak.serve_peak, "EXL3 Spark admitted loader peak");
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
@@ -1039,7 +1054,7 @@ pub(super) fn load_exl3<'a>(
     let layout = super::super::weight_layout::layout(device.id, "exl3",
         super::super::exl3::regions(catalog,
             layers.iter().map(|&layer| config.exl3_selection(layer)).collect::<Result<Vec<_>>>()?)?)?;
-    let peak = spark_admission_budget(config, layout.bytes(), staging, pinned, scratch, workspace)?;
+    let peak = admit(layout.bytes())?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "physical expert arena startup peak exceeds configured device budget");
     admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;

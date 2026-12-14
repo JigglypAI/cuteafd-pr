@@ -7,7 +7,7 @@
 use super::Exl3Weights;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, Tag};
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::SparkIngress;
+use cuteafd_core::{ErgoSparkExl3Mode, SparkIngress};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer, CuteafdHostBuffer, NativeLibrary, V41Exl3Wire,
     ergo::{
@@ -19,7 +19,7 @@ use cuteafd_ffi::{
 };
 use std::{ffi::c_void, ops::Range};
 
-fn sub(parent: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
+pub(super) fn sub(parent: Buffer, offset: usize, bytes: usize) -> Result<Buffer> {
     ensure!(
         offset
             .checked_add(bytes)
@@ -230,16 +230,25 @@ struct ExpertPlanes<T = Buffer> {
 /// path with logical byte ranges, never a fabricated device allocation.
 fn bind_plane_geometry<T>(
     layout: &cuteafd_loader::V41Exl3Residency,
+    mode: ErgoSparkExl3Mode,
     mut view: impl FnMut(usize, usize, usize) -> Result<T>,
 ) -> Result<Vec<ExpertPlanes<T>>> {
+    let grouped = mode == ErgoSparkExl3Mode::Grouped;
     ensure!(
-        layout.ergo_unit_major
-            && layout.experts == EXPERTS
-            && layout.tiers == [4]
-            && layout.projection_counts == [[0, EXPERTS, EXPERTS]]
+        layout.ergo_spark_grouped == grouped && layout.ergo_unit_major != grouped
+            && layout.codebook == cuteafd_loader::Exl3Codebook::Mul1
+            && layout.experts == EXPERTS && layout.loads.len() == EXPERTS * 6
             && layout.buffers.iter().all(|b| b.name != "gate_suh"),
-        "Ergo needs a single-tier native two-projection packed layer"
+        "Ergo needs native K4 MUL1 two-projection planes in the selected layout"
     );
+    if grouped {
+        ensure!(layout.world == 6 && layout.intermediate == 768 && layout.unit_map.is_some()
+            && layout.tiers == [4, 5] && layout.projection_counts == [[0, EXPERTS, EXPERTS], [0; 3]],
+            "Ergo grouped directions need compact TP6 K4 with an empty K5 tier");
+    } else {
+        ensure!(layout.tiers == [4] && layout.projection_counts == [[0, EXPERTS, EXPERTS]],
+            "Ergo rank needs a single K4 tier");
+    }
     ensure!(
         layout.unit_map.as_ref().is_none_or(|map| map.experts.len() == EXPERTS),
         "Ergo rank unit map differs from the expert inventory"
@@ -252,15 +261,21 @@ fn bind_plane_geometry<T>(
         let stored_bytes = if owner == "intermediate_rotations" {
             layout.intermediate * 2
         } else { bytes };
+        // Grouped metadata duplicates rotations for the empty decoder tier.
+        // Bind the K4 copy after validating both copies inside the same owner.
+        let copies = if suffix == ".trellis" { 1 } else { layout.tiers.len() };
         ensure!(
-            load.tensor.ends_with(suffix) && load.destinations.len() == 1
+            load.tensor.ends_with(suffix) && load.destinations.len() == copies
                 && load.bytes == stored_bytes && bytes <= stored_bytes,
             "Ergo projection has unexpected storage tier copies, order or extent"
         );
         let (idx, at) = load.destinations[0];
         ensure!(
             layout.buffers.get(idx).is_some_and(|b|
-                b.name == owner && at.checked_add(stored_bytes).is_some_and(|end| end <= b.bytes)),
+                b.name == owner && load.destinations.iter().enumerate().all(|(copy, &(id, offset))| {
+                    id == idx && at.checked_add(copy * (b.bytes / copies)) == Some(offset)
+                        && offset.checked_add(stored_bytes).is_some_and(|end| end <= b.bytes)
+                })),
             "Ergo projection differs from its resident owner"
         );
         view(idx, at, bytes)
@@ -268,6 +283,8 @@ fn bind_plane_geometry<T>(
     let widths = widths(layout.world)?;
     let mut planes = Vec::with_capacity(EXPERTS);
     for (expert, loads) in layout.loads.chunks_exact(6).enumerate() {
+        ensure!(!grouped || loads.iter().all(|load| load.expert == Some(expert)),
+            "Ergo grouped plane does not match its expert");
         let width = layout
             .unit_map
             .as_ref()
@@ -299,10 +316,33 @@ pub(crate) struct PackedLayer<'w, 'a> {
     expert_map: Buffer,
 }
 
+/// One expert's resident down projection (the reply-reference derivation's operands).
+pub(crate) struct DownPlanes {
+    pub width: usize,
+    pub down_trellis: Buffer,
+    pub down_suh: Buffer,
+    pub down_svh: Buffer,
+}
+
+/// Startup may read either resident layout. Serving via PackedLayer stays rank-only.
+pub(super) fn down_planes(weights: &Exl3Weights<'_>, mode: ErgoSparkExl3Mode)
+    -> Result<impl Iterator<Item = DownPlanes>> {
+    let layout = &weights.layout;
+    let planes = bind_plane_geometry(layout, mode, |idx, at, bytes| {
+        sub(weights.buffer(&layout.buffers[idx].name)?, at, bytes)
+    })?;
+    Ok(planes.into_iter().map(|p| DownPlanes {
+        width: p.width,
+        down_trellis: p.down_trellis,
+        down_suh: p.down_suh,
+        down_svh: p.down_svh,
+    }))
+}
+
 impl<'w, 'a> PackedLayer<'w, 'a> {
     pub(crate) fn bind(weights: &'w Exl3Weights<'a>) -> Result<Self> {
         let layout = &weights.layout;
-        let planes = bind_plane_geometry(layout, |idx, at, bytes| {
+        let planes = bind_plane_geometry(layout, ErgoSparkExl3Mode::Rank, |idx, at, bytes| {
             sub(weights.buffer(&layout.buffers[idx].name)?, at, bytes)
         })?;
         Ok(Self {
@@ -341,7 +381,8 @@ pub(crate) struct ErgoRank<'a> {
     kernels: Vec<Exl3Rank<'a>>,
     gather: Exl3Route<'a>,
     scatter: Exl3Route<'a>,
-    partials: Vec<(PartialFormat, Exl3Partial<'a>)>,
+    /// One writer per admitted `(format, reference)` phase wire.
+    partials: Vec<Exl3Partial<'a>>,
     wire: Option<V41Exl3Wire<'a>>,
     scratch: Vec<DeviceAllocation<'a>>,
     route_tables: DeviceAllocation<'a>,
@@ -360,7 +401,7 @@ impl<'a> ErgoRank<'a> {
         programs: &'a Programs<'a>,
         world: usize,
         capacity: usize,
-        formats: &[PartialFormat],
+        formats: &[(PartialFormat, bool)],
     ) -> Result<()> {
         let native = cuteafd_loader::families::ergo::NativeSparkFormat::Exl3;
         ensure!(native.supports(world), "{}", native.refusal(world));
@@ -379,9 +420,9 @@ impl<'a> ErgoRank<'a> {
         for kind in [Exl3RouteKind::Gather, Exl3RouteKind::Scatter] {
             Exl3Route::load(programs, kind, exported(kind.program_name())?)?;
         }
-        for &format in formats {
-            let name = Exl3Partial::program_name(format);
-            Exl3Partial::load(programs, format, exported(&name)?)?;
+        for &(format, reference) in formats {
+            let name = Exl3Partial::program_name(format, reference)?;
+            Exl3Partial::load(programs, format, reference, exported(&name)?)?;
         }
         Ok(())
     }
@@ -392,7 +433,7 @@ impl<'a> ErgoRank<'a> {
         world: usize,
         capacity: usize,
         ingress: SparkIngress,
-        formats: &[PartialFormat],
+        formats: &[(PartialFormat, bool)],
         cta_limit: usize,
         budget: usize,
     ) -> Result<Self> {
@@ -434,13 +475,13 @@ impl<'a> ErgoRank<'a> {
             Exl3RouteKind::Scatter,
             read_capacity(Exl3RouteKind::Scatter.program_name())?,
         )?;
-        let mut partials = Vec::new();
-        for &format in formats {
-            if partials.iter().any(|(f, _)| *f == format) {
+        let mut partials: Vec<Exl3Partial<'a>> = Vec::new();
+        for &(format, reference) in formats {
+            if partials.iter().any(|p| (p.format(), p.reference()) == (format, reference)) {
                 continue;
             }
-            let compiled = read_capacity(&Exl3Partial::program_name(format))?;
-            partials.push((format, Exl3Partial::load(programs, format, compiled)?));
+            let compiled = read_capacity(&Exl3Partial::program_name(format, reference)?)?;
+            partials.push(Exl3Partial::load(programs, format, reference, compiled)?);
         }
         let largest = *widths.last().context("Ergo rank widths empty")?;
         let extents = exl3_rank_scratch_extents(largest, capacity)?;
@@ -553,9 +594,15 @@ impl<'a> ErgoRank<'a> {
         input: Buffer,
         output: Buffer,
         format: PartialFormat,
+        q: Option<Buffer>,
         stream: *mut c_void,
     ) -> Result<()> {
         let rows = groups.rows();
+        let partial = self
+            .partials
+            .iter()
+            .find(|p| (p.format(), p.reference()) == (format, q.is_some()))
+            .context("Ergo reply wire not admitted")?;
         ensure!(
             layer.weights.layout.world == self.world && rows <= self.capacity,
             "Ergo rank layer/world/live extent mismatch"
@@ -567,14 +614,9 @@ impl<'a> ErgoRank<'a> {
                     output.flags,
                     0 | cuteafd_ffi::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST
                 )
-                && output.bytes >= rows * TOPK * format.row_bytes(),
+                && output.bytes >= rows * TOPK * partial.record_bytes(),
             "Ergo rank output/input device/extent contract violated"
         );
-        let partial = self
-            .partials
-            .iter()
-            .find(|(f, _)| *f == format)
-            .context("Ergo reply format not admitted")?;
         let x = if let Some(wire) = &self.wire {
             let bytes = rows * HIDDEN * 33 / 32;
             ensure!(
@@ -679,7 +721,7 @@ impl<'a> ErgoRank<'a> {
         // Restored F32 rank output: Exl3Partial's rotated=false program writes
         // only the selected phase's unweighted wire records. No double rotation.
         unsafe {
-            partial.1.launch(
+            partial.launch(
                 &Exl3PartialBatch {
                     region_rows: rows,
                     rows,
@@ -689,6 +731,7 @@ impl<'a> ErgoRank<'a> {
                     ids,
                     expert_map: layer.expert_map,
                     row_map,
+                    q,
                     out: output,
                 },
                 stream,
@@ -712,6 +755,9 @@ pub(crate) struct SparkWorker<'w, 'a> {
     extent: cuteafd_core::OwnerExtent,
     reply: crate::families::ergo::operators::Reply,
     format: PartialFormat,
+    /// Per resident layer, its `[256][8192]` BF16 directions when this phase is referenced.
+    directions: Option<Vec<Buffer>>,
+    _table: Option<&'w super::reply_ref::DirectionTable<'a>>,
 }
 
 impl<'w, 'a> SparkWorker<'w, 'a> {
@@ -719,6 +765,8 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         programs: &'a Programs<'a>,
         library: &'a NativeLibrary,
         weights: &'w [Exl3Weights<'a>],
+        phases: cuteafd_loader::families::ergo::replies::ErgoPhases,
+        table: Option<&'w super::reply_ref::DirectionTable<'a>>,
         world: usize,
         extent: cuteafd_core::OwnerExtent,
         admitted: usize,
@@ -727,20 +775,26 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             !weights.is_empty(),
             "Ergo Spark owner lacks resident layers"
         );
-        let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
-            cuteafd_core::spark_reply::requested(),
-            cuteafd_loader::families::ergo::NativeSparkFormat::Exl3,
-        );
         let prefill = matches!(extent.owner, cuteafd_core::ExecutionOwner::Prefill);
-        let reply = crate::families::ergo::operators::Reply::spark(policy, prefill);
-        let format = PartialFormat::from_reply_format(policy.phase_format(prefill).into())?;
+        let reply = crate::families::ergo::operators::Reply::spark(phases, prefill);
+        let format = reply.native_format()?;
+        // A referenced phase sends every record against its layer's derived directions; the
+        // table covers exactly the resident layers, in order (contract C5: no table, no reference).
+        let directions = if reply.reference() {
+            let table = table.context("a referenced Ergo phase needs this rank's derived directions")?;
+            ensure!(table.layers.len() == weights.len(), "reply-ref table covers {} layers, {} resident",
+                table.layers.len(), weights.len());
+            Some((0..weights.len()).map(|i| table.layer(i)).collect::<Result<Vec<_>>>()?)
+        } else {
+            None
+        };
         let rank = ErgoRank::load(
             programs,
             library,
             world,
             extent.capacity as usize,
             SparkIngress::Fp8K32,
-            &[format],
+            &[(format, reply.reference())],
             library
                 .sm_count()?
                 .checked_mul(4)
@@ -773,6 +827,8 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
             extent,
             reply,
             format,
+            directions,
+            _table: table,
         })
     }
 
@@ -845,7 +901,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
         let plan = request
             .partial_plan()?
             .context("Ergo needs per-expert partial reply plan")?;
-        self.reply.validate_wire(&plan, rows)?;
+        self.reply.validate_wire(&plan, rows, request.partial_reference())?;
         let bytes = request.plane_bytes()?;
         let prefix = cuteafd_transport::EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         if !prefix.checked_add(bytes).is_some_and(|n| n <= slot.bytes) {
@@ -869,6 +925,7 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
                         input,
                         output,
                         self.format,
+                        self.directions.as_ref().map(|q| q[self.layer]),
                         self.stream.raw,
                     )
                 })
@@ -927,7 +984,7 @@ mod tests {
                 assert_eq!(descriptor.bytes, rows * EXPERTS * 4);
                 assert_eq!(descriptor.initial_words.len(), rows * EXPERTS);
                 assert!(descriptor.initial_words[..EXPERTS].iter().all(|&word| word == -1));
-                let bound = bind_plane_geometry(&layout, |owner, offset, bytes| Ok((owner, offset, bytes)))?;
+                let bound = bind_plane_geometry(&layout, ErgoSparkExl3Mode::Rank, |owner, offset, bytes| Ok((owner, offset, bytes)))?;
                 assert_eq!(bound.len(), EXPERTS);
                 let mut counts = std::collections::BTreeMap::new();
                 for (expert, p) in bound.iter().enumerate() {
@@ -952,6 +1009,27 @@ mod tests {
             }
         }
 
+        for rank in 0..6 {
+            let mut layout = manifest.balanced_residency_with_mode(layer, 6, rank, ErgoSparkExl3Mode::Grouped)?;
+            let bind = |layout: &cuteafd_loader::V41Exl3Residency| {
+                bind_plane_geometry(layout, ErgoSparkExl3Mode::Grouped, |_, at, bytes| Ok((at, bytes)))
+            };
+            assert!(bind_plane_geometry(&layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err());
+            let planes = bind(&layout)?;
+            let mut offset = 0;
+            let mut widths = std::collections::BTreeSet::new();
+            for (expert, p) in planes.iter().enumerate() {
+                widths.insert(p.width);
+                assert_eq!(p.down_trellis, (offset, HIDDEN * p.width / 2));
+                offset += p.down_trellis.1;
+                assert_eq!(p.down_suh, ((expert * 2 + 1) * 768 * 2, p.width * 2));
+                assert_eq!(p.down_svh, (expert * HIDDEN * 2, HIDDEN * 2));
+            }
+            assert_eq!(widths, [640, 768].into_iter().collect());
+            layout.loads[4].destinations[1].1 += 2;
+            assert!(bind(&layout).is_err());
+        }
+
         let mut layout = manifest.balanced_residency_with_mode(
             layer,
             6,
@@ -959,7 +1037,7 @@ mod tests {
             cuteafd_core::ErgoSparkExl3Mode::Rank,
         )?;
         let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
-            bind_plane_geometry(layout, |_, _, _| Ok(())).is_err()
+            bind_plane_geometry(layout, ErgoSparkExl3Mode::Rank, |_, _, _| Ok(())).is_err()
         };
         layout.ergo_unit_major = false;
         assert!(rejected(&layout));

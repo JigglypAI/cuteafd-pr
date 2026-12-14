@@ -11,10 +11,17 @@
 //!   `RemoteArenaStart(Engram)` adopts each Spark's already-prepopulated `ThpHostArena`,
 //!   registers `REMOTE_READ`-only `ENGRAM_SERVING` directly, connects `engram_decode` +
 //!   `engram_prefill` QP sets -> `RemoteArenaReady` -> two-phase `Commit` / `Abort`.
+//! - **`remote-arena/reply-ref`** (#573 PR5, single use at startup):
+//!   `RemoteArenaStart(ReplyRef)` adopts the worker's derived reply-ref `ThpHostArena`
+//!   ([`SparkRemoteArenaHost::with_reply_ref`]), registers it `REMOTE_READ`-only, connects one
+//!   `reply_ref` QP set -> `RemoteArenaReady` (carrying the rank's [`TableDigest`]) -> `Commit` /
+//!   `Abort`. The coordinator RDMA_READs the table into its host slice, verifies it, and
+//!   `RemoteArenaRelease(ReplyRef)` deregisters and unmaps the arena. Any failure unmaps it too;
+//!   the table is never restored, so a second `RemoteArenaStart(ReplyRef)` is refused.
 
 use crate::fabric::{self, RdmaSelection};
 use crate::remote_arena::engine::{
-    EngineConfig, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
+    EngineConfig, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine, TransferOp,
 };
 use crate::remote_arena::error::RemoteArenaError;
 use crate::remote_arena::g0::protocol::{WireArenaCaps, WireQpDesc};
@@ -25,8 +32,11 @@ use crate::remote_arena::lifecycle::{
 use cuteafd_core::remote_arena::{
     decide_two_phase, RemoteArenaDecision, RemoteArenaGrant, RemoteArenaOwner,
     RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
-    REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW,
+    REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW, REMOTE_ARENA_STRIPE_BYTES,
+    REMOTE_ARENA_THP_BYTES,
 };
+use cuteafd_core::reply_ref_table::{TableDigest, TableDigestError};
+use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::remote_arena::{
     CuteafdRemoteArenaCaps, CuteafdRemoteArenaQp, RemoteArenaAccess, RemoteArenaRole,
 };
@@ -54,7 +64,11 @@ pub const REMOTE_ARENA_CONTROL_MAGIC: [u8; 4] = *b"RACT";
 /// prepopulated before `RemoteArenaStart(Engram)` (either via single-pass contiguous SparkNest
 /// bulk push or Spark-local parallel mount read) and attached directly as `REMOTE_READ`-only
 /// `ENGRAM_SERVING`.
-pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 4;
+/// v5 adds the `reply_ref` owner, its `reply_ref` QP sets, and `reply_ref_digest` on
+/// `RemoteArenaReady` (#573 PR5).
+pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 5;
+/// Per-rank budget for the reply-ref RDMA_READ plus in-place sha256 verify (R3 §6).
+pub const REPLY_REF_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hard upper bound on any single length-prefixed JSON control frame (1 MiB).
 pub const MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// Default per-RPC I/O timeout for startup control handshakes (covers 2 MiB THP fault-in on large arenas).
@@ -104,6 +118,14 @@ pub enum RemoteArenaControlError {
     Backend(#[from] RemoteArenaError),
     #[error("invalid control argument: {0}")]
     InvalidArgument(String),
+    #[error("reply-ref table from rank {rank} failed verification: {source}")]
+    ReplyRefDigest {
+        rank: usize,
+        #[source]
+        source: TableDigestError,
+    },
+    #[error("reply-ref table read from rank {rank} failed: {detail}")]
+    ReplyRefRead { rank: usize, detail: String },
 }
 
 impl RemoteArenaControlError {
@@ -133,6 +155,8 @@ pub struct RequestedQpSets {
     pub engram_decode: Option<Vec<WireQpDesc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engram_prefill: Option<Vec<WireQpDesc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_ref: Option<Vec<WireQpDesc>>,
 }
 
 /// Responder QP descriptors returned from one Spark rank in `RemoteArenaReady`.
@@ -144,6 +168,8 @@ pub struct ReadyQpSets {
     pub engram_decode: Option<Vec<WireQpDesc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engram_prefill: Option<Vec<WireQpDesc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_ref: Option<Vec<WireQpDesc>>,
 }
 
 /// Wire requests sent by the coordinator on a `b"RACT"` framed control stream.
@@ -177,6 +203,9 @@ pub enum RemoteArenaControlRequest {
     /// Spark rank (destroying responder QPs, deregistering the MR, retiring registration ledger
     /// accounting, and unmapping the KV THP arena — or restoring the prepopulated Engram THP arena
     /// when `discard_prepopulated == false`).
+    ///
+    /// For `owner == RemoteArenaOwner::ReplyRef` the arena is always unmapped (committed or still
+    /// awaiting adoption), whatever `discard_prepopulated` says: the table is single use.
     ///
     /// When `discard_prepopulated == true`:
     /// - Refused fail-closed with a typed error when `owner == RemoteArenaOwner::Kv`.
@@ -213,6 +242,9 @@ pub enum RemoteArenaControlResponse {
         caps: WireArenaCaps,
         negotiated_depth: u32,
         qp_sets: ReadyQpSets,
+        /// The rank's reply-ref table digest; present exactly for `owner == ReplyRef`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_ref_digest: Option<TableDigest>,
     },
     Refused {
         worker_session_id: u64,
@@ -651,6 +683,18 @@ struct CommittedEngramSlot<D: RemoteArenaResponderDriver> {
     arena: CommittedRemoteArena<D::Registrar>,
 }
 
+struct CommittedReplyRefSlot<D: RemoteArenaResponderDriver> {
+    // Field drop order: QP set MUST drop BEFORE `arena` deregisters its MR!
+    qps: D::QpSet,
+    arena: CommittedRemoteArena<D::Registrar>,
+}
+
+/// The worker's derived reply-ref table awaiting `RemoteArenaStart(ReplyRef)`.
+struct PrepopulatedReplyRef {
+    arena: ThpHostArena,
+    digest: TableDigest,
+}
+
 enum OwnerSlot<T> {
     Empty,
     InProgress,
@@ -659,8 +703,10 @@ enum OwnerSlot<T> {
 
 struct HostState<D: RemoteArenaResponderDriver> {
     prepopulated_engram: Option<ThpHostArena>,
+    prepopulated_reply_ref: Option<PrepopulatedReplyRef>,
     kv: OwnerSlot<CommittedKvSlot<D>>,
     engram: OwnerSlot<CommittedEngramSlot<D>>,
+    reply_ref: OwnerSlot<CommittedReplyRefSlot<D>>,
 }
 
 /// RAII reservation clearing `OwnerSlot::InProgress` back to `OwnerSlot::Empty` on any early
@@ -702,6 +748,11 @@ impl<D: RemoteArenaResponderDriver> Drop for OwnerReservationGuard<'_, D> {
                     guard.engram = OwnerSlot::Empty;
                 }
             }
+            RemoteArenaOwner::ReplyRef => {
+                if matches!(guard.reply_ref, OwnerSlot::InProgress) {
+                    guard.reply_ref = OwnerSlot::Empty;
+                }
+            }
         }
     }
 }
@@ -730,8 +781,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             driver,
             state: Mutex::new(HostState {
                 prepopulated_engram,
+                prepopulated_reply_ref: None,
                 kv: OwnerSlot::Empty,
                 engram: OwnerSlot::Empty,
+                reply_ref: OwnerSlot::Empty,
             }),
             next_mr_generation: AtomicU64::new(0),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
@@ -741,6 +794,49 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Hands the host the worker's derived reply-ref table (#573 PR5): `arena` holds this rank's
+    /// `q[Ls][256][8192]` BF16 table, already populated and not yet MR-registered, and `digest`
+    /// describes it. `RemoteArenaStart(ReplyRef)` adopts it `REMOTE_READ`-only. A refused or
+    /// aborted handshake that adopted it unmaps it, and `RemoteArenaRelease(ReplyRef)` unmaps it
+    /// whether committed or still waiting. Refuses a digest that is invalid, names another rank,
+    /// or whose `table_bytes` differ from the arena.
+    pub fn with_reply_ref(
+        mut self,
+        arena: ThpHostArena,
+        digest: TableDigest,
+    ) -> Result<Self, RemoteArenaControlError> {
+        digest.validate().map_err(|source| RemoteArenaControlError::ReplyRefDigest {
+            rank: self.rank,
+            source,
+        })?;
+        if digest.rank != self.rank {
+            return Err(RemoteArenaControlError::InvalidArgument(format!(
+                "reply-ref digest names rank {}, host is rank {}",
+                digest.rank, self.rank
+            )));
+        }
+        if arena.len() as u64 != digest.table_bytes || arena.len() % REMOTE_ARENA_THP_BYTES != 0 {
+            return Err(RemoteArenaControlError::InvalidArgument(format!(
+                "reply-ref arena is {} B, digest binds {} B in whole 2 MiB pages",
+                arena.len(),
+                digest.table_bytes
+            )));
+        }
+        if arena.is_mr_registered() {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "reply-ref arena is already MR-registered".into(),
+            ));
+        }
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if state.prepopulated_reply_ref.is_some() {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "reply-ref table already handed to this host".into(),
+            ));
+        }
+        state.prepopulated_reply_ref = Some(PrepopulatedReplyRef { arena, digest });
+        Ok(self)
     }
 
     pub fn rank(&self) -> usize {
@@ -771,6 +867,35 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             .unwrap_or_else(|e| e.into_inner())
             .prepopulated_engram
             .is_some()
+    }
+
+    pub fn has_prepopulated_reply_ref(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepopulated_reply_ref
+            .is_some()
+    }
+
+    pub fn has_committed_reply_ref(&self) -> bool {
+        matches!(
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).reply_ref,
+            OwnerSlot::Committed(_)
+        )
+    }
+
+    /// Reply-ref table bytes this host still maps (awaiting adoption or committed).
+    pub fn reply_ref_retained_bytes(&self) -> usize {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = guard
+            .prepopulated_reply_ref
+            .as_ref()
+            .map_or(0, |p| p.arena.len());
+        let committed = match &guard.reply_ref {
+            OwnerSlot::Committed(slot) => slot.arena.bytes(),
+            OwnerSlot::Empty | OwnerSlot::InProgress => 0,
+        };
+        pending + committed
     }
 
     pub fn committed_engram_rkey(&self) -> Option<u32> {
@@ -964,6 +1089,20 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         self.rank
                     )),
                 },
+                RemoteArenaOwner::ReplyRef => match &guard.reply_ref {
+                    OwnerSlot::Empty => {
+                        guard.reply_ref = OwnerSlot::InProgress;
+                        Ok(())
+                    }
+                    OwnerSlot::InProgress => Err(format!(
+                        "owner {owner:?} handshake already in progress on rank {}",
+                        self.rank
+                    )),
+                    OwnerSlot::Committed(_) => Err(format!(
+                        "owner {owner:?} already committed on rank {}",
+                        self.rank
+                    )),
+                },
             };
             if let Err(detail) = slot_state {
                 drop(guard);
@@ -1003,6 +1142,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let depth = negotiate_read_depth(endpoint.caps, initiator_caps);
         let mtu = negotiated_mtu(endpoint.caps, initiator_caps);
         let is_prepopulated_engram = matches!(owner, RemoteArenaOwner::Engram);
+        let mut reply_ref_digest = None;
 
         // Stage the THP arena + MR according to owner: KV allocates fresh 2 MiB THP; Engram adopts
         // its already-prepopulated `ThpHostArena` (SparkNest bulk push or Spark-local mount read).
@@ -1058,6 +1198,43 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     },
                 }
             }
+            RemoteArenaOwner::ReplyRef => {
+                // Single use: the table leaves the host here and is never restored, so any
+                // refusal below unmaps it and a later Start finds nothing to adopt.
+                let taken = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prepopulated_reply_ref
+                    .take();
+                match taken {
+                    None => Err(RemoteArenaRefusal::RegistrationFailed {
+                        detail: format!(
+                            "rank {} has no reply-ref table to serve (never derived, or already released)",
+                            self.rank
+                        ),
+                    }),
+                    Some(PrepopulatedReplyRef { arena, .. }) if arena.len() != arena_len => {
+                        Err(RemoteArenaRefusal::RegistrationFailed {
+                            detail: format!(
+                                "rank {} reply-ref table is {} B, coordinator expects {arena_len} B",
+                                self.rank,
+                                arena.len()
+                            ),
+                        })
+                    }
+                    Some(PrepopulatedReplyRef { arena, digest }) => {
+                        reply_ref_digest = Some(digest);
+                        StagedRemoteArena::from_prepopulated_thp(
+                            RemoteArenaOwner::ReplyRef,
+                            arena,
+                            RemoteArenaAccess::ENGRAM_SERVING,
+                            Arc::clone(&endpoint.registrar),
+                        )
+                        .map_err(|(refusal, _unmapped)| refusal)
+                    }
+                }
+            }
         };
 
         let staged_arena = match staged_arena {
@@ -1082,6 +1259,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         enum StagedQps<Q> {
             Kv(Q),
             EngramServing { decode: Q, prefill: Q },
+            ReplyRef(Q),
         }
 
         let qp_build: Result<(StagedQps<D::QpSet>, ReadyQpSets), RemoteArenaError> = (|| {
@@ -1147,6 +1325,30 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         },
                     ))
                 }
+                RemoteArenaOwner::ReplyRef => {
+                    let req = qp_sets
+                        .reply_ref
+                        .as_deref()
+                        .filter(|q| !q.is_empty())
+                        .ok_or_else(|| {
+                            RemoteArenaError::InvalidArgument(
+                                "missing reply_ref QP descriptors".into(),
+                            )
+                        })?;
+                    let (set, wire) = self.driver.create_and_connect_responder_set(
+                        &endpoint,
+                        "reply-ref",
+                        req,
+                        depth,
+                    )?;
+                    Ok((
+                        StagedQps::ReplyRef(set),
+                        ReadyQpSets {
+                            reply_ref: Some(wire),
+                            ..Default::default()
+                        },
+                    ))
+                }
             }
         })();
 
@@ -1187,6 +1389,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             caps: endpoint.caps.into(),
             negotiated_depth: depth,
             qp_sets: ready_qps,
+            reply_ref_digest,
         };
         if let Err(err) = write_len_frame(stream, &ready) {
             // Destroy staged QPs FIRST, then abort arena cleanly (restoring prepopulated THP for Engram).
@@ -1229,6 +1432,13 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                             guard.engram = OwnerSlot::Committed(CommittedEngramSlot {
                                 _decode_qps: decode,
                                 _prefill_qps: prefill,
+                                arena: committed,
+                            });
+                        }
+                        StagedQps::ReplyRef(qps) => {
+                            debug_assert!(matches!(guard.reply_ref, OwnerSlot::InProgress));
+                            guard.reply_ref = OwnerSlot::Committed(CommittedReplyRefSlot {
+                                qps,
                                 arena: committed,
                             });
                         }
@@ -1357,6 +1567,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         enum TakenSlot<D: RemoteArenaResponderDriver> {
             Kv(CommittedKvSlot<D>),
             Engram(CommittedEngramSlot<D>),
+            ReplyRef(CommittedReplyRefSlot<D>),
         }
 
         enum ReleaseSlotLookup<'a, D: RemoteArenaResponderDriver> {
@@ -1412,6 +1623,26 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         )
                     }
                 },
+                // Single use: release always unmaps a table still awaiting adoption, whatever
+                // `discard_prepopulated` says, so a failed startup leaves zero reply-ref bytes.
+                RemoteArenaOwner::ReplyRef => match &guard.reply_ref {
+                    OwnerSlot::Empty => ReleaseSlotLookup::Empty(
+                        guard.prepopulated_reply_ref.take().map(|p| p.arena),
+                    ),
+                    OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
+                    OwnerSlot::Committed(_) => {
+                        let OwnerSlot::Committed(slot) =
+                            std::mem::replace(&mut guard.reply_ref, OwnerSlot::InProgress)
+                        else {
+                            unreachable!();
+                        };
+                        ReleaseSlotLookup::Committed(
+                            TakenSlot::ReplyRef(slot),
+                            guard.prepopulated_reply_ref.take().map(|p| p.arena),
+                            OwnerReservationGuard::new(self, owner),
+                        )
+                    }
+                },
             }
         };
 
@@ -1438,7 +1669,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         ?owner,
                         bytes = thp.len(),
                         %reason,
-                        "unmapping uncommitted prepopulated Engram THP arena per discard_prepopulated=true"
+                        "unmapping uncommitted prepopulated THP arena on RemoteArenaRelease"
                     );
                     drop(thp);
                 }
@@ -1493,6 +1724,11 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 } else {
                     arena.release()
                 }
+            }
+            TakenSlot::ReplyRef(CommittedReplyRefSlot { qps, arena }) => {
+                // Destroy the responder QP set BEFORE deregistering the MR and unmapping.
+                drop(qps);
+                arena.release()
             }
         };
 
@@ -1773,6 +2009,62 @@ fn release_one_peer_until(
     }
 }
 
+/// READs one rank's whole reply-ref table into its landing slice (one op per 2 MiB stripe at the
+/// same offset in the slice), then verifies its sha256 in place, all within `timeout`.
+fn read_one_reply_ref_rank<B: RemoteArenaBackend, L: ReplyRefLanding + ?Sized>(
+    rank: &mut AttachedReplyRefRank<B>,
+    landing: &L,
+    region: u32,
+    slice_bytes: usize,
+    timeout: Duration,
+) -> Result<(), RemoteArenaControlError> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let read_err = |detail: String| RemoteArenaControlError::ReplyRefRead {
+        rank: rank.rank,
+        detail,
+    };
+    let base = rank.rank as u64 * slice_bytes as u64;
+    let ops: Vec<TransferOp> = (0..slice_bytes / REMOTE_ARENA_STRIPE_BYTES)
+        .map(|stripe| {
+            let offset = (stripe * REMOTE_ARENA_STRIPE_BYTES) as u64;
+            TransferOp {
+                local_region: region,
+                local_offset: base + offset,
+                remote_offset: offset,
+                rkey: rank.rkey,
+                bytes: REMOTE_ARENA_STRIPE_BYTES as u32,
+            }
+        })
+        .collect();
+    let transfer = rank
+        .engine
+        .submit(RemoteArenaOpcode::Read, ops, None)
+        .map_err(|err| read_err(format!("submit: {err}")))?;
+    let done = rank
+        .engine
+        .wait(transfer, deadline.saturating_duration_since(Instant::now()))
+        .map_err(|err| read_err(format!("RDMA_READ: {err}")))?;
+    if !done {
+        // Prove DMA quiescence (bounded drain) before the landing can be reused.
+        let drained = rank.engine.fail_and_drain("reply-ref RDMA_READ timed out");
+        return Err(read_err(format!("RDMA_READ timed out after {timeout:?}: {drained}")));
+    }
+    // SAFETY: the one transfer into this rank's slice completed above, and nothing posts into
+    // it again; the other ranks' threads only write their own disjoint slices.
+    let landed = unsafe { landing.slice(rank.rank) };
+    rank.digest
+        .verify_table_bytes(landed)
+        .map_err(|source| RemoteArenaControlError::ReplyRefDigest {
+            rank: rank.rank,
+            source,
+        })?;
+    if Instant::now() > deadline {
+        return Err(read_err(format!("READ plus verify exceeded {timeout:?}")));
+    }
+    Ok(())
+}
+
 /// Committed per-rank `remote-arena/kv` attachment returned by [`RemoteArenaClusterClient::attach_kv`].
 pub struct AttachedKvRank<B: RemoteArenaBackend> {
     pub rank: usize,
@@ -1797,6 +2089,36 @@ pub struct AttachedEngramServingRank<B: RemoteArenaBackend> {
     pub mr_generation: u64,
     pub decode_engine: RemoteArenaEngine<B>,
     pub prefill_engine: RemoteArenaEngine<B>,
+}
+
+/// Committed per-rank `remote-arena/reply-ref` (`REMOTE_READ`-only) attachment returned by
+/// [`RemoteArenaClusterClient::attach_reply_ref`].
+pub struct AttachedReplyRefRank<B: RemoteArenaBackend> {
+    pub rank: usize,
+    pub arena_bytes: u64,
+    pub registration_bytes: u64,
+    pub rkey: u32,
+    pub mr_generation: u64,
+    /// The rank's table digest from its `RemoteArenaReady` frame (not yet verified).
+    pub digest: TableDigest,
+    pub engine: RemoteArenaEngine<B>,
+}
+
+/// Coordinator landing for reply-ref tables: one registered local MR (`LOCAL_WRITE`) holding
+/// `ranks()` contiguous slices of `slice_bytes()` each, rank `r`'s slice at `r * slice_bytes()`
+/// (the rank-major host table `host[R][Ls][256][8192]`).
+pub trait ReplyRefLanding {
+    /// Local MR region every READ lands in.
+    fn local_region(&self) -> u32;
+    fn ranks(&self) -> usize;
+    fn slice_bytes(&self) -> usize;
+    /// Rank `rank`'s landed slice. Implementations form it from a raw pointer, never by
+    /// borrowing the whole landing: the NIC may still be writing the other ranks' slices.
+    ///
+    /// # Safety
+    /// Every READ into this rank's slice has completed or was proven drained, and none is
+    /// posted into it while the returned borrow lives. Slices of different ranks are disjoint.
+    unsafe fn slice(&self, rank: usize) -> &[u8];
 }
 
 /// Coordinator-side cluster client executing parallel two-phase RemoteArena control handshakes.
@@ -1880,6 +2202,187 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     ) -> Result<Vec<AttachedEngramServingRank<D::Backend>>, RemoteArenaControlError> {
         let staged = self.start_cluster_phase1(peers, RemoteArenaOwner::Engram, per_rank_bytes)?;
         self.commit_engram_serving_phase2(staged, engine_config)
+    }
+
+    /// Two-phase `remote-arena/reply-ref` cluster attachment across `peers` (#573 PR5): every rank
+    /// adopts its derived table `REMOTE_READ`-only and connects one `reply_ref` QP set; each
+    /// returned rank carries the digest from its `RemoteArenaReady`. Callers normally use
+    /// [`Self::read_reply_ref_tables`], which also reads, verifies, and releases.
+    pub fn attach_reply_ref(
+        &self,
+        peers: &[SparkControlPeer],
+        per_rank_bytes: usize,
+        engine_config: EngineConfig,
+    ) -> Result<Vec<AttachedReplyRefRank<D::Backend>>, RemoteArenaControlError> {
+        let staged =
+            self.start_cluster_phase1(peers, RemoteArenaOwner::ReplyRef, per_rank_bytes)?;
+        let committed = self.commit_single_set_phase2(staged, SingleSet::ReplyRef, engine_config)?;
+        let mut attached = Vec::with_capacity(committed.len());
+        let mut missing = None;
+        for c in committed {
+            let Some(digest) = c.reply_ref_digest else {
+                missing = Some(c.peer.rank);
+                break;
+            };
+            attached.push(AttachedReplyRefRank {
+                rank: c.peer.rank,
+                arena_bytes: c.arena_bytes,
+                registration_bytes: c.registration_bytes,
+                rkey: c.rkey,
+                mr_generation: c.mr_generation,
+                digest,
+                engine: c.engine,
+            });
+        }
+        if let Some(rank) = missing {
+            drop(attached);
+            let reason = format!("rank {rank} committed reply-ref without a digest");
+            let _ = self.release_owner_with_deadline(
+                peers,
+                RemoteArenaOwner::ReplyRef,
+                &reason,
+                self.rollback_deadline(),
+            );
+            return Err(RemoteArenaControlError::TwoPhaseAborted {
+                owner: RemoteArenaOwner::ReplyRef,
+                detail: reason,
+            });
+        }
+        Ok(attached)
+    }
+
+    /// Startup reply-ref transport (#573 PR5, R3 §6): attaches `remote-arena/reply-ref` on every
+    /// rank of `peers` (rank order, `peers[r].rank == r`), checks each `RemoteArenaReady` digest
+    /// against `predicted[r]` (every field but `table_sha256`), RDMA_READs each rank's table into
+    /// `landing` slice `r` over its QP set (one 2 MiB `TransferOp` per stripe), verifies the
+    /// sha256 of each landed slice in place within `per_rank_timeout` (READ plus verify), then
+    /// releases every rank. Every rank is released on failure as well, and any failure (digest,
+    /// QP error, timeout, release) is fatal: no partial result and no retry. Returns the
+    /// received digests in rank order.
+    pub fn read_reply_ref_tables<L: ReplyRefLanding + Sync + ?Sized>(
+        &self,
+        peers: &[SparkControlPeer],
+        landing: &mut L,
+        predicted: &[TableDigest],
+        per_rank_timeout: Duration,
+    ) -> Result<Vec<TableDigest>, RemoteArenaControlError> {
+        let result = self.read_reply_ref_tables_attached(peers, landing, predicted, per_rank_timeout);
+        let (reason, deadline) = match &result {
+            Ok(_) => (
+                "reply-ref tables landed and verified".to_owned(),
+                self.release_in_progress_deadline.unwrap_or(self.timeout),
+            ),
+            Err(err) => (format!("reply-ref startup read failed: {err}"), self.rollback_deadline()),
+        };
+        let released =
+            self.release_owner_with_deadline(peers, RemoteArenaOwner::ReplyRef, &reason, deadline);
+        match (result, released) {
+            (Ok(digests), Ok(())) => Ok(digests),
+            (Ok(_), Err(release_err)) => Err(release_err),
+            (Err(err), Ok(())) => Err(err),
+            (Err(err), Err(release_err)) => {
+                tracing::error!(
+                    %err,
+                    %release_err,
+                    "reply-ref release after a failed startup read is incomplete"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn read_reply_ref_tables_attached<L: ReplyRefLanding + Sync + ?Sized>(
+        &self,
+        peers: &[SparkControlPeer],
+        landing: &mut L,
+        predicted: &[TableDigest],
+        per_rank_timeout: Duration,
+    ) -> Result<Vec<TableDigest>, RemoteArenaControlError> {
+        let ranks = peers.len();
+        let slice_bytes = landing.slice_bytes();
+        if ranks == 0 {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "reply-ref read requires at least one Spark peer".into(),
+            ));
+        }
+        if landing.ranks() != ranks || predicted.len() != ranks {
+            return Err(RemoteArenaControlError::InvalidArgument(format!(
+                "reply-ref read has {ranks} peers, {} landing slices, {} predicted digests",
+                landing.ranks(),
+                predicted.len()
+            )));
+        }
+        if slice_bytes == 0 || slice_bytes % REMOTE_ARENA_STRIPE_BYTES != 0 {
+            return Err(RemoteArenaControlError::InvalidArgument(format!(
+                "reply-ref slice of {slice_bytes} B is not whole 2 MiB stripes"
+            )));
+        }
+        for (idx, (peer, digest)) in peers.iter().zip(predicted).enumerate() {
+            if peer.rank != idx {
+                return Err(RemoteArenaControlError::InvalidArgument(format!(
+                    "reply-ref peers must be in rank order: position {idx} holds rank {}",
+                    peer.rank
+                )));
+            }
+            digest
+                .validate()
+                .map_err(|source| RemoteArenaControlError::ReplyRefDigest { rank: idx, source })?;
+            if digest.rank != idx || digest.world != ranks || digest.table_bytes != slice_bytes as u64
+            {
+                return Err(RemoteArenaControlError::InvalidArgument(format!(
+                    "predicted reply-ref digest {idx} is rank {} of {} with {} B; landing expects rank {idx} of {ranks} with {slice_bytes} B",
+                    digest.rank, digest.world, digest.table_bytes
+                )));
+            }
+        }
+
+        let mut attached = self.attach_reply_ref(peers, slice_bytes, EngineConfig::default())?;
+        for (rank, predicted) in attached.iter().zip(predicted) {
+            if rank.arena_bytes != slice_bytes as u64 {
+                return Err(RemoteArenaControlError::ReplyRefRead {
+                    rank: rank.rank,
+                    detail: format!(
+                        "Spark serves {} B, landing slice is {slice_bytes} B",
+                        rank.arena_bytes
+                    ),
+                });
+            }
+            rank.digest.check_against_prediction(predicted).map_err(|source| {
+                RemoteArenaControlError::ReplyRefDigest {
+                    rank: rank.rank,
+                    source,
+                }
+            })?;
+        }
+
+        let region = landing.local_region();
+        let landing: &L = landing;
+        let outcomes: Vec<Result<(), RemoteArenaControlError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = attached
+                .iter_mut()
+                .map(|rank| {
+                    scope.spawn(move || {
+                        read_one_reply_ref_rank(rank, landing, region, slice_bytes, per_rank_timeout)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(rank, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(RemoteArenaControlError::ReplyRefRead {
+                            rank,
+                            detail: "reply-ref read thread panicked".into(),
+                        })
+                    })
+                })
+                .collect()
+        });
+        if let Some(err) = outcomes.into_iter().find_map(Result::err) {
+            return Err(err);
+        }
+        Ok(attached.into_iter().map(|rank| rank.digest).collect())
     }
 
     /// Best-effort post-commit release of `owner` across every target Spark peer in `peers`.
@@ -2063,6 +2566,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut kv_backend = None;
         let mut dec_backend = None;
         let mut pre_backend = None;
+        let mut reply_ref_backend = None;
         let mut req_qps = RequestedQpSets::default();
 
         let prep: Result<(), RemoteArenaError> = (|| match owner {
@@ -2085,6 +2589,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 pre_backend = Some(pb);
                 req_qps.engram_decode = Some(dw);
                 req_qps.engram_prefill = Some(pw);
+                Ok(())
+            }
+            RemoteArenaOwner::ReplyRef => {
+                let (b, wire) = self
+                    .driver
+                    .create_initiator_set(self.qps_per_set, self.window_per_qp)?;
+                reply_ref_backend = Some(b);
+                req_qps.reply_ref = Some(wire);
                 Ok(())
             }
         })();
@@ -2171,6 +2683,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 mtu,
                 negotiated_depth,
                 qp_sets,
+                reply_ref_digest,
                 ..
             } => {
                 if worker_session_id != peer.worker_session_id {
@@ -2210,6 +2723,26 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                         },
                     };
                 }
+                if (owner == RemoteArenaOwner::ReplyRef) != reply_ref_digest.is_some() {
+                    let detail = format!(
+                        "RemoteArenaReady({owner:?}) reply_ref_digest presence is {}, expected {}",
+                        reply_ref_digest.is_some(),
+                        owner == RemoteArenaOwner::ReplyRef
+                    );
+                    let _ = write_len_frame_until(
+                        &mut stream,
+                        &RemoteArenaControlRequest::Abort {
+                            worker_session_id: peer.worker_session_id,
+                            owner,
+                            reason: detail.clone(),
+                        },
+                        Instant::now() + self.rollback_deadline(),
+                    );
+                    return Phase1RankResult::Failed {
+                        rank: peer.rank,
+                        refusal: RemoteArenaRefusal::RegistrationFailed { detail },
+                    };
+                }
                 Phase1RankResult::Staged(StagedStartRank {
                     peer,
                     stream,
@@ -2225,9 +2758,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                     mtu,
                     negotiated_depth,
                     remote_qps: qp_sets,
+                    reply_ref_digest,
                     kv_backend,
                     decode_backend: dec_backend,
                     prefill_backend: pre_backend,
+                    reply_ref_backend,
                 })
             }
             RemoteArenaControlResponse::Refused { reason, .. } => Phase1RankResult::Failed {
@@ -2249,45 +2784,66 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
 
     fn commit_kv_phase2(
         &self,
-        mut staged: Vec<StagedStartRank<D::Backend>>,
+        staged: Vec<StagedStartRank<D::Backend>>,
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
+        Ok(self
+            .commit_single_set_phase2(staged, SingleSet::Kv, engine_config)?
+            .into_iter()
+            .map(|c| AttachedKvRank {
+                rank: c.peer.rank,
+                arena_bytes: c.arena_bytes,
+                registration_bytes: c.registration_bytes,
+                rkey: c.rkey,
+                rdma_device: c.rdma_device,
+                rdma_port: c.rdma_port,
+                gid_index: c.gid_index,
+                mtu: c.mtu,
+                negotiated_depth: c.negotiated_depth,
+                engine: c.engine,
+            })
+            .collect())
+    }
+
+    /// Phase 2 for a start that connects one QP set (`Kv` or `ReplyRef`): connects every rank's
+    /// initiator set and builds every engine BEFORE sending any `Commit`, aborting every rank on
+    /// a local failure, then commits rank by rank, rolling back (Abort the rest, Release the
+    /// committed) on a failed `Commit`.
+    fn commit_single_set_phase2(
+        &self,
+        mut staged: Vec<StagedStartRank<D::Backend>>,
+        set: SingleSet,
+        engine_config: EngineConfig,
+    ) -> Result<Vec<CommittedStartRank<D::Backend>>, RemoteArenaControlError> {
+        let owner = set.owner();
+        let label = set.label();
         let mut connect_err = None;
         for entry in &mut staged {
-            let Some(remote_qps) = entry.remote_qps.kv.as_deref() else {
-                connect_err = Some(format!(
-                    "rank {} missing kv responder QP descriptors",
-                    entry.peer.rank
-                ));
+            let rank = entry.peer.rank;
+            let depth = entry.negotiated_depth;
+            let (remote_qps, backend) = entry.single_set(set);
+            let Some(remote_qps) = remote_qps else {
+                connect_err = Some(format!("rank {rank} missing {label} responder QP descriptors"));
                 break;
             };
-            let Some(backend) = entry.kv_backend.as_mut() else {
-                connect_err = Some(format!(
-                    "rank {} missing local kv initiator backend",
-                    entry.peer.rank
-                ));
+            let Some(backend) = backend else {
+                connect_err = Some(format!("rank {rank} missing local {label} initiator backend"));
                 break;
             };
-            if let Err(err) =
-                self.driver
-                    .connect_initiator_set(backend, remote_qps, entry.negotiated_depth)
-            {
-                connect_err = Some(format!(
-                    "rank {} kv initiator connect failed: {err}",
-                    entry.peer.rank
-                ));
+            if let Err(err) = self.driver.connect_initiator_set(backend, remote_qps, depth) {
+                connect_err = Some(format!("rank {rank} {label} initiator connect failed: {err}"));
                 break;
             }
         }
         if let Some(reason) = connect_err {
             Self::abort_start_ranks_until(
                 staged,
-                RemoteArenaOwner::Kv,
+                owner,
                 &reason,
                 Instant::now() + self.rollback_deadline(),
             );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
-                owner: RemoteArenaOwner::Kv,
+                owner,
                 detail: reason,
             });
         }
@@ -2297,12 +2853,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut built_engines = Vec::with_capacity(staged.len());
         let mut engine_err = None;
         for entry in &mut staged {
-            let backend = entry.kv_backend.take().expect("validated kv backend");
+            let backend = entry
+                .take_single_backend(set)
+                .expect("validated single-set backend");
             match RemoteArenaEngine::new(backend, engine_config) {
                 Ok(engine) => built_engines.push(engine),
                 Err(err) => {
                     engine_err = Some(format!(
-                        "rank {} kv RemoteArenaEngine::new failed: {err}",
+                        "rank {} {label} RemoteArenaEngine::new failed: {err}",
                         entry.peer.rank
                     ));
                     break;
@@ -2313,61 +2871,62 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             drop(built_engines);
             Self::abort_start_ranks_until(
                 staged,
-                RemoteArenaOwner::Kv,
+                owner,
                 &reason,
                 Instant::now() + self.rollback_deadline(),
             );
             return Err(RemoteArenaControlError::TwoPhaseAborted {
-                owner: RemoteArenaOwner::Kv,
+                owner,
                 detail: reason,
             });
         }
 
-        let mut attached = Vec::with_capacity(staged.len());
+        let mut committed = Vec::with_capacity(staged.len());
         let mut committed_peers = Vec::with_capacity(staged.len());
         let mut iter = staged.into_iter().zip(built_engines);
         while let Some((mut entry, engine)) = iter.next() {
-            if let Err(err) = Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Kv)
-            {
+            if let Err(err) = Self::send_commit(&mut entry.stream, entry.peer, owner) {
                 let failed_peer = entry.peer;
-                let reason = format!("rank {} Commit(Kv) failed: {err}", failed_peer.rank);
+                let reason = format!("rank {} Commit({owner:?}) failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
-                drop(attached);
+                drop(committed);
                 drop(engine);
                 drop(entry);
                 committed_peers.push(failed_peer);
                 if let Err(release_err) = self.rollback_partial_start_commit(
                     remaining,
                     &committed_peers,
-                    RemoteArenaOwner::Kv,
+                    owner,
                     &reason,
                 ) {
                     tracing::error!(
-                        owner = ?RemoteArenaOwner::Kv,
+                        ?owner,
                         %release_err,
-                        "Spark KV release after Commit(Kv) failure incomplete; arenas may stay committed"
+                        "Spark release after Commit failure incomplete; arenas may stay committed"
                     );
                 }
                 return Err(RemoteArenaControlError::TwoPhaseAborted {
-                    owner: RemoteArenaOwner::Kv,
+                    owner,
                     detail: reason,
                 });
             }
             committed_peers.push(entry.peer);
-            attached.push(AttachedKvRank {
-                rank: entry.peer.rank,
+            committed.push(CommittedStartRank {
+                peer: entry.peer,
                 arena_bytes: entry.arena_bytes,
                 registration_bytes: entry.registration_bytes,
                 rkey: entry.rkey,
+                mr_generation: entry.mr_generation,
                 rdma_device: entry.rdma_device,
                 rdma_port: entry.rdma_port,
                 gid_index: entry.gid_index,
                 mtu: entry.mtu,
                 negotiated_depth: entry.negotiated_depth,
+                reply_ref_digest: entry.reply_ref_digest,
                 engine,
             });
         }
-        Ok(attached)
+        Ok(committed)
     }
 
     fn commit_engram_serving_phase2(
@@ -2633,9 +3192,69 @@ struct StagedStartRank<B> {
     mtu: u32,
     negotiated_depth: u32,
     remote_qps: ReadyQpSets,
+    reply_ref_digest: Option<TableDigest>,
     kv_backend: Option<B>,
     decode_backend: Option<B>,
     prefill_backend: Option<B>,
+    reply_ref_backend: Option<B>,
+}
+
+/// The single QP set a `Kv` or `ReplyRef` start connects before `Commit`.
+#[derive(Debug, Clone, Copy)]
+enum SingleSet {
+    Kv,
+    ReplyRef,
+}
+
+impl SingleSet {
+    fn owner(self) -> RemoteArenaOwner {
+        match self {
+            Self::Kv => RemoteArenaOwner::Kv,
+            Self::ReplyRef => RemoteArenaOwner::ReplyRef,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Kv => "kv",
+            Self::ReplyRef => "reply_ref",
+        }
+    }
+}
+
+impl<B> StagedStartRank<B> {
+    fn single_set(&mut self, set: SingleSet) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
+        match set {
+            SingleSet::Kv => (self.remote_qps.kv.as_deref(), self.kv_backend.as_mut()),
+            SingleSet::ReplyRef => (
+                self.remote_qps.reply_ref.as_deref(),
+                self.reply_ref_backend.as_mut(),
+            ),
+        }
+    }
+
+    fn take_single_backend(&mut self, set: SingleSet) -> Option<B> {
+        match set {
+            SingleSet::Kv => self.kv_backend.take(),
+            SingleSet::ReplyRef => self.reply_ref_backend.take(),
+        }
+    }
+}
+
+/// One rank committed by [`RemoteArenaClusterClient::commit_single_set_phase2`].
+struct CommittedStartRank<B: RemoteArenaBackend> {
+    peer: SparkControlPeer,
+    arena_bytes: u64,
+    registration_bytes: u64,
+    rkey: u32,
+    mr_generation: u64,
+    rdma_device: String,
+    rdma_port: u32,
+    gid_index: u32,
+    mtu: u32,
+    negotiated_depth: u32,
+    reply_ref_digest: Option<TableDigest>,
+    engine: RemoteArenaEngine<B>,
 }
 
 /// Deterministic in-memory RDMA control+data fabric for fast (<0.5 s) loopback integration tests
@@ -3272,6 +3891,98 @@ pub mod test_fabric {
             self.destroyed = true;
             Ok(())
         }
+    }
+
+    /// Heap-backed [`ReplyRefLanding`] over one coordinator-registered `LOCAL_WRITE` MR holding
+    /// `ranks` contiguous slices (the CPU stand-in for the pinned device-mapped host table).
+    pub struct HeapReplyRefLanding {
+        buffer: crate::remote_arena::engram::RegisteredHostBuffer,
+        ranks: usize,
+        slice_bytes: usize,
+    }
+
+    impl HeapReplyRefLanding {
+        pub fn new(ranks: usize, slice_bytes: usize, registrar: Arc<MockInitiatorDriver>) -> Self {
+            let buffer = crate::remote_arena::engram::RegisteredHostBuffer::allocate_and_register(
+                ranks * slice_bytes,
+                registrar,
+            )
+            .expect("register heap reply-ref landing");
+            Self {
+                buffer,
+                ranks,
+                slice_bytes,
+            }
+        }
+    }
+
+    impl ReplyRefLanding for HeapReplyRefLanding {
+        fn local_region(&self) -> u32 {
+            self.buffer.region()
+        }
+        fn ranks(&self) -> usize {
+            self.ranks
+        }
+        fn slice_bytes(&self) -> usize {
+            self.slice_bytes
+        }
+        unsafe fn slice(&self, rank: usize) -> &[u8] {
+            assert!(rank < self.ranks);
+            // SAFETY: in bounds of the live buffer; the caller proves this slice is quiescent.
+            unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().add(rank * self.slice_bytes), self.slice_bytes) }
+        }
+    }
+
+    /// Deterministic reply-ref table of `layers` layers for `rank` (distinct bytes per rank),
+    /// in a synthetic 2 MiB THP arena tagged `remote-arena/reply-ref`, plus its valid digest.
+    pub fn synthetic_reply_ref_table(
+        rank: usize,
+        world: usize,
+        layers: usize,
+    ) -> (ThpHostArena, TableDigest) {
+        use cuteafd_core::reply_ref_table::{
+            reply_ref_table_bytes, table_sha256_hex, REPLY_REF_EXPERTS, REPLY_REF_HIDDEN,
+            REPLY_REF_Q_DTYPE, REPLY_REF_TRANSPORT_VERSION,
+        };
+        let bytes = reply_ref_table_bytes(layers, REPLY_REF_EXPERTS, REPLY_REF_HIDDEN)
+            .expect("reply-ref table bytes") as usize;
+        let mut arena = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::ReplyRef.tag(),
+            bytes,
+            &SyntheticThpSystem,
+        )
+        .expect("synthetic reply-ref arena");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((rank as u64 + 1) << 32);
+        for chunk in arena.as_mut_slice().chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+        }
+        let digest = TableDigest {
+            transport_version: REPLY_REF_TRANSPORT_VERSION,
+            derivation_version: 1,
+            mode: "mean".into(),
+            min_rows: 64,
+            q_dtype: REPLY_REF_Q_DTYPE.into(),
+            sidecar_sha256: "ab".repeat(32),
+            source_repo: "Amazon-FMR/Ergo".into(),
+            source_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            weight_identity: format!("{:064x}", rank + 1),
+            identity_mode: "header-length-test".into(),
+            rank,
+            world,
+            first_served: 1,
+            layers,
+            experts: REPLY_REF_EXPERTS,
+            hidden: REPLY_REF_HIDDEN,
+            rank_units_fingerprints: (0..layers)
+                .map(|layer| format!("{:064x}", (rank << 16) | layer))
+                .collect(),
+            table_bytes: bytes as u64,
+            table_sha256: table_sha256_hex(arena.as_slice()),
+        };
+        (arena, digest)
     }
 
     /// Spawns a background loopback TCP listener multiplexing `b"RACT"` onto `host`, stopping
@@ -4291,6 +5002,7 @@ mod tests {
                                     kv: Some(dummy_wire_qps(n_qps)),
                                     ..Default::default()
                                 },
+                                reply_ref_digest: None,
                             },
                         );
                         // Read Commit and reply Error!
@@ -4418,12 +5130,12 @@ mod tests {
         );
     }
 
-    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 4 MUST fail closed up front on stale v1/v2/v3
+    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 5 MUST fail closed up front on stale v1/v2/v3/v4
     /// requests across `Start` and `RemoteArenaRelease`, and omitting required
     /// `discard_prepopulated` must fail JSON decode.
     #[test]
-    fn protocol_version_4_rejects_stale_requests_and_missing_discard_prepopulated() {
-        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 4);
+    fn protocol_version_5_rejects_stale_requests_and_missing_discard_prepopulated() {
+        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 5);
         let fabric = MockControlFabric::new();
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
@@ -4432,7 +5144,7 @@ mod tests {
             None,
         )));
 
-        for stale_version in [1u32, 2u32, 3u32] {
+        for stale_version in [1u32, 2u32, 3u32, 4u32] {
             let stale_requests = [
                 RemoteArenaControlRequest::RemoteArenaStart {
                     protocol_version: stale_version,
@@ -4462,7 +5174,7 @@ mod tests {
                     RemoteArenaControlResponse::Error { message } => {
                         assert!(
                             message.contains(&format!(
-                                "protocol version mismatch: expected 4, got {stale_version}"
+                                "protocol version mismatch: expected 5, got {stale_version}"
                             )),
                             "unexpected version mismatch message: {message}"
                         );
@@ -5077,6 +5789,7 @@ mod tests {
                                         kv: Some(dummy_wire_qps(n_qps)),
                                         ..Default::default()
                                     },
+                                    reply_ref_digest: None,
                                 },
                             );
                             let _: Result<RemoteArenaControlRequest, _> = read_len_frame(&mut stream);
@@ -5133,6 +5846,7 @@ mod tests {
                                         kv: Some(dummy_wire_qps(n_qps)),
                                         ..Default::default()
                                     },
+                                    reply_ref_digest: None,
                                 },
                             );
                             if matches!(
@@ -5399,5 +6113,292 @@ mod tests {
             memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
             pinned_before
         );
+    }
+
+    struct ReplyRefCluster {
+        fabric: Arc<MockControlFabric>,
+        servers: Vec<LoopbackSparkControlServer<MockResponderDriver>>,
+        peers: Vec<SparkControlPeer>,
+        tables: Vec<Vec<u8>>,
+        digests: Vec<TableDigest>,
+    }
+
+    impl ReplyRefCluster {
+        /// `world` Spark ranks with `layers`-layer tables; `skip_rank` derives no table.
+        fn spawn(world: usize, layers: usize, skip_rank: Option<usize>) -> Self {
+            let fabric = MockControlFabric::new();
+            let mut servers = Vec::new();
+            let mut peers = Vec::new();
+            let mut tables = Vec::new();
+            let mut digests = Vec::new();
+            for rank in 0..world {
+                let sid = 9100 + rank as u64;
+                let (arena, digest) = synthetic_reply_ref_table(rank, world, layers);
+                tables.push(arena.as_slice().to_vec());
+                digests.push(digest.clone());
+                let host = SparkRemoteArenaHost::new(rank, sid, fabric.responder_driver(rank, false), None);
+                let host = if skip_rank == Some(rank) {
+                    drop(arena);
+                    host
+                } else {
+                    host.with_reply_ref(arena, digest).unwrap()
+                };
+                let server = LoopbackSparkControlServer::spawn(Arc::new(host));
+                peers.push(SparkControlPeer {
+                    rank,
+                    addr: server.addr,
+                    worker_session_id: sid,
+                });
+                servers.push(server);
+            }
+            Self {
+                fabric,
+                servers,
+                peers,
+                tables,
+                digests,
+            }
+        }
+
+        fn client(&self) -> RemoteArenaClusterClient<MockInitiatorDriver> {
+            RemoteArenaClusterClient::new(self.fabric.initiator_driver())
+                .with_timeout(Duration::from_secs(30))
+        }
+
+        /// Predictions as the coordinator makes them: every field but `table_sha256`.
+        fn predicted(&self) -> Vec<TableDigest> {
+            self.digests
+                .iter()
+                .map(|d| TableDigest {
+                    table_sha256: "00".repeat(32),
+                    ..d.clone()
+                })
+                .collect()
+        }
+
+        fn assert_released(&self) {
+            self.fabric.settle(|f| {
+                f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0
+            });
+            assert_eq!(self.fabric.live_remote_mr_count(), 0);
+            assert_eq!(self.fabric.live_responder_qp_sets(), 0);
+            for server in &self.servers {
+                assert_eq!(server.host.reply_ref_retained_bytes(), 0);
+                assert!(!server.host.has_prepopulated_reply_ref());
+                assert!(!server.host.has_committed_reply_ref());
+            }
+            assert_eq!(unregistered_thp_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn reply_ref_read_lands_each_rank_at_its_slice_verifies_and_releases() {
+        let _guard = thp_lifecycle_test_guard();
+        assert_eq!(unregistered_thp_bytes(), 0);
+        let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+        // Two layers: 8 MiB per rank, four 2 MiB stripes each.
+        let cluster = ReplyRefCluster::spawn(3, 2, None);
+        let slice_bytes = cluster.tables[0].len();
+        assert_eq!(slice_bytes, 8 << 20);
+        for server in &cluster.servers {
+            assert_eq!(server.host.reply_ref_retained_bytes(), slice_bytes);
+        }
+        assert_ne!(cluster.tables[0], cluster.tables[1]);
+        assert_ne!(cluster.tables[1], cluster.tables[2]);
+
+        let initiator = cluster.fabric.initiator_driver();
+        let mut landing = HeapReplyRefLanding::new(3, slice_bytes, Arc::clone(&initiator));
+        let received = cluster
+            .client()
+            .read_reply_ref_tables(&cluster.peers, &mut landing, &cluster.predicted(), REPLY_REF_READ_TIMEOUT)
+            .expect("reply-ref startup read");
+        assert_eq!(received, cluster.digests);
+        for rank in 0..3 {
+            // SAFETY: the read returned, so no READ is outstanding.
+            assert!(unsafe { landing.slice(rank) } == cluster.tables[rank].as_slice(), "rank {rank} slice");
+        }
+        // Every Spark registration was REMOTE_READ-only.
+        let history = cluster.fabric.responder_register_history();
+        assert_eq!(history.len(), 3);
+        assert!(history
+            .iter()
+            .all(|(_, access, _)| *access == RemoteArenaAccess::ENGRAM_SERVING));
+        cluster.assert_released();
+        assert_eq!(
+            memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+            pinned_before
+        );
+
+        // Single use: a second Start after release is refused on every rank.
+        let again = cluster
+            .client()
+            .attach_reply_ref(&cluster.peers, slice_bytes, EngineConfig::default());
+        match again {
+            Err(RemoteArenaControlError::TwoPhaseAborted { owner, detail }) => {
+                assert_eq!(owner, RemoteArenaOwner::ReplyRef);
+                assert!(detail.contains("no reply-ref table"), "{detail}");
+            }
+            Err(other) => panic!("expected TwoPhaseAborted, got {other}"),
+            Ok(_) => panic!("second reply-ref Start must be refused"),
+        }
+        cluster.assert_released();
+        drop(landing);
+        assert_eq!(cluster.fabric.live_local_mr_count(), 0);
+    }
+
+    #[test]
+    fn reply_ref_digest_field_mismatch_is_fatal_and_releases_every_rank() {
+        let _guard = thp_lifecycle_test_guard();
+        let cluster = ReplyRefCluster::spawn(2, 1, None);
+        let slice_bytes = cluster.tables[0].len();
+        let mut predicted = cluster.predicted();
+        predicted[1].weight_identity = "ee".repeat(32);
+        let mut landing =
+            HeapReplyRefLanding::new(2, slice_bytes, cluster.fabric.initiator_driver());
+        let err = cluster
+            .client()
+            .read_reply_ref_tables(&cluster.peers, &mut landing, &predicted, REPLY_REF_READ_TIMEOUT)
+            .expect_err("digest mismatch must be fatal");
+        match &err {
+            RemoteArenaControlError::ReplyRefDigest {
+                rank: 1,
+                source: TableDigestError::FieldMismatch { field, .. },
+            } => assert_eq!(*field, "weight_identity"),
+            other => panic!("expected weight_identity mismatch on rank 1, got {other}"),
+        }
+        // Nothing was read: the mismatch is caught from the Ready digests.
+        // SAFETY: the read returned, so no READ is outstanding.
+        assert!(unsafe { landing.slice(0) }.iter().all(|&b| b == 0));
+        cluster.assert_released();
+    }
+
+    #[test]
+    fn reply_ref_landed_sha256_mismatch_is_fatal_and_releases_every_rank() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let mut servers = Vec::new();
+        let mut peers = Vec::new();
+        let mut digests = Vec::new();
+        for rank in 0..2 {
+            let (mut arena, digest) = synthetic_reply_ref_table(rank, 2, 1);
+            if rank == 1 {
+                // The served bytes no longer hash to the digest the rank reports.
+                arena.as_mut_slice()[4097] ^= 0x40;
+            }
+            digests.push(TableDigest {
+                table_sha256: "00".repeat(32),
+                ..digest.clone()
+            });
+            let sid = 9300 + rank as u64;
+            let host = SparkRemoteArenaHost::new(rank, sid, fabric.responder_driver(rank, false), None)
+                .with_reply_ref(arena, digest)
+                .unwrap();
+            let server = LoopbackSparkControlServer::spawn(Arc::new(host));
+            peers.push(SparkControlPeer {
+                rank,
+                addr: server.addr,
+                worker_session_id: sid,
+            });
+            servers.push(server);
+        }
+        let slice_bytes = digests[0].table_bytes as usize;
+        let mut landing = HeapReplyRefLanding::new(2, slice_bytes, fabric.initiator_driver());
+        let err = RemoteArenaClusterClient::new(fabric.initiator_driver())
+            .with_timeout(Duration::from_secs(30))
+            .read_reply_ref_tables(&peers, &mut landing, &digests, REPLY_REF_READ_TIMEOUT)
+            .expect_err("sha256 mismatch must be fatal");
+        assert!(
+            matches!(
+                err,
+                RemoteArenaControlError::ReplyRefDigest {
+                    rank: 1,
+                    source: TableDigestError::TableSha256 { .. },
+                }
+            ),
+            "{err}"
+        );
+        fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        for server in &servers {
+            assert_eq!(server.host.reply_ref_retained_bytes(), 0);
+        }
+        assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    #[test]
+    fn reply_ref_refusal_on_one_rank_releases_tables_on_every_rank() {
+        let _guard = thp_lifecycle_test_guard();
+        // Rank 1 never derived a table: its Start is refused, ranks 0 and 2 abort, and the
+        // release that follows still unmaps their unadopted or aborted tables.
+        let cluster = ReplyRefCluster::spawn(3, 1, Some(1));
+        let slice_bytes = cluster.tables[0].len();
+        let mut landing =
+            HeapReplyRefLanding::new(3, slice_bytes, cluster.fabric.initiator_driver());
+        let err = cluster
+            .client()
+            .read_reply_ref_tables(&cluster.peers, &mut landing, &cluster.predicted(), REPLY_REF_READ_TIMEOUT)
+            .expect_err("a refused rank is fatal");
+        assert!(
+            matches!(
+                err,
+                RemoteArenaControlError::TwoPhaseAborted {
+                    owner: RemoteArenaOwner::ReplyRef,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        cluster.assert_released();
+
+        // A release with no Start at all also unmaps a waiting table.
+        let solo = ReplyRefCluster::spawn(1, 1, None);
+        assert_eq!(solo.servers[0].host.reply_ref_retained_bytes(), slice_bytes);
+        release_remote_arena_peers_with_deadline(
+            &solo.peers,
+            RemoteArenaOwner::ReplyRef,
+            "startup failed elsewhere",
+            false,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        solo.assert_released();
+    }
+
+    #[test]
+    fn reply_ref_host_refuses_inconsistent_tables() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = || SparkRemoteArenaHost::new(0, 9400, fabric.responder_driver(0, false), None);
+        let (arena, digest) = synthetic_reply_ref_table(0, 2, 1);
+        let wrong_rank = TableDigest {
+            rank: 1,
+            ..digest.clone()
+        };
+        assert!(matches!(
+            host().with_reply_ref(arena, wrong_rank),
+            Err(RemoteArenaControlError::InvalidArgument(_))
+        ));
+        let (arena, digest) = synthetic_reply_ref_table(0, 2, 1);
+        let wrong_bytes = TableDigest {
+            layers: 2,
+            table_bytes: digest.table_bytes * 2,
+            rank_units_fingerprints: vec![digest.rank_units_fingerprints[0].clone(); 2],
+            ..digest.clone()
+        };
+        assert!(matches!(
+            host().with_reply_ref(arena, wrong_bytes),
+            Err(RemoteArenaControlError::InvalidArgument(_))
+        ));
+        let (arena, digest) = synthetic_reply_ref_table(0, 2, 1);
+        let bad_dtype = TableDigest {
+            q_dtype: "fp8".into(),
+            ..digest
+        };
+        assert!(matches!(
+            host().with_reply_ref(arena, bad_dtype),
+            Err(RemoteArenaControlError::ReplyRefDigest { rank: 0, .. })
+        ));
+        assert_eq!(unregistered_thp_bytes(), 0);
     }
 }

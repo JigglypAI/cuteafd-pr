@@ -3,7 +3,7 @@
 //! Covers:
 //! - Protocol & geometry constants (2 MiB THP, 2 MiB stripe, 4 QPs, 256/16 window/chain).
 //! - Named memory-ledger owners (`remote-arena/kv`, `remote-arena/engram`,
-//!   `remote-arena/registration`, strictly zero `other_bytes`).
+//!   `remote-arena/reply-ref`, `remote-arena/registration`, strictly zero `other_bytes`).
 //! - 4 KiB dma-buf over-allocation and interior alignment math (RFC B2).
 //! - Two-phase allocation -> commit/abort decision contracts (RFC §2, B4).
 
@@ -37,6 +37,9 @@ pub const REMOTE_ARENA_USE_RO1_WRITE_SOURCE: bool = false;
 pub const OWNER_REMOTE_ARENA_KV: &str = "remote-arena/kv";
 /// Named owner label for Spark Remote Engram arena storage (`MemoryKind::Tables`).
 pub const OWNER_REMOTE_ARENA_ENGRAM: &str = "remote-arena/engram";
+/// Named owner label for the Spark reply-wire reference table arena (#573, `MemoryKind::Tables`):
+/// the rank's canonical BF16 direction table, served `REMOTE_READ`-only once at startup.
+pub const OWNER_REMOTE_ARENA_REPLY_REF: &str = "remote-arena/reply-ref";
 /// Named owner label for NIC/kernel `ib_umem` + MTT registration overhead (`MemoryKind::Transport`).
 pub const OWNER_REMOTE_ARENA_REGISTRATION: &str = "remote-arena/registration";
 /// Named owner label for V4.1 coordinator pinned Engram RowCache (data + metadata, RFC §2, I6).
@@ -56,6 +59,8 @@ pub const ENGRAM_NVFP4_ROW_BYTES: usize = 144;
 pub enum RemoteArenaOwner {
     Kv,
     Engram,
+    /// Spark-derived reply-wire reference table (#573), read once by the coordinator.
+    ReplyRef,
 }
 
 impl RemoteArenaOwner {
@@ -63,13 +68,14 @@ impl RemoteArenaOwner {
         match self {
             Self::Kv => OWNER_REMOTE_ARENA_KV,
             Self::Engram => OWNER_REMOTE_ARENA_ENGRAM,
+            Self::ReplyRef => OWNER_REMOTE_ARENA_REPLY_REF,
         }
     }
 
     pub const fn memory_kind(self) -> MemoryKind {
         match self {
             Self::Kv => MemoryKind::Prefix,
-            Self::Engram => MemoryKind::Tables,
+            Self::Engram | Self::ReplyRef => MemoryKind::Tables,
         }
     }
 
@@ -471,29 +477,28 @@ pub fn registration_overhead_bytes(
 }
 
 /// Named-owner accounting snapshot for one or more RemoteArenas. Every byte belongs to
-/// `remote-arena/kv`, `remote-arena/engram`, or `remote-arena/registration`; `other_bytes`
-/// is structurally guaranteed to be zero (RFC §2, G6).
+/// `remote-arena/kv`, `remote-arena/engram`, `remote-arena/reply-ref`, or
+/// `remote-arena/registration`; `other_bytes` is structurally guaranteed to be zero (RFC §2, G6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteArenaAccounting {
     pub kv_bytes: u64,
     pub engram_bytes: u64,
+    pub reply_ref_bytes: u64,
     pub registration_bytes: u64,
 }
 
 impl RemoteArenaAccounting {
     pub fn for_arena(owner: RemoteArenaOwner, arena_bytes: u64, registration_bytes: u64) -> Self {
+        let mut accounting = Self {
+            registration_bytes,
+            ..Self::default()
+        };
         match owner {
-            RemoteArenaOwner::Kv => Self {
-                kv_bytes: arena_bytes,
-                engram_bytes: 0,
-                registration_bytes,
-            },
-            RemoteArenaOwner::Engram => Self {
-                kv_bytes: 0,
-                engram_bytes: arena_bytes,
-                registration_bytes,
-            },
+            RemoteArenaOwner::Kv => accounting.kv_bytes = arena_bytes,
+            RemoteArenaOwner::Engram => accounting.engram_bytes = arena_bytes,
+            RemoteArenaOwner::ReplyRef => accounting.reply_ref_bytes = arena_bytes,
         }
+        accounting
     }
 
     pub const fn other_bytes(&self) -> u64 {
@@ -503,16 +508,24 @@ impl RemoteArenaAccounting {
     pub fn total_bytes(&self) -> u64 {
         self.kv_bytes
             .saturating_add(self.engram_bytes)
+            .saturating_add(self.reply_ref_bytes)
             .saturating_add(self.registration_bytes)
     }
 
     pub fn named_entries(&self) -> Vec<(&'static str, MemoryKind, u64)> {
-        let mut entries = Vec::with_capacity(3);
+        let mut entries = Vec::with_capacity(4);
         if self.kv_bytes > 0 {
             entries.push((OWNER_REMOTE_ARENA_KV, MemoryKind::Prefix, self.kv_bytes));
         }
         if self.engram_bytes > 0 {
             entries.push((OWNER_REMOTE_ARENA_ENGRAM, MemoryKind::Tables, self.engram_bytes));
+        }
+        if self.reply_ref_bytes > 0 {
+            entries.push((
+                OWNER_REMOTE_ARENA_REPLY_REF,
+                MemoryKind::Tables,
+                self.reply_ref_bytes,
+            ));
         }
         if self.registration_bytes > 0 {
             entries.push((
@@ -527,6 +540,7 @@ impl RemoteArenaAccounting {
     pub fn add_assign(&mut self, other: Self) {
         self.kv_bytes = self.kv_bytes.saturating_add(other.kv_bytes);
         self.engram_bytes = self.engram_bytes.saturating_add(other.engram_bytes);
+        self.reply_ref_bytes = self.reply_ref_bytes.saturating_add(other.reply_ref_bytes);
         self.registration_bytes = self.registration_bytes.saturating_add(other.registration_bytes);
     }
 }
@@ -1526,17 +1540,33 @@ mod tests {
             63 << 29,
             2_195_456,
         ));
+        let reply_ref = RemoteArenaAccounting::for_arena(RemoteArenaOwner::ReplyRef, 252 << 20, 4096);
+        assert_eq!(reply_ref.reply_ref_bytes, 252 << 20);
+        assert_eq!((reply_ref.kv_bytes, reply_ref.engram_bytes), (0, 0));
+        acc.add_assign(reply_ref);
         assert_eq!(acc.other_bytes(), 0);
-        assert_eq!(acc.total_bytes(), (1 << 30) + (63 << 29) + 81_920 + 2_195_456);
-        let names: Vec<&str> = acc.named_entries().into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(
+            acc.total_bytes(),
+            (1 << 30) + (63 << 29) + (252 << 20) + 81_920 + 2_195_456 + 4096
+        );
+        let entries = acc.named_entries();
+        let names: Vec<&str> = entries.iter().map(|(n, _, _)| *n).collect();
         assert_eq!(
             names,
             vec![
                 OWNER_REMOTE_ARENA_KV,
                 OWNER_REMOTE_ARENA_ENGRAM,
+                OWNER_REMOTE_ARENA_REPLY_REF,
                 OWNER_REMOTE_ARENA_REGISTRATION,
             ]
         );
+        assert_eq!(entries[2].1, MemoryKind::Tables);
+        assert_eq!(
+            RemoteArenaOwner::ReplyRef.tag(),
+            Tag::new(MemoryKind::Tables, OWNER_REMOTE_ARENA_REPLY_REF)
+        );
+        let sum: u64 = entries.iter().map(|(_, _, b)| *b).sum();
+        assert_eq!(sum, acc.total_bytes());
     }
 
     #[test]

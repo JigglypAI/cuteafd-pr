@@ -21,6 +21,7 @@ pub(crate) mod partial;
 mod partial_screen;
 pub(crate) mod worker;
 pub(crate) mod ergo;
+pub(crate) mod reply_ref;
 
 /// Family-qualified package name for one decoder-tier pair and codebook.
 pub(crate) fn package_name_for(

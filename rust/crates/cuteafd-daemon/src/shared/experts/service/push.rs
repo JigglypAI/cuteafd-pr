@@ -28,7 +28,8 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         // Startup packing finishes and frees the one projection scratch before
         // executing any runtime waves, so it shares the admitted runtime headroom.
         ensure!(pack_scratch <= headroom, "Ergo packed transform exceeds admitted startup headroom");
-        let peak = load_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget, headroom)?;
+        let peak = load_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget, headroom)?
+            .max(admitted.startup_peak_for(plan.layout.bytes(), headroom)?);
         let available = admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(rank = config.rank, resident_bytes = plan.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, validation_bytes = plan.validation.bytes(),

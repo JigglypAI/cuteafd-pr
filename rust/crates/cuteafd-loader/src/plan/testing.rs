@@ -2531,6 +2531,69 @@ fn write_ergo_mc_snapshot_uncached(dir: &Path) {
     .unwrap();
 }
 
+/// Declare a `reply_ref` sidecar entry (#573) in an Ergo MC snapshot's manifest, bound to
+/// its own source and covering every routed layer. Only the entry: no sidecar payload.
+pub fn add_ergo_reply_ref(dir: &Path) {
+    use crate::plan::checkpoint::mc::{REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA};
+    let path = dir.join("cuteafd-mc.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["reply_ref"] = json!({
+        "schema": REPLY_REF_SCHEMA, "file": REPLY_REF_FILE, "sha256": "d".repeat(64),
+        "source": manifest["source"].clone(),
+        "layers": (1..64).collect::<Vec<_>>(), "experts": 256, "intermediate": 4096, "dtype": "F32", "min_rows": 8,
+        "calibration": {
+            "dataset": {"repo_id": "test/calibration", "revision": "e".repeat(40), "sha256sums_sha256": "b".repeat(64)},
+            "tokens": 1_000_000u64, "method": REPLY_REF_METHOD, "producer": {"commit": "f".repeat(40)},
+        },
+    });
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// [`add_ergo_reply_ref`] with a real sidecar for `layers` (one constant mean, every expert well
+/// above `min_rows`), on a snapshot published as the Hub publishes it: `dir` must be
+/// `<repo>/snapshots/<revision>`, and its expert shards become links into `<repo>/blobs`.
+pub fn publish_ergo_reply_ref(dir: &Path, layers: &[usize]) {
+    use crate::plan::checkpoint::mc::REPLY_REF_FILE;
+    use sha2::{Digest, Sha256};
+    add_ergo_reply_ref(dir);
+    let path = dir.join("cuteafd-mc.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // As the published package declares it; the derived table's digest names the codebook.
+    manifest["exl3_codebook"] = json!({"name": "mul1", "multiplier": 0x83DC_D12Du64});
+    let entry = &mut manifest["reply_ref"];
+    let (experts, intermediate) = (256usize, 4096usize);
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".into(), json!({"schema": entry["schema"],
+        "source_repo": entry["source"]["repo"], "source_revision": entry["source"]["revision"]}));
+    let (mean, rows) = (experts * intermediate * 4, experts * 4);
+    for (index, &layer) in layers.iter().enumerate() {
+        let (mean_name, rows_name) = crate::plan::checkpoint::mc::ReplyRef::tensor_names(layer);
+        let at = index * (mean + rows);
+        header.insert(mean_name, json!({"dtype": "F32", "shape": [experts, intermediate], "data_offsets": [at, at + mean]}));
+        header.insert(rows_name, json!({"dtype": "I32", "shape": [experts], "data_offsets": [at + mean, at + mean + rows]}));
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    for _ in layers {
+        bytes.extend(1e-3f32.to_le_bytes().repeat(experts * intermediate));
+        bytes.extend(100i32.to_le_bytes().repeat(experts));
+    }
+    fs::write(dir.join(REPLY_REF_FILE), &bytes).unwrap();
+    entry["layers"] = json!(layers);
+    entry["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let blobs = dir.parent().and_then(Path::parent).unwrap().join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    for &layer in layers {
+        let name = format!("experts-{layer:05}.safetensors");
+        let id = format!("{:x}", Sha256::digest(name.as_bytes()));
+        fs::rename(dir.join(&name), blobs.join(&id)).unwrap();
+        std::os::unix::fs::symlink(Path::new("../../blobs").join(&id), dir.join(&name)).unwrap();
+    }
+}
+
 /// Derived real native AOT declarations in `share/PROGRAMS.json` for Ergo
 /// placement tests; the linked registry replaces legacy local packages.
 pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
