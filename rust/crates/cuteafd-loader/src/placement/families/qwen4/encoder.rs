@@ -284,13 +284,20 @@ impl QwenEncoders {
                     for (part, bytes, category) in [("weights", encoder.weights, Category::Weights),
                         ("scratch", encoder.scratch, Category::Workspace)] {
                         if bytes == 0 { continue; }
-                        let owner = Allocation::buffer(format!("qwen.encoder.{option}.{part}"), location, bytes,
+                        let id = format!("qwen.encoder.{option}.{part}");
+                        let owner = Allocation::buffer(id.clone(), location, bytes,
                             Lifetime::RESIDENT, category, if part == "weights" { crate::media::still_tower::vision_weight_arena_label() } else { "vision scratch" });
                         if part == "weights" {
                             owners.push(Component::resident_weight(ResidentWeight::from_allocation(&owner,
                                 crate::placement::ResidentWeights(bytes)), ByteCurve::fixed(bytes, maximum_pages)));
                         }
                         owners.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
+                        // `vision_runtime.cu` issues one direct cudaMalloc for weights and one for scratch+blas_workspace.
+                        if let Some(tail) = crate::placement::planner::exact_owner_tail(
+                            format!("{id}.tail"), id, location, Lifetime::RESIDENT, vec![bytes], maximum_pages,
+                        )? {
+                            owners.push(tail);
+                        }
                     }
                 }
                 EncoderKind::Rtx { gpu } => return Err(Refusal::InvalidFact(format!(

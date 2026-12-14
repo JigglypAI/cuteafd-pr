@@ -1755,7 +1755,8 @@ fn ordinary_heap_subset(component: &Component) -> bool {
             && group.members.iter().all(|owner| owner.location == Location::HOST),
         ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance) => allowance.location == Location::HOST,
         ComponentKind::Reservation(_) | ComponentKind::ResidentWeight(_)
-            | ComponentKind::DriverPageTables { .. } | ComponentKind::AllocationGranularity(_) => false,
+            | ComponentKind::DriverPageTables { .. } | ComponentKind::AllocationGranularity(_)
+            | ComponentKind::SmallRequestPool { .. } => false,
     }
 }
 

@@ -42,7 +42,7 @@ use crate::{
         graph_reserve,
         hop_buffer_bytes,
         plan_hops,
-        planner::{serving::{blas_components, BlasHead, BlasOwners}, *},
+        planner::{serving::{BlasHead, SelectorOwners, ServingOwners}, *},
         prepare_pool, residual_homes, AttentionClass, AttentionPlacement, DraftExpertPlacement,
         ExpertHome as ExecExpertHome, ExpertRange, FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment,
         LayerMode, MovableId, Placement, PoolFacts, PoolLimits, PoolMemory, PoolPolicy, ResidentWeights,
@@ -54,7 +54,7 @@ use crate::{
     },
     serving_capacity::{
         peer_wait_diagnostics,
-        prefill_return_bytes_with_format,
+        prefill_return_requests_with_format,
         prefill_waves::{prefill_shape, PrefillOverrides},
         qwen_graphs::{
             qwen_cache_geometry_placed_rows, qwen_cache_geometry_placed_rows_bms_candidate,
@@ -1823,6 +1823,20 @@ impl<'a> QwenMoe<'a> {
         self.encoders.extend(&mut c.variables, &mut c.components, s.rtx, self.blas_head, self.drafter.is_some(), max)?;
         self.encoders.require_spark_worker(&c.variables, &mut c.requires);
 
+        // `TokenSelector::new` allocates `decode_rows * 12` B on rank 0 and pinned host at
+        // readiness (`shared/token-out`); Qwen4 does not eagerly reserve the device sampler.
+        for allocation in (SelectorOwners {
+            location: Location::coordinator(0),
+            capacity: crate::families::qwen4::decode_capacity(s.decode_rows),
+            vocab: cfg.vocab_size,
+            device_sampling: false,
+        })
+        .allocations("qwen4moe.rtx0.selector", ServingOwners::LIFETIME)?
+        {
+            let bytes = allocation.bytes;
+            c.components.push(Component::allocation(allocation, ByteCurve::fixed(bytes, max), false, max));
+        }
+
         if let Some(drafter) = &self.drafter {
             let loc = Location::coordinator(0);
             for (suffix, group, requests) in drafter.owners() {
@@ -1902,19 +1916,26 @@ impl<'a> QwenMoe<'a> {
                     owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
                 let hops = plan_hops(&modes, &hop_spec)?;
                 let hop_bytes = hop_buffer_bytes(&hops, &hop_spec, 2).context("Qwen4 MoE residual hop overflow")?;
+                let hop_layout = HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")?;
                 for (gpu, &bytes) in hop_bytes.iter().enumerate() {
+                    let id = format!("qwen4moe.rtx{gpu}.residual-hops");
+                    let loc = Location::coordinator(gpu as u8);
                     add_grouped(
                         &mut c,
-                        format!("qwen4moe.rtx{gpu}.residual-hops"),
+                        id.clone(),
                         "residual hops".into(),
-                        Location::coordinator(gpu as u8),
+                        loc,
                         Category::Transport,
                         Lifetime::TARGET,
                         ByteCurve::fixed(bytes, max),
                         &act,
                     )?;
+                    if let Some(mut tail) = request_list_tail(&id, loc, Lifetime::TARGET,
+                        hop_layout.receive[gpu].clone(), max)? {
+                        tail.activation = act.clone();
+                        c.components.push(tail);
+                    }
                 }
-                let hop_layout = HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")?;
                 for mut comp in hop_layout.control_components("qwen4moe.hops", Lifetime::TARGET, max) {
                     comp.activation = act.clone();
                     c.components.push(comp);
@@ -1946,17 +1967,31 @@ impl<'a> QwenMoe<'a> {
                         .chain(super::dual_peer_diagnostics(peer_wait_diagnostics()));
                     for demand in demands {
                         let copies = if demand.group == "expert receive" { 2 } else { 1 };
+                        let bytes = demand.bytes / copies;
                         for index in 0..copies {
+                            let id = format!("qwen4moe.tp2.rtx{}.{}.{index}", demand.gpu, demand.group);
+                            let loc = Location::coordinator(demand.gpu);
                             add_grouped(
                                 &mut c,
-                                format!("qwen4moe.tp2.rtx{}.{}.{index}", demand.gpu, demand.group),
+                                id.clone(),
                                 demand.group.clone(),
-                                Location::coordinator(demand.gpu),
+                                loc,
                                 demand.category,
                                 Lifetime::TARGET,
-                                ByteCurve::fixed(demand.bytes / copies, max),
+                                ByteCurve::fixed(bytes, max),
                                 &act,
                             )?;
+                            if let Some(mut tail) = exact_owner_tail(
+                                format!("{id}.tail"),
+                                id,
+                                loc,
+                                Lifetime::TARGET,
+                                vec![bytes],
+                                max,
+                            )? {
+                                tail.activation = act.clone();
+                                c.components.push(tail);
+                            }
                         }
                     }
                 } else {
@@ -1971,23 +2006,30 @@ impl<'a> QwenMoe<'a> {
 
             // Coordinator RTX 0 Spark intake return planes when remote Spark routing is active.
             if remote {
-                let intake = prefill_return_bytes_with_format(
+                let intake_requests = prefill_return_requests_with_format(
                     s.prefill_waves as u64,
                     tp2_rows,
                     s.sparks as u64,
                     cfg.hidden as u64,
                     SparkReplyFormat::Bf16,
                 )?;
+                let intake: u64 = intake_requests.iter().copied().sum();
+                let id = "qwen4moe.rtx0.spark-intake";
+                let loc = Location::coordinator(0);
                 add_grouped(
                     &mut c,
-                    "qwen4moe.rtx0.spark-intake".into(),
+                    id.into(),
                     "Spark intake planes".into(),
-                    Location::coordinator(0),
+                    loc,
                     Category::Transport,
                     Lifetime::TARGET,
                     ByteCurve::fixed(intake, max),
                     &act,
                 )?;
+                if let Some(mut tail) = request_list_tail(id, loc, Lifetime::TARGET, intake_requests, max)? {
+                    tail.activation = act.clone();
+                    c.components.push(tail);
+                }
             }
 
             if let Some(exl3) = &self.exl3 {
@@ -2152,6 +2194,9 @@ impl<'a> QwenMoe<'a> {
         // All pre-existing indexed activations (attention=0, onboard=1, encoders)
         // retain their indices. The requested home is one fixed choice.
         c.variables.push(Variable::Embedding(vec![s.embedding_home]));
+        // Pool every coordinator GPU's live sub-MiB direct cudaMalloc requests
+        // (both fixed and page-scaled) dynamically at the active selection and pool pages.
+        c.add_small_request_pool();
         Ok(c)
     }
 
@@ -2633,13 +2678,19 @@ impl Model {
             let host = prefix_geometry(cfg, cfg.layers, false, s.kv_format)?;
             Ok((layout, host.mark_bytes))
         }).transpose()?;
+        let commit_bytes = 3 * crate::families::qwen4::decode_capacity(s.decode_rows) as u64 * 4;
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
-            // Warm DFlash2 extends the existing target arena only after proving
-            // its placed device stride is exactly the one the host witness uses.
-            // Cold and native MTP owners retain their prior independent strides.
-            let target_mark = target_mark_stride(rank, total.ranks.len(), a.retained_mark_bytes, warm)?;
-            // The draft's QSA record, saved hidden rows and prefix marks are separate owners.
+            // `Qwen4Prefix::new` allocates one combined `MarkLayout` arena per device:
+            // target + warm DFlash2 ring (1 RTX, mutually exclusive with MTP), or
+            // target + native MTP hidden-row mark on rank 0 when MTP is enabled.
+            let target_mark = target_mark_stride(rank, total.ranks.len(), a.retained_mark_bytes, warm)?
+                .checked_add(b.retained_mark_bytes - a.retained_mark_bytes)
+                .context("Qwen combined prefix mark stride overflow")?;
+            // The draft's QSA record and saved hidden rows are separate owners; its
+            // prefix mark lives inside the single per-device `prefix-marks` arena above,
+            // and `mtp.drafts` is charged separately below (`commit-tables` is `GdnBank`'s
+            // `3 * decode_rows * 4` B alone on every rank).
             for (scope, life, unit, active, mark, replay, fixed) in [
                 (
                     "target",
@@ -2648,16 +2699,16 @@ impl Model {
                     a.active_state_per_sequence_bytes,
                     target_mark,
                     a.speculative_replay_bytes,
-                    a.fixed_state_bytes,
+                    commit_bytes,
                 ),
                 (
                     "mtp",
                     DRAFT,
                     b.persistent_unit_bytes - a.persistent_unit_bytes,
                     b.active_state_per_sequence_bytes - a.active_state_per_sequence_bytes,
-                    b.retained_mark_bytes - a.retained_mark_bytes,
+                    0,
                     b.speculative_replay_bytes - a.speculative_replay_bytes,
-                    b.fixed_state_bytes - a.fixed_state_bytes,
+                    0,
                 ),
             ] {
                 // The target cache is one zeroed arena per full layer this rank owns; a rank
@@ -2781,8 +2832,7 @@ impl Model {
                     requests.retain(|&bytes| bytes != 0);
                     if requests.is_empty() { continue; }
                     let id = format!("qwen4moe.rtx{rank}.target.{name}");
-                    if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc,
-                        Lifetime::TARGET, requests, max)? {
+                    if let Some(mut tail) = request_list_tail(&id, loc, Lifetime::TARGET, requests, max)? {
                         tail.activation = act.clone();
                         c.components.push(tail);
                     }
@@ -2791,14 +2841,9 @@ impl Model {
                     let mtp_seq = (b.active_state_per_sequence_bytes - a.active_state_per_sequence_bytes)
                         .checked_mul(sequences)
                         .context("MTP sequence bytes")?;
-                    let mtp_mark = (b.retained_mark_bytes - a.retained_mark_bytes)
-                        .checked_mul(marks)
-                        .context("MTP mark bytes")?;
-                    for (name, bytes) in [("sequence-state", mtp_seq), ("prefix-marks", mtp_mark)] {
-                        if bytes == 0 { continue; }
-                        let id = format!("qwen4moe.rtx0.mtp.{name}");
-                        if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc, DRAFT,
-                            vec![bytes], max)? {
+                    if mtp_seq > 0 {
+                        let id = "qwen4moe.rtx0.mtp.sequence-state";
+                        if let Some(mut tail) = request_list_tail(id, loc, DRAFT, vec![mtp_seq], max)? {
                             tail.activation = act.clone();
                             c.components.push(tail);
                         }
@@ -2896,7 +2941,7 @@ impl Model {
                 let mut tail = allocation_granularity_component(AllocationGranularity {
                     id: format!("qwen4moe.rtx{rank}.{slot}.workspace-backing"),
                     location: loc, lifetime: Lifetime::TARGET, backings,
-                    evidence: GranularityEvidence::Forecast,
+                    evidence: GranularityEvidence::IndependentLarge,
                 }, max)?;
                 tail.activation = act.clone();
                 c.components.push(tail);
@@ -2948,9 +2993,9 @@ impl Model {
                     act,
                 )?;
                 // Its non-table buffers are separate cudaMallocs beside the slot workspaces: one
-                // tail on the same owner, rank and DRAFT lifetime rounds each above 1 MiB.
-                if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id.into(), loc, DRAFT,
-                    mtp_step.non_table_requests(), max)? {
+                // tail on the same owner, rank and DRAFT lifetime rounds each above 1 MiB and
+                // hands sub-MiB pieces to the device's shared sub-MiB pool.
+                if let Some(mut tail) = request_list_tail(id, loc, DRAFT, mtp_step.non_table_requests(), max)? {
                     tail.activation = act.clone();
                     c.components.push(tail);
                 }
@@ -2966,18 +3011,10 @@ impl Model {
                     ByteCurve::fixed(drafts_bytes, max),
                     act,
                 )?;
-                let mut drafts_tail = allocation_granularity_component(AllocationGranularity {
-                    id: format!("{drafts_id}.tail"),
-                    location: loc,
-                    lifetime: DRAFT,
-                    backings: vec![GranularityBacking {
-                        backing: drafts_id.into(),
-                        requests: vec![drafts_bytes],
-                    }],
-                    evidence: GranularityEvidence::Forecast,
-                }, max)?;
-                drafts_tail.activation = act.clone();
-                c.components.push(drafts_tail);
+                if let Some(mut drafts_tail) = request_list_tail(drafts_id, loc, DRAFT, vec![drafts_bytes], max)? {
+                    drafts_tail.activation = act.clone();
+                    c.components.push(drafts_tail);
+                }
             }
         }
         Ok(())
@@ -5013,7 +5050,7 @@ pub(crate) mod tests {
                 Some(activation_and_auxiliary_planes(&cfg, unit_rows, waves, false, (unit_rows * waves) as u64, mapped,
                     general, index)));
             assert!(solved.facts.allocation_granularity.iter().any(|g| g.id == "qwen4moe.rtx0.prefill.workspace-backing"));
-            assert_eq!(find("qwen4moe.rtx0.spark-intake"), Some(prefill_return_bytes_with_format(waves as u64,
+            assert_eq!(find("qwen4moe.rtx0.spark-intake"), Some(crate::serving_capacity::prefill_return_bytes_with_format(waves as u64,
                 unit_rows as u64, s.sparks as u64, cfg.hidden as u64, SparkReplyFormat::Bf16)?));
             let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
                 capacity: unit_rows as u32, compiled: unit_rows as u32, staging_rows: unit_rows as u32,
@@ -5079,11 +5116,11 @@ pub(crate) mod tests {
                     let backing = tails.iter().find(|owner|
                         owner.id == format!("qwen4moe.rtx{rank}.{slot}.workspace-backing")).unwrap();
                     assert_eq!((backing.location, backing.lifetime, &backing.evidence),
-                        (Location::coordinator(rank as u8), Lifetime::TARGET, &GranularityEvidence::Forecast));
+                        (Location::coordinator(rank as u8), Lifetime::TARGET, &GranularityEvidence::IndependentLarge));
                     let planes = ["program-scratch", "index-topk-scratch", "router-topk-and-sampler",
                         "activation-and-auxiliary-planes"].map(|name| format!("qwen4moe.rtx{rank}.{slot}.{name}"));
                     assert_eq!(backing.backings.iter().map(|owner| owner.backing.clone()).collect::<Vec<_>>(), planes);
-                    assert_eq!(backing.bytes()?, allocation_granularity_forecast(&backing.requests())?);
+                    assert_eq!(backing.bytes()?, independent_backing_slack(backing.requests())?);
                 }
             }
             // Exactly one tail backs the MTP step workspace; other MTP owners keep their own.
@@ -6505,33 +6542,247 @@ pub(crate) mod tests {
         assert_eq!(find(&solved_small, "qwen4moe.rtx0.mtp.prefill-step-workspace"), Some(expected_no_ple));
         assert!(with_ple - expected_no_ple == 4096 * 16 * 128 + 4096 * 16 * 8, "PLE gather omission delta");
 
-        // 3. Deferred token drafts buffer and its exact SM120 2 MiB tail exist iff MTP is enabled.
+        // 3. Deferred token drafts buffer (`16 KiB <= 1 MiB`) exists iff MTP is enabled
+        // and enters the GPU's shared sub-MiB pool rather than claiming its own 2 MiB block.
         let drafts_id = "qwen4moe.rtx0.mtp.drafts";
         assert_eq!(find(&solved_small, drafts_id), Some(mtp_drafts_bytes(64)));
-        let drafts_tail = solved_small.facts.allocation_granularity.iter()
-            .find(|g| g.id == "qwen4moe.rtx0.mtp.drafts.tail").expect("mtp_drafts 2 MiB tail");
-        assert_eq!(drafts_tail.bytes()?, (2 << 20) - mtp_drafts_bytes(64));
-        assert_eq!(drafts_tail.lifetime, DRAFT);
+        assert!(solved_small.facts.allocation_granularity.iter().all(|g| g.id != "qwen4moe.rtx0.mtp.drafts.tail"),
+            "16 KiB mtp.drafts shares driver blocks rather than reserving a 2 MiB tail");
+        assert!(solved_small.facts.allowances.iter().any(|a|
+            a.location == Location::coordinator(0)
+                && a.lifetime == Lifetime { first: Phase::Ready, last: Phase::Ready }
+                && a.source.starts_with(SUB_MIB_POOL_GROUP)));
+        // `target.commit-tables` is `GdnBank`'s `3 * decode_rows * 4` alone (no phantom 16 KiB).
+        assert_eq!(find(&solved_small, "qwen4moe.rtx0.target.commit-tables"), Some(3 * 64 * 4));
+        assert_eq!(find(&solved_small, "qwen4moe.rtx0.selector.output"), Some(64 * 12));
 
         let off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         let solved_off = recipe(&model, &off, sampled_budgets(&off), &expert, &core)?.admit()?;
         assert!(find(&solved_off, drafts_id).is_none());
+        assert_eq!(find(&solved_off, "qwen4moe.rtx0.target.commit-tables"), Some(3 * 64 * 4));
         assert!(!solved_off.facts.allocation_granularity.iter().any(|g| g.id.contains(".mtp.")));
         assert!(!solved_off.facts.allocations.iter().any(|a| a.id.contains(".mtp.")));
 
-        // 4. MTP sequence-state and prefix-marks tails bind on odd sequence / large mark counts.
+        // 4. MTP sequence-state tail binds on odd sequence counts, and MTP prefix marks
+        // live inside the single combined per-device `target.prefix-marks` arena (`Qwen4Prefix::new`).
         let mut tailed = text(1, 0, Some(40), true, 2048, 1, GqaRowServingLayout::Fp8);
         tailed.sequences = 17; // 17 * 1 MiB = 17 MiB -> 1 MiB SM120 tail
-        tailed.retained_marks = 96; // 96 * 16 KiB = 1.5 MiB -> 0.5 MiB SM120 tail
+        tailed.retained_marks = 97; // combined (target + 16 KiB MTP) * 97 -> non-2 MiB multiple in one arena
         let solved_tailed = recipe(&model, &tailed, sampled_budgets(&tailed), &expert, &core)?.admit()?;
         let seq_tail = solved_tailed.facts.allocation_granularity.iter()
             .find(|g| g.id == "qwen4moe.rtx0.mtp.sequence-state.tail").expect("mtp.sequence-state.tail");
         assert_eq!(seq_tail.bytes()?, 1 << 20);
         assert_eq!(seq_tail.lifetime, DRAFT);
+        assert!(find(&solved_tailed, "qwen4moe.rtx0.mtp.prefix-marks").is_none(),
+            "MTP marks are packed inside qwen4moe.rtx0.target.prefix-marks");
+        let combined_marks = find(&solved_tailed, "qwen4moe.rtx0.target.prefix-marks").unwrap();
+        let target_only = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false, GqaRowServingLayout::Fp8, 64)?;
+        let with_mtp = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], true, GqaRowServingLayout::Fp8, 64)?;
+        assert_eq!(combined_marks, with_mtp.ranks[0].retained_mark_bytes * 97);
+        assert_eq!(combined_marks - target_only.ranks[0].retained_mark_bytes * 97, 97 * 16_384);
         let mark_tail = solved_tailed.facts.allocation_granularity.iter()
-            .find(|g| g.id == "qwen4moe.rtx0.mtp.prefix-marks.tail").expect("mtp.prefix-marks.tail");
-        assert_eq!(mark_tail.bytes()?, 512 << 10);
-        assert_eq!(mark_tail.lifetime, DRAFT);
+            .find(|g| g.id == "qwen4moe.rtx0.target.prefix-marks.tail").expect("combined target.prefix-marks.tail");
+        assert_eq!(mark_tail.bytes()?, independent_backing_slack([combined_marks])?);
+        Ok(())
+    }
+
+    /// Regression for #792: Qwen4 MoE granularity forecast must match the SM120
+    /// Ready allocation ledger (`large_tail + pooled_small_tail`) byte-for-byte
+    /// across 1× RTX, 2× RTX, and 1× RTX + Spark (FP8 & MC/EXL3 + compact, with
+    /// and without MTP / DFlash2 / vision / graphs), with zero arbitrary padding
+    /// and zero selection-product blowup on 2× RTX + Sparks + Vision.
+    #[test]
+    fn qwen4_moe_granularity_matches_sm120_ready_ledger_across_topologies() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let cfg = model.geometry().clone();
+
+        // Independent SM120 Ready granularity verifier for any solved Qwen4 MoE plan:
+        // proves (1) every multi-request / large (> 1 MiB) fixed owner has an exact
+        // `AllocationGranularity` with `IndependentLarge` or single-request `Forecast`
+        // (never a multi-request `Forecast`), (2) every `<= 1 MiB` request (fixed AND
+        // page-scaled) feeds the single `SUB_MIB_POOL_GROUP/gpu{rank}` Ready allowance,
+        // and (3) `target.commit-tables` is strictly `3 * decode_rows * 4` and rank 0
+        // includes `selector.output` (`decode_rows * 12`).
+        let verify_ready_granularity = |label: &str, plan: &ResolvedPlan, rtx: usize, decode_rows: usize| -> Result<()> {
+            let order = plan.facts.phase_order;
+            for rank in 0..rtx {
+                let loc = Location::coordinator(rank as u8);
+                let live_allocs: Vec<_> = plan.facts.allocations.iter()
+                    .filter(|a| a.view.is_none() && a.location == loc && a.lifetime.contains(Phase::Ready, order))
+                    .collect();
+                let live_tails: Vec<_> = plan.facts.allocation_granularity.iter()
+                    .filter(|g| g.location == loc && g.lifetime.contains(Phase::Ready, order))
+                    .collect();
+                let commit = live_allocs.iter()
+                    .find(|a| a.id == format!("qwen4moe.rtx{rank}.target.commit-tables"))
+                    .with_context(|| format!("{label} rtx{rank} missing commit-tables"))?;
+                assert_eq!(commit.bytes, 3 * decode_rows as u64 * 4, "{label} rtx{rank} commit-tables");
+                if rank == 0 {
+                    let sel = live_allocs.iter()
+                        .find(|a| a.id == "qwen4moe.rtx0.selector.output")
+                        .with_context(|| format!("{label} missing selector.output"))?;
+                    assert_eq!(sel.bytes, decode_rows as u64 * 12, "{label} selector.output");
+                }
+                assert!(live_allocs.iter().all(|a| a.id != "qwen4moe.rtx0.mtp.prefix-marks"),
+                    "{label}: MTP marks must combine into target.prefix-marks");
+
+                let mut backed = BTreeSet::new();
+                let mut large_tail = 0u64;
+                let mut small_requests = Vec::new();
+                for tail in &live_tails {
+                    for b in &tail.backings {
+                        assert!(backed.insert(b.backing.as_str()), "{label} rtx{rank} duplicate tail for {}", b.backing);
+                    }
+                    let reqs = tail.requests();
+                    if tail.evidence == GranularityEvidence::Forecast {
+                        assert_eq!(reqs.len(), 1, "{label} rtx{rank} Forecast tail {} must be single-request", tail.id);
+                        assert!(reqs[0] > SM120_SHARED_REQUEST_BYTES,
+                            "{label} rtx{rank} Forecast tail {} must be > 1 MiB, got {}", tail.id, reqs[0]);
+                    } else {
+                        for &b in &reqs {
+                            if b <= SM120_SHARED_REQUEST_BYTES {
+                                small_requests.push(b);
+                            }
+                        }
+                    }
+                    large_tail += tail.bytes()?;
+                }
+                for alloc in &live_allocs {
+                    if backed.contains(alloc.id.as_str()) {
+                        continue;
+                    }
+                    // Every unbacked Ready allocation must either be page-scaled (rounding baked
+                    // into its curve above 1 MiB), a 2 MiB-aligned single large request, or `<= 1 MiB`
+                    // (which enters the shared sub-MiB pool).
+                    if alloc.bytes <= SM120_SHARED_REQUEST_BYTES {
+                        small_requests.push(alloc.bytes);
+                    } else {
+                        assert_eq!(alloc.bytes % SM120_ALLOCATION_GRANULARITY_BYTES, 0,
+                            "{label} rtx{rank} unbacked large allocation {} ({} B) missing SM120 tail",
+                            alloc.id, alloc.bytes);
+                    }
+                }
+                let small_sum: u64 = small_requests.iter().sum();
+                let expected_pool_tail = small_sum.div_ceil(SM120_ALLOCATION_GRANULARITY_BYTES)
+                    * SM120_ALLOCATION_GRANULARITY_BYTES - small_sum;
+                let pool_allowances: Vec<_> = plan.facts.allowances.iter()
+                    .filter(|a| a.location == loc
+                        && a.lifetime.contains(Phase::Ready, order)
+                        && a.source.starts_with(SUB_MIB_POOL_GROUP))
+                    .collect();
+                if expected_pool_tail == 0 {
+                    assert!(pool_allowances.is_empty(), "{label} rtx{rank} unexpected zero pool allowance");
+                } else {
+                    assert_eq!(pool_allowances.len(), 1, "{label} rtx{rank} exactly one Ready sub-MiB pool");
+                    assert_eq!(pool_allowances[0].bytes, expected_pool_tail,
+                        "{label} rtx{rank} sub-MiB pool bytes ({})", pool_allowances[0].source);
+                    assert!(pool_allowances[0].source.contains(&format!(", {small_sum} B;")),
+                        "{label} rtx{rank} sub-MiB source sum mismatch: {} vs {small_sum}", pool_allowances[0].source);
+                }
+                assert_eq!(live_tails.iter().map(|t| t.bytes().unwrap()).sum::<u64>(), large_tail);
+            }
+            Ok(())
+        };
+
+        // 1. 1× RTX FP8: MTP off/on, graphs off/on, and RTX vision tower.
+        for (mtp, graphs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut s = text(1, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
+            s.graphs = graphs;
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            verify_ready_granularity(&format!("1rtx-fp8-mtp{mtp}-g{graphs}"), &solved, 1, 64)?;
+        }
+        // 1× RTX + DFlash2 (cold).
+        let s_dflash = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        let drafter = b15_test_drafter(&model, &s_dflash)?;
+        let solved_dflash = recipe(&model, &s_dflash, sampled_budgets(&s_dflash), &expert, &core)?
+            .with_drafter(drafter)?.admit()?;
+        verify_ready_granularity("1rtx-fp8-dflash2", &solved_dflash, 1, 64)?;
+
+        // 2. 2× RTX FP8: reproduces exact `strict-startup.log` geometry (pool=9,870,336,
+        // 4096×1, MTP=on, graphs=off) plus 2752×1 (nonzero residual-hops & expert-reduction tails!)
+        // and graphs=on.
+        for (mtp, graphs, rows, pool) in [
+            (true, false, 4096, Some(9_870_336)),
+            (false, true, 4096, Some(524_288)),
+            (true, false, 2752, Some(262_144)),
+        ] {
+            let mut s = text(2, 0, Some(40), mtp, rows, 1, GqaRowServingLayout::Fp8);
+            s.graphs = graphs;
+            s.sequences = 16;
+            s.retained_marks = 2;
+            s.pool_pin = pool;
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            verify_ready_granularity(&format!("2rtx-fp8-mtp{mtp}-g{graphs}-r{rows}"), &solved, 2, 64)?;
+            // TP2 exchange (`expert receive.{0,1}`, `expert send.0`) MUST carry exact tails on both ranks.
+            for rank in 0..2 {
+                for suffix in ["expert receive.0.tail", "expert receive.1.tail", "expert send.0.tail"] {
+                    let id = format!("qwen4moe.tp2.rtx{rank}.{suffix}");
+                    let tail = solved.facts.allocation_granularity.iter().find(|g| g.id == id)
+                        .with_context(|| format!("missing {id} at rows={rows}"))?;
+                    if rows == 4096 {
+                        assert_eq!(tail.bytes()?, 1_835_008, "{id} exact SM120 slack at 4096 rows");
+                    }
+                }
+                if rows == 2752 {
+                    let red = solved.facts.allocation_granularity.iter()
+                        .find(|g| g.id == format!("qwen4moe.tp2.rtx{rank}.expert reduction.0.tail"))
+                        .expect("2752-row expert reduction tail");
+                    assert_eq!(red.bytes()?, 1_310_720);
+                    let hop = solved.facts.allocation_granularity.iter()
+                        .find(|g| g.id == format!("qwen4moe.rtx{rank}.residual-hops.tail"))
+                        .expect("2752-row residual-hops tail");
+                    assert_eq!(hop.bytes()?, 1_048_576);
+                }
+            }
+        }
+
+        // 3. 1× RTX + Spark (1 Spark and 4 Sparks, 2752×3, verifying exact per-rank spark-intake tail).
+        for sparks in [1usize, 4] {
+            let mut s = text(1, sparks, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+            s.sequences = 16;
+            s.retained_marks = 2;
+            s.pool_pin = Some(524_288);
+            let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
+            verify_ready_granularity(&format!("1rtx-{sparks}spark-2752x3"), &solved, 1, 64)?;
+            let intake_tail = solved.facts.allocation_granularity.iter()
+                .find(|g| g.id == "qwen4moe.rtx0.spark-intake.tail")
+                .expect("spark-intake.tail");
+            assert_eq!(intake_tail.requests().len(), sparks, "one intake backing per Spark rank");
+            assert_eq!(intake_tail.bytes()?, sparks as u64 * 1_830_912,
+                "exact per-rank SM120 tail on 33,820,672 B intake plane");
+        }
+
+        // 4. 2× RTX + 1 Spark + Vision (auto onboard 0..=40, 39 cuts, 3 encoder options):
+        // selection product 39 * 41 * 2 = 3,198 (or > 4,096 with 3 encoder options) solves
+        // cleanly via dynamic `SmallRequestPool` AND charges exact RTX vision tails.
+        let mut s_vis = text(2, 1, None, false, 2752, 3, GqaRowServingLayout::Fp8);
+        s_vis.pool_pin = Some(262_144);
+        let vis_weights = super::super::encoder::qwen_vision_weight_bytes(cfg.hidden);
+        let vis_scratch = super::super::encoder::qwen_vision_scratch_bytes(
+            crate::media::QWEN_MAX_IMAGE_TOKENS as u64, cfg.hidden);
+        let encoders = QwenEncoders {
+            candidates: vec![
+                EncoderPlacement { kind: EncoderKind::Rtx { gpu: 1 }, weights: vis_weights, scratch: vis_scratch,
+                    replicas: vec![], reason: "rtx1".into(), shortfall: 0 },
+                EncoderPlacement { kind: EncoderKind::Rtx { gpu: 0 }, weights: vis_weights, scratch: vis_scratch,
+                    replicas: vec![], reason: "rtx0".into(), shortfall: 0 },
+                EncoderPlacement { kind: EncoderKind::Off, weights: 0, scratch: 0,
+                    replicas: vec![], reason: "off".into(), shortfall: 0 },
+            ],
+            media_cache: 0,
+            spark_budgets: vec![],
+        };
+        let solved_vis = recipe(&model, &s_vis, sampled_budgets(&s_vis), &expert, &core)?
+            .with_encoders(encoders).admit()?;
+        verify_ready_granularity("2rtx-1spark-vision", &solved_vis, 2, 64)?;
+        let vis_w_tail = solved_vis.facts.allocation_granularity.iter()
+            .find(|g| g.id.ends_with(".weights.tail") && g.id.starts_with("qwen.encoder."))
+            .expect("RTX vision weights tail");
+        let vis_s_tail = solved_vis.facts.allocation_granularity.iter()
+            .find(|g| g.id.ends_with(".scratch.tail") && g.id.starts_with("qwen.encoder."))
+            .expect("RTX vision scratch tail");
+        assert_eq!(vis_w_tail.bytes()?, independent_backing_slack([vis_weights])?);
+        assert_eq!(vis_s_tail.bytes()?, independent_backing_slack([vis_scratch])?);
         Ok(())
     }
 

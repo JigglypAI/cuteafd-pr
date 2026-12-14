@@ -359,6 +359,101 @@ pub fn pooled_small_request_selections(components: &[Component], variables: &[Va
     Ok(tails)
 }
 
+/// Active coordinator sub-MiB direct `cudaMalloc` requests (`1..=SMALL`) on
+/// `location` at `(selected, pages)` across every live allocation and
+/// `IndependentLarge` granularity request list, including page-scaled curves
+/// whose per-backing request is `<= SMALL` at `pages`.
+///
+/// Matches the live allocation ledger's `Granularity::pooled_small_tail`
+/// (`round_2M(S) - S`) per phase without enumerating the selection Cartesian
+/// product.
+pub(super) fn pooled_small_requests_at(
+    components: &[Component],
+    selected: &[usize],
+    pages: u64,
+    location: Location,
+    order: PhaseOrder,
+) -> Result<Vec<Allowance>, Refusal> {
+    let Device::Coordinator(gpu) = location.device else {
+        return Err(Refusal::InvalidFact("SM120 sub-MiB pool requires a coordinator device".into()));
+    };
+    if location.domain != Domain::Device {
+        return Err(Refusal::InvalidFact("SM120 sub-MiB pool requires device memory".into()));
+    }
+    let mut backed = BTreeSet::new();
+    let mut small = Vec::<(Lifetime, usize, u64)>::new();
+    for component in components.iter().filter(|component| component.activation.active(selected)) {
+        let ComponentKind::AllocationGranularity(owner) = &component.kind else { continue };
+        if owner.location != location { continue; }
+        backed.extend(owner.backings.iter().map(|backing| backing.backing.as_str()));
+        if owner.evidence == GranularityEvidence::IndependentLarge {
+            for bytes in owner.requests() {
+                if bytes <= SMALL {
+                    small.push((owner.lifetime, 1, bytes));
+                }
+            }
+        }
+    }
+    for component in components.iter().filter(|component| component.activation.active(selected)) {
+        let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &component.kind
+            else { continue };
+        if template.view.is_some() || template.location != location || backed.contains(template.id.as_str()) {
+            continue;
+        }
+        let piece = component.bytes.piece(pages)?;
+        let raw = piece.raw_at(pages)?;
+        if raw == 0 {
+            continue;
+        }
+        let request = piece.request(raw)
+            .ok_or_else(|| Refusal::InvalidFact("curve backings do not divide the request".into()))?;
+        let physical = if piece.granularity == 1 || piece.granularity == PAGE {
+            request
+        } else {
+            request.div_ceil(piece.granularity).checked_mul(piece.granularity)
+                .ok_or(Refusal::Overflow("rounded component curve"))?
+        };
+        if (1..=SMALL).contains(&physical) {
+            let count = usize::try_from(piece.backings)
+                .map_err(|_| Refusal::Overflow("small cudaMalloc request count"))?;
+            small.push((template.lifetime, count, physical));
+        }
+    }
+    let mut allowances = Vec::new();
+    for &phase in order.phases() {
+        let mut count = 0usize;
+        let mut requested = 0u64;
+        for &(lifetime, requests, bytes) in &small {
+            if !lifetime.contains(phase, order) {
+                continue;
+            }
+            if bytes == 0 {
+                return Err(Refusal::InvalidFact("empty cudaMalloc request".into()));
+            }
+            count = count.checked_add(requests)
+                .ok_or(Refusal::Overflow("small cudaMalloc request count"))?;
+            requested = u64::try_from(requests)
+                .ok()
+                .and_then(|n| n.checked_mul(bytes))
+                .and_then(|n| requested.checked_add(n))
+                .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
+        }
+        let bytes = round(requested)? - requested;
+        if bytes == 0 {
+            continue;
+        }
+        allowances.push(Allowance {
+            location,
+            bytes,
+            lifetime: Lifetime { first: phase, last: phase },
+            source: format!("{SUB_MIB_POOL_GROUP}/gpu{gpu} ({count} requests, {requested} B; \
+                SM120 driver/runtime13020 LAZY, #1454 2026-11-08)"),
+            assumed: false,
+        });
+    }
+    Ok(allowances)
+}
+
 /// Source prefix of [`pooled_small_request_tails`] allowances.
 pub const SUB_MIB_POOL_GROUP: &str = "sub-MiB request pool rounding";
 
@@ -666,5 +761,150 @@ mod tests {
         assert_eq!(first_independent_pages(1 << 21, 0).unwrap(), 1);
         assert!(first_independent_pages(0, 0).is_err());
         assert!(first_independent_pages(u64::MAX, 1).is_err());
+    }
+
+    /// Dynamic `SmallRequestPool` pools fixed + page-scaled sub-MiB requests per
+    /// phase, stays monotone across the 1 MiB threshold crossing, survives
+    /// `GPU_RESERVE=0`, refuses duplicates, and handles selection spaces past
+    /// `MAX_POOLED_SELECTIONS` without Cartesian expansion.
+    #[test]
+    fn small_request_pool_prices_fixed_and_page_scaled_requests_across_threshold() -> Result<(), Refusal> {
+        let gpu = Location::coordinator(0);
+        let serving = Lifetime { first: Phase::Warmup, last: Phase::Growth };
+        let max_pages = 8u64;
+        let kv_unit = 507_904u64; // <= 1 MiB at 1..=2 pages, > 1 MiB at >= 3 pages
+        let table_unit = 20_000u64; // stays <= 1 MiB across 1..=8 pages
+        let step_reqs = vec![2 << 20, 600_000];
+        let mut contract = Contract {
+            phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            spark_reply_formats: None,
+            resident_weight_limit: None,
+            page_rows: 256,
+            pool_page_multiple: 1,
+            maximum_pages: max_pages,
+            gpus: 1,
+            variables: vec![
+                Variable::Attention { layer: 0, values: vec![LayerMode::Whole { gpu: 0, ffn: crate::placement::FfnMode::Owner }] },
+                Variable::Prefill(vec![PrefillShape { rows: 64, waves: 1 }]),
+                Variable::Lanes((1..=65).collect()),
+                Variable::Encoder(vec![false; 65]),
+            ],
+            requires: vec![],
+            components: vec![
+                // 2 equal KV backings crossing 1 MiB between pages=2 and pages=3.
+                Component::allocation(
+                    Allocation::buffer("kv", gpu, 2 * kv_unit, Lifetime::TARGET, Category::Kv, "kv"),
+                    ByteCurve::paged(2 * kv_unit, 2 * kv_unit, PAGE, 2, max_pages),
+                    false,
+                    max_pages,
+                ),
+                // Page-scaled sub-MiB table staying <= 1 MiB.
+                Component::allocation(
+                    Allocation::buffer("table", gpu, table_unit, Lifetime::TARGET, Category::Workspace, "table"),
+                    ByteCurve::linear(table_unit, table_unit, max_pages),
+                    false,
+                    max_pages,
+                ),
+                // Multi-request fixed owner with a 2 MiB-aligned large piece + sub-MiB piece.
+                Component::allocation(
+                    Allocation::buffer("step", gpu, step_reqs.iter().sum(), Lifetime::RESIDENT, Category::Workspace, "step"),
+                    ByteCurve::fixed(step_reqs.iter().sum(), max_pages),
+                    false,
+                    max_pages,
+                ),
+                request_list_tail("step", gpu, Lifetime::RESIDENT, step_reqs.clone(), max_pages)?.unwrap(),
+                // Serving-only fixed sub-MiB request.
+                Component::allocation(
+                    Allocation::buffer("selector", gpu, 768, serving, Category::Workspace, "selector"),
+                    ByteCurve::fixed(768, max_pages),
+                    false,
+                    max_pages,
+                ),
+            ],
+        };
+        contract.add_small_request_pool();
+        assert_eq!(65 * 65, 4225);
+        assert!(4225 > MAX_POOLED_SELECTIONS, "selection product exceeds legacy static cap");
+
+        struct Fixed(Contract);
+        impl Recipe for Fixed {
+            fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }
+        }
+        let budget = |bytes| vec![Budget {
+            id: "rtx0".into(),
+            locations: vec![gpu],
+            physical_bytes: bytes,
+            logical_bytes: bytes,
+            baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false },
+            headroom: 0,
+        }];
+        let mut prev_ready = 0u64;
+        for pages in 1..=max_pages {
+            let req = Request {
+                context: Context::pinned(256),
+                pool: Pin::Exact(pages * 256),
+                onboard: Pin::Auto,
+                prefill: Pin::Auto,
+                operation: Operation::Serving,
+                resident_weight_limit: None,
+                spark_reply_formats: SparkReplyFormats::default(),
+            };
+            let solved = solve(req.clone(), budget(1 << 30), &Fixed(contract.clone()))?;
+            let ready = solved.phases.iter().find(|r| r.phase == Phase::Ready).unwrap();
+            let total = ready.owned + ready.opaque;
+            assert!(total >= prev_ready, "non-monotone at pages={pages}: {total} < {prev_ready}");
+            prev_ready = total;
+
+            // Independent SM120 ledger oracle at Ready.
+            let mut requests = vec![kv_unit * pages, kv_unit * pages, table_unit * pages, 768];
+            requests.extend_from_slice(&step_reqs);
+            let raw: u64 = requests.iter().sum();
+            let expected_total = raw + allocation_granularity_forecast(&requests)?;
+            assert_eq!(total, expected_total, "exact ledger parity at pages={pages}");
+
+            // Tight-budget binding proof: exact peak admits, peak - 1 refuses.
+            let peak = solved.phases.iter().map(|r| r.owned + r.opaque).max().unwrap();
+            assert!(solve(req.clone(), budget(peak), &Fixed(contract.clone())).is_ok());
+            assert!(matches!(solve(req, budget(peak - 1), &Fixed(contract.clone())), Err(Refusal::Capacity { .. })));
+        }
+
+        // Physical driver cost: survives GPU_RESERVE=0 override.
+        let req = Request {
+            context: Context::pinned(256),
+            pool: Pin::Exact(2 * 256),
+            onboard: Pin::Auto,
+            prefill: Pin::Auto,
+            operation: Operation::Serving,
+            resident_weight_limit: None,
+            spark_reply_formats: SparkReplyFormats::default(),
+        };
+        let overridden = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| solve(req, budget(1 << 30), &Fixed(contract.clone())))?;
+        assert!(overridden.facts.allowances.iter().any(|a| a.source.starts_with(SUB_MIB_POOL_GROUP)),
+            "dynamic small-request pool survives GPU_RESERVE override");
+
+        // Validation refuses duplicate dynamic pools or static+dynamic overlap.
+        let mut dup = contract.clone();
+        dup.components.push(Component {
+            activation: Activation::always(),
+            bytes: ByteCurve::fixed(0, max_pages),
+            kind: ComponentKind::SmallRequestPool { location: gpu },
+        });
+        assert!(dup.validate().is_err());
+
+        let mut static_clash = contract.clone();
+        static_clash.components.push(Component {
+            activation: Activation::always(),
+            bytes: ByteCurve::fixed(4096, max_pages),
+            kind: ComponentKind::Allowance(Allowance {
+                location: gpu,
+                bytes: 4096,
+                lifetime: Lifetime::RESIDENT,
+                source: format!("{SUB_MIB_POOL_GROUP}/gpu0 (static)"),
+                assumed: false,
+            }),
+        });
+        assert!(static_clash.validate().is_err());
+        Ok(())
     }
 }

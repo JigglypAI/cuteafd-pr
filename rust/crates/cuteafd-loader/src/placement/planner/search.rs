@@ -72,10 +72,31 @@ struct Rounded {
     opaque: bool,
     bytes: ByteCurve,
 }
+enum SmallPoolSourceKind {
+    /// Pre-summed fixed sub-MiB requests of one `IndependentLarge` granularity owner.
+    Fixed { bytes: u64 },
+    /// One coordinator device backing that contributes when no active
+    /// `AllocationGranularity` backs its id and its per-backing request is `<= SMALL`.
+    Allocation {
+        granularity_activations: Vec<Activation>,
+        bytes: ByteCurve,
+    },
+}
+struct SmallPoolSource {
+    activation: Activation,
+    phase_mask: u8,
+    kind: SmallPoolSourceKind,
+}
+struct SmallPool {
+    activation: Activation,
+    budget: usize,
+    sources: Vec<SmallPoolSource>,
+}
 pub(super) struct Compiled {
     starts: Vec<u64>,
     mappings: Vec<Mapping>,
     rounded: Vec<Rounded>,
+    small_pools: Vec<SmallPool>,
     pool_page_multiple: u64,
     phase_order: PhaseOrder,
     groups: Vec<Group>,
@@ -97,6 +118,62 @@ impl Compiled {
         let mut groups = BTreeMap::<Activation, Vec<Vec<Cost>>>::new();
         let mut mappings = Vec::new();
         let mut rounded = Vec::new();
+        let mut small_pools = Vec::new();
+        let phase_mask = |lifetime: Lifetime| -> u8 {
+            let mut mask = 0u8;
+            for (index, &phase) in contract.phase_order.phases().iter().enumerate() {
+                if lifetime.contains(phase, contract.phase_order) {
+                    mask |= 1u8 << index;
+                }
+            }
+            mask
+        };
+        for component in &contract.components {
+            let ComponentKind::SmallRequestPool { location } = &component.kind else { continue };
+            let budget = budgets.iter().position(|b| b.locations.contains(location))
+                .ok_or_else(|| Refusal::InvalidFact("small-request pool has no physical budget".into()))?;
+            let mut backed_by_id = BTreeMap::<&str, Vec<Activation>>::new();
+            let mut sources = Vec::new();
+            for other in &contract.components {
+                let ComponentKind::AllocationGranularity(owner) = &other.kind else { continue };
+                if owner.location != *location { continue; }
+                for backing in &owner.backings {
+                    backed_by_id.entry(backing.backing.as_str()).or_default().push(other.activation.clone());
+                }
+                if owner.evidence == GranularityEvidence::IndependentLarge {
+                    let bytes = owner.requests().into_iter()
+                        .filter(|&bytes| bytes <= SM120_SHARED_REQUEST_BYTES)
+                        .try_fold(0u64, |sum, bytes| sum.checked_add(bytes)
+                            .ok_or(Refusal::Overflow("small cudaMalloc requests")))?;
+                    if bytes > 0 {
+                        sources.push(SmallPoolSource {
+                            activation: other.activation.clone(),
+                            phase_mask: phase_mask(owner.lifetime),
+                            kind: SmallPoolSourceKind::Fixed { bytes },
+                        });
+                    }
+                }
+            }
+            for other in &contract.components {
+                let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &other.kind
+                    else { continue };
+                if template.view.is_some() || template.location != *location { continue; }
+                let granularity_activations = backed_by_id.get(template.id.as_str()).cloned().unwrap_or_default();
+                sources.push(SmallPoolSource {
+                    activation: other.activation.clone(),
+                    phase_mask: phase_mask(template.lifetime),
+                    kind: SmallPoolSourceKind::Allocation {
+                        granularity_activations,
+                        bytes: other.bytes.clone(),
+                    },
+                });
+            }
+            small_pools.push(SmallPool {
+                activation: component.activation.clone(),
+                budget,
+                sources,
+            });
+        }
         for component in &contract.components {
             let (charged_rows, opaque) = if let ComponentKind::ResidentWeight(owner) = &component.kind {
                 let Device::Coordinator(gpu) = owner.location.device else { continue };
@@ -154,6 +231,7 @@ impl Compiled {
             starts,
             mappings,
             rounded,
+            small_pools,
             pool_page_multiple: contract.pool_page_multiple,
             phase_order: contract.phase_order,
             rows,
@@ -217,6 +295,7 @@ impl Compiled {
             }
         }
         self.add_mapping_costs(selected, pages, &mut costs)?;
+        self.add_small_pool_costs(selected, pages, &mut costs)?;
         Ok(costs)
     }
     fn add_mapping_costs(&self, selected: &[usize], pages: u64, costs: &mut [Cost]) -> Result<(), Refusal> {
@@ -236,6 +315,63 @@ impl Compiled {
         }
         for ((_, row), total) in portable {
             costs[row].add(Cost { opaque: portable_table_bytes(total)?, ..Cost::default() })?;
+        }
+        Ok(())
+    }
+    fn add_small_pool_costs(&self, selected: &[usize], pages: u64, costs: &mut [Cost]) -> Result<(), Refusal> {
+        if self.small_pools.is_empty() {
+            return Ok(());
+        }
+        let phase_count = self.phase_order.phases().len();
+        for pool in self.small_pools.iter().filter(|pool| pool.activation.active(selected)) {
+            let mut requested = [0u64; 8];
+            for source in &pool.sources {
+                if !source.activation.active(selected) { continue; }
+                let bytes = match &source.kind {
+                    SmallPoolSourceKind::Fixed { bytes } => *bytes,
+                    SmallPoolSourceKind::Allocation { granularity_activations, bytes } => {
+                        if granularity_activations.iter().any(|act| act.active(selected)) {
+                            continue;
+                        }
+                        let piece = bytes.piece(pages)?;
+                        let raw = piece.raw_at(pages)?;
+                        if raw == 0 { continue; }
+                        let request = piece.request(raw)
+                            .ok_or_else(|| Refusal::InvalidFact("curve backings do not divide the request".into()))?;
+                        let physical = if piece.granularity == 1
+                            || piece.granularity == SM120_ALLOCATION_GRANULARITY_BYTES
+                        {
+                            request
+                        } else {
+                            request.div_ceil(piece.granularity).checked_mul(piece.granularity)
+                                .ok_or(Refusal::Overflow("rounded component curve"))?
+                        };
+                        if !(1..=SM120_SHARED_REQUEST_BYTES).contains(&physical) {
+                            continue;
+                        }
+                        physical.checked_mul(piece.backings)
+                            .ok_or(Refusal::Overflow("small cudaMalloc requests"))?
+                    }
+                };
+                for phase in 0..phase_count {
+                    if (source.phase_mask & (1u8 << phase)) != 0 {
+                        requested[phase] = requested[phase].checked_add(bytes)
+                            .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
+                    }
+                }
+            }
+            for phase in 0..phase_count {
+                let sum = requested[phase];
+                if sum == 0 { continue; }
+                let rounded = sum.div_ceil(SM120_ALLOCATION_GRANULARITY_BYTES)
+                    .checked_mul(SM120_ALLOCATION_GRANULARITY_BYTES)
+                    .ok_or(Refusal::Overflow("cudaMalloc backing"))?;
+                let tail = rounded - sum;
+                if tail > 0 {
+                    let row = pool.budget * phase_count + phase;
+                    costs[row].add(Cost { opaque: tail, ..Cost::default() })?;
+                }
+            }
         }
         Ok(())
     }
@@ -279,11 +415,12 @@ impl Compiled {
             // Fixed prefix chunks should not force binary search over the
             // entire KV domain. Their aggregate is constant within a piece.
             let mut costs = self.costs(selected, piece)?;
-            let mut refine = self.mappings.iter().any(|mapping| mapping.activation.active(selected)
+            let mapping_varies = self.mappings.iter().any(|mapping| mapping.activation.active(selected)
                 && mapping.bytes.piece(first).is_ok_and(|curve| curve.bytes_per_page != 0));
-            if !refine {
+            if !mapping_varies {
                 self.add_mapping_costs(selected, first, &mut costs)?;
             }
+            let mut refine = mapping_varies || !self.small_pools.is_empty();
             for (row, cost) in costs.into_iter().enumerate() {
                 let cost = cost.at(first - self.starts[piece])?;
                 let available = self.available(row, budgets)?;
