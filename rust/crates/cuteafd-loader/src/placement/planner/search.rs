@@ -84,7 +84,7 @@ enum SmallPoolSourceKind {
 }
 struct SmallPoolSource {
     activation: Activation,
-    phase_mask: u8,
+    phases: std::ops::RangeInclusive<usize>,
     kind: SmallPoolSourceKind,
 }
 struct SmallPool {
@@ -119,15 +119,18 @@ impl Compiled {
         let mut mappings = Vec::new();
         let mut rounded = Vec::new();
         let mut small_pools = Vec::new();
-        let phase_mask = |lifetime: Lifetime| -> u8 {
-            let mut mask = 0u8;
+        let phase_range = |lifetime: Lifetime| -> Option<std::ops::RangeInclusive<usize>> {
+            let mut first = None;
+            let mut last = 0usize;
             for (index, &phase) in contract.phase_order.phases().iter().enumerate() {
                 if lifetime.contains(phase, contract.phase_order) {
-                    mask |= 1u8 << index;
+                    first.get_or_insert(index);
+                    last = index;
                 }
             }
-            mask
+            first.map(|start| start..=last)
         };
+        let always = Activation::always();
         for component in &contract.components {
             let ComponentKind::SmallRequestPool { location } = &component.kind else { continue };
             let budget = budgets.iter().position(|b| b.locations.contains(location))
@@ -140,15 +143,12 @@ impl Compiled {
                 for backing in &owner.backings {
                     backed_by_id.entry(backing.backing.as_str()).or_default().push(other.activation.clone());
                 }
-                if owner.evidence == GranularityEvidence::IndependentLarge {
-                    let bytes = owner.requests().into_iter()
-                        .filter(|&bytes| bytes <= SM120_SHARED_REQUEST_BYTES)
-                        .try_fold(0u64, |sum, bytes| sum.checked_add(bytes)
-                            .ok_or(Refusal::Overflow("small cudaMalloc requests")))?;
-                    if bytes > 0 {
+                let (count, bytes) = super::granularity::small_pool_independent_large(owner)?;
+                if count > 0 {
+                    if let Some(phases) = phase_range(owner.lifetime) {
                         sources.push(SmallPoolSource {
                             activation: other.activation.clone(),
-                            phase_mask: phase_mask(owner.lifetime),
+                            phases,
                             kind: SmallPoolSourceKind::Fixed { bytes },
                         });
                     }
@@ -157,16 +157,26 @@ impl Compiled {
             for other in &contract.components {
                 let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &other.kind
                     else { continue };
-                if template.view.is_some() || template.location != *location { continue; }
+                if !super::granularity::small_pool_allocation_eligible(template, *location) {
+                    continue;
+                }
                 let granularity_activations = backed_by_id.get(template.id.as_str()).cloned().unwrap_or_default();
-                sources.push(SmallPoolSource {
-                    activation: other.activation.clone(),
-                    phase_mask: phase_mask(template.lifetime),
-                    kind: SmallPoolSourceKind::Allocation {
-                        granularity_activations,
-                        bytes: other.bytes.clone(),
-                    },
-                });
+                if granularity_activations.iter().any(|act| act == &always) {
+                    continue;
+                }
+                if !super::granularity::small_pool_curve_possible(&other.bytes)? {
+                    continue;
+                }
+                if let Some(phases) = phase_range(template.lifetime) {
+                    sources.push(SmallPoolSource {
+                        activation: other.activation.clone(),
+                        phases,
+                        kind: SmallPoolSourceKind::Allocation {
+                            granularity_activations,
+                            bytes: other.bytes.clone(),
+                        },
+                    });
+                }
             }
             small_pools.push(SmallPool {
                 activation: component.activation.clone(),
@@ -323,8 +333,9 @@ impl Compiled {
             return Ok(());
         }
         let phase_count = self.phase_order.phases().len();
+        let mut requested = vec![0u64; phase_count];
         for pool in self.small_pools.iter().filter(|pool| pool.activation.active(selected)) {
-            let mut requested = [0u64; 8];
+            requested.fill(0);
             for source in &pool.sources {
                 if !source.activation.active(selected) { continue; }
                 let bytes = match &source.kind {
@@ -333,40 +344,20 @@ impl Compiled {
                         if granularity_activations.iter().any(|act| act.active(selected)) {
                             continue;
                         }
-                        let piece = bytes.piece(pages)?;
-                        let raw = piece.raw_at(pages)?;
-                        if raw == 0 { continue; }
-                        let request = piece.request(raw)
-                            .ok_or_else(|| Refusal::InvalidFact("curve backings do not divide the request".into()))?;
-                        let physical = if piece.granularity == 1
-                            || piece.granularity == SM120_ALLOCATION_GRANULARITY_BYTES
-                        {
-                            request
-                        } else {
-                            request.div_ceil(piece.granularity).checked_mul(piece.granularity)
-                                .ok_or(Refusal::Overflow("rounded component curve"))?
-                        };
-                        if !(1..=SM120_SHARED_REQUEST_BYTES).contains(&physical) {
+                        let Some((_, bytes)) = super::granularity::small_pool_curve_bytes(bytes, pages)? else {
                             continue;
-                        }
-                        physical.checked_mul(piece.backings)
-                            .ok_or(Refusal::Overflow("small cudaMalloc requests"))?
+                        };
+                        bytes
                     }
                 };
-                for phase in 0..phase_count {
-                    if (source.phase_mask & (1u8 << phase)) != 0 {
-                        requested[phase] = requested[phase].checked_add(bytes)
-                            .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
-                    }
+                for phase in source.phases.clone() {
+                    requested[phase] = requested[phase].checked_add(bytes)
+                        .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
                 }
             }
-            for phase in 0..phase_count {
-                let sum = requested[phase];
+            for (phase, &sum) in requested.iter().enumerate() {
                 if sum == 0 { continue; }
-                let rounded = sum.div_ceil(SM120_ALLOCATION_GRANULARITY_BYTES)
-                    .checked_mul(SM120_ALLOCATION_GRANULARITY_BYTES)
-                    .ok_or(Refusal::Overflow("cudaMalloc backing"))?;
-                let tail = rounded - sum;
+                let tail = super::granularity::small_pool_tail_bytes(sum)?;
                 if tail > 0 {
                     let row = pool.budget * phase_count + phase;
                     costs[row].add(Cost { opaque: tail, ..Cost::default() })?;
@@ -420,7 +411,23 @@ impl Compiled {
             if !mapping_varies {
                 self.add_mapping_costs(selected, first, &mut costs)?;
             }
-            let mut refine = mapping_varies || !self.small_pools.is_empty();
+            let small_pool_varies = self.small_pools.iter().any(|pool| {
+                pool.activation.active(selected) && pool.sources.iter().any(|source| {
+                    source.activation.active(selected) && match &source.kind {
+                        SmallPoolSourceKind::Fixed { .. } => false,
+                        SmallPoolSourceKind::Allocation { granularity_activations, bytes } => {
+                            !granularity_activations.iter().any(|act| act.active(selected))
+                                && bytes.piece(first).is_ok_and(|curve| {
+                                    super::granularity::small_pool_piece_varies(curve, first).unwrap_or(true)
+                                })
+                        }
+                    }
+                })
+            });
+            if !small_pool_varies {
+                self.add_small_pool_costs(selected, first, &mut costs)?;
+            }
+            let mut refine = mapping_varies || small_pool_varies;
             for (row, cost) in costs.into_iter().enumerate() {
                 let cost = cost.at(first - self.starts[piece])?;
                 let available = self.available(row, budgets)?;

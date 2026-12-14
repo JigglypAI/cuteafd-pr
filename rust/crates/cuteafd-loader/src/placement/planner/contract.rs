@@ -1012,13 +1012,24 @@ impl Contract {
         }
         if !small_pools.is_empty() {
             for component in &self.components {
-                let (ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)) = &component.kind
-                    else { continue };
-                if owner.source.starts_with(SUB_MIB_POOL_GROUP)
-                    && small_pools.get(&owner.location).into_iter().flatten()
-                        .any(|pool| component.activation.overlaps(&pool.activation))
-                {
-                    return Err(Refusal::InvalidFact("duplicate static and dynamic SM120 sub-MiB request pools".into()));
+                match &component.kind {
+                    ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) => {
+                        if owner.source.starts_with(SUB_MIB_POOL_GROUP)
+                            && small_pools.get(&owner.location).into_iter().flatten()
+                                .any(|pool| component.activation.overlaps(&pool.activation))
+                        {
+                            return Err(Refusal::InvalidFact("duplicate static and dynamic SM120 sub-MiB request pools".into()));
+                        }
+                    }
+                    ComponentKind::Allocation { template, offset: None, deferred: false, .. } => {
+                        if super::granularity::small_pool_allocation_eligible(template, template.location)
+                            && small_pools.get(&template.location).into_iter().flatten()
+                                .any(|pool| component.activation.overlaps(&pool.activation))
+                        {
+                            super::granularity::validate_small_pool_curve_monotonicity(&template.id, &component.bytes)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

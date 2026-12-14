@@ -359,6 +359,132 @@ pub fn pooled_small_request_selections(components: &[Component], variables: &[Va
     Ok(tails)
 }
 
+/// Whether a coordinator device allocation backing can contribute to a GPU's
+/// dynamic SM120 sub-MiB `cudaMalloc` pool (`SmallRequestPool`): physical
+/// (non-view) device allocations on `location`, excluding non-`cudaMalloc`
+/// `Runtime` and `Reserved` categories so `GPU_RESERVE` overrides never change
+/// the pool's input set.
+pub(super) fn small_pool_allocation_eligible(template: &Allocation, location: Location) -> bool {
+    template.view.is_none()
+        && template.location == location
+        && !matches!(template.category, Category::Runtime | Category::Reserved)
+}
+
+/// Per-backing physical request bytes for one `BytePiece` at `pages`, or `None`
+/// when the raw extent is zero.
+fn small_pool_piece_physical_request(piece: &BytePiece, pages: u64) -> Result<Option<u64>, Refusal> {
+    let raw = piece.raw_at(pages)?;
+    if raw == 0 {
+        return Ok(None);
+    }
+    let request = piece.request(raw)
+        .ok_or_else(|| Refusal::InvalidFact("curve backings do not divide the request".into()))?;
+    let physical = if piece.granularity == 1 || piece.granularity == PAGE {
+        request
+    } else {
+        request.div_ceil(piece.granularity).checked_mul(piece.granularity)
+            .ok_or(Refusal::Overflow("rounded component curve"))?
+    };
+    Ok(Some(physical))
+}
+
+/// Active sub-MiB request count and total bytes contributed by `curve` at `pages`,
+/// or `None` when raw is zero or each backing exceeds `SMALL`.
+pub(super) fn small_pool_curve_bytes(curve: &ByteCurve, pages: u64) -> Result<Option<(usize, u64)>, Refusal> {
+    let piece = curve.piece(pages)?;
+    let Some(physical) = small_pool_piece_physical_request(piece, pages)? else {
+        return Ok(None);
+    };
+    if !(1..=SMALL).contains(&physical) {
+        return Ok(None);
+    }
+    let count = usize::try_from(piece.backings)
+        .map_err(|_| Refusal::Overflow("small cudaMalloc request count"))?;
+    let total = physical.checked_mul(piece.backings)
+        .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
+    Ok(Some((count, total)))
+}
+
+/// Whether `curve` can enter the sub-MiB pool (`1..=SMALL`) at any page count
+/// in its domain (lets `Compiled::new` skip always-large backings).
+pub(super) fn small_pool_curve_possible(curve: &ByteCurve) -> Result<bool, Refusal> {
+    for piece in &curve.0 {
+        match small_pool_piece_physical_request(piece, piece.first)? {
+            None => {
+                if piece.bytes_per_page != 0 && piece.first < piece.last {
+                    if let Some(next) = small_pool_piece_physical_request(piece, piece.first + 1)? {
+                        if next <= SMALL {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Some(physical) if physical <= SMALL => return Ok(true),
+            Some(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `piece` can change its sub-MiB pool contribution across `[first..=piece.last]`
+/// (`bytes_per_page != 0` and still `0` or `<= SMALL` at `first`).
+pub(super) fn small_pool_piece_varies(piece: &BytePiece, first: u64) -> Result<bool, Refusal> {
+    if piece.bytes_per_page == 0 {
+        return Ok(false);
+    }
+    Ok(match small_pool_piece_physical_request(piece, first)? {
+        None => true,
+        Some(physical) => physical <= SMALL,
+    })
+}
+
+/// Refuse any coordinator device curve eligible for `SmallRequestPool` that
+/// crosses `SMALL` without SM120 2 MiB block rounding: dropping out of the
+/// sub-MiB pool into an unrounded `> 1 MiB` linear curve would make total
+/// physical cost non-monotone across the threshold.
+pub(super) fn validate_small_pool_curve_monotonicity(id: &str, curve: &ByteCurve) -> Result<(), Refusal> {
+    if !small_pool_curve_possible(curve)? {
+        return Ok(());
+    }
+    for piece in &curve.0 {
+        let Some(max_physical) = small_pool_piece_physical_request(piece, piece.last)? else {
+            continue;
+        };
+        if max_physical > SMALL && piece.granularity % PAGE != 0 {
+            return Err(Refusal::InvalidFact(format!(
+                "coordinator allocation {id} crosses 1 MiB sub-MiB pool threshold without SM120 block granularity"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-summed sub-MiB request count and bytes of one `IndependentLarge`
+/// granularity owner (`(0, 0)` for `Forecast`, which rounds its own smalls).
+pub(super) fn small_pool_independent_large(owner: &AllocationGranularity) -> Result<(usize, u64), Refusal> {
+    if owner.evidence != GranularityEvidence::IndependentLarge {
+        return Ok((0, 0));
+    }
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for request in owner.requests() {
+        if request == 0 {
+            return Err(Refusal::InvalidFact("empty cudaMalloc request".into()));
+        }
+        if request <= SMALL {
+            count = count.checked_add(1).ok_or(Refusal::Overflow("small cudaMalloc request count"))?;
+            bytes = bytes.checked_add(request).ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
+        }
+    }
+    Ok((count, bytes))
+}
+
+/// Shared-block SM120 rounding slack (`round_2M(requested) - requested`) for
+/// one `(GPU, phase)` small-request sum.
+pub(super) fn small_pool_tail_bytes(requested: u64) -> Result<u64, Refusal> {
+    Ok(round(requested)? - requested)
+}
+
 /// Active coordinator sub-MiB direct `cudaMalloc` requests (`1..=SMALL`) on
 /// `location` at `(selected, pages)` across every live allocation and
 /// `IndependentLarge` granularity request list, including page-scaled curves
@@ -386,37 +512,19 @@ pub(super) fn pooled_small_requests_at(
         let ComponentKind::AllocationGranularity(owner) = &component.kind else { continue };
         if owner.location != location { continue; }
         backed.extend(owner.backings.iter().map(|backing| backing.backing.as_str()));
-        if owner.evidence == GranularityEvidence::IndependentLarge {
-            for bytes in owner.requests() {
-                if bytes <= SMALL {
-                    small.push((owner.lifetime, 1, bytes));
-                }
-            }
+        let (count, bytes) = small_pool_independent_large(owner)?;
+        if count > 0 {
+            small.push((owner.lifetime, count, bytes));
         }
     }
     for component in components.iter().filter(|component| component.activation.active(selected)) {
         let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &component.kind
             else { continue };
-        if template.view.is_some() || template.location != location || backed.contains(template.id.as_str()) {
+        if !small_pool_allocation_eligible(template, location) || backed.contains(template.id.as_str()) {
             continue;
         }
-        let piece = component.bytes.piece(pages)?;
-        let raw = piece.raw_at(pages)?;
-        if raw == 0 {
-            continue;
-        }
-        let request = piece.request(raw)
-            .ok_or_else(|| Refusal::InvalidFact("curve backings do not divide the request".into()))?;
-        let physical = if piece.granularity == 1 || piece.granularity == PAGE {
-            request
-        } else {
-            request.div_ceil(piece.granularity).checked_mul(piece.granularity)
-                .ok_or(Refusal::Overflow("rounded component curve"))?
-        };
-        if (1..=SMALL).contains(&physical) {
-            let count = usize::try_from(piece.backings)
-                .map_err(|_| Refusal::Overflow("small cudaMalloc request count"))?;
-            small.push((template.lifetime, count, physical));
+        if let Some((count, bytes)) = small_pool_curve_bytes(&component.bytes, pages)? {
+            small.push((template.lifetime, count, bytes));
         }
     }
     let mut allowances = Vec::new();
@@ -427,18 +535,12 @@ pub(super) fn pooled_small_requests_at(
             if !lifetime.contains(phase, order) {
                 continue;
             }
-            if bytes == 0 {
-                return Err(Refusal::InvalidFact("empty cudaMalloc request".into()));
-            }
             count = count.checked_add(requests)
                 .ok_or(Refusal::Overflow("small cudaMalloc request count"))?;
-            requested = u64::try_from(requests)
-                .ok()
-                .and_then(|n| n.checked_mul(bytes))
-                .and_then(|n| requested.checked_add(n))
+            requested = requested.checked_add(bytes)
                 .ok_or(Refusal::Overflow("small cudaMalloc requests"))?;
         }
-        let bytes = round(requested)? - requested;
+        let bytes = small_pool_tail_bytes(requested)?;
         if bytes == 0 {
             continue;
         }
@@ -764,9 +866,12 @@ mod tests {
     }
 
     /// Dynamic `SmallRequestPool` pools fixed + page-scaled sub-MiB requests per
-    /// phase, stays monotone across the 1 MiB threshold crossing, survives
-    /// `GPU_RESERVE=0`, refuses duplicates, and handles selection spaces past
-    /// `MAX_POOLED_SELECTIONS` without Cartesian expansion.
+    /// phase, stays monotone across the 1 MiB threshold crossing (both `PAGE`
+    /// curves and piecewise `shared_step_table_curve` transitions), excludes
+    /// non-`cudaMalloc` `Runtime`/`Reserved` categories so `GPU_RESERVE=0` leaves
+    /// the pool invariant, refuses non-monotone granularity-1 crossings and
+    /// duplicates, and handles selection spaces past `MAX_POOLED_SELECTIONS`
+    /// without Cartesian expansion.
     #[test]
     fn small_request_pool_prices_fixed_and_page_scaled_requests_across_threshold() -> Result<(), Refusal> {
         let gpu = Location::coordinator(0);
@@ -774,6 +879,27 @@ mod tests {
         let max_pages = 8u64;
         let kv_unit = 507_904u64; // <= 1 MiB at 1..=2 pages, > 1 MiB at >= 3 pages
         let table_unit = 20_000u64; // stays <= 1 MiB across 1..=8 pages
+        let step_table_unit = 300_000u64; // <= 1 MiB at 1..=3 pages (gran=1), > 1 MiB at >= 4 (gran=PAGE)
+        let step_table_first = first_independent_pages(step_table_unit, 0)?;
+        assert_eq!(step_table_first, 4);
+        let step_table_curve = ByteCurve(vec![
+            BytePiece {
+                first: 1,
+                last: step_table_first - 1,
+                bytes_at_first: step_table_unit,
+                bytes_per_page: step_table_unit,
+                granularity: 1,
+                backings: 1,
+            },
+            BytePiece {
+                first: step_table_first,
+                last: max_pages,
+                bytes_at_first: step_table_first * step_table_unit,
+                bytes_per_page: step_table_unit,
+                granularity: PAGE,
+                backings: 1,
+            },
+        ]);
         let step_reqs = vec![2 << 20, 600_000];
         let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
@@ -795,6 +921,13 @@ mod tests {
                 Component::allocation(
                     Allocation::buffer("kv", gpu, 2 * kv_unit, Lifetime::TARGET, Category::Kv, "kv"),
                     ByteCurve::paged(2 * kv_unit, 2 * kv_unit, PAGE, 2, max_pages),
+                    false,
+                    max_pages,
+                ),
+                // Piecewise step table crossing 1 MiB between pages=3 (gran=1) and pages=4 (gran=PAGE).
+                Component::allocation(
+                    Allocation::buffer("step_table", gpu, step_table_unit, Lifetime::TARGET, Category::Workspace, "step_table"),
+                    step_table_curve,
                     false,
                     max_pages,
                 ),
@@ -820,6 +953,20 @@ mod tests {
                     false,
                     max_pages,
                 ),
+                // Non-cudaMalloc Runtime & Reserved sub-MiB owners must NEVER enter the pool
+                // (and dropping them under GPU_RESERVE=0 must leave the pool byte-identical).
+                Component::allocation(
+                    Allocation::buffer("loaded_code", gpu, 65_536, Lifetime::RESIDENT, Category::Runtime, "loaded code"),
+                    ByteCurve::fixed(65_536, max_pages),
+                    false,
+                    max_pages,
+                ),
+                Component::allocation(
+                    Allocation::buffer("os_reserved", gpu, 32_768, Lifetime::RESIDENT, Category::Reserved, "reserved"),
+                    ByteCurve::fixed(32_768, max_pages),
+                    false,
+                    max_pages,
+                ),
             ],
         };
         contract.add_small_request_pool();
@@ -839,6 +986,7 @@ mod tests {
             headroom: 0,
         }];
         let mut prev_ready = 0u64;
+        let mut peaks = Vec::with_capacity(max_pages as usize);
         for pages in 1..=max_pages {
             let req = Request {
                 context: Context::pinned(256),
@@ -855,20 +1003,38 @@ mod tests {
             assert!(total >= prev_ready, "non-monotone at pages={pages}: {total} < {prev_ready}");
             prev_ready = total;
 
-            // Independent SM120 ledger oracle at Ready.
-            let mut requests = vec![kv_unit * pages, kv_unit * pages, table_unit * pages, 768];
+            // Independent SM120 ledger oracle at Ready (Runtime + Reserved are non-cudaMalloc).
+            let mut requests = vec![kv_unit * pages, kv_unit * pages, step_table_unit * pages, table_unit * pages, 768];
             requests.extend_from_slice(&step_reqs);
             let raw: u64 = requests.iter().sum();
-            let expected_total = raw + allocation_granularity_forecast(&requests)?;
+            let expected_total = raw + allocation_granularity_forecast(&requests)? + 65_536 + 32_768;
             assert_eq!(total, expected_total, "exact ledger parity at pages={pages}");
 
             // Tight-budget binding proof: exact peak admits, peak - 1 refuses.
             let peak = solved.phases.iter().map(|r| r.owned + r.opaque).max().unwrap();
+            peaks.push(peak);
             assert!(solve(req.clone(), budget(peak), &Fixed(contract.clone())).is_ok());
             assert!(matches!(solve(req, budget(peak - 1), &Fixed(contract.clone())), Err(Refusal::Capacity { .. })));
         }
+        // `Pin::Auto` at each exact staircase peak picks the largest page count fitting that budget
+        // (exercises `Compiled::limit` across both variable and constant small-pool pieces).
+        for (idx, &peak) in peaks.iter().enumerate() {
+            let expected_pages = peaks.iter().rposition(|&p| p <= peak).unwrap() as u64 + 1;
+            let auto_req = Request {
+                context: Context::pinned(256),
+                pool: Pin::Auto,
+                onboard: Pin::Auto,
+                prefill: Pin::Auto,
+                operation: Operation::Serving,
+                resident_weight_limit: None,
+                spark_reply_formats: SparkReplyFormats::default(),
+            };
+            let auto_solved = solve(auto_req, budget(peak), &Fixed(contract.clone()))?;
+            assert_eq!(auto_solved.pool_tokens, expected_pages * 256,
+                "Pin::Auto exact limit for pages={} peak={peak}", idx + 1);
+        }
 
-        // Physical driver cost: survives GPU_RESERVE=0 override.
+        // Physical driver cost: survives GPU_RESERVE=0 override with identical pooled rows.
         let req = Request {
             context: Context::pinned(256),
             pool: Pin::Exact(2 * 256),
@@ -878,10 +1044,28 @@ mod tests {
             resident_weight_limit: None,
             spark_reply_formats: SparkReplyFormats::default(),
         };
+        let baseline_plan = solve(req.clone(), budget(1 << 30), &Fixed(contract.clone()))?;
         let overridden = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
             .scoped(|| solve(req, budget(1 << 30), &Fixed(contract.clone())))?;
-        assert!(overridden.facts.allowances.iter().any(|a| a.source.starts_with(SUB_MIB_POOL_GROUP)),
-            "dynamic small-request pool survives GPU_RESERVE override");
+        let pool_rows = |plan: &ResolvedPlan| -> Vec<(Phase, u64, String)> {
+            plan.facts.allowances.iter()
+                .filter(|a| a.source.starts_with(SUB_MIB_POOL_GROUP))
+                .map(|a| (a.lifetime.first, a.bytes, a.source.clone()))
+                .collect()
+        };
+        assert!(!pool_rows(&overridden).is_empty(), "dynamic small-request pool survives GPU_RESERVE override");
+        assert_eq!(pool_rows(&overridden), pool_rows(&baseline_plan),
+            "GPU_RESERVE=0 must not alter pooled sub-MiB request inputs or bytes");
+
+        // Validation refuses a granularity-1 linear curve that crosses 1 MiB under SmallRequestPool.
+        let mut non_monotone = contract.clone();
+        non_monotone.components.push(Component::allocation(
+            Allocation::buffer("bad_linear", gpu, 300_000, Lifetime::TARGET, Category::Workspace, "bad"),
+            ByteCurve::linear(300_000, 300_000, max_pages),
+            false,
+            max_pages,
+        ));
+        assert!(non_monotone.validate().is_err(), "granularity-1 crossing 1 MiB must be refused");
 
         // Validation refuses duplicate dynamic pools or static+dynamic overlap.
         let mut dup = contract.clone();

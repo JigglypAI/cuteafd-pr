@@ -40,7 +40,6 @@ use crate::{
     },
     placement::{
         graph_reserve,
-        hop_buffer_bytes,
         plan_hops,
         planner::{serving::{BlasHead, SelectorOwners, ServingOwners}, *},
         prepare_pool, residual_homes, AttentionClass, AttentionPlacement, DraftExpertPlacement,
@@ -1915,9 +1914,9 @@ impl<'a> QwenMoe<'a> {
                 let modes: Vec<_> =
                     owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
                 let hops = plan_hops(&modes, &hop_spec)?;
-                let hop_bytes = hop_buffer_bytes(&hops, &hop_spec, 2).context("Qwen4 MoE residual hop overflow")?;
                 let hop_layout = HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")?;
-                for (gpu, &bytes) in hop_bytes.iter().enumerate() {
+                for (gpu, receive) in hop_layout.receive.iter().enumerate() {
+                    let bytes: u64 = receive.iter().copied().sum();
                     let id = format!("qwen4moe.rtx{gpu}.residual-hops");
                     let loc = Location::coordinator(gpu as u8);
                     add_grouped(
@@ -1931,7 +1930,7 @@ impl<'a> QwenMoe<'a> {
                         &act,
                     )?;
                     if let Some(mut tail) = request_list_tail(&id, loc, Lifetime::TARGET,
-                        hop_layout.receive[gpu].clone(), max)? {
+                        receive.clone(), max)? {
                         tail.activation = act.clone();
                         c.components.push(tail);
                     }
@@ -2857,7 +2856,7 @@ impl Model {
                     loc,
                     Category::Kv,
                     Lifetime::TARGET,
-                    ByteCurve::linear(a.pool_metadata_unit_bytes, a.pool_metadata_unit_bytes, max),
+                    pooled_backing_curve(a.pool_metadata_unit_bytes, max),
                     act,
                 )?;
             }
@@ -6648,13 +6647,20 @@ pub(crate) mod tests {
                     large_tail += tail.bytes()?;
                 }
                 for alloc in &live_allocs {
-                    if backed.contains(alloc.id.as_str()) {
+                    if backed.contains(alloc.id.as_str())
+                        || matches!(alloc.category, Category::Runtime | Category::Reserved)
+                    {
                         continue;
                     }
                     // Every unbacked Ready allocation must either be page-scaled (rounding baked
-                    // into its curve above 1 MiB), a 2 MiB-aligned single large request, or `<= 1 MiB`
-                    // (which enters the shared sub-MiB pool).
+                    // into its curve above 1 MiB), a 2 MiB-aligned single large request, or a
+                    // known single-request `<= 1 MiB` owner that enters the shared sub-MiB pool.
                     if alloc.bytes <= SM120_SHARED_REQUEST_BYTES {
+                        assert!(
+                            !alloc.id.ends_with(".qsa-kv-and-index"),
+                            "{label} rtx{rank} multi-backing KV curve {} unexpectedly <= 1 MiB",
+                            alloc.id
+                        );
                         small_requests.push(alloc.bytes);
                     } else {
                         assert_eq!(alloc.bytes % SM120_ALLOCATION_GRANULARITY_BYTES, 0,
@@ -6713,6 +6719,26 @@ pub(crate) mod tests {
             s.pool_pin = pool;
             let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
             verify_ready_granularity(&format!("2rtx-fp8-mtp{mtp}-g{graphs}-r{rows}"), &solved, 2, 64)?;
+            // Pin the hardware-measured Ready ledger sub-MiB sums and pool rounding from
+            // `qwen557-dual/strict-startup.log` (rtx0: 14,376,288 B -> 303,776 B;
+            // rtx1: 9,686,064 B -> 799,696 B).
+            if mtp && !graphs && rows == 4096 && pool == Some(9_870_336) {
+                for (rank, expected_reqs, expected_small, expected_tail) in [
+                    (0usize, 86usize, 14_376_288u64, 303_776u64),
+                    (1usize, 58usize, 9_686_064u64, 799_696u64),
+                ] {
+                    let pool_row = solved.facts.allowances.iter().find(|a| {
+                        a.location == Location::coordinator(rank as u8)
+                            && a.lifetime.contains(Phase::Ready, solved.facts.phase_order)
+                            && a.source.starts_with(SUB_MIB_POOL_GROUP)
+                    }).expect("strict-startup.log Ready sub-MiB pool");
+                    assert_eq!(pool_row.bytes, expected_tail, "strict-startup.log rtx{rank} pool tail");
+                    assert!(
+                        pool_row.source.contains(&format!("({expected_reqs} requests, {expected_small} B;")),
+                        "strict-startup.log rtx{rank} sub-MiB sum: {}", pool_row.source
+                    );
+                }
+            }
             // TP2 exchange (`expert receive.{0,1}`, `expert send.0`) MUST carry exact tails on both ranks.
             for rank in 0..2 {
                 for suffix in ["expert receive.0.tail", "expert receive.1.tail", "expert send.0.tail"] {
