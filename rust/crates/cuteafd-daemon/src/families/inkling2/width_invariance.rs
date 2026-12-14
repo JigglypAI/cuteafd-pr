@@ -1,5 +1,5 @@
 //! Teacher-forced width oracle on the admitted serving executor and real Spark experts.
-use super::{cache::{InklingPrefix, Placement}, engine::Execution, golden::GoldenArgs, owners::{UnitBuffers,UnitOwner}};
+use super::{cache::{InklingPrefix, Placement}, engine::Execution, golden::GoldenArgs, owners::UnitOwner};
 use crate::shared::{prefill_pipeline::{Unit,UnitSegment}, speculation::target::{BlockVerifyTarget,VerifyRequest,VerifyRow}};
 use crate::shared::prefix::view as checked_view;
 use anyhow::{ensure,Context,Result};
@@ -615,7 +615,7 @@ fn wide_batch_oracle(
     Ok(())
 }
 
-pub(crate) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)->Result<()>{
+pub(super) fn run(args:&mut GoldenArgs, oracle:Option<super::golden::BmsOracle>)->Result<()>{
     use cuteafd_loader::{plan::Checkpoint,placement::planner::PrefillShape};
     ensure!(args.width_invariance.iter().all(|width|(1..=8).contains(width)),"Inkling width invariance supports1..=8 total verify rows, anchor included");
     ensure!(!args.save_logits.exists(),"width oracle output must be new");

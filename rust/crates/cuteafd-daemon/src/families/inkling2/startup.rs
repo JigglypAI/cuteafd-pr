@@ -12,7 +12,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options<'a> {
-    pub bms_oracle: Option<super::golden::BmsOracle>,
+    pub(super) bms_oracle: Option<super::golden::BmsOracle>,
     pub device: i32,
     pub split_device: Option<i32>,
     pub peers: &'a [SocketAddr],
@@ -80,7 +80,7 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
     Ok(prepare_target(library,programs,checkpoint,cfg,options,None)?.0)
 }
 
-/// Separate opt-in *private* preparation, never reached by public launch.
+/// Opt-in eager golden preparation, never reached by the serving launcher.
 /// Retains native module handles and exact solve through request-owner bind.
 pub(crate) struct PreparedBms<'a> {
     prepared:Prepared<'a>,

@@ -1,5 +1,5 @@
 //! Cold coordinator-only native prefix golden, with bounded layer residency.
-use super::{admission, experts::{Dispatcher, Mxfp8, Mxfp8Layout, Resident}, head::Head, layers::{self, Kernels},
+use super::{admission, experts::{Dispatcher, Mxfp8, Mxfp8Layout, Resident}, head::Head, layers::Kernels,
     owners::UnitOwner, weights::TargetWeights};
 use crate::shared::{experts::{self, exl3::Exl3Weights, layer::ExpertLayer,
     rtx::{exl3::Exl3Tp2, RtxSelectionPolicy}}, memory::device::{Device, Stream}};
@@ -405,7 +405,7 @@ fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
             "--snapshot", "/model", "--native-lib", "/lib/native.so", "--tokens", "/tokens.json",
             "--save-logits", "/out", "--width-invariance", "1,8", "--commit-invariance",
             "--prefill-waves", "1", "--host-cache-bytes", "0", "--gqa-kv-cache", format,
-            "--prefill", "120", "--core-view", "original"])?;
+            "--prefill", "120", "--prefill-rows", "64", "--core-view", "original"])?;
         let crate::cli::Commands::Inkling2Golden(mut args) = cli.command else { anyhow::bail!("wrong command") };
         assert!(args.bms_oracle()?.is_some());
         args.split_device = Some(1);
@@ -424,6 +424,9 @@ fn small_bms_cli_limits_eager_commit_oracle() -> Result<()> {
         refuse!(prefill_waves, 2);
         refuse!(decode_rows, 128);
         refuse!(graph_parity, true);
+        refuse!(decode_graph_buckets, crate::shared::decode_graph::DecodeGraphBuckets::On);
+        refuse!(nll, true);
+        refuse!(prefill_rows, 65);
         refuse!(wide_batch, true);
         refuse!(draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::I8);
         refuse!(swa_format, cuteafd_core::GqaRowServingLayout::Fp8);
