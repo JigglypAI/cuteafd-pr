@@ -934,7 +934,9 @@ mod tests {
             let crate::cli::Commands::ServeLfm3(mut args) = cli.command else {
                 anyhow::bail!("serve-lfm3 command was not parsed");
             };
-            let (devices, formats, prefill, decode_rows, attention) = args.validate_cpu()?;
+            // Captured: parallel tests read the process-wide resolved settings.
+            let (devices, formats, prefill, decode_rows, attention) =
+                cuteafd_bench::context::capture_resolved(|| args.validate_cpu()).0?;
             assert_eq!(devices, if tp2 { vec![0, 1] } else { vec![0] });
             assert_eq!(formats, KvFormats::default());
             assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));

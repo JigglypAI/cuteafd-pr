@@ -129,6 +129,9 @@ fn snapshot_remote_arenas_by_rank(
     aggregate_remote_arenas_by_rank(&map)
 }
 
+/// Tests run in parallel threads of one process. Every test that publishes the process-wide memory
+/// report state (admission inputs, `records()`, `remote_arenas()`, the API inventory) and reads it
+/// back holds this one lock from its first publish to its last read.
 #[cfg(test)]
 pub(crate) fn test_remote_arena_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

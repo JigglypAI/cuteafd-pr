@@ -470,7 +470,9 @@ mod draft_storage_tests {
                     let open_err = open(&parsed).err().expect("open must fail before reading snapshot");
                     assert_eq!(open_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
                         "open({extra:?}): {open_err:#}");
-                    let cap_res_err = serve::resolve_serving_capacity(&mut parsed, 16, false).unwrap_err();
+                    // Captured: parallel tests read the process-wide resolved settings.
+                    let cap_res_err = cuteafd_bench::context::capture_resolved(||
+                        serve::resolve_serving_capacity(&mut parsed, 16, false)).0.unwrap_err();
                     assert_eq!(cap_res_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
                         "resolve_serving_capacity({extra:?}): {cap_res_err:#}");
                 }
