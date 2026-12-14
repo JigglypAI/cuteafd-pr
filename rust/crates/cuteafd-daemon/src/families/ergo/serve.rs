@@ -726,9 +726,7 @@ pub(super) fn with_runtime<T>(
         local
     };
     let reply_formats = cuteafd_core::spark_reply::requested();
-    let policy = ErgoPartialPolicy::from_formats(reply_formats, native);
-    // The omitted prefill format depends on the experts, which the bench capture cannot see.
-    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &policy.prefill_format_core().to_string());
+    let policy = resolve_replies(reply_formats, native);
 
     if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
         ensure!(
@@ -1207,6 +1205,19 @@ pub(super) fn with_runtime<T>(
     )
 }
 
+/// The omitted prefill format depends on the experts, which the bench capture cannot see:
+/// publish and log the served pair here.
+fn resolve_replies(
+    formats: cuteafd_core::spark_reply::SparkReplyFormats,
+    experts: cuteafd_loader::families::ergo::NativeSparkFormat,
+) -> ErgoPartialPolicy {
+    let policy = ErgoPartialPolicy::from_formats(formats, experts);
+    let prefill = policy.prefill_format_core().to_string();
+    cuteafd_bench::context::set_resolved("spark-prefill-reply-format", &prefill);
+    crate::commands::bench::log_reply_formats(&prefill, &policy.decode_format_core().to_string(), formats);
+    policy
+}
+
 /// Ergo's target logits always run its native head program (`core_ops.rs`
 /// logits), never the shared BF16 cuBLAS head, so the diagnostic exact
 /// route cannot be honoured. Refuse it instead of silently ignoring it.
@@ -1369,6 +1380,40 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// #812: runs with i8 prefill replies logged prefill=bf16.
+    #[test]
+    fn startup_log_names_the_served_reply_formats() {
+        use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::Bf16};
+        use cuteafd_loader::families::ergo::NativeSparkFormat::{Exl3, Mxfp4};
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let explicit = SparkReplyFormats { prefill: Some(Bf16), decode: None };
+        for (formats, experts, prefill) in [
+            (SparkReplyFormats::default(), Exl3, "i8"),
+            (SparkReplyFormats::default(), Mxfp4, "i8"),
+            (explicit, Exl3, "bf16"),
+        ] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+            let (_, published) = tracing::subscriber::with_default(subscriber, || {
+                cuteafd_bench::context::capture_resolved(|| resolve_replies(formats, experts))
+            });
+            assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned())]);
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let line = format!("resolved Spark reply phase formats prefill={prefill} decode=bf16 prefill_explicit={}",
+                formats.prefill.is_some());
+            assert!(text.contains(&line), "{text}");
+        }
+    }
+
     #[derive(clap::Parser)]
     struct Cmd {
         #[command(flatten)]
