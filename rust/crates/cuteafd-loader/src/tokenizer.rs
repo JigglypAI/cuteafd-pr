@@ -62,11 +62,6 @@ pub fn is_media_marker(token: &str) -> bool {
 /// Checkpoint spellings that must not become control tokens in message text.
 pub struct LiteralTokens {
     all: Option<daachorse::DoubleArrayAhoCorasick<u32>>,
-    /// Non-whitespace spellings for strings serialized through JSON (`tojson` /
-    /// `serde_json`). Excluding whitespace-only added tokens (such as Ergo's
-    /// `\n` and `\t` runs) lets JSON escaping emit valid `\n`/`\t` escapes
-    /// instead of restoring raw line breaks or tabs inside JSON string literals.
-    json: Option<daachorse::DoubleArrayAhoCorasick<u32>>,
     media: Option<daachorse::DoubleArrayAhoCorasick<u32>>,
 }
 
@@ -84,7 +79,13 @@ impl LiteralTokens {
     }
 
     pub fn new(tokens: impl IntoIterator<Item = String>) -> Self {
-        let mut tokens: Vec<_> = tokens.into_iter().filter(|token| !token.is_empty()).collect();
+        // Whitespace-only added tokens (such as Ergo's `\n` and `\t` runs)
+        // carry no control structure; shielding them both breaks JSON escaping
+        // and splits tab runs (`\t\t` -> two single tabs) in ordinary text.
+        let mut tokens: Vec<_> = tokens
+            .into_iter()
+            .filter(|token| !token.is_empty() && !token.chars().all(char::is_whitespace))
+            .collect();
         // The recipe's protocol placeholder is not in the checkpoint vocabulary.
         tokens.push("<｜image｜>".into());
         tokens.sort();
@@ -95,30 +96,14 @@ impl LiteralTokens {
                 .match_kind(daachorse::MatchKind::LeftmostLongest).build(tokens)
                 .expect("nonempty distinct literal token spellings"))
         };
-        let json = tokens
-            .iter()
-            .filter(|token| !token.chars().all(char::is_whitespace))
-            .cloned()
-            .collect();
         let media = tokens.iter().filter(|token| is_media_marker(token)).cloned().collect();
-        Self { all: matcher(tokens), json: matcher(json), media: matcher(media) }
+        Self { all: matcher(tokens), media: matcher(media) }
     }
 
     pub fn spans(&self, text: &str, media_only: bool) -> LiteralSpans {
         let matcher = if media_only { &self.media } else { &self.all };
         matcher.as_ref().map_or_else(Vec::new, |matcher| matcher.leftmost_find_iter(text)
             .map(|found| found.start()..found.end()).collect())
-    }
-
-    /// Match non-whitespace added-token spellings in a string that will pass
-    /// through JSON serialization (`tojson` or `serde_json::to_string`).
-    pub fn json_spans(&self, text: &str) -> LiteralSpans {
-        self.json.as_ref().map_or_else(Vec::new, |matcher| {
-            matcher
-                .leftmost_find_iter(text)
-                .map(|found| found.start()..found.end())
-                .collect()
-        })
     }
 }
 

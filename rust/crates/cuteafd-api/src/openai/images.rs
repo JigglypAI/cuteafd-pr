@@ -17,17 +17,47 @@ const IMAGE_BYTES: usize = 32 << 20;
 const TOTAL_BYTES: usize = 64 << 20;
 pub(super) const BODY_BYTES: usize = 96 << 20;
 
+fn guard_part(part: &serde_json::Value, loaded: super::MediaCapabilities) -> Result<(), &'static str> {
+    let kind = part.get("type").and_then(serde_json::Value::as_str);
+    match kind {
+        Some("image_url" | "image" | "input_image") if !loaded.vision =>
+            return Err("this deployment has no image input; launch with VISION=auto"),
+        Some("input_audio" | "audio" | "audio_url") if !loaded.audio =>
+            return Err("this deployment has no audio input; launch with AUDIO=auto"),
+        Some("video" | "video_url" | "input_video") => return Err("video input is not supported"),
+        _ => {}
+    }
+    if let Some(obj) = part.as_object() {
+        if !matches!(kind, Some("image_url" | "image" | "input_image"))
+            && (obj.contains_key("image") || obj.contains_key("image_url"))
+        {
+            return Err("unexpected image field in non-image content part");
+        }
+        if obj.contains_key("video") || obj.contains_key("video_url") {
+            return Err("video input is not supported");
+        }
+        if !matches!(kind, Some("input_audio" | "audio" | "audio_url"))
+            && (obj.contains_key("audio")
+                || obj.contains_key("audio_url")
+                || obj.contains_key("input_audio"))
+        {
+            return Err("unexpected audio field in non-audio content part");
+        }
+        // Nested tool-output arrays (e.g. GLM/Hy4 `output`) are never extracted
+        // by top-level media loaders, so they must not carry media parts/keys.
+        if let Some(nested) = obj.get("output").and_then(serde_json::Value::as_array) {
+            for item in nested {
+                guard_part(item, super::MediaCapabilities::default())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn guard_content(body: &serde_json::Value, loaded: super::MediaCapabilities) -> Result<(), &'static str> {
     for message in body.get("messages").and_then(serde_json::Value::as_array).into_iter().flatten() {
         for part in message.get("content").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            match part.get("type").and_then(serde_json::Value::as_str) {
-                Some("image_url" | "image" | "input_image") if !loaded.vision =>
-                    return Err("this deployment has no image input; launch with VISION=auto"),
-                Some("input_audio" | "audio") if !loaded.audio =>
-                    return Err("this deployment has no audio input; launch with AUDIO=auto"),
-                Some("video" | "video_url" | "input_video") => return Err("video input is not supported"),
-                _ => {}
-            }
+            guard_part(part, loaded)?;
         }
     }
     Ok(())
@@ -421,5 +451,16 @@ mod guard_tests {
         assert!(!v41.capabilities.audio);
         assert!(guard_content(&json!({"messages":[{"content":[{"type":"image_url"}]}]}), v41.capabilities).is_ok());
         assert!(guard_content(&json!({"messages":[{"content":[{"type":"input_audio"}]}]}), v41.capabilities).is_err());
+        // Extra media-trigger keys on non-media content parts must be rejected even when encoders are loaded.
+        let both = MediaCapabilities { vision: true, audio: true };
+        for key in ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"] {
+            let text_part = json!({"messages":[{"content":[{"type":"text","text":"hi", key:"x"}]}]});
+            assert!(guard_content(&text_part, both).is_err(), "text part with {key}");
+            let file_part = json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=", key:"x"}]}]});
+            assert!(guard_content(&file_part, both).is_err(), "file part with {key}");
+        }
+        // Valid media parts and benign file parts with url/data remain allowed.
+        assert!(guard_content(&json!({"messages":[{"content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}), both).is_ok());
+        assert!(guard_content(&json!({"messages":[{"content":[{"type":"file","file_data":"data:text/plain;base64,aGk=","url":"https://example.com","data":"ok"}]}]}), both).is_ok());
     }
 }

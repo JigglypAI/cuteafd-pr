@@ -107,11 +107,11 @@ impl LingEncoding {
     }
 
     pub fn render(&self, body: &Value, options: &GlmPromptOptions) -> Result<String, String> {
-        self.render_literals(body, options, &mut |text, _| text.to_owned())
+        self.render_literals(body, options, &mut str::to_owned)
     }
 
     pub(crate) fn render_literals(&self, body: &Value, options: &GlmPromptOptions,
-        literal: &mut impl FnMut(&str, bool) -> String) -> Result<String, String> {
+        literal: &mut impl FnMut(&str) -> String) -> Result<String, String> {
         let raw = body["messages"].as_array().ok_or("messages must be an array")?;
         if raw.is_empty() { return Err("messages must not be empty".into()); }
         let mut messages = raw.iter().enumerate().map(|(index, msg)| template_message(msg, index))
@@ -128,13 +128,13 @@ impl LingEncoding {
         }
         let mut instructions = Vec::new();
         if let Some(instruction) = options.response_format.as_ref().and_then(response_format_instruction) {
-            instructions.push(literal(&instruction, false));
+            instructions.push(literal(&instruction));
         }
         if !options.tool_names.is_empty() {
             match &options.tool_choice {
                 GlmToolChoice::Auto => {}
                 GlmToolChoice::Required => instructions.push("You must call at least one provided function.".to_owned()),
-                GlmToolChoice::Named(name) => instructions.push(format!("You must call the function {}.", literal(name, false))),
+                GlmToolChoice::Named(name) => instructions.push(format!("You must call the function {}.", literal(name))),
             }
         }
         if !instructions.is_empty() {
@@ -146,7 +146,7 @@ impl LingEncoding {
         let tools: Vec<_> = body["tools"].as_array().into_iter().flatten()
             .filter(|tool| tool["function"]["name"].as_str().is_some_and(|name|
                 options.tool_names.iter().any(|selected| selected == name)))
-            .cloned().map(|mut tool| { shield_json(&mut tool, &mut |text| literal(text, true)); tool }).collect();
+            .cloned().map(|mut tool| { shield_json(&mut tool, literal); tool }).collect();
         let boolean = |name: &str, default: bool| -> Result<bool, String> {
             for value in [body.get(name), body.get("chat_template_kwargs").and_then(|v| v.get(name))] {
                 match value {

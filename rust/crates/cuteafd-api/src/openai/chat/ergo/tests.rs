@@ -304,7 +304,15 @@ fn multiline_tool_descriptions_and_whitespace_added_tokens_keep_valid_json() {
                 }
             }
         }],
-        "messages": [{"role": "user", "content": "Look up."}]
+        "messages": [
+            {"role": "user", "content": "Makefile:\n\t\tcc -O2 main.c"},
+            {"role": "assistant", "content": "Checking:\n\t\tresult", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"query\":\"a\\t\\tb\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "out:\n\t\tok"},
+            {"role": "user", "content": "Done.\t\tNow finish."}
+        ]
     });
     let expected = encoding.render(&body, false, &["lookup".to_owned()]).unwrap();
     let built = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body)
@@ -321,6 +329,8 @@ fn multiline_tool_descriptions_and_whitespace_added_tokens_keep_valid_json() {
         parsed[0]["function"]["description"],
         "First line.\nSecond line.\n\n\t\tIndented <ctrl4>"
     );
+    // Only real control spellings are shielded; `\n`, `\n\n`, `\t`, and `\t\t`
+    // in both tool JSON and message/tool-result/assistant text stay unshielded.
     assert_eq!(
         built.literal_spans().iter().map(|r| &built.prompt()[r.clone()]).collect::<Vec<_>>(),
         vec!["<ctrl4>"]

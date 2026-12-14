@@ -658,7 +658,7 @@ fn every_family_media_marker_is_a_media_literal() {
 }
 
 #[test]
-fn literal_json_spans_skip_whitespace_only_tokens_but_keep_control_and_spaced_tokens() {
+fn literal_tokens_skip_whitespace_only_tokens_but_keep_control_and_spaced_tokens() {
     let tokens = LiteralTokens::new(
         [
             "\n",
@@ -674,21 +674,17 @@ fn literal_json_spans_skip_whitespace_only_tokens_but_keep_control_and_spaced_to
         .map(str::to_owned),
     );
     let text = "First line.\nSecond line.\n\n\t\t   Indented\n<ctrl4> and ]<]start of image[>[ <ctrl100>";
-    let json_matches: Vec<_> = tokens
-        .json_spans(text)
-        .into_iter()
-        .map(|span| &text[span])
-        .collect();
-    assert_eq!(json_matches, vec!["<ctrl4>", "]<]start of image[>[", "<ctrl100>"]);
-
-    // Plain-text matcher still sees whitespace-only tokens as added tokens.
     let all_matches: Vec<_> = tokens
         .spans(text, false)
         .into_iter()
         .map(|span| &text[span])
         .collect();
-    assert!(all_matches.contains(&"\n"));
-    assert!(all_matches.contains(&"\n\n"));
-    assert!(all_matches.contains(&"\t\t"));
-    assert!(all_matches.contains(&"<ctrl4>"));
+    assert_eq!(all_matches, vec!["<ctrl4>", "]<]start of image[>[", "<ctrl100>"]);
+
+    let media_matches: Vec<_> = tokens
+        .spans(text, true)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect();
+    assert_eq!(media_matches, vec!["]<]start of image[>["]);
 }

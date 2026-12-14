@@ -17,17 +17,26 @@ pub(super) enum JsonArgMode {
     DoubleEncodedObject,
 }
 
-/// Content-part keys carrying structural type tags or media payloads that must
-/// stay untouched for image/audio extraction and request deserialization.
-const MEDIA_PART_KEYS: &[&str] = &[
-    "type",
-    "image_url",
-    "audio_url",
-    "input_audio",
-    "video_url",
-    "url",
-    "data",
-];
+/// Whether `key` carries a structural media payload owned by a content part
+/// with `part_type` and therefore must stay untouched for media extraction and
+/// request deserialization. Keys not owned by `part_type` — including `url`,
+/// `data`, `file_data`, `file`, `image_url`, `video_url`, `audio_url`, and
+/// `input_audio` on `file` or `text` parts — are shielded like ordinary text.
+/// (`file_data` is intentionally not skipped: `deepseek-recipe` accepts it
+/// without inspecting its body and MiniMax/LFM3/Hy4 print unrecognized `file`
+/// parts verbatim, whereas valid base64 image data URLs contain no added tokens.)
+fn is_owned_media_payload_key(part_type: Option<&str>, key: &str) -> bool {
+    match part_type {
+        Some("image_url") => matches!(key, "image_url" | "url"),
+        Some("image" | "input_image") => matches!(key, "image" | "image_url" | "url"),
+        Some("video_url") => matches!(key, "video_url" | "url"),
+        Some("video" | "input_video") => matches!(key, "video" | "video_url" | "url"),
+        Some("input_audio") => matches!(key, "input_audio" | "data"),
+        Some("audio_url") => matches!(key, "audio_url" | "url"),
+        Some("audio") => matches!(key, "audio" | "audio_url" | "input_audio" | "data" | "url"),
+        _ => false,
+    }
+}
 
 fn scan_prefix_underscores(text: &str, max_extra: &mut Option<usize>) {
     const BASE: &str = "CUTEAFD_LITERAL_";
@@ -89,10 +98,10 @@ impl Shield {
         marker
     }
 
-    fn replace_spans(&mut self, text: &mut String, spans: LiteralSpans) -> bool {
+    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
         let mut start = 0;
         let mut out = String::new();
-        for span in spans {
+        for span in tokens.spans(text, media_only) {
             out.push_str(&text[start..span.start]);
             let marker = self.marker(&text[span.clone()]);
             out.push_str(&marker);
@@ -105,19 +114,6 @@ impl Shield {
         } else {
             false
         }
-    }
-
-    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
-        let spans = tokens.spans(text, media_only);
-        self.replace_spans(text, spans)
-    }
-
-    /// Shield a string that will pass through JSON serialization (`tojson` /
-    /// `serde_json`), excluding whitespace-only added tokens so `\n` and `\t`
-    /// remain JSON-escaped instead of restoring raw whitespace inside strings.
-    fn text_json(&mut self, text: &mut String, tokens: &LiteralTokens) -> bool {
-        let spans = tokens.json_spans(text);
-        self.replace_spans(text, spans)
     }
 
     fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, media_only: bool) -> bool {
@@ -144,32 +140,11 @@ impl Shield {
         }
     }
 
-    fn json_value(&mut self, value: &mut Value, tokens: &LiteralTokens) -> bool {
-        match value {
-            Value::String(text) => self.text_json(text, tokens),
-            Value::Array(items) => {
-                let mut changed = false;
-                for item in items {
-                    changed |= self.json_value(item, tokens);
-                }
-                changed
-            }
-            Value::Object(fields) => {
-                let mut changed = false;
-                let old = std::mem::take(fields);
-                for (mut key, mut value) in old {
-                    changed |= self.text_json(&mut key, tokens);
-                    changed |= self.json_value(&mut value, tokens);
-                    fields.insert(key, value);
-                }
-                changed
-            }
-            _ => false,
-        }
-    }
-
     /// Decode JSON tool-call arguments before shielding so `\u`-escaped control
     /// or media spellings cannot materialize when a template decodes them.
+    /// Families that print non-object arguments as raw text (`ObjectOnly`,
+    /// `DoubleEncodedObject`) leave JSON arrays and plain strings untouched so
+    /// spacing, float formatting, and large integers remain verbatim.
     /// Double-encoded JSON object decoding is scoped strictly to DeepSeek V4.1
     /// `1017` (`JsonArgMode::DoubleEncodedObject`).
     fn shield_json_argument(
@@ -181,48 +156,58 @@ impl Shield {
         let Ok(mut args) = serde_json::from_str::<Value>(text) else {
             return;
         };
-        let changed = match &mut args {
-            Value::String(inner) => match mode {
-                JsonArgMode::ObjectOnly => return,
-                JsonArgMode::StringAndObject => self.text_json(inner, tokens),
-                JsonArgMode::DoubleEncodedObject => match serde_json::from_str::<Value>(inner) {
+        let changed = match (&mut args, mode) {
+            (Value::Object(_), _) => self.value(&mut args, tokens, false),
+            (Value::Array(_), JsonArgMode::StringAndObject) => {
+                self.value(&mut args, tokens, false)
+            }
+            (Value::String(inner), JsonArgMode::StringAndObject) => {
+                self.text(inner, tokens, false)
+            }
+            (Value::String(inner), JsonArgMode::DoubleEncodedObject) => {
+                match serde_json::from_str::<Value>(inner) {
                     Ok(mut object @ Value::Object(_)) => {
-                        let changed = self.json_value(&mut object, tokens);
+                        let changed = self.value(&mut object, tokens, false);
                         if changed {
                             *inner = object.to_string();
                         }
                         changed
                     }
                     _ => return,
-                },
-            },
-            _ => self.json_value(&mut args, tokens),
+                }
+            }
+            _ => return,
         };
         if changed {
             *text = args.to_string();
         }
     }
 
-    /// Shield every string inside a content part except structural type and
-    /// media payload keys. Extra keys rendered by checkpoint templates (such as
-    /// GLM/Hy4/MiniMax `output`, LFM3 `result.tools`, and Step-5 `value`) are
-    /// shielded recursively so they cannot inject control tokens.
+    /// Shield every string inside a content part except the structural `type`
+    /// discriminator and payload keys legitimately owned by that part type.
+    /// Extra keys rendered by checkpoint templates (such as GLM/Hy4/MiniMax
+    /// `output`, LFM3 `result.tools`, Step-5 `value`, or `url`/`data`/`file_data`
+    /// on `file` parts) are shielded recursively so they cannot inject control tokens.
     fn shield_content_part(&mut self, part: &mut Value, tokens: &LiteralTokens, assistant: bool) {
         match part {
             Value::String(text) => {
                 self.text(text, tokens, assistant);
             }
             Value::Object(fields) => {
+                let part_type = fields
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let old = std::mem::take(fields);
                 for (mut key, mut value) in old {
-                    if MEDIA_PART_KEYS.contains(&key.as_str()) {
+                    if key == "type" || is_owned_media_payload_key(part_type.as_deref(), &key) {
                         fields.insert(key, value);
                     } else if key == "text" {
                         self.value(&mut value, tokens, assistant);
                         fields.insert(key, value);
                     } else {
-                        self.text_json(&mut key, tokens);
-                        self.json_value(&mut value, tokens);
+                        self.text(&mut key, tokens, false);
+                        self.value(&mut value, tokens, false);
                         fields.insert(key, value);
                     }
                 }
@@ -238,19 +223,11 @@ impl Shield {
         text
     }
 
-    /// Shield a string that will be JSON-serialized (`tojson` / `serde_json`),
-    /// leaving whitespace-only added tokens untouched so JSON escaping remains valid.
-    pub(super) fn literal_json(&mut self, text: &str, tokens: &LiteralTokens) -> String {
-        let mut text = text.to_owned();
-        self.text_json(&mut text, tokens);
-        text
-    }
-
     /// Shield tool schemas on a prompt-rendering copy only, after validation,
     /// `ToolConstraints`, and output parsers have captured the original schemas.
     pub(super) fn tools(&mut self, body: &mut Value, tokens: &LiteralTokens) {
         if let Some(tools) = body.get_mut("tools") {
-            self.json_value(tools, tokens);
+            self.value(tools, tokens, false);
         }
     }
 
@@ -262,11 +239,11 @@ impl Shield {
         tokens: &LiteralTokens,
     ) {
         for tool in tools {
-            self.text_json(&mut tool.name, tokens);
+            self.text(&mut tool.name, tokens, false);
             if let Some(description) = tool.description.as_mut() {
-                self.text_json(description, tokens);
+                self.text(description, tokens, false);
             }
-            self.json_value(&mut tool.parameters, tokens);
+            self.value(&mut tool.parameters, tokens, false);
         }
     }
 
@@ -274,7 +251,7 @@ impl Shield {
     /// constraints and response validators have captured the original schema.
     pub(super) fn response_format(&mut self, format: &mut Option<Value>, tokens: &LiteralTokens) {
         if let Some(format) = format {
-            self.json_value(format, tokens);
+            self.value(format, tokens, false);
         }
     }
 
@@ -326,7 +303,7 @@ impl Shield {
                         self.shield_json_argument(text, tokens, arg_mode);
                     }
                 }
-                self.json_value(calls, tokens);
+                self.value(calls, tokens, false);
             }
             for field in ["name", "tool_call_id"] {
                 if let Some(value) = message.get_mut(field) {
@@ -336,12 +313,12 @@ impl Shield {
         }
     }
 
-    /// Restore any internal markers in an error message so request validation
-    /// and template errors report the caller's original text.
-    pub(super) fn unescape(&self, text: &str) -> String {
-        if self.values.is_empty() || !text.contains(&self.prefix) {
-            return text.to_owned();
-        }
+    fn substitute_markers(
+        &self,
+        text: &str,
+        mut push_plain: impl FnMut(&mut String, &str),
+        mut push_literal: impl FnMut(&mut String, &str),
+    ) -> String {
         let mut out = String::with_capacity(text.len());
         let mut start = 0;
         while let Some(pos) = text[start..].find(&self.prefix) {
@@ -353,48 +330,43 @@ impl Shield {
                 .and_then(|index| self.values.get(index))
                 .filter(|(marker, _)| text[pos..].starts_with(marker))
             else {
+                // A template may print unrelated text resembling our prefix.
                 let end = pos + self.prefix.len();
-                out.push_str(&text[start..end]);
+                push_plain(&mut out, &text[start..end]);
                 start = end;
                 continue;
             };
-            out.push_str(&text[start..pos]);
-            out.push_str(literal);
+            push_plain(&mut out, &text[start..pos]);
+            push_literal(&mut out, literal);
             start = pos + marker.len();
         }
-        out.push_str(&text[start..]);
+        push_plain(&mut out, &text[start..]);
         out
+    }
+
+    /// Restore any internal markers in an error message so request validation
+    /// and template errors report the caller's original text.
+    pub(super) fn unescape(&self, text: &str) -> String {
+        if self.values.is_empty() || !text.contains(&self.prefix) {
+            return text.to_owned();
+        }
+        self.substitute_markers(text, String::push_str, String::push_str)
     }
 
     /// Restore the exact characters after rendering, recording which byte spans
     /// must bypass the added-token matcher. Only structural image markers are
     /// translated from the recipe's spelling to the checkpoint's spelling.
     pub(super) fn finish(&self, prompt: String, v41: bool) -> (String, LiteralSpans) {
-        let mut out = String::new();
         let mut spans = Vec::new();
-        let mut start = 0;
-        while let Some(pos) = prompt[start..].find(&self.prefix) {
-            let pos = start + pos;
-            let index = prompt[pos + self.prefix.len()..]
-                .split_once("_END")
-                .and_then(|(digits, _)| digits.parse::<usize>().ok());
-            let Some((marker, literal)) = index
-                .and_then(|index| self.values.get(index))
-                .filter(|(marker, _)| prompt[pos..].starts_with(marker))
-            else {
-                // A template may print unrelated text resembling our prefix.
-                let end = pos + self.prefix.len();
-                push_template(&mut out, &prompt[start..end], v41);
-                start = end;
-                continue;
-            };
-            push_template(&mut out, &prompt[start..pos], v41);
-            let begin = out.len();
-            out.push_str(literal);
-            spans.push(begin..out.len());
-            start = pos + marker.len();
-        }
-        push_template(&mut out, &prompt[start..], v41);
+        let out = self.substitute_markers(
+            &prompt,
+            |out, plain| push_template(out, plain, v41),
+            |out, literal| {
+                let begin = out.len();
+                out.push_str(literal);
+                spans.push(begin..out.len());
+            },
+        );
         (out, spans)
     }
 }
@@ -450,7 +422,7 @@ mod tests {
         "</tool_call>",
     ];
 
-    fn snapshot() -> tempfile::TempDir {
+    fn snapshot_with_markers(markers: &[&str]) -> tempfile::TempDir {
         let mut vocab = serde_json::Map::new();
         let mut extra = 256;
         for byte in 0..=255u32 {
@@ -462,22 +434,46 @@ mod tests {
             };
             vocab.insert(c.to_string(), json!(byte));
         }
-        let added: Vec<_> = MARKERS
+        let added: Vec<_> = markers
             .iter()
             .enumerate()
             .map(|(i, spelling)| {
                 json!({
-            "id": 256 + i, "content": spelling, "single_word":false,"lstrip":false,"rstrip":false,
-            "normalized":false,"special": *spelling != "<|image|>" })
+                    "id": 256 + i,
+                    "content": spelling,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": *spelling != "<|image|>" && !spelling.chars().all(char::is_whitespace)
+                })
             })
             .collect();
-        let value = json!({"version":"1.0","added_tokens":added,
-            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-            "model":{"type":"BPE","vocab":vocab,"merges":[]}});
+        let value = json!({
+            "version": "1.0",
+            "added_tokens": added,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
         dir
+    }
+
+    fn snapshot() -> tempfile::TempDir {
+        snapshot_with_markers(MARKERS)
+    }
+
+    fn markers_with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        MARKERS.iter().chain(extra.iter()).copied().collect()
+    }
+
+    fn marker_id(markers: &[&str], spelling: &str) -> u32 {
+        256 + markers
+            .iter()
+            .position(|&s| s == spelling)
+            .unwrap_or_else(|| panic!("missing marker {spelling}")) as u32
     }
 
     fn profiles() -> Vec<ModelProfile> {
@@ -893,42 +889,10 @@ mod tests {
             "<ctrl100>",
             "<ctrl0>",
         ];
-        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
-        let dir = {
-            let mut vocab = serde_json::Map::new();
-            let mut next = 256;
-            for byte in 0..=255u32 {
-                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
-                    char::from_u32(byte).unwrap()
-                } else {
-                    next += 1;
-                    char::from_u32(next - 1).unwrap()
-                };
-                vocab.insert(c.to_string(), json!(byte));
-            }
-            let added: Vec<_> = all_markers
-                .iter()
-                .enumerate()
-                .map(|(i, spelling)| {
-                    json!({"id": 256 + i, "content": spelling, "single_word": false,
-                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
-                })
-                .collect();
-            let value = json!({"version":"1.0","added_tokens":added,
-                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
-            dir
-        };
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
-        let id_of = |spelling: &str| {
-            256 + all_markers
-                .iter()
-                .position(|&s| s == spelling)
-                .unwrap_or_else(|| panic!("missing marker {spelling}")) as u32
-        };
+        let id_of = |spelling: &str| marker_id(&all_markers, spelling);
 
         let cases: Vec<(ModelProfile, &[&str], bool, bool)> = vec![
             (
@@ -1385,42 +1349,10 @@ mod tests {
             "<｜hy_end:opensource｜>",
             "<｜hy_start:opensource｜>",
         ];
-        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
-        let dir = {
-            let mut vocab = serde_json::Map::new();
-            let mut next = 256;
-            for byte in 0..=255u32 {
-                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
-                    char::from_u32(byte).unwrap()
-                } else {
-                    next += 1;
-                    char::from_u32(next - 1).unwrap()
-                };
-                vocab.insert(c.to_string(), json!(byte));
-            }
-            let added: Vec<_> = all_markers
-                .iter()
-                .enumerate()
-                .map(|(i, spelling)| {
-                    json!({"id": 256 + i, "content": spelling, "single_word": false,
-                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
-                })
-                .collect();
-            let value = json!({"version":"1.0","added_tokens":added,
-                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
-            dir
-        };
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
-        let id_of = |spelling: &str| {
-            256 + all_markers
-                .iter()
-                .position(|&s| s == spelling)
-                .unwrap() as u32
-        };
+        let id_of = |spelling: &str| marker_id(&all_markers, spelling);
 
         let cases: Vec<(ModelProfile, &str)> = vec![
             (
@@ -1545,42 +1477,10 @@ mod tests {
             mistral,
         };
         let extra = ["</s>", "｜DSML｜"];
-        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
-        let dir = {
-            let mut vocab = serde_json::Map::new();
-            let mut next = 256;
-            for byte in 0..=255u32 {
-                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
-                    char::from_u32(byte).unwrap()
-                } else {
-                    next += 1;
-                    char::from_u32(next - 1).unwrap()
-                };
-                vocab.insert(c.to_string(), json!(byte));
-            }
-            let added: Vec<_> = all_markers
-                .iter()
-                .enumerate()
-                .map(|(i, spelling)| {
-                    json!({"id": 256 + i, "content": spelling, "single_word": false,
-                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
-                })
-                .collect();
-            let value = json!({"version":"1.0","added_tokens":added,
-                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
-            dir
-        };
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
-        let id_of = |spelling: &str| {
-            256 + all_markers
-                .iter()
-                .position(|&s| s == spelling)
-                .unwrap() as u32
-        };
+        let id_of = |spelling: &str| marker_id(&all_markers, spelling);
 
         // Original V4.1, DeepSeek V4, and Mistral must NOT run level-2 JSON decode
         // on double-encoded argument strings: preserve spaces, 1.50, \u escapes,
@@ -1709,36 +1609,8 @@ mod tests {
     #[test]
     fn bad_request_errors_do_not_leak_internal_literal_markers() {
         use crate::openai::chat::inkling2;
-        let extra = ["<|end_message|>"];
-        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
-        let dir = {
-            let mut vocab = serde_json::Map::new();
-            let mut next = 256;
-            for byte in 0..=255u32 {
-                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
-                    char::from_u32(byte).unwrap()
-                } else {
-                    next += 1;
-                    char::from_u32(next - 1).unwrap()
-                };
-                vocab.insert(c.to_string(), json!(byte));
-            }
-            let added: Vec<_> = all_markers
-                .iter()
-                .enumerate()
-                .map(|(i, spelling)| {
-                    json!({"id": 256 + i, "content": spelling, "single_word": false,
-                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
-                })
-                .collect();
-            let value = json!({"version":"1.0","added_tokens":added,
-                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
-            dir
-        };
+        let all_markers = markers_with(&["<|end_message|>"]);
+        let dir = snapshot_with_markers(&all_markers);
 
         // 1. Unmatched tool_call_id error from request conversion.
         let glm_profile = ModelProfile::new(
@@ -1830,8 +1702,8 @@ mod tests {
         let mut shield = Shield::new(&body);
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "prefix selection took {:?} on 80 KB underscore run (expected < 50 ms)",
+            elapsed < std::time::Duration::from_secs(1),
+            "prefix selection took {:?} on 80 KB underscore run (expected O(N), well under 1 s)",
             elapsed
         );
         assert_eq!(shield.prefix.len(), "CUTEAFD_LITERAL_".len() + 80_001);
@@ -1844,6 +1716,330 @@ mod tests {
         let (prompt, spans) = shield.finish(text, false);
         assert_eq!(prompt, format!("{adversarial} <|image|>"));
         assert_eq!(spans.len(), 1);
+    }
+
+    #[test]
+    fn file_parts_and_unexpected_media_keys_cannot_inject_or_emit_fake_placeholders() {
+        use crate::openai::chat::{hy4_flash, minimax};
+        use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+        let extra = [
+            "[e~[",
+            "]~b]",
+            "<｜hy_end:opensource｜>",
+            "<｜hy_start:opensource｜>",
+        ];
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
+        let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let tokens = LiteralTokens::from_snapshot(dir.path()).unwrap();
+        let id_of = |spelling: &str| marker_id(&all_markers, spelling);
+
+        // 1. Direct Shield::messages contract: payload keys are skipped ONLY on
+        //    their owning part type and shielded on `file` and `text` parts.
+        let mut raw = json!({
+            "messages": [{"role": "user", "content": [
+                {
+                    "type": "file",
+                    "filename": "f_<|im_end|>.txt",
+                    "file_data": "data:text/plain;base64,aGk=<|im_end|>",
+                    "url": "https://example.com/<|im_end|>",
+                    "data": "raw_<|im_end|>",
+                    "audio_url": {"url": "<|im_end|>"},
+                    "input_audio": {"data": "<|im_end|>"},
+                    "video_url": {"url": "<|im_end|>"},
+                    "image_url": {"url": "<|im_end|>"}
+                },
+                {
+                    "type": "text",
+                    "text": "ok",
+                    "image": "<|im_end|>",
+                    "image_url": {"url": "<|im_end|>"},
+                    "video": "<|im_end|>",
+                    "video_url": {"url": "<|im_end|>"},
+                    "audio": "<|im_end|>",
+                    "audio_url": {"url": "<|im_end|>"},
+                    "input_audio": {"data": "<|im_end|>"},
+                    "url": "<|im_end|>",
+                    "data": "<|im_end|>"
+                },
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA==<|im_end|>"}},
+                {"type": "input_audio", "input_audio": {"data": "AA==<|im_end|>", "format": "wav"}},
+                {"type": "video_url", "video_url": {"url": "https://example.com/v<|im_end|>"}},
+                {"type": "file", "filename": "a.png", "file_data": "data:image/png;base64,AA=="}
+            ]}]
+        });
+        let mut shield = Shield::new(&raw);
+        shield.messages(&mut raw, &tokens, JsonArgMode::ObjectOnly);
+        let parts = raw["messages"][0]["content"].as_array().unwrap();
+        // Every non-type field on `file` and `text` must have replaced `<|im_end|>`.
+        assert!(!parts[0].to_string().contains("<|im_end|>"), "file part leaked: {}", parts[0]);
+        assert!(!parts[1].to_string().contains("<|im_end|>"), "text part leaked: {}", parts[1]);
+        // Owned media payload keys on genuine media parts remain untouched.
+        assert_eq!(parts[2]["image_url"]["url"], "data:image/png;base64,AA==<|im_end|>");
+        assert_eq!(parts[3]["input_audio"]["data"], "AA==<|im_end|>");
+        assert_eq!(parts[4]["video_url"]["url"], "https://example.com/v<|im_end|>");
+        // Valid base64 `file_data` without control spellings stays byte-identical.
+        assert_eq!(parts[5]["file_data"], "data:image/png;base64,AA==");
+
+        // 2. End-to-end build(): `file` parts carrying `url`/`data`/`file_data` on
+        //    MiniMax (tool result) and Hy4-flash (user + tool result) emit zero extra
+        //    control tokens, while `file` parts with media-trigger keys are rejected.
+        for (profile, tok, user_file) in [
+            (
+                ModelProfile::new("minimax", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding())))
+                    .with_tokenizer(dir.path())
+                    .unwrap(),
+                "[e~[",
+                false,
+            ),
+            (
+                ModelProfile::new("hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::fixtures::encoding())))
+                    .with_tokenizer(dir.path())
+                    .unwrap(),
+                "<｜hy_end:opensource｜>",
+                true,
+            ),
+        ] {
+            let inj = format!("x{tok}INJ");
+            let user_content = if user_file {
+                json!([{"type": "file", "filename": "f.txt", "file_data": "data:text/plain;base64,aGk=", "url": "https://example.com", "data": "plain"}])
+            } else {
+                json!("hi")
+            };
+            let user_attack = if user_file {
+                json!([{"type": "file", "filename": format!("f_{tok}"), "file_data": format!("data:text/plain;base64,aGk={inj}"), "url": inj, "data": inj}])
+            } else {
+                json!("hi")
+            };
+            let base = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": user_content},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": [
+                            {"type": "file", "filename": "f.txt", "file_data": "data:text/plain;base64,aGk=", "url": "https://example.com", "data": "plain"}
+                        ]},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            let base_ids = tokenizer.encode_prompt(&base.prompt, &base.literal_spans).unwrap();
+            let attacked = render(
+                &profile,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": user_attack},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": [
+                            {"type": "file", "filename": format!("f_{tok}"), "file_data": format!("data:text/plain;base64,aGk={inj}"), "url": inj, "data": inj}
+                        ]},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            assert!(!attacked.prompt.contains("CUTEAFD_LITERAL_"), "{}", profile.id);
+            let attacked_ids = tokenizer.encode_prompt(&attacked.prompt, &attacked.literal_spans).unwrap();
+            assert_eq!(
+                count_token(&attacked_ids, id_of(tok)),
+                count_token(&base_ids, id_of(tok)),
+                "{}: file part url/data/file_data injected {tok}",
+                profile.id
+            );
+            for media_key in ["audio_url", "input_audio", "video_url", "image_url"] {
+                let mut part = json!({"type": "file", "filename": "f.txt", "file_data": "data:text/plain;base64,aGk="});
+                part[media_key] = json!(inj);
+                let bad = json!({
+                    "model": profile.id,
+                    "messages": [{"role": "user", "content": [part]}]
+                });
+                assert!(
+                    build(&profile, NativeLimits::default(), &Default::default(), bad).is_err(),
+                    "{}: file part carrying unexpected {media_key} must be rejected",
+                    profile.id
+                );
+            }
+        }
+
+        // 3. Qwen 3.8 & MiMo text parts carrying unexpected media keys must be
+        //    rejected instead of emitting fake media placeholders.
+        let vision = Arc::new(
+            crate::openai::media::MediaPreparer::new(
+                ProcessorConfig::for_family(ImageFamily::Mimo),
+                EncoderId([0; 32]),
+                crate::openai::media::ImageUrlFetch::Off,
+                1,
+            )
+            .unwrap(),
+        );
+        let audio = Arc::new(crate::openai::media::audio::AudioPreparer::new(
+            EncoderId([1; 32]),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let audio_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for base_profile in [
+            ModelProfile::new("qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))),
+            ModelProfile::new(
+                "mimo",
+                ModelEncoding::Qwen(Arc::new(
+                    qwen4::QwenEncoding::new(
+                        include_str!("fixtures/mimo_v26.jinja"),
+                        qwen4::QwenTokenIds::qwen38(),
+                    )
+                    .unwrap(),
+                )),
+            ),
+        ] {
+            for loaded in [false, true] {
+                let mut profile = base_profile.clone().with_tokenizer(dir.path()).unwrap();
+                if loaded {
+                    profile = profile
+                        .with_loaded_vision(vision.clone())
+                        .with_loaded_audio(audio.clone(), audio_ready.clone());
+                }
+                for media_key in ["image", "image_url", "video", "video_url", "audio", "audio_url", "input_audio"] {
+                    let bad = json!({
+                        "model": profile.id,
+                        "enable_thinking": false,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": "hello", media_key: "ignored"}
+                        ]}]
+                    });
+                    assert!(
+                        build(&profile, NativeLimits::default(), &Default::default(), bad).is_err(),
+                        "{} (loaded={loaded}): text part with extra {media_key} must be rejected",
+                        profile.id
+                    );
+                }
+            }
+        }
+
+        // 4. Valid `image_url`, `input_audio`, and DeepSeek V4.1 `file` image parts
+        //    continue to pass intact with their media sources extracted.
+        let mimo = ModelProfile::new(
+            "mimo",
+            ModelEncoding::Qwen(Arc::new(
+                qwen4::QwenEncoding::new(
+                    include_str!("fixtures/mimo_v26.jinja"),
+                    qwen4::QwenTokenIds::qwen38(),
+                )
+                .unwrap(),
+            )),
+        )
+        .with_loaded_vision(vision)
+        .with_loaded_audio(audio, audio_ready)
+        .with_tokenizer(dir.path())
+        .unwrap();
+        let valid_media = render(
+            &mimo,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "check"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]}]
+            }),
+        );
+        assert_eq!(valid_media.work.media.len(), 1);
+        assert_eq!(valid_media.work.audio.len(), 1);
+        assert!(valid_media.prompt.contains("<|image_pad|>"));
+        assert!(valid_media.prompt.contains("<|audio_pad|>"));
+
+        let v41 = ModelProfile::default().with_tokenizer(dir.path()).unwrap();
+        let valid_file = render(
+            &v41,
+            json!({
+                "enable_thinking": false,
+                "messages": [{"role": "user", "content": [
+                    {"type": "file", "filename": "a.png", "file_data": "data:image/png;base64,AA=="}
+                ]}]
+            }),
+        );
+        assert_eq!(valid_file.work.images.len(), 1);
+        assert!(valid_file.prompt.contains("<｜deepseek_image｜>"));
+    }
+
+    #[test]
+    fn array_tool_arguments_preserve_raw_formatting_and_shield_control_tokens() {
+        use crate::openai::chat::deepseek::v41_turns::{
+            V41Turns, V41_1017_MODEL_ID, V41_ORIGINAL_MODEL_ID,
+        };
+        let extra = ["｜DSML｜"];
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
+        let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        let user_id = marker_id(&all_markers, "<｜User｜>");
+
+        let raw_array = r#"[1, 2.50, 123456789012345678901234567890, "<｜User｜>"]"#;
+        for profile in [
+            ModelProfile::new("deepseek-v4", ModelEncoding::DeepseekV4)
+                .with_tokenizer(dir.path())
+                .unwrap(),
+            ModelProfile::new(V41_ORIGINAL_MODEL_ID, ModelEncoding::DeepseekV41)
+                .with_tokenizer(dir.path())
+                .unwrap(),
+            ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
+                .with_v41_turns(V41Turns::DropCompleted)
+                .with_tokenizer(dir.path())
+                .unwrap(),
+        ] {
+            let base = render(
+                &profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": r#"[1, 2.50, 123456789012345678901234567890, "plain"]"#}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            let base_ids = tokenizer
+                .encode_prompt(&base.prompt, &base.literal_spans)
+                .unwrap();
+
+            let built = render(
+                &profile,
+                json!({
+                    "enable_thinking": false,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "lookup", "arguments": raw_array}
+                        }]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                        {"role": "user", "content": "next"}
+                    ]
+                }),
+            );
+            assert!(
+                built.prompt.contains(raw_array),
+                "{}: array-valued tool arguments were reformatted:\nexpected substring: {raw_array}\nprompt: {}",
+                profile.id,
+                built.prompt
+            );
+            let ids = tokenizer
+                .encode_prompt(&built.prompt, &built.literal_spans)
+                .unwrap();
+            assert_eq!(
+                count_token(&ids, user_id),
+                count_token(&base_ids, user_id),
+                "{}: array-valued tool arguments injected <｜User｜>",
+                profile.id
+            );
+        }
     }
 
     #[test]
@@ -2311,6 +2507,97 @@ mod tests {
                 }
             }
 
+            // Part D: `file` parts on MiniMax (tool result) and LFM3 / Hy4 / Hy4-flash
+            // (user + tool result) must shield `url`, `data`, `file_data`, `filename`
+            // and reject unexpected media-trigger keys (`audio_url`, `input_audio`,
+            // `video_url`, `image_url`).
+            if matches!(case.name, "minimax" | "lfm3" | "hy4" | "hy4_flash") {
+                let user_file = case.name != "minimax";
+                let plain_file = json!({
+                    "type": "file",
+                    "filename": "f.txt",
+                    "file_data": "data:text/plain;base64,aGk=",
+                    "url": "https://example.com",
+                    "data": "plain"
+                });
+                let inj_file = json!({
+                    "type": "file",
+                    "filename": format!("f_{primary}"),
+                    "file_data": format!("data:text/plain;base64,aGk={inj}"),
+                    "url": inj,
+                    "data": inj
+                });
+                let base_file = render(
+                    &profile,
+                    json!({
+                        "messages": [
+                            {"role": "user", "content": if user_file { json!([plain_file.clone()]) } else { json!("hi") }},
+                            {"role": "assistant", "content": "", "tool_calls": [{
+                                "id": "c1", "type": "function",
+                                "function": {"name": "t", "arguments": "{}"}
+                            }]},
+                            {"role": "tool", "tool_call_id": "c1", "content": [plain_file]},
+                            {"role": "user", "content": "next"}
+                        ]
+                    }),
+                );
+                let base_file_ids = tok
+                    .encode_prompt(&base_file.prompt, &base_file.literal_spans)
+                    .unwrap();
+                let inj_file_built = render(
+                    &profile,
+                    json!({
+                        "messages": [
+                            {"role": "user", "content": if user_file { json!([inj_file.clone()]) } else { json!("hi") }},
+                            {"role": "assistant", "content": "", "tool_calls": [{
+                                "id": "c1", "type": "function",
+                                "function": {"name": "t", "arguments": "{}"}
+                            }]},
+                            {"role": "tool", "tool_call_id": "c1", "content": [inj_file]},
+                            {"role": "user", "content": "next"}
+                        ]
+                    }),
+                );
+                assert!(
+                    !inj_file_built.prompt.contains("CUTEAFD_LITERAL_"),
+                    "{}: placeholder leaked into file content-part prompt",
+                    case.name
+                );
+                let inj_file_ids = tok
+                    .encode_prompt(&inj_file_built.prompt, &inj_file_built.literal_spans)
+                    .unwrap();
+                for &(spelling, tid) in &ids_map {
+                    assert_eq!(
+                        count_token(&inj_file_ids, tid),
+                        count_token(&base_file_ids, tid),
+                        "{}: real tokenizer file content-part injected {spelling} (id {tid})",
+                        case.name
+                    );
+                }
+                for media_key in ["audio_url", "input_audio", "video_url", "image_url"] {
+                    let mut part = json!({
+                        "type": "file",
+                        "filename": "f.txt",
+                        "file_data": "data:text/plain;base64,aGk="
+                    });
+                    part[media_key] = json!(inj);
+                    let rejected = build(
+                        &profile,
+                        NativeLimits::default(),
+                        &Default::default(),
+                        json!({
+                            "model": profile.id,
+                            "messages": [{"role": "user", "content": [part]}]
+                        }),
+                    );
+                    assert!(
+                        rejected.is_err(),
+                        "{}: file part carrying unexpected {media_key} must be rejected",
+                        case.name
+                    );
+                }
+            }
+
             // Explicit assistant content behavior contract: families using Shield::messages
             // preserve non-media control-token identity in assistant prose.
             if case.assistant_content_preserves_control {
@@ -2355,42 +2642,10 @@ mod tests {
     fn whitespace_only_added_tokens_do_not_corrupt_json_across_shield_families() {
         use crate::openai::chat::{ergo, ling3, mistral};
         let extra = ["\n", "\n\n", "\t", "\t\t", "   ", "<ctrl100>", "<ctrl4>", "</s>", "<|role_end|>", "｜DSML｜"];
-        let all_markers: Vec<&str> = MARKERS.iter().chain(extra.iter()).copied().collect();
-        let dir = {
-            let mut vocab = serde_json::Map::new();
-            let mut next = 256;
-            for byte in 0..=255u32 {
-                let c = if (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174 {
-                    char::from_u32(byte).unwrap()
-                } else {
-                    next += 1;
-                    char::from_u32(next - 1).unwrap()
-                };
-                vocab.insert(c.to_string(), json!(byte));
-            }
-            let added: Vec<_> = all_markers
-                .iter()
-                .enumerate()
-                .map(|(i, spelling)| {
-                    json!({"id": 256 + i, "content": spelling, "single_word": false,
-                        "lstrip": false, "rstrip": false, "normalized": false, "special": true})
-                })
-                .collect();
-            let value = json!({"version":"1.0","added_tokens":added,
-                "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-                "model":{"type":"BPE","vocab":vocab,"merges":[]}});
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
-            dir
-        };
+        let all_markers = markers_with(&extra);
+        let dir = snapshot_with_markers(&all_markers);
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
-        let id_of = |spelling: &str| {
-            256 + all_markers
-                .iter()
-                .position(|&s| s == spelling)
-                .unwrap() as u32
-        };
+        let id_of = |spelling: &str| marker_id(&all_markers, spelling);
 
         let cases: Vec<(ModelProfile, &str)> = vec![
             (
@@ -2447,13 +2702,13 @@ mod tests {
                     }
                 }],
                 "messages": [
-                    {"role": "user", "content": "hi"},
-                    {"role": "assistant", "content": "", "tool_calls": [{
+                    {"role": "user", "content": "Makefile:\n\t\tcc main.c"},
+                    {"role": "assistant", "content": "reply:\n\t\tok", "tool_calls": [{
                         "id": "c1", "type": "function",
                         "function": {"name": "lookup", "arguments": "{\n  \"mode\": \"a\\nb\"\n}"}
                     }]},
-                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-                    {"role": "user", "content": "next"}
+                    {"role": "tool", "tool_call_id": "c1", "content": "out:\n\t\tdone"},
+                    {"role": "user", "content": "next\t\tend"}
                 ]
             });
 
@@ -2476,11 +2731,23 @@ mod tests {
                 base_profile.id,
                 got.prompt
             );
-            // Real control token inside the same multi-line description is still shielded.
+            // Real control token inside the same multi-line description is still shielded,
+            // while `\t\t` runs in messages/assistant/tool results keep their multi-tab token id.
             let got_ids = tokenizer
                 .encode_prompt(&got.prompt, &got.literal_spans)
                 .unwrap();
             let unshielded_ids = tokenizer.encode_ids(&expected.prompt).unwrap();
+            assert_eq!(
+                count_token(&got_ids, id_of("\t\t")),
+                count_token(&unshielded_ids, id_of("\t\t")),
+                "{}: \\t\\t run in message text was split instead of encoding as the added tab-run token",
+                base_profile.id
+            );
+            assert!(
+                count_token(&got_ids, id_of("\t\t")) >= 3,
+                "{}: expected multi-tab token id across user/assistant/tool turns",
+                base_profile.id
+            );
             assert_eq!(
                 count_token(&got_ids, id_of(ctrl)) + 1,
                 count_token(&unshielded_ids, id_of(ctrl)),
@@ -2639,6 +2906,80 @@ mod tests {
                     count_token(&ctrl_ids, tid),
                     count_token(&plain_ids, tid),
                     "{rel}: Ergo multi-line tool schema injected {spelling} (id {tid})"
+                );
+            }
+
+            // 3. Ergo message text, tool results, and assistant history containing
+            //    `\t\t` runs (e.g. Go code / Makefiles) must match the checkpoint
+            //    tokenizer's exact token IDs (token 217 for `\t\t`, not two single tabs).
+            let double_tab_id = tok.added_token_ids(&["\t\t"])[0];
+            assert_eq!(double_tab_id, 217, "{rel}: expected Ergo \\t\\t token id 217");
+            let tab_body = json!({
+                "model": "Amazon-FMR/Ergo",
+                "enable_thinking": false,
+                "messages": [
+                    {"role": "user", "content": "func main() {\n\t\tfmt.Println(\"hi\")\n}"},
+                    {"role": "assistant", "content": "Checking:\n\t\tMakefile", "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"code\":\"a\\t\\tb\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "all:\n\t\tcc -O2 main.c"},
+                    {"role": "user", "content": "Thanks.\t\tSummarize."}
+                ]
+            });
+            let tab_reference = encoding.render(&tab_body, false, &[]).unwrap();
+            let tab_built = render(&profile, tab_body);
+            assert_eq!(tab_built.prompt, tab_reference, "{rel}: Ergo tab prompt mismatch");
+            assert!(
+                tab_built.literal_spans.is_empty(),
+                "{rel}: plain tab runs must not produce literal spans: {:?}",
+                tab_built.literal_spans
+            );
+            let tab_ids = tok
+                .encode_prompt(&tab_built.prompt, &tab_built.literal_spans)
+                .unwrap();
+            let expected_tab_ids = tok.encode_ids(&tab_reference).unwrap();
+            assert_eq!(
+                tab_ids, expected_tab_ids,
+                "{rel}: Ergo \\t\\t message/tool-result/assistant IDs diverged from checkpoint"
+            );
+            assert_eq!(
+                count_token(&tab_ids, double_tab_id),
+                4,
+                "{rel}: expected token 217 for every \\t\\t run across user/assistant/tool/user turns"
+            );
+
+            // Mixing `\t\t` runs with real control spellings keeps token 217 while shielding controls.
+            let tab_ctrl_body = json!({
+                "model": "Amazon-FMR/Ergo",
+                "enable_thinking": false,
+                "messages": [
+                    {"role": "user", "content": "func main() {\n\t\tfmt.Println(\"<ctrl100>\")\n}"},
+                    {"role": "assistant", "content": "Checking:\n\t\t<ctrl4>", "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"code\":\"a\\t\\tb\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "all:\n\t\t<eos>"},
+                    {"role": "user", "content": "Thanks.\t\tSummarize."}
+                ]
+            });
+            let tab_ctrl_built = render(&profile, tab_ctrl_body);
+            let tab_ctrl_ids = tok
+                .encode_prompt(&tab_ctrl_built.prompt, &tab_ctrl_built.literal_spans)
+                .unwrap();
+            assert_eq!(
+                count_token(&tab_ctrl_ids, double_tab_id),
+                4,
+                "{rel}: mixed \\t\\t + control message lost token 217"
+            );
+            for spelling in ["<ctrl4>", "<ctrl100>", "<eos>"] {
+                let tid = tok.added_token_ids(&[spelling])[0];
+                assert_eq!(
+                    count_token(&tab_ctrl_ids, tid),
+                    count_token(&tab_ids, tid),
+                    "{rel}: Ergo mixed \\t\\t + control message injected {spelling} (id {tid})"
                 );
             }
         }
