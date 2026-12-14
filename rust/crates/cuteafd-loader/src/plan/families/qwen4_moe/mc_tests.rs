@@ -43,13 +43,13 @@ const QUANTS: [Quant; 14] = [
 
 use crate::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
 
-/// Whether a quant's package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
-/// no A8 prefill.
 /// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5), k46 (FITQ t4) and FITQ SyAv t2/t3.
 fn spark_layouts(quant: &Quant) -> bool {
     matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && !t2p5(quant))
 }
 
+/// Whether a quant's package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
+/// no A8 prefill.
 fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || crate::formats::exl3_storage::fitq_q(quant.tiers[0]) }
 
 fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
