@@ -157,7 +157,9 @@ def test_wip_cargo_features_are_allowlisted_keyed_and_reach_cargo():
     assert '--quiet "${cargo_feature_args[@]}"' in build
     # The Rust phase marker changes with the feature set; the native key ignores it.
     assert 'features=%s' in build.split('wip_rust_fingerprint=')[1].split('\n')[0]
-    assert "'^CUTEAFD_WIP_(CARGO_FEATURES|" in build
+    native_key = build.split('wip_native_key() {', 1)[1].split('\n}\n', 1)[0]
+    assert 'CUTEAFD_WIP_CARGO_FEATURES' not in native_key
+    assert 'schema 3\\n' in native_key
     start = wip.index('wip_cargo_features="')
     check = 'release_die() { exit 3; }\n' + wip[start:wip.index('\nwip_build_key=', start)]
     for features, expected in [('dev-test,dev-x', 0), ('jemalloc', 0),

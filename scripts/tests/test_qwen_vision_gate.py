@@ -96,7 +96,7 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
                      "return RoutedBf16Projection(n, k, out_dtype=out_dtype)",
                      "self.kv = _projection(c + h, g.ple_dim, geometry=g)",
                      "self.di = _projection(self.d_width, c, geometry=g)",
-                     "self.up = _projection(c, r, geometry=g)",
+                     "self.up_mix = Qwen4TmaHcUpMix(",
                      "self.rows = _shared_rows(g)",
                      "self.gate_up = _projection(self.rows, g.hidden, geometry=g)",
                      "self.down = _projection(g.hidden, i, geometry=g)",
