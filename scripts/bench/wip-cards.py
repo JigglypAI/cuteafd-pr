@@ -208,10 +208,13 @@ def _compact_attempt(attempt, selected, value_key='aggregate_tok_s'):
     # fabric samples have their own bounds and can also cover counter queries.
     thermal = attempt.get('thermal') or {}
     fabric = attempt.get('fabric') or {}
+    if fabric and fabric.get('ports') is None:
+        # Use the same empty sample set for the audit and timed rerun checks.
+        fabric = dict(fabric, ports=[])
     health = attempt.get('window_health') or {}
     return dict(
         attempt=attempt.get('attempt', 0),
-        selected=attempt['attempt'] == selected if selected is not None and 'attempt' in attempt else None,
+        selected=attempt['attempt'] == selected if selected is not None and attempt.get('attempt') is not None else None,
         value=attempt.get(value_key),
         window_wall_s=health.get('window_wall_s'),
         cpu_psi_total_delta_us=health.get('cpu_psi_total_delta_us'),
