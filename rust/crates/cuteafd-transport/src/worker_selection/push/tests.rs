@@ -472,13 +472,28 @@ fn zero_admission_timeout_is_rejected_before_push() -> Result<()> {
     Ok(())
 }
 
+// The hub and TCP control streams are independent. A completed write in
+// the worker does not order arrival of its newline before the hub progress.
+// Only start the progress event when the whole reply is visible to the driver.
+fn await_completion(stream: &TcpStream, reply: &Frame) -> Result<()> {
+    use rustix::net::{recv, RecvFlags};
+    let mut expected = serde_json::to_vec(reply)?;
+    expected.push(b'\n');
+    let mut buf = vec![0; expected.len()];
+    let (_, len) = recv(stream, &mut buf[..], RecvFlags::PEEK | RecvFlags::WAITALL)?;
+    assert_eq!(&buf[..len], expected);
+    Ok(())
+}
+
 #[test]
 fn rejected_rank_cancels_a_still_progressing_hub_before_waiting_for_siblings() -> Result<()> {
     // #16672: rank 1 rejected its candidate, but progress from the remaining
     // ranks kept the hub alive at 25%. A sibling only finishes on cancellation.
     let socket = format!("@cuteafd-push-reject-{}", std::process::id());
     let listener = Listener::bind(&socket)?;
-    let (sent, rejection) = std::sync::mpsc::channel();
+    let (first, mut waiting) = pair()?;
+    let (second, mut failed) = pair()?;
+    let observed = second.try_clone()?;
     let (closed, cancelled) = std::sync::mpsc::channel();
     let hub = thread::spawn(move || -> Result<()> {
         let conn = listener.accept()?;
@@ -487,15 +502,13 @@ fn rejected_rank_cancels_a_still_progressing_hub_before_waiting_for_siblings() -
         conn.send_event(&Event::Created { group: 17, token: 19 })?;
         assert!(matches!(request(&conn)?, Request::Start));
         conn.send_event(&Event::Planned(Forecast::default()))?;
-        rejection.recv_timeout(Duration::from_secs(5))?;
+        await_completion(&observed, &Frame::Completed { success: false, reason: Some("candidate rejected".into()) })?;
         conn.send_event(&Event::Progress { done: 204634362744, total: 819007135744 })?;
         // Never send Done. No rank can be retried against this connection.
         assert!(conn.event()?.is_none());
         closed.send(())?;
         Ok(())
     });
-    let (first, mut waiting) = pair()?;
-    let (second, mut failed) = pair()?;
     let sibling = thread::spawn(move || -> Result<()> {
         assert!(offer(&mut waiting, Some(rank_offer(0)))?.credentials().is_some());
         joined(&mut waiting, true)?;
@@ -507,7 +520,6 @@ fn rejected_rank_cancels_a_still_progressing_hub_before_waiting_for_siblings() -
         assert!(offer(&mut failed, Some(rank_offer(1)))?.credentials().is_some());
         joined(&mut failed, true)?;
         write(&mut failed, &Frame::Completed { success: false, reason: Some("candidate rejected".into()) })?;
-        sent.send(())?;
         assert!(matches!(read::<Frame>(&failed)?, Frame::Commit { success: false }));
         drained(&mut failed)
     });
@@ -550,7 +562,8 @@ fn failed_candidate_refuses_contradictory_commit() -> Result<()> {
 fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
     let socket = format!("@cuteafd-push-no-done-{}", std::process::id());
     let listener = Listener::bind(&socket)?;
-    let (sent, initialized) = std::sync::mpsc::channel();
+    let (stream, mut worker) = pair()?;
+    let observed = stream.try_clone()?;
     let hub = thread::spawn(move || -> Result<()> {
         let conn = listener.accept()?;
         conn.set_timeout(Some(Duration::from_secs(5)))?;
@@ -558,18 +571,16 @@ fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
         conn.send_event(&Event::Created { group: 18, token: 19 })?;
         assert!(matches!(request(&conn)?, Request::Start));
         conn.send_event(&Event::Planned(Forecast::default()))?;
-        initialized.recv_timeout(Duration::from_secs(5))?;
+        await_completion(&observed, &Frame::Completed { success: true, reason: None })?;
         conn.send_event(&Event::Progress { done: 1, total: 1 })?;
         conn.send_event(&Event::Failed { reason: "hub rejected delivery".into(), missing: vec![] })?;
         assert!(conn.event()?.is_none());
         Ok(())
     });
-    let (stream, mut worker) = pair()?;
     let job = thread::spawn(move || -> Result<()> {
         assert!(offer(&mut worker, Some(rank_offer(0)))?.credentials().is_some());
         joined(&mut worker, true)?;
         write(&mut worker, &Frame::Completed { success: true, reason: None })?;
-        sent.send(())?;
         assert!(matches!(read::<Frame>(&worker)?, Frame::Commit { success: false }));
         drained(&mut worker)
     });
