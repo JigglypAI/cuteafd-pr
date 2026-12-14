@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import functools
 import hashlib
 import importlib.util
@@ -1036,6 +1036,30 @@ def worker_capability(payload):
     return (12, 1) if native_spark or exl3_spark or routed_spark or segment_spark else (12, 0)
 
 
+def standalone_program_cache_guard(payload):
+    """The selected checkout's standalone_program_cache_disabled() (#803), failing closed.
+
+    Only a --baseline-source worker without program records, and with no active
+    export-cache recorder, may run a checkout older than the guard unguarded.
+    A helper, so worker()'s frame holds no _export_cache module for
+    kernel_records to record as a job read."""
+    foreign = payload.get("baseline_source") is True and not payload.get("program_records")
+    try:
+        import _export_cache
+    except ImportError:
+        if foreign:
+            return nullcontext()
+        raise
+    disabled = getattr(_export_cache, "standalone_program_cache_disabled", None)
+    if disabled is not None:
+        return disabled()
+    recorder = getattr(_export_cache, "ACTIVE", None)
+    if foreign and not (recorder is not None and getattr(recorder, "active", False)):
+        return nullcontext()
+    raise RuntimeError(f"{_export_cache.__file__} has no standalone_program_cache_disabled(); "
+                       "refusing to export without the standalone ProgramCache guard")
+
+
 def worker(payload, *, placement_mode=False):
     global PROGRAM_RECORDER, PROGRAM_PLANS
     output = Path(payload["output"])
@@ -1077,8 +1101,7 @@ def worker(payload, *, placement_mode=False):
     import importlib.metadata
     toolchain = {name: importlib.metadata.version(name) for name in ("torch", "triton", "nvidia-cutlass-dsl")}
     from b12x.integration.cuteafd import AotProgram
-    import _export_cache
-    disable_standalone = _export_cache.standalone_program_cache_disabled()
+    disable_standalone = standalone_program_cache_guard(payload)
     plans = PROGRAM_PLANS = {}
     original_export = AotProgram.export_to_c
 
@@ -1681,6 +1704,8 @@ def main():
                     del context_args[index:index + 2]
                 context_args.append("--source-package-layouts")
             payload = dict(sms=sms, exporter=exporter, args=context_args, output=str(directory), role=args.role)
+            if source != ROOT:
+                payload["baseline_source"] = True
             print(f"export {name} SMs={sms}", flush=True)
             env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(source),
                        CUTEAFD_SPARKINFER_SOURCE_DIR=str(source / "third_party/sparkinfer"),

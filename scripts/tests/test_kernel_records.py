@@ -453,6 +453,18 @@ def test_monitoring_disables_repeated_code_entry_and_releases_tool(tmp_path):
     assert sys.monitoring.get_tool(tool_id) is None
 
 
+def isolate_export_cache(root, monkeypatch, source=ROOT / "python/tools/lib/_export_cache.py"):
+    """Serve _export_cache from root/python/tools/lib (None: absent) to the next import only."""
+    import sys
+    lib = root / "python/tools/lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    if source is not None:
+        (lib / "_export_cache.py").write_bytes(Path(source).read_bytes())
+    # Restored after the test; the setitem leaves a module imported here nowhere else.
+    monkeypatch.setitem(sys.modules, "_export_cache", None)
+    monkeypatch.delitem(sys.modules, "_export_cache")
+
+
 @pytest.fixture
 def fake_worker(tmp_path, monkeypatch, fake_cutlass):
     import importlib.metadata
@@ -472,12 +484,9 @@ def fake_worker(tmp_path, monkeypatch, fake_cutlass):
     monkeypatch.setattr(worker, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "argv", list(sys.argv))
-    # worker() imports _export_cache and fails closed without it (#803). This ROOT has no
-    # python/tools/lib, so serve the real module, restored after the test.
-    spec = importlib.util.spec_from_file_location("_export_cache", ROOT / "python/tools/lib/_export_cache.py")
-    export_cache = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(export_cache)
-    monkeypatch.setitem(sys.modules, "_export_cache", export_cache)
+    # worker() imports _export_cache from ROOT/python/tools/lib and fails closed without it
+    # (#803). Install it under this ROOT, so a module leaked into the job's reads shows up.
+    isolate_export_cache(tmp_path, monkeypatch)
     for name in ("b12x", "b12x._lib", "b12x._lib.compile_pool", "b12x._lib.compiler",
                  "b12x.integration", "b12x.integration.cuteafd", "_pinned_sparkinfer", "torch"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
@@ -554,6 +563,84 @@ def test_other_exporters_are_provenance_not_recorded_job_reads(tmp_path, fake_wo
     assert records.job_candidates(tmp_path, summary, summary["stage0_inputs"]) == []
     (tmp_path / "recipe.py").write_text((tmp_path / "recipe.py").read_text() + "\n# changed recipe\n")
     assert records.job_candidates(tmp_path, summary, summary["stage0_inputs"]) == ["recipe.py"]
+
+
+def test_standalone_guard_is_not_a_recorded_job_read(tmp_path, fake_worker):
+    """#803 review #2915: worker() must hold no _export_cache module in its frame, or
+    kernel_records records python/tools/lib/_export_cache.py as a read of every job."""
+    output = tmp_path / "output"
+    output.mkdir()
+    fake_worker({"sms": 188, "exporter": "x.py", "args": [], "output": str(output), "program_records": True})
+    assert (tmp_path / "python/tools/lib/_export_cache.py").is_file()
+    summary = json.loads((output / "comparison-context.json").read_text())
+    assert "python/tools/lib/_export_cache.py" not in summary["source_reads_sha256"]
+    records_by_object = json.loads((output / "program-records.json").read_text())
+    assert records_by_object
+    assert all("python/tools/lib/_export_cache.py" not in record["source_reads_sha256"]
+               for record in records_by_object.values())
+
+
+@pytest.fixture
+def standalone_guard(tmp_path, monkeypatch):
+    """compare-sm-exports.py's guard, importing _export_cache from tmp_path/python/tools/lib."""
+    import sys
+    monkeypatch.setenv("CUTEAFD_SOURCE_ROOT", str(ROOT))
+    monkeypatch.delenv("CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS", raising=False)
+    spec = importlib.util.spec_from_file_location("guard_compare", ROOT / "scripts/build/compare-sm-exports.py")
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+    # Only tmp_path's lib may serve _export_cache (earlier tests can leave the repo's on sys.path).
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "python/tools/lib"),
+                                      *(entry for entry in sys.path if not (Path(entry or ".") / "_export_cache.py").exists())])
+    return compare.standalone_program_cache_guard
+
+
+CURRENT = {"sms": 188, "exporter": "x.py", "args": []}
+BASELINE = {**CURRENT, "baseline_source": True}
+RECORDED_BASELINE = {**BASELINE, "program_records": True}
+
+
+def test_standalone_guard_fails_closed_without_export_cache(tmp_path, monkeypatch, standalone_guard):
+    """A current-checkout or recorded worker refuses to run without _export_cache; only a
+    --baseline-source checkout that predates it runs unguarded."""
+    import contextlib
+    isolate_export_cache(tmp_path, monkeypatch, source=None)
+    for payload in (CURRENT, RECORDED_BASELINE):
+        with pytest.raises(ImportError):
+            standalone_guard(payload)
+    assert isinstance(standalone_guard(BASELINE), contextlib.nullcontext)
+
+
+def test_standalone_guard_accepts_pre_803_baseline_only(tmp_path, monkeypatch, standalone_guard):
+    """A pre-#803 _export_cache.py (no standalone_program_cache_disabled) is accepted for an
+    unrecorded --baseline-source worker with no active export-cache recorder, else refused."""
+    import contextlib
+    import sys
+    old = tmp_path / "old_export_cache.py"
+    old.write_text("class _Recorder:\n    active = True\n\nACTIVE = None\n")
+    isolate_export_cache(tmp_path, monkeypatch, source=old)
+    for payload in (CURRENT, RECORDED_BASELINE):
+        with pytest.raises(RuntimeError, match="standalone_program_cache_disabled"):
+            standalone_guard(payload)
+    assert isinstance(standalone_guard(BASELINE), contextlib.nullcontext)
+    module = sys.modules["_export_cache"]
+    monkeypatch.setattr(module, "ACTIVE", module._Recorder())
+    with pytest.raises(RuntimeError, match="standalone_program_cache_disabled"):
+        standalone_guard(BASELINE)
+
+
+def test_standalone_guard_uses_current_export_cache(tmp_path, monkeypatch, standalone_guard):
+    """With the guard present every worker, baseline or not, disables standalone ProgramCache."""
+    import os
+    import sys
+    isolate_export_cache(tmp_path, monkeypatch)
+    for payload in (CURRENT, BASELINE, RECORDED_BASELINE):
+        guard = standalone_guard(payload)
+        assert type(guard).__name__ == "standalone_program_cache_disabled"
+        with guard:
+            assert os.environ["CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS"] == "1"
+            assert sys.modules["_export_cache"].standalone_program_cache(tmp_path / "out") is None
+        assert "CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS" not in os.environ
 
 
 @pytest.mark.parametrize("changed", ["args", "environment"])
