@@ -1959,8 +1959,13 @@ impl PhysicalMemoryQuery {
 
 pub struct NativeLibrary {
     artifact_root: std::path::PathBuf,
+    requested_path: std::path::PathBuf,
     loaded_path: std::path::PathBuf,
     lib: ManuallyDrop<Arc<Library>>,
+    /// Standalone kernel DSOs (`libcuteafd_kernels.so`) pinned for the full
+    /// lifetime of this library (including CUDA graphs and stream drains).
+    /// Retained indefinitely when `quarantine_after_failed_drain` is set.
+    kernels_libs: ManuallyDrop<Mutex<Vec<Arc<shared::programs::ProgramLibrary>>>>,
     symbols: NativeSymbols,
     quarantine_after_failed_drain: AtomicBool,
     sync_h2d_staging: Mutex<SyncH2DStagingBuffer>,
@@ -2480,10 +2485,14 @@ impl Drop for NativeLibrary {
         if let Ok(mut staging) = self.sync_h2d_staging.lock() {
             staging.release_with_library(self);
         }
-        // SAFETY: release this library's module pin exactly once. Staging
-        // was released while its free function was still loaded; quarantine
-        // deliberately bypasses both releases.
-        unsafe { ManuallyDrop::drop(&mut self.lib) };
+        // SAFETY: release kernel DSO pins before the native library pin, each
+        // exactly once. Staging was released while its free function was still
+        // loaded; quarantine deliberately bypasses both releases so no queued
+        // kernel or CUDA graph can ever outlive a dlclose.
+        unsafe {
+            ManuallyDrop::drop(&mut self.kernels_libs);
+            ManuallyDrop::drop(&mut self.lib);
+        }
     }
 }
 
@@ -2524,9 +2533,10 @@ impl NativeLibrary {
     }
 
     unsafe fn load_with_hidden(path: impl AsRef<Path>, hidden: u32) -> Result<Self> {
-        let artifact_root = path.as_ref().parent().context("native library has no parent")?.to_owned();
+        let requested_path = path.as_ref().to_path_buf();
+        let artifact_root = requested_path.parent().context("native library has no parent")?.to_owned();
         // The host-ISA variant beside `path` when one is installed (host_isa.rs).
-        let path = host_isa::native_library(path.as_ref());
+        let path = host_isa::native_library(&requested_path);
         let lib = Arc::new(unsafe { Library::new(&path) }
             .with_context(|| format!("loading native library {}", path.display()))?);
         let rdma_rc_endpoint_try_poll_fn =
@@ -2535,8 +2545,10 @@ impl NativeLibrary {
         memory_ledger::fault::install(&lib);
         Ok(Self {
             artifact_root,
+            requested_path,
             loaded_path: path,
             lib: ManuallyDrop::new(lib),
+            kernels_libs: ManuallyDrop::new(Mutex::new(Vec::new())),
             symbols: NativeSymbols::default(),
             quarantine_after_failed_drain: AtomicBool::new(false),
             sync_h2d_staging: Mutex::new(SyncH2DStagingBuffer::default()),
@@ -2549,6 +2561,30 @@ impl NativeLibrary {
     /// The actual host-ISA-selected module, not the unselected base filename.
     /// Startup provenance hashes this file; it is never an admission input.
     pub fn loaded_path(&self) -> &Path { &self.loaded_path }
+
+    /// Path of the standalone `libcuteafd_kernels.so` handle pinned by this library, if loaded.
+    pub fn kernels_path(&self) -> Option<std::path::PathBuf> {
+        self.kernels_libs
+            .lock()
+            .ok()
+            .and_then(|libs| libs.first().map(|lib| lib.path().to_path_buf()))
+    }
+
+    pub(crate) fn open_and_pin_kernel_library(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<shared::programs::ProgramLibrary>> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut pinned = self.kernels_libs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = pinned.iter().find(|lib| lib.canonical_path() == canonical) {
+            return Ok(Arc::clone(existing));
+        }
+        // SAFETY: caller supplies a trusted kernel DSO resolved from CUTEAFD_KERNELS_LIB
+        // or sibling/base layout beside libcuteafd_native.so.
+        let loaded = Arc::new(unsafe { shared::programs::ProgramLibrary::open_local(path, canonical)? });
+        pinned.push(Arc::clone(&loaded));
+        Ok(loaded)
+    }
 
     /// Irreversibly retain this module and its reusable pinned H2D staging
     /// until process teardown after a stream drain failed to prove completion.

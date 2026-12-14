@@ -39,11 +39,10 @@ constexpr uint32_t kCount = sizeof(programs) / sizeof(programs[0]);
 std::mutex load_mutex;
 
 Program* at(uint32_t index) { return index < kCount ? &programs[index] : nullptr; }
-}  // namespace
 
-extern "C" uint32_t cuteafd_dsv4_program_count(void) { return kCount; }
+uint32_t program_count_impl(void) { return kCount; }
 
-extern "C" int32_t cuteafd_dsv4_program_info(uint32_t index, cuteafd_dsv4_program_info_t* out) {
+int32_t program_info_impl(uint32_t index, cuteafd_dsv4_program_info_t* out) {
   auto* program = at(index);
   if (!program || !out || !program->name) return cudaErrorInvalidValue;
   const size_t name_len = std::strlen(program->name);
@@ -59,7 +58,7 @@ extern "C" int32_t cuteafd_dsv4_program_info(uint32_t index, cuteafd_dsv4_progra
   return cudaSuccess;
 }
 
-extern "C" int32_t cuteafd_dsv4_program_load(uint32_t index) {
+int32_t program_load_impl(uint32_t index) {
   auto* program = at(index);
   if (!program) return cudaErrorInvalidValue;
   int device = -1, major = 0, minor = 0;
@@ -102,7 +101,7 @@ extern "C" int32_t cuteafd_dsv4_program_load(uint32_t index) {
   return cudaSuccess;
 }
 
-extern "C" int32_t cuteafd_dsv4_program_launch(uint32_t index, void* const* pointers,
+int32_t program_launch_impl(uint32_t index, void* const* pointers,
     const uint64_t* scalars, void* stream) {
   auto* program = at(index);
   const uint32_t scalar_count = program ? static_cast<uint32_t>(std::strlen(program->kinds)) : 0;
@@ -143,4 +142,39 @@ extern "C" int32_t cuteafd_dsv4_program_launch(uint32_t index, void* const* poin
   (program->loaded[device] == 2 ? program->launch_sm188 : program->launch)(
       arguments, static_cast<int32_t>(count));
   return result;
+}
+}  // namespace
+
+#define CUTEAFD_KERNELS_EXPORT __attribute__((visibility("default")))
+
+extern "C" CUTEAFD_KERNELS_EXPORT int32_t cuteafd_kernels_api(cuteafd_kernels_api_t* out) {
+  if (!out) return cudaErrorInvalidValue;
+  if (out->struct_size != 0 && out->struct_size != sizeof(cuteafd_kernels_api_t)) {
+    return cudaErrorInvalidValue;
+  }
+  out->abi_version = CUTEAFD_KERNELS_ABI_VERSION;
+  out->struct_size = static_cast<uint32_t>(sizeof(cuteafd_kernels_api_t));
+  out->program_count = &program_count_impl;
+  out->program_info = &program_info_impl;
+  out->program_load = &program_load_impl;
+  out->program_launch = &program_launch_impl;
+  return cudaSuccess;
+}
+
+extern "C" CUTEAFD_KERNELS_EXPORT uint32_t cuteafd_kernels_program_count(void) {
+  return program_count_impl();
+}
+
+extern "C" CUTEAFD_KERNELS_EXPORT int32_t cuteafd_kernels_program_info(
+    uint32_t index, cuteafd_dsv4_program_info_t* out) {
+  return program_info_impl(index, out);
+}
+
+extern "C" CUTEAFD_KERNELS_EXPORT int32_t cuteafd_kernels_program_load(uint32_t index) {
+  return program_load_impl(index);
+}
+
+extern "C" CUTEAFD_KERNELS_EXPORT int32_t cuteafd_kernels_program_launch(
+    uint32_t index, void* const* pointers, const uint64_t* scalars, void* stream) {
+  return program_launch_impl(index, pointers, scalars, stream);
 }

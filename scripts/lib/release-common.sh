@@ -2713,6 +2713,12 @@ release_stage_wip_tree() {
     RELEASE_WIP_STAGE_ERROR="WIP slot $slot lacks $role library libcuteafd_native.so"
     return 1
   }
+  if [[ -f "$raw/libcuteafd_kernels.so" ]]; then
+    mv "$raw/libcuteafd_kernels.so" "$dest/lib/" || {
+      RELEASE_WIP_STAGE_ERROR="failed to stage libcuteafd_kernels.so for WIP slot $slot ($role)"
+      return 1
+    }
+  fi
   # Host-ISA variants (scripts/build/host-isa.sh): bin/<isa>/cuteafd, lib/<isa>/libcuteafd_native.so.
   if [[ -d "$raw/bin-variants" ]]; then
     cp -a "$raw/bin-variants/." "$dest/bin/" && rm -rf "$raw/bin-variants" || {

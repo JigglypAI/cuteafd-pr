@@ -43,7 +43,15 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 # Any direct lookup whose argument is a literal name, with or without a
 # turbofish: `lib.get(b"name")` and `lib.get::<T>(b"name")` are both used.
-LOOKUP = re.compile(r'\.get(?:::<?\s*[^>]*>)?\(\s*b"(cuteafd_[A-Za-z0-9_]+)"\s*\)')
+LOOKUP = re.compile(r'\.get(?:::<?\s*[^>]*>)?\(\s*b"(cuteafd_[A-Za-z0-9_]+)(?:\\0)?"\s*\)')
+# Standalone kernel DSOs (libcuteafd_kernels.so, libcuteafd_exl3.so, libcuteafd_fp8moe.so)
+# export their own symbols outside libcuteafd_native.so.
+STANDALONE_DSO_PREFIXES = (
+    "cuteafd_kernels_",
+    "cuteafd_dsv4_program_",
+    "cuteafd_exl3_",
+    "cuteafd_fp8moe_",
+)
 # Lookups that take the symbol from a string literal but are not written directly
 # as a `.get(` argument on the same line are NOT covered; see the docstring.
 OPTIONAL_MARKERS = (".ok()", "if let Ok(")
@@ -82,6 +90,8 @@ def covered_symbols(ffi_dir: Path) -> tuple[set[str], set[str]]:
         for line in path.read_text().splitlines():
             for match in LOOKUP.finditer(line):
                 name = match.group(1)
+                if name.startswith(STANDALONE_DSO_PREFIXES):
+                    continue
                 if any(marker in line for marker in OPTIONAL_MARKERS):
                     optional.add(name)
                 else:

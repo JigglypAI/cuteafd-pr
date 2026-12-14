@@ -1093,6 +1093,7 @@ if [[ "$wip_slot" != __none__ ]]; then
     die "WIP slot $wip_slot lacks docker/release-entrypoint.sh"
   mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
   mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+  [[ ! -f "$raw/libcuteafd_kernels.so" ]] || mv "$raw/libcuteafd_kernels.so" "$tmp_dir/lib/"
   if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
   if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
   [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"
@@ -3901,6 +3902,7 @@ wip_cp "slots/$slot/spark-expert/workspace/.cuteafd-wip/." "$raw/"
 wip_cp "slots/$slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/"
 mv "$raw/cuteafd" "$tmp_dir/bin/cuteafd"
 mv "$raw/libcuteafd_native.so" "$tmp_dir/lib/"
+[[ ! -f "$raw/libcuteafd_kernels.so" ]] || mv "$raw/libcuteafd_kernels.so" "$tmp_dir/lib/"
 if [[ -d "$raw/bin-variants" ]]; then cp -a "$raw/bin-variants/." "$tmp_dir/bin/"; rm -rf "$raw/bin-variants"; fi
 if [[ -d "$raw/lib-variants" ]]; then cp -a "$raw/lib-variants/." "$tmp_dir/lib/"; rm -rf "$raw/lib-variants"; fi
 [[ ! -d "$raw/exl3" ]] || mv "$raw/exl3" "$tmp_dir/lib/exl3"

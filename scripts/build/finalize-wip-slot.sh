@@ -105,6 +105,11 @@ fi
 install -m 0755 \
   "$build_output/libcuteafd_native.so" \
   "$incoming/workspace/.cuteafd-wip/libcuteafd_native.so"
+if [[ -f "$build_output/libcuteafd_kernels.so" ]]; then
+  install -m 0755 \
+    "$build_output/libcuteafd_kernels.so" \
+    "$incoming/workspace/.cuteafd-wip/libcuteafd_kernels.so"
+fi
 install -m 0644 \
   "$build_output/V41_EXPERT_AOT.json" \
   "$incoming/workspace/.cuteafd-wip/V41_EXPERT_AOT.json"

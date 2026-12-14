@@ -74,16 +74,21 @@ class Info(ct.Structure):
 
 class Native:
     def __init__(self, path):
-        self.lib = ct.CDLL(str(path))
-        self.lib.cuteafd_dsv4_program_count.restype = ct.c_uint32
-        self.lib.cuteafd_dsv4_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]
-        self.lib.cuteafd_dsv4_program_load.argtypes = [ct.c_uint32]
-        self.lib.cuteafd_dsv4_program_launch.argtypes = [ct.c_uint32, ct.POINTER(ct.c_void_p),
-                                                       ct.POINTER(ct.c_uint64), ct.c_void_p]
+        lib_path = Path(path)
+        self.lib = ct.CDLL(str(lib_path))
+        kernels_path = lib_path.with_name("libcuteafd_kernels.so")
+        if not kernels_path.is_file() and lib_path.parent.name in ("x86-64-v2", "x86-64-v4"):
+            kernels_path = lib_path.parent.parent / "libcuteafd_kernels.so"
+        self.kernels = ct.CDLL(str(kernels_path))
+        self.kernels.cuteafd_kernels_program_count.restype = ct.c_uint32
+        self.kernels.cuteafd_kernels_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]
+        self.kernels.cuteafd_kernels_program_load.argtypes = [ct.c_uint32]
+        self.kernels.cuteafd_kernels_program_launch.argtypes = [ct.c_uint32, ct.POINTER(ct.c_void_p),
+                                                                ct.POINTER(ct.c_uint64), ct.c_void_p]
         self.ids = {}
-        for index in range(self.lib.cuteafd_dsv4_program_count()):
+        for index in range(self.kernels.cuteafd_kernels_program_count()):
             info = Info()
-            assert self.lib.cuteafd_dsv4_program_info(index, ct.byref(info)) == 0
+            assert self.kernels.cuteafd_kernels_program_info(index, ct.byref(info)) == 0
             self.ids[info.name.decode()] = index
         self.loaded = set()
         self.stream = torch.cuda.current_stream().cuda_stream
@@ -91,13 +96,13 @@ class Native:
     def run(self, name, operands, scalars):
         index = self.ids[name]
         if index not in self.loaded:
-            assert self.lib.cuteafd_dsv4_program_load(index) == 0
+            assert self.kernels.cuteafd_kernels_program_load(index) == 0
             self.loaded.add(index)
         pointers = (ct.c_void_p*len(operands))(*(t.data_ptr() for t in operands))
         slots = [(struct.unpack("<I", struct.pack("<f", v))[0] if isinstance(v, float) else v)
                  for v in scalars]
         args = (ct.c_uint64*len(slots))(*slots)
-        status = self.lib.cuteafd_dsv4_program_launch(index, pointers, args, self.stream)
+        status = self.kernels.cuteafd_kernels_program_launch(index, pointers, args, self.stream)
         if status:
             raise RuntimeError(f"{name}: native status {status}")
 
