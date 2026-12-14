@@ -1589,17 +1589,26 @@ impl<'a> Waves<'a> {
     /// which is what the NIC reads. Nothing is ordered on the host.
     ///
     /// A failed or cancelled wave: the worker gives the transport's waves up
-    /// (`Transport::abandon` or `cancel`, which destroy the queue pairs or,
-    /// failing that, keep the sessions failed) before `release_until_closed`
-    /// releases the stream's waits (`finish_worker`). Stream work behind the
-    /// wave's `Landed` wait may then rewrite the plane: no SEND can deliver
-    /// those bytes any more, and every result of the wave is discarded.
+    /// (`Transport::abandon` or `cancel`) before `release_until_closed`
+    /// releases the stream's waits (`finish_worker`). A transport without a
+    /// terminal owner destroys its queue pairs there. A terminal-owned one
+    /// (every serving engine) only marks itself failed: it posts no further
+    /// request and delivers no reply, and its queue pairs live until the
+    /// engine's terminal teardown destroys them. Stream work behind the
+    /// wave's `Landed` wait may therefore rewrite the plane while a SEND
+    /// that was already posted still reads it. That SEND then carries
+    /// undefined rows to a Spark whose reply nobody receives; the NIC only
+    /// reads the plane. The reply planes are in the same position, with the
+    /// NIC writing.
     ///
     /// # Safety
     /// As [`Self::send`], and `sources[2]` is a whole plane that is
     /// rewritten only by `stream` work queued behind this wave's `Landed`
-    /// wait, and that stays allocated until the link is dropped (its
-    /// sessions keep it registered).
+    /// wait, also after a failure or cancellation, and that stays allocated
+    /// until every queue pair of the link is destroyed (its sessions keep
+    /// the plane registered). An owner that cannot destroy one must not
+    /// free the plane: a terminal teardown that fails aborts the process
+    /// before any storage is released.
     pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
         -> Result<WaveTicket> {

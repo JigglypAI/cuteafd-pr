@@ -279,8 +279,12 @@ impl<'a> Exchange<'a> {
     /// # Safety
     /// All sources are admitted slot planes, are produced on `stream`, and
     /// remain alive until the shared wave link is dropped. With FP8 input,
-    /// `sources[2]` is the wave's own whole plane and is not rewritten
-    /// before the wave lands: a prefill wave is sent from it in place.
+    /// a prefill wave is sent from `sources[2]` in place
+    /// ([`Waves::send_in_place`]): it is the wave's own whole plane, and
+    /// every rewrite of it is queued on `stream` behind this wave's `Landed`
+    /// wait, also when the wave fails or is cancelled and never lands. The
+    /// plane stays allocated until the link's queue pairs are destroyed in
+    /// the engine's terminal teardown.
     pub unsafe fn send(
         &mut self,
         waves: &mut Waves<'a>,

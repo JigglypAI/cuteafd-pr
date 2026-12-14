@@ -432,11 +432,18 @@ struct CuteafdRdmaRcEndpointHandle {
   size_t landing_header_bytes = 0;
   cuteafd::RdmaLandingSlots landing_slots;
   // Host or dma-buf device ranges gathered by two-SGE SENDs.
-  std::vector<ibv_mr*> regions;
-  // Each region's first address: a dma-buf MR reports its export offset in `addr`, not this.
-  std::vector<uintptr_t> region_bases;
-  // Each region's extent from that address (a device region is registered wider, in whole pages).
-  std::vector<size_t> region_extents;
+  // A registered region: its registration, the address sends count offsets
+  // from, and its extent from there. A device region is registered wider (in
+  // whole host pages), and a dma-buf registration reports its export offset
+  // in `addr`, not that address. Fixed storage: adding one never allocates.
+  struct Region {
+    ibv_mr* mr = nullptr;
+    uintptr_t base = 0;
+    size_t extent = 0;
+  };
+  static constexpr size_t kMaxRegions = 64;
+  std::array<Region, kMaxRegions> regions = {};
+  size_t region_count = 0;
   // Send-buffer prefix a peer RDMA-reads (`cuteafd_rdma_rc_endpoint_expose_send_read`).
   ibv_mr* read_mr = nullptr;
   uint32_t pending_send_completions = 0;
@@ -496,12 +503,11 @@ bool destroy_rdma_rc_endpoint(CuteafdRdmaRcEndpointHandle* endpoint) {
   if (endpoint->read_mr != nullptr) {
     deregister(endpoint->read_mr);
   }
-  for (ibv_mr* region : endpoint->regions) {
-    deregister(region);
+  for (size_t region = 0; region < endpoint->region_count; ++region) {
+    deregister(endpoint->regions[region].mr);
+    endpoint->regions[region] = {};
   }
-  endpoint->regions.clear();
-  endpoint->region_bases.clear();
-  endpoint->region_extents.clear();
+  endpoint->region_count = 0;
   if (endpoint->send_mr != nullptr) {
     deregister(endpoint->send_mr);
   }
@@ -5627,17 +5633,15 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_region(void* handl
   }
 #if CUTEAFD_NATIVE_ENABLE_RDMA
   auto* endpoint = static_cast<CuteafdRdmaRcEndpointHandle*>(handle);
-  if (endpoint->regions.size() >= 64) {
+  if (endpoint->region_count >= CuteafdRdmaRcEndpointHandle::kMaxRegions) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint has 64 regions already");
   }
   ibv_mr* mr = cuteafd_checked_registration(endpoint->pd, ptr, bytes, IBV_ACCESS_LOCAL_WRITE, __FILE__, __LINE__);
   if (mr == nullptr) {
     return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE, "ibv_reg_mr failed for RC endpoint region");
   }
-  endpoint->regions.push_back(mr);
-  endpoint->region_bases.push_back(reinterpret_cast<uintptr_t>(ptr));
-  endpoint->region_extents.push_back(bytes);
-  *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
+  endpoint->regions[endpoint->region_count] = {mr, reinterpret_cast<uintptr_t>(ptr), bytes};
+  *region = static_cast<uint32_t>(endpoint->region_count++);
   return ok();
 #else
   return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
@@ -5652,7 +5656,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
   }
 #if CUTEAFD_NATIVE_ENABLE_RDMA && CUTEAFD_NATIVE_ENABLE_CUDA
   auto* endpoint = static_cast<CuteafdRdmaRcEndpointHandle*>(handle);
-  if (endpoint->regions.size() >= 64) {
+  if (endpoint->region_count >= CuteafdRdmaRcEndpointHandle::kMaxRegions) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint has 64 regions already");
   }
   // dma-buf exports whole host pages: register the pages that hold the range.
@@ -5673,10 +5677,8 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_register_device_region(
       endpoint->pd, reinterpret_cast<void*>(first), end - first,
       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING, &mr);
   if (status != CUTEAFD_STATUS_OK) return status;
-  endpoint->regions.push_back(mr);
-  endpoint->region_bases.push_back(start);
-  endpoint->region_extents.push_back(bytes);
-  *region = static_cast<uint32_t>(endpoint->regions.size() - 1);
+  endpoint->regions[endpoint->region_count] = {mr, start, bytes};
+  *region = static_cast<uint32_t>(endpoint->region_count++);
   return ok();
 #else
   return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
@@ -5705,11 +5707,11 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_post_send_slot_region(
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
                 "RDMA RC endpoint send slot exceeds registered span");
   }
-  if (region >= endpoint->regions.size()) {
+  if (region >= endpoint->region_count) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint region is not registered");
   }
-  ibv_mr* mr = endpoint->regions[region];
-  const size_t extent = endpoint->region_extents[region];
+  const CuteafdRdmaRcEndpointHandle::Region& source = endpoint->regions[region];
+  const size_t extent = source.extent;
   if (region_offset > extent || region_bytes > extent - region_offset) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "RDMA RC endpoint send exceeds its region");
   }
@@ -5717,9 +5719,9 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_post_send_slot_region(
   sge[0].addr = reinterpret_cast<uintptr_t>(endpoint->send_buffer + slot_offset);
   sge[0].length = static_cast<uint32_t>(slot_bytes);
   sge[0].lkey = endpoint->send_mr->lkey;
-  sge[1].addr = endpoint->region_bases[region] + region_offset;
+  sge[1].addr = source.base + region_offset;
   sge[1].length = static_cast<uint32_t>(region_bytes);
-  sge[1].lkey = mr->lkey;
+  sge[1].lkey = source.mr->lkey;
   ibv_send_wr wr = {};
   wr.wr_id = wr_id;
   wr.sg_list = sge;
