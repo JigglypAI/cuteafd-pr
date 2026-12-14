@@ -28,7 +28,7 @@ def ergo(monkeypatch):
         "integration.cuteafd.ergo_exl3_rank": ("compile_ergo_exl3_rank_aot", "compile_ergo_exl3_route_rows_aot",
                                                "compile_ergo_exl3_partial_aot",
                                                "compile_ergo_exl3_partial_ref_aot",
-                                               "compile_ergo_exl3_rot_partial_aot"),
+                                               "compile_ergo_exl3_rot_partial_aot", "compile_ergo_exl3_rot_partial_i6_ref_aot"),
         "integration.cuteafd.ergo_exl3_down": ("compile_ergo_exl3_down_aot",),
         "integration.cuteafd.ergo_exl3_grouped": ("compile_ergo_exl3_grouped_aot",),
         "integration.cuteafd.ergo_tp": ("compile_ergo_tp_combine_aot",),
