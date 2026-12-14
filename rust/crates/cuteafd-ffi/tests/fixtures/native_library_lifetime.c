@@ -1543,6 +1543,7 @@ struct fixture_endpoint {
     void *send, *recv;
     size_t send_bytes, recv_bytes;
     uint64_t flags;
+    int stopped;
     struct fixture_endpoint *next;
 };
 static struct fixture_endpoint *fixture_endpoints;
@@ -1806,8 +1807,8 @@ int cuteafd_fixture_media_destroy_backings(void *p, uint32_t *released) {
 
 /* RDMA RC endpoint control plane beyond the create/view/register/destroy fixtures
    above: a session handshake can also connect its QP, post receives, set a receive
-   landing and quiesce. Nothing moves on the wire (no send or completion), so a test
-   reaches the end of a bootstrap but never a dispatched wave. */
+   landing and quiesce. Tests can opt into SEND posting without completions.
+   Nothing moves on the wire. */
 static int fixture_endpoint_live(void *handle) {
     struct fixture_endpoint *endpoint = fixture_endpoints;
     while (endpoint && endpoint != handle) endpoint = endpoint->next;
@@ -1840,4 +1841,29 @@ int cuteafd_rdma_rc_endpoint_post_recv_landing_at(void *handle, size_t offset, s
     (void)landing_offset; (void)landing_bytes;
     return cuteafd_rdma_rc_endpoint_post_recv_at(handle, offset, bytes, wr_id);
 }
-int cuteafd_rdma_rc_endpoint_quiesce(void *handle) { return !fixture_endpoint_live(handle); }
+/* Private to a single-threaded fault test's DSO. Failures are one-based. */
+static int qp_faults_enabled;
+static uint32_t fail_send, fail_stop, sends, stops;
+void fixture_configure_qp_faults(uint32_t send, uint32_t stop) {
+    qp_faults_enabled = 1;
+    fail_send = send;
+    fail_stop = stop;
+    sends = stops = 0;
+}
+int cuteafd_rdma_rc_endpoint_post_send_at(void *handle, size_t offset, size_t bytes, uint64_t wr_id) {
+    (void)wr_id;
+    if (!qp_faults_enabled || !fixture_endpoint_live(handle)) return 1;
+    struct fixture_endpoint *endpoint = handle;
+    if (endpoint->stopped || offset > endpoint->send_bytes || bytes > endpoint->send_bytes - offset) return 1;
+    event('S');
+    return ++sends == fail_send;
+}
+int cuteafd_rdma_rc_endpoint_quiesce(void *handle) {
+    if (!fixture_endpoint_live(handle)) return 1;
+    struct fixture_endpoint *endpoint = handle;
+    if (!qp_faults_enabled || endpoint->stopped) return 0;
+    event('Q');
+    if (++stops == fail_stop) return 1;
+    endpoint->stopped = 1;
+    return 0;
+}

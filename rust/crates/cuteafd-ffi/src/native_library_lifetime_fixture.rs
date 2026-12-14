@@ -522,6 +522,13 @@ impl Fixture {
         Ok(())
     }
 
+    /// Enable CPU SEND posting and fail the indicated one-based calls (zero disables a fault).
+    pub fn configure_qp_faults(&self, library: &NativeLibrary, send: u32, stop: u32) -> Result<()> {
+        // SAFETY: the CPU-only fixture export takes two scalar call indices.
+        unsafe { library.lib.get::<unsafe extern "C" fn(u32, u32)>(b"fixture_configure_qp_faults")?(send, stop); }
+        Ok(())
+    }
+
     pub fn configure_endpoint_failures(&self, library: &NativeLibrary, view: i32, destroy: i32) -> Result<()> {
         // SAFETY: this export belongs to the CPU-only fixture loaded above.
         unsafe {
