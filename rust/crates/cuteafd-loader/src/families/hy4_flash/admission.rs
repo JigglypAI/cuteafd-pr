@@ -7,12 +7,11 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
-use crate::families::hy4_flash::engram::{mapped_engram_bytes, Hy4EngramShape};
+use crate::families::hy4_flash::engram::{engram_placement, Hy4EngramShape};
 use crate::families::hy4_flash::execution::{CacheLayout, INDEX_GROUP_RECORD_BYTES, PAGE_ROWS};
 use crate::families::hy4_flash::weight_layout::{fp8_role, target_arenas};
 use crate::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
-use crate::formats::mapped_preload::MappedPlacement;
 use crate::formats::trellis_core::CoreProjection;
 use crate::placement::families::hy4_flash::{
     self, Hy4Inputs, LocalBacking, LocalPackage, SparkCharge, LANES,
@@ -483,18 +482,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         chunk_bytes: host_chunk_bytes.min(host_quota.max(1)),
     };
 
-    // Real measured host Engram owners (fail-closed, FP8-only, never GPU memory):
-    // 1. MappedPlacement for the 4 FP8 Engram tables (`engram-fp8-layer-*-part-*.safetensors`, 61.47 GiB)
-    // 2. Per-layer `RowCache` (`Hy4EngramShape::cache_bytes`)
-    // 3. Pinned prefill/decode staging pools (`Hy4EngramShape::staging_bytes`)
-    // 4. Shared table-read reactor workspace (`table_reactor_workspace_bytes(mapped.mapped)`)
-    let (engram_table_bytes, _per_layer) =
-        mapped_engram_bytes(request.checkpoint, cfg).map_err(|error| {
-            refused(
-                format!("Hy4-flash Engram table inventory refused: {error:#}"),
-                "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json.",
-            )
-        })?;
+    let engram_mapped = engram_placement(request.checkpoint, cfg).map_err(|error| {
+        refused(
+            format!("Hy4-flash Engram table inventory refused: {error:#}"),
+            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json.",
+        )
+    })?;
     let engram_shape = Hy4EngramShape::new(
         shape.rows as usize,
         shape.waves as usize,
@@ -510,19 +503,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let engram_row_cache_bytes = engram_shape.cache_bytes() as u64;
     let engram_staging_bytes = engram_shape.staging_bytes() as u64;
     let host_headroom = crate::placement::reserve::host(host_total, crate::placement::reserve::DEFAULT_HOST_FLOOR);
-    let engram_preload_budget = host_available
-        .saturating_sub(host_headroom)
-        .saturating_sub(host_quota)
-        .saturating_sub(engram_row_cache_bytes)
-        .saturating_sub(engram_staging_bytes);
-    let engram_mapped = MappedPlacement::resolve(
-        cfg.engram_layers.len(),
-        0,
-        0,
-        engram_table_bytes,
-        engram_preload_budget,
-    )
-    .admit_tables(engram_table_bytes);
 
     let mut budgets: Vec<Budget> = Vec::with_capacity(gpus + ranks + 1);
     let mut code = Vec::with_capacity(gpus);
