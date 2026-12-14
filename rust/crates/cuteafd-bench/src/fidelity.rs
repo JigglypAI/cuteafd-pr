@@ -849,7 +849,8 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         Pairing::SameCheckpoint | Pairing::CodeChange | Pairing::LayoutChange | Pairing::KernelChange => None,
         Pairing::CrossCheckpoint { hub } => Some(cross_checkpoints(a, b, hub)?),
     };
-    let core_view_changed = CORE_VIEW_SETTINGS.iter()
+    // A kernel A/B lists every difference it allows, so its capacity stays fixed.
+    let core_view_changed = !kernel && CORE_VIEW_SETTINGS.iter()
         .any(|name| setting_values(&a.settings, name) != setting_values(&b.settings, name));
     let settings = |run: &Run| -> Result<serde_json::Value> {
         let mut value = comparison_settings(&run.settings, cross)?;
@@ -1598,6 +1599,25 @@ mod tests {
         assert!(!declared.pass);
         assert_eq!((declared.decision, declared.top1_loss, declared.top1_upper95, declared.kl_upper95),
             (plain.decision, plain.top1_loss, plain.top1_upper95, plain.kl_upper95));
+
+        // Pool tokens stay fixed, also when a core view is stored twice or differs; with equal pools both pair.
+        let with_view = |run: &Run, view: &str| {
+            let mut run = run.clone();
+            run.settings["settings"].as_array_mut().unwrap().push(serde_json::json!({"name": "core-view", "value": view}));
+            run
+        };
+        let baseline = with_view(&rank, "original");
+        for (candidate, expected) in [
+            (repeat(&with_view(&grouped, "original"), 3), &["CUTEAFD_ERGO_SPARK_EXL3"][..]),
+            (with_view(&grouped, "fp8-compact"), &["CUTEAFD_ERGO_SPARK_EXL3", "core-view"][..]),
+        ] {
+            assert_eq!(keys(&kernel(&candidate, &baseline).unwrap()), expected);
+            let mut other_pool = candidate.clone();
+            other_pool.settings["settings"][2]["value"] = serde_json::json!("2");
+            for (a, b) in [(&other_pool, &baseline), (&baseline, &other_pool)] {
+                assert!(kernel(a, b).unwrap_err().to_string().contains("nonprecision server settings"));
+            }
+        }
 
         // No kernel change, another build, and any other setting are refused.
         assert!(kernel(&rank, &rank).unwrap_err().to_string().contains("both set"));
