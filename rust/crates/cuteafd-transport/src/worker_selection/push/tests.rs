@@ -595,3 +595,56 @@ fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
     assert!(failures[0].1.contains("hub rejected delivery"));
     Ok(())
 }
+
+#[test]
+fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
+    let socket = format!("@cuteafd-push-partial-{}", std::process::id());
+    let listener = Listener::bind(&socket)?;
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 23, token: 29 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        conn.send_event(&Event::Done)?;
+        assert!(conn.event()?.is_none());
+        Ok(())
+    });
+    let pairs = (0..3).map(|_| pair()).collect::<Result<Vec<_>>>()?;
+    let (mut drivers, workers): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let mut jobs = Vec::new();
+    for (rank, mut stream) in workers.into_iter().enumerate() {
+        let driver = drivers[rank].try_clone()?;
+        jobs.push(thread::spawn(move || -> Result<_> {
+            assert!(offer(&mut stream, Some(rank_offer(rank)))?.credentials().is_some());
+            joined(&mut stream, true)?;
+            // Begin arrived and the coordinator cannot start the broadcast
+            // until our Completed. Half-close only its outgoing direction.
+            if rank == 1 {
+                driver.shutdown(std::net::Shutdown::Write)?;
+            }
+            let candidate = tempfile::tempfile()?;
+            match completed(&mut stream, true) {
+                Ok(true) => Ok(Some(candidate)),
+                Ok(false) => anyhow::bail!("mount fallback after a broken control stream"),
+                Err(error) => {
+                    assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                        Some(std::io::ErrorKind::UnexpectedEof), "rank {rank}: {error:#}");
+                    Ok(None)
+                }
+            }
+        }));
+    }
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let err = coordinate_outcome(&mut drivers, |offers|
+        Ok(client.create(specs(offers), &empty_plan())?)).unwrap_err();
+    assert!(err.to_string().contains("push group 23 rank 1 commit decision"), "{err:#}");
+    hub.join().unwrap()?;
+    let mut retained = Vec::new();
+    for (rank, job) in jobs.into_iter().enumerate() {
+        if job.join().unwrap()?.is_some() { retained.push(rank); }
+    }
+    assert!(retained.is_empty(), "ranks kept candidates: {retained:?}");
+    Ok(())
+}
