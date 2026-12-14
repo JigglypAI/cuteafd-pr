@@ -1349,7 +1349,7 @@ mod tests {
                 quota_bytes: 0,
                 chunk_bytes: 1,
             },
-            engram_mapped: MappedPlacement::resolve(4, 0, 0, 1 << 30, 64 << 30).admit_tables(1 << 30),
+            engram_mapped: MappedPlacement { mapped: 4, ..Default::default() },
             engram_row_cache_bytes: 16 << 20,
             engram_staging_bytes: 32 << 20,
             resident_weight_limit: None,

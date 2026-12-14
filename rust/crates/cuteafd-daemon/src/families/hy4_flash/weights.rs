@@ -28,7 +28,7 @@ use cuteafd_loader::families::hy4_flash::weight_layout::{
     core_split, target_arenas, CoordinatorWeights, ROPE_INV_FREQ_DSA, ROPE_INV_FREQ_SWA,
 };
 use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
-use cuteafd_loader::formats::mapped_preload::{MappedPlacement, DEFAULT_CAP_BYTES};
+use cuteafd_loader::families::hy4_flash::engram::engram_placement;
 use cuteafd_loader::formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan};
 use cuteafd_loader::formats::mapped_table::ReadPriority;
 use cuteafd_loader::placement::families::hy4_flash as hy4_placement;
@@ -169,6 +169,7 @@ impl Hy4EngramHost {
         prefill_waves: usize,
         decode_rows: usize,
     ) -> Result<Self> {
+        let placement = engram_placement(checkpoint, cfg)?;
         let shape = Hy4EngramShape::new(
             max_rows,
             prefill_waves.max(1),
@@ -249,13 +250,7 @@ impl Hy4EngramHost {
         let prefill = make_pipeline("hy4-engram-prefill", shape.prefill_slots(), shape.prefill_slot_bytes())?;
         let decode = make_pipeline("hy4-engram-decode", shape.decode_slots(), shape.decode_slot_bytes())?;
 
-        cuteafd_bench::context::set_mapped_placement(MappedPlacement::resolve(
-            cfg.engram_layers.len(),
-            0,
-            0,
-            DEFAULT_CAP_BYTES,
-            0,
-        ));
+        cuteafd_bench::context::set_mapped_placement(placement);
 
         Ok(Self {
             shape,

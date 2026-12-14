@@ -57,6 +57,7 @@ pub enum ExpertStorage {
 pub struct Model {
     pub cfg: Hy4FlashConfig,
     spec: ModelSpec,
+    engram_mapped: crate::formats::mapped_preload::MappedPlacement,
     contracts: BTreeMap<String, Contract>,
     pub core: BTreeMap<String, CoreProjection>,
     pub(crate) routed_bytes: u64,
@@ -224,12 +225,13 @@ impl Model {
             }
         }
 
-        let _ = crate::families::hy4_flash::engram::mapped_engram_bytes(checkpoint, &cfg)?;
+        let engram_mapped = crate::families::hy4_flash::engram::engram_placement(checkpoint, &cfg)?;
         let spec = build_spec(&cfg, dfly.as_ref(), vision.is_some(), &expert_storage, checkpoint);
 
         Ok(Self {
             cfg,
             spec,
+            engram_mapped,
             contracts,
             core,
             routed_bytes,
@@ -478,6 +480,10 @@ impl Family for Hy4Flash {
 
 impl FamilyModel for Model {
     fn spec(&self) -> &ModelSpec { &self.spec }
+    fn mapped_only_table_placement(&self, _checkpoint: &Checkpoint)
+        -> Option<crate::formats::mapped_preload::MappedPlacement> {
+        Some(self.engram_mapped.clone())
+    }
     fn contract_admission(&self) -> bool { true }
     fn native_serving_admission(&self) -> bool { true }
     fn cache_geometry(

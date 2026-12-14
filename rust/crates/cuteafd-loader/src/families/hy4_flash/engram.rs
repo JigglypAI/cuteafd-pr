@@ -6,7 +6,6 @@
 //! Matches `python/reference/families/hy4_flash/model.py` (`engram_rows`) and
 //! the Hy4-flash quant pipeline's `quantization/hy4_flash/engram.py` (`decode_rows` /
 //! `_codes_and_scale`) at f7d709ce88 (deleted in #451).
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -16,6 +15,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 
+use crate::formats::mapped_preload::MappedPlacement;
 use crate::formats::mapped_table::lookahead::{Lookahead, LookaheadHandle, LookaheadTable, RowSource, UnitPlan};
 use crate::formats::mapped_table::row_cache::RowCache;
 use crate::formats::mapped_table::token_table::TokenTable;
@@ -661,16 +661,16 @@ pub fn read_lookup_table(checkpoint: &Checkpoint, layer: usize, expected_len: us
     Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
-/// Total on-disk FP8 Engram table bytes across all declared layers.
+/// Hy4 reads interleaved FP8 rows through mapped tables. Their file size is
+/// inventory only, even when the host could hold every table.
 /// Refuses checkpoints without `engram_fp8` (`engram-fp8-layer-*-part-*.safetensors`) by name,
 /// and cross-checks `cuteafd-mc.json`'s `engram_fp8.total_bytes()` (fail-closed).
-pub fn mapped_engram_bytes(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Result<(u64, BTreeMap<usize, u64>)> {
+pub fn engram_placement(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Result<MappedPlacement> {
     let engram_fp8 = checkpoint
         .view
         .as_ref()
         .and_then(|v| v.engram_fp8())
         .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json")?;
-    let mut per_layer = BTreeMap::new();
     let mut total = 0u64;
     for &layer in &cfg.engram_layers {
         let rows = cfg.engram_rows(layer).context("missing engram rows")?;
@@ -682,7 +682,6 @@ pub fn mapped_engram_bytes(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Res
             "cuteafd-mc.json engram_fp8 layer {layer} rows differ from config ({rows})"
         );
         let bytes = rows.checked_mul(ENGRAM_FP8_ROW_BYTES as u64).context("engram bytes overflow")?;
-        per_layer.insert(layer, bytes);
         total = total.checked_add(bytes).context("total engram bytes overflow")?;
     }
     let declared = engram_fp8.total_bytes().context("invalid cuteafd-mc.json engram_fp8 byte total")?;
@@ -690,7 +689,12 @@ pub fn mapped_engram_bytes(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Res
         declared == total,
         "cuteafd-mc.json engram_fp8 total bytes ({declared}) differs from config rows * {ENGRAM_FP8_ROW_BYTES} ({total})"
     );
-    Ok((total, per_layer))
+    Ok(MappedPlacement {
+        mapped: cfg.engram_layers.len(),
+        table_bytes: total,
+        reason: "Hy4-flash FP8 Engram is mmap-only".into(),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

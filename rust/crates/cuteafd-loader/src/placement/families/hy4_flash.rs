@@ -180,8 +180,7 @@ pub struct Hy4Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<u64>,
     pub host_prefix: serving::HostPrefixOwners,
-    /// Host-mapped FP8 Engram preload policy (`MappedPlacement`, 61.47 GiB `engram_fp8`),
-    /// charged strictly to raptor host RAM (never GPU memory).
+    /// Mapped FP8 Engram inventory determines the shared table-read workspace.
     pub engram_mapped: crate::formats::mapped_preload::MappedPlacement,
     /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes()`).
     pub engram_row_cache_bytes: u64,
@@ -912,20 +911,7 @@ impl Recipe for Hy4Inputs {
             }
             .components(maximum)?,
         );
-        // Real measured host Engram owners (never GPU memory):
-        // 1. Preloaded tables via MappedPlacement (`mapped-tables/preloaded (coordinator local)`)
-        // 2. Shared table-read reactor workspace (`table_reactor_workspace_bytes`) for any mapped tables
-        // 3. Per-layer `RowCache` (`Hy4EngramShape::cache_bytes`)
-        // 4. Pinned prefill/decode staging pools (`Hy4EngramShape::staging_bytes`)
-        components.extend(buffer(
-            "hy4_flash.engram.preloaded",
-            Location::HOST,
-            self.engram_mapped.preloaded_bytes,
-            Lifetime::RESIDENT,
-            Category::Tables,
-            "mapped-tables/preloaded (coordinator local)",
-            maximum,
-        ));
+        // Mapped files are reclaimable. Charge the reactor, row caches and pinned staging.
         components.extend(buffer(
             "hy4_flash.engram.reactor",
             Location::HOST,
