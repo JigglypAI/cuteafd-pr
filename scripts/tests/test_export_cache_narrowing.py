@@ -1611,7 +1611,7 @@ if __name__ == "__main__":
 
 
 def test_standalone_program_cache_skips_pep562_module_getattr(tmp_path, monkeypatch, export_source_root):
-    """Scanning sys.modules in standalone_program_cache() must never invoke PEP 562 __getattr__."""
+    """standalone_program_cache() reads no module attributes, so PEP 562 __getattr__ never runs."""
     import types
 
     ec = _load_export_cache_module()

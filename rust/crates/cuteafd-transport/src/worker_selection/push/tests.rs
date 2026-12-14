@@ -471,3 +471,335 @@ fn zero_admission_timeout_is_rejected_before_push() -> Result<()> {
         .unwrap_err().to_string().contains("invalid coordinator admission timeout"));
     Ok(())
 }
+
+// The hub and TCP control streams are independent. A completed write in
+// the worker does not order arrival of its newline before the hub progress.
+// Only start the progress event when the whole reply is visible to the driver.
+fn await_completion(stream: &TcpStream, reply: &Frame) -> Result<()> {
+    use rustix::net::{recv, RecvFlags};
+    let mut expected = serde_json::to_vec(reply)?;
+    expected.push(b'\n');
+    let mut buf = vec![0; expected.len()];
+    let (_, len) = recv(stream, &mut buf[..], RecvFlags::PEEK | RecvFlags::WAITALL)?;
+    assert_eq!(&buf[..len], expected);
+    Ok(())
+}
+
+#[test]
+fn rejected_rank_cancels_a_still_progressing_hub_before_waiting_for_siblings() -> Result<()> {
+    // #16672: rank 1 rejected its candidate, but progress from the remaining
+    // ranks kept the hub alive at 25%. A sibling only finishes on cancellation.
+    let socket = format!("@cuteafd-push-reject-{}", std::process::id());
+    let listener = Listener::bind(&socket)?;
+    let (first, mut waiting) = pair()?;
+    let (second, mut failed) = pair()?;
+    let observed = second.try_clone()?;
+    let (closed, cancelled) = std::sync::mpsc::channel();
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 17, token: 19 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        await_completion(&observed, &Frame::Completed { success: false, reason: Some("candidate rejected".into()) })?;
+        conn.send_event(&Event::Progress { done: 204634362744, total: 819007135744 })?;
+        // Never send Done. No rank can be retried against this connection.
+        assert!(conn.event()?.is_none());
+        closed.send(())?;
+        Ok(())
+    });
+    let sibling = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut waiting, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut waiting, true)?;
+        cancelled.recv_timeout(Duration::from_secs(5))?;
+        assert!(!completed_with(&mut waiting, Err("hub cancelled".into()))?);
+        drained(&mut waiting)
+    });
+    let worker = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut failed, Some(rank_offer(1)))?.credentials().is_some());
+        joined(&mut failed, true)?;
+        write(&mut failed, &Frame::Completed { success: false, reason: Some("candidate rejected".into()) })?;
+        assert!(matches!(read::<Frame>(&failed)?, Frame::Commit { success: false }));
+        drained(&mut failed)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = coordinate_outcome(&mut [first, second], |offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    for job in [hub, sibling, worker] { job.join().unwrap()?; }
+    let Outcome::Fallback { group: Some(17), failures } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(failures, [(Some(0), "initialize: hub cancelled".into()),
+        (Some(1), "initialize: candidate rejected".into())]);
+    Ok(())
+}
+
+#[test]
+fn incomplete_and_positive_completions_do_not_cancel_or_consume_control_frames() -> Result<()> {
+    use std::io::Write;
+    let (client, mut worker) = pair()?;
+    let streams = [client];
+    let mut buf = vec![0; super::super::CONTROL_LIMIT];
+    let line = serde_json::to_vec(&Frame::Completed { success: true, reason: None })?;
+    worker.write_all(&line)?;
+    assert_eq!(pending_rejection(&streams, &mut buf)?, None);
+    worker.write_all(b"\n")?;
+    assert_eq!(pending_rejection(&streams, &mut buf)?, None);
+    assert!(matches!(read::<Frame>(&streams[0])?, Frame::Completed { success: true, .. }));
+    Ok(())
+}
+
+#[test]
+fn failed_candidate_refuses_contradictory_commit() -> Result<()> {
+    let (mut client, mut worker) = pair()?;
+    write(&mut client, &Frame::Commit { success: true })?;
+    let error = completed_with(&mut worker, Err("cannot initialize".into())).unwrap_err();
+    assert!(error.to_string().contains("committed a rejected push candidate"));
+    assert!(matches!(read::<Frame>(&client)?, Frame::Completed { success: false, .. }));
+    Ok(())
+}
+
+#[test]
+fn positive_rank_completion_cannot_replace_hub_done() -> Result<()> {
+    let socket = format!("@cuteafd-push-no-done-{}", std::process::id());
+    let listener = Listener::bind(&socket)?;
+    let (stream, mut worker) = pair()?;
+    let observed = stream.try_clone()?;
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 18, token: 19 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        await_completion(&observed, &Frame::Completed { success: true, reason: None })?;
+        conn.send_event(&Event::Progress { done: 1, total: 1 })?;
+        conn.send_event(&Event::Failed { reason: "hub rejected delivery".into(), missing: vec![] })?;
+        assert!(conn.event()?.is_none());
+        Ok(())
+    });
+    let job = thread::spawn(move || -> Result<()> {
+        assert!(offer(&mut worker, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut worker, true)?;
+        write(&mut worker, &Frame::Completed { success: true, reason: None })?;
+        assert!(matches!(read::<Frame>(&worker)?, Frame::Commit { success: false }));
+        drained(&mut worker)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = coordinate_outcome(&mut [stream], |offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    job.join().unwrap()?;
+    hub.join().unwrap()?;
+    let Outcome::Fallback { group: Some(18), failures } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, None);
+    assert!(failures[0].1.contains("hub rejected delivery"));
+    Ok(())
+}
+
+// Only the test driver thread can arm this one-shot fault. Half-close the
+// real socket immediately before the selected write, without racing TCP.
+thread_local! {
+    static FAIL_COMMIT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn inject_commit_failure(phase: &str, rank: usize, stream: &TcpStream) -> Result<()> {
+    if rank == 1 && FAIL_COMMIT.get() == Some(phase) {
+        FAIL_COMMIT.set(None);
+        stream.shutdown(std::net::Shutdown::Write)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_commit_body_failure_discards_every_candidate() -> Result<()> {
+    partial_commit_failure("body")
+}
+
+#[test]
+fn partial_commit_delimiter_failure_retires_committed_worker_before_ready() -> Result<()> {
+    partial_commit_failure("delimiter")
+}
+
+fn partial_commit_failure(phase: &'static str) -> Result<()> {
+    let socket = format!("@cuteafd-push-partial-{phase}-{}", std::process::id());
+    let hub = committed_hub(&socket)?;
+    // One admitted Spark followed by two in-process coordinator ranks.
+    let selection = super::super::tests::admission_selection().with_push_weights();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let peer = listener.local_addr()?;
+    let mut pending = super::super::start_model_admission(&[peer], &selection, Duration::from_secs(5))?;
+    let (spark, _) = listener.accept()?;
+    assert_eq!(super::super::receive_worker_selection(&spark, 0, Duration::from_secs(5))?, selection);
+    let (first, local_a) = pair()?;
+    let (second, local_b) = pair()?;
+    let mut jobs = Vec::new();
+    for (rank, mut stream) in [spark, local_a, local_b].into_iter().enumerate() {
+        let selection = selection.clone();
+        jobs.push(thread::spawn(move || -> Result<_> {
+            assert!(offer(&mut stream, Some(rank_offer(rank)))?.credentials().is_some());
+            joined(&mut stream, true)?;
+            let candidate = std::sync::Arc::new(tempfile::tempfile()?);
+            let owner = std::sync::Arc::downgrade(&candidate);
+            let committed = match completed(&mut stream, true) {
+                Ok(true) => {
+                    assert_eq!((rank, phase), (0, "delimiter"));
+                    // Order the driver's FIN before Ready. The Spark service
+                    // owns weights locally until installed.acknowledge succeeds.
+                    assert_eq!(stream.peek(&mut [0u8])?, 0);
+                    let startup = move || -> Result<_> {
+                        let report = super::super::tests::admission_report(&selection);
+                        let installed = super::super::InstalledModelAdmission::new(
+                            rank, selection, Some(report))?.with_session_id(71)?;
+                        installed.acknowledge(&mut stream)?;
+                        Ok((installed, candidate))
+                    };
+                    let error = startup().err().context("entered serving with a cancelled push")?;
+                    assert!(error.to_string().contains("push coordinator disconnected before Ready"),
+                        "{error:#}");
+                    true
+                }
+                Ok(false) => anyhow::bail!("mount fallback after a broken control stream"),
+                Err(error) => {
+                    assert_eq!(error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                        Some(std::io::ErrorKind::UnexpectedEof), "rank {rank}: {error:#}");
+                    drop(candidate);
+                    false
+                }
+            };
+            assert!(owner.upgrade().is_none(), "rank {rank} still owns its push candidate");
+            Ok(committed)
+        }));
+    }
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    FAIL_COMMIT.set(Some(phase));
+    let err = pending.push_weights(vec![first, second], |offers|
+        Ok(client.create(specs(offers), &empty_plan())?)).unwrap_err();
+    assert_eq!(FAIL_COMMIT.take(), None);
+    assert!(err.to_string().contains(&format!("push group 23 rank 1 commit decision {phase}")), "{err:#}");
+    assert!(pending.wait().unwrap_err().is::<super::super::AdmissionCancelled>());
+    assert!(super::super::peer_selection_digest(peer)?.is_none());
+    hub.join().unwrap()?;
+    for (rank, job) in jobs.into_iter().enumerate() {
+        assert_eq!(job.join().unwrap()?, rank == 0 && phase == "delimiter");
+    }
+    Ok(())
+}
+
+#[test]
+fn push_ready_requires_an_open_driver_even_if_writes_still_succeed() -> Result<()> {
+    let selection = super::super::tests::admission_selection().with_push_weights();
+    let report = super::super::tests::admission_report(&selection);
+    let installed = super::super::InstalledModelAdmission::new(0, selection, Some(report))?
+        .with_session_id(71)?;
+    let (driver, mut worker) = pair()?;
+    // FIN is already visible but TCP still accepts every worker write.
+    driver.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(worker.peek(&mut [0u8])?, 0);
+    let err = installed.acknowledge(&mut worker).expect_err("Ready accepted a closed push session");
+    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    drop(worker);
+    assert_eq!(driver.peek(&mut [0u8])?, 0, "Ready bytes escaped after FIN");
+
+    // A live driver has no inbound request queued while waiting for Ready.
+    let (driver, mut worker) = pair()?;
+    installed.acknowledge(&mut worker)?;
+    let ready: super::super::Ready = read(&driver)?;
+    assert_eq!(ready.worker_session_id, Some(71));
+    Ok(())
+}
+
+fn committed_hub(socket: &str) -> Result<thread::JoinHandle<Result<()>>> {
+    let listener = Listener::bind(socket)?;
+    let hub = thread::spawn(move || -> Result<()> {
+        let conn = listener.accept()?;
+        conn.set_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(request(&conn)?, Request::Create { .. }));
+        conn.send_event(&Event::Created { group: 23, token: 29 })?;
+        assert!(matches!(request(&conn)?, Request::Start));
+        conn.send_event(&Event::Planned(Forecast::default()))?;
+        conn.send_event(&Event::Done)?;
+        assert!(conn.event()?.is_none());
+        Ok(())
+    });
+    Ok(hub)
+}
+
+#[test]
+fn engram_only_push_ready_rejects_fin_after_host_commit() -> Result<()> {
+    let selection = super::super::tests::admission_selection().with_remote_engram(
+        super::super::RemoteEngramSelection { row_bytes: 264, push_host_arena: true })?;
+    assert!(!selection.push_weights());
+    let socket = format!("@cuteafd-engram-ready-{}", std::process::id());
+    let hub = committed_hub(&socket)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let peer = listener.local_addr()?;
+    let mut pending = super::super::start_model_admission(&[peer], &selection, Duration::from_secs(5))?;
+    let (mut worker, _) = listener.accept()?;
+    let received = super::super::receive_worker_selection(&worker, 0, Duration::from_secs(5))?;
+    assert_eq!(received, selection);
+    let job = thread::spawn(move || -> Result<_> {
+        assert!(offer(&mut worker, Some(rank_offer(0)))?.credentials().is_some());
+        joined(&mut worker, true)?;
+        assert!(completed(&mut worker, true)?);
+        Ok(worker)
+    });
+    let client = PushClient::at(socket, Duration::from_secs(5))?;
+    let outcome = pending.push_host_arena_pass(|offers|
+        Ok(client.create(specs(offers), &empty_plan())?))?;
+    assert!(matches!(outcome, Outcome::Committed { ranks: 1, .. }));
+    hub.join().unwrap()?;
+    let mut worker = job.join().unwrap()?;
+    let report = super::super::tests::admission_report(&received);
+    let installed = super::super::InstalledModelAdmission::new(0, received, Some(report))?
+        .with_session_id(73)?;
+    let driver = &pending.streams[0];
+    driver.shutdown(std::net::Shutdown::Write)?;
+    assert_eq!(worker.peek(&mut [0u8])?, 0);
+    let err = installed.acknowledge(&mut worker).expect_err("Engram Ready accepted a closed driver");
+    assert_eq!(err.downcast_ref::<std::io::Error>().map(|error| error.kind()),
+        Some(std::io::ErrorKind::BrokenPipe));
+    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    drop(worker);
+    assert_eq!(driver.peek(&mut [0u8])?, 0);
+    assert!(super::super::peer_selection_digest(peer)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
+    for push_host_arena in [true, false] {
+        let selection = super::super::tests::admission_selection().with_remote_engram(
+            super::super::RemoteEngramSelection { row_bytes: 264, push_host_arena })?;
+        assert!(!selection.push_weights());
+        let report = super::super::tests::admission_report(&selection);
+        let installed = super::super::InstalledModelAdmission::new(0, selection.clone(), Some(report))?
+            .with_session_id(73)?;
+        let (driver, mut worker) = pair()?;
+        if !push_host_arena {
+            // A local mount has no Commit broadcast to invalidate.
+            driver.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(worker.peek(&mut [0u8])?, 0);
+        }
+        installed.acknowledge(&mut worker)?;
+        let ready: super::super::Ready = read(&driver)?;
+        assert_eq!(ready.worker_session_id, Some(73));
+        assert_eq!(ready.selection, selection);
+        let start = serde_json::to_value(super::super::Start {
+            message: "worker_selection_start".into(), rank: 0, digest: selection.digest()?,
+            selection, admission_timeout_ms: 5000,
+        })?;
+        if push_host_arena {
+            // A cancelled repeat stays benign and cannot retire the installed session.
+            let (lost, mut stale) = pair()?;
+            lost.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(stale.peek(&mut [0u8])?, 0);
+            installed.acknowledge_repeat(&mut stale, start.clone())?;
+            drop(stale);
+            assert_eq!(lost.peek(&mut [0u8])?, 0);
+        }
+        let (retry, mut stream) = pair()?;
+        installed.acknowledge_repeat(&mut stream, start)?;
+        assert_eq!(read::<super::super::Ready>(&retry)?.worker_session_id, Some(73));
+    }
+    Ok(())
+}

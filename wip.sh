@@ -35,7 +35,8 @@ bf16_family_pattern='^(mimo|mimop|mimof|glm|glmf|qwen4|step5)(;(mimo|mimop|mimof
 usage() {
   cat <<'EOF'
 Usage: ./wip.sh [--slot NAME] [--role coordinator|expert|both]
-                [--from-slot NAME] [--config FILE] [--seed HOST]
+                [--from-slot NAME] [--auto-name] [--result-json FILE]
+                [--config FILE] [--seed HOST]
                 [--recreate|--refresh-containers] [--dry-run]
 
 Synchronizes the current checkout into persistent development containers and
@@ -81,12 +82,34 @@ and empty exports none.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
 
---from-slot NAME first clones an existing slot, then rebuilds the selected
-role. The source slot's recorded seed is reused (bounded seed probes find older
-slots); a conflicting explicit --seed fails instead of cloning on another host.
+--from-slot NAME first clones an existing slot into a fresh destination slot,
+then rebuilds the selected role. The source slot's recorded seed is reused
+(bounded seed probes find older slots); a conflicting explicit --seed fails
+instead of cloning on another host.
 This is useful for coordinator-only or expert-only A/B candidates.
 For a coordinator-only clone, wip.sh stops only the coordinator process and
 keeps resident Spark experts available for fingerprint-checked reuse.
+Sealed slots and --from-slot clone targets are immutable per commit:
+- Rebuilding the exact same clean commit and build options for the same owner/item
+  (or hand-run without PEERSWARM_PEER/PEERSWARM_ITEM_ID, or legacy slot matching
+  item_id without a recorded owner) without --from-slot reuses the slot idempotently.
+  Clean commits also compare build_key / build options so different families or
+  Cargo features on the same HEAD do not silently swap the slot.
+- Dirty working trees (<sha> dirty) remain mutable across edit loops (wip.sh prints
+  a notice). --recreate checks the named slot's owner/peer (refusing foreign peers
+  and refusing unowned slots when PEERSWARM_PEER or PEERSWARM_ITEM_ID is set) before
+  clearing this instance's slots/ directory and build caches.
+- Building a different commit or clean build options into an existing slot, or
+  cloning into an existing destination, fails closed by default and prints the
+  deterministic <slot>-<sha8> name. Pass --auto-name to opt in to deriving a fresh
+  immutable name (clones still target only a destination that does not exist yet;
+  if a --from-slot compile fails before sealing, wip.sh rolls back the newly created
+  clone destination). Foreign owners/items always fail closed even with --auto-name.
+- --result-json FILE atomically records the resolved slot JSON (slot,
+  requested_slot, instance, state_dir, revision, action, auto_named, redirected,
+  sealed); live builds also write <state_dir>/slot-resolve-<requested>.json after
+  sealing and print a stable WIP_RESOLVED_SLOT=... line. --dry-run uses the exact
+  same pure slot resolver and never writes into <state_dir>.
 WIP_INSTANCE (environment or config key) isolates containers and caches; unset
 keeps the legacy names. WIP_ROOT (environment or config) optionally puts /wip
 and source-staging under <cache root>/builds/ on each host; the default is
@@ -105,6 +128,8 @@ config="$repo_root/cuteafd.config"
 slot=current
 role=both
 from_slot=
+auto_name=0
+result_json=
 seed_option="${WIP_SEED_HOST:-}"
 seed_explicit=0
 recreate=0
@@ -122,6 +147,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --from-slot)
       from_slot="${2:?--from-slot requires a name}"
+      shift 2
+      ;;
+    --auto-name)
+      auto_name=1
+      shift
+      ;;
+    --result-json)
+      result_json="${2:?--result-json requires a file path}"
       shift 2
       ;;
     --config)
@@ -335,10 +368,167 @@ wip_resolve_coordinator_memory_budget() {
 
 wip_resolve_coordinator_memory_budget
 
+wip_requested_slot="$slot"
+wip_slot_action="fresh"
+wip_slot_auto_named=0
+wip_slot_redirected=0
+wip_slot_resolution_note=""
+wip_target_revision=""
+wip_options_build_key=""
+# An explicit empty list leaves Spark-only packages out of the coordinator.
+# Resolve once so slot reuse and the Docker build see the same family list.
+wip_coordinator_expert_families="${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}"
+
+wip_print_build_key_inputs() {
+  local rev="$1" cfg_path="$2" host_isa="$3" pmul_rtx="${4:-}" pmul_spark="${5:-}" key local_name
+  # The commit, not only its tree: the slot's BUILD_IDENTITY.json and source
+  # revision stamp name it (report footers, console). Gitlinks pin submodules.
+  printf 'schema 1\ncommit %s\ntree %s\n' "$rev" "$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
+  git -C "$repo_root" ls-tree -r HEAD | awk '$2 == "commit" {print $3, $4}'
+  printf 'config %s\n' "$(sha256sum "$cfg_path" | awk '{print $1}')"
+  printf 'toolchain %s caches %s\n' "$wip_toolchain_hash" "${CUTEAFD_BUILD_CACHES:-on}"
+  # Host CPU targets: the coordinator slot builds the ISA this host runs, so a
+  # slot built on an AVX-512 host is never adopted by an AVX2-only one.
+  printf 'host-isa coordinator %s spark grace\n' "$host_isa"
+  printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
+  printf 'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=%s\n' "$wip_coordinator_expert_families"
+  for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
+    GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
+    VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
+    [[ "$key" != KIMIK3_AOT || "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != ML4_AOT || "${CUTEAFD_WIP_ML4_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != INKLING2_AOT || "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != INKLING2_MINI_AOT || "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != HY4F_AOT || "${CUTEAFD_WIP_HY4F_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != HY4_AOT || "${CUTEAFD_WIP_HY4_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != ERNIE55F_AOT || "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != LING3_AOT || "${CUTEAFD_WIP_LING3_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != ERGO_AOT || "${CUTEAFD_WIP_ERGO_AOT:-OFF}" != OFF ]] || continue
+    [[ "$key" != QWEN4_MOE_AOT || "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != OFF ]] || continue
+    local_name="CUTEAFD_WIP_$key"
+    printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
+  done
+  if [[ -n "$pmul_rtx$pmul_spark" ]]; then
+    printf 'PMUL native objects %s %s\n' "$pmul_rtx" "$pmul_spark"
+  fi
+  # Keyed only when on, so every existing slot keeps its build key.
+  [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
+  [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLD:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLD=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLD"
+  [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
+}
+
+wip_compute_options_build_key() {
+  local rev="$1" cfg_path="$2" host_isa="" pmul_rtx="" pmul_spark="" sm manifest digest
+  wip_options_build_key=""
+  [[ "$rev" != *dirty* && "$rev" != unknown && -z "$from_slot" ]] || return 0
+  git -C "$repo_root" rev-parse 'HEAD^{tree}' >/dev/null 2>&1 || return 0
+  [[ -f "$cfg_path" ]] || return 0
+  if ! declare -F cuteafd_host_isa_list >/dev/null 2>&1 && [[ -f "$repo_root/scripts/build/host-isa.sh" ]]; then
+    source "$repo_root/scripts/build/host-isa.sh"
+  fi
+  if declare -F cuteafd_host_isa_list >/dev/null 2>&1; then
+    host_isa="$(cuteafd_host_isa_list wip "${CUTEAFD_WIP_HOST_ISA:-}" 2>/dev/null || true)"
+    host_isa="${host_isa//$'\n'/ }"
+  fi
+  [[ -n "$host_isa" ]] || return 0
+  if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
+    for sm in 120 121; do
+      [[ "$sm:$role" != 120:expert && "$sm:$role" != 121:coordinator ]] || continue
+      manifest="$CUTEAFD_PMUL_AOT_ROOT/sm$sm/manifest.json"
+      [[ -f "$manifest" ]] || continue
+      digest="$(sha256sum <"$manifest")"
+      digest="${digest%% *}"
+      if [[ "$sm" == 120 ]]; then pmul_rtx="$digest"; else pmul_spark="$digest"; fi
+    done
+  fi
+  wip_options_build_key="$(wip_print_build_key_inputs "$rev" "$cfg_path" "$host_isa" "$pmul_rtx" "$pmul_spark" | sha256sum | awk '{print $1}')"
+}
+
+wip_resolve_slot_target() {
+  local target_state_dir="$1" res status=0
+  wip_target_revision="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)"
+  [[ -z "$(git -C "$repo_root" status --porcelain --untracked-files=no 2>/dev/null || true)" ]] || wip_target_revision+=" dirty"
+  wip_compute_options_build_key "$wip_target_revision" "$RELEASE_CONFIG"
+  local -a args=(
+    "$repo_root/scripts/lib/wip_slot_lifecycle.py" resolve-slot
+    --state-dir "$target_state_dir"
+    --cache-root "$(cuteafd_cache_root)"
+    --instance "${WIP_INSTANCE:-}"
+    --slot "$wip_requested_slot"
+    --from-slot "${from_slot:-}"
+    --revision "$wip_target_revision"
+    --role "$role"
+    --base-build-key "${wip_options_build_key:-}"
+    --owner "${PEERSWARM_PEER:-}"
+    --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+    --task "${CUTEAFD_WIP_TASK:-}"
+  )
+  if ((auto_name)); then
+    args+=(--auto-name)
+  fi
+  if ((recreate)); then
+    args+=(--recreate)
+  fi
+  res="$(python3 "${args[@]}")" || status=$?
+  ((status == 0)) || exit "$status"
+  local parsed resolved_slot action is_auto_named redirected reason
+  parsed="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); r=" ".join(str(d.get("reason") or "").split()); print("\t".join([d["slot"], d["action"], str(int(bool(d["auto_named"]))), str(int(bool(d["redirected"]))), r]))' "$res")"
+  IFS=$'\t' read -r resolved_slot action is_auto_named redirected reason <<<"$parsed"
+  slot="$resolved_slot"
+  wip_slot_action="$action"
+  wip_slot_auto_named="$is_auto_named"
+  wip_slot_redirected="$redirected"
+  if [[ -n "$from_slot" ]]; then
+    if ((redirected)); then
+      wip_slot_resolution_note="clone from $from_slot -> $action (from $wip_requested_slot${reason:+; $reason})"
+    else
+      wip_slot_resolution_note="clone from $from_slot -> $action"
+    fi
+  elif ((redirected)); then
+    wip_slot_resolution_note="$action (from $wip_requested_slot${reason:+; $reason})"
+  else
+    wip_slot_resolution_note="$action"
+  fi
+  if [[ "$wip_target_revision" == *" dirty" ]]; then
+    echo "# note: dirty working tree — slot $slot is mutable across edit loops"
+  fi
+}
+
+wip_write_slot_result_file() {
+  local out_path="$1" target_state_dir="$2" is_dry="$3" is_sealed="$4"
+  local -a args=(
+    "$repo_root/scripts/lib/wip_slot_lifecycle.py" write-slot-result
+    --output "$out_path"
+    --state-dir "$target_state_dir"
+    --instance "${WIP_INSTANCE:-}"
+    --slot "$slot"
+    --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}"
+    --from-slot "${from_slot:-}"
+    --role "$role"
+    --revision "${source_revision:-$wip_target_revision}"
+    --action "$wip_slot_action"
+    --owner "${PEERSWARM_PEER:-}"
+    --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+    --task "${CUTEAFD_WIP_TASK:-}"
+  )
+  ((wip_slot_auto_named)) && args+=(--auto-named)
+  ((wip_slot_redirected)) && args+=(--redirected)
+  ((is_dry)) && args+=(--dry-run)
+  ((is_sealed)) && args+=(--sealed)
+  python3 "${args[@]}"
+}
+
 if ((dry_run)); then
+  wip_dry_root="${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
+  wip_resolve_slot_target "$wip_dry_root"
+  if [[ -n "$result_json" ]]; then
+    wip_write_slot_result_file "$result_json" "$wip_dry_root" 1 0
+  fi
   echo "WIP dry-run passed; no container, image, SSH or build operation was performed."
   echo "  config: $RELEASE_CONFIG"
-  echo "  slot: $slot (role $role)"
+  echo "  slot: $slot (role $role${wip_slot_resolution_note:+; $wip_slot_resolution_note})"
+  echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=$wip_target_revision"
   echo "  PeerSwarm item: ${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-<unset>}}"
   echo "  containers: $(release_wip_container coordinator), $(release_wip_container spark-expert)"
   echo "  WIP root: ${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
@@ -394,7 +584,81 @@ wip_set_seed_host() {
   ((wip_seed_serves)) || wip_container_hosts=("$seed_host" "${wip_hosts[@]}")
 }
 
+wip_clone_created_slot=0
+wip_clone_created_remote_hosts=()
+wip_clone_created_remote_roots=()
+wip_build_sealed=0
+
+wip_rollback_failed_clone() {
+  (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )) || return 0
+  wip_clone_created_slot=0
+  if [[ -n "${state_dir:-}" && "${state_dir:-}" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+    local owner_file="$state_dir/slot-owners/$slot" recorded_gen=""
+    if [[ -f "$owner_file" && ! -L "$owner_file" ]]; then
+      IFS= read -r recorded_gen <"$owner_file" || true
+      recorded_gen="${recorded_gen%$'\r'}"
+    fi
+    if [[ -z "${wip_generation:-}" || "$recorded_gen" != "$wip_generation" ]]; then
+      echo "WIP: skipped local rollback of $state_dir/slots/$slot (slot-owners generation '${recorded_gen:-<missing>}' != '${wip_generation:-<unset>}')" >&2
+    else
+      if [[ -d "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]]; then
+        rm -rf -- "$state_dir/slots/$slot" 2>/dev/null || true
+      fi
+      rm -f -- "$owner_file" "$state_dir/slot-owners/$slot.meta.json" 2>/dev/null || true
+      echo "WIP: rolled back failed --from-slot clone destination $state_dir/slots/$slot" >&2
+    fi
+  fi
+  local idx host rroot rb_out rb_rc remote_gen
+  for idx in "${!wip_clone_created_remote_hosts[@]}"; do
+    host="${wip_clone_created_remote_hosts[$idx]}"
+    rroot="${wip_clone_created_remote_roots[$idx]}"
+    [[ -n "$host" && -n "$rroot" && "$rroot" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+    if [[ -z "${wip_generation:-}" ]]; then
+      echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (wip_generation is unset)" >&2
+      continue
+    fi
+    rb_rc=0
+    rb_out="$(
+      timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" bash -s -- "$rroot" "$slot" "$wip_generation" <<'ROLLBACK' 2>&1
+set -euo pipefail
+rroot="$1"; slot="$2"; expected_gen="$3"
+[[ -n "$rroot" && "$rroot" != / && "$slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && -n "$expected_gen" ]] || exit 0
+owner_file="$rroot/slot-owners/$slot"
+recorded_gen=""
+if [[ -f "$owner_file" && ! -L "$owner_file" ]]; then
+  IFS= read -r recorded_gen <"$owner_file" || true
+  recorded_gen="${recorded_gen%$'\r'}"
+fi
+if [[ "$recorded_gen" != "$expected_gen" ]]; then
+  echo "SKIP_GEN:${recorded_gen:-<missing>}"
+  exit 0
+fi
+if [[ -d "$rroot/slots/$slot" && ! -L "$rroot/slots/$slot" ]]; then
+  rm -rf -- "$rroot/slots/$slot"
+fi
+rm -f -- "$owner_file" "$rroot/slot-owners/$slot.meta.json"
+echo "ROLLED_BACK"
+ROLLBACK
+    )" || rb_rc=$?
+    if (( rb_rc != 0 )); then
+      echo "WIP: WARNING: remote rollback of failed --from-slot clone destination $host:$rroot/slots/$slot failed (ssh exit $rb_rc${rb_out:+: ${rb_out//$'\n'/ | }}); leftover Spark folder may block retries until removed" >&2
+    elif [[ "$rb_out" == *SKIP_GEN:* ]]; then
+      remote_gen="${rb_out##*SKIP_GEN:}"
+      remote_gen="${remote_gen%%$'\n'*}"
+      echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (slot-owners generation '${remote_gen:-<missing>}' != '$wip_generation')" >&2
+    elif [[ "$rb_out" == *ROLLED_BACK* ]]; then
+      echo "WIP: rolled back failed --from-slot clone destination $host:$rroot/slots/$slot" >&2
+    fi
+  done
+  wip_clone_created_remote_hosts=()
+  wip_clone_created_remote_roots=()
+}
+
 wip_build_resource_release() {
+  local exit_code=$? mode="${1:-exit}"
+  if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
+    wip_rollback_failed_clone
+  fi
   if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
     rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
     wip_qwen4_spark_receipt_tmp=""
@@ -643,6 +907,8 @@ exec {wip_instance_lock}>"$wip_builds_parent/.${coordinator_container}.lock"
 flock -w 14400 "$wip_instance_lock" || release_die "timed out waiting for $coordinator_container build lock"
 exec {wip_root_lock}>"$state_dir/.build.lock"
 flock -w 14400 "$wip_root_lock" || release_die "timed out waiting for $state_dir build lock"
+wip_resolve_slot_target "$state_dir"
+echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=$wip_target_revision"
 wip_generation="$(</proc/sys/kernel/random/uuid)"
 wip_slot_writer() {
   local host="$1"; shift
@@ -671,6 +937,13 @@ wip_publish_expert() {
   return "$status"
 }
 wip_slot_writer '' claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"
+python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" record-slot-owner \
+  --state-dir "$state_dir" --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+  --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+  --from-slot "${from_slot:-}" --revision "$wip_target_revision" \
+  --base-build-key "${wip_options_build_key:-}" \
+  --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" \
+  --task "${CUTEAFD_WIP_TASK:-}"
 
 snapshot_args=(
   -a --delete --delete-excluded
@@ -1403,42 +1676,8 @@ wip_reuse_mode="${CUTEAFD_WIP_REUSE:-on}"
 case "$wip_reuse_mode" in on|off) ;; *) release_die "CUTEAFD_WIP_REUSE must be on or off" ;; esac
 if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$from_slot" ]]; then
   wip_build_key="$(
-    {
-      # The commit, not only its tree: the slot's BUILD_IDENTITY.json and source
-      # revision stamp name it (report footers, console). Gitlinks pin submodules.
-      printf 'schema 1\ncommit %s\ntree %s\n' "$source_revision" "$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
-      git -C "$repo_root" ls-tree -r HEAD | awk '$2 == "commit" {print $3, $4}'
-      printf 'config %s\n' "$(sha256sum "$staging_dir/cuteafd.config" | awk '{print $1}')"
-      printf 'toolchain %s caches %s\n' "$wip_toolchain_hash" "${CUTEAFD_BUILD_CACHES:-on}"
-      # Host CPU targets: the coordinator slot builds the ISA this host runs, so a
-      # slot built on an AVX-512 host is never adopted by an AVX2-only one.
-      printf 'host-isa coordinator %s spark grace\n' "$wip_coordinator_host_isa"
-      printf 'spark-tp-roles %s\nbf16 %s\naudio %s\n' "$wip_spark_tp_roles" "$bf16_families" "$audio_aot"
-      for key in EXL3_AOT NVFP4_AOT DSV4_MAX_CONTEXT DSV4_AOT GLM_AOT CONTEXT_SPLIT_AOT MIMO_AOT MIMO_GEOMETRIES \
-        GLMF_AOT GLMF_WIDE_DECODE_ROWS QWEN4_AOT QWEN_DENSE_AOT STEP5_AOT KIMIK3_AOT ML4_AOT MINIMAX_AOT INKLING2_AOT INKLING2_MINI_AOT HY4F_AOT HY4_AOT ERNIE55F_AOT LFM3_AOT LING3_AOT ERGO_AOT QWEN4_MOE_AOT COORDINATOR_EXPERT_FAMILIES EXPERT_FAMILIES GENERIC_SPARK_COUNTS \
-        VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do
-        [[ "$key" != KIMIK3_AOT || "${CUTEAFD_WIP_KIMIK3_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != ML4_AOT || "${CUTEAFD_WIP_ML4_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != INKLING2_AOT || "${CUTEAFD_WIP_INKLING2_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != INKLING2_MINI_AOT || "${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != HY4F_AOT || "${CUTEAFD_WIP_HY4F_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != HY4_AOT || "${CUTEAFD_WIP_HY4_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != ERNIE55F_AOT || "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != LING3_AOT || "${CUTEAFD_WIP_LING3_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != ERGO_AOT || "${CUTEAFD_WIP_ERGO_AOT:-OFF}" != OFF ]] || continue
-        [[ "$key" != QWEN4_MOE_AOT || "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != OFF ]] || continue
-        local_name="CUTEAFD_WIP_$key"
-        printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
-      done
-      if [[ -n "$wip_pmul_rtx$wip_pmul_spark" ]]; then
-        printf 'PMUL native objects %s %s\n' "$wip_pmul_rtx" "$wip_pmul_spark"
-      fi
-      # Keyed only when on, so every existing slot keeps its build key.
-      [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
-      [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLD:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLD=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLD"
-      [[ ! -v CUTEAFD_WIP_LIVE_ROW_FAMILIES ]] || printf 'CUTEAFD_WIP_LIVE_ROW_FAMILIES=%s\n' "$CUTEAFD_WIP_LIVE_ROW_FAMILIES"
-    } | sha256sum | awk '{print $1}'
+    wip_print_build_key_inputs "$source_revision" "$staging_dir/cuteafd.config" "$wip_coordinator_host_isa" "$wip_pmul_rtx" "$wip_pmul_spark" |
+      sha256sum | awk '{print $1}'
   )"
   # Each role's key adds the dev image that builds it.
   wip_coordinator_key="$(printf '%s coordinator %s\n' "$wip_build_key" \
@@ -1451,6 +1690,36 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
       "${wip_spark_image_ids[$seed_host]}" | sha256sum | awk '{print $1}')"
   fi
   echo "WIP build key: $wip_build_key (coordinator $wip_coordinator_key${wip_expert_key:+, expert $wip_expert_key})"
+  if ((!recreate)) && [[ "$role" != expert && -f "$state_dir/slots/$slot/coordinator/META.json" ]]; then
+    wip_bk_resolve_args=(
+      "$repo_root/scripts/lib/wip_slot_lifecycle.py" resolve-slot
+      --state-dir "$state_dir" --cache-root "$(cuteafd_cache_root)"
+      --instance "${WIP_INSTANCE:-}" --slot "$slot"
+      --revision "$source_revision" --role coordinator
+      --build-key "$wip_coordinator_key" --base-build-key "$wip_build_key"
+      --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}"
+      --task "${CUTEAFD_WIP_TASK:-}"
+    )
+    ((auto_name)) && wip_bk_resolve_args+=(--auto-name)
+    wip_bk_res="$(python3 "${wip_bk_resolve_args[@]}")"
+    wip_bk_parsed="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("\t".join([d["slot"], d["action"], str(int(bool(d["auto_named"]))), str(int(bool(d["redirected"])))]))' "$wip_bk_res")"
+    IFS=$'\t' read -r wip_bk_slot wip_bk_action wip_bk_auto wip_bk_redir <<<"$wip_bk_parsed"
+    if [[ "$wip_bk_slot" != "$slot" ]]; then
+      slot="$wip_bk_slot"
+      wip_slot_action="$wip_bk_action"
+      wip_slot_auto_named="$wip_bk_auto"
+      wip_slot_redirected=1
+      echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=$source_revision"
+      wip_slot_writer '' claim --root "$state_dir" --slot "$slot" --generation "$wip_generation"
+      python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" record-slot-owner \
+        --state-dir "$state_dir" --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+        --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+        --from-slot "${from_slot:-}" --revision "$source_revision" \
+        --base-build-key "${wip_build_key:-}" \
+        --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" \
+        --task "${CUTEAFD_WIP_TASK:-}"
+    fi
+  fi
 fi
 
 # wip_reuse_role ROLE HOST ROOT: adopt a verified slot with this key on HOST.
@@ -1546,10 +1815,15 @@ wip_clone_role() {
   fi
   wip_slot_writer "$host" clone --root "$root" --slot "$slot" --generation "$wip_generation" \
     --role "$role" --source "$root/slots/$from_slot/$role"
+  if [[ -n "$host" ]]; then
+    wip_clone_created_remote_hosts+=("$host")
+    wip_clone_created_remote_roots+=("$root")
+  fi
 }
 if [[ -n "$from_slot" ]]; then
   echo "== cloning WIP slot $from_slot -> $slot =="
-  [[ ! -e "$state_dir/slots/$slot" ]] || release_die "destination already exists: $state_dir/slots/$slot"
+  [[ ! -e "$state_dir/slots/$slot" && ! -L "$state_dir/slots/$slot" ]] || release_die "destination already exists: $state_dir/slots/$slot"
+  wip_clone_created_slot=1
   wip_clone_role '' coordinator
   if ((wip_spark_leg)); then wip_clone_role "$seed_host" spark-expert; fi
 fi
@@ -1837,7 +2111,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
     ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \
-    -e "CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}" \
+    -e "CUTEAFD_WIP_EXPERT_FAMILIES=$wip_coordinator_expert_families" \
     -e "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
     -e "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families" \
     "$coordinator_container" \
@@ -2385,7 +2659,7 @@ wip_build_selected_roles() {
       "docker exec '$spark_container' du -sb '/wip/slots/$slot/spark-expert'" 2>/dev/null | cut -f1)" || wip_seed_slot_bytes=""
   fi
   wip_resource_complete=1
-  wip_build_resource_release
+  wip_build_resource_release explicit
   if ((early_seed)); then
     ((wip_build_coordinator == 0)) || build_coordinator rust "$staging_dir"
   fi
@@ -2429,7 +2703,21 @@ if ((wip_spark_leg)); then
   printf '%s\n' "$seed_host" >"$state_dir/slots/$slot/seed-host.tmp"
   mv "$state_dir/slots/$slot/seed-host.tmp" "$state_dir/slots/$slot/seed-host"
 fi
-release_record_wip_slot "$slot"
+CUTEAFD_WIP_REQUESTED_SLOT="${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" release_record_wip_slot "$slot"
+wip_build_sealed=1
+if ((wip_slot_redirected)) || [[ "$slot" != "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" ]]; then
+  python3 "$repo_root/scripts/lib/wip_slot_lifecycle.py" mark-superseded-slots \
+    --state-dir "$state_dir" --cache-root "$(cuteafd_cache_root)" \
+    --instance "${WIP_INSTANCE:-}" --slot "$slot" \
+    --requested-slot "${CUTEAFD_WIP_REQUESTED_SLOT:-$wip_requested_slot}" \
+    --revision "${source_revision:-$wip_target_revision}" \
+    --owner "${PEERSWARM_PEER:-}" --item-id "${PEERSWARM_ITEM_ID:-${PEERSWARM_ITEM:-}}" >/dev/null || true
+fi
+wip_write_slot_result_file "$state_dir/slot-resolve-${wip_requested_slot}.json" "$state_dir" 0 1
+if [[ -n "$result_json" ]]; then
+  wip_write_slot_result_file "$result_json" "$state_dir" 0 1
+fi
+echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=${source_revision:-$wip_target_revision}"
 if [[ "$role" == both || -n "$from_slot" ]]; then
   echo "WIP slot '$slot' is ready. Launch it with: ./run.sh --wip '$slot' --restart"
 else

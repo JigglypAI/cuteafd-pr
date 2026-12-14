@@ -2109,6 +2109,7 @@ mod tests {
         assert_eq!(v9_retirements, BTreeSet::from([
             "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
             "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+            "v41-flash-strided-min", "v41-flash-strided-max",
         ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
@@ -2128,7 +2129,8 @@ mod tests {
             "inkling2-nvfp4-min", "inkling2-mxfp8-max", "qwen35-9b-bf16-min", "qwen38-27b-bf16-min", "qwen38-27b-fp8-min",
             // v9 retirements.
             "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
-            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max"]));
+            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+            "v41-flash-strided-min", "v41-flash-strided-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

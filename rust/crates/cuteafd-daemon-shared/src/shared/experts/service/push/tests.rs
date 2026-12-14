@@ -19,6 +19,62 @@ fn independent_ring_peak_rejects_short_memory_validation_and_overflow() -> Resul
     Ok(())
 }
 
+/// RFC #573 C6 (review #2651 findings 2 and 8): a worker that fits the weights but not the
+/// reply-direction derivation after them is refused on both load paths, before it allocates.
+#[test]
+fn reply_direction_owners_are_admitted_on_both_load_paths() -> Result<()> {
+    use cuteafd_loader::{families::ergo::{replies::{ErgoPartialPolicy, ReplyInputs}, NativeSparkFormat},
+        placement::families::ergo::ReplyRefOwners};
+    use cuteafd_core::spark_reply::{SparkReplyFormats, SparkReplyTransform};
+    let phases = |transform| ErgoPartialPolicy::resolve(ReplyInputs { transform, sidecar: true, spark_exl3: cuteafd_core::ErgoSparkExl3Mode::Rank,
+        experts: NativeSparkFormat::Exl3, formats: SparkReplyFormats { prefill: None, decode: None } });
+    assert_eq!(ReplyRefOwners::worker(phases(SparkReplyTransform::Off)?, 6)?, None);
+    let owners = ReplyRefOwners::worker(phases(SparkReplyTransform::Mean)?, 6)?.context("mean owners")?;
+    // 63 layers: 252 MiB of directions, the same again in the arena, 47.25 MiB of means.
+    let (q, load) = (owners.q(63)? as usize, owners.spark_load(63)? as usize);
+    assert_eq!((q, load), (252 << 20, (504 << 20) + 63 * 256 * 768 * 4));
+    // The derivation's own buffers do not shrink with the layer count.
+    assert_eq!(owners.mean_slice(1)?, owners.mean_slice(2)?);
+    assert!(owners.mean_slice(1)? > 256 * 768 * 4);
+
+    let (resident, headroom) = (90 << 30, 1 << 30);
+    let plain = || SparkAdmissionBudget { exchange: 0, row_indices: 0, endpoint_staging: 0, rings: 0, headroom,
+        serve_owners: 1 << 20, startup_owners: 0, load_peak: resident + headroom + (64 << 20),
+        serve_peak: resident + headroom + (1 << 20) };
+    let off = plain().with_reply_ref(resident, 0, 0, 0)?;
+    assert_eq!((off.load_peak, off.serve_peak), (plain().load_peak, plain().serve_peak), "transform off is unchanged");
+    let arena = owners.arena(63)? as usize;
+    let on = plain().with_reply_ref(resident, q, load, arena)?;
+    assert_eq!(on.load_peak, resident + headroom + load);
+    assert_eq!(on.serve_peak, plain().serve_peak + q);
+    assert_eq!(on.serve_peak_for(resident, headroom)?, on.serve_peak);
+    assert_eq!(on.startup_peak_for(resident, headroom)?, on.load_peak);
+    for path in [LoadPath::Mount, LoadPath::Push] {
+        super::super::check_worker_peaks(0, path, on.load_peak, on.serve_peak, on.load_peak)?;
+        assert!(super::super::check_worker_peaks(0, path, on.load_peak, on.serve_peak, on.load_peak - 1).is_err());
+    }
+
+    // Review #3020 I3: the arena stays pinned next to every serving owner until the coordinator
+    // has read it, so with large serving owners the bootstrap sets the peak, not the derivation.
+    let serving = 1 << 30;
+    let wide = SparkAdmissionBudget { serve_owners: serving, serve_peak: resident + headroom + serving, ..plain() }
+        .with_reply_ref(resident, q, load, arena)?;
+    assert_eq!(wide.serve_peak, resident + headroom + serving + q);
+    assert_eq!(wide.load_peak, wide.serve_peak + arena);
+    // Push prices its own, larger resident arena with the same owners.
+    assert_eq!(wide.startup_peak_for(resident + 4096, headroom)?, wide.load_peak + 4096);
+    for path in [LoadPath::Mount, LoadPath::Push] {
+        super::super::check_worker_peaks(0, path, wide.load_peak, wide.serve_peak, wide.load_peak)?;
+        // Serving alone would fit here.
+        assert!(super::super::check_worker_peaks(0, path, wide.load_peak, wide.serve_peak, wide.load_peak - 1).is_err());
+    }
+    // Review #3020 I4: a load of few layers is charged at least the upload window of `q`.
+    for layers in [1, 8, 63] {
+        assert!(owners.mean_slice(layers)? >= owners.q(layers)?.min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64));
+    }
+    Ok(())
+}
+
 fn installed_tp6_admission() -> Result<usize> {
     let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PUSH_EXL3")
         .context("set CUTEAFD_PUSH_EXL3 to the installed EXL3 snapshot")?);
@@ -317,6 +373,15 @@ fn write_control(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()
 }
 
 #[test]
+fn candidate_diagnostic_keeps_local_causes_and_stops_at_the_socket() {
+    let local = anyhow::anyhow!("push closed before Done").context("receiving").context("after join");
+    assert_eq!(candidate_diagnostic(&local), "after join: receiving: push closed before Done");
+    let socket = std::io::Error::new(std::io::ErrorKind::InvalidData, "private frame");
+    let error = anyhow::Error::new(socket).context("receiving");
+    assert_eq!(candidate_diagnostic(&error), "receiving: push I/O InvalidData");
+}
+
+#[test]
 fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> Result<()> {
     use crate::shared::memory::push_host_arena::HostArenaBacking;
 
@@ -325,11 +390,13 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
     let slot_bytes = 4096usize;
     let slots = 4usize;
 
-    // Three scenarios: normal commit, empty-selection rank commit, and group abort + drain barrier.
+    // Exercise the drain barrier on both coordinator abort and worker rejection.
     for (name, payload_len, commit) in [
         ("commit", 528usize, true),
         ("empty", 0usize, true),
         ("abort", 528usize, false),
+        ("failed", 528usize, false),
+        ("refused", 528usize, false),
     ] {
         // Abstract names are independent of the CPU gate's deep NVMe TMPDIR.
         let socket = format!("@cuteafd-host-push-{}-{name}", std::process::id());
@@ -349,6 +416,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             packed.push(packer.finish().0);
         }
 
+        let packed_len: usize = packed.iter().map(|slot| slot.len()).sum();
         let (mut coordinator, mut worker) = control_pair()?;
         let server_socket = socket.clone();
         let server = std::thread::spawn(move || -> Result<()> {
@@ -383,9 +451,19 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
                 let (release, _) = conn.next_request()?.context("missing slot release")?;
                 assert!(matches!(release, Request::Release { slot } if slot == index as u32));
             }
-            conn.send_event(&Event::Done)?;
+            let failure = "private peer payload";
+            let end = match name {
+                "failed" => Event::Failed { reason: failure.into(), missing: vec![] },
+                "refused" => Event::Refused(failure.into()),
+                _ => Event::Done,
+            };
+            conn.send_event(&end)?;
             let completed: serde_json::Value = read_control(&coordinator)?;
-            assert_eq!(completed["success"], true);
+            let success = matches!(end, Event::Done);
+            assert_eq!(completed["success"], success);
+            if !success {
+                assert!(completed.to_string().contains(failure));
+            }
             write_control(
                 &mut coordinator,
                 &serde_json::json!({"message": "commit", "success": commit}),
@@ -399,7 +477,12 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
         });
 
         let client = PushClient::at(socket, Duration::from_secs(5))?;
-        let delivered = receive_host_arena_with_ring(
+        let log = tempfile::tempfile()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.try_clone()?)
+            .finish();
+        let delivered = tracing::subscriber::with_default(subscriber, || receive_host_arena_with_ring(
             &library,
             HostArenaBacking::from_owned(vec![0u8; 1024]),
             expected,
@@ -413,8 +496,19 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             },
             slots,
             slot_bytes,
-        )?;
+        ))?;
         server.join().map_err(|_| anyhow::anyhow!("fake host-push server panicked"))??;
+        if matches!(name, "failed" | "refused") {
+            let mut bytes = vec![0; log.metadata()?.len() as usize];
+            log.read_exact_at(&mut bytes, 0)?;
+            let output = String::from_utf8(bytes)?;
+            let warning = output.lines().find(|line| line.contains("Spark host-arena push candidate rejected"))
+                .context("missing worker rejection")?;
+            assert!(warning.contains("group=42") && warning.contains("rank=0"), "{warning}");
+            assert!(warning.contains(&format!("after 1 slots ({} B) delivered", packed_len)), "{warning}");
+            assert!(warning.contains(&format!("SparkNest push {name}")), "{warning}");
+            assert!(!output.contains("private peer payload"));
+        }
 
         if commit {
             let arena = delivered.context("committed host push returned None")?;

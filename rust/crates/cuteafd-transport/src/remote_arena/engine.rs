@@ -358,6 +358,15 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.terminal_state
     }
 
+    /// Whether no posted WR can still touch local memory: nothing is in flight on an active
+    /// engine, or the terminal drain proved quiescence.
+    pub fn dma_quiescent(&self) -> bool {
+        match self.terminal_state {
+            None => self.window.in_flight_wrs() == 0,
+            Some(state) => state == TerminalState::Quiescent,
+        }
+    }
+
     pub fn config(&self) -> EngineConfig {
         self.config
     }

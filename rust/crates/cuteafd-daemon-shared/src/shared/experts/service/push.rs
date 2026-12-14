@@ -13,6 +13,24 @@ use cuteafd_loader::{push_load::{JoinArgs, PushClient}, OfficialV41Catalog};
 use cuteafd_transport::worker_selection::push::{self, Offer};
 use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 
+/// Include the delivery context and its cause. Stop at the I/O boundary
+/// because peer reasons and malformed frames can contain arbitrary payloads.
+pub(super) fn candidate_diagnostic(error: &anyhow::Error) -> String {
+    let mut parts = Vec::new();
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            parts.push(match cuteafd_loader::push_load::peer_rejection_event(io) {
+                Some(event) => event.to_owned(),
+                None if io.raw_os_error().is_some() => io.to_string(),
+                None => format!("push I/O {:?}", io.kind()),
+            });
+            break;
+        }
+        parts.push(cause.to_string());
+    }
+    parts.join(": ")
+}
+
 pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig, layers: &[usize], budgets: &[ExpertLoadBudget],
     resident: usize, admitted: &SparkAdmissionBudget, stream: &mut TcpStream)
@@ -28,7 +46,8 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         // Startup packing finishes and frees the one projection scratch before
         // executing any runtime waves, so it shares the admitted runtime headroom.
         ensure!(pack_scratch <= headroom, "Ergo packed transform exceeds admitted startup headroom");
-        let peak = load_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget, headroom)?;
+        let peak = load_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget, headroom)?
+            .max(admitted.startup_peak_for(plan.layout.bytes(), headroom)?);
         let available = admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(rank = config.rank, resident_bytes = plan.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, validation_bytes = plan.validation.bytes(),
@@ -785,7 +804,7 @@ pub fn receive_host_arena_with_ring_and_finalize<T>(
         tracing::warn!(
             group,
             rank = rank_id,
-            %error,
+            error = %candidate_diagnostic(error),
             "Spark host-arena push candidate rejected"
         );
     }
@@ -838,7 +857,7 @@ pub(super) fn receive_covered_arena<'a,T>(library: &'a NativeLibrary,
     push::joined_with(stream, joined.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))?;
     let candidate = joined.and_then(|(arena, ring, rank)|
         initialize(push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?));
-    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Spark push candidate rejected"); }
+    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, error = %candidate_diagnostic(error), "Spark push candidate rejected"); }
     if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
         return Ok(Some(candidate?));
     }
@@ -874,7 +893,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
         plan.residencies.into_iter().zip(budgets).enumerate().map(|(region, (layout, &budget))|
             Exl3Weights::from_push(ready.clone(), region, layout, budget)).collect::<Result<Vec<_>>>()
     });
-    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Spark push candidate rejected"); }
+    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, error = %candidate_diagnostic(error), "Spark push candidate rejected"); }
     if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
         let weights = candidate?;
         tracing::info!(group, rank = rank_id, layers = weights.len(), "Spark EXL3 push committed; publishing ready rank arena");
