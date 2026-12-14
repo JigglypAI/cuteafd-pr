@@ -2495,6 +2495,9 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
         recorded.append((target.name, width, rows, bits, options))
 
     monkeypatch.setattr(compare_sm, "recorded_construction", fake_record)
+    package = compare_sm.load_file("test_fitq_package", ROOT / "python/tools/aot/package_exl3_aot.py")
+    monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
     extra = [
         "--geometry", "glmf",
         "--bits", "4,6",
