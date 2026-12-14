@@ -3,7 +3,7 @@
 use super::bms_admission::{CandidateAdmission, RequestShape, format_pair};
 use crate::placement::{
     families::inkling2::{InklingInputs, AdmittedInkling},
-    planner::{Contract, Recipe, Refusal, Request, ResolvedPlan},
+    planner::{Contract, Recipe, Receipt, Refusal, Request, ResolvedPlan},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{GqaBmsKvLayout, GqaRowServingLayout};
@@ -105,9 +105,17 @@ impl Recipe for PreparedSmall {
 
 
 impl SolvedSmall {
-    /// Reconstruct the one-page curves used by the solve for runtime reconciliation.
-    pub fn contract(&self) -> Result<Contract, Refusal> {
-        self.inputs.prepare_target(&self.solved().request, Some(&self.prototype))
+    /// Check the physical BMS subset, including pinned mirrors, before
+    /// returning the solver's original curves for all request owners.
+    pub fn request_contract(&self, plan: &ResolvedPlan, receipts: &[Receipt]) -> Result<Contract> {
+        let candidate = self.candidate();
+        candidate.validate_solved(plan)?;
+        let subset = receipts.iter().filter(|receipt| {
+            let id = receipt.allocation.id.strip_prefix("retained.").unwrap_or(&receipt.allocation.id);
+            candidate.ranks.iter().any(|rank| rank.owner(id).is_ok())
+        }).cloned().collect::<Vec<_>>();
+        candidate.reconcile(&subset)?;
+        Ok(self.inputs.prepare_target(&self.solved().request, Some(&self.prototype))?)
     }
     pub fn inputs(&self)->&InklingInputs {&self.inputs}
     pub fn admitted(&self)->&AdmittedInkling {&self.admitted}
