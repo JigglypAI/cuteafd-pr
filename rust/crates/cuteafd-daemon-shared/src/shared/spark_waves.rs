@@ -104,6 +104,11 @@ use crate::shared::memory::Tag;
 pub type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, bytes::Bytes)
     -> Result<ExpertProtocolV2Request> + Send>;
 
+/// The smallest expert input a wave sends in place ([`Waves::send_in_place`]).
+/// Decode-sized requests stay staged: reading them from the host costs
+/// nothing measurable, and a staged request leaves its plane free at once.
+pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
+
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
 pub fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
     ensure!(payload_bytes > 0 && payload_bytes <= capacity,
@@ -316,7 +321,10 @@ impl Words {
 /// Where a wave's request comes from.
 pub enum Source {
     /// Staged by the engine stream into the slot's arena; built on the worker.
-    Staged { layout: RouteStaging, build: BuildRequest, combined_reply: bool },
+    /// `in_place`: the expert input rows were not staged and go out from
+    /// that device plane ([`Waves::send_in_place`]).
+    Staged { layout: RouteStaging, build: BuildRequest, combined_reply: bool,
+        in_place: Option<cuteafd_transport::DevicePayload> },
     /// Built on the host already (warm-ups, gates): posted as is.
     Built(ExpertProtocolV2Request),
 }
@@ -852,6 +860,9 @@ pub trait Transport: Send + 'static {
     /// Per rank: reply frames its receive ring lets consumers keep at once
     /// (0: frames are copies, which keep no receive).
     fn retained_reply_slots(&self) -> Vec<usize>;
+    /// Whether every rank sends a request's device payload
+    /// ([`cuteafd_transport::DevicePayload`]) from device memory.
+    fn sends_device_payloads(&self) -> bool { false }
 }
 
 impl Transport for SparkExperts {
@@ -863,6 +874,12 @@ impl Transport for SparkExperts {
     fn dispatch(&mut self, request: &ExpertProtocolV2Request, landing: Option<&[cuteafd_transport::LandingSlice]>)
         -> Result<Self::Wave> {
         Ok((self.dispatch_wave_at(request, landing)?, WaveReceipt::default()))
+    }
+    /// Every rank lands its replies in device memory, so its NIC already
+    /// holds a registration of this GPU's memory.
+    fn sends_device_payloads(&self) -> bool {
+        let landing = self.gpu_landing_ranks();
+        !landing.is_empty() && landing.iter().all(|&device| device)
     }
     fn poll(&mut self, wave: &mut Self::Wave, sink: &mut dyn FnMut(usize, u32, Self::Frame) -> Result<()>)
         -> Result<Option<u8>> {
@@ -953,6 +970,10 @@ struct Native<T: Transport> {
     mixed_decode_rows: u64,
     timing: bool,
     arenas: Vec<StagingArena>,
+    /// Zeroes as long as a request slot: what the request builder is given
+    /// for the rows of an in-place wave, whose real rows stay in device
+    /// memory. Never sent, and its pages are never touched.
+    unstaged_rows: bytes::Bytes,
     words: Words,
     pulls: Pulls,
     /// Admitted slots (the descriptor block's extent).
@@ -1008,17 +1029,26 @@ impl<T: Transport> Backend for Native<T> {
         };
         let mut request = match job.source {
             Source::Built(request) => request,
-            Source::Staged { layout, build, .. } => {
+            Source::Staged { layout, build, in_place, .. } => {
                 let arena = &self.arenas[job.slot];
                 // The slot's previous request was released when its wave landed.
                 ensure!(arena.writable(), "staging arena {} is still viewed by an unfinished request", job.slot);
                 // SAFETY: `staged[slot]` reached this wave, so the engine's
                 // copies into the arena are complete; the next copies into it
                 // wait (on the GPU) for this wave's landing.
-                let staged = unsafe { arena.read(layout.bytes)? };
-                let routes = layout.routes(staged)?;
-                let wire = arena.payload(2 * layout.route_bytes, layout.wire_bytes)?;
-                build(routes, wire)?
+                // In place, that is the routes only: the arena's rows were
+                // never written and no host view of them is made.
+                let staged_bytes = if in_place.is_some() { 2 * layout.route_bytes } else { layout.bytes };
+                let routes = layout.routes(unsafe { arena.read(staged_bytes)? })?;
+                match in_place {
+                    Some(payload) => {
+                        ensure!(layout.wire_bytes <= self.unstaged_rows.len(),
+                            "in-place wave of {} bytes exceeds the link's {}-byte request slot",
+                            layout.wire_bytes, self.unstaged_rows.len());
+                        build(routes, self.unstaged_rows.slice(..layout.wire_bytes))?.with_device_payload(payload)?
+                    }
+                    None => build(routes, arena.payload(2 * layout.route_bytes, layout.wire_bytes)?)?,
+                }
             }
         };
         if let Some(expected) = expected_reply {
@@ -1333,6 +1363,8 @@ pub struct Waves<'a> {
     /// [`Self::release_waits`] ran; no wave is sent
     /// until the link resets (a new exchange).
     released: bool,
+    /// The transport sends device payloads ([`Self::send_in_place`]).
+    in_place: bool,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -1404,11 +1436,13 @@ impl<'a> Waves<'a> {
             warm_reducer(library, &intake)?;
         }
         let timeout = transport.timeout();
+        let in_place = transport.sends_device_payloads();
         let reply_format = intake.reply_format();
         ensure!(storage.reply_reduce.is_some() == combined_codec_enabled(&intake, reply_format),
             "reply reducer does not match physical link policy");
         let mut native = Native { transport, reply_formats: cuteafd_core::spark_reply::requested(), reply_payloads: vec![0; slots],
             prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing, arenas: arenas.clone(), words,
+            unstaged_rows: bytes::Bytes::from(vec![0u8; if in_place { arenas.first().map_or(0, StagingArena::bytes) } else { 0 }]),
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
             receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() };
@@ -1416,6 +1450,9 @@ impl<'a> Waves<'a> {
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
             staging_bytes = arenas.first().map_or(0, StagingArena::bytes), "Spark exchange worker started");
+        // A link that fell back to a pinned intake stages every request on the host.
+        tracing::info!(rows_from = if in_place { "device memory" } else { "host staging" },
+            min_bytes = IN_PLACE_MIN_BYTES, "Spark in-place request source");
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("spark-exchange".into()).spawn(move || {
             // Short sleeps between a wave's post and its expected completion
@@ -1434,7 +1471,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false })
+            outstanding: VecDeque::new(), grouping, released: false, in_place })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1457,6 +1494,7 @@ impl<'a> Waves<'a> {
 
     fn submit(&mut self, rows: usize, payload_bytes: usize, source: Source, stage: Option<(*mut c_void, RouteStaging,
         [CuteafdDeviceBuffer; 3])>) -> Result<WaveTicket> {
+        let in_place = matches!(source, Source::Staged { in_place: Some(_), .. });
         let cut = self.geometry.cut();
         ensure!(self.outstanding.len() < cut.waves, WaveError::Admission(self.outstanding.len()));
         ensure!(rows > 0 && rows <= cut.rows, WaveError::Rows { rows, capacity: cut.rows });
@@ -1487,7 +1525,8 @@ impl<'a> Waves<'a> {
             let offsets = [0, layout.route_bytes, 2 * layout.route_bytes];
             ensure!(offsets[2] + sizes[2] == layout.bytes && layout.bytes <= arena.bytes(),
                 "Spark staging regions run past their {}-byte arena", arena.bytes());
-            let regions: Vec<(*mut c_void, *const c_void, u64)> = (0..3).map(|i| {
+            let staged = if in_place { 2 } else { 3 };
+            let regions: Vec<(*mut c_void, *const c_void, u64)> = (0..staged).map(|i| {
                 ensure!(sources[i].bytes >= sizes[i] && !sources[i].ptr.is_null(), "Spark staging source is short or null");
                 Ok(((alias + offsets[i]) as *mut c_void, sources[i].ptr.cast_const(), sizes[i] as u64))
             }).collect::<Result<_>>()?;
@@ -1527,7 +1566,58 @@ impl<'a> Waves<'a> {
     /// partial-reply requests always pass false. The worker checks this agreement.
     pub unsafe fn send(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging, sources: [CuteafdDeviceBuffer; 3],
         stream: *mut c_void, combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
-        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply }, Some((stream, layout, sources)))
+        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: None },
+            Some((stream, layout, sources)))
+    }
+
+    /// [`Self::send`] for a prefill-sized wave whose expert input rows
+    /// (`sources[2]`) are not copied to the host: on a link whose NIC reads
+    /// device memory, every rank's request takes them straight from that
+    /// plane. Route ids and gate weights are staged as in `send`. A link
+    /// without that path, and any wave under [`IN_PLACE_MIN_BYTES`], stages
+    /// all three.
+    ///
+    /// The NIC reading a prefill request from host memory while the replies
+    /// land in the same GPU halves the landing rate (#820); reading it from
+    /// the GPU does not.
+    ///
+    /// Fence between the GPU's write and the NIC's read: the kernel that
+    /// writes `sources[2]` precedes this call on `stream`, which then runs
+    /// the route copies and writes `staged[slot]`. The worker posts the
+    /// SENDs only after it reads that word, so the writing kernel has
+    /// completed, and a completed kernel's writes are in device memory,
+    /// which is what the NIC reads. Nothing is ordered on the host.
+    ///
+    /// A failed or cancelled wave: the worker gives the transport's waves up
+    /// (`Transport::abandon` or `cancel`) before `release_until_closed`
+    /// releases the stream's waits (`finish_worker`). A transport without a
+    /// terminal owner destroys its queue pairs there. A terminal-owned one
+    /// (every serving engine) only marks itself failed: it posts no further
+    /// request and delivers no reply, and its queue pairs live until the
+    /// engine's terminal teardown destroys them. Stream work behind the
+    /// wave's `Landed` wait may therefore rewrite the plane while a SEND
+    /// that was already posted still reads it. That SEND then carries
+    /// undefined rows to a Spark whose reply nobody receives; the NIC only
+    /// reads the plane. The reply planes are in the same position, with the
+    /// NIC writing.
+    ///
+    /// # Safety
+    /// As [`Self::send`], and `sources[2]` is a whole plane that is
+    /// rewritten only by `stream` work queued behind this wave's `Landed`
+    /// wait, also after a failure or cancellation, and that stays allocated
+    /// until every queue pair of the link is destroyed (its sessions keep
+    /// the plane registered). An owner that cannot destroy one must not
+    /// free the plane: a terminal teardown that fails aborts the process
+    /// before any storage is released.
+    pub unsafe fn send_in_place(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
+        sources: [CuteafdDeviceBuffer; 3], stream: *mut c_void, combined_reply: bool, build: BuildRequest)
+        -> Result<WaveTicket> {
+        ensure!(sources[2].bytes >= layout.wire_bytes && !sources[2].ptr.is_null(), "Spark in-place source is short or null");
+        // SAFETY: this function's contract and fence are `DevicePayload::new`'s.
+        let in_place = (self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES).then(|| unsafe {
+            cuteafd_transport::DevicePayload::new(sources[2].ptr as u64, sources[2].bytes, layout.wire_bytes) });
+        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place },
+            Some((stream, layout, sources)))
     }
 
     /// Queues a wave whose request the host already built (warm-ups, gates):

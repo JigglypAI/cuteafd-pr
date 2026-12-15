@@ -556,7 +556,7 @@ fn worker_census_marks_busy_and_missing_backend_unclassified() -> Result<()> {
 fn job(sequence: u32, slot: usize, consumed: u32) -> Job {
     Job { sequence, slot, rows: 1, payload_bytes: 64, consumed: vec![(slot, consumed)], slice: (slot * 64, 64),
         release: consumed + 1, sent: Instant::now(),
-        source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false,
+        source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false, in_place: None,
             build: Box::new(|_, _| anyhow::bail!("the fake posts without building")) } }
 }
 
@@ -1486,7 +1486,7 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     let ranks = ring.ranks;
     let row_bytes = ring.row_bytes;
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
-        prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
+        prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), unstaged_rows: bytes::Bytes::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
         placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() },
         control, pulls)
 }
@@ -2439,6 +2439,7 @@ fn guarded_ring_backend(ring: GuardedRing, slots: usize) -> (Native<GuardedRing>
             mixed_decode_rows: 0,
             timing: false,
             arenas: Vec::new(),
+            unstaged_rows: bytes::Bytes::new(),
             words,
             pulls: pulls_at,
             slots,

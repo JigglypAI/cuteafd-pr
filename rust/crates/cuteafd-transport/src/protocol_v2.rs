@@ -266,7 +266,19 @@ impl ExpertProtocolV2FrameBuffer {
         Ok(self.as_slice())
     }
 
+    /// The frame up to the payload, for a caller that appends the host payload.
     pub(crate) fn encode_request_prefix(
+        &mut self,
+        request: &ExpertProtocolV2Request,
+    ) -> Result<&[u8]> {
+        request.host_payload()?;
+        request.encode_prefix_into(&mut self.bytes)?;
+        Ok(self.as_slice())
+    }
+
+    /// The frame up to the payload, for a gathered send that takes the
+    /// payload from wherever the request keeps it.
+    pub(crate) fn encode_gathered_request_prefix(
         &mut self,
         request: &ExpertProtocolV2Request,
     ) -> Result<&[u8]> {
@@ -419,12 +431,51 @@ pub struct ExpertProtocolV2ResponseHeader {
     pub pace: Option<(u32, u32)>,
 }
 
+/// A request payload that stays in device memory: the first `bytes` of the
+/// device plane at `plane` (`plane_bytes` long). A registered RDMA session
+/// registers the plane once and its NIC reads the payload from there, so no
+/// host copy of it exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicePayload {
+    plane: u64,
+    plane_bytes: usize,
+    bytes: usize,
+}
+
+impl DevicePayload {
+    /// The first `bytes` of the `plane_bytes`-long device plane at `plane`.
+    ///
+    /// # Safety
+    /// - `plane` is live device memory of `plane_bytes` bytes and stays
+    ///   allocated until the queue pair of every transport session it is
+    ///   sent on is destroyed (a session keeps the plane registered once it
+    ///   has sent from it). Where a queue pair cannot be destroyed, the
+    ///   session is kept and the plane must never be freed;
+    /// - whatever wrote the payload has completed on the device;
+    /// - nothing rewrites the payload before every reply to its request has
+    ///   arrived (each rank's SEND has then completed), or, for a failed or
+    ///   cancelled request, before its transport gave the request up: it
+    ///   then delivers no reply to it. A SEND of such a request may still
+    ///   be queued, and reads whatever the plane holds when it goes out;
+    ///   the caller discards everything that request produces.
+    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
+        Self { plane, plane_bytes, bytes }
+    }
+    pub fn plane(&self) -> u64 { self.plane }
+    pub fn plane_bytes(&self) -> usize { self.plane_bytes }
+    pub fn bytes(&self) -> usize { self.bytes }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpertProtocolV2Request {
     pub header: ExpertProtocolV2RequestHeader,
     pub rows: Vec<ExpertProtocolV2RowDescriptor>,
     pub routes: Vec<ExpertProtocolV2RouteEntry>,
+    /// The payload's host bytes; empty when `device_payload` holds it.
     pub hidden_payload: Bytes,
+    /// Set by [`Self::with_device_payload`]: the payload is in device memory
+    /// and only a registered RDMA session can send the request.
+    device_payload: Option<DevicePayload>,
     /// Per-expert partial replies: set exactly when the flag is.
     pub partial: Option<PartialReplyPlan>,
 }

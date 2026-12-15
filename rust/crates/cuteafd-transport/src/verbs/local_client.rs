@@ -1444,6 +1444,109 @@ mod tests {
         }
         Ok(())
     }
+    /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR` and a CUDA
+    /// device). Requests whose payload stays in a device plane
+    /// ([`crate::DevicePayload`]) reach the worker byte-exact: every size,
+    /// with registered egress and with a GPU landing (either gives the
+    /// session its second send segment), from planes that do not
+    /// start on a host page, each rewritten for every wave it carries while
+    /// the other planes' requests are outstanding.
+    #[test]
+    #[ignore = "requires approved native RDMA loopback hardware gate"]
+    fn native_loopback_device_request_payloads_are_byte_exact() -> Result<()> {
+        let ip = std::env::var("CUTEAFD_LOOPBACK_ADDR").context("set CUTEAFD_LOOPBACK_ADDR to a local RoCE address")?;
+        let (hidden, capacity, waves) = (6144u32, 2048u32, 3usize);
+        let listener = std::net::TcpListener::bind(format!("{ip}:0"))?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let executor: Arc<dyn crate::synthetic::ProtocolV2ExpertExecutor> = Arc::new(Echo);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = runtime.block_on(super::super::serve_protocol_v2_verbs_host_with_executor(&addr.to_string(), executor));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let library = load_verbs_host_native_library()?;
+        let row_bytes = hidden as usize * 2;
+        let plane_bytes = capacity as usize * row_bytes;
+        // One allocation of `waves` planes, 256 bytes off a host page.
+        let lead = 256usize;
+        let mut backing = library.alloc_device_buffer(lead + waves * plane_bytes + 4096, TEST)?;
+        let plane = |slot: usize| CuteafdDeviceBuffer {
+            // SAFETY: the plane lies inside the backing allocation.
+            ptr: unsafe { backing.ptr.cast::<u8>().add(lead + slot * plane_bytes) }.cast(), bytes: plane_bytes, ..backing };
+        let result = (|| -> Result<()> {
+            for landing in [false, true] {
+                let mut client = LocalTp4Client::new_ranks(vec![addr], TcpTransportConfig {
+                    timing: false, timeout: Duration::from_secs(30), max_frame_bytes: 64 << 20 }, 0);
+                client.set_max_waves(waves)?;
+                let mut landed_in = None;
+                if !landing { client.enable_egress(plane_bytes)?; }
+                if landing {
+                    let buffer = library.alloc_device_buffer(plane_bytes * waves, TEST)?;
+                    client.set_landing(vec![Some(DeviceLanding::with_slots(buffer, waves)?)])?;
+                    landed_in = Some(buffer);
+                }
+                let result = (|| -> Result<()> {
+                    let sizes = [2048u32, 1, 21, 64, 1500, 2048, 7, 2048];
+                    let mut sent: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
+                    let check = |client: &mut LocalTp4Client, expected: Vec<u8>, slot: usize| -> Result<()> {
+                        let mut got = vec![0u8; expected.len()];
+                        let mut landed = false;
+                        while !client.poll(|chunk| {
+                            landed |= chunk.landed;
+                            if !chunk.landed {
+                                let bytes = chunk.partial_output_payload.as_ref();
+                                got[..bytes.len()].copy_from_slice(bytes);
+                            }
+                            Ok(())
+                        })? {}
+                        if let Some(buffer) = landed_in.filter(|_| landed) {
+                            // SAFETY: the slot lies inside the landing range, whose wave landed.
+                            let view = CuteafdDeviceBuffer { ptr: unsafe { buffer.ptr.cast::<u8>()
+                                .add(slot * plane_bytes) }.cast(), bytes: got.len(), ..buffer };
+                            library.copy_d2h_quiescent(&mut got, view)?;
+                        }
+                        anyhow::ensure!(landed == landing, "device request landed={landed}");
+                        anyhow::ensure!(got == expected, "device request echo differs (slot {slot}, {} bytes)", expected.len());
+                        Ok(())
+                    };
+                    for (index, &rows) in sizes.iter().cycle().take(sizes.len() * 3).enumerate() {
+                        let slot = index % waves;
+                        // A plane is rewritten only after its previous request's reply.
+                        while client.open_waves() == waves {
+                            let (expected, slot) = sent.pop_front().unwrap();
+                            check(&mut client, expected, slot)?;
+                        }
+                        let expected: Vec<u8> = (0..rows as usize * row_bytes)
+                            .map(|i| ((i * 11 + index * 17) % 251) as u8).collect();
+                        library.copy_h2d(CuteafdDeviceBuffer { bytes: expected.len(), ..plane(slot) }, &expected)?;
+                        // SAFETY: the backing outlives the client; the upload above completed;
+                        // the plane is next written after this request's reply.
+                        let payload = unsafe { crate::DevicePayload::new(plane(slot).ptr as u64, plane_bytes, expected.len()) };
+                        let request = bf16_request(index as u64 + 1, rows, hidden, vec![0u8; expected.len()].into())?
+                            .with_device_payload(payload)?;
+                        client.dispatch(&request, None)?;
+                        sent.push_back((expected, slot));
+                    }
+                    while let Some((expected, slot)) = sent.pop_front() {
+                        check(&mut client, expected, slot)?;
+                    }
+                    let planes = client.sessions[0].as_ref().context("session closed")?.device_planes.len();
+                    anyhow::ensure!(planes == waves, "{planes} registered planes for {waves} wave slots");
+                    eprintln!("loopback device requests landing={landing}: {} waves byte-exact from {planes} planes",
+                        sizes.len() * 3);
+                    Ok(())
+                })();
+                client.reset();
+                if let Some(mut buffer) = landed_in { library.free_device_buffer(&mut buffer)?; }
+                result?;
+            }
+            Ok(())
+        })();
+        library.free_device_buffer(&mut backing)?;
+        result
+    }
+
     /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR`, optional
     /// `CUTEAFD_LOOPBACK_GPU=1`). A full-capacity request (2048 BF16 rows of
     /// 6144, 25 MB, copied and from registered egress) and its 25 MB echo each

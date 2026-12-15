@@ -64,8 +64,9 @@ impl RouteStaging {
         Ok(())
     }
 
+    /// The route entries in the staging's first `2 * route_bytes` bytes.
     pub fn routes(&self, staged: &[u8]) -> Result<Vec<ExpertProtocolV2RouteEntry>> {
-        ensure!(staged.len() >= self.bytes, "staged routes and wire rows are short");
+        ensure!(staged.len() >= 2 * self.route_bytes, "staged routes are short");
         let word = |offset: usize, i: usize| u32::from_le_bytes(staged[offset + i * 4..][..4].try_into().unwrap());
         Ok((0..self.rows * self.topk).map(|i| ExpertProtocolV2RouteEntry {
             row_index: (i / self.topk) as u32,
@@ -132,7 +133,13 @@ mod tests {
                         assert_eq!(route.gate_weight.to_bits(), [0x80000000, 0x3f000000, 0x7fc00001][i % 3]);
                     }
                     assert_eq!(layout.wire(&bytes)?, wire);
-                    assert!(layout.routes(&bytes[..bytes.len() - 1]).is_err());
+                    // The routes need only their own prefix (an in-place wave stages no rows),
+                    // and nothing shorter than it.
+                    let prefix = 2 * rows * topk * 4;
+                    let bits = |routes: &[ExpertProtocolV2RouteEntry]| routes.iter()
+                        .map(|route| (route.row_index, route.expert_id, route.gate_weight.to_bits())).collect::<Vec<_>>();
+                    assert_eq!(bits(&layout.routes(&bytes[..prefix])?), bits(&routes));
+                    assert!(layout.routes(&bytes[..prefix - 1]).is_err());
                     assert!(layout.wire(&bytes[..bytes.len() - 1]).is_err());
                 }
             }
