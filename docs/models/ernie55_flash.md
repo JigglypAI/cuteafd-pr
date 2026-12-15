@@ -1,11 +1,12 @@
 # ERNIE 5.5 Flash
 
-The v8 card checkpoint is `wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC`
+The v9 card checkpoint is `wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC`
 (revision `09ff8d43b2f40f687082bb4b6e5eb316bc7ee423`) with EXL3 K4 MUL1 routed
-experts (top-10 of 512) and four dense-core views. The cards use
-`CORE_VIEW=k8-compact`, automatic KV sizing, the default `MLA_KV_CACHE=i8` on
-the six MLA-DSA layers, `DRAFT_KV_CACHE=fp8` for the bundled dSpark drafter and
-`HOST_CACHE_BYTES=auto`. Serving is text only.
+experts (top-10 of 512) and four dense-core views. The v9 cards and starting
+configs use `CORE_VIEW=k6-compact` (v8 cards used `k8-compact`), automatic KV
+sizing, the default `MLA_KV_CACHE=i8` on the six MLA-DSA layers,
+`DRAFT_KV_CACHE=fp8` for the bundled dSpark drafter and `HOST_CACHE_BYTES=auto`.
+Serving is text only.
 
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to `layers`:
 each GPU owns the records and indexer keys of three MLA-DSA layers, and HCA

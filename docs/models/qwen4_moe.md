@@ -74,7 +74,7 @@ formats, multi-wave prefill, MTP, bundled vision, exact prefix restores
 and broader fidelity/benchmark gates remain required before release.
 
 **v9 release intent (#327, #719):** 1× RTX and 2× RTX, both with zero Sparks,
-across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k8-compact`
+across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k6-compact`
 multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQ-K4-MC` and `FITQ-K3-MC`), plus
 a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` and a one-time v9
 RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
@@ -195,7 +195,7 @@ load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `FITQ_PREFILL=int8`), and RDMA/exchange transport, reconciling
 1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
 Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
-onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k8-compact`, for the
+onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, for the
 one-time v9 RTX-vs-Spark comparison:
 [MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
 [FITQ-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-fitq-1rtx-1spark.config),

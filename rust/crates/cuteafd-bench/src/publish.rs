@@ -177,7 +177,7 @@ pub struct Matrix {
     pub retired: Vec<Retired>,
 }
 
-/// Which reference column an `mc_views` row uses as its `k8-compact` base.
+/// Which reference column an `mc_views` row uses as its `k6-compact` base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 pub enum McViewColumn {
     #[serde(rename = "1rtx")]
@@ -243,8 +243,8 @@ struct McViewReports {
 
 impl McViewReports {
     fn ordered(&self) -> [(&'static str, Option<&Path>); 4] {
-        [("k8-compact", self.k8_compact.as_deref()), ("original", self.original.as_deref()),
-            ("k6-compact", self.k6_compact.as_deref()), ("fp8-compact", self.fp8_compact.as_deref())]
+        [("k6-compact", self.k6_compact.as_deref()), ("original", self.original.as_deref()),
+            ("k8-compact", self.k8_compact.as_deref()), ("fp8-compact", self.fp8_compact.as_deref())]
     }
 }
 
@@ -269,11 +269,11 @@ fn validate_mc_views(rows: &[MatrixRow], entries: &[McViews]) -> Result<()> {
         let base = rows.iter().find(|row| &row.family == family && &row.checkpoint == checkpoint)
             .map(|row| &row.cells[entry.column.cell_index()]);
         if !base.is_some_and(|cell| match cell.status {
-            Status::Current => cell.report.is_some() && cell.report == entry.views.k8_compact,
-            Status::Pending => entry.views.k8_compact.is_none(),
+            Status::Current => cell.report.is_some() && cell.report == entry.views.k6_compact,
+            Status::Pending => entry.views.k6_compact.is_none(),
             _ => false,
         }) {
-            bail!("{family}/{checkpoint}: k8-compact must match the {} cell's current report or pending status",
+            bail!("{family}/{checkpoint}: k6-compact must match the {} cell's current report or pending status",
                 entry.column.column().key());
         }
     }
@@ -1003,8 +1003,8 @@ fn mc_view_results(placed: &[Placed], matrix: &Matrix) -> Result<String> {
     if matrix.mc_views.is_empty() { return Ok(String::new()); }
     let escape = crate::render::svg::escape;
     let mut out = String::from("\n### Multi-core views\n\nEach multi-core checkpoint shares one set of routed experts \
-        across four core precisions selectable via `CORE_VIEW`. Each row's `k8-compact` main card is the comparison base.\n\n\
-        <table>\n<tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>\n");
+        across four core precisions selectable via `CORE_VIEW`. Each row's `k6-compact` main card is the comparison base.\n\n\
+        <table>\n<tr><th>Model · quant</th><th>k6-compact</th><th>original</th><th>k8-compact</th><th>fp8-compact</th></tr>\n");
     for entry in &matrix.mc_views {
         let checkpoint = &entry.checkpoint;
         let views = entry.views.ordered();
@@ -1768,11 +1768,11 @@ mod tests {
                 p.report.server.configuration.snapshot = None;
                 p
             }).collect();
-        reports[1].dir = "benchmarks/deepseek_v41/k8<&\"".into();
+        reports[2].dir = "benchmarks/deepseek_v41/k6<&\"".into();
         let doc = serde_json::json!({"schema": MATRIX_SCHEMA,
             "cells": [{"family": "deepseek_v41", "checkpoint": reports[0].report.server.checkpoint(),
                 "1rtx": {"status": "na", "reason": "not measured"},
-                "2rtx": {"status": "current", "report": reports[1].dir}}],
+                "2rtx": {"status": "current", "report": reports[2].dir}}],
             "mc_views": [{"family": "deepseek_v41", "checkpoint": reports[0].report.server.checkpoint(),
                 "views": {"original": reports[0].dir, "k8-compact": reports[1].dir,
                     "k6-compact": reports[2].dir, "fp8-compact": reports[3].dir}}],
@@ -1788,14 +1788,14 @@ mod tests {
         let (mc, rest) = html.split_once("\n<table>\n<tr><th>Model · quant</th><th>1× RTX</th>").unwrap();
         let (main, retired) = rest.split_once("\n### Retired\n").unwrap();
         assert!(mc.trim_start().starts_with("### Multi-core views\n"));
-        assert!(mc.contains("<th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th>"));
+        assert!(mc.contains("<th>k6-compact</th><th>original</th><th>k8-compact</th><th>fp8-compact</th>"));
         assert!(mc.contains("<b>org/MC-&lt;&amp;&quot;</b>"));
-        assert!(mc.contains("alt=\"org/MC-&lt;&amp;&quot; (k8-compact) on "));
-        assert!(mc.contains("href=\"benchmarks/deepseek_v41/k8&lt;&amp;&quot;/card.svg\""));
-        assert!(mc.contains("src=\"benchmarks/deepseek_v41/k8&lt;&amp;&quot;/card.svg\""));
+        assert!(mc.contains("alt=\"org/MC-&lt;&amp;&quot; (k6-compact) on "));
+        assert!(mc.contains("href=\"benchmarks/deepseek_v41/k6&lt;&amp;&quot;/card.svg\""));
+        assert!(mc.contains("src=\"benchmarks/deepseek_v41/k6&lt;&amp;&quot;/card.svg\""));
         assert!(!mc.contains("org/MC-<&"));
         assert_eq!(mc.matches("<img ").count(), 4);
-        assert_eq!(main.matches("k8<&\"/card.svg").count(), 2);
+        assert_eq!(main.matches("k6<&\"/card.svg").count(), 2);
         assert!(!main.contains("original/card.svg"));
         assert!(!main.contains("compact/card.svg"));
         assert!(retired.contains("Last card"));
@@ -1814,7 +1814,7 @@ mod tests {
         reports[1].dir = reports[2].dir.clone();
         reports[2].dir = dir;
         let error = results(&reports, &matrix).unwrap_err().to_string();
-        assert!(error.contains("k8-compact:") && error.contains("for this checkpoint and view"), "{error}");
+        assert!(error.contains("k6-compact:") && error.contains("for this checkpoint and view"), "{error}");
     }
 
     #[test]
@@ -1823,7 +1823,7 @@ mod tests {
         for bad in ["../escape", "/benchmarks/deepseek_v41/outside", "benchmarks/glm5/different-family",
             "benchmarks/deepseek_v41/nested/report.json", "benchmarks/deepseek_v41/original"] {
             let mut invalid = doc.clone();
-            invalid["mc_views"][0]["views"]["k8-compact"] = bad.into();
+            invalid["mc_views"][0]["views"]["k6-compact"] = bad.into();
             assert!(Matrix::parse(&invalid.to_string()).is_err(), "{bad}");
         }
         let mut missing = doc.clone();
@@ -1839,11 +1839,11 @@ mod tests {
         duplicate["mc_views"].as_array_mut().unwrap().push(doc["mc_views"][0].clone());
         assert!(Matrix::parse(&duplicate.to_string()).unwrap_err().to_string().contains("listed twice"));
         let mut different_base = doc.clone();
-        different_base["mc_views"][0]["views"]["k8-compact"] = "benchmarks/deepseek_v41/not-the-main-card".into();
-        assert!(Matrix::parse(&different_base.to_string()).unwrap_err().to_string().contains("k8-compact must match"));
+        different_base["mc_views"][0]["views"]["k6-compact"] = "benchmarks/deepseek_v41/not-the-main-card".into();
+        assert!(Matrix::parse(&different_base.to_string()).unwrap_err().to_string().contains("k6-compact must match"));
         let mut pending = doc;
         pending["cells"][0]["2rtx"] = serde_json::json!({"status": "pending", "reason": "not measured"});
-        pending["mc_views"][0]["views"]["k8-compact"] = Value::Null;
+        pending["mc_views"][0]["views"]["k6-compact"] = Value::Null;
         let matrix = Matrix::parse(&pending.to_string()).unwrap();
         assert!(mc_view_results(&mc_fixture().0, &matrix).unwrap().contains(">pending</td>"));
     }
@@ -1860,7 +1860,7 @@ mod tests {
             }).collect();
         let mut doc = serde_json::json!({"schema": MATRIX_SCHEMA,
             "cells": [{"family": "deepseek_v41", "checkpoint": "org/MC-1rtx",
-                "1rtx": {"status": "current", "report": reports[1].dir},
+                "1rtx": {"status": "current", "report": reports[2].dir},
                 "2rtx": {"status": "pending", "reason": "not measured"}}],
             "mc_views": [{"family": "deepseek_v41", "checkpoint": "org/MC-1rtx", "column": "1rtx",
                 "views": {"original": reports[0].dir, "k8-compact": reports[1].dir,

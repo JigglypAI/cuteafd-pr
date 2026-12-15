@@ -972,13 +972,13 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
 
 
 def test_ergo_gate_cards_match_the_matrix_rows():
-    # TJ 2026-12-13 (#719): vendor MXFP4 min and max; EXL3-K4-MC K8 min and max;
-    # the core-view comparison on the EXL3-K4-MC max layout.
+    # TJ 2026-12-13 (#719) / #855: vendor MXFP4 min and max; EXL3-K4-MC K6 min and max;
+    # the core-view comparison on the EXL3-K4-MC max layout (k6-compact base + original, k8, fp8).
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     matrix = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ergo.json").read_text())
     entries = {entry["name"]: entry for entry in matrix["entries"]}
-    assert set(entries) == {"ergo-mxfp4-min", "ergo-mxfp4-max", "ergo-mc-k8-compact-min", "ergo-mc-k8-compact-max",
-                            "ergo-mc-original-max", "ergo-mc-k6-compact-max", "ergo-mc-fp8-compact-max"}
+    assert set(entries) == {"ergo-mxfp4-min", "ergo-mxfp4-max", "ergo-mc-k6-compact-min", "ergo-mc-k6-compact-max",
+                            "ergo-mc-original-max", "ergo-mc-k8-compact-max", "ergo-mc-fp8-compact-max"}
     revisions = {ERGO_MXFP4: "746d7568105afa62f08e88f7632cef007897e1be",
                  ERGO_MC: "d3406adb334406347a1360670d5501c3f89fb84d"}
     for name, entry in entries.items():
@@ -1000,20 +1000,23 @@ def test_ergo_gate_cards_match_the_matrix_rows():
             assert values["MODEL_ID"] == ERGO_MXFP4 and "CORE_VIEW" not in values
     for key in ("ADDR", "EXPERT_PORT"):
         assert len({entry["set"][key] for entry in entries.values()}) == len(entries)
-    base = {k: v for k, v in entries["ergo-mc-k8-compact-max"]["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")}
-    for view in ("original", "k6-compact", "fp8-compact"):
+    base = {k: v for k, v in entries["ergo-mc-k6-compact-max"]["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")}
+    for view in ("original", "k8-compact", "fp8-compact"):
         entry = entries[f"ergo-mc-{view}-max"]
-        assert entry["config"] == entries["ergo-mc-k8-compact-max"]["config"]
+        assert entry["config"] == entries["ergo-mc-k6-compact-max"]["config"]
         assert {k: v for k, v in entry["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")} == base
     rows = {row["checkpoint"]: row for row in published["cells"] if row["family"] == "ergo"}
     assert set(rows) == {ERGO_MXFP4, ERGO_MC}
-    cards = {(ERGO_MXFP4, "1rtx"): "ergo-mxfp4-min", (ERGO_MXFP4, "2rtx"): "ergo-mxfp4-max",
-             (ERGO_MC, "1rtx"): "ergo-mc-k8-compact-min", (ERGO_MC, "2rtx"): "ergo-mc-k8-compact-max"}
-    for (checkpoint, column), name in cards.items():
+    cards = {(ERGO_MXFP4, "1rtx"): ("ergo-mxfp4-min", "ergo-mxfp4-min"),
+             (ERGO_MXFP4, "2rtx"): ("ergo-mxfp4-max", "ergo-mxfp4-max"),
+             # 1rtx keeps the pre-v9 published K8 card until v9 rc1 runs the K6 gate card.
+             (ERGO_MC, "1rtx"): ("ergo-mc-k6-compact-min", "ergo-mc-k8-compact-min"),
+             (ERGO_MC, "2rtx"): ("ergo-mc-k6-compact-max", "ergo-mc-k6-compact-max")}
+    for (checkpoint, column), (gate_name, published_suffix) in cards.items():
         cell = rows[checkpoint][column]
-        assert cell["status"] == "current" and cell["report"].endswith(f"-{column}-6spark-{name}")
+        assert cell["status"] == "current" and cell["report"].endswith(f"-{column}-6spark-{published_suffix}")
         assert (ROOT / cell["report"] / "report.json").is_file()
-        assert len(entries[name]["gpus"]) == int(column[0])
+        assert len(entries[gate_name]["gpus"]) == int(column[0])
     study, = [study for study in published["mc_views"] if study["family"] == "ergo"]
     assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
     for view, report in study["views"].items():
@@ -1218,13 +1221,13 @@ def _ergo_mc_hub(tmp_path: Path, revision: str, files: tuple[str, ...]) -> Path:
 
 def test_config_family_reads_the_pinned_snapshot_for_the_selected_core_view(tmp_path: Path) -> None:
     pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
-    hf = _ergo_mc_hub(tmp_path, pinned, ("config.json", "config.k8.json"))
-    for overrides in ((), ("CORE_VIEW=original",), ("CORE_VIEW=k8-compact",)):
+    hf = _ergo_mc_hub(tmp_path, pinned, ("config.json", "config.k6.json", "config.k8.json"))
+    for overrides in ((), ("CORE_VIEW=original",), ("CORE_VIEW=k6-compact",), ("CORE_VIEW=k8-compact",)):
         result = _config_family(ERGO_MC_MIN, hf, *overrides)
         assert (result.returncode, result.stdout, result.stderr) == (0, "ergo\n", ""), overrides
     # A launch's --set MODEL_REVISION names the snapshot detection reads.
     other = "d" * 40
-    _ergo_mc_hub(tmp_path, other, ("config.k8.json",))
+    _ergo_mc_hub(tmp_path, other, ("config.k6.json",))
     shutil.rmtree(hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned)
     result = _config_family(ERGO_MC_MIN, hf, f"MODEL_REVISION={other}", "CONCURRENCY=4")
     assert (result.returncode, result.stdout) == (0, "ergo\n"), result.stderr
@@ -1276,12 +1279,12 @@ def test_config_family_matches_the_loader_on_an_explicit_empty_revision(tmp_path
 
 def test_config_family_refuses_a_missing_pinned_snapshot(tmp_path: Path) -> None:
     """#604: a pinned snapshot gone from the cache named no family but DeepSeek V4.1, and the
-    launch then refused CORE_VIEW=k8-compact for deepseek_v41."""
+    launch then refused CORE_VIEW=k6-compact for deepseek_v41."""
     pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
     other = "d3406adb" + "0" * 32
-    hf = _ergo_mc_hub(tmp_path, other, ("config.json", "config.k8.json"))
+    hf = _ergo_mc_hub(tmp_path, other, ("config.json", "config.k6.json"))
     expected = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned
-    for overrides in ((), ("CORE_VIEW=k8-compact",)):
+    for overrides in ((), ("CORE_VIEW=k6-compact",)):
         result = _config_family(ERGO_MC_MIN, hf, *overrides)
         assert result.returncode == 2 and result.stdout == "", result.stderr
         assert result.stderr == (
@@ -1295,8 +1298,8 @@ def test_config_family_refuses_a_snapshot_without_the_selected_view(tmp_path: Pa
     hf = _ergo_mc_hub(tmp_path, pinned, ("config.json",))
     result = _config_family(ERGO_MC_MIN, hf)
     assert result.returncode == 2 and result.stdout == "", result.stderr
-    missing = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k8.json"
-    assert f"{ERGO_MC}@{pinned} has no config.k8.json for CORE_VIEW=k8-compact (looked for {missing})" in result.stderr
+    missing = hf / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k6.json"
+    assert f"{ERGO_MC}@{pinned} has no config.k6.json for CORE_VIEW=k6-compact (looked for {missing})" in result.stderr
     assert f"nest hf download {ERGO_MC} --revision {pinned}" in result.stderr
     assert "deepseek_v41" not in result.stdout + result.stderr
     result = _config_family(ERGO_MC_MIN, hf, "CORE_VIEW=original")
@@ -1334,7 +1337,7 @@ def test_config_family_never_guesses_deepseek_v41(tmp_path: Path) -> None:
     # An unrecognized checkpoint names its own problem instead of falling back.
     pinned = keys(ERGO_MC_MIN)["MODEL_REVISION"]
     snapshot = _ergo_mc_hub(tmp_path / "unknown", pinned, ())
-    config = snapshot / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k8.json"
+    config = snapshot / "hub" / f"models--{ERGO_MC.replace('/', '--')}" / "snapshots" / pinned / "config.k6.json"
     config.write_text(json.dumps({"model_type": "not_a_family"}))
     result = _config_family(ERGO_MC_MIN, snapshot)
     assert result.returncode == 2 and result.stdout == "", result.stderr
@@ -1531,7 +1534,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
     expected = {
         "MODEL_ID": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
         "MODEL_REVISION": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
-        "CORE_VIEW": "k8-compact",
+        "CORE_VIEW": "k6-compact",
         "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
         "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
     }
@@ -1549,7 +1552,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
 
 @pytest.mark.parametrize("variant,model,revision,core_view", [
     ("mxfp4", "Amazon-FMR/Ergo", "746d7568105afa62f08e88f7632cef007897e1be", None),
-    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", "d3406adb334406347a1360670d5501c3f89fb84d", "k8-compact"),
+    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", "d3406adb334406347a1360670d5501c3f89fb84d", "k6-compact"),
 ])
 @pytest.mark.parametrize("profile,rtx", [("min", "1"), ("max", "2")])
 def test_ergo_qualification_configs_keep_auto_fit_defaults(variant, model, revision, core_view, profile, rtx):
@@ -1631,7 +1634,7 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8 current) + #719 (MUL1-K4, FITQ-K4, FITQ-K3 pending K8 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
+    # #658 (FP8 current) + #719/#855 (MUL1-K4, FITQ-K4, FITQ-K3 pending K6 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
     assert [row["checkpoint"] for row in rows] == [
@@ -2133,9 +2136,9 @@ def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     ("kimi-k31-exlr8-k1p5-max.config", KIMI_K31_EXLR8_K1P5,
      "84b2e312cd722750104c1730ec89d468ef56760b", "k1p5", "original", "2", "0,1", 6, "off"),
     ("kimi-k31-mc-exlr8-k1p5-min.config", KIMI_K31_MC_K1P5,
-     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k8-compact", "1", "0", 5, "auto"),
+     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k6-compact", "1", "0", 5, "auto"),
     ("kimi-k31-mc-exlr8-k1p5-max.config", KIMI_K31_MC_K1P5,
-     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k8-compact", "2", "0,1", 6, "auto"),
+     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k6-compact", "2", "0,1", 6, "auto"),
 ])
 def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
     name: str, model: str, revision: str, manifest: str | None, view: str,
@@ -2182,7 +2185,7 @@ def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
      "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC",
      "2d68fa3fd0121564a6088a4d7509b4aa888bc577"),
 ])
-def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(name: str, model_id: str, revision: str) -> None:
+def test_qwen4_moe_k6_1rtx_1spark_comparison_configs(name: str, model_id: str, revision: str) -> None:
     path = EXAMPLES / name
     text = path.read_text()
     assert name in QUALIFICATION
@@ -2193,7 +2196,7 @@ def test_qwen4_moe_k8_1rtx_1spark_comparison_configs(name: str, model_id: str, r
     expected = {
         "MODEL_ID": model_id,
         "MODEL_REVISION": revision,
-        "CORE_VIEW": "k8-compact",
+        "CORE_VIEW": "k6-compact",
         "SPECULATOR": "off",
         "GQA_KV_CACHE": "fp8",
         "DECODE_GRAPHS": "off",
