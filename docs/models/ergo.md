@@ -117,26 +117,32 @@ vocabulary head program), 1,048,576-token maximum context:
 
   | Section (generated rows) | `fp8` KL / top-1 / conf top-1 | `i8` KL / top-1 / conf top-1 | Paired `i8 − fp8` ΔKL (upper95) | Paired `i8` top-1 loss (McNemar p) |
   | --- | --- | --- | ---: | ---: |
-  | decode (11,000 rows, `bf16` replies) | 0.0630 / 93.97% / 95.86% | 0.0579 / 93.87% / 95.81% | −0.0050 (−0.0028) | +0.0010 (p = 0.67) |
+  | decode (11,000 rows, `bf16` replies) | 0.0630 / 93.97% / 95.86% (fail) | 0.0579 / 93.87% / 95.81% (fail) | −0.0050 (−0.0028) | +0.0010 (p = 0.67) |
   | prefill (10,695 rows, `i6+mean` replies) | 0.0603 / 94.12% / 95.82% (fail) | **0.0445 / 94.96% / 96.52% (pass)** | −0.0158 (−0.0109) | −0.0084 (p = 5.8e-5) |
 
   `i8` beats `fp8` on both paths beyond the 0.005 margin (`fp8` against `i8`
   fails paired non-inferiority on decode ΔKL +0.0050 / upper95 +0.0073 and
-  prefill ΔKL +0.0158 / upper95 +0.0212, top-1 loss +0.0084) and brings
-  Standard-v2 prefill inside every absolute bar (KL ≤ 0.05, top-1 ≥ 93%,
-  confident top-1 ≥ 96%, top-3 99.84%). Both arms pass `other_bytes = 0` at
-  `Ready` (`59,202` vs `59,889 MiB` RTX KV at `1,376,256` tokens). Under
-  `POOL_TOKENS=auto` (planner total capacity on 1 RTX + 6 Sparks), `i8` reduces
-  the pool by 1.18% with `dspark` (`1,461,056` → `1,443,776` on `k6-compact`;
-  `1,343,744` → `1,328,128`, −1.16% on `k8-compact`) and 1.52% without a
-  drafter (`2,066,304` → `2,034,944`). In the same run's speed smoke
+  prefill ΔKL +0.0158 / upper95 +0.0212, top-1 loss +0.0084): `i8` improves
+  decode KL without bringing decode inside the absolute bars (decode still
+  fails KL ≤ 0.05 and confident top-1 ≥ 96% in both arms: 0.0579 / 95.81% for
+  `i8` and 0.0630 / 95.86% for `fp8`), while bringing Standard-v2 prefill
+  inside every absolute bar (KL ≤ 0.05, top-1 ≥ 93%, confident top-1 ≥ 96%,
+  top-3 99.84%). Both arms pass `other_bytes = 0` at `Ready` (`59,202` vs
+  `59,889 MiB` RTX KV at `1,376,256` tokens). Under `POOL_TOKENS=auto`
+  (planner total capacity on 1 RTX + 6 Sparks), `i8` reduces the pool by 1.18%
+  with `dspark` (`1,461,056` → `1,443,776` on `k6-compact`; `1,343,744` →
+  `1,328,128`, −1.16% on `k8-compact`) and 1.52% without a drafter
+  (`2,066,304` → `2,034,944`). In the same run's speed smoke
   (`CUTEAFD_BENCH_NONCE_SEED=52112151`, identical prompt hashes, zero captures,
   zero thermal slowdown), cold 8K prefill (`8192`, clean windows in both arms:
   CPU PSI 3.6%/2.5%, `sw_power_cap` 3.0/2.0 s) is 2,304.3 → 2,267.4 tok/s
   (−1.6%, `8K w/tail` 2,176.8 → 2,131.5, −2.1%); decode C1/C8/C16 measured
   42.2/110.2/149.1 (`fp8`, C8/C16 contaminated at 31–33% CPU PSI) vs
   45.3/120.6/163.5 tok/s (`i8`, clean 0.1–3.3% PSI; output text differs across
-  KV formats, so decode tok/s is not strictly like-for-like).
+  KV formats, so decode tok/s is not strictly like-for-like). Only
+  `Ergo-EXL3-K4-MC` (`k6-compact`) on 1 RTX + 6 Sparks was measured here;
+  flipping the default to `i8` also applies to the vendor MXFP4 checkpoint and
+  2 RTX topologies, which were not measured in this run.
 - No media towers (`VISION=off`, `AUDIO=off`).
 
 ## Speculation
