@@ -280,7 +280,6 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     report.solver_placement = Some(placed);
     let working = SparkWorkingSet { rtx_layers: Vec::new(),
         spark_layers: admitted.spark_budget.layers[onboarded..].to_vec(), spark_ranks: ranks, prefill_lanes: LANES };
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
     // serve-muse's cutoff: the same overrides, the same widest verify step.
     let cutoff = match crate::families::muse_spark::replies::Cutoff::with_formats(opts.muse_partial_bf16_max_rows,
         crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS, opts.spark_reply_formats) {
@@ -298,7 +297,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed experts (intermediate slices)",
                 model.expert_formats.join("+"), resident, Basis::Exact)] };
         if let Err(error) = usize::try_from(slots).map_err(anyhow::Error::from)
-            .and_then(|slots| muse_spark_io(&mut device, &working, prefill, slots, rings, cutoff)) {
+            .and_then(|slots| muse_spark_io(&mut device, &working, prefill, slots, cutoff)) {
             report.refuse_placement(format!("Muse Spark rank {rank} I/O: {error:#}"), "Fix the Spark ring geometry.");
         }
         if let Err(error) = muse_owners(&mut device, &working, prefill.unit_rows, prefill.waves, opts.decode_rows) {
@@ -339,22 +338,12 @@ fn planned_code(input: &cuteafd_loader_plan::plan::PlanInput, opts: &cuteafd_loa
 /// partial-reply frame and in-flight depth, exactly as admission seals it.
 fn muse_spark_io(device: &mut DeviceLayout, working: &SparkWorkingSet,
     prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan, slots: usize,
-    rings: cuteafd_loader_placement::placement::SparkRingGeometry, cutoff: crate::families::muse_spark::replies::Cutoff)
+    cutoff: crate::families::muse_spark::replies::Cutoff)
     -> anyhow::Result<()> {
     let geometry = cuteafd_core::ExpertGeometry::MUSE_SPARK;
-    cuteafd_loader_plan::plan::layout::charge_spark_io(device, working, geometry, prefill.unit_rows as u32, false, rings, 0)?;
     let (endpoint, spark_rings) = crate::placement::families::muse_spark::spark_endpoint(prefill, cutoff, slots)?;
     let exact = working.rank_endpoints_io(device.index as usize, geometry, &[endpoint], spark_rings)?;
-    for item in &mut device.items {
-        match item.group.as_str() {
-            "expert intake" => item.bytes = exact.intake,
-            "host expert exchange" => item.bytes = exact.host_exchange,
-            "expert row indices" => item.bytes = exact.row_indices,
-            "rdma rings" => item.bytes = exact.mapped_rings,
-            "endpoint response prefixes" => item.bytes = exact.endpoint_staging,
-            _ => {},
-        }
-    }
+    cuteafd_loader_plan::plan::layout::charge_spark_transport(device, exact);
     Ok(())
 }
 

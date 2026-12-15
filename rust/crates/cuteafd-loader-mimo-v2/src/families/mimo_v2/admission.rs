@@ -604,10 +604,10 @@ pub fn future_host_workspaces(cfg: &MimoV2Config, rows: usize, waves: usize, ran
         let endpoints = spark_endpoints(rows, expert_input, capacity)?;
         let mut ring = 0usize;
         let mut prefix = 0usize;
+        let base = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
         for endpoint in endpoints {
             let (request, response) = endpoint.wire_bytes(geometry).context("MiMo host wire overflow")?;
-            let rings = SparkRings { max_frame_bytes: (64 << 20).max(request).max(response), depth: 8,
-                slot_bytes: 8 << 20, alignment: 4096 };
+            let rings = SparkRings { max_frame_bytes: (64 << 20).max(request).max(response), ..base };
             ring = ring.checked_add(endpoint.ring_bytes(geometry, rings).context("MiMo host rings overflow")?)
                 .context("MiMo host rings overflow")?;
             prefix = prefix.checked_add(endpoint.response_prefix_bytes().context("MiMo response prefix")?)

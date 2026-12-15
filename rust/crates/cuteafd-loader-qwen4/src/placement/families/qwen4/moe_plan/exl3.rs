@@ -348,13 +348,7 @@ impl Exl3Experts {
             ingress: cuteafd_core::SparkIngress::Bf16,
             partial_reply_bytes: None,
         };
-        let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
-        let core_rings = cuteafd_core::SparkRings {
-            max_frame_bytes: rings.max_frame_bytes,
-            depth: rings.depth,
-            slot_bytes: rings.slot_bytes,
-            alignment: rings.alignment,
-        };
+        let core_rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
         let probe_working = SparkWorkingSet {
             rtx_layers: Vec::new(),
             spark_layers: vec![0],

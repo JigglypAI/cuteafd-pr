@@ -136,8 +136,18 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let mut working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: Vec::new(),
         spark_layers: if spark_ranks > 0 { (0..model.spec().layers.len()).collect() } else { Vec::new() },
         spark_ranks, prefill_lanes: lanes };
-    let mut sparks = spark_devices(report, model, input, options, SPARK, &working,
-        spark_endpoints(model.spec().family, lanes), &mut waste, &mut notes);
+    let prefill = match u32::try_from(options.spark_capacity_rows) {
+        Ok(rows) => rows,
+        Err(error) => return unsupported_prefill(report, error.into()),
+    };
+    let decode = input.expert_catalog().ok()
+        .and_then(|catalog| cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog).ok())
+        .map_or(decode_rows as u32, |backend| backend.decode_handoff_rows(decode_rows as u32));
+    let ingress = if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
+        else { cuteafd_core::SparkIngress::Fp8K32 };
+    let links = SparkLinks::Split([decode, prefill].map(|capacity| cuteafd_core::SparkEndpoint {
+        capacity, ingress, ring_depth: None, partial_reply_bytes: None }));
+    let mut sparks = spark_devices(report, model, input, options, SPARK, &working, links, &mut waste, &mut notes);
     let mut pool_tokens = 0;
     let mut local_layers = 0;
     match core.and_then(|core| placement(report, input, options, &devices[..ranks], &sparks, shape.manifest.as_deref(),
@@ -227,7 +237,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if local_layers > 0 { notes.push(format!("{local_layers} routed backbone layers resident on RTX")); }
     report.prefill_transports = Some(u64::from(!working.spark_layers.is_empty()));
     // Reapply after admission has selected its executable suffix and lane count.
-    charge_spark_devices(report, model, input, options, SPARK, &working, spark_endpoints(model.spec().family, working.prefill_lanes),
+    charge_spark_devices(report, model, input, options, SPARK, &working, links,
         &mut sparks, &mut notes, |device| format!("{} I/O admission", device.name()));
     devices.extend(sparks);
     MemoryLayout { devices, pool_tokens, waste, notes }
@@ -680,7 +690,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         .map_or(decode_rows, |backend| u64::from(backend.decode_handoff_rows(decode_rows as u32)));
     let (decode_link, prefill_link) = production_links_rows(&cfg, spark_ranks, prefill, spark_decode_rows,
         if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
-        cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
+        spark_rings_for_ranks(spark_ranks)?,
         options.spark_reply_formats)?;
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
     let budgets = production_budgets(&options.rtx_bytes[..gpus].iter().map(|&n| (n, n)).collect::<Vec<_>>(),
@@ -847,7 +857,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
         activation: cuteafd_core::ExpertActivation::SiluUnclamped };
     let rings = cuteafd_core::SparkRings { max_frame_bytes: geometry.native_frame_budget(
         u32::try_from(rows.max(decode_rows))?).context("EXLR8 native frame geometry")?,
-        depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
+        ..spark_rings_for_ranks(spark_ranks)? };
     let spark_decode_rows = u64::from(
         cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exlr8.decode_handoff_rows(decode_rows as u32),
     );

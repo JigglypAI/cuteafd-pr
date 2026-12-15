@@ -1,6 +1,7 @@
 //! Offline calibration for #1178's TP6 allocation budget, not a live inventory.
 //! Other worlds and wider exports retain the conservative package bound.
 use anyhow::{Context, Result};
+use cuteafd_loader_placement::placement::SparkWorkerReserve;
 use cuteafd_core::{OwnerBytes, OwnerExtent, SparkExecutions};
 
 fn calibrated(world: usize, executions: &SparkExecutions) -> bool {
@@ -30,20 +31,19 @@ pub fn owner_bytes(world: usize, extent: OwnerExtent) -> Result<OwnerBytes> {
 }
 
 /// Exact owners plus fixed startup reserve; the inventory adds arena-size growth.
-pub fn reserve_bytes(world: usize, waves: u64, unit_rows: u64) -> Result<u64> {
+pub fn reserve_bytes(world: usize, waves: u64, unit_rows: u64) -> Result<SparkWorkerReserve> {
     reserve_bytes_for_rows(world, waves, unit_rows, 64)
 }
 
-pub fn reserve_bytes_for_rows(world: usize, waves: u64, unit_rows: u64, decode_rows: u64) -> Result<u64> {
+pub fn reserve_bytes_for_rows(world: usize, waves: u64, unit_rows: u64, decode_rows: u64) -> Result<SparkWorkerReserve> {
     let executions = super::spark_executions_for_rows(waves, unit_rows, decode_rows)?;
     let runtime = cuteafd_core::memory_layout::spark_runtime_bytes(Some((
         cuteafd_core::ExpertGeometry::KIMI_K3, world, executions.compiled_capacity())), 0)
         .context("Kimi Spark runtime reserve overflow")?;
-    executions.workspace_bytes(|extent| {
+    let workspace = executions.workspace_bytes(|extent| {
         if calibrated(world, &executions) { owner_bytes(world, extent) } else { super::spark_owner_bytes_for_world(world, extent) }
-    })?
-        .and_then(|bytes| bytes.total()).and_then(|bytes| bytes.checked_add(runtime))
-        .context("Kimi calibrated Spark reserve overflow")
+    })?.context("Kimi calibrated Spark workspace overflow")?;
+    Ok(SparkWorkerReserve { workspace, runtime })
 }
 
 /// Use the same calibration in pre-placement admission and the published ledger.
@@ -75,7 +75,7 @@ mod tests {
         let retained = executions.workspace_bytes(|extent| owner_bytes(6, extent))?.unwrap();
         assert_eq!(retained.device_bytes, 253_473_888 + tp6_waves.0);
         assert_eq!(retained.pinned_bytes, 401_408 + 3 * tp6_waves.1);
-        assert_eq!(reserve_bytes(6, 3, 1024)?, retained.total().unwrap()
+        assert_eq!(reserve_bytes(6, 3, 1024)?.total()?, retained.total().unwrap()
             + cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES + 4096);
         for world in [1, 2, 3, 4, 5, 7, 8] {
             let expected = super::super::spark_reserve_bytes(3, 1024)?
@@ -84,12 +84,12 @@ mod tests {
                         let (dev, pin) = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, w, prefill).unwrap();
                         dev + 3 * pin
                     });
-            assert_eq!(reserve_bytes(world, 3, 1024)?, expected, "TP{world}");
+            assert_eq!(reserve_bytes(world, 3, 1024)?.total()?, expected, "TP{world}");
         }
         let wide_exec = super::super::spark_executions(3, 2752)?;
         let wide_waves = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, 512,
             wide_exec.owners().last().unwrap()).unwrap();
-        assert_eq!(reserve_bytes(6, 3, 2752)?,
+        assert_eq!(reserve_bytes(6, 3, 2752)?.total()?,
             super::super::spark_reserve_bytes(3, 2752)? + wide_waves.0 + 3 * wide_waves.1);
         Ok(())
     }
@@ -105,7 +105,7 @@ mod tests {
             charge(&mut device, 6, &executions)?;
             assert_eq!(device.items.iter().map(|item| item.bytes).sum::<u64>(), (64 << 30)
                 + cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(64 << 30)
-                + reserve_bytes(6, 3, 1024)?);
+                + reserve_bytes(6, 3, 1024)?.total()?);
         }
         // Other worlds keep their original residual and owner accounting.
         let mut device = DeviceLayout { items: vec![Item::new(Category::Workspace,
@@ -114,7 +114,7 @@ mod tests {
         charge(&mut device, 5, &executions)?;
         assert_eq!(device.items.iter().map(|item| item.bytes).sum::<u64>(), (64 << 30)
             + cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(64 << 30)
-            + reserve_bytes(5, 3, 1024)?);
+            + reserve_bytes(5, 3, 1024)?.total()?);
         Ok(())
     }
 }

@@ -2519,12 +2519,10 @@ pub(super) mod tests {
         rtx.layers = Onboard::Auto;
         let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: (1..93).collect(),
             spark_ranks: 6, prefill_lanes: 1 };
-        let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
         let spark = SparkBudgetInventory::exl3(&catalog, &working,
             &[cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit as u32,
                 ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
-            cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-                slot_bytes: rings.slot_bytes, alignment: rings.alignment }, spark_bytes,
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, spark_bytes,
             cuteafd_loader_kimi_k3::families::kimi_k3::spark::reserve_bytes(6, waves as u64, unit as u64)?)?;
         let arch = ArchContext::for_device("sm_120", capacity);
         let programs = ProgramSet::from_manifest(&manifest, &["kimik3"]);
@@ -2717,11 +2715,9 @@ pub(super) mod tests {
             rtx.layers = Onboard::Auto;
             let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: (1..93).collect(),
                 spark_ranks: 6, prefill_lanes: 1 };
-            let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(1);
             let spark = SparkBudgetInventory::exl3(&catalog, &working,
                 &[cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit as u32, ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
-                cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-                    slot_bytes: rings.slot_bytes, alignment: rings.alignment }, spark_bytes,
+                cuteafd_loader_plan::plan::layout::configured_spark_rings()?, spark_bytes,
                 cuteafd_loader_kimi_k3::families::kimi_k3::spark::reserve_bytes(6, waves as u64, unit as u64)?)?;
             let programs = ProgramSet::from_manifest(&manifest, &["kimik3"]);
             let arch = ArchContext::for_device("sm_120", capacity);

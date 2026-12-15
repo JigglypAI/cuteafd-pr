@@ -372,12 +372,10 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         if ranks == 0 { return Err(kimi::LOCAL_ONLY_REFUSAL.into()); }
         let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: cfg.dense.iter().enumerate()
             .filter_map(|(layer, dense)| (!dense).then_some(layer)).collect(), spark_ranks: ranks, prefill_lanes: LANES };
-        let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
+        let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
         let endpoints = [cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit as u32,
             ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }];
         let budget = opts.spark_capacities(ranks).into_iter().max().unwrap_or(0);
-        let rings = cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-            slot_bytes: rings.slot_bytes, alignment: rings.alignment };
         if let Some((_, programs)) = &pmul_programs {
             let mut spark = pmul::spark_budget(catalog, programs, &working, &endpoints, rings, budget,
                 admitted.unit_rows, admitted.waves, decode_rows as u64)?;
@@ -385,7 +383,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             let costs = pmul::rtx_costs(catalog, cfg.layers, gpus)?.into_iter().map(|pair| {
                 [pair[0], pair.get(1).copied().unwrap_or_default()]
             }).collect();
-            return Ok((spark, costs));
+            return Ok((spark, costs, rings));
         }
         let mut spark = SparkBudgetInventory::exl3(catalog, &working, &endpoints, rings, budget,
             crate::families::kimi_k3::spark::reserve_bytes_for_rows(ranks, admitted.waves, admitted.unit_rows, decode_rows as u64)?)?;
@@ -397,9 +395,9 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                 costs[layer][rank].resident = manifest.resident_arena_bytes(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), gpus, rank, false)?;
             }
         }
-        Ok((spark, costs))
+        Ok((spark, costs, rings))
     })();
-    let (spark_budget, costs) = match inventory {
+    let (spark_budget, costs, rings) = match inventory {
         Ok(value) => value,
         Err(error) => {
             report.refuse_placement(format!("Kimi header inventory refused: {error:#}"), "Provide complete checkpoint headers for the selected routed expert format.");
@@ -654,10 +652,8 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     if cfg.attention.iter().any(|kind| *kind != crate::families::kimi_k3::config::KimiAttention::Mla) {
         kinds.push(AttentionClass::Kda);
     }
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
     let links = match kimi::production_links(head_rank as u8, ranks, LANES, prefill,
-        cuteafd_core::SparkRings { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
-            slot_bytes: rings.slot_bytes, alignment: rings.alignment }, opts.spark_reply_formats) {
+        rings, opts.spark_reply_formats) {
         Ok(links) => links,
         Err(error) => { report.refuse_placement(format!("Kimi transport owners refused: {error}"),
             "Supply supported Spark endpoint geometry."); return memory; }
@@ -850,7 +846,6 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             report.pmul_artifact_bytes.insert(spark.role().name(), spark.artifact_bytes(admitted.waves > 1));
         }
     }
-    let rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
     for rank in 0..ranks {
         let resident = spark_budget.resident[rank][onboarded..].iter().sum::<u64>();
         let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: opts.spark_capacity(rank), worker_budget_bytes: opts.spark_capacity(rank),
@@ -866,8 +861,11 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             device.items.push(Item::new(Category::Experts, "PMUL1x Spark carveout backing tail",
                 "2 MiB physical mapping", load.arena_padding, Basis::Exact));
         }
-        if let Err(error) = cuteafd_loader_plan::plan::layout::charge_spark_io(&mut device, &working, cuteafd_core::ExpertGeometry::KIMI_K3,
-            unit as u32, false, rings, 0) {
+        let rings = cuteafd_loader_plan::plan::layout::worker_rings(rings, LANES as usize);
+        // EXL3 and PMUL both include the intake planes in their execution owners.
+        let io = working.rank_io(rank, cuteafd_core::ExpertGeometry::KIMI_K3, unit as u32, false, rings)
+            .map(|io| cuteafd_loader_plan::plan::layout::charge_spark_transport(&mut device, io));
+        if let Err(error) = io {
             report.refuse_placement(format!("Kimi K3 Spark rank {rank} I/O: {error}"), "Fix the Spark ring geometry.");
         }
         let owners = if pmul && !working.spark_layers.is_empty() {

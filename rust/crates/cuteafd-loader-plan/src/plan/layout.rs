@@ -583,30 +583,16 @@ pub fn spark_slot_bytes(family: &str, unit_rows: u64) -> u64 {
     at_4096.saturating_mul(unit_rows.max(4096)).div_ceil(4096)
 }
 
-/// The selected ring geometry for `endpoints` coordinator endpoints per rank.
+pub use cuteafd_loader_placement::serving_capacity::{configured_spark_rings, spark_rings_for_ranks};
+
+/// The default ring geometry for `endpoints` coordinator endpoints per rank.
 pub fn spark_ring_geometry(endpoints: usize) -> cuteafd_loader_placement::placement::SparkRingGeometry {
-    cuteafd_loader_placement::placement::SparkRingGeometry { max_frame_bytes: 64 << 20, depth: 8,
-        slot_bytes: 8 << 20, alignment: 4096, endpoints }
+    worker_rings(cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS, endpoints)
 }
 
-/// Verbs host ring overrides shared by offline placement and worker admission.
-/// Callers with a different frame budget or transport alignment supply those separately.
-pub fn configured_spark_rings() -> anyhow::Result<cuteafd_core::SparkRings> {
-    use anyhow::Context as _;
-    let defaults = spark_ring_geometry(1);
-    let configured = |name: &str, default| -> anyhow::Result<usize> {
-        match std::env::var(name) {
-            Ok(value) => value.parse().with_context(|| format!("invalid {name}")),
-            Err(std::env::VarError::NotPresent) => Ok(default),
-            Err(error) => Err(error).with_context(|| format!("invalid {name}")),
-        }
-    };
-    Ok(cuteafd_core::SparkRings {
-        max_frame_bytes: defaults.max_frame_bytes,
-        depth: configured("CUTEAFD_VERBS_HOST_RING_DEPTH", defaults.depth)?,
-        slot_bytes: configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", defaults.slot_bytes)?,
-        alignment: defaults.alignment,
-    })
+pub fn worker_rings(rings: cuteafd_core::SparkRings, endpoints: usize) -> cuteafd_loader_placement::placement::SparkRingGeometry {
+    cuteafd_loader_placement::placement::SparkRingGeometry { max_frame_bytes: rings.max_frame_bytes, depth: rings.depth,
+        slot_bytes: rings.slot_bytes, alignment: rings.alignment, endpoints }
 }
 
 /// Split the old combined wave allowance into its non-I/O residual and the
@@ -619,24 +605,53 @@ pub fn charge_spark_io(device: &mut DeviceLayout, working: &cuteafd_loader_place
     let rank = device.index as usize;
     let io = working.rank_io(rank, geometry, capacity, bf16, rings)?;
     let legacy = working.rank_io(rank, geometry, capacity, false, rings)?;
+    charge_spark_owners(device, bf16, io, legacy, wave_allowance)
+}
+
+/// Split links may have different widths or fixed depths. Sum their ring and
+/// prefix owners while sharing the largest intake across the worker's links.
+pub fn charge_spark_links(device: &mut DeviceLayout, working: &cuteafd_loader_placement::placement::SparkWorkingSet,
+    geometry: cuteafd_core::ExpertGeometry, capacity: u32, endpoints: &[cuteafd_core::SparkEndpoint],
+    rings: cuteafd_core::SparkRings, wave_allowance: u64) -> Result<(), cuteafd_loader_placement::placement::PlacementError> {
+    let io = working.rank_endpoints_io(device.index as usize, geometry, endpoints, rings)?;
+    let bf16 = endpoints.last().is_some_and(|e| e.ingress == cuteafd_core::SparkIngress::Bf16);
+    let legacy = working.rank_io(device.index as usize, geometry, capacity, false, worker_rings(rings, 1))?;
+    charge_spark_owners(device, bf16, io, legacy, wave_allowance)
+}
+
+fn charge_spark_owners(device: &mut DeviceLayout,
+    bf16: bool, io: cuteafd_loader_placement::placement::SparkIoBytes, legacy: cuteafd_loader_placement::placement::SparkIoBytes, wave_allowance: u64)
+    -> Result<(), cuteafd_loader_placement::placement::PlacementError> {
     let legacy_io = legacy.intake.checked_add(legacy.host_exchange)
         .and_then(|bytes| bytes.checked_add(legacy.row_indices))
         .ok_or(cuteafd_loader_placement::placement::PlacementError::Overflow("Spark legacy I/O"))?;
+    record_spark_io(device, io, Some((bf16, wave_allowance.saturating_sub(legacy_io))));
+    Ok(())
+}
+
+/// A typed execution census already owns intake. Only a legacy wave
+/// allowance needs the explicit intake and the non-I/O residual.
+pub fn charge_spark_transport(device: &mut DeviceLayout, io: cuteafd_loader_placement::placement::SparkIoBytes) {
+    record_spark_io(device, io, None);
+}
+
+fn record_spark_io(device: &mut DeviceLayout, io: cuteafd_loader_placement::placement::SparkIoBytes, legacy: Option<(bool, u64)>) {
     device.items.retain(|item| !matches!(item.group.as_str(), "expert waves" | "expert intake"
         | "host expert exchange" | "expert row indices" | "endpoint response prefixes" | "rdma rings")
         && item.group != cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_GROUP);
-    if working.selected_ranks().contains(&rank) {
+    if io != cuteafd_loader_placement::placement::SparkIoBytes::default() {
         device.items.push(cuteafd_core::memory_layout::spark_worker_process_resident_item());
-        device.items.push(Item::new(Category::Workspace, "expert waves", "non-I/O residual",
-            wave_allowance.saturating_sub(legacy_io), Basis::Calibrated));
-        device.items.push(Item::new(Category::Workspace, "expert intake", if bf16 { "BF16" } else { "FP8 K32" },
-            io.intake, Basis::Formula));
+        if let Some((bf16, residual)) = legacy {
+            device.items.push(Item::new(Category::Workspace, "expert waves", "non-I/O residual",
+                residual, Basis::Calibrated));
+            device.items.push(Item::new(Category::Workspace, "expert intake", if bf16 { "BF16" } else { "FP8 K32" },
+                io.intake, Basis::Formula));
+        }
         device.items.push(Item::new(Category::Workspace, "host expert exchange", "", io.host_exchange, Basis::Formula));
         device.items.push(Item::new(Category::Workspace, "expert row indices", "", io.row_indices, Basis::Formula));
         device.items.push(Item::new(Category::Transport, "endpoint response prefixes", "", io.endpoint_staging, Basis::Formula));
         device.items.push(Item::new(Category::Transport, "rdma rings", "", io.mapped_rings, Basis::Formula));
     }
-    Ok(())
 }
 
 /// The planner's typed Spark owners for `family` on this checkpoint: the
@@ -669,6 +684,13 @@ pub fn planned_spark_executions_for_world(family: &str, backend: super::spark_ex
             (options.decode_rows != super::decode_rows::DEFAULT_DECODE_ROWS).then_some(options.decode_rows)
         })
         .or_else(|| super::spark_executions::policy(family).ok().and_then(|p| p.spark_decode.map(|d| d.rows)));
+    // FlashNext binds one shared link. Its prefill execution owner is
+    // selected at the same width as the coordinator's request slot.
+    let (unit, decode_rows) = if family == "qwen4" {
+        let rows = super::spark_executions::flash_program_decode_rows(
+            u64::from(decode_rows.unwrap_or(options.decode_rows))) as u32;
+        (unit.max(u64::from(rows)), Some(rows))
+    } else { (unit, decode_rows) };
     if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {
         anyhow::ensure!(family == "kimi_k3", "PMUL1x Spark execution requires Kimi");
         anyhow::ensure!(options.decode_lanes == 1, "Kimi PMUL1x Spark execution requires one decode lane");
@@ -1332,11 +1354,22 @@ pub fn spark_geometry(model: &dyn super::FamilyModel) -> Option<cuteafd_core::Ex
     ))
 }
 
+/// Worker links with uniform capacity or independently selected decode and prefill shapes.
+#[derive(Clone, Copy)]
+pub enum SparkLinks {
+    Uniform(usize),
+    Split([cuteafd_core::SparkEndpoint; 2]),
+}
+
+impl From<usize> for SparkLinks {
+    fn from(count: usize) -> Self { Self::Uniform(count) }
+}
+
 /// The Spark ranks of `report.placement`: host footprint, routed slices and
 /// worker runtime, then the selected rank I/O for `working`.
 #[allow(clippy::too_many_arguments)]
 pub fn spark_devices(report: &mut PlanReport, model: &dyn super::FamilyModel, input: &super::PlanInput,
-    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: usize,
+    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: impl Into<SparkLinks> + Copy,
     waste: &mut Vec<Waste>, notes: &mut Vec<String>) -> Vec<DeviceLayout> {
     let ExpertPlacement::Sparks { ranks } = report.placement else { return Vec::new() };
     let routed: u64 = report.components.iter().filter(|c| c.owner == Owner::SparkSliced
@@ -1371,7 +1404,7 @@ pub fn ensure_tower_spark(devices: &mut Vec<DeviceLayout>, rank: usize, options:
 /// admission has selected its Spark layers and lanes.
 #[allow(clippy::too_many_arguments)]
 pub fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::FamilyModel, input: &super::PlanInput,
-    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: usize,
+    options: &LayoutOptions, charges: SparkCharges, working: &cuteafd_loader_placement::placement::SparkWorkingSet, endpoints: impl Into<SparkLinks> + Copy,
     devices: &mut [DeviceLayout], notes: &mut Vec<String>, what: impl Fn(&DeviceLayout) -> String) {
     let checkpoint = input.checkpoint();
     for device in devices {
@@ -1389,12 +1422,37 @@ pub fn charge_spark_devices(report: &mut PlanReport, model: &dyn super::FamilyMo
                 notes.push(format!("{} native resident admission: {error:#}", what(device)));
             }
         }
-        let io = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))
-            .and_then(|geometry| u32::try_from(options.spark_capacity_rows)
-                .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Overflow("Spark capacity"))
-                .and_then(|capacity| charge_spark_io(device, working, geometry, capacity,
-                    checkpoint.spark_input_is_bf16(), spark_ring_geometry(endpoints),
-                    charges.wave_bytes * options.spark_capacity_rows / 4096)));
+        let io = match endpoints.into() {
+            SparkLinks::Split(links) => {
+                (|| -> anyhow::Result<()> {
+                    let geometry = spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))?;
+                    charge_spark_links(device, working, geometry, links[1].capacity, &links,
+                        configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
+                    Ok(())
+                })()
+            }
+            SparkLinks::Uniform(_) if report.family.as_deref() == Some("qwen4") => {
+                (|| -> anyhow::Result<()> {
+                    use anyhow::Context as _;
+                    let unit = u32::try_from(options.spark_capacity_rows).context("Qwen Spark prefill capacity")?;
+                    let endpoint = cuteafd_core::SparkEndpoint {
+                        capacity: unit.max(options.decode_rows), ring_depth: None,
+                        ingress: if checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
+                            else { cuteafd_core::SparkIngress::Fp8K32 }, partial_reply_bytes: None };
+                    charge_spark_links(device, working, cuteafd_core::ExpertGeometry::QWEN4, unit, &[endpoint],
+                        configured_spark_rings()?, charges.wave_bytes * options.spark_capacity_rows / 4096)?;
+                    Ok(())
+                })()
+            }
+            SparkLinks::Uniform(endpoints) => {
+                spark_geometry(model).ok_or(cuteafd_loader_placement::placement::PlacementError::Inventory("Spark experts need routed geometry"))
+                    .and_then(|geometry| u32::try_from(options.spark_capacity_rows)
+                        .map_err(|_| cuteafd_loader_placement::placement::PlacementError::Overflow("Spark capacity"))
+                        .and_then(|capacity| charge_spark_io(device, working, geometry, capacity,
+                            checkpoint.spark_input_is_bf16(), spark_ring_geometry(endpoints),
+                            charges.wave_bytes * options.spark_capacity_rows / 4096))).map_err(anyhow::Error::from)
+            }
+        };
         if let Err(error) = io {
             report.placement_supported = false;
             notes.push(format!("{}: {error}", what(device)));
@@ -1851,7 +1909,8 @@ pub fn spark_host_transport(report: &PlanReport, options: &LayoutOptions, input:
     let endpoints = if family == "deepseek_v41" { v41_spark_endpoints(options.decode_lanes) }
         else { spark_endpoints(family, lanes) };
     cuteafd_loader_placement::serving_capacity::spark_host_transport(geometry, endpoints, report.spark_ranks,
-        native, native || family == "qwen4", !native && checkpoint.spark_input_is_bf16(), unit_rows, intake_rows,
+        native, if family == "qwen4" { !native && checkpoint.spark_input_is_bf16() } else { native },
+        !native && checkpoint.spark_input_is_bf16(), unit_rows, intake_rows,
         options.prefill_waves, v4_decode)
 }
 

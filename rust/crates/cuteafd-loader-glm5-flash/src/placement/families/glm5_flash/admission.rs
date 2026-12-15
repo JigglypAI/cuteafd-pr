@@ -269,8 +269,8 @@ impl ProcessOwners {
             ranks: i.spark_ranks, geometry, endpoint: cuteafd_core::SparkEndpoint {
                 capacity: u32::try_from(i.prefill_rows.max(i.decode_rows)).map_err(|_| p::Refusal::Overflow("Flash wire rows"))?,
                 ingress: if bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
-                ring_depth: None, partial_reply_bytes: None }, rings: cuteafd_core::SparkRings {
-                    max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } },
+                ring_depth: None, partial_reply_bytes: None }, rings: cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(i.spark_ranks)
+                    .map_err(|error| p::Refusal::InvalidFact(error.to_string()))? },
             i.prefill_lanes as usize, true, true, SparkIntakeCandidates::Probed,
             i.spark_reply_format, p::Lifetime::TARGET)?);
         Ok(())
@@ -1198,6 +1198,53 @@ mod tests {
         process
     }
     use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
+
+    #[test]
+    fn flash_coordinator_link_honors_ring_overrides() -> anyhow::Result<()> {
+        // Isolate process-wide verbs overrides from unrelated parallel planner tests.
+        const CHILD: &str = "CUTEAFD_TEST_FLASH_LINK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for (depth, slot) in [("8", "16777216"), ("2", "4097"), ("9", "4097"), ("2", "bad")] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["flash_coordinator_link_honors_ring_overrides", "--nocapture"])
+                    .env(CHILD, "1").env("CUTEAFD_VERBS_HOST_RING_DEPTH", depth)
+                    .env("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", slot).output()?;
+                assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{depth}/{slot}: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            return Ok(());
+        }
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4))?;
+        let mut input = crate::placement::families::glm5_flash::tests::inputs(&cfg, 1, 96 << 30);
+        let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+        input.spark_ranks = 0;
+        process.spark_link(&input, false)?;
+        assert!(process.links.is_empty());
+        input.spark_ranks = 1;
+        let depth = std::env::var("CUTEAFD_VERBS_HOST_RING_DEPTH")?.parse::<u64>()?;
+        let slot = std::env::var("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES")?;
+        if depth == 9 || slot == "bad" {
+            let error = process.spark_link(&input, false).unwrap_err();
+            let key = if depth == 9 { "CUTEAFD_VERBS_HOST_RING_DEPTH" } else { "CUTEAFD_VERBS_HOST_RING_SLOT_BYTES" };
+            assert!(error.to_string().contains(key), "{error}");
+            assert!(process.links.is_empty());
+            return Ok(());
+        }
+        let slot = slot.parse::<u64>()?;
+        for (prefill, decode, rows) in [(64, 64, 64u64), (64, 128, 128), (2752, 128, 2752)] {
+            input.prefill_rows = prefill;
+            input.decode_rows = decode;
+            process.spark_link(&input, false)?;
+            let link = process.links.pop().unwrap().geometry().endpoints;
+            assert_eq!(u64::from(link.endpoint.capacity), rows);
+            let owners = link.allocations("test", p::Lifetime::TARGET)?;
+            let span = |wire: u64| wire.max(slot).next_multiple_of(4096) * depth;
+            let request = (96 + rows * (40 + 12 * 8)).next_multiple_of(16) + rows * (4096 + 4096 / 32);
+            let reply = 96 + rows * (4 + 2 * 4096);
+            assert_eq!(owners.iter().map(|owner| owner.bytes).collect::<Vec<_>>(), [span(request), span(reply)]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn trellis_staging_is_target_only_and_rank_local() -> anyhow::Result<()> {

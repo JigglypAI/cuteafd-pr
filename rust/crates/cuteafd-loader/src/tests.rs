@@ -1021,3 +1021,93 @@ fn glm53_official_config() {
     assert_eq!((cfg.layers, cfg.hidden, cfg.first_moe_layer, cfg.topk, full), (78, 6144, 3, 8, 21));
     assert_eq!(cfg.rope_theta, 8.0e6);
 }
+
+/// Exercise the width-keyed Spark workspace census in the actual family planner.
+/// Run separately per family because the routed geometry is process-global.
+#[test]
+#[ignore = "installed GLM 5.3, GLM Flash or FlashNext checkpoint and deployment programs"]
+fn installed_spark_census_plan() -> anyhow::Result<()> {
+    use crate::plan::testing::BudgetedPlanInput;
+    use cuteafd_core::{memory_layout::DeviceKind, ExpertGeometry};
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership,
+        ExpertPlacement, MediaMode, PlanOptions};
+    use cuteafd_loader_placement::placement::OnboardSetting;
+
+    let family = std::env::var("CUTEAFD_TEST_RING_FAMILY")?;
+    // Independent m80 decode and m4096 prefill scratch from the package census.
+    // TP6 alternates widths 384 and 256. Both groups retain I/O on each rank
+    // but share the scratch arena for the wider package. TP4 uses width 512
+    // and FlashNext TP1 uses width 640 with BF16 ingress.
+    let (geometry, snapshot, world, decode_scratch, prefill_scratch, io_row, staging_row) = match family.as_str() {
+        "glm5" => (ExpertGeometry::GLM5,
+            "models--zai-org--GLM-5.3/snapshots/aca966e4e02791568aa6a4ced368624b3d897f42",
+            6, 9_349_120u64, 478_416_896u64, 2 * 18_688u64, 128u64),
+        "glm5_flash" => (ExpertGeometry::GLM5_FLASH,
+            "models--zai-org--GLM-5.3-Flash/snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
+            4, 7_219_200, 369_364_992, 12_480, 64),
+        "qwen4" => (ExpertGeometry::QWEN4,
+            "models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/2061e0b0c5d92bdf7c8fbd4241bbc2af239d7e2d",
+            1, 123_691_008, 401_745_920, 10_320, 80),
+        _ => anyhow::bail!("unknown census family {family}"),
+    };
+    let hub = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
+    let input = BudgetedPlanInput::open(&hub.join(snapshot))?;
+    assert_eq!(input.expert_catalog()?.routed_experts().geometry()?, geometry);
+    assert_eq!(input.checkpoint().spark_input_is_bf16(), family == "qwen4");
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run one family at a time"))?;
+    for unit in [2752, 4096] {
+        let report = input.plan(&PlanOptions {
+            placement: ExpertPlacement::from_spark_ranks(world), decode_rows: Some(64),
+            vision: MediaMode::Off, audio: MediaMode::Off, draft_ownership: Some(DraftOwnership::None),
+            layout: Some(LayoutOptions {
+                workspace_manifest: Some(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?.into()),
+                glmf_drafter_disabled: true, glm5_drafter_disabled: true,
+                onboard: Some(OnboardSetting::Layers(0)), physical_sms: Some(188),
+                rtx_bytes: vec![96 << 30], spark_rank_bytes: vec![110 << 30; world],
+                pool_tokens: Some(262_144), context_tokens: 262_144,
+                concurrency: if family == "qwen4" { 32 } else { 16 },
+                host_cache_bytes: Some(0), decode_rows: 64, spark_capacity_rows: unit,
+                prefill_unit_rows: Some(unit), prefill_rows: unit, prefill_waves: 1,
+                prefill_lanes: 1, decode_lanes: 1, ..Default::default()
+            }), ..Default::default()
+        })?;
+        assert_eq!((report.prefill_unit_rows, report.decode_rows), (Some(unit), 64));
+        // The GLM 5.3 FP8 weights still exceed this budget on ranks 0–3.
+        assert_eq!(report.wip_launchable(), family != "glm5", "{:?}", report.hints);
+        let layout = report.memory_layout.expect("installed census plan");
+        let devices = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect::<Vec<_>>();
+        assert_eq!(devices.len(), world);
+        for rank in 0..world {
+            let device = devices.iter().find(|d| d.index as usize == rank).expect("missing Spark rank");
+            let owner = |group: &str| {
+                let mut items = device.items.iter().filter(|i| i.group == group);
+                let bytes = items.next().unwrap_or_else(|| panic!("missing {group}")).bytes;
+                assert!(bytes > 0 && items.next().is_none(), "{family} rank {rank} {group}");
+                bytes
+            };
+            if family == "glm5" {
+                let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
+                let span = |wire: u64| wire.max(rings.slot_bytes as u64).min(64 << 20).next_multiple_of(4096) * rings.depth as u64;
+                let expected = [64, unit].into_iter().map(|rows| {
+                    let request = (96u64 + rows * (40 + 12 * 8)).next_multiple_of(16) + rows * (6144 + 192);
+                    let reply = 96 + rows * (4 + 2 * 6144);
+                    span(request) + span(reply)
+                }).sum::<u64>();
+                assert_eq!(owner("rdma rings"), expected);
+            }
+            assert!(device.items.iter().all(|i| i.group != "expert intake"));
+            // Wave residency offsets only the prefill owner, never decode.
+            let waves = owner("expert waves");
+            let owners = owner("execution owners");
+            let staging = owner("execution staging");
+            let decode = decode_scratch + 64 * io_row;
+            let prefill = prefill_scratch + unit * io_row;
+            assert_eq!(owners, decode + prefill.saturating_sub(waves), "{family} rank {rank} unit {unit}");
+            assert_eq!(staging, (unit + 64) * staging_row);
+            assert_eq!(device.free_bytes() < 0, family == "glm5" && rank < 4);
+            println!("CENSUS {family} unit={unit} rank={rank} intake=0 owners={owners} waves={waves} \
+                staging={staging} used={} free={}", device.used_bytes(), device.free_bytes());
+        }
+    }
+    Ok(())
+}

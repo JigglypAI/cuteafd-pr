@@ -423,7 +423,7 @@ pub fn spark_host_transport(geometry: cuteafd_core::ExpertGeometry, endpoints: u
     let endpoint = SparkEndpoint { ring_depth: None, capacity: u32::try_from(unit_rows)?, ingress, partial_reply_bytes: None };
     let (request, response) = endpoint.wire_bytes(geometry).context("host wire size overflow")?;
     let rings = SparkRings { max_frame_bytes: (64 << 20).max(request).max(response),
-        depth: 8, slot_bytes: 8 << 20, alignment: 4096 };
+        ..spark_rings_for_ranks(ranks)? };
     let bytes = (endpoint.ring_bytes(geometry, rings).context("host ring geometry overflow")? as u64)
         .checked_mul(endpoints as u64).and_then(|n| n.checked_mul(ranks as u64))
         .context("coordinator host rings overflow")?;
@@ -447,3 +447,33 @@ pub fn spark_host_transport(geometry: cuteafd_core::ExpertGeometry, endpoints: u
 
 /// Shared 4 MiB cuBLAS/cuBLASLt workspace for native target-head GEMM.
 pub const GLMF_HEAD_WORKSPACE: u64 = 4 << 20;
+
+pub const DEFAULT_SPARK_RINGS: cuteafd_core::SparkRings = cuteafd_core::SparkRings {
+    max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096,
+};
+
+/// Verbs host ring overrides shared by offline placement and worker admission.
+/// Callers with a different frame budget or transport alignment supply those separately.
+pub fn configured_spark_rings() -> anyhow::Result<cuteafd_core::SparkRings> {
+    use anyhow::Context as _;
+    let defaults = DEFAULT_SPARK_RINGS;
+    let configured = |name: &str, default| -> anyhow::Result<usize> {
+        match std::env::var(name) {
+            // The verbs allocator treats a blank environment entry as unset.
+            Ok(value) if value.trim().is_empty() => Ok(default),
+            Ok(value) => value.parse().with_context(|| format!("invalid {name}")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).with_context(|| format!("invalid {name}")),
+        }
+    };
+    let depth = configured("CUTEAFD_VERBS_HOST_RING_DEPTH", defaults.depth)?;
+    let slot_bytes = configured("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", defaults.slot_bytes)?;
+    anyhow::ensure!((1..=8).contains(&depth), "invalid CUTEAFD_VERBS_HOST_RING_DEPTH: expected 1..=8");
+    anyhow::ensure!(slot_bytes > 0, "invalid CUTEAFD_VERBS_HOST_RING_SLOT_BYTES: expected positive bytes");
+    Ok(cuteafd_core::SparkRings { depth, slot_bytes, ..defaults })
+}
+
+/// Local and tower-only placements do not open expert links.
+pub fn spark_rings_for_ranks(ranks: usize) -> anyhow::Result<cuteafd_core::SparkRings> {
+    if ranks > 0 { configured_spark_rings() } else { Ok(DEFAULT_SPARK_RINGS) }
+}

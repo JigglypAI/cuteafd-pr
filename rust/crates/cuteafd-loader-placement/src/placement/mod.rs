@@ -33,7 +33,7 @@ pub mod attention;
 pub mod residual;
 mod solve;
 pub mod spark;
-pub use spark::{ComponentDemand, PreparedSparkLink, SparkAssignment, SparkBudgetInventory, SparkEndpointOwners, SparkIntakeCandidates, SparkIntakeMode, SparkIntakeOwners, SparkIoBytes, SparkLinkCandidate, SparkLinkOwners, SparkLoadOwners, SparkResidentLayout, SparkRingGeometry, SparkWaveOwners, SparkWaveStaging, SparkWorkingSet, WorkingSetComponent};
+pub use spark::{ComponentDemand, PreparedSparkLink, SparkAssignment, SparkBudgetInventory, SparkEndpointOwners, SparkIntakeCandidates, SparkIntakeMode, SparkIntakeOwners, SparkIoBytes, SparkLinkCandidate, SparkLinkOwners, SparkLoadOwners, SparkResidentLayout, SparkRingGeometry, SparkWaveOwners, SparkWaveStaging, SparkWorkerReserve, SparkWorkingSet, WorkingSetComponent};
 
 pub use inventory::{ArchContext, GraphRank, GraphSet, Lifetime, ProgramSet, RuntimeSample, ARCH_CONTEXTS};
 pub use pool::{prepare_pool, CoordinatorCard, PoolFacts, PoolMemory, PoolPolicy, AGENTIC_FLOOR_TOKENS};

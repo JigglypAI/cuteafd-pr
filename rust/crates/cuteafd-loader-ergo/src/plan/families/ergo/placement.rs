@@ -738,33 +738,13 @@ fn ergo_spark_io(
     }
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let (endpoint, spark_rings) = shared::spark_endpoint(cfg, prefill, policy, decode_rows)?;
-    let mut rings = cuteafd_loader_plan::plan::layout::spark_ring_geometry(LANES as usize);
-    rings.max_frame_bytes = spark_rings.max_frame_bytes;
-    cuteafd_loader_plan::plan::layout::charge_spark_io(
-        device,
-        working,
-        geometry,
-        prefill.unit_rows as u32,
-        false,
-        rings,
-        0,
-    )?;
     let exact = working.rank_endpoints_io(
         device.index as usize,
         geometry,
         &[endpoint],
         spark_rings,
     )?;
-    for item in &mut device.items {
-        match item.group.as_str() {
-            "expert intake" => item.bytes = exact.intake,
-            "host expert exchange" => item.bytes = exact.host_exchange,
-            "expert row indices" => item.bytes = exact.row_indices,
-            "rdma rings" => item.bytes = exact.mapped_rings,
-            "endpoint response prefixes" => item.bytes = exact.endpoint_staging,
-            _ => {}
-        }
-    }
+    cuteafd_loader_plan::plan::layout::charge_spark_transport(device, exact);
     Ok(())
 }
 
@@ -782,6 +762,6 @@ fn ergo_owners(
     cuteafd_loader_plan::plan::layout::spark_slots::charge_owners(
         device,
         &shared::spark_executions_for_rows(exl3, waves, unit_rows, decode_rows)?,
-        |extent| shared::owner_bytes(exl3, working.spark_ranks, extent),
+        shared::selected_owner_bytes(exl3, working.spark_ranks)?,
     )
 }

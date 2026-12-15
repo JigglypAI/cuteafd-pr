@@ -4686,7 +4686,11 @@ fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
             let io = working.rank_io(device.index as usize, geometry, 4096, checkpoint.spark_input_is_bf16(),
                 placement::SparkRingGeometry { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20,
                     alignment: 4096, endpoints: 1 }).unwrap();
-            for (group, bytes) in [("expert intake", io.intake), ("host expert exchange", io.host_exchange),
+            // The FP8 execution buffers already cover intake on every active rank.
+            assert!(io.intake > 0);
+            assert!(device.items.iter().all(|item| item.group != "expert intake"));
+            assert_eq!(device.items.iter().filter(|item| item.group == "execution owners").count(), 1);
+            for (group, bytes) in [("host expert exchange", io.host_exchange),
                 ("expert row indices", io.row_indices), ("endpoint response prefixes", io.endpoint_staging),
                 ("rdma rings", io.mapped_rings)] {
                 let item = device.items.iter().find(|item| item.group == group).unwrap();
@@ -6184,6 +6188,74 @@ fn v4_pro_exl3_tp6_and_explicit_refusal_keep_default_fallback_reason() {
     assert!(fallback.executable(), "{}", render(&fallback));
     assert_eq!(fallback.spark_ranks, 6);
     assert!(fallback.spark_count_warning.as_ref().unwrap().contains("using 6 Sparks"));
+}
+
+#[test]
+fn auto_onboard_preserves_invalid_ring_refusals() -> anyhow::Result<()> {
+    const CHILD: &str = "CUTEAFD_TEST_INVALID_RING_CHILD";
+    const KEY: &str = "CUTEAFD_VERBS_HOST_RING_DEPTH";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["bad", "0", "9"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["auto_onboard_preserves_invalid_ring_refusals", "--nocapture"])
+                .env(CHILD, "1").env(KEY, value).output()?;
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{value}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    }
+    let cfg = glm5_flash_config(2);
+    for (dir, ranks) in [(qwen_snapshot(4), 1), (snapshot(cfg.clone(), &glm5_flash_tensors(&cfg)), 4)] {
+        let report = plan(dir.path(), &PlanOptions {
+            layout: Some(layout::LayoutOptions {
+                rtx_bytes: vec![96 << 30], context_tokens: 131_072, pool_tokens: Some(262_144),
+                prefill_waves: 1, prefill_lanes: 1, prefill_rows: 4096, host_cache_bytes: Some(0),
+                host_memory: Some(SimulatedHost::raptor().host_ram), ..Default::default()
+            }), ..sparks(ranks)
+        })?;
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(KEY)),
+            "ranks={ranks}: {:?}", report.hints);
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen_flashnext_shared_link_covers_decode_without_widening_prefill() -> anyhow::Result<()> {
+    use cuteafd_core::{memory_layout::DeviceKind, ExpertGeometry, SparkEndpoint, SparkIngress};
+    let dir = qwen_snapshot(4);
+    let geometry = ExpertGeometry::QWEN4;
+    for (decode, waves) in [(64u32, 1u64), (96, 2), (128, 1), (128, 3)] {
+        let report = plan(dir.path(), &PlanOptions { decode_rows: Some(decode), layout: Some(layout::LayoutOptions {
+            onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
+            rtx_bytes: vec![32 << 30], pool_tokens: Some(262_144), context_tokens: 262_144,
+            concurrency: 32, prefill_rows: 64, prefill_waves: waves, prefill_lanes: waves,
+            host_cache_bytes: Some(0), host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+            ..Default::default()
+        }), ..sparks(1) })?;
+        assert!(report.executable(), "{}", render(&report));
+        assert_eq!((report.prefill_unit_rows, report.prefill_span_rows), (Some(64), Some(64 * waves)));
+        let layout = report.memory_layout.unwrap();
+        let device = |kind| layout.devices.iter().find(|d| d.kind == kind).unwrap();
+        let worker = device(DeviceKind::Spark);
+        let item = |name: &str| worker.items.iter().find(|i| i.group == name).unwrap().bytes;
+        let host = report.host_ledger.unwrap();
+        let pinned = |name: &str| host.items.iter().find(|i| i.group == name).unwrap().bytes;
+        let capacity = if decode == 64 { 64 } else { 128 };
+        assert_eq!(report.decode_rows, decode);
+        let link = SparkEndpoint { capacity, ring_depth: None,
+            ingress: SparkIngress::Fp8K32, partial_reply_bytes: None };
+        let rings = link.ring_bytes(geometry, layout::configured_spark_rings()?).unwrap() as u64;
+        assert_eq!(item("rdma rings"), rings);
+        assert_eq!(pinned("transport/rdma-rings"), rings);
+        assert_eq!(item("endpoint response prefixes"), link.response_prefix_bytes().unwrap() as u64);
+        assert_eq!(item("expert row indices"), u64::from(capacity) * 4);
+        let rows = u64::from(capacity);
+        let hidden = u64::from(geometry.hidden);
+        assert_eq!(pinned("spark-intake"), waves * rows * hidden * 2);
+        assert_eq!(device(DeviceKind::Rtx).items.iter().find(|i| i.group == "Spark intake planes").unwrap().bytes,
+            cuteafd_loader_placement::serving_capacity::prefill_return_bytes(waves, rows, 1, hidden));
+    }
+    Ok(())
 }
 
 #[test]

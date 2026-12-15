@@ -54,7 +54,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let original_options = options.clone();
     let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed);
     let remote_fits = layout_pass_fits(report, &remote_memory);
-    if !remote_fits && has_invalid_spark_policy(&original_options, remote_world) {
+    if !remote_fits && (has_invalid_spark_policy(&original_options, remote_world) || configured_spark_rings().is_err()) {
         return remote_memory;
     }
     let mut local_report = original_report;
@@ -78,6 +78,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions, expert_world: usize,
     all_onboarded: bool, routed: usize) -> MemoryLayout {
     let local = expert_world == 0;
+    if expert_world > 0 {
+        // EngineArgs::resolved_decode_rows_for binds the covering program,
+        // while the public report retains the requested verify limit.
+        options.decode_rows = crate::families::qwen4::decode_capacity(options.decode_rows as usize) as u32;
+    }
     let prefill = match resolve_prefill(input, report, options, expert_world,
         crate::families::qwen4::prefill_limits(local)) {
         Ok(shape) => shape,
@@ -367,6 +372,8 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
     let (total, available) = host_sample(options)?;
     let ranks = expert_world;
     let unit_rows = options.prefill_unit_rows.unwrap_or(span_rows);
+    // FlashNext shares each Spark request and return slot with decode.
+    let unit_rows = if ranks > 0 { unit_rows.max(u64::from(options.decode_rows)) } else { unit_rows };
     let waves = options.prefill_waves.max(1);
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
     let ple = if mapped {
@@ -381,8 +388,7 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
             mtp && cfg.mtp_layers > 0 && options.native_mtp_layers > 0) };
     let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, decode_rows)?;
     let spark = if ranks > 0 {
-        let intake_rows = if waves == 1 { unit_rows } else {
-            cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows, waves }.validate()?.slot_rows() };
+        let intake_rows = unit_rows.checked_mul(waves).context("Qwen Spark intake rows overflow")?;
         cuteafd_loader_plan::plan::layout::spark_host_transport(report, options, input, false, unit_rows, intake_rows, 1)?
     } else { [0; 3] };
     let host_embedding = if options.host_embedding || report.memory_layout.as_ref().is_some_and(|m|

@@ -182,7 +182,7 @@ pub struct RuntimeInputs {
     pub vision: Option<cuteafd_loader_plan::placement::still_encoder::StillEncoder>,
     pub spark_bytes: Vec<u64>,
     /// Catalog-exact remote owners, indexed by onboarding count and Spark rank.
-    pub spark_owners: Vec<Vec<Vec<cuteafd_core::memory_layout::Item>>>,
+    pub spark_owners: Vec<Vec<SparkRankOwners>>,
     pub graph_layout: Option<crate::serving_capacity::step5_graphs::Step5GraphLayout>,
     pub decode_graphs: bool,
     pub host: HostInputs,
@@ -334,10 +334,25 @@ impl OnboardInputs {
     }
 }
 
+/// Endpoint bytes stay paired with the selected suffix for the coordinator mirror.
+#[derive(Clone, Default)]
+pub struct SparkRankOwners {
+    pub items: Vec<cuteafd_core::memory_layout::Item>,
+    pub ring_bytes: u64,
+}
+
+pub(super) fn spark_endpoint(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32) -> cuteafd_core::SparkEndpoint {
+    use cuteafd_core::SparkIngress;
+    let ingress = if catalog.exl3().is_some() { SparkIngress::Fp8K32 }
+        else if catalog.fp8().is_some_and(|tensors| tensors.format().bf16_input()) { SparkIngress::Bf16 }
+        else { SparkIngress::Native };
+    cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }
+}
+
 /// The same packed resident assignment and typed execution census the Spark
 /// startup path uses. Every onboarding candidate prices only its remote suffix.
 pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inputs: &RuntimeInputs)
-    -> Result<Vec<Vec<Vec<cuteafd_core::memory_layout::Item>>>> {
+    -> Result<Vec<Vec<SparkRankOwners>>> {
     use cuteafd_core::memory_layout::Item;
     let ranks = inputs.inventory.spark_ranks;
     if ranks == 0 { return Ok(Vec::new()); }
@@ -346,13 +361,8 @@ pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inpu
     let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("step5", &backend.exports(), None,
         inputs.unit_rows() as u64, inputs.waves as u64)?;
-    let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: inputs.unit_rows().try_into()?,
-        ingress: if catalog.exl3().is_some() { cuteafd_core::SparkIngress::Fp8K32 }
-        else if catalog.fp8().is_some_and(|tensors| tensors.format().bf16_input()) {
-            cuteafd_core::SparkIngress::Bf16
-        } else { cuteafd_core::SparkIngress::Native }, partial_reply_bytes: None };
-    let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
-        slot_bytes: 8 << 20, alignment: 4096 };
+    let endpoint = spark_endpoint(catalog, inputs.unit_rows().try_into()?);
+    let rings = cuteafd_loader_plan::plan::layout::configured_spark_rings()?;
     let layouts = (0..ranks).map(|rank| -> Result<_> {
         if catalog.exl3().is_some() { return Ok(SparkResidentLayout::Exl3 { world: ranks, rank }); }
         let format = catalog.fp8().context("Step-5 native expert headers")?.format();
@@ -383,7 +393,7 @@ pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inpu
         let working = SparkWorkingSet { rtx_layers: routed[..count].to_vec(), spark_layers: routed[count..].to_vec(),
             spark_ranks: ranks, prefill_lanes: 1 };
         (0..ranks).map(|rank| {
-            if working.spark_layers.is_empty() { return Ok(Vec::new()); }
+            if working.spark_layers.is_empty() { return Ok(SparkRankOwners::default()); }
             let resident_bytes = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(
                 resident[rank][count..].iter().copied())?.bytes as u64;
             if count == 0 && catalog.fp8().is_some()
@@ -414,7 +424,7 @@ pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inpu
             ] {
                 if bytes > 0 { items.push(Item::new(category, group, "", bytes, Basis::Exact)); }
             }
-            Ok(items)
+            Ok(SparkRankOwners { items, ring_bytes: io.mapped_rings })
         }).collect()
     }).collect()
 }

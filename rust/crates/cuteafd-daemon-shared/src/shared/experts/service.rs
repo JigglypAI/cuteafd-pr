@@ -482,18 +482,6 @@ impl SparkAdmissionBudget {
     }
 }
 
-fn env_usize(name: &str, default: usize) -> Result<usize> {
-    match std::env::var_os(name) {
-        None => Ok(default),
-        Some(value) => value
-            .to_str()
-            .with_context(|| format!("{name} is not valid UTF-8"))?
-            .trim()
-            .parse::<usize>()
-            .with_context(|| format!("{name} must be an unsigned integer")),
-    }
-}
-
 #[cfg(test)]
 fn align_up(value: usize, alignment: usize) -> Result<usize> {
     ensure!(alignment > 0, "ring alignment must be non-zero");
@@ -725,6 +713,7 @@ fn log_spark_memory_if_enabled(
 
 #[cfg(test)]
 mod tests {
+    mod installed_rings;
     use super::*;
 
     /// The planner's Spark I/O (`plan --layout`) against the worker's own
@@ -733,6 +722,52 @@ mod tests {
     /// coordinator sends it: a bounded decode endpoint and an N-wave prefill endpoint,
     /// and the wire format. MiMo Flash/Pro on their natural minimum
     /// Spark counts, FP8 and BF16 wires.
+    // Use the transport allocator independently of the placement ledger. Check
+    // both the sum and the lifetime of the per-endpoint registrations.
+    fn verify_worker_rings(worker: &NativeExpertServiceConfig, geometry: cuteafd_core::ExpertGeometry) -> u64 {
+        let model = worker.model_admission.as_ref().unwrap();
+        let rings = model.rings;
+        let spans = model.endpoints.iter().map(|ep| {
+            let bf16 = ep.ingress != cuteafd_core::SparkIngress::Fp8K32;
+            let (request, reply) = cuteafd_transport::protocol_v2::compact_expert_wire_bytes(
+                geometry, ep.capacity, bf16).unwrap();
+            cuteafd_transport::verbs_host_persistent_ring_bytes(rings.max_frame_bytes, request, reply,
+                rings.slot_bytes, rings.alignment, ep.ring_depth.unwrap_or(rings.depth)).unwrap()
+        }).collect::<Vec<_>>();
+        let expected = spans.iter().sum::<usize>();
+        let budget = worker_ring_budget(worker, geometry).unwrap();
+        assert_eq!(budget.limit(), expected);
+        let short = cuteafd_transport::RingBudget::new(expected - 1);
+        let leases = spans.iter().map(|&span| budget.reserve(span).unwrap()).collect::<Vec<_>>();
+        assert!(budget.reserve(1).is_err());
+        assert!(spans.iter().map(|&span| short.reserve(span)).collect::<Result<Vec<_>>>().is_err());
+        drop(leases);
+        assert_eq!((budget.used(), budget.peak(), short.used()), (0, expected, 0));
+        eprintln!("RINGS {geometry:?} spans={spans:?} total={expected}");
+        expected as u64
+    }
+
+    #[test]
+    fn configured_rings_match_worker_transport() {
+        use cuteafd_core::ExpertGeometry as G;
+        for (geometry, ranks, bf16, links) in [(G::GLM5, 6, false, 2), (G::GLM5, 6, true, 2),
+            (G::STEP5, 4, false, 1), (G::STEP5, 4, true, 1), (G::QWEN4_MOE, 1, true, 1)] {
+            for (decode, unit) in [(64, 2752), (128, 4096)] {
+                let mut worker = config(ranks, 0);
+                worker.capacity = unit;
+                worker.rdma_endpoints = links;
+                worker.bf16_ingress = bf16;
+                set_model(&mut worker, unit, bf16, links);
+                let model = worker.model_admission.as_mut().unwrap();
+                model.rings = crate::shared::placement::spark_rings(64 << 20).unwrap();
+                if links == 2 {
+                    model.endpoints[0].capacity = decode;
+                }
+                verify_worker_rings(&worker, geometry);
+            }
+        }
+    }
+
     #[test]
     fn mimo_planner_spark_io_equals_worker_sample() {
         use cuteafd_core::memory_layout::DeviceKind;
@@ -768,6 +803,13 @@ mod tests {
                     worker.model_admission.as_mut().unwrap().endpoints =
                         cuteafd_loader_mimo_v2::families::mimo_v2::admission::spark_endpoints(capacity as usize, input, Default::default())
                             .unwrap().to_vec();
+                    let model = worker.model_admission.as_mut().unwrap();
+                    model.rings = crate::shared::placement::spark_rings(64 << 20).unwrap();
+                    assert_eq!(model.endpoints[0].ring_depth, Some(1));
+                    let expected = verify_worker_rings(&worker, geometry);
+                    let host = report.host_ledger.as_ref().unwrap().items.iter()
+                        .filter(|i| i.group == "mimo/transport/rdma-rings").map(|i| i.bytes).sum::<u64>();
+                    assert_eq!(host, expected * ranks as u64, "pro={pro} {input:?}");
                     let rings = worker_ring_geometry(&worker).unwrap();
                     let sample = selected_spark_io(&worker, geometry, rings).unwrap();
                     assert_eq!(planned("rdma rings"), sample.mapped_rings, "pro={pro} {input:?} {}", device.name());
@@ -1563,9 +1605,9 @@ mod tests {
                 0, 44_826_624, 268_435_456, workspace)?;
             let rings = worker_ring_geometry(&config)?;
             let io = working.rank_io(rank, geometry, 1024, false, rings)?;
-            let coordinator = resident as u64 + io.mapped_rings + io.intake
+            let coordinator = resident as u64 + io.mapped_rings
                 + io.host_exchange + io.row_indices + io.endpoint_staging
-                + kimi_k3::spark::reserve_bytes(6, 3, 1024)?
+                + kimi_k3::spark::reserve_bytes(6, 3, 1024)?.total()?
                 + cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident as u64);
             assert_eq!(budget.headroom as u64,
                 cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident as u64) + 4096);
@@ -1573,7 +1615,7 @@ mod tests {
             assert_eq!(budget.serve_peak, resident + workspace + budget.exchange + budget.row_indices
                 + budget.rings + budget.endpoint_staging + budget.headroom);
             assert_eq!(coordinator - budget.serve_peak as u64,
-                cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES + io.intake);
+                cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES);
             assert!(budget.load_peak > config.device_budget);
             assert!(budget.serve_peak > config.device_budget);
             assert!(budget.load_peak as u64 <= coordinator);
@@ -2009,12 +2051,13 @@ mod tests {
         set_model(&mut config, 4096, false, 2);
         let limit = spark_transport_bytes(&config).unwrap();
         // One capacity-sized endpoint is half the allowance; two fit exactly.
+        let rings = crate::shared::placement::spark_rings(config.max_frame_bytes).unwrap();
         let planned_endpoint = spark_ring_bytes(
             config.capacity,
             config.max_frame_bytes,
-            env_usize("CUTEAFD_VERBS_HOST_RING_DEPTH", 8).unwrap(),
-            env_usize("CUTEAFD_VERBS_HOST_RING_SLOT_BYTES", 8 << 20).unwrap(),
-            cuteafd_transport::verbs_host_capabilities().preferred_alignment,
+            rings.depth,
+            rings.slot_bytes,
+            rings.alignment,
             1,
         )
         .unwrap();
