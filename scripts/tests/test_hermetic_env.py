@@ -112,6 +112,16 @@ def test_minimal_env_keeps_the_jobs_limits() -> None:
     assert SECRET_NAME not in child
 
 
+def test_the_simulated_host_of_a_rust_test_reaches_children() -> None:
+    """Rust tests start helpers with CUTEAFD_TEST_HOST; a planner child without it measures the real machine."""
+    host = '{"host_ram":[2,1],"gpu_count":1,"gpu_bytes":1,"spark_count":0,"spark_bytes":0}'
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import hermetic_env; "
+            "print(hermetic_env.minimal_env().get('CUTEAFD_TEST_HOST'))")
+    result = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts/lib")],
+                            env=minimal_env(CUTEAFD_TEST_HOST=host), capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == host
+
+
 def test_a_value_set_again_to_the_jobs_value_reaches_children(tmp_path: Path) -> None:
     """Setting a variable to the value the job already had still counts as set, until it is undone."""
     (tmp_path / "test_same_value_inner.py").write_text(f"""

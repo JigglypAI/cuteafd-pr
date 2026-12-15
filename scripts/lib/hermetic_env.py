@@ -6,7 +6,8 @@ frame's argument values when the call fails. minimal_env() gives a child only:
 
 - the names cpu-gate's script tests already get (gate_privacy.base, CHILD_DEFAULTS,
   NO_LOGINS, TMPDIR and GIT_CEILING_DIRECTORIES), plus locale, terminal and Python
-  start-up basics, and the job's device, offline and thread-count limits, and
+  start-up basics, the job's device, offline and thread-count limits, and the simulated
+  machine of a Rust test that runs a helper from here, and
 - whatever this pytest process set or changed after it started: conftest and
   monkeypatch settings, the stubs and fake hosts tests point helpers at. A name counts
   as set while the monkeypatch.setenv that set it is in force, also when the job had
@@ -35,6 +36,9 @@ INHERITED = frozenset((
     # with the same thread count (a different one can change floating-point bits).
     'CUDA_VISIBLE_DEVICES', 'NVIDIA_VISIBLE_DEVICES', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE',
     'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+    # The simulated machine a Rust test hands its Python helper (SimulatedHost::launcher_command):
+    # sizes and device counts only. Without it a planner child measures the real host.
+    'CUTEAFD_TEST_HOST',
 ))
 
 
