@@ -332,9 +332,10 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn retire_link(&mut self) {
         if let Some(link) = self.link.as_mut() {
             link.close_exchange();
-            if let Err(error) = self.synchronize() {
-                tracing::error!(%error, "draining native coordinator TP wave before dropping link");
-            }
+            crate::shared::decode_graph::fatal_drain(
+                self.synchronize(),
+                "draining native coordinator TP wave before dropping link",
+            );
             drop(self.link.take());
         }
     }
@@ -347,7 +348,8 @@ fn prefill_request_plane<'r>(
     // Decode and mixed waves stay staged so decode keeps strict bitwise invariance.
     let prefill = !rows.is_empty()
         && rows.iter().all(|row| row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill);
-    prefill.then(|| routed.request_plane()).transpose()
+    if !prefill { return Ok(None); }
+    routed.request_plane()
 }
 
 /// Sends a remote layer's wave on `link`'s exchange (see
@@ -569,7 +571,7 @@ mod upload_tests {
             let plane = unsafe { storage.request_plane(nvfp4)? };
             let expected_region = plane.region();
             let routed = crate::families::deepseek_v41::v41_backbone_router::test_router_output(
-                plane, nvfp4, 256);
+                Some(plane), nvfp4, 256);
             let prefill_rows: Vec<_> = (0..256).map(|p| ExpertRow {
                 request_id: 1, position: p, kind: ExpertV2SourceKind::Prefill,
             }).collect();
@@ -588,11 +590,21 @@ mod upload_tests {
             assert!(prefill_request_plane(&routed, &decode_rows)?.is_none());
             assert!(prefill_request_plane(&routed, &mixed_rows)?.is_none());
             assert!(prefill_request_plane(&routed, &[])?.is_none());
+
+            // Decode-lane RouterOutput (`request_plane: None`) stays cleanly staged even on short prefill.
+            let decode_lane_routed = crate::families::deepseek_v41::v41_backbone_router::test_router_output(
+                None, nvfp4, 32);
+            let short_prefill: Vec<_> = (0..32).map(|p| ExpertRow {
+                request_id: 1, position: p, kind: ExpertV2SourceKind::Prefill,
+            }).collect();
+            assert!(prefill_request_plane(&decode_lane_routed, &short_prefill)?.is_none());
         }
         let source = include_str!("coordinator.rs");
         let send_on = &source[source.find("unsafe fn send_on<").unwrap()..source.find("impl Drop for NativeTp4Wave").unwrap()];
         assert!(send_on.contains("exchange.send_from("));
         assert!(send_on.contains("exchange.send("), "decode/mixed fallback must remain staged");
+        let retire = &source[source.find("pub fn retire_link(").unwrap()..source.find("fn prefill_request_plane").unwrap()];
+        assert!(retire.contains("fatal_drain("), "retire_link must fatal_drain on synchronize failure (N5)");
         Ok(())
     }
 

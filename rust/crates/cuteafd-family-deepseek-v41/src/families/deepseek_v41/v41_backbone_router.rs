@@ -89,6 +89,32 @@ impl<'a> BackboneRouterStorage<'a> {
         unsafe { crate::shared::spark_waves::RequestPlane::new(plane, self.arena.buffer) }
     }
 }
+
+/// Constructs the optional in-place [`crate::shared::spark_waves::RequestPlane`] for a
+/// [`BackboneRouterWave`]. Decode lanes (`prefill == false`) stay strictly staged and
+/// never construct a `RequestPlane` so `< 62`-row NVFP4 arenas (e.g. `--decode-rows 32`,
+/// `< 1 MiB` CUDA small block with potentially non-4K base) cannot fail startup (I1).
+/// Serving prefill slots (`prefill && storage.rows >= 64`) require a valid plane and fail closed.
+fn build_router_request_plane(
+    storage: &BackboneRouterStorage<'_>,
+    nvfp4: bool,
+    prefill: bool,
+) -> Result<Option<crate::shared::spark_waves::RequestPlane>> {
+    if !prefill {
+        return Ok(None);
+    }
+    if storage.rows >= 64 {
+        // SAFETY: each slot's wave writes its disjoint row window of `storage` in
+        // chain order before `send_from` and never rewrites it until `land` queues
+        // `Landed` (on failure or cancellation, queue pairs quiesce before waits
+        // release); `PrefillSlots::drop` retires every Spark link (destroying QPs
+        // and MRs) after streams drain and before `BackboneRouterStorage` frees its arena.
+        return Ok(Some(unsafe { storage.request_plane(nvfp4)? }));
+    }
+    // Tiny `< 64`-row shared-storage test arenas may be `< 1 MiB` with a non-4K CUDA base.
+    // SAFETY: same as above when the small test storage happens to be page-contained.
+    Ok(unsafe { storage.request_plane(nvfp4).ok() })
+}
 impl Drop for BackboneRouterStorage<'_> {
     fn drop(&mut self) {
         // SAFETY: this storage owns its stream; drain before freeing planes.
@@ -165,19 +191,16 @@ impl<'a> BackboneRouterWeights<'a> {
             BackboneRouterWave::device_bytes(capacity)? <= budget,
             "backbone router wave exceeds budget"
         );
-        self.on_storage(BackboneRouterStorage::new(self.library, capacity, capacity)?)
+        self.on_storage_inner(BackboneRouterStorage::new(self.library, capacity, capacity)?, false)
     }
     pub fn on_storage(&self, storage: Rc<BackboneRouterStorage<'a>>) -> Result<BackboneRouterWave<'_, 'a>> {
+        self.on_storage_inner(storage, true)
+    }
+    fn on_storage_inner(&self, storage: Rc<BackboneRouterStorage<'a>>, prefill: bool) -> Result<BackboneRouterWave<'_, 'a>> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.buffers[0].device_id == self.library.cuda_get_device()?, "router storage device/library differs");
         let capacity = storage.unit;
-        // SAFETY: each slot's wave writes its disjoint row window of `storage` in
-        // chain order before `send_from` and never rewrites it until `land` queues
-        // `Landed` (on failure or cancellation, queue pairs quiesce before waits
-        // release); `PrefillSlots::drop` and decode-lane drop order retire every
-        // Spark link (destroying QPs and MRs) after streams drain and before
-        // `BackboneRouterStorage` frees its arena.
-        let request_plane = unsafe { storage.request_plane(self.nvfp4)? };
+        let request_plane = build_router_request_plane(&storage, self.nvfp4, prefill)?;
         Ok(BackboneRouterWave {
             #[cfg(test)]
             private_stream: if PRIVATE_ALIAS.with(|flag| flag.get()) {
@@ -526,7 +549,7 @@ mod reuse_tests {
 pub struct BackboneRouterWave<'w, 'a> {
     expert_usage: Option<Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>,
     storage: Rc<BackboneRouterStorage<'a>>,
-    request_plane: crate::shared::spark_waves::RequestPlane,
+    request_plane: Option<crate::shared::spark_waves::RequestPlane>,
     #[cfg(test)]
     private_stream: Option<LoadStream<'a>>,
     window: RowWindow,
@@ -1027,9 +1050,23 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         let input = b(0, 10240);
         let expert_input = b(5, 5280);
         let active = if self.weights.nvfp4 { input } else { expert_input };
-        // SAFETY: `self.window` selects this slot's disjoint row window of `self.storage`;
-        // the view shares this slot's `out` guard and single registered region.
-        let request_plane = Some(unsafe { self.request_plane.view(active)? });
+        let request_plane = self.request_plane.as_ref().map(|base| -> Result<_> {
+            // Narrow to this slot's selected `RowWindow` first (so `active` cannot escape
+            // the slot slice), then to the live `rows` prefix.
+            let slot_plane = if let Some(range) = self.window.range() {
+                let plane_idx = if self.weights.nvfp4 { 0 } else { 5 };
+                let stride = if self.weights.nvfp4 { 10240 } else { 5280 };
+                let mut slot_buf = self.b(plane_idx);
+                slot_buf.bytes = range.len() * stride;
+                // SAFETY: `self.window` is this slot's disjoint row range of `self.storage`.
+                unsafe { base.view(slot_buf)? }
+            } else {
+                // SAFETY: unwindowed prefill owns the full storage slice.
+                unsafe { base.view(base.slice())? }
+            };
+            // SAFETY: `active` is the live `rows` prefix inside this slot's slice.
+            unsafe { slot_plane.view(active) }
+        }).transpose()?;
         Ok(RouterOutput {
             layer: self.layer,
             rows,
@@ -1139,9 +1176,14 @@ impl RouterOutput<'_> {
     /// The slot's [`crate::shared::spark_waves::RequestPlane`] backing
     /// `wave_sources()[2]`, sharing one registered region per GPU across all
     /// windows for pure-prefill waves sent via [`crate::shared::spark_waves::Waves::send_from`].
-    pub fn request_plane(&self) -> Result<&crate::shared::spark_waves::RequestPlane> {
+    /// Returns `Ok(None)` for decode-lane outputs (which never construct a `RequestPlane`).
+    pub fn request_plane(&self) -> Result<Option<&crate::shared::spark_waves::RequestPlane>> {
         ensure!(self.full_request, "local router output has no remote request payload");
-        self.request_plane.as_ref().context("router output has no in-place device request plane")
+        let Some(plane) = self.request_plane.as_ref() else { return Ok(None); };
+        let active = if self.request_nvfp4 { self.input } else { self.expert_input };
+        ensure!(plane.slice().ptr == active.ptr && plane.slice().bytes == active.bytes,
+            "router output request plane differs from active wire slice");
+        Ok(Some(plane))
     }
 
     /// The worker-side builder of this layer's Spark request: the same request
@@ -1422,13 +1464,13 @@ mod expert_usage_tests {
 
 #[cfg(test)]
 pub(crate) fn test_router_output<'a>(
-    plane: crate::shared::spark_waves::RequestPlane,
+    plane: Option<crate::shared::spark_waves::RequestPlane>,
     request_nvfp4: bool,
     rows: u32,
 ) -> RouterOutput<'a> {
-    let buf = plane.slice();
+    let buf = plane.as_ref().map_or_else(CuteafdDeviceBuffer::default, |p| p.slice());
     RouterOutput {
-        layer: 0, rows, input: buf, expert_input: buf, request_plane: Some(plane),
+        layer: 0, rows, input: buf, expert_input: buf, request_plane: plane,
         request_nvfp4, mask: buf, scores: buf, ids: buf, routing: buf, tokens: &[],
         request_staging: cuteafd_ffi::CuteafdHostBuffer { ptr: std::ptr::null_mut(), bytes: 0, flags: 0 },
         full_request: true, origin: None, stream: std::ptr::null_mut(), _owner: PhantomData,
@@ -1513,6 +1555,73 @@ mod storage_bytes_tests {
                 assert_eq!(sliced.slice().bytes, unit as usize * width);
             }
         }
+        Ok(())
+    }
+
+    /// I1 regression: a `< 62`-row NVFP4 decode lane (e.g. `--decode-rows 32`, arena
+    /// `< 1 MiB`) whose CUDA base is not 4 KiB-aligned must succeed without constructing
+    /// a `RequestPlane`, while prefill slots (`reserve >= 64`) require a valid plane and
+    /// fail closed on a non-4K base.
+    #[test]
+    fn decode_wave_skips_request_plane_even_with_non_4k_base_while_prefill_requires_it() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let lib = fixture.load()?;
+        fixture.configure_memory(&lib, 0, 1 << 40)?;
+        let shift_non_4k = |storage: &mut BackboneRouterStorage<'_>| {
+            // Simulate CUDA's `< 1 MiB` small-block 256-byte (non-4K) base alignment.
+            let orig_ptr = storage.arena.buffer.ptr as usize;
+            let shift = 256usize;
+            storage.arena.buffer.ptr = (orig_ptr + shift) as *mut std::ffi::c_void;
+            storage.arena.buffer.bytes -= shift;
+            for b in &mut storage.buffers {
+                b.ptr = (b.ptr as usize + shift) as *mut std::ffi::c_void;
+            }
+            orig_ptr
+        };
+        let restore_arena = |storage: &mut BackboneRouterStorage<'_>, orig_ptr: usize, orig_bytes: usize| {
+            storage.arena.buffer.ptr = orig_ptr as *mut std::ffi::c_void;
+            storage.arena.buffer.bytes = orig_bytes;
+        };
+
+        // 1) Decode lane (`rows = 32 < 62`, NVFP4, non-4K base): `storage.request_plane(true)`
+        //    would fail, but `build_router_request_plane(..., prefill=false)` returns `Ok(None)`.
+        let mut decode_storage = Rc::try_unwrap(BackboneRouterStorage::new(&lib, 32, 32)?)
+            .map_err(|_| anyhow::anyhow!("unique storage"))?;
+        let decode_orig_bytes = decode_storage.arena.buffer.bytes;
+        assert!(decode_orig_bytes < (1 << 20), "32-row router arena is < 1 MiB");
+        let decode_orig_ptr = shift_non_4k(&mut decode_storage);
+        assert!(unsafe { decode_storage.request_plane(true) }.is_err(),
+            "non-4K NVFP4 base must be rejected by RequestPlane::new");
+        let decode_plane = build_router_request_plane(&decode_storage, true, false)?;
+        assert!(decode_plane.is_none(), "decode wave must never construct a RequestPlane");
+        // Small `< 64`-row shared-storage test also falls back cleanly instead of failing.
+        let small_test_plane = build_router_request_plane(&decode_storage, true, true)?;
+        assert!(small_test_plane.is_none());
+        restore_arena(&mut decode_storage, decode_orig_ptr, decode_orig_bytes);
+        drop(decode_storage);
+
+        // 2) Serving prefill slot (`reserve = 256 >= 64`): constructs `Some(RequestPlane)` cleanly
+        //    when aligned and fails closed if misaligned.
+        let mut prefill_storage = Rc::try_unwrap(BackboneRouterStorage::new(&lib, 256, 256)?)
+            .map_err(|_| anyhow::anyhow!("unique storage"))?;
+        let prefill_orig_bytes = prefill_storage.arena.buffer.bytes;
+        for nvfp4 in [false, true] {
+            let plane = build_router_request_plane(&prefill_storage, nvfp4, true)?
+                .context("prefill slot must construct RequestPlane")?;
+            assert_eq!(plane.region().ptr, prefill_storage.buffers[if nvfp4 { 0 } else { 5 }].ptr);
+        }
+        let prefill_orig_ptr = shift_non_4k(&mut prefill_storage);
+        assert!(build_router_request_plane(&prefill_storage, true, true).is_err(),
+            "prefill slot must fail closed on non-4K NVFP4 base");
+        restore_arena(&mut prefill_storage, prefill_orig_ptr, prefill_orig_bytes);
+        drop(prefill_storage);
+
+        // Verify `wave()` passes `prefill = false` and `on_storage()` passes `prefill = true`.
+        let src = include_str!("v41_backbone_router.rs");
+        let wave_fn = &src[src.find("pub fn wave(").unwrap()..src.find("pub fn on_storage(").unwrap()];
+        assert!(wave_fn.contains("self.on_storage_inner(") && wave_fn.contains(", false)"));
+        let on_storage_fn = &src[src.find("pub fn on_storage(").unwrap()..src.find("fn on_storage_inner(").unwrap()];
+        assert!(on_storage_fn.contains("self.on_storage_inner(storage, true)"));
         Ok(())
     }
 }

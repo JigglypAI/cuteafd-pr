@@ -185,9 +185,10 @@ impl RequestPlane {
         Ok(Self { region, offset, len, out: Arc::default() })
     }
 
-    /// Another slice inside the same already-validated `region`, sharing this
-    /// slot's in-flight guard (`out`) and single registered MR (for dynamic
-    /// per-call row windows such as V4.1 `RowWindow` and Kimi `select_subwave`).
+    /// A sub-slice inside this plane's own slot slice (`[self.offset, self.offset + self.len)`),
+    /// sharing this slot's in-flight guard (`out`) and single registered MR (`self.region`).
+    /// Refused if `slice` reaches outside this plane's slot slice, so a view can never alias
+    /// another slot's slice inside `self.region`.
     ///
     /// # Safety
     /// `slice` must be owned exclusively by this slot's stream and lifecycle
@@ -198,12 +199,14 @@ impl RequestPlane {
             "Spark request plane view is empty or on another device");
         let start = slice.ptr as usize;
         let base = self.region.ptr as usize;
-        let offset = start.checked_sub(base)
-            .context("Spark request plane view starts before its registered region")?;
-        ensure!(offset <= self.region.bytes && slice.bytes <= self.region.bytes - offset,
-            "Spark request plane view ({offset} + {} bytes) exceeds its {}-byte region",
-            slice.bytes, self.region.bytes);
-        Ok(Self { region: self.region, offset, len: slice.bytes, out: self.out.clone() })
+        let slot_start = base.checked_add(self.offset)
+            .context("Spark request plane slot start overflow")?;
+        let rel = start.checked_sub(slot_start)
+            .context("Spark request plane view starts before its slot slice")?;
+        ensure!(rel <= self.len && slice.bytes <= self.len - rel,
+            "Spark request plane view ({rel} + {} bytes) exceeds its {}-byte slot slice",
+            slice.bytes, self.len);
+        Ok(Self { region: self.region, offset: self.offset + rel, len: slice.bytes, out: self.out.clone() })
     }
 
     /// This slot's slice inside [`Self::region`], for the kernel that writes

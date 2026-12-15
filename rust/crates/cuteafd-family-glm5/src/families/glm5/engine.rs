@@ -467,10 +467,6 @@ struct Workspace<'a> {
     route_ids: Buf<'a>,
     route_weights: Buf<'a>,
     wire: Buf<'a>,
-    /// Prefill slot's `wire` (FP8 K32) and `x` (BF16) as Spark request planes
-    /// (`None` on decode workspaces, peer rank, or odd non-page-aligned diagnostic units).
-    wire_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
-    x_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
     shared: Buf<'a>,
     /// Decode and the prefill slots each have an arena; weights remain shared per GPU.
     native_shared: Option<Rc<crate::shared::experts::exlr8::Exlr8Execution<'a>>>,
@@ -634,7 +630,6 @@ impl<'a> StepRows<'a> {
             positions: field(10)?, slots: field(11)?, page_table, cache_lengths: field(12)?,
             scratch: shared.scratch.clone(), topk_scratch: shared.topk_scratch.clone(), logits: self.logits.clone(),
             router_logits: field(13)?, route_ids: field(14)?, route_weights: field(15)?, wire: field(16)?,
-            wire_request: None, x_request: None,
             shared: field(17)?, native_shared: shared.native_shared.clone(), native_dense: shared.native_dense.clone(),
             payload: self.payload.as_ref().map(|payload| {
                 let row = payload.buffer.bytes / self.rows;
@@ -1695,7 +1690,7 @@ impl<'a> GlmEngine<'a> {
             .collect::<Result<Vec<_>>>()?;
         // Rows beyond a step's tables read the full top-k (as every decode row's lengths).
         let lengths = arenas[7].clone();
-        ensure!(widths[7].0 == "lengths" && widths[1].0 == "x" && widths[16].0 == "wire", "GLM step row order");
+        ensure!(widths[7].0 == "lengths", "GLM step row order");
         let init: Vec<i32> = vec![self.cfg.index_topk as i32; rows];
         self.library.copy_h2d(lengths.buffer, bytes_of(&init))?;
         Ok(StepRows { rows, widths: widths.map(|(_, width)| width as usize), arenas,
@@ -1746,35 +1741,8 @@ impl<'a> GlmEngine<'a> {
         let logits = unit.min(DECODE_ROWS);
         let arenas = self.rows_slots_here(rank, reserve, logits, self.pages * 4, slots, false)?;
         let views = cuteafd_loader_glm5::placement::families::glm5::slot_views(unit as u64, slots as u64).into_iter()
-            .enumerate().map(|(slot, rows)| {
-                let first = rows.start as usize;
-                let len_rows = (rows.end - rows.start) as usize;
-                let mut w = arenas.view(&shared, slot, first, len_rows, arenas.page_tables[slot].clone())?;
-                if rank == 0 {
-                    // SAFETY: each prefill slot owns a disjoint `[first, first + len_rows)`
-                    // slice of `arenas[1]` (`x`, BF16) and `arenas[16]` (`wire`, FP8 K32),
-                    // written on `self.stream` before `moe_wave` and rewritten only after
-                    // `land` queues `Landed` (on failure or cancellation, queue pairs quiesce
-                    // before waits release); `GlmEngine` enables terminal ownership on
-                    // `prefill_link`, declares `prefill_link` before `prefill_slots`, and
-                    // quiesces -> drains streams -> releases & takes `prefill_link` under
-                    // `fatal_drain` in `retire_tp2` and `GlmEngine::drop`.
-                    let make_plane = |index: usize| -> Option<Rc<crate::shared::spark_waves::RequestPlane>> {
-                        let width = arenas.widths[index];
-                        if width == 0 { return None; }
-                        let region = arenas.arenas[index].buffer;
-                        let alloc = arenas.arenas[index]._owner.buffer;
-                        unsafe {
-                            crate::shared::spark_waves::RequestPlane::new_at(
-                                region, first * width, len_rows * width, alloc,
-                            ).ok().map(Rc::new)
-                        }
-                    };
-                    w.x_request = make_plane(1);
-                    w.wire_request = make_plane(16);
-                }
-                Ok(w)
-            })
+            .enumerate().map(|(slot, rows)| arenas.view(&shared, slot, rows.start as usize,
+                (rows.end - rows.start) as usize, arenas.page_tables[slot].clone()))
             .collect::<Result<SlotViews<'a>>>()?;
         // Ordered uploads key their pinned staging by destination address and
         // size it on first use: reserve each address at its widest view.
@@ -2977,45 +2945,29 @@ impl<'a> GlmEngine<'a> {
         self.shared_on_local(0, layer_index, w, layer, Scalar::I32(t as i32), cap)
     }
 
-    /// A prefill unit's wave on the link's transport worker: routes copy into
-    /// the wave slot's pinned staging on the stream, prefill expert input rows
-    /// (`w.wire` for FP8 K32 or `w.x` for BF16) go straight from GPU memory via
-    /// [`crate::shared::spark_waves::Waves::send_from`] (odd non-page-aligned
-    /// diagnostic units stay staged), the shared expert queues behind them
-    /// (reading `w.x` only), and the worker builds and posts the request once
-    /// the copies complete. This thread never waits for the GPU.
+    /// A prefill unit's wave on the link's transport worker: routes and expert
+    /// input rows copy into the wave slot's pinned staging on the stream, the
+    /// shared expert queues behind them (reading `w.x` only), and the worker
+    /// builds and posts the request once the copies complete. This thread never
+    /// waits for the GPU.
     fn moe_wave(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize, cap: &str,
         transport: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, if bf16 { h * 2 } else { h + h / 32 })?;
         self.route_sample(w, index, t, cap)?;
-        let input = if bf16 { w.x.buffer } else { w.wire.buffer };
-        let request_plane = if bf16 { w.x_request.as_deref() } else { w.wire_request.as_deref() };
+        let sources = [w.route_ids.buffer, w.route_weights.buffer, if bf16 { w.x.buffer } else { w.wire.buffer }];
         let combined_reply = origins.as_ref().map_or_else(
             || crate::shared::spark_waves::single_reply_eligible(t, ExpertV2SourceKind::Prefill),
             crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
-        let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
-            let mut request = expert_request_parts(routes, wire, index, t, h, topk, false, bf16)?;
-            if let Some(origins) = origins { origins.apply(&mut request)?; }
-            Ok(request)
-        });
         // SAFETY: ids, weights and wire/x rows hold this unit's `t` rows in
-        // stream order. `shared_on` below only reads `w.x` (writes `w.shared`),
-        // and no step rewrites this prefill slot's `x` or `wire` before its
-        // `land` queues `Landed` (on failure or cancellation, queue pairs
-        // quiesce before waits release); `retire_tp2` and `GlmEngine::drop`
-        // release `prefill_link` registrations after streams drain and before
-        // `prefill_slots` can free.
+        // stream order; the staging copies read them before any later write.
         let ticket = unsafe {
-            match request_plane {
-                Some(plane) => {
-                    ensure!(plane.slice().ptr == input.ptr, "GLM request plane differs from its slot's input slice");
-                    transport.send_from(t, transport.compact_payload(t), layout,
-                        [w.route_ids.buffer, w.route_weights.buffer], plane, self.stream, combined_reply, build)?
-                }
-                None => transport.send(t, transport.compact_payload(t), layout,
-                    [w.route_ids.buffer, w.route_weights.buffer, input], self.stream, combined_reply, build)?,
-            }
+            transport.send(t, transport.compact_payload(t), layout, sources, self.stream, combined_reply,
+                Box::new(move |routes, wire| {
+                    let mut request = expert_request_parts(routes, wire, index, t, h, topk, false, bf16)?;
+                    if let Some(origins) = origins { origins.apply(&mut request)?; }
+                    Ok(request)
+                }))?
         };
         // The shared expert runs on the GPU while the worker sends and the Sparks compute.
         self.shared_on(0, index, w, layer, Scalar::I32(t as i32), cap)?;
@@ -6249,69 +6201,17 @@ mod live_bucket_tests {
 }
 
 #[cfg(test)]
-mod gpu_prefill_ingress_tests {
-    use super::*;
-
-    /// GLM 5.3 and Mistral Large 4 (`hidden = 6144`) prefill slot `x` (index 1)
-    /// and `wire` (index 16) planes are 4 KiB-exact across all standard serving
-    /// units and share ONE registered `RequestPlane` region across all slots;
-    /// odd diagnostic units that end mid-page fall back to staged (`Err` -> `None`).
-    #[test]
-    fn prefill_slot_wire_and_x_planes_are_single_mr_and_page_contained() -> Result<()> {
-        let cfg = GlmDsaConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_config())?;
-        let widths = cuteafd_loader_glm5::placement::families::glm5::step_row_widths(&cfg, true, false, false);
-        assert_eq!(widths[1].0, "x");
-        assert_eq!(widths[16].0, "wire");
-        let page = crate::shared::spark_waves::host_page_size()?;
-        let base = 64 * page;
-        for slots in 1..=4usize {
-            for unit in [64usize, 256, 2048, 2752, 4096] {
-                let reserve = cuteafd_loader_glm5::placement::families::glm5::prefill_span(unit as u64, slots as u64) as usize;
-                let views = cuteafd_loader_glm5::placement::families::glm5::slot_views(unit as u64, slots as u64);
-                assert_eq!(views.len(), slots);
-                for index in [1usize, 16usize] {
-                    let width = widths[index].1 as usize;
-                    let total = reserve * width;
-                    let alloc = cuteafd_ffi::CuteafdDeviceBuffer {
-                        ptr: base as *mut c_void, bytes: total, device_id: 0, flags: 0,
-                    };
-                    for (slot, rows) in views.iter().enumerate() {
-                        let first = rows.start as usize;
-                        let len = (rows.end - rows.start) as usize;
-                        // SAFETY: synthetic page-aligned address; only bounds and page checks run.
-                        let rp = unsafe {
-                            crate::shared::spark_waves::RequestPlane::new_at(alloc, first * width, len * width, alloc)?
-                        };
-                        assert_eq!(rp.region().ptr, alloc.ptr);
-                        assert_eq!(rp.region().bytes, total);
-                        assert_eq!(rp.offset(), first * width);
-                        assert_eq!(rp.slice().bytes, len * width);
-                        assert_eq!(slot, first / unit);
-                    }
-                }
-            }
-        }
-        // Odd diagnostic unit (`300 * 6336 % 4096 == 2560`) fails containment -> staged fallback.
-        let odd_bytes = 300 * widths[16].1 as usize;
-        assert_ne!(odd_bytes % 4096, 0);
-        let odd = cuteafd_ffi::CuteafdDeviceBuffer {
-            ptr: base as *mut c_void, bytes: odd_bytes, device_id: 0, flags: 0,
-        };
-        assert!(unsafe { crate::shared::spark_waves::RequestPlane::new_at(odd, 0, odd_bytes, odd) }.is_err());
-        Ok(())
-    }
-
+mod spark_link_teardown_tests {
     /// Drop-order and terminal-ownership contract for GLM 5.3 / ML4:
     /// - `transport` and `prefill_link` both enable terminal ownership before bootstrap;
     /// - `GlmEngine` declares `prefill_link` before `prefill_slots` and `decode_workspace`;
     /// - `GlmEngine::drop` runs `retire_tp2` under `fatal_drain` whenever `prefill_link` is set;
     /// - `retire_tp2_with` quiesces QPs -> drains streams -> drains copies -> releases & takes
     ///   `prefill_link` before any workspace arena can drop;
-    /// - `moe_wave` routes prefill through `send_from` while `moe_exchange` / `moe_exchange_and_reduce`
-    ///   keep decode and serial waves strictly staged.
+    /// - `moe_wave` and `moe_exchange` stay host-staged until clean 3-pair hardware evidence lands.
     #[test]
-    fn drop_order_terminal_ownership_and_staged_decode_contract() {
-        let engine = include_str!("engine.rs").split("\nmod gpu_prefill_ingress_tests").next().unwrap();
+    fn drop_order_terminal_ownership_and_staged_waves_contract() {
+        let engine = include_str!("engine.rs").split("\nmod spark_link_teardown_tests").next().unwrap();
         let fields = engine.split_once("pub struct GlmEngine<'a> {").unwrap().1
             .split_once("\n}\n").unwrap().0
             .lines()
@@ -6346,7 +6246,7 @@ mod gpu_prefill_ingress_tests {
         assert!(teardown_block.contains("link.terminal_release()?"));
 
         let moe_wave = engine.split("fn moe_wave(").nth(1).unwrap().split("fn wave_staging_bytes(").next().unwrap();
-        assert!(moe_wave.contains("transport.send_from("));
+        assert!(moe_wave.contains("transport.send(") && !moe_wave.contains("send_from("));
         let moe_exchange = engine.split("pub(super) fn moe_exchange(").nth(1).unwrap()
             .split("pub(super) fn moe_skip(").next().unwrap();
         assert!(!moe_exchange.contains("send_from("), "decode/serial moe_exchange must stay strictly staged");

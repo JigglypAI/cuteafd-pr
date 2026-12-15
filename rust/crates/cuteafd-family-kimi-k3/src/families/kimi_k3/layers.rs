@@ -829,7 +829,6 @@ pub struct Bindings<'e, 'a, 's> {
     experts: &'e mut [Option<LocalExpert<'a>>],
     protocol: Protocol<'e, 'a>,
     lane: usize,
-    slot: usize,
     rows: usize,
     speculative: bool,
     owners: &'e [ResidentAttention],
@@ -885,7 +884,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             for rank in 0..local.len() { peer.recv(rank, lane)?; }
             ensure!(peer.slot_bytes() >= rows * 7168 * 2, "Kimi peer slot shorter than hidden rows");
         }
-        Ok(Self { execution, scope, local, routed, experts, protocol, lane, slot: 0, rows, speculative, owners: &joins.owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None })
+        Ok(Self { execution, scope, local, routed, experts, protocol, lane, rows, speculative, owners: &joins.owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None })
     }
 
     fn begin_local_ffn(&mut self, layer: usize, owner: Option<usize>) -> Result<FfnTicket> {
@@ -914,7 +913,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                 None
             } else {
                 let kind = self.source_kind();
-                Some(self.routed.begin(&self.local[0], self.slot, layer, self.rows, kind, routes, wire)?)
+                Some(self.routed.begin(&self.local[0], layer, self.rows, kind, routes, wire)?)
             }
         };
         self.local[0].ffn(layer, self.rows, self.speculative)?;
@@ -1281,7 +1280,7 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                 let routes = cuteafd_ffi::KimiRoutes {
                     ids: self.local[1].buffer("route ids")?, weights: self.local[1].buffer("route weights")? };
                 let wire = self.local[1].buffer("expert wire")?;
-                let spark = self.routed.begin(&self.local[1], self.slot, layer, self.rows, kind, routes, wire)?;
+                let spark = self.routed.begin(&self.local[1], layer, self.rows, kind, routes, wire)?;
                 self.local[1].ffn(layer, self.rows, self.speculative)?;
                 self.local[0].ffn(layer, self.rows, self.speculative)?;
                 Some(spark)
@@ -1350,7 +1349,6 @@ impl UnitHooks<'_, '_, '_, '_> {
             local.select_subwave(Some(unit.rows.clone()))?;
             local.select_core_view_unit(unit.index, unit.rows.len())?;
         }
-        self.binding.slot = unit.slot;
         self.binding.rows = unit.rows.len();
         self.binding.completed = self.state[unit.index].completed;
         self.binding.tap_first = unit.rows.start;
