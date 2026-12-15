@@ -1299,11 +1299,13 @@ mod tests {
                     assert_eq!(draft_end, if has_draft { placement.len } else { 60 });
                     binding(&bank, &placement)?;
                 }
-                // Neither an incomplete draft update nor a completion error can publish the target.
+                // A failed completion is terminal. It can leave writes in its own device bank,
+                // but must never publish the candidate to the caller or leave a live receipt.
                 for stale in [false, true] {
                     if stale && !has_draft { continue; }
+                    let (_fault_bank, fault_family) = score_family(&library, bms)?;
                     let sent = Submitted { identity: 17, placement: placement.clone(), tokens: vec![41] };
-                    let failed = scored_decode(&family, &mut [(&mut placement, &[41])], vec![sent], &pending,
+                    let failed = scored_decode(&fault_family, &mut [(&mut placement, &[41])], vec![sent], &pending,
                         has_draft, |_| Ok(()), |_, start, rows, _| Ok(if stale { start } else { start + rows.len() }),
                         |result| { result?; anyhow::bail!("completion failed") });
                     assert_eq!(failed.unwrap_err().to_string(), if stale {
